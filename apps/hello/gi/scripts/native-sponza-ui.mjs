@@ -48,7 +48,7 @@ ${startup ? renderSponzaStartupCover('Sponza', 'Preparing graphics').replace(
 <div class="header"><h1>Sponza · Native GI</h1><button id="toggle-panel" aria-expanded="false" aria-controls="panel-content">Show controls</button></div>
 <div id="panel-content"><p>GI mode · selected button is highlighted</p>
 <div class="row"><button id="off">1 · Off</button><button id="irradiance-field">2 · Irradiance Field</button><button id="screen-probe">3 · Screen Probe</button></div>
-<div class="row"><button id="toggle-hardware">H · Hardware RT allowed</button></div><p id="traversal"></p>
+<p id="traversal"></p>
 <div class="row"><button id="toggle-exposure">F · Auto exposure</button><button id="exposure-down">[ · EV −</button><button id="exposure-up">] · EV +</button></div>
 <p id="exposure"></p><p id="status">Preparing renderer…</p>
 <div class="row"><button id="reset-camera">R · Reset camera</button></div>
@@ -78,7 +78,7 @@ export async function createNativeSponzaUi(facts, enqueue, onError, startup = fa
     html: html(startup), font, fontFamily: 'Preview', width: facts.width, height: facts.height,
     pixelRatio: facts.scaleFactor, onError,
   });
-  const commands = ['off', 'irradiance-field', 'screen-probe', 'toggle-hardware', 'toggle-exposure', 'exposure-down', 'exposure-up', 'reset-camera'];
+  const commands = ['off', 'irradiance-field', 'screen-probe', 'toggle-exposure', 'exposure-down', 'exposure-up', 'reset-camera'];
   const elements = new Map(commands.map((id) => {
     const element = ui.document.getElementById(id);
     if (!element) throw new Error(`Missing native preview control: ${id}`);
@@ -145,17 +145,15 @@ export async function createNativeSponzaUi(facts, enqueue, onError, startup = fa
     },
     ui,
     rendererUi: { kind: /** @type {const} */ ('sparse-strips'), shaders: gpuShaders, paint: (time) => ui.paintGpu(time) },
-    update({ mode, automatic, ev, giState, fieldState = undefined, exposureState, hardwareRayTracing = true, traversal = 'preparing', traversalFallback = undefined }) {
-      const key = `${mode}|${automatic}|${ev}|${giState}|${fieldState}|${exposureState}|${hardwareRayTracing}|${traversal}|${traversalFallback}`;
+    update({ mode, automatic, ev, giState, fieldState = undefined, exposureState, traversal = 'preparing', traversalFallback = undefined }) {
+      const key = `${mode}|${automatic}|${ev}|${giState}|${fieldState}|${exposureState}|${traversal}|${traversalFallback}`;
       if (previous === key) return;
       previous = key;
       for (const id of ['off', 'irradiance-field', 'screen-probe'])
         elements.get(id).setAttribute('aria-pressed', String(id === mode));
       elements.get('toggle-exposure').setAttribute('aria-pressed', String(automatic));
-      elements.get('toggle-hardware').setAttribute('aria-pressed', String(hardwareRayTracing));
-      elements.get('toggle-hardware').textContent = hardwareRayTracing ? 'H · Hardware RT allowed' : 'H · Hardware RT OFF';
       traversalLabel.textContent = mode === 'off' ? 'Tracing: GI off' :
-        `Actual: ${traversal === 'ray-query' ? 'Hardware Ray Query' : traversal === 'global-sdf' ? 'Software Global SDF' : traversal}${traversalFallback && traversalFallback !== 'hardware-ray-query-disabled' ? ` (${traversalFallback})` : ''}`;
+        `Actual: ${traversal === 'ray-query' ? 'Hardware Ray Query' : traversal}${traversalFallback ? ` (${traversalFallback})` : ''}`;
       exposureLabel.textContent = `${automatic ? 'Auto' : 'Manual'} · ${ev >= 0 ? '+' : ''}${ev.toFixed(1)} EV`;
       statusLabel.textContent = `GI: ${giState}${fieldState === undefined ? '' : ` · Field: ${fieldState}`} · Exposure: ${exposureState}`;
     },

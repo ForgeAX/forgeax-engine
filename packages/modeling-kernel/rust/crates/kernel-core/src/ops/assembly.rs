@@ -64,6 +64,8 @@ pub fn append_mesh(
     } else {
         0
     };
+    let patch_offset = dst.domain_patch_count();
+    let src_patches = source.domain_patch_count();
     let active_channels: Vec<CornerChannelKind> = CornerChannelKind::ALL
         .into_iter()
         .filter(|&k| source.channels[k as usize].is_some())
@@ -109,11 +111,7 @@ pub fn append_mesh(
             let ri = source.f_role[f as usize] as usize;
             dst.f_label[g as usize] = if let Some(slot) = label_map.get_mut(li) {
                 if *slot == NONE {
-                    let name = source
-                        .label_names
-                        .get(li)
-                        .map(|s| s.as_str())
-                        .unwrap_or("");
+                    let name = source.label_names.get(li).map(|s| s.as_str()).unwrap_or("");
                     *slot = if name.is_empty() {
                         0
                     } else {
@@ -126,11 +124,7 @@ pub fn append_mesh(
             };
             dst.f_role[g as usize] = if let Some(slot) = role_map.get_mut(ri) {
                 if *slot == NONE {
-                    let name = source
-                        .role_names
-                        .get(ri)
-                        .map(|s| s.as_str())
-                        .unwrap_or("");
+                    let name = source.role_names.get(ri).map(|s| s.as_str()).unwrap_or("");
                     *slot = if name.is_empty() {
                         0
                     } else {
@@ -157,12 +151,24 @@ pub fn append_mesh(
             for &fh in &from_halves {
                 for &kind in &active_channels {
                     if let Some(val) = source.corner(kind, fh) {
-                        dst.set_corner(kind, th, val);
+                        if kind == CornerChannelKind::Domain {
+                            let remapped = [
+                                (val[0].round() as i32 + patch_offset as i32) as f32,
+                                val[1],
+                                val[2],
+                            ];
+                            dst.set_corner(kind, th, &remapped);
+                        } else {
+                            dst.set_corner(kind, th, val);
+                        }
                     }
                 }
                 th = dst.h_next[th as usize];
             }
         }
+    }
+    if src_patches > 0 {
+        dst.patch_count = patch_offset + src_patches;
     }
 
     // Copy edge flags (EDGE_SHARP / EDGE_SEAM) directly over alive edges
@@ -634,7 +640,10 @@ pub fn array_mesh_placements(
     }
     let src_faces = source.faces();
     if src_faces.is_empty() {
-        return Err(KernelError::no_effect("source", "the appended mesh has faces"));
+        return Err(KernelError::no_effect(
+            "source",
+            "the appended mesh has faces",
+        ));
     }
     let count = placements.len() / 12;
 
@@ -653,7 +662,13 @@ pub fn array_mesh_placements(
             .label_names
             .iter()
             .enumerate()
-            .map(|(i, name)| if i == 0 { 0 } else { dst.name_index_label(name) })
+            .map(|(i, name)| {
+                if i == 0 {
+                    0
+                } else {
+                    dst.name_index_label(name)
+                }
+            })
             .collect();
         let rm: Vec<i32> = source
             .role_names
@@ -675,6 +690,8 @@ pub fn array_mesh_placements(
         .filter(|&k| source.channels[k as usize].is_some())
         .collect();
 
+    let base_patch_offset = dst.domain_patch_count();
+    let src_patches = source.domain_patch_count();
     let mut copy_count = 0usize;
     let mut v_map: Vec<i32> = vec![NONE; source.vertex_high_water as usize];
     let mut mapped_loop: Vec<i32> = Vec::with_capacity(8);
@@ -732,11 +749,21 @@ pub fn array_mesh_placements(
             }
 
             if !active_channels.is_empty() {
+                let copy_offset = base_patch_offset + (i as u32) * src_patches;
                 let mut th = dst.f_half[g as usize];
                 for &fh in &from_halves {
                     for &kind in &active_channels {
                         if let Some(val) = source.corner(kind, fh) {
-                            dst.set_corner(kind, th, val);
+                            if kind == CornerChannelKind::Domain {
+                                let remapped = [
+                                    (val[0].round() as i32 + copy_offset as i32) as f32,
+                                    val[1],
+                                    val[2],
+                                ];
+                                dst.set_corner(kind, th, &remapped);
+                            } else {
+                                dst.set_corner(kind, th, val);
+                            }
                         }
                     }
                     th = dst.h_next[th as usize];
@@ -766,6 +793,9 @@ pub fn array_mesh_placements(
                 }
             }
         }
+    }
+    if src_patches > 0 {
+        dst.patch_count = base_patch_offset + (count as u32) * src_patches;
     }
 
     Ok(ArrayReport {

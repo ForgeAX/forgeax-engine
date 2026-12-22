@@ -1,4 +1,4 @@
-// Internal cluster lighting, fallback draw selection, and pipelined cull helpers
+// Internal cluster lighting, and fallback draw selection helpers
 // extracted from standard-renderer-passes.ts.
 
 import type {
@@ -9,7 +9,6 @@ import type {
   KernelStandardCameraInput,
   KernelStandardFrameInput,
   KernelStandardLightInput,
-  KernelStandardPlanarCaptureInput,
   KernelUniformFallbackDraw,
   OpaqueFogShaderCache,
 } from '@forgeax/engine-shader/kernel-srp';
@@ -18,10 +17,8 @@ import {
   destroyShaderIdRecord,
   type KernelDepthPyramidShaders,
 } from '@forgeax/engine-shader/kernel-srp';
-import { CULL_FLAG_INCLUDE_SHADOW_ONLY, type KernelCullParams } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA32_UINT, type TextureFormatCode } from '../dynamic-texture.js';
-import type { CullId, DynamicTextureId, ShaderProgramId } from '../handles.js';
-import type { SceneDeltaWriter } from '../scene-delta.js';
+import type { DynamicTextureId, ShaderProgramId } from '../handles.js';
 import { quantizeDistSqU16 } from '../scene-objects.js';
 import {
   KERNEL_CLUSTER_TEXTURE_WIDTH,
@@ -34,9 +31,6 @@ import type { StandardRendererPassHost } from './standard-renderer-pass-host.js'
 export class StandardClusterLightingController {
   private readonly host: StandardRendererPassHost;
   private readonly clusterLighting = new KernelClusterLightingBuilder();
-  private lastClusterStorageWords = new Uint32Array(0);
-  private lastClusterStorageLen = -1;
-  private readonly zeroClusterStorageWords = new Uint32Array(16);
   private fallbackClusterTexId: DynamicTextureId | undefined;
   private fallbackClusterRevision = 0;
   private fallbackClusterAllocGen = 0;
@@ -154,64 +148,22 @@ export class StandardClusterLightingController {
     return meta;
   }
 
-  private commitCachedClusterWords(words: Uint32Array): void {
-    if (this.lastClusterStorageWords.length < words.length) {
-      this.lastClusterStorageWords = new Uint32Array(words.length);
-    }
-    this.lastClusterStorageWords.set(words, 0);
-    this.lastClusterStorageLen = words.length;
-  }
-
-  private hasClusterWordsChanged(words: Uint32Array): boolean {
-    if (this.lastClusterStorageLen !== words.length) return true;
-    for (let i = 0; i < words.length; i++) {
-      if (this.lastClusterStorageWords[i] !== words[i]) return true;
-    }
-    return false;
-  }
-
   updateForFrame(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     width: number,
     height: number,
-    stagedWriter?: SceneDeltaWriter,
-  ): (() => void) | undefined {
+  ): Uint32Array | undefined {
     const hasPlanar = input.planarCaptures !== undefined && input.planarCaptures.length > 0;
-    const stats = this.clusterLighting.build(
+    this.clusterLighting.build(
       input.lights,
       input.camera,
       width,
       height,
       input.maxLocalLights,
       input.clusterGrid,
+      hasPlanar && this.host.supportsScene4Bgl,
     );
-    if (!this.host.supportsScene4Bgl) return undefined;
-    // Planar reflection cameras share the main pass's single mesh-scene bind group;
-    // disable main-view froxel culling when a small-light planar capture is active
-    // so reflected surfaces evaluate the exact same lights.
-    const words =
-      hasPlanar && stats.admittedLocalLights <= 32
-        ? this.zeroClusterStorageWords
-        : this.clusterLighting.getStorageWords();
-    if (!this.hasClusterWordsChanged(words)) return undefined;
-    if (stagedWriter !== undefined) {
-      stagedWriter.setClusterData(words);
-      return () => this.commitCachedClusterWords(words);
-    }
-    if (!this.host.kernel.beginSceneDelta || !this.host.kernel.commitSceneDelta) return undefined;
-    const retry = this.host.publication.retry(this.host.kernel);
-    if (retry && !retry.ok) return undefined;
-    const writer = this.host.kernel.beginSceneDelta();
-    this.host.publication.begin(writer, input.elapsedSeconds, input.deltaSeconds);
-    writer.setClusterData(words);
-    const res = this.host.kernel.commitSceneDelta(writer);
-    if (!res.ok) {
-      this.host.publication.reject(writer);
-      return undefined;
-    }
-    this.host.publication.accept(writer);
-    this.commitCachedClusterWords(words);
-    return undefined;
+    return this.host.supportsScene4Bgl ? this.clusterLighting.getStorageWords() : undefined;
   }
 
   dispose(): void {
@@ -219,8 +171,6 @@ export class StandardClusterLightingController {
       this.host.assets.destroyDynamicTexture(this.fallbackClusterTexId);
       this.fallbackClusterTexId = undefined;
     }
-    this.lastClusterStorageWords = new Uint32Array(0);
-    this.lastClusterStorageLen = -1;
     this.fallbackClusterZeroSeeded = false;
     this.lastFallbackClusterLen = -1;
   }
@@ -292,61 +242,6 @@ export function selectStandardFallbackDraws(
   }
   transparent.sort((a, b) => depth(b) - depth(a) || (a.entityOrder ?? 0) - (b.entityOrder ?? 0));
   for (const draw of transparent) visible.push(draw);
-}
-
-export function buildStandardPipelinedCulls(args: {
-  readonly supportsScene4Bgl: boolean;
-  readonly renderShadowPass: boolean;
-  readonly cascadeCount: number;
-  readonly cascadeCullVps: readonly Float32Array[];
-  readonly cascadeCamPositions: readonly (readonly [number, number, number])[];
-  readonly cascadeLayerMasks: Uint32Array;
-  readonly camera: KernelStandardCameraInput;
-  readonly skip4Bgl: boolean;
-  readonly planarCaptures: readonly KernelStandardPlanarCaptureInput[] | undefined;
-}): {
-  readonly culls: readonly KernelCullParams[];
-  readonly mainCullId: CullId;
-  readonly shadowCullIds: readonly CullId[];
-  readonly planarCullIds: readonly CullId[];
-} {
-  if (!args.supportsScene4Bgl || args.skip4Bgl) {
-    return { culls: [], mainCullId: 1 as CullId, shadowCullIds: [], planarCullIds: [] };
-  }
-  const culls: KernelCullParams[] = [];
-  const shadowCullIds: CullId[] = [];
-  if (args.renderShadowPass) {
-    for (let c = 0; c < args.cascadeCount; c++) {
-      culls.push({
-        viewProj: args.cascadeCullVps[c] as Float32Array,
-        cameraPos: args.cascadeCamPositions[c] as readonly [number, number, number],
-        layerMask: args.cascadeLayerMasks[c] ?? 0xffff_ffff,
-        flags: CULL_FLAG_INCLUDE_SHADOW_ONLY,
-      });
-      shadowCullIds.push((c + 1) as CullId);
-    }
-  }
-  const planarCullIds: CullId[] = [];
-  if (args.planarCaptures !== undefined && args.planarCaptures.length > 0) {
-    for (let i = 0; i < args.planarCaptures.length; i++) {
-      const cap = args.planarCaptures[i] as KernelStandardPlanarCaptureInput;
-      culls.push({
-        viewProj: cap.camera.viewProj,
-        cameraPos: cap.camera.position,
-        layerMask: cap.camera.cullMask ?? 0xffff_ffff,
-        flags: 0,
-      });
-      planarCullIds.push(culls.length as CullId);
-    }
-  }
-  const mainCullId = (culls.length + 1) as CullId;
-  culls.push({
-    viewProj: args.camera.viewProj,
-    cameraPos: args.camera.position,
-    layerMask: args.camera.cullMask ?? 0xffff_ffff,
-    flags: 0,
-  });
-  return { culls, mainCullId, shadowCullIds, planarCullIds };
 }
 
 export function disposeStandardPassShaderCaches(args: {

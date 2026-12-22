@@ -70,7 +70,7 @@ describe('TS backend identity tracks the kernel source (design R3)', () => {
         'compute/bvh.ts',
         'compute/chart-ts.ts',
         'compute/remesh-ts.ts',
-        'compute/skin-ts.ts',
+        'compute/skin-rust.ts',
         'compute/voxel-ts.ts',
       ]),
     );

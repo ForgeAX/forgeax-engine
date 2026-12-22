@@ -22,7 +22,7 @@ fn axisSpan(index : u32, length : u32, outputSize : u32) -> AxisSpan {
   var span : AxisSpan;
   span.scale = f32(length) / f32(outputSize);
   if (span.scale < 1.0) {
-    let position = clamp((f32(index) + 0.5) / f32(outputSize), 0.0, 1.0) * f32(length - 1u);
+    let position = saturate((f32(index) + 0.5) / f32(outputSize)) * f32(length - 1u);
     span.firstIndex = u32(floor(position));
     span.secondIndex = min(length - 1u, span.firstIndex + 1u);
     span.t = position - f32(span.firstIndex);
@@ -48,7 +48,7 @@ fn axisWeight(span : AxisSpan, texel : u32) -> f32 {
 fn loadSource(source : texture_2d<f32>, x : u32, y : u32, grayscale : u32) -> vec4<f32> {
   let texel = textureLoad(source, vec2<u32>(x, y), 0u);
   let value = select(texel, vec4<f32>(texel.rrr, 1.0), grayscale != 0u);
-  return clamp(value, vec4<f32>(0.0), vec4<f32>(1.0));
+  return saturate(value);
 }
 
 fn reconstructPixel(

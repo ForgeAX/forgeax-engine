@@ -30,7 +30,7 @@ fn softParticle(position: vec4<f32>, alpha: f32, fadeDistance: f32) -> f32 {
   let sceneDepth = textureLoad(scene_depth, pixel, 0);
   if (sceneDepth <= 0.0) { return alpha; }
   if (fadeDistance <= 0.0) { return select(alpha, 0.0, position.z < sceneDepth); }
-  return alpha * clamp((position.z - sceneDepth) / fadeDistance, 0.0, 1.0);
+  return alpha * saturate((position.z - sceneDepth) / fadeDistance);
 }
 
 struct VertexInput {
@@ -60,7 +60,7 @@ fn vs_main(input: VertexInput, @builtin(vertex_index) vertex_index: u32) -> Vert
   );
   output.position = vec4<f32>(clipPosition, 1.0);
   output.clip_position = vec4<f32>(clipPosition, vertex_height_fog(view, ndc_world(view, clipPosition)));
-  let heat = clamp(input.particle_inputs.x, 0.0, 1.0);
+  let heat = saturate(input.particle_inputs.x);
   output.color = input.particle_color * input.base_color * (0.35 + 0.65 * heat);
   output.local = corner;
   output.emissive_intensity = input.emissive_intensity;
@@ -80,7 +80,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let edge = 1.0 - smoothstep(0.45, 1.0, radius);
   let core = 1.0 - smoothstep(0.0, 0.42, radius);
   let roughness = clamp(input.surface.y, 0.04, 1.0);
-  let clearcoat = clamp(input.surface.z, 0.0, 1.0);
+  let clearcoat = saturate(input.surface.z);
   let highlight = core * clearcoat * (1.0 - roughness * 0.65);
   let emissive = input.emissive_intensity.rgb * input.emissive_intensity.a;
   let alpha = softParticle(input.position, input.color.a * edge, input.fade_distance);

@@ -613,6 +613,10 @@ export function getWorldNativeSlabs(world: World): EcsNativeSlabSet | undefined 
 
 const SCRATCH_COMPOSE_MAT4 = new Float32Array(ECS_MAT4_FLOATS);
 
+// Match kernel-core/src/slab.rs at each f32 operation. Rounding only when
+// storing a matrix can move the same surface across a depth comparison.
+const f32 = Math.fround;
+
 function composeSlabTrsInto(l: Float32Array, out: Float32Array): void {
   const x = l[4] ?? 0;
   const y = l[5] ?? 0;
@@ -621,29 +625,29 @@ function composeSlabTrsInto(l: Float32Array, out: Float32Array): void {
   const sx = l[8] ?? 1;
   const sy = l[9] ?? 1;
   const sz = l[10] ?? 1;
-  const x2 = x + x;
-  const y2 = y + y;
-  const z2 = z + z;
-  const xx = x * x2;
-  const xy = x * y2;
-  const xz = x * z2;
-  const yy = y * y2;
-  const yz = y * z2;
-  const zz = z * z2;
-  const wx = w * x2;
-  const wy = w * y2;
-  const wz = w * z2;
-  out[0] = (1 - (yy + zz)) * sx;
-  out[1] = (xy + wz) * sx;
-  out[2] = (xz - wy) * sx;
+  const x2 = f32(x + x);
+  const y2 = f32(y + y);
+  const z2 = f32(z + z);
+  const xx = f32(x * x2);
+  const xy = f32(x * y2);
+  const xz = f32(x * z2);
+  const yy = f32(y * y2);
+  const yz = f32(y * z2);
+  const zz = f32(z * z2);
+  const wx = f32(w * x2);
+  const wy = f32(w * y2);
+  const wz = f32(w * z2);
+  out[0] = f32(1 - f32(yy + zz)) * sx;
+  out[1] = f32(xy + wz) * sx;
+  out[2] = f32(xz - wy) * sx;
   out[3] = 0;
-  out[4] = (xy - wz) * sy;
-  out[5] = (1 - (xx + zz)) * sy;
-  out[6] = (yz + wx) * sy;
+  out[4] = f32(xy - wz) * sy;
+  out[5] = f32(1 - f32(xx + zz)) * sy;
+  out[6] = f32(yz + wx) * sy;
   out[7] = 0;
-  out[8] = (xz + wy) * sz;
-  out[9] = (yz - wx) * sz;
-  out[10] = (1 - (xx + yy)) * sz;
+  out[8] = f32(xz + wy) * sz;
+  out[9] = f32(yz - wx) * sz;
+  out[10] = f32(1 - f32(xx + yy)) * sz;
   out[11] = 0;
   out[12] = l[0] ?? 0;
   out[13] = l[1] ?? 0;
@@ -652,31 +656,18 @@ function composeSlabTrsInto(l: Float32Array, out: Float32Array): void {
 }
 
 function mulSlabMat4Into(a: Float32Array, b: Float32Array, out: Float32Array): void {
-  const a0 = a[0] as number;
-  const a1 = a[1] as number;
-  const a2 = a[2] as number;
-  const a3 = a[3] as number;
-  const a4 = a[4] as number;
-  const a5 = a[5] as number;
-  const a6 = a[6] as number;
-  const a7 = a[7] as number;
-  const a8 = a[8] as number;
-  const a9 = a[9] as number;
-  const a10 = a[10] as number;
-  const a11 = a[11] as number;
-  const a12 = a[12] as number;
-  const a13 = a[13] as number;
-  const a14 = a[14] as number;
-  const a15 = a[15] as number;
   for (let col = 0; col < 4; col += 1) {
     const o = col * 4;
     const b0 = b[o] as number;
     const b1 = b[o + 1] as number;
     const b2 = b[o + 2] as number;
     const b3 = b[o + 3] as number;
-    out[o] = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
-    out[o + 1] = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
-    out[o + 2] = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
-    out[o + 3] = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
+    for (let row = 0; row < 4; row++) {
+      const x = f32((a[row] as number) * b0);
+      const y = f32((a[4 + row] as number) * b1);
+      const z = f32((a[8 + row] as number) * b2);
+      const w = f32((a[12 + row] as number) * b3);
+      out[o + row] = f32(f32(x + y) + z) + w;
+    }
   }
 }

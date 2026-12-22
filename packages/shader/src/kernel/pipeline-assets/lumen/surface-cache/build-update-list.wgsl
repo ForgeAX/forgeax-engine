@@ -27,7 +27,32 @@ fn sc_card_in_frustum(card: GpuCardData) -> bool {
   return true;
 }
 
-fn sc_compute_page_bucket(page: GpuCardPageData, card: GpuCardData, last_frame: u32) -> u32 {
+fn sc_card_front_facing(card: GpuCardData) -> bool {
+  let card_n = vec3<f32>(card.rot0_origin_x.z, card.rot1_origin_y.z, card.rot2_origin_z.z);
+  let to_cam = u_sc_dir.cam_pos_pre_exp.xyz - sc_card_world_origin(card);
+  let local_ext = sc_card_local_extent(card);
+  return dot(to_cam, card_n) >= -(local_ext.z + 0.1);
+}
+
+fn sc_card_in_local_dirty(card: GpuCardData) -> bool {
+  let r = u_sc_dir.local_dirty_sphere.w;
+  if (r <= 0.0) {
+    return false;
+  }
+  let center = sc_card_world_origin(card);
+  let card_r = length(sc_card_local_extent(card));
+  return length(center - u_sc_dir.local_dirty_sphere.xyz) <= r + card_r;
+}
+
+fn sc_compute_page_bucket(
+  page: GpuCardPageData,
+  card: GpuCardData,
+  last_frame: u32,
+  high_res_last_used_u16: u32,
+  needs_global_update: bool,
+  needs_local_update: bool,
+  is_rad: bool,
+) -> u32 {
   let flags = page.temporal.z;
   let frame_idx = max(u_sc_dir.params0.x, 1u);
   let is_new = ((flags & SC_PAGE_FLAG_JUST_CAPTURED) != 0u) || (last_frame == 0u);
@@ -36,11 +61,34 @@ fn sc_compute_page_bucket(page: GpuCardPageData, card: GpuCardData, last_frame: 
     2048u,
     is_new,
   );
-  var speed = select(1.0, 2.0, sc_card_in_frustum(card));
-  if ((flags & SC_PAGE_FLAG_LIGHT_DIRTY) != 0u) {
+  // Must match build-priority-hist.wgsl identically (UE 5.9.0 LumenSceneLighting.usf:153-173).
+  let dist_m = f32(page.temporal.w) * 0.01;
+  let dist_w = 1.0 / (1.0 + dist_m * 0.04);
+  let front_facing = sc_card_front_facing(card);
+  let in_frustum = sc_card_in_frustum(card);
+  let vis_weight = select(0.5, select(1.0, 2.0, in_frustum), front_facing);
+  var speed = vis_weight * dist_w;
+  if (high_res_last_used_u16 != 0u) {
+    let cur_u16 = max(frame_idx & 0xffffu, 1u);
+    let age_u16 = (cur_u16 - high_res_last_used_u16) & 0xffffu;
+    if (age_u16 <= 2u) {
+      speed = max(speed, 4.0);
+    }
+  }
+  let light_dirty = needs_local_update || (!is_rad && (flags & SC_PAGE_FLAG_LIGHT_DIRTY) != 0u);
+  let local_jump =
+    needs_local_update &&
+    (u_sc_dir.solar_meta.w >= u_sc_dir.solar_meta.z) &&
+    (u_sc_dir.solar_meta.w != 0u);
+  let eff_frames = select(
+    frames_since,
+    max(frames_since, 32u),
+    (needs_global_update || local_jump) && !is_new,
+  );
+  if (needs_global_update || light_dirty) {
     speed *= 8.0;
   }
-  let score = max(4.0 * f32(frames_since) * speed, 1.0);
+  let score = max(4.0 * f32(eff_frames) * speed, 1.0);
   let log_score = clamp(u32(floor(log2(score))), 0u, 15u);
   return 15u - log_score;
 }
@@ -59,15 +107,54 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (card_idx >= u_sc.counts.y) {
     return;
   }
+  let card = s_cards[card_idx];
   let state_slot = page.temporal.x;
   let valid_state = state_slot < arrayLength(&s_page_state);
   let is_rad = u32(u_sc_dir.tuning.w + 0.5) != 0u;
+  let target_epoch = u_sc_dir.solar_meta.y & 0xffffu;
+  let local_change_frame = u_sc_dir.solar_meta.z;
+  let local_rad_sweep_frame = u_sc_dir.solar_meta.w;
+  let in_local_dirty = (local_change_frame != 0u) && sc_card_in_local_dirty(card);
   var last_frame = 0u;
+  var high_res_last_used_u16 = 0u;
+  var prev_dir_frame = 0u;
+  var prev_rad_frame = 0u;
+  var dir_epoch = 0u;
+  var rad_epoch = 0u;
+  var needs_global_update = false;
+  var needs_local_update = false;
   if (valid_state) {
     let st = s_page_state[state_slot];
+    prev_dir_frame = st.x;
+    prev_rad_frame = st.y;
     last_frame = select(st.x, st.y, is_rad);
+    high_res_last_used_u16 = (st.z >> 16u) & 0xffffu;
+    dir_epoch = st.w & 0xffffu;
+    rad_epoch = (st.w >> 16u) & 0xffffu;
+    needs_global_update =
+      (target_epoch != 0u) &&
+      select(
+        dir_epoch != target_epoch,
+        (dir_epoch == target_epoch) && (rad_epoch != target_epoch),
+        is_rad,
+      );
+    if (in_local_dirty) {
+      needs_local_update = select(
+        st.x < local_change_frame,
+        (st.x >= local_change_frame) && (local_rad_sweep_frame != 0u) && (st.y < local_rad_sweep_frame),
+        is_rad,
+      );
+    }
   }
-  let bucket = sc_compute_page_bucket(page, s_cards[card_idx], last_frame);
+  let bucket = sc_compute_page_bucket(
+    page,
+    card,
+    last_frame,
+    high_res_last_used_u16,
+    needs_global_update,
+    needs_local_update,
+    is_rad,
+  );
   let max_bucket = ctx.max_update_bucket;
   if (bucket > max_bucket) {
     return;
@@ -87,18 +174,31 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     s_update_pages[dst] = page_idx;
     if (valid_state) {
       let cur_frame = max(u_sc_dir.params0.x, 1u);
+      let just_captured = (page.temporal.z & SC_PAGE_FLAG_JUST_CAPTURED) != 0u;
       if (is_rad) {
+        let dir_is_fresh = (target_epoch == 0u) || (dir_epoch == target_epoch);
+        let local_rad_reset =
+          in_local_dirty &&
+          (prev_dir_frame >= local_change_frame) &&
+          (local_rad_sweep_frame != 0u) &&
+          (prev_rad_frame < local_rad_sweep_frame);
         let reset_hist =
-          ((page.temporal.z & (SC_PAGE_FLAG_JUST_CAPTURED | SC_PAGE_FLAG_LIGHT_DIRTY)) != 0u) ||
-          (s_page_state[state_slot].y == 0u);
+          just_captured ||
+          (prev_rad_frame == 0u) ||
+          (target_epoch != 0u && rad_epoch != target_epoch && dir_is_fresh) ||
+          local_rad_reset;
         s_page_state[state_slot].y = cur_frame;
-        s_page_state[state_slot].z = select(
-          min(s_page_state[state_slot].z + 1u, 1024u),
-          1u,
-          reset_hist,
-        );
+        let prev_z = s_page_state[state_slot].z;
+        let next_hist = select(min((prev_z & 0xffffu) + 1u, 1024u), 1u, reset_hist);
+        s_page_state[state_slot].z = (prev_z & 0xffff0000u) | next_hist;
+        if (dir_is_fresh) {
+          let prev_w = s_page_state[state_slot].w;
+          s_page_state[state_slot].w = (prev_w & 0xffffu) | (target_epoch << 16u);
+        }
       } else {
         s_page_state[state_slot].x = cur_frame;
+        let prev_rad_hi = select(s_page_state[state_slot].w & 0xffff0000u, 0u, just_captured);
+        s_page_state[state_slot].w = prev_rad_hi | target_epoch;
       }
     }
     atomicMax(&sc_indirect_args[0], dst + 1u);

@@ -171,12 +171,12 @@ fn waterMeshTileVertex(localPosition: vec3<f32>, instanceIndex: u32) -> WaterMes
   let cappedMaxMorphLod = min(maxMorphLod, lod0 + 2u);
   if (shouldMorph && lod0 < cappedMaxMorphLod && all(quadSize * 4.0 <= tileExtentXZ + vec2<f32>(1e-4))) {
     let dist0 = length(tileLocalXZ - cameraRelativeXZ);
-    let lodFactor0 = clamp(heightMorph + clamp(dist0 / (lodScaleM * exp2(f32(lod0))) - 1.0, 0.0, 1.0), 0.0, 1.0);
+    let lodFactor0 = saturate(heightMorph + saturate(dist0 / (lodScaleM * exp2(f32(lod0))) - 1.0));
     tileLocalXZ = waterMeshMorphPosition(tileLocalXZ, quadSize, lodFactor0);
     let quadSize1 = quadSize * 2.0;
     if (canMorphTwice && lodFactor0 >= 1.0 && lod0 + 1u < cappedMaxMorphLod && all(quadSize1 * 4.0 <= tileExtentXZ + vec2<f32>(1e-4))) {
       let dist1 = length(tileLocalXZ - cameraRelativeXZ);
-      let lodFactor1 = clamp(dist1 / (lodScaleM * exp2(f32(lod0 + 1u))) - 1.0, 0.0, 1.0);
+      let lodFactor1 = saturate(dist1 / (lodScaleM * exp2(f32(lod0 + 1u))) - 1.0);
       tileLocalXZ = waterMeshMorphPosition(tileLocalXZ, quadSize1, lodFactor1);
     }
   }
@@ -246,7 +246,7 @@ fn waterDynamicBoundsContains(bodyIndex: u32, worldPositionM: vec3<f32>) -> bool
 #if WATER_USE_INFO == true
   return all(worldPositionM.xz >= minimum) && all(worldPositionM.xz <= maximum);
 #else
-  return !(all(worldPositionM.xz > minimum) && all(worldPositionM.xz < maximum));
+  return true;
 #endif
 #else
   return true;
@@ -292,7 +292,7 @@ fn waterWaveSinCos(tileOffsetXZ: vec2<f32>, tileLengthM: f32, edgeBlendWidthM: f
   var result = vec2<f32>(sin(phase), cos(phase));
   let tileBorderDist = vec2<f32>(tileLengthM * 0.5) - abs(tileOffsetXZ);
   if (any(tileBorderDist < vec2<f32>(edgeBlendWidthM))) {
-    let blendAlpha = clamp(tileBorderDist.x / edgeBlendWidthM, 0.0, 1.0) * clamp(tileBorderDist.y / edgeBlendWidthM, 0.0, 1.0);
+    let blendAlpha = saturate(tileBorderDist.x / edgeBlendWidthM) * saturate(tileBorderDist.y / edgeBlendWidthM);
     let blendPhase = dot(tileBorderDist, direction) * k - omega * timeSeconds;
     let blended = vec2<f32>(sin(blendPhase), cos(blendPhase));
     result = mix(blended, result, blendAlpha);
@@ -304,7 +304,7 @@ fn waterInfoFilteredSampleAt(worldXZ: vec2<f32>, vertexHeightMapping: bool) -> v
   let dimensions = max(waterInfoDescriptor.sliceAndSize.yz, vec2<u32>(1u));
   let center = waterInfoDescriptor.centerAndExtent.xy;
   let extent = max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(0.000001));
-  let uv = clamp((worldXZ - center) / extent + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv = saturate((worldXZ - center) / extent + vec2<f32>(0.5));
   let texelPosition = uv * vec2<f32>(dimensions) - vec2<f32>(0.5);
   let low = vec2<i32>(floor(texelPosition));
   let high = low + vec2<i32>(1);
@@ -332,8 +332,8 @@ fn waterInfoSampleAt(worldXZ: vec2<f32>) -> vec4<f32> {
 
 fn waterInfoHeightDepth(worldXZ: vec2<f32>) -> vec3<f32> {
   let info = waterInfoSampleAt(worldXZ);
-  let groundYM = mix(waterInfoDescriptor.heightRange.z, waterInfoDescriptor.heightRange.y, clamp(info.w, 0.0, 1.0));
-  let waterYM = select(groundYM - 2.56, mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, clamp(info.z, 0.0, 1.0)), info.z > 0.0);
+  let groundYM = mix(waterInfoDescriptor.heightRange.z, waterInfoDescriptor.heightRange.y, saturate(info.w));
+  let waterYM = select(groundYM - 2.56, mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, saturate(info.z)), info.z > 0.0);
   return vec3<f32>(waterYM, max(waterYM - groundYM, 0.0), select(0.0, 1.0, info.z > 0.0));
 }
 
@@ -417,7 +417,7 @@ fn waterHeightMappingVS(bodyIndex: u32, worldPositionM: vec3<f32>, bakedHeightDe
 #if WATER_USE_FIXED_HEIGHT == false
   if (((body.modeZoneSlice.x >> 1u) & 3u) == 1u) {
     let encodedHeight = waterInfoFilteredSampleAt(worldPositionM.xz, true).z;
-    sample.x = mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, clamp(encodedHeight, 0.0, 1.0));
+    sample.x = mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, saturate(encodedHeight));
     sample.z = select(0.0, 1.0, encodedHeight > 0.0);
   }
 #endif
@@ -490,7 +490,7 @@ fn evaluateWaterWavesVertex(
     velocity += vec3<f32>(direction.x * gpuQ * amplitude * omega * cosine, amplitude * omega * sine, direction.y * gpuQ * amplitude * omega * cosine);
     let wka = amplitude * k;
     horizontalGradient += gpuQ * wka * cosine * vec3<f32>(direction.x * direction.x, direction.x * direction.y, direction.y * direction.y);
-    let solveNormalZ = cosine * wave.steepnessKOmegaGpuQ.x * clamp((amplitude * 50.0) / max(wave.directionAmplitude.w, 0.000001), 0.0, 1.0);
+    let solveNormalZ = cosine * wave.steepnessKOmegaGpuQ.x * saturate((amplitude * 50.0) / max(wave.directionAmplitude.w, 0.000001));
     waveNormal += vec3<f32>(sine * wka * direction.x, solveNormalZ, sine * wka * direction.y);
   }
   let normal = normalize(vec3<f32>(waveNormal.x, 1.0 - waveNormal.y, waveNormal.z));
@@ -527,7 +527,7 @@ fn evaluateWaterWaveShading(
     displacement += vec3<f32>(direction.x * horizontal, amplitude * cosine, direction.y * horizontal);
     velocity += vec3<f32>(direction.x * gpuQ * amplitude * omega * cosine, amplitude * omega * sine, direction.y * gpuQ * amplitude * omega * cosine);
     let wka = amplitude * k;
-    let solveNormalZ = cosine * wave.steepnessKOmegaGpuQ.x * clamp((amplitude * 50.0) / max(wave.directionAmplitude.w, 0.000001), 0.0, 1.0);
+    let solveNormalZ = cosine * wave.steepnessKOmegaGpuQ.x * saturate((amplitude * 50.0) / max(wave.directionAmplitude.w, 0.000001));
     var resolvedWeight = 1.0;
     if (filterSlopes) {
       let cyclesPerPixel = k * max(abs(dot(pixelDxXZ, direction)), abs(dot(pixelDyXZ, direction))) / 6.283185307179586;

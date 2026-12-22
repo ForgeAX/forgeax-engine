@@ -10,7 +10,7 @@ enable wgpu_binding_array;
 
 __FX_TPL_0__
 
-const SC_RT_TEX_TABLE_SIZE: u32 = 1024u;
+const SC_RT_TEX_TABLE_SIZE: u32 = 4096u;
 const SC_RT_MAT_ALPHA_MASKED: u32 = 1u << 1u;
 const SC_RT_MAT_FLIP_Y_BASE: u32 = 1u << 4u;
 const SC_RT_MAT_HAS_ALPHA_TEX: u32 = 1u << 6u;
@@ -39,7 +39,7 @@ struct ScRtTriangle {
 @group(0) @binding(1) var scene_tlas: acceleration_structure;
 @group(0) @binding(2) var<storage, read> rt_instances: array<ScRtInstance>;
 @group(0) @binding(3) var<storage, read> rt_triangles: array<ScRtTriangle>;
-@group(0) @binding(4) var t_rt_textures: binding_array<texture_2d<f32>, 1024>;
+@group(0) @binding(4) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
 @group(0) @binding(5) var s_lin: sampler;
 @group(0) @binding(6) var<storage, read> s_cards: array<GpuCardData>;
 @group(0) @binding(7) var<storage, read> s_card_pages: array<GpuCardPageData>;
@@ -50,6 +50,39 @@ struct ScRtTriangle {
 @group(0) @binding(12) var t_sc_depth: texture_2d<f32>;
 @group(0) @binding(13) var t_sc_normal: texture_2d<f32>;
 @group(0) @binding(14) var<storage, read_write> s_shadow_mask_tiles: array<u32>;
+@group(0) @binding(15) var s_rt_rep: sampler;
+
+fn sc_rt_mirror_coord(c: f32) -> f32 {
+  return 1.0 - abs(fract(c * 0.5) * 2.0 - 1.0);
+}
+
+fn sc_rt_sample_tex(slot: u32, uv: vec2<f32>, mf: u32) -> vec4<f32> {
+  let addr_u = (mf >> 16u) & 3u;
+  let addr_v = (mf >> 18u) & 3u;
+  if (addr_u == 0u && addr_v == 0u) {
+    return textureSampleLevel(t_rt_textures[slot], s_rt_rep, uv, 0.0);
+  }
+  if (addr_u != 0u && addr_v != 0u) {
+    let su = select(uv.x, sc_rt_mirror_coord(uv.x), addr_u == 2u);
+    let sv = select(uv.y, sc_rt_mirror_coord(uv.y), addr_v == 2u);
+    return textureSampleLevel(t_rt_textures[slot], s_lin, vec2<f32>(su, sv), 0.0);
+  }
+  let dims = vec2<f32>(max(textureDimensions(t_rt_textures[slot], 0), vec2<u32>(1u)));
+  let half_px = min(vec2<f32>(0.5) / dims, vec2<f32>(0.499));
+  var su = uv.x;
+  var sv = uv.y;
+  if (addr_u == 1u) {
+    su = clamp(su, half_px.x, 1.0 - half_px.x);
+  } else if (addr_u == 2u) {
+    su = clamp(sc_rt_mirror_coord(su), half_px.x, 1.0 - half_px.x);
+  }
+  if (addr_v == 1u) {
+    sv = clamp(sv, half_px.y, 1.0 - half_px.y);
+  } else if (addr_v == 2u) {
+    sv = clamp(sc_rt_mirror_coord(sv), half_px.y, 1.0 - half_px.y);
+  }
+  return textureSampleLevel(t_rt_textures[slot], s_rt_rep, vec2<f32>(su, sv), 0.0);
+}
 
 fn sc_rt_eval_alpha(inst_idx: u32, prim_idx: u32, bary: vec2<f32>, tri_len: u32) -> bool {
   if (inst_idx >= arrayLength(&rt_instances)) {
@@ -77,13 +110,13 @@ fn sc_rt_eval_alpha(inst_idx: u32, prim_idx: u32, bary: vec2<f32>, tri_len: u32)
   let base_slot = inst.tex_slots.x & 0xffffu;
   if (base_slot < SC_RT_TEX_TABLE_SIZE) {
     let uv_b = select(m_uv, vec2<f32>(m_uv.x, 1.0 - m_uv.y), (mf & SC_RT_MAT_FLIP_Y_BASE) != 0u);
-    alpha *= textureSampleLevel(t_rt_textures[base_slot], s_lin, uv_b, 0.0).a;
+    alpha *= sc_rt_sample_tex(base_slot, uv_b, mf).a;
   }
   if ((mf & SC_RT_MAT_HAS_ALPHA_TEX) != 0u) {
     let a_slot = inst.tex_slots.z & 0xffffu;
     if (a_slot < SC_RT_TEX_TABLE_SIZE) {
       let uv_a = select(m_uv, vec2<f32>(m_uv.x, 1.0 - m_uv.y), ((mf >> 12u) & 1u) != 0u);
-      let raw_a = textureSampleLevel(t_rt_textures[a_slot], s_lin, uv_a, 0.0);
+      let raw_a = sc_rt_sample_tex(a_slot, uv_a, mf);
       let ch = inst.geom.w & 3u;
       alpha *= select(select(raw_a.r, raw_a.g, ch == 1u), select(raw_a.b, raw_a.a, ch == 3u), ch >= 2u);
     }
@@ -93,8 +126,8 @@ fn sc_rt_eval_alpha(inst_idx: u32, prim_idx: u32, bary: vec2<f32>, tri_len: u32)
 
 fn sc_trace_shadow(origin: vec3<f32>, dir: vec3<f32>, tmin: f32, tmax: f32) -> f32 {
   var rq: ray_query;
-  // RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04u), opaque + masked mask (0x03u), skipping transparent (0x04u).
-  rayQueryInitialize(&rq, scene_tlas, RayDesc(0x04u, 0x03u, tmin, tmax, origin, dir));
+  // RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04u), UE RAY_TRACING_MASK_OPAQUE_SHADOW (0x08u).
+  rayQueryInitialize(&rq, scene_tlas, RayDesc(0x04u, 0x08u, tmin, tmax, origin, dir));
   let tri_len = arrayLength(&rt_triangles);
   var steps = 0u;
   while (rayQueryProceed(&rq)) {
@@ -144,13 +177,21 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let raw_n = textureLoad(t_sc_normal, phys_coord, 0).rg;
   let wn = sc_decode_card_normal_world(card, raw_n);
   let wp = sc_reconstruct_world_pos(card, page, texel_in_page, d);
-  let ev = sc_eval_light_irradiance(light, wp, wn, u_sc_dir.pre_view_translation.xyz);
+  let ev = sc_eval_light_irradiance(
+    light,
+    tr.light_idx,
+    wp,
+    wn,
+    u_sc_dir.pre_view_translation.xyz,
+    u_sc_dir.solar_meta.x,
+    u_sc_dir.solar_transmittance.rgb,
+  );
 
   var vis = 0.0;
   if (ev.ray_dist > 0.01) {
     let texel_m = max(card.mc_extent_texel.w, 0.01);
     let base_bias = max(u_sc_dir.tuning.y, texel_m * 0.35);
-    let ndl = clamp(dot(wn, ev.ray_dir), 0.0, 1.0);
+    let ndl = saturate(dot(wn, ev.ray_dir));
     // UE 5.8.1 slope-scaled normal bias: b + 2*b*saturate(1 - dot(N, L))
     let n_bias = base_bias + 2.0 * base_bias * (1.0 - ndl);
     let origin = wp + wn * n_bias + ev.ray_dir * (base_bias * 0.5);

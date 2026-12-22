@@ -1,4 +1,6 @@
-import { type FaceSelector, type Model, model, SurfaceQuery, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { buildBody, centerOf } from './body.ts';
 import { LANDMARK, part } from './reference.ts';
 
@@ -106,9 +108,9 @@ const PUFF = { bottom: 0.455, top: 0.585, resolution: [5, 5, 3] as const, out: 0
  */
 function dressTop(m: Model, style: GarmentStyle): void {
   const trunk = REGION.trunk().and(box([-1, lm('waist') - 0.04, -1], [1, 1, 1])).minus(REGION.collar());
-  for (const side of ['l', 'r'] as const) m.assign(sel.tag(`arm-${side}`), `sleeve-${side}`);
+  for (const side of ['l', 'r'] as const) m.attributes(sel.tag(`arm-${side}`), { material: `sleeve-${side}` });
   m.layer(trunk.or(sel.tag('arm-l')).or(sel.tag('arm-r')), { offset: 0.006, conform: true, label: 'top', tag: 'top' });
-  m.assign(sel.tag('arm-l').or(sel.tag('arm-r')), 'skin');
+  m.attributes(sel.tag('arm-l').or(sel.tag('arm-r')), { material: 'skin' });
   // The armpits are concave tighter than the offset, where the conforming sheet collapses:
   // faired there only (smoothing lifts a valley off the body; on the convex arms it would sink in).
   const armpit = box([0.07, 0.46, -0.03], [0.115, 0.55, 0.03]).or(box([-0.115, 0.46, -0.03], [-0.07, 0.55, 0.03]));
@@ -116,31 +118,31 @@ function dressTop(m: Model, style: GarmentStyle): void {
   for (const side of ['l', 'r'] as const) {
     const s = side === 'l' ? 1 : -1;
     const tag = `sleeve-${side}`;
-    m.tag(sel.createdBy('top').and(sel.material(tag)), tag);
+    m.attributes(sel.createdBy('top').and(sel.material(tag)), { tag: tag });
     // Puff: the upper sleeve band turned upright about the arm's midpoint, deformed by a
     // lattice in that frame whose only moved control points are the outer layer's middle
     // rows (so the armpit side and both ends, the gathers, keep their place), and turned
     // back. Depth stays (the side view already matches).
     const band = `puff-${side}`;
-    m.tag(sel.tag(tag).and(box([-1, PUFF.bottom, -1], [1, PUFF.top, 1])), band);
+    m.attributes(sel.tag(tag).and(box([-1, PUFF.bottom, -1], [1, PUFF.top, 1])), { tag: band });
     const shoulder = centerOf(m, sel.tag(band).and(box([-1, PUFF.top - 0.015, -1], [1, 1, 1])));
     const elbow = centerOf(m, sel.tag(band).and(box([-1, -1, -1], [1, PUFF.bottom + 0.015, 1])));
     const mid: Tuple3 = [(shoulder[0] + elbow[0]) / 2, (shoulder[1] + elbow[1]) / 2, (shoulder[2] + elbow[2]) / 2];
     const upright = 90 - (Math.atan2(shoulder[1] - elbow[1], shoulder[0] - elbow[0]) * 180) / Math.PI;
     const puff = sel.tag(band);
-    m.rotate(puff, 'z', upright, mid);
+    m.transform(puff, rotateMatrix('z', upright, mid), { pivot: mid });
     const [nx, ny, nz] = PUFF.resolution;
     const outer = s > 0 ? nx - 1 : 0;
     const offsets = [];
     for (let j = 1; j < ny - 1; j++) for (let k = 0; k < nz; k++) offsets.push({ index: [outer, j, k] as const, offset: [s * PUFF.out * (k === 0 || k === nz - 1 ? PUFF.round : 1), 0, 0] as Tuple3 });
     m.lattice(puff, { resolution: PUFF.resolution, offsets });
-    m.rotate(puff, 'z', -upright, mid);
+    m.transform(puff, rotateMatrix('z', -upright, mid), { pivot: mid });
     // Gather lines at the armhole and above the elbow.
-    m.markSharp(puff.boundary());
+    m.attributes(puff.boundary(), { sharp: true });
   }
-  m.tag(sel.createdBy('top').minus(sel.tag('sleeve-l')).minus(sel.tag('sleeve-r')), 'bodice');
-  m.markSeam(sel.tag('bodice').boundary().and(sel.tag('sleeve-l').or(sel.tag('sleeve-r')).toEdges('touching')));
-  m.assign(sel.createdBy('top'), 'navy');
+  m.attributes(sel.createdBy('top').minus(sel.tag('sleeve-l')).minus(sel.tag('sleeve-r')), { tag: 'bodice' });
+  m.attributes(sel.tag('bodice').boundary().and(sel.tag('sleeve-l').or(sel.tag('sleeve-r')).toEdges('touching')), { seam: true });
+  m.attributes(sel.createdBy('top'), { material: 'navy' });
   walled(m, style, (t, taper) => t.shell(sel.createdBy('top'), { thickness: 0.003, direction: 'in', clamp: true, label: 'top-wall', ...taper }));
 }
 
@@ -150,9 +152,10 @@ function dressTop(m: Model, style: GarmentStyle): void {
  */
 function section(m: Model, faces: FaceSelector, origin: Tuple3, axis: Tuple3, u: Tuple3, v: Tuple3, lo: number, hi: number): [number, number][] {
   const dot = (p: readonly number[], q: readonly number[]) => (p[0] as number) * (q[0] as number) + (p[1] as number) * (q[1] as number) + (p[2] as number) * (q[2] as number);
+  const mesh = m.readSnapshot();
   const out: [number, number][] = [];
-  for (const id of new Set(faces.evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f)))) {
-    const p = m.editMesh.position(id);
+  for (const id of new Set(faces.evaluate(mesh).flatMap((f) => mesh.faceVertices(f)))) {
+    const p = mesh.position(id);
     const d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
     const t = dot(d, axis);
     if (t >= lo && t <= hi) out.push([dot(d, u), dot(d, v)]);
@@ -308,7 +311,7 @@ function bandMesh(m: Model, rings: readonly { readonly inner: readonly Tuple3[];
   for (const [p, q, r] of tris) strip.polygon({ points: volume > 0 ? [p, q, r] : [p, r, q], label, material });
   strip.weld({ distance: 1e-6 });
   m.append(strip, { tag });
-  m.tag(sel.createdBy(label), TRIM_BAND);
+  m.attributes(sel.createdBy(label), { tag: TRIM_BAND });
 }
 
 /**
@@ -327,7 +330,8 @@ function facetCollar(m: Model): void {
   const ref = model();
   ref.append(m.snapshot());
   ref.layer(REGION.collar(), { offset: C.offset, conform: true, label: 'collar-ref', tag: 'collar-ref', material: 'white' });
-  const q = SurfaceQuery.of(ref.editMesh, sel.createdBy('collar-ref').evaluate(ref.editMesh));
+  const refMesh = ref.readSnapshot();
+  const q = SurfaceQuery.of(refMesh, sel.createdBy('collar-ref').evaluate(refMesh));
   if (!q.ok) throw q.error;
   const nb = m.bounds(sel.createdBy('neck'));
   if (!nb.ok) throw nb.error;
@@ -414,7 +418,8 @@ function cuff(m: Model, side: 'l' | 'r', style: GarmentStyle): void {
   const lower = centerOf(m, fore.and(box([-1, -1, -1], [1, mid, 1])));
   const len = Math.hypot(lower[0] - upper[0], lower[1] - upper[1], lower[2] - upper[2]);
   const w: Tuple3 = [(lower[0] - upper[0]) / len, (lower[1] - upper[1]) / len, (lower[2] - upper[2]) / len];
-  const pts = [...new Set(sleeve.evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f)))].map((v) => m.editMesh.position(v));
+  const sleeveMesh = m.readSnapshot();
+  const pts = [...new Set(sleeve.evaluate(sleeveMesh).flatMap((f) => sleeveMesh.faceVertices(f)))].map((v) => sleeveMesh.position(v));
   const along = (p: readonly number[]) => ((p[0] as number) - lower[0]) * w[0] + ((p[1] as number) - lower[1]) * w[1] + ((p[2] as number) - lower[2]) * w[2];
   const end = Math.max(...pts.map(along));
   const c: Tuple3 = [lower[0] + w[0] * (end - CUFF_LENGTH), lower[1] + w[1] * (end - CUFF_LENGTH), lower[2] + w[2] * (end - CUFF_LENGTH)];
@@ -536,7 +541,7 @@ export function cutSkirtGores(m: Model): void {
   for (let k = 0; k < SKIRT_GORES; k++) {
     // A wedge narrower than a half turn: past the gore's first seam and short of its second.
     const wedge = sel.side(o, ahead(k * step, 1), { by: 'centroid' }).and(sel.side(o, ahead((k + 1) * step, -1), { by: 'centroid' }));
-    m.tag(skirtFaces.and(wedge), `skirt-gore-${k}`);
+    m.attributes(skirtFaces.and(wedge), { tag: `skirt-gore-${k}` });
   }
 }
 

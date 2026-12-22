@@ -26,14 +26,21 @@ fn cs_main() {
   let budget = i32(u_rc.params1.y);
   let max_trace = i32(u_rc.params1.z);
   let bucket0 = max(atomicLoad(&rc_ctrl[16]), 0);
-  // UE 5.8.1: Bucket 0 (brand-new probes) always traces up to maxTracePerFrame;
-  // when Bucket 0 exceeds steady budget, downsample new probes to 8x8 for stutter-free cold start.
-  let b0_downsample = select(0, 1, bucket0 > budget);
+  let bucket1 = max(atomicLoad(&rc_ctrl[17]), 0);
+  // UE 5.8.1: Bucket 0 (brand-new probes) and Bucket 1 (global-lighting-invalidated stale_epoch
+  // probes) burst up to maxTracePerFrame with 8x8 downsample for stutter-free cold start & day-night flush.
+  let b0_downsample = select(0, 1, bucket0 + bucket1 > budget);
   atomicStore(&rc_ctrl[5], b0_downsample);
 
   if (bucket0 >= budget) {
     atomicStore(&rc_ctrl[3], 0);
     atomicStore(&rc_ctrl[4], min(bucket0, max_trace));
+    return;
+  }
+
+  if (bucket1 > 0 && bucket0 + bucket1 >= budget) {
+    atomicStore(&rc_ctrl[3], 1);
+    atomicStore(&rc_ctrl[4], min(bucket1, max(max_trace - bucket0, 0)));
     return;
   }
 

@@ -27,7 +27,8 @@ fn tsrAaQuantize(v: vec2<f32>) -> vec2<f32> {
 // ShouldSpatialAntiAlias (ShadingAnalysis.ush:204-211) in the first decision.a bit; other pixels stay zero. The
 // reconstruct stage weights the offset (UpdateHistory.usf:1093-1105).
 fn tsrSpatial(pixel: vec2<i32>) -> vec4<f32> {
-  if (!tsrDecisionSpatial(textureLoad(tsrDecision, pixel, 0).a)) { return vec4<f32>(0.0); }
+  let iterations = tsrDecodeSpatialAaIterations(params);
+  if (iterations <= 0 || !tsrDecisionSpatial(textureLoad(tsrDecision, pixel, 0).a)) { return vec4<f32>(0.0); }
   let c = tsrAaLuma(pixel);
   let n = tsrAaLuma(pixel + vec2<i32>(0, -1));
   let s = tsrAaLuma(pixel + vec2<i32>(0, 1));
@@ -56,11 +57,12 @@ fn tsrSpatial(pixel: vec2<i32>) -> vec4<f32> {
     side = vec2<i32>(select(1, -1, diffW > diffE), 0);
     edgeLuma = select(e, w, diffW > diffE);
   }
+  let quantizedNoise = round(noise * 255.0) / 255.0;
   let lumaDelta = abs(edgeLuma - c) * 0.5;
-  if (lumaDelta <= TSR_AA_MIN_LUMINANCE) { return vec4<f32>(0.0, 0.0, noise, 0.0); }
+  if (lumaDelta <= TSR_AA_MIN_LUMINANCE) { return vec4<f32>(0.0, 0.0, quantizedNoise, 0.0); }
   let browseDelta = saturate(lumaDelta / TSR_AA_MIN_LUMINANCE);
-  // BrowseNeighborhoodBilinearOptimized: walk both ways along the edge until the bilinear luma
-  // leaves the band between the pixel and its edge neighbour (usf:99-153).
+  // BrowseNeighborhoodBilinearOptimized: walk 3 or 8 steps along the edge until bilinear luma
+  // leaves the band between the pixel and its edge neighbor.
   let merged = 0.5 * (edgeLuma + c);
   let minLuma = merged - 0.25 * abs(edgeLuma - c);
   let maxLuma = merged + 0.25 * abs(edgeLuma - c);
@@ -69,9 +71,9 @@ fn tsrSpatial(pixel: vec2<i32>) -> vec4<f32> {
   var stopMaxP = false;
   var stopMinN = false;
   var stopMaxN = false;
-  var lengthP = TSR_AA_ITERATIONS;
-  var lengthN = TSR_AA_ITERATIONS;
-  for (var i = 1; i <= TSR_AA_ITERATIONS; i++) {
+  var lengthP = iterations;
+  var lengthN = iterations;
+  for (var i = 1; i <= iterations; i++) {
     let sampleP = tsrAaBilinear(pixel + direction * i, side);
     let sampleN = tsrAaBilinear(pixel - direction * i, side);
     let byMinP = sampleP < minLuma && !stopMaxP;
@@ -104,5 +106,5 @@ fn tsrSpatial(pixel: vec2<i32>) -> vec4<f32> {
     distance = 0.5 - (f32(lengthP) + 0.5) * inverseLength;
   }
   let offset = tsrAaEncode(tsrAaQuantize(vec2<f32>(side) * (browseDelta * distance)));
-  return vec4<f32>(offset, round(noise * 255.0) / 255.0, 0.0);
+  return vec4<f32>(offset, quantizedNoise, 0.0);
 }

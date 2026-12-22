@@ -389,7 +389,7 @@ describe('Waves A-D Residual Gaps (GAP-1, GAP-2a/b, GAP-4a, GAP-5) Dawn GPU & Un
     expect(WGSL_KERNEL_UNIFORM_PBR).toContain('let spec_f90 = mix(dielectric_f90, 1.0, metallic);');
     const deferredWgsl = buildKernelDeferredLightingWgsl();
     expect(deferredWgsl).toContain(
-      'dielectric_f90 = clamp(f0_dielectric.g * 50.0, 0.0, 1.0);\n    spec_f90 = mix(dielectric_f90, 1.0, metallic);',
+      'dielectric_f90 = saturate(f0_dielectric.g * 50.0);\n    spec_f90 = mix(dielectric_f90, 1.0, metallic);',
     );
     expect(deferredWgsl).toContain(
       'dielectric_f90 = refl.dielectricSpecular.a;\n    spec_f90 = mix(dielectric_f90, 1.0, metallic);',

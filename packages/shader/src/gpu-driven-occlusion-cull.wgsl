@@ -123,8 +123,8 @@ fn hzb_box_visible(
   }
   let dims = vec2<f32>(f32(u_cull.hzb_dims.x), f32(u_cull.hzb_dims.y));
   let pad = 1.0 / max(dims, vec2<f32>(1.0));
-  let cmin = clamp(min_uv - pad, vec2<f32>(0.0), vec2<f32>(1.0));
-  let cmax = clamp(max_uv + pad, vec2<f32>(0.0), vec2<f32>(1.0));
+  let cmin = saturate(min_uv - pad);
+  let cmax = saturate(max_uv + pad);
   let span_px = max((cmax.x - cmin.x) * dims.x, (cmax.y - cmin.y) * dims.y);
   let max_mip = max(0, i32(u_cull.hzb_dims.z) - 1);
   var mip = clamp(i32(floor(log2(max(span_px, 1.0)))), 0, max_mip);

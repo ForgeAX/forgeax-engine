@@ -464,8 +464,8 @@ function invalidParams(params: BakeJobParams, inputs: number): ModelingError | u
     }
     if (
       !['off', 'sample', 'all'].includes(analytic.verify) ||
-      !/^uv[0-7]$/.test(analytic.domain) ||
-      !/^uv[0-7]$/.test(analytic.detailDomain) ||
+      !/^(uv[0-7]|domain)$/.test(analytic.domain) ||
+      !/^(uv[0-7]|domain)$/.test(analytic.detailDomain) ||
       !Array.isArray(analytic.patches) ||
       analytic.patches.some(
         (p) =>

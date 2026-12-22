@@ -74,7 +74,7 @@ beforeAll(async () => {
     m.checkpoint('box');
     m.inset(sel.facing('+z'), { thickness: 0.12, region: 'merged', label: 'panel' });
     m.extrude(sel.createdBy('panel', 'inner'), { distance: -0.1, region: 'merged', label: 'recess' });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     m.uv.project({ mode: 'box', scale: 1 });
     return m.finish({ key: 'crate' });
   },

@@ -8,7 +8,7 @@ fn cloud_height_fog_opacity(origin: vec3f, dir: vec3f, dist: f32) -> f32 {
   if cloud.fog_height_opacity.y < 0.0 {
     let near_m = cloud.fog_height_opacity.x;
     let far_m = cloud.fog_color_density.w;
-    return max_op * clamp((dist - near_m) / max(far_m - near_m, 0.0001), 0.0, 1.0);
+    return max_op * saturate((dist - near_m) / max(far_m - near_m, 0.0001));
   }
   if cloud.fog_color_density.w < 0.0 {
     let k = -cloud.fog_color_density.w * dist;
@@ -49,20 +49,40 @@ fn cloud_apply_fog_and_aerial(
     distant_sky = textureLoad(atmo_distant, vec2i(0), 0).rgb * sun_lum;
   }
   if has_atmo {
-    let p_cam = atmosphere_position(atmo, ray.origin);
-    let p_cloud = atmosphere_position(atmo, ray.origin + ray.direction * rep_depth_meters);
+    // Match `atmosphere_observer` (UE 5.9 `PLANET_RADIUS_OFFSET = 0.001 km`): a mirrored
+    // planar-reflection camera below y = 0 sits slightly inside the planet sphere, where raw
+    // `atmosphere_position` would trip `cloud_atmo_planet_visibility` and zero `slab_t`.
+    let safe_r = atmo.originRadius.w + 0.001;
+    let raw_cam = atmosphere_position(atmo, ray.origin);
+    let cam_r = length(raw_cam);
+    let p_cam = select(
+      vec3f(0.0, safe_r, 0.0),
+      raw_cam / max(cam_r, 0.0001) * max(cam_r, safe_r),
+      cam_r > 0.0001,
+    );
+    let clamped_origin = vec3f(ray.origin.x, max(ray.origin.y, 0.0), ray.origin.z);
+    let raw_cloud = atmosphere_position(atmo, clamped_origin + ray.direction * rep_depth_meters);
+    let cloud_r = length(raw_cloud);
+    let p_cloud = select(
+      vec3f(0.0, safe_r, 0.0),
+      raw_cloud / max(cloud_r, 0.0001) * max(cloud_r, safe_r),
+      cloud_r > 0.0001,
+    );
     let looking_up = ray.direction.y >= 0.0;
     let up_dir = select(-ray.direction, ray.direction, looking_up);
     let p_lo = select(p_cloud, p_cam, looking_up);
     let p_hi = select(p_cam, p_cloud, looking_up);
     let t_lo = atmosphere_solar_transmittance(atmo, p_lo, up_dir, atmo_trans, s_wrap);
     let t_hi = atmosphere_solar_transmittance(atmo, p_hi, up_dir, atmo_trans, s_wrap);
-    let slab_t = clamp(t_lo / max(t_hi, vec3f(0.0001)), vec3f(0.0), vec3f(1.0));
+    let slab_t = saturate(t_lo / max(t_hi, vec3f(0.0001)));
     let trace_limit = max(cloud.layer.w, 1000.0);
     let horizon_fade = 1.0 - smoothstep(trace_limit * 0.45, trace_limit * 0.98, rep_depth_meters);
     if bg_depth_meters >= CLOUD_UNTRACED_DEPTH_METERS * 0.5 {
-      let slab_luma = clamp(dot(slab_t, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-      out = vec4f(slab_t * out.rgb * horizon_fade, mix(1.0, out.a, slab_luma * horizon_fade));
+      // UE 5.9.0 VolumetricCloud.usf:1537-1538: apply mean scalar aerial transmittance consistently
+      // to both cloud radiance and scalar-alpha sky blending so chromatic Rayleigh extinction on
+      // horizon clouds never strips blue without compensating RGB inscatter.
+      let slab_mean = saturate(dot(slab_t, vec3f(1.0 / 3.0)));
+      out = vec4f(out.rgb * (slab_mean * horizon_fade), mix(1.0, out.a, slab_mean * horizon_fade));
     } else {
       let aerial_rgb = slab_t * out.rgb + (1.0 - out.a) * (vec3f(1.0) - slab_t) * distant_sky;
       out = vec4f(aerial_rgb * horizon_fade, mix(1.0, out.a, horizon_fade));
@@ -73,11 +93,8 @@ fn cloud_apply_fog_and_aerial(
     if fog_op > 0.0 {
       var fog_source = cloud.fog_color_density.xyz;
       if has_atmo {
-        let ground = vec3f(0.0, cloud.atmosphere_origin_radius.w + 0.001, 0.0);
-        let solar = atmosphere_solar_transmittance(
-          atmo, ground, normalize(cloud.sun_direction.xyz), atmo_trans, s_wrap,
-        );
-        fog_source += distant_sky + sun_rgb * solar / (4.0 * 3.14159265359);
+        // Match UE 5.9.0 HeightFogCommon.ush:191-196 (`GetViewDistanceSkyLightColor()`).
+        fog_source += distant_sky;
       }
       let fog_t = 1.0 - fog_op;
       out = vec4f(fog_t * out.rgb + (1.0 - out.a) * (fog_source * fog_op), out.a);

@@ -31,7 +31,13 @@ describe('Instances Scene asset authority', () => {
     const registry = testAssets(world);
     const root = instantiate(registry, world, registry.create(source).unwrap()).unwrap();
     const saved = rootsToSceneAsset(registry, world, [root]).unwrap();
-    expect(saved.entities.forest?.components.Instances).toEqual({ transforms: MATRICES });
+    expect(saved.entities.forest?.components.Instances).toEqual({
+      transforms: MATRICES,
+      colors: [],
+      numCustomDataFloats: 0,
+      customData: [],
+      randomSeed: 0,
+    });
 
     const serialized = serializeSceneAssetToPack(saved, world.components.entries(), GUID).unwrap();
     // Exercise the real JSON transport boundary as well as native scene compilation.

@@ -371,6 +371,7 @@ function resolveInvocation(client: ToolClient, tokens: readonly string[]) {
 
 /** Positional aliases published by the CLI; named inputs still use each command schema. */
 const positionalNames = new Map<string, readonly string[]>([
+  ['api', ['query']],
   ['asset guid', ['packageId', 'key']],
   ['asset import', ['path']],
   ['asset inspect', ['subject']],

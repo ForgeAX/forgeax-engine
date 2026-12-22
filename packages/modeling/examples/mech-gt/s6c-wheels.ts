@@ -1,4 +1,5 @@
 import type { Result } from '@forgeax/engine-types';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { type Model, type ModelingError, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
 import { by, type DetailPart, detailSession, finishDetail, ranged, ring, roundedRect } from './s6c-kit.ts';
 
@@ -15,7 +16,7 @@ function aimAbout(m: Model, label: string, target: number): void {
   const cx = (b.value.min[0] + b.value.max[0]) / 2;
   const cz = (b.value.min[2] + b.value.max[2]) / 2;
   const phi = (Math.atan2(cz, cx) * 180) / Math.PI;
-  m.rotate(by(label), 'y', phi - target);
+  m.transform(by(label), rotateMatrix('y', phi - target));
 }
 
 export interface WheelOptions {
@@ -76,12 +77,12 @@ export function forgedWheel(o: WheelOptions): Result<DetailPart, ModelingError> 
     return [rr * Math.cos(t), rr * Math.sin(t)];
   });
   m.extrudePolygon({ points: lobes, holes: [ring(0.014, 24)], depth: 0.028, label: piece('nut'), material: 'chrome' });
-  m.rotate(by(`${o.name}-nut`), 'x', -90);
-  m.translate(by(`${o.name}-nut`), [0, face + 0.0005, 0]);
+  m.transform(by(`${o.name}-nut`), rotateMatrix('x', -90));
+  m.transform(by(`${o.name}-nut`), [1, 0, 0, 0, 0, 1, 0, face + 0.0005, 0, 0, 1, 0]);
   m.cylinder({ radiusTop: 0.0125, radiusBottom: 0.0125, height: 0.034, radialSegments: 24, center: [0, face + 0.012, 0], label: piece('axle-cap'), material: 'marker' });
   m.torus({ radius: 0.024, tube: 0.0018, radialSegments: 8, tubularSegments: 36, label: piece('clip'), material: 'steel' });
-  m.translate(by(`${o.name}-clip`), [0, face + 0.0305, 0]);
-  m.rotate(by(`${o.name}-clip`), 'x', 90, [0, face + 0.0305, 0]);
+  m.transform(by(`${o.name}-clip`), [1, 0, 0, 0, 0, 1, 0, face + 0.0305, 0, 0, 1, 0]);
+  m.transform(by(`${o.name}-clip`), rotateMatrix('x', 90, [0, face + 0.0305, 0]), { pivot: [0, face + 0.0305, 0] });
   // Valve stem through the drop-center wall, halfway between two spokes.
   const va = Math.PI / spokes;
   const stem = (rad: number, y: number): Tuple3 => [rad * Math.cos(va), y, rad * Math.sin(va)];
@@ -133,8 +134,8 @@ export function brakeDisc(o: DiscOptions): Result<DetailPart, ModelingError> {
   for (const [k, y] of [y0 + t / 2 - plate, y0 - t / 2].entries()) {
     const label = piece(`plate-${k === 0 ? 'out' : 'in'}`);
     m.extrudePolygon({ points: ring(ro, 96), holes: [ring(ri, 72), ...holes], depth: plate, label, material: 'brake' });
-    m.rotate(by(label), 'x', -90);
-    m.translate(by(label), [0, y, 0]);
+    m.transform(by(label), rotateMatrix('x', -90));
+    m.transform(by(label), [1, 0, 0, 0, 0, 1, 0, y, 0, 0, 1, 0]);
   }
   // Curved vanes, clear of both plates by 0.4 mm.
   const gap = t - 2 * plate - 0.0008;
@@ -154,8 +155,8 @@ export function brakeDisc(o: DiscOptions): Result<DetailPart, ModelingError> {
     });
     const label = piece(`vane-${j}`);
     m.extrudePolygon({ points: [...vane, ...back.reverse()], depth: gap, label, material: 'brake' });
-    m.rotate(by(label), 'x', -90);
-    m.translate(by(label), [0, y0 - gap / 2, 0]);
+    m.transform(by(label), rotateMatrix('x', -90));
+    m.transform(by(label), [1, 0, 0, 0, 0, 1, 0, y0 - gap / 2, 0, 0, 1, 0]);
   }
   // Hat: flange at `hat`, drum down to the ring's inner edge, lip under the outer plate.
   const hr = ri - 0.004;
@@ -217,28 +218,28 @@ export function caliper(o: CaliperOptions): Result<DetailPart, ModelingError> {
   }
   // Blank logo plate along the bridge's outer face.
   m.extrudePolygon({ points: roundedRect(Math.min(0.09, (hi * arc * Math.PI) / 180 - 0.06), 0.016, 0.005, 3), depth: 0.0015, label: piece('logo-plate'), material: 'marker' });
-  m.rotate(by(`${o.name}-logo-plate`), 'y', 90);
-  m.translate(by(`${o.name}-logo-plate`), [hi + 0.0035, y0 + 0.0075, 0]);
+  m.transform(by(`${o.name}-logo-plate`), rotateMatrix('y', 90));
+  m.transform(by(`${o.name}-logo-plate`), [1, 0, 0, hi + 0.0035, 0, 1, 0, y0 + 0.0075, 0, 0, 1, 0]);
   // Bleed nipples and the banjo fitting, radial on the bridge.
   const end = arc / 2 - 7;
   for (const [k, a, rad] of [['bleed-out', end, 0.0035], ['bleed-in', end, 0.0035], ['banjo', -end, 0.006]] as const) {
     const label = piece(k);
     m.cylinder({ radiusTop: rad * 0.8, radiusBottom: rad, height: 0.012, radialSegments: k === 'banjo' ? 6 : 12, center: [0, 0, 0], label, material: k === 'banjo' ? 'steel' : 'chrome' });
-    m.rotate(by(label), 'z', -90);
+    m.transform(by(label), rotateMatrix('z', -90));
     const y = k === 'bleed-out' ? y0 + half + jaw * 0.6 : k === 'bleed-in' ? y0 - half - jaw * 0.6 : y0 - half - jaw * 0.3;
-    m.translate(by(label), [hi + 0.0065, y, 0]);
-    m.rotate(by(label), 'y', -a);
+    m.transform(by(label), [1, 0, 0, hi + 0.0065, 0, 1, 0, y, 0, 0, 1, 0]);
+    m.transform(by(label), rotateMatrix('y', -a));
   }
   // Pad retaining pin over the bridge.
   m.cylinder({ radiusTop: 0.003, radiusBottom: 0.003, height: 2 * (half + jaw) - 0.01, radialSegments: 10, center: [hi + 0.0035, y0, 0], label: piece('pin'), material: 'steel' });
-  m.rotate(by(`${o.name}-pin`), 'y', end * 0.6);
+  m.transform(by(`${o.name}-pin`), rotateMatrix('y', end * 0.6));
   // Body built centered on +X: aim everything at `at`.
   const b = m.bounds(by(body));
   if (!b.ok) return b;
   const phi = (Math.atan2((b.value.min[2] + b.value.max[2]) / 2, (b.value.min[0] + b.value.max[0]) / 2) * 180) / Math.PI;
   // The fittings were placed about +X; turn the body onto them first, then all onto `at`.
-  m.rotate(by(body).or(by(`${o.name}-round`)), 'y', phi);
-  m.rotate(sel.all(), 'y', -at);
+  m.transform(by(body).or(by(`${o.name}-round`)), rotateMatrix('y', phi));
+  m.transform(sel.all(), rotateMatrix('y', -at));
   return finishDetail(o.name, m, pieces, { pistons: pistons * 2, arc, outer: hi });
 }
 
@@ -282,9 +283,9 @@ export function archLiner(o: LinerOptions): Result<DetailPart, ModelingError> {
     const label = piece(`rib-${i}`);
     m.extrudePolygon({ points: roundedRect(0.006, o.width - 0.03, 0.002, 1), depth: 0.012, label, material: 'liner' });
     // Thin along the arc, long along the axis, standing radially out of the shell.
-    m.rotate(by(label), 'y', 90);
-    m.translate(by(label), [o.radius + t + 0.0005, off, 0]);
-    m.rotate(by(label), 'y', -a);
+    m.transform(by(label), rotateMatrix('y', 90));
+    m.transform(by(label), [1, 0, 0, o.radius + t + 0.0005, 0, 1, 0, off, 0, 0, 1, 0]);
+    m.transform(by(label), rotateMatrix('y', -a));
   }
   return finishDetail(o.name, m, pieces, { radius: o.radius, width: o.width, arc });
 }

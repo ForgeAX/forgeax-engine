@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs';
-import { ModelingError } from '@forgeax/engine-modeling';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   getModelingKernelWasm,
   initModelingKernelWasmSync,
   modelingKernelWasmUrl,
 } from '@forgeax/modeling-kernel';
+import { ModelingError } from '../errors';
 
 /**
  * Load the modeling kernel payload into this Node process, once. Sessions created afterwards

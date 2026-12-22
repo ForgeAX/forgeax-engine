@@ -26,7 +26,7 @@ fn waterWaveDeformation(input: WaterDeformationInput, current: vec3<f32>, previo
 fn waterTransitionDeformation(input: WaterDeformationInput, current: vec3<f32>, previous: vec3<f32>, currentNormal: vec3<f32>, previousNormal: vec3<f32>, waveWeight: vec2<f32>) -> WaterDeformationOutput {
   let velocity = waterBodyVelocity(input.bodyRenderIndex, input.positionM.xz, input.vertexFlowMPerSec);
   let previousVelocity = waterBodyVelocity(input.bodyRenderIndex, input.previousPositionM.xz, input.vertexFlowMPerSec);
-  let velocityMask = clamp(vec2<f32>(length(velocity), length(previousVelocity)) / material.waveVelocityMaskThresholdMPerSec, vec2<f32>(0.0), vec2<f32>(1.0));
+  let velocityMask = saturate(vec2<f32>(length(velocity), length(previousVelocity)) / material.waveVelocityMaskThresholdMPerSec);
   return waterWaveDeformation(input, current, previous, currentNormal, previousNormal, waveWeight * (vec2<f32>(1.0) - velocityMask));
 }
 #endif

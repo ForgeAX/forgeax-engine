@@ -58,6 +58,8 @@ pub const SEC_FACE_ROLE: u32 = 25;
 pub const SEC_FACE_FLAGS: u32 = 26;
 pub const SEC_FACE_TAGS: u32 = 27;
 pub const SEC_EDGE_FLAGS: u32 = 28;
+pub const SEC_VERTEX_DOMAIN: u32 = 29;
+pub const SEC_CORNER_DOMAIN: u32 = 30;
 
 /// A face smaller than this fraction of its normal group's largest face borrows (`bevelBorrow`).
 const BEVEL_AREA_RATIO: f64 = 0.2;
@@ -188,6 +190,8 @@ pub struct ExportSidecar {
     pub label_names: Vec<String>,
     pub role_names: Vec<String>,
     pub material_names: Vec<String>,
+    pub vertex_domain: Option<Vec<f32>>,
+    pub corner_domain: Option<Vec<f32>>,
 }
 
 /// Full render mesh export output: GPU buffers, provenance sidecar, and JSON metadata.
@@ -443,6 +447,7 @@ pub fn compact_edit_mesh_with_names(
     prune_names(material_names, &mut materials, &mut out.material_names);
     let tag_remap = remap_used_tag_names(tag_names, &used_tags, &mut out.tag_names);
     out.reserve_tag_words(1usize.max(out.tag_names.len().div_ceil(32)));
+    out.patch_count = mesh.patch_count;
 
     let mut vertex_map = vec![NONE; mesh.vertex_high_water as usize];
     let mut face_map: Vec<u32> = Vec::with_capacity(alive.len());
@@ -997,13 +1002,29 @@ fn validate_mesh_channels(
             None,
         ));
     }
-    let exported: Vec<CornerChannelKind> = CornerChannelKind::ALL
+    let exported: Vec<CornerChannelKind> = CornerChannelKind::RENDER
         .iter()
         .copied()
-        .filter(|&k| mesh.channels[k as usize].is_some())
+        .filter(|&k| {
+            mesh.channels[k as usize].as_ref().is_some_and(|ch| {
+                faces.iter().any(|&f| {
+                    let start = mesh.f_half[f as usize];
+                    let mut h = start;
+                    loop {
+                        if (h as usize) < ch.set.len() && ch.set[h as usize] != 0 {
+                            return true;
+                        }
+                        h = mesh.h_next[h as usize];
+                        if h == start {
+                            return false;
+                        }
+                    }
+                })
+            })
+        })
         .collect();
 
-    for &kind in &exported {
+    if exported.contains(&CornerChannelKind::Uv0) {
         let mut missing_count = 0usize;
         let mut first_face = NONE;
         for &f in faces {
@@ -1011,7 +1032,7 @@ fn validate_mesh_channels(
             let mut h = start;
             let mut has_missing = false;
             loop {
-                if mesh.corner(kind, h).is_none() {
+                if mesh.corner(CornerChannelKind::Uv0, h).is_none() {
                     has_missing = true;
                     break;
                 }
@@ -1028,20 +1049,13 @@ fn validate_mesh_channels(
             }
         }
         if missing_count > 0 {
-            let name = kind.name();
-            let hint = if kind == CornerChannelKind::Uv0 {
-                "topology edits leave new faces without UVs; call m.uv.project({ mode: 'box', scale }) after the last topology edit".to_string()
-            } else {
-                format!("write {name} on every face or remove the channel")
-            };
             return Err(ExportError::new(
                 "model-precondition",
-                format!("every face has {name} values before export"),
+                "every face has uv0 values before export",
                 format!(
-                    "{{\"channel\":{},\"missingFaces\":{missing_count},\"firstFace\":{first_face}}}",
-                    json_escape(name)
+                    "{{\"channel\":\"uv0\",\"missingFaces\":{missing_count},\"firstFace\":{first_face}}}"
                 ),
-                Some(hint),
+                Some("topology edits leave new faces without UVs; call m.uv.project({ mode: 'box', scale }) after the last topology edit".to_string()),
             ));
         }
     }
@@ -1282,7 +1296,7 @@ fn accumulate_group_normals(
 
 struct SplitVertexTable<'a> {
     mesh: &'a EditMesh,
-    channels: Vec<(usize, &'a [f32])>,
+    channels: Vec<(usize, &'a [f32], &'a [u8])>,
     vertex_corner: Vec<i32>,
     render_group: Vec<usize>,
     render_sign: Vec<i8>,
@@ -1298,7 +1312,7 @@ impl<'a> SplitVertexTable<'a> {
                 let ch = mesh.channels[kind as usize]
                     .as_ref()
                     .expect("exported channel validated");
-                (ch.dim, ch.values.as_slice())
+                (ch.dim, ch.values.as_slice(), ch.set.as_slice())
             })
             .collect();
         Self {
@@ -1316,7 +1330,15 @@ impl<'a> SplitVertexTable<'a> {
     fn same_values(&self, a: i32, b: i32) -> bool {
         let au = a as usize;
         let bu = b as usize;
-        for &(dim, values) in &self.channels {
+        for &(dim, values, set) in &self.channels {
+            let sa = set.get(au).copied().unwrap_or(0) != 0;
+            let sb = set.get(bu).copied().unwrap_or(0) != 0;
+            if sa != sb {
+                return false;
+            }
+            if !sa {
+                continue;
+            }
             let ao = au * dim;
             let bo = bu * dim;
             if (0..dim)
@@ -1377,6 +1399,7 @@ fn uv_handedness(uv_values: &[f32], halves: &[i32]) -> i8 {
 
 struct TriangulatedTopology {
     vertex_corner: Vec<i32>,
+    triangle_corner: Vec<i32>,
     indices: Vec<u32>,
     triangle_face: Vec<i32>,
     triangle_edge: Vec<i32>,
@@ -1404,6 +1427,7 @@ fn triangulate_and_split(
         .values;
 
     let mut splitter = SplitVertexTable::new(mesh, exported);
+    let mut triangle_corner: Vec<i32> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut triangle_face: Vec<i32> = Vec::new();
     let mut triangle_edge: Vec<i32> = Vec::new();
@@ -1433,6 +1457,9 @@ fn triangulate_and_split(
                 indices.push(splitter.render_of(h_a, sign, groups));
                 indices.push(splitter.render_of(h_b, sign, groups));
                 indices.push(splitter.render_of(h_c, sign, groups));
+                triangle_corner.push(h_a);
+                triangle_corner.push(h_b);
+                triangle_corner.push(h_c);
                 triangle_edge.push(h_a >> 1);
                 triangle_edge.push(h_b >> 1);
                 triangle_edge.push(h_c >> 1);
@@ -1460,6 +1487,7 @@ fn triangulate_and_split(
                 for (j, &a) in tri.iter().enumerate() {
                     let ha = halves_scratch[a];
                     indices.push(splitter.render_of(ha, sign, groups));
+                    triangle_corner.push(ha);
                     let b = tri[(j + 1) % 3];
                     triangle_edge.push(if (a + 1) % n_halves == b {
                         ha >> 1
@@ -1479,6 +1507,7 @@ fn triangulate_and_split(
 
     Ok(TriangulatedTopology {
         vertex_corner: splitter.vertex_corner,
+        triangle_corner,
         indices,
         triangle_face,
         triangle_edge,
@@ -1549,31 +1578,30 @@ fn assemble_vertex_attributes(
         positions[i3 + 2] = pz as f32;
 
         let root = groups.find(hu);
-        let (mut nx, mut ny, mut nz) = if let Some(&exact) =
-            sources.exact_normal.and_then(|map| map.get(&root))
-        {
-            exact_count += 1;
-            (exact[0], exact[1], exact[2])
-        } else if sources.group_has_normal[root] != 0 {
-            let r3 = root * 3;
-            (
-                sources.group_normal_f64[r3],
-                sources.group_normal_f64[r3 + 1],
-                sources.group_normal_f64[r3 + 2],
-            )
-        } else {
-            let f = mesh.h_face[hu];
-            if f != NONE {
-                let f3 = (f as usize) * 3;
+        let (mut nx, mut ny, mut nz) =
+            if let Some(&exact) = sources.exact_normal.and_then(|map| map.get(&root)) {
+                exact_count += 1;
+                (exact[0], exact[1], exact[2])
+            } else if sources.group_has_normal[root] != 0 {
+                let r3 = root * 3;
                 (
-                    sources.face_normal_f64[f3],
-                    sources.face_normal_f64[f3 + 1],
-                    sources.face_normal_f64[f3 + 2],
+                    sources.group_normal_f64[r3],
+                    sources.group_normal_f64[r3 + 1],
+                    sources.group_normal_f64[r3 + 2],
                 )
             } else {
-                (0.0, 1.0, 0.0)
-            }
-        };
+                let f = mesh.h_face[hu];
+                if f != NONE {
+                    let f3 = (f as usize) * 3;
+                    (
+                        sources.face_normal_f64[f3],
+                        sources.face_normal_f64[f3 + 1],
+                        sources.face_normal_f64[f3 + 2],
+                    )
+                } else {
+                    (0.0, 1.0, 0.0)
+                }
+            };
         let nl = hypot3(nx, ny, nz);
         if nl > 0.0 {
             nx /= nl;
@@ -1596,10 +1624,13 @@ fn assemble_vertex_attributes(
         }
 
         for &kind in exported {
-            let src = &mesh.channels[kind as usize]
+            let ch = mesh.channels[kind as usize]
                 .as_ref()
-                .expect("exported channel validated")
-                .values;
+                .expect("exported channel validated");
+            if hu >= ch.set.len() || ch.set[hu] == 0 {
+                continue;
+            }
+            let src = &ch.values;
             match kind {
                 CornerChannelKind::Color => {
                     let dst = color.as_mut().expect("color allocated");
@@ -1712,6 +1743,7 @@ fn drop_slivers_and_check_inversions(
 
     if sliver_count > 0 {
         let mut kept_indices = Vec::with_capacity((tri_total - sliver_count) * 3);
+        let mut kept_corners = Vec::with_capacity((tri_total - sliver_count) * 3);
         let mut kept_faces = Vec::with_capacity(tri_total - sliver_count);
         let mut kept_edges = Vec::with_capacity((tri_total - sliver_count) * 3);
         for submesh in &mut topo.submeshes {
@@ -1725,6 +1757,9 @@ fn drop_slivers_and_check_inversions(
                 kept_indices.push(topo.indices[t * 3]);
                 kept_indices.push(topo.indices[t * 3 + 1]);
                 kept_indices.push(topo.indices[t * 3 + 2]);
+                kept_corners.push(topo.triangle_corner[t * 3]);
+                kept_corners.push(topo.triangle_corner[t * 3 + 1]);
+                kept_corners.push(topo.triangle_corner[t * 3 + 2]);
                 kept_faces.push(topo.triangle_face[t]);
                 kept_edges.push(topo.triangle_edge[t * 3]);
                 kept_edges.push(topo.triangle_edge[t * 3 + 1]);
@@ -1734,6 +1769,7 @@ fn drop_slivers_and_check_inversions(
             submesh.index_count = (kept_indices.len() as u32) - offset;
         }
         topo.indices = kept_indices;
+        topo.triangle_corner = kept_corners;
         topo.triangle_face = kept_faces;
         topo.triangle_edge = kept_edges;
     }
@@ -1804,6 +1840,9 @@ fn channel_to_attr_kind(kind: CornerChannelKind) -> AttributeKind {
         CornerChannelKind::Uv6 => AttributeKind::Uv6,
         CornerChannelKind::Uv7 => AttributeKind::Uv7,
         CornerChannelKind::Color => AttributeKind::Color,
+        CornerChannelKind::Domain => {
+            unreachable!("internal domain channel is never exported as a render attribute")
+        }
     }
 }
 
@@ -1861,15 +1900,41 @@ fn pack_interleaved_vertices(
     Ok((packed, stride as u32))
 }
 
+fn pack_domain_for_corners(mesh: &EditMesh, corners: &[i32]) -> Vec<f32> {
+    let mut dom = Vec::with_capacity(corners.len() * 3);
+    for &h in corners {
+        if let Some(d) = mesh.corner(CornerChannelKind::Domain, h) {
+            dom.push(d[0]);
+            dom.push(d[1]);
+            dom.push(d[2]);
+        } else {
+            dom.extend_from_slice(&[-1.0, 0.0, 0.0]);
+        }
+    }
+    dom
+}
+
 fn build_sidecar(
     mesh: &EditMesh,
     vertex_corner: Vec<i32>,
+    triangle_corner: &[i32],
     triangle_face: Vec<i32>,
     triangle_edge: Vec<i32>,
 ) -> ExportSidecar {
     let faces = mesh.face_high_water as usize;
     let edges = (mesh.half_high_water >> 1) as usize;
     let tag_words = mesh.tag_words;
+    let has_domain = mesh.channels[CornerChannelKind::Domain as usize]
+        .as_ref()
+        .is_some_and(|ch| ch.set.iter().any(|&s| s != 0));
+    let (vertex_domain, corner_domain) = if has_domain {
+        (
+            Some(pack_domain_for_corners(mesh, &vertex_corner)),
+            Some(pack_domain_for_corners(mesh, triangle_corner)),
+        )
+    } else {
+        (None, None)
+    };
     ExportSidecar {
         vertex_corner,
         triangle_face,
@@ -1885,6 +1950,8 @@ fn build_sidecar(
         label_names: mesh.label_names.clone(),
         role_names: mesh.role_names.clone(),
         material_names: mesh.material_names.clone(),
+        vertex_domain,
+        corner_domain,
     }
 }
 
@@ -1984,8 +2051,14 @@ fn export_mesh_inner(
         normals,
     );
 
-    let domain = options.domain.unwrap_or(CornerChannelKind::Uv1);
+    let domain = options.domain.unwrap_or(CornerChannelKind::Domain);
     let exact_normal = if matches!(normals.shading, NormalShading::Surface) {
+        export_surface_normals::validate_surface_domain_attributes(
+            mesh,
+            &faces,
+            &options.surfaces,
+            domain,
+        )?;
         Some(export_surface_normals::surface_normals(
             mesh,
             &faces,
@@ -2076,7 +2149,7 @@ fn export_mesh_inner(
     };
 
     let exact_normals = exact_normal.as_ref().map(|_| [attrs.exact_count, count]);
-    let normal_domain = if exact_normal.is_some() && domain != CornerChannelKind::Uv1 {
+    let normal_domain = if exact_normal.is_some() && domain.is_render() {
         Some(domain.name())
     } else {
         None
@@ -2095,6 +2168,7 @@ fn export_mesh_inner(
     let sidecar = build_sidecar(
         mesh,
         topo.vertex_corner,
+        &topo.triangle_corner,
         topo.triangle_face,
         topo.triangle_edge,
     );
@@ -2296,6 +2370,12 @@ pub fn encode_export_packet(out: &ExportMeshOutput) -> Vec<u8> {
         out.sidecar.e_flags.len() as u32,
         &out.sidecar.e_flags,
     ));
+    if let Some(dom) = &out.sidecar.vertex_domain {
+        sections.push(PacketSection::from_f32s(SEC_VERTEX_DOMAIN, dom));
+    }
+    if let Some(cdom) = &out.sidecar.corner_domain {
+        sections.push(PacketSection::from_f32s(SEC_CORNER_DOMAIN, cdom));
+    }
 
     let header_bytes = 32usize;
     let dir_bytes = sections.len() * 16;
@@ -2944,7 +3024,9 @@ pub fn parse_export_options_json(
             "interleaved" => opts.interleaved = cur.parse_bool().ok_or_else(bad)?,
             "surface" => {
                 if !cur.eat_null() {
-                    opts.surface = Some(export_surface_normals::parse_surface_contract_json(&mut cur)?);
+                    opts.surface = Some(export_surface_normals::parse_surface_contract_json(
+                        &mut cur,
+                    )?);
                 }
             }
             "surfaces" => {
@@ -2956,14 +3038,16 @@ pub fn parse_export_options_json(
                 if !cur.eat_null() {
                     let dom = cur.parse_string().ok_or_else(bad)?;
                     opts.domain = Some(
-                        export_surface_normals::parse_corner_channel_name(&dom).ok_or_else(|| {
-                            ExportError::new(
-                                "model-invalid-argument",
-                                "domain is a supported corner channel",
-                                format!("{{\"domain\":{}}}", json_escape(&dom)),
-                                None,
-                            )
-                        })?,
+                        export_surface_normals::parse_corner_channel_name(&dom).ok_or_else(
+                            || {
+                                ExportError::new(
+                                    "model-invalid-argument",
+                                    "domain is a supported corner channel",
+                                    format!("{{\"domain\":{}}}", json_escape(&dom)),
+                                    None,
+                                )
+                            },
+                        )?,
                     );
                 }
             }

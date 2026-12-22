@@ -7,8 +7,8 @@ struct RectLtcSample {
 fn ltc_uv(n: vec3<f32>, v: vec3<f32>, roughness: f32) -> vec2<f32> {
   let lut_scale = 63.0 / 64.0;
   let lut_bias = 0.5 / 64.0;
-  let ndotv = clamp(dot(n, v), 0.0, 1.0);
-  return vec2<f32>(clamp(roughness, 0.0, 1.0), sqrt(1.0 - ndotv)) * lut_scale + lut_bias;
+  let ndotv = saturate(dot(n, v));
+  return vec2<f32>(saturate(roughness), sqrt(1.0 - ndotv)) * lut_scale + lut_bias;
 }
 
 fn ltc_clipped_sphere_form_factor(f: vec3<f32>) -> f32 {

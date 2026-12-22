@@ -20,7 +20,6 @@ export type ValidationCode =
   | 'edge-flow'
   | 'mesh-quality'
   | 'patch-layout'
-  | 'shut-line'
   | 'bake'
   | 'surface'
   | 'texel-density'
@@ -50,7 +49,6 @@ export const VALIDATION_CODES = [
   'edge-flow',
   'mesh-quality',
   'patch-layout',
-  'shut-line',
   'bake',
   'surface',
   'texel-density',

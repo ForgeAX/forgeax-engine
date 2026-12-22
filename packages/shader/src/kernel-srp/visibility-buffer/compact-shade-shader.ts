@@ -638,11 +638,10 @@ export function buildVisibilityCompactShadeProgram(
           key,
         )
       : resolveMaterialGroup1Plan(effectiveInput, key);
-  const surface = analyzeSurfaceV1Module(
-    effectiveInput.surfaceModuleWgsl,
-    key.shadingModel,
-    effectiveInput.surfaceSwitches,
-  );
+  const surface = analyzeSurfaceV1Module(effectiveInput.surfaceModuleWgsl, key.shadingModel, {
+    ...effectiveInput.surfaceSwitches,
+    instancePayload: false,
+  });
 
   const hasTriplanar = plan.tierIndex === 1 && ((key.featureBits ?? 0) & 1) !== 0;
   const matUniformWgsl = buildComputeMaterialUniformWgsl(
@@ -765,7 +764,7 @@ fn ${entryPoint}(
   let to_cam_early = u_view.camera_pos_exposure.xyz - in.world_pos;
   let cam_dist_early = length(to_cam_early);
   let v_dir_early = select(vec3<f32>(0.0, 0.0, 1.0), to_cam_early / cam_dist_early, cam_dist_early > 1e-6);
-  let surface_mip_bias = clamp(u_view.surface_mip_bias.x + bitcast<f32>(u_view.view_flags.z), -16.0, 15.99);
+  let surface_mip_bias = bitcast<f32>(u_view.view_flags.z);
   let frame_time_fs = u_view.frame_time_viewport.x;${
     surface.hasModule
       ? '\n  p_vis_duv_dx = duv_arr_dx;\n  p_vis_duv_dy = duv_arr_dy;\n  p_vis_surface_mip_bias = surface_mip_bias;'
@@ -777,7 +776,7 @@ ${materialSamplingWgsl}
   let ior = max(u_mat.physical0.w, 1.0);
   let ior_r = (ior - 1.0) / (ior + 1.0);
   var f0_dielectric = min(vec3<f32>(ior_r * ior_r) * specular_color, vec3<f32>(1.0)) * clamp(specular_intensity, 0.0, 2.0);${iridescenceEval}
-  let spec_f90 = clamp(specular_intensity, 0.0, 1.0);
+  let spec_f90 = saturate(specular_intensity);
   let emissive_raw = (emissive + base * light_map_rgb * light_map_intensity) * u_view.camera_pos_exposure.w;
   let emissive_hdr = select(apply_view_fog(emissive_raw, in.world_pos, false), emissive_raw, skip_inline_fog);
   let px_i = vec2<i32>(pixel);

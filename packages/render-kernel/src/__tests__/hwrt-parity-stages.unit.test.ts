@@ -309,7 +309,6 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
       const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool,
         mode: 'screen-probe',
-        hardwareRayQuery: true,
         reflectionsEnabled: true,
         giIntensity: 1.4,
         reflectionsIntensity: 0.9,
@@ -396,7 +395,7 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
         scale: number,
         count: number,
       ) => {
-        lumenRes.value.setParams({ mode, hardwareRayQuery: true });
+        lumenRes.value.setParams({ mode });
         tsrRes.value.setRenderScale(scale);
         let lastPixels = new Uint8Array(0);
         for (let f = 0; f < count; f++) {
@@ -494,9 +493,7 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
     expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('eff_max_rough');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('var m1 = curr_ycc;');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('get_specular_dominant_dir_factor');
-    expect(WGSL_LUMEN_REFL_SPATIAL).toContain(
-      'let disocc = 1.0 - clamp(refl_meta.x * 0.5, 0.0, 1.0);',
-    );
+    expect(WGSL_LUMEN_REFL_SPATIAL).toContain('let disocc = 1.0 - saturate(refl_meta.x * 0.5);');
     expect(WGSL_LUMEN_COMPOSITE_V2).toContain('brdf_multi');
     expect(WGSL_LUMEN_COMPOSITE_V2).not.toContain('eff_max_rough');
   });
@@ -508,7 +505,7 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
     expect(WGSL_LUMEN_SP_PLACE_UNIFORM).toContain('lumen_screen_tile_jitter(frame_u)');
     expect(WGSL_LUMEN_SP_GATHER).toContain('lumen_probe_jitter(wg_tile_coord,');
     expect(WGSL_LUMEN_SP_GATHER).toContain('lumen_clamp_ray_intensity(rad, 10.0)');
-    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('lumen_clamp_ray_intensity(rad, 10.0)');
+    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('lumen_clamp_ray_intensity(rad * pre_exp, 10.0)');
     expect(WGSL_LUMEN_SP_GATHER).not.toContain('lumen_ign(vec2<f32>(oct_px)');
     expect(WGSL_LUMEN_SP_GATHER).toContain('u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0)');
     expect(WGSL_LUMEN_SP_FILTER_OCT).toContain('exp2(-1000.0 * rel_d * rel_d)');

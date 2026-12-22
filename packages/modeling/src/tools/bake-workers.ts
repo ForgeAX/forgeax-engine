@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads';
-import type { BakeExecutor, BakeFailure, BakeRows } from '@forgeax/engine-modeling';
+import type { BakeExecutor, BakeFailure } from '../bake';
+import type { BakeRows } from '../compute/bake-ts';
 import type { BakeWorkerData, BakeWorkerReply } from './bake-worker';
 import { MAX_DEADLINE_MS } from './protocol';
 

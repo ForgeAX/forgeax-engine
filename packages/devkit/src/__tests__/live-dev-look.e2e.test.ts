@@ -269,7 +269,7 @@ it(
     const editedReport = await readReport();
     // Unchanged project inputs keep the running project child and replace only the page.
     expect(ownerProject(pid)).toBe(project);
-    // A game edit is a new project input: the play replaces the project child too.
+    // An ordinary game source edit refreshes the running project child in-place.
     await writeFile(
       resolve(root, 'assets/play/game.ts'),
       GAME.replace('const state = { presses: 0 };', 'const state = { presses: 0, edition: 2 };'),
@@ -281,7 +281,7 @@ it(
       value: { mode: 'session', returned: { presses: 3, edition: 2 } },
     });
     const rebuiltReport = await readReport();
-    expect(ownerProject(pid)).not.toBe(project);
+    expect(ownerProject(pid)).toBe(project);
     // Both plays reused the owner's browser, and the owner still serves live commands.
     expect(ownerBrowsers(pid)).toEqual(browsers);
     process.stderr.write(

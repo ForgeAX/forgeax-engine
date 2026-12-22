@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { EditMesh, encodeSnapshot, mipChain, model, sel, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling';
+import { EditMesh, encodeSnapshot } from '@forgeax/engine-modeling/recipes';
+import { mipChain, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
+import { model, sel } from '@forgeax/engine-modeling';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
@@ -82,7 +84,7 @@ describe.skipIf(!READY)('C-600 turret asset: baked low beside the high (Dawn)', 
     const compare = (slot: string, withHigh: boolean): MeshAsset => {
       const view = model({ budget: { work: 4e9 } });
       view.append(low.snapshot());
-      view.assign(sel.all(), slot);
+      view.attributes(sel.all(), { material: slot });
       if (withHigh) view.append(high.snapshot(), { translate: [...SHIFT] });
       const out = view.toMesh({ normals: LOW_NORMALS });
       if (!out.ok) throw out.error;

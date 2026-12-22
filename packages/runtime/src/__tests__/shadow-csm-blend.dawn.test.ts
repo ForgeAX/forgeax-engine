@@ -72,7 +72,7 @@ fn cs_main() {
     let blendWidth = sp_curr * inputs.cascadeBlend;
     if (blendWidth > 0.0) {
       let dist = sp_curr - inputs.viewZ;
-      let t = clamp(1.0 - dist / blendWidth, 0.0, 1.0);
+      let t = saturate(1.0 - dist / blendWidth);
       let s_next = inputs.shadowPerCascade[layer + 1u];
       blended = mix(s_curr, s_next, t);
     }

@@ -10,15 +10,72 @@ use crate::types::{
     NativeMaterialDesc, NativeMeshDesc, NativeSamplerDesc, NativeShaderProgramDesc,
     NativeSubmeshDesc, NativeTextureDesc, NativeThreadStats,
 };
-use forgeax_render_kernel_core::cull::CullParams;
+use forgeax_render_kernel_core::cull::{CullParams, CULL_FLAG_INCLUDE_SHADOW_ONLY};
 use forgeax_render_kernel_core::handles::HandlePool;
 use forgeax_render_kernel_core::scene::{MaterialMeta, MeshMeta, SubmeshRange};
 use forgeax_render_kernel_core::RenderKernelCore;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
+
+type FrameReply = mpsc::Receiver<Result<NativeFrameReceipt, NativeKernelError>>;
+
+type FrameSender = mpsc::Sender<Result<NativeFrameReceipt, NativeKernelError>>;
+
+/// Only a display reply can be taken before presentation. Pipelined work owns a
+/// distinct admission slot that is always released at the end of the worker job.
+enum FrameCompletion {
+    Synchronous(FrameSender),
+    Display(FrameSender),
+    Delivered,
+    Pipelined,
+}
+
+impl FrameCompletion {
+    // The success path may reach both boundaries. Construct the receipt (including
+    // its command and bitmap copies) only for the first actual receiver.
+    fn reply_once(
+        &mut self,
+        result: impl FnOnce() -> Result<NativeFrameReceipt, NativeKernelError>,
+    ) {
+        if let Self::Display(tx) | Self::Synchronous(tx) = self {
+            let _ = tx.send(result());
+            *self = Self::Delivered;
+        }
+    }
+}
+
+#[test]
+fn delivery_never_replies_twice_or_consumes_a_pipelined_slot() {
+    for kind in [FrameCompletion::Display, FrameCompletion::Synchronous] {
+        let (tx, rx) = mpsc::channel();
+        let mut completion = kind(tx);
+        completion.reply_once(|| Err(NativeKernelError::ChannelClosed));
+        completion.reply_once(|| panic!("second receipt"));
+        assert!(matches!(completion, FrameCompletion::Delivered));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(NativeKernelError::ChannelClosed))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+    let mut pipelined = FrameCompletion::Pipelined;
+    pipelined.reply_once(|| panic!("pipelined submission has no receipt"));
+    assert!(matches!(pipelined, FrameCompletion::Pipelined));
+}
+
+struct FrameSetup {
+    frame_id: u64,
+    width: u32,
+    height: u32,
+    delta_bytes: Option<Vec<u8>>,
+    culls: Vec<NativeCullRequest>,
+}
 
 enum ThreadCmd {
     CreateMesh {
@@ -28,6 +85,10 @@ enum ThreadCmd {
         index_bytes: Option<Vec<u8>>,
         tracked_bytes: u64,
         reply: Option<mpsc::Sender<Result<(), NativeKernelError>>>,
+    },
+    SetMeshExternalVertexBuffer {
+        id: u32,
+        buffer_id: Option<u32>,
     },
     UpdateMeshVertices {
         id: u32,
@@ -197,21 +258,13 @@ enum ThreadCmd {
         req: NativeCullRequest,
         reply: mpsc::Sender<Result<NativeCullSummary, NativeKernelError>>,
     },
-    SubmitFrameSync {
+    /// A pre-begun synchronous frame or a single FIFO packet with its view culls.
+    /// Only the legacy fire-and-forget path has no receipt consumer.
+    SubmitFrame {
+        setup: Option<FrameSetup>,
         input_cmds: Vec<u32>,
         uniform_bytes: Vec<u8>,
-        reply: mpsc::Sender<Result<NativeFrameReceipt, NativeKernelError>>,
-    },
-    /// Non-blocking pipelined frame submission: delta + optional culls + plan + wgpu encode/submit
-    /// all execute on the dedicated OS render thread while the caller moves on to frame N+1.
-    SubmitPipelinedFrameAsync {
-        frame_id: u64,
-        surface_width: u32,
-        surface_height: u32,
-        delta_bytes: Option<Vec<u8>>,
-        culls: Vec<NativeCullRequest>,
-        input_cmds: Vec<u32>,
-        uniform_bytes: Vec<u8>,
+        completion: FrameCompletion,
     },
     ReadbackPoolTexture {
         slot_id: u32,
@@ -408,6 +461,7 @@ struct RenderContext {
     gate: Arc<(Mutex<usize>, Condvar)>,
     handles: Arc<ResourceHandlePools>,
     pass_timing_tracker: crate::pass_timing::NativePassTimingTracker,
+    frame_cull_layer_mask: Option<u32>,
 }
 
 struct SharedTelemetry {
@@ -468,7 +522,9 @@ struct SharedTelemetry {
     timestamp_query: bool,
     timestamp_period_ns: f32,
     max_texture_array_layers: u32,
+    shader_f16: bool,
     ray_query_caps: RayQueryCaps,
+    texture_atomic64: AtomicBool,
     rt_blas_count: AtomicU64,
     rt_compacted_blas_count: AtomicU64,
     rt_tlas_instance_count: AtomicU64,
@@ -490,7 +546,9 @@ impl SharedTelemetry {
         compression_caps: (bool, bool, bool),
         timestamp_period_ns: Option<f32>,
         max_texture_array_layers: u32,
+        shader_f16: bool,
         ray_query_caps: RayQueryCaps,
+        texture_atomic64: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             submitted_frames: AtomicU64::new(0),
@@ -550,7 +608,9 @@ impl SharedTelemetry {
             timestamp_query: timestamp_period_ns.is_some(),
             timestamp_period_ns: timestamp_period_ns.unwrap_or(0.0),
             max_texture_array_layers,
+            shader_f16,
             ray_query_caps,
+            texture_atomic64: AtomicBool::new(texture_atomic64),
             rt_blas_count: AtomicU64::new(0),
             rt_compacted_blas_count: AtomicU64::new(0),
             rt_tlas_instance_count: AtomicU64::new(0),
@@ -581,6 +641,9 @@ fn harvest_buffer_readbacks(executor: &mut WgpuKernelExecutor, tel: &SharedTelem
 /// uniform/buffer updates and scene teardown destroys never stall the host JS thread while
 /// keeping pipelined frame queuing strictly bounded.
 pub struct DedicatedNativeRenderThread {
+    // One outstanding reply per context, owned until the consumer takes it.
+    // The render worker never takes this lock, including while the caller drains it.
+    pending_frame: Mutex<Option<FrameReply>>,
     tx: Arc<mpsc::Sender<WorkerMessage>>,
     context: u64,
     next_context: AtomicU64,
@@ -626,7 +689,9 @@ impl DedicatedNativeRenderThread {
             executor.compression_caps(),
             executor.timestamp_period_ns(),
             executor.max_texture_array_layers(),
+            executor.supports_shader_f16(),
             executor.ray_query_caps(),
+            executor.supports_texture_atomic64(),
         );
         let handles = ResourceHandlePools::new();
         let shader_compiler = executor.shader_compiler();
@@ -639,6 +704,7 @@ impl DedicatedNativeRenderThread {
             gate: Arc::clone(&in_flight_gate),
             handles: Arc::clone(&handles),
             pass_timing_tracker: crate::pass_timing::NativePassTimingTracker::default(),
+            frame_cull_layer_mask: None,
         };
 
         let join = thread::Builder::new()
@@ -654,6 +720,8 @@ impl DedicatedNativeRenderThread {
                                 *core = RenderKernelCore::new();
                                 handles.reset();
                                 pass_timing_tracker.reset();
+                                let atomic64 = executor.supports_texture_atomic64();
+                                tel.texture_atomic64.store(atomic64, Ordering::Relaxed);
                                 tel.device_generation.store(gen, Ordering::Relaxed);
                                 tel.recovery_count
                                     .store(executor.recovery_count(), Ordering::Relaxed);
@@ -675,6 +743,7 @@ impl DedicatedNativeRenderThread {
                                     target.handles.reset();
                                     target.pass_timing_tracker.reset();
                                     target.executor = executor.offscreen();
+                                    target.telemetry.texture_atomic64.store(atomic64, Ordering::Relaxed);
                                     target.telemetry.device_generation.store(gen, Ordering::Relaxed);
                                     target.telemetry.gpu_memory_bytes.store(0, Ordering::Relaxed);
                                     target.telemetry.pool_memory_bytes.store(0, Ordering::Relaxed);
@@ -710,6 +779,7 @@ impl DedicatedNativeRenderThread {
                                 gate,
                                 handles,
                                 pass_timing_tracker: crate::pass_timing::NativePassTimingTracker::default(),
+                                frame_cull_layer_mask: None,
                             });
                             let _ = reply.send(());
                             return false;
@@ -740,7 +810,7 @@ impl DedicatedNativeRenderThread {
                         }
                         WorkerMessage::Shutdown => return true,
                     };
-                    let RenderContext { core, executor, telemetry: tel, gate, handles, pass_timing_tracker } = context;
+                    let RenderContext { core, executor, telemetry: tel, gate, handles, pass_timing_tracker, frame_cull_layer_mask } = context;
                     match cmd {
                         ThreadCmd::CreateMesh {
                             id,
@@ -795,6 +865,13 @@ impl DedicatedNativeRenderThread {
                                 &handles.meshes,
                                 tel,
                             );
+                        }
+                        ThreadCmd::SetMeshExternalVertexBuffer { id, buffer_id } => {
+                            if let Err(err) = executor.set_mesh_external_vertex_buffer(id, buffer_id) {
+                                if let Ok(mut slot) = tel.last_async_error.lock() {
+                                    *slot = Some(err.to_string());
+                                }
+                            }
                         }
                         ThreadCmd::UpdateMeshVertices { id, bytes } => {
                             if let Err(err) = executor.update_mesh_vertices(id, &bytes) {
@@ -1234,12 +1311,18 @@ impl DedicatedNativeRenderThread {
                             surface_height,
                             reply,
                         } => {
+                            *frame_cull_layer_mask = None;
                             let res = core
                                 .begin_frame(frame_id, surface_width, surface_height)
                                 .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")));
                             let _ = reply.send(res);
                         }
                         ThreadCmd::Cull { req, reply } => {
+                            if frame_cull_layer_mask.is_none()
+                                && (req.flags & CULL_FLAG_INCLUDE_SHADOW_ONLY) == 0
+                            {
+                                *frame_cull_layer_mask = Some(req.layer_mask);
+                            }
                             let res = core
                                 .cull(&CullParams {
                                     view_proj: req.view_proj,
@@ -1262,14 +1345,41 @@ impl DedicatedNativeRenderThread {
                                 });
                             let _ = reply.send(res);
                         }
-                        ThreadCmd::SubmitFrameSync {
+                        ThreadCmd::SubmitFrame {
+                            setup,
                             input_cmds,
                             uniform_bytes,
-                            reply,
+                            mut completion,
                         } => {
-                            let frame_id = core.active_frame_id.unwrap_or(0);
+                            let frame_id = setup.as_ref().map_or_else(
+                                || core.active_frame_id.unwrap_or(0),
+                                |frame| frame.frame_id,
+                            );
                             let t_plan = Instant::now();
-                            let plan_res = core.submit_frame(&input_cmds);
+                            let plan_res = (|| {
+                                if let Some(frame) = setup {
+                                    if let Some(delta) = frame.delta_bytes.filter(|d| !d.is_empty()) {
+                                        core.commit_scene_delta(&delta)?;
+                                    }
+                                    core.begin_frame(frame.frame_id, frame.width, frame.height)?;
+                                    *frame_cull_layer_mask = None;
+                                    for req in frame.culls {
+                                        if frame_cull_layer_mask.is_none()
+                                            && (req.flags & CULL_FLAG_INCLUDE_SHADOW_ONLY) == 0
+                                        {
+                                            *frame_cull_layer_mask = Some(req.layer_mask);
+                                        }
+                                        core.cull(&CullParams {
+                                            view_proj: req.view_proj,
+                                            camera_pos: req.camera_pos,
+                                            layer_mask: req.layer_mask,
+                                            flags: req.flags,
+                                            lod_bias: req.lod_bias,
+                                        })?;
+                                    }
+                                }
+                                core.submit_frame(&input_cmds)
+                            })();
                             let plan_ns = t_plan.elapsed().as_nanos() as u64;
                             let res = match plan_res {
                                 Err(e) => Err(NativeKernelError::CoreError(format!("{e:?}"))),
@@ -1281,15 +1391,52 @@ impl DedicatedNativeRenderThread {
                                         &mut core.scene,
                                         &core.draw_instance_rows,
                                     );
-                                    executor.prepare_scene_acceleration(
+                                    let accel = executor.prepare_scene_acceleration(
                                         &core.scene,
                                         &core.resolved_phys_cmds,
+                                        frame_cull_layer_mask.unwrap_or(0xFFFF_FFFF),
                                     );
                                     let sync_gpu_ns = t_exec.elapsed().as_nanos() as u64;
-                                    let exec_res = executor.execute_physical_stream(
+                                    let receipt = |executed_passes, exec_ns: u64| NativeFrameReceipt {
+                                        frame_id,
+                                        scene_revision: core.scene.revision,
+                                        submitted_pass_count: stats.submitted_pass_count,
+                                        merged_pass_count: stats.merged_pass_count,
+                                        submitted_draw_count: stats.submitted_draw_count,
+                                        submitted_scene_draw_count: stats
+                                            .submitted_scene_draw_count,
+                                        submitted_triangle_count: stats
+                                            .submitted_triangle_count,
+                                        submitted_indirect_count: stats
+                                            .submitted_indirect_count,
+                                        pending_pipeline_count: stats
+                                            .pending_pipeline_count,
+                                        first_missing_object_id: stats
+                                            .first_missing_object_id,
+                                        first_missing_submesh: stats.first_missing_submesh,
+                                        pool_texture_count: stats.pool_texture_count,
+                                        pool_allocations: stats.pool_allocations,
+                                        pool_reuses: stats.pool_reuses,
+                                        executed_passes,
+                                        plan_us: plan_ns as f64 / 1_000.0,
+                                        encode_submit_us: exec_ns as f64 / 1_000.0,
+                                        resolved_physical_commands: core
+                                            .resolved_phys_cmds
+                                            .clone(),
+                                        submitted_bitmap: core.submitted_bitmap.clone(),
+                                    };
+                                    let display = matches!(completion, FrameCompletion::Display(_));
+                                    let mut on_submitted = |passes| {
+                                        let elapsed = t_exec.elapsed().as_nanos() as u64;
+                                        completion.reply_once(|| Ok(receipt(passes, elapsed)));
+                                    };
+                                    let exec_res = accel.and_then(|()| executor.execute_scoped_stream(
                                         &core.resolved_phys_cmds,
                                         &uniform_bytes,
-                                    );
+                                        None,
+                                        None,
+                                        display.then_some(&mut on_submitted),
+                                    ));
                                     executor.end_rhi_capture_frame_scope();
                                     let exec_ns = t_exec.elapsed().as_nanos() as u64;
                                     match exec_res {
@@ -1416,238 +1563,25 @@ impl DedicatedNativeRenderThread {
                                                 Ordering::Relaxed,
                                             );
                                             harvest_buffer_readbacks(executor, tel);
-                                            Ok(NativeFrameReceipt {
-                                                frame_id,
-                                                scene_revision: core.scene.revision,
-                                                submitted_pass_count: stats.submitted_pass_count,
-                                                merged_pass_count: stats.merged_pass_count,
-                                                submitted_draw_count: stats.submitted_draw_count,
-                                                submitted_scene_draw_count: stats
-                                                    .submitted_scene_draw_count,
-                                                submitted_triangle_count: stats
-                                                    .submitted_triangle_count,
-                                                submitted_indirect_count: stats
-                                                    .submitted_indirect_count,
-                                                pending_pipeline_count: stats
-                                                    .pending_pipeline_count,
-                                                first_missing_object_id: stats
-                                                    .first_missing_object_id,
-                                                first_missing_submesh: stats.first_missing_submesh,
-                                                pool_texture_count: stats.pool_texture_count,
-                                                pool_allocations: stats.pool_allocations,
-                                                pool_reuses: stats.pool_reuses,
-                                                executed_passes,
-                                                plan_us: plan_ns as f64 / 1_000.0,
-                                                encode_submit_us: exec_ns as f64 / 1_000.0,
-                                                resolved_physical_commands: core
-                                                    .resolved_phys_cmds
-                                                    .clone(),
-                                                submitted_bitmap: core.submitted_bitmap.clone(),
-                                            })
+                                            completion.reply_once(|| Ok(receipt(executed_passes, exec_ns)));
+                                            Ok(())
                                         }
                                     }
                                 }
                             };
-                            let _ = reply.send(res);
-                        }
-                        ThreadCmd::SubmitPipelinedFrameAsync {
-                            frame_id,
-                            surface_width,
-                            surface_height,
-                            delta_bytes,
-                            culls,
-                            input_cmds,
-                            uniform_bytes,
-                        } => {
-                            let t_plan = Instant::now();
-                            let prep = (|| -> Result<
-                                forgeax_render_kernel_core::planner::PlanResultStats,
-                                NativeKernelError,
-                            > {
-                                if let Some(delta) = delta_bytes {
-                                    if !delta.is_empty() {
-                                        core.commit_scene_delta(&delta).map_err(|e| {
-                                            NativeKernelError::CoreError(format!("{e:?}"))
-                                        })?;
-                                    }
-                                }
-                                core.begin_frame(frame_id, surface_width, surface_height)
-                                    .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))?;
-                                for req in &culls {
-                                    core.cull(&CullParams {
-                                        view_proj: req.view_proj,
-                                        camera_pos: req.camera_pos,
-                                        layer_mask: req.layer_mask,
-                                        flags: req.flags,
-                                        lod_bias: req.lod_bias,
-                                    })
-                                    .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))?;
-                                }
-                                core.submit_frame(&input_cmds)
-                                    .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
-                            })();
-                            let plan_ns = t_plan.elapsed().as_nanos() as u64;
-                            match prep {
-                                Err(err) => {
+                            if matches!(completion, FrameCompletion::Pipelined) {
+                                if let Err(err) = res {
                                     if let Ok(mut slot) = tel.last_async_error.lock() {
                                         *slot = Some(err.to_string());
                                     }
                                 }
-                                Ok(stats) => {
-                                    let t_exec = Instant::now();
-                                    executor.begin_rhi_capture_frame_scope();
-                                    executor.set_occlusion_plan(core.occlusion_slots, &core.occlusion_draws);
-                                    let sync_stats = executor.sync_scene_gpu_buffers(
-                                        &mut core.scene,
-                                        &core.draw_instance_rows,
-                                    );
-                                    executor.prepare_scene_acceleration(
-                                        &core.scene,
-                                        &core.resolved_phys_cmds,
-                                    );
-                                    let sync_gpu_ns = t_exec.elapsed().as_nanos() as u64;
-                                    let async_exec_res = executor.execute_physical_stream(
-                                        &core.resolved_phys_cmds,
-                                        &uniform_bytes,
-                                    );
-                                    executor.end_rhi_capture_frame_scope();
-                                    match async_exec_res {
-                                        Err(err) => {
-                                            if let Ok(mut slot) = tel.last_async_error.lock() {
-                                                *slot = Some(err.to_string());
-                                            }
-                                        }
-                                        Ok(_) => {
-                                            let exec_ns = t_exec.elapsed().as_nanos() as u64;
-                                            let br = executor.last_exec_breakdown();
-                                            let rc = executor.gpu_resource_counts();
-                                            tel.completed_frames.fetch_add(1, Ordering::Relaxed);
-                                            tel.last_completed_frame_id
-                                                .store(frame_id, Ordering::Relaxed);
-                                            tel.total_plan_ns.fetch_add(plan_ns, Ordering::Relaxed);
-                                            tel.total_encode_submit_ns
-                                                .fetch_add(exec_ns, Ordering::Relaxed);
-                                            tel.last_plan_ns.store(plan_ns, Ordering::Relaxed);
-                                            tel.last_encode_submit_ns
-                                                .store(exec_ns, Ordering::Relaxed);
-                                            tel.total_sync_gpu_ns
-                                                .fetch_add(sync_gpu_ns, Ordering::Relaxed);
-                                            tel.total_encode_ns
-                                                .fetch_add(br.encode_ns, Ordering::Relaxed);
-                                            tel.total_vello_ui_ns
-                                                .fetch_add(br.vello_ui_ns, Ordering::Relaxed);
-                                            tel.total_acquire_ns
-                                                .fetch_add(br.acquire_ns, Ordering::Relaxed);
-                                            tel.total_hal_encode_ns
-                                                .fetch_add(br.hal_encode_ns, Ordering::Relaxed);
-                                            tel.total_submit_ns
-                                                .fetch_add(br.submit_ns, Ordering::Relaxed);
-                                            tel.total_present_ns
-                                                .fetch_add(br.present_ns, Ordering::Relaxed);
-                                            tel.total_gpu_wait_ns
-                                                .fetch_add(br.gpu_wait_ns, Ordering::Relaxed);
-                                            tel.last_sync_gpu_ns
-                                                .store(sync_gpu_ns, Ordering::Relaxed);
-                                            tel.last_encode_ns
-                                                .store(br.encode_ns, Ordering::Relaxed);
-                                            tel.last_vello_ui_ns
-                                                .store(br.vello_ui_ns, Ordering::Relaxed);
-                                            tel.last_acquire_ns
-                                                .store(br.acquire_ns, Ordering::Relaxed);
-                                            tel.last_hal_encode_ns
-                                                .store(br.hal_encode_ns, Ordering::Relaxed);
-                                            tel.last_submit_ns
-                                                .store(br.submit_ns, Ordering::Relaxed);
-                                            tel.last_present_ns
-                                                .store(br.present_ns, Ordering::Relaxed);
-                                            tel.last_gpu_wait_ns
-                                                .store(br.gpu_wait_ns, Ordering::Relaxed);
-                                            tel.gpu_in_flight_count.store(
-                                                br.gpu_in_flight_count as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.last_pass_count
-                                                .store(br.pass_count as u64, Ordering::Relaxed);
-                                            tel.last_draw_count
-                                                .store(br.draw_count as u64, Ordering::Relaxed);
-                                            tel.last_scene_draw_count.store(
-                                                stats.submitted_scene_draw_count as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.last_triangle_count.store(
-                                                stats.submitted_triangle_count,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.vello_ui_raster_count
-                                                .store(rc.vello_ui_raster_count, Ordering::Relaxed);
-                                            tel.gpu_mesh_count
-                                                .store(rc.meshes as u64, Ordering::Relaxed);
-                                            tel.gpu_texture_count
-                                                .store(rc.textures as u64, Ordering::Relaxed);
-                                            tel.gpu_material_count
-                                                .store(rc.materials as u64, Ordering::Relaxed);
-                                            tel.gpu_pool_texture_count
-                                                .store(rc.pool_textures as u64, Ordering::Relaxed);
-                                            tel.frame_bg_cache_len.store(
-                                                rc.frame_bg_cache_len as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.dirty_rows_uploaded.fetch_add(
-                                                sync_stats.dirty_rows_uploaded,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.dirty_range_writes.fetch_add(
-                                                sync_stats.dirty_range_writes,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.material_uploads.fetch_add(
-                                                sync_stats.material_uploads,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.surface_presents.store(
-                                                executor.surface_presents(),
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.gpu_memory_bytes.store(
-                                                executor.gpu_memory_bytes(),
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.pool_memory_bytes.store(
-                                                executor.pool_memory_bytes(),
-                                                Ordering::Relaxed,
-                                            );
-                                            let accel_stats = executor.scene_accel_stats();
-                                            tel.rt_blas_count.store(
-                                                accel_stats.blas_count as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                            pass_timing_tracker.on_frame_executed(
-                                                executor,
-                                                frame_id,
-                                                tel.device_generation.load(Ordering::Relaxed),
-                                                &tel.backend_name,
-                                            );
-                                            tel.rt_compacted_blas_count.store(
-                                                accel_stats.compacted_blas_count as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.rt_tlas_instance_count.store(
-                                                accel_stats.tlas_instance_count as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                            tel.rt_triangle_count.store(
-                                                accel_stats.triangle_count as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                            harvest_buffer_readbacks(executor, tel);
-                                        }
-                                    }
+                                let (lock, cvar) = &**gate;
+                                if let Ok(mut in_flight) = lock.lock() {
+                                    *in_flight = in_flight.saturating_sub(1);
+                                    cvar.notify_all();
                                 }
-                            }
-                            let (lock, cvar) = &**gate;
-                            if let Ok(mut in_flight) = lock.lock() {
-                                *in_flight = in_flight.saturating_sub(1);
-                                cvar.notify_all();
+                            } else if let Err(err) = res {
+                                completion.reply_once(|| Err(err));
                             }
                         }
                         ThreadCmd::ReadbackPoolTexture { slot_id, reply } => {
@@ -1796,6 +1730,7 @@ impl DedicatedNativeRenderThread {
             tx: Arc::new(tx),
             context: 0,
             next_context: AtomicU64::new(1),
+            pending_frame: Mutex::new(None),
             max_in_flight: capacity,
             in_flight_gate,
             telemetry,
@@ -1823,7 +1758,9 @@ impl DedicatedNativeRenderThread {
             (self.telemetry.texture_compression_bc, self.telemetry.texture_compression_etc2, self.telemetry.texture_compression_astc),
             self.telemetry.timestamp_query.then_some(self.telemetry.timestamp_period_ns),
             self.telemetry.max_texture_array_layers,
+            self.telemetry.shader_f16,
             self.telemetry.ray_query_caps,
+            self.telemetry.texture_atomic64.load(Ordering::Relaxed),
         );
         let gate = Arc::new((Mutex::new(0), Condvar::new()));
         let handles = ResourceHandlePools::new();
@@ -1840,6 +1777,7 @@ impl DedicatedNativeRenderThread {
             tx: self.tx.clone(),
             context: id,
             next_context: AtomicU64::new(1),
+            pending_frame: Mutex::new(None),
             max_in_flight: self.max_in_flight,
             in_flight_gate: gate,
             telemetry,
@@ -1950,6 +1888,15 @@ impl DedicatedNativeRenderThread {
         )
     }
 
+    pub fn set_mesh_external_vertex_buffer(
+        &self,
+        id: u32,
+        buffer_id: Option<u32>,
+    ) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::SetMeshExternalVertexBuffer { id, buffer_id })
+            .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
     pub fn update_mesh_vertices(&self, id: u32, bytes: Vec<u8>) -> Result<(), NativeKernelError> {
         self.send(ThreadCmd::UpdateMeshVertices { id, bytes })
             .map_err(|_| NativeKernelError::ChannelClosed)
@@ -1988,6 +1935,25 @@ impl DedicatedNativeRenderThread {
         desc: NativeTextureDesc,
         initial_bytes: Option<Vec<u8>>,
     ) -> Result<u32, NativeKernelError> {
+        if desc.format_code == crate::types::TEXTURE_FORMAT_R64_UINT {
+            if !self.telemetry.texture_atomic64.load(Ordering::Relaxed) {
+                return Err(NativeKernelError::CoreError(
+                    "device does not support atomic r64uint textures".into(),
+                ));
+            }
+            let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+            if desc.sample_count > 1
+                || desc.mip_level_count > 1
+                || !matches!(desc.dimension.as_deref(), None | Some("2d"))
+                || desc.array_layer_count > 1
+                || desc.usage & attachment.bits() != 0
+            {
+                return Err(NativeKernelError::CoreError(
+                    "atomic r64uint requires a single-sample, single-mip 2D storage texture".into(),
+                ));
+            }
+        }
         let byte_len = initial_bytes.as_ref().map_or(0, Vec::len) as u64;
         if let Some(existing_id) = desc.update_texture_id.filter(|&id| id != 0) {
             if byte_len > 0 {
@@ -2222,6 +2188,23 @@ impl DedicatedNativeRenderThread {
         &self,
         desc: NativeShaderProgramDesc,
     ) -> Result<u32, NativeKernelError> {
+        if let Some(groups) = &desc.bind_group_layouts {
+            for storage in groups.iter().flatten().filter_map(|e| e.storage_texture.as_ref()) {
+                let atomic = storage.access.as_deref() == Some("atomic");
+                if !atomic && storage.format != "r64uint" {
+                    continue;
+                }
+                if !atomic
+                    || storage.format != "r64uint"
+                    || !matches!(storage.view_dimension.as_deref(), None | Some("2d"))
+                    || !self.telemetry.texture_atomic64.load(Ordering::Relaxed)
+                {
+                    return Err(NativeKernelError::CoreError(
+                        "expected a supported atomic 2D r64uint storage binding".into(),
+                    ));
+                }
+            }
+        }
         let id = ResourceHandlePools::alloc(&self.handles.shaders)?;
         let raw_label = desc
             .label
@@ -2356,19 +2339,97 @@ impl DedicatedNativeRenderThread {
         self.call(|reply| ThreadCmd::Cull { req, reply })
     }
 
+    fn send_frame(
+        &self,
+        setup: Option<FrameSetup>,
+        input_cmds: Vec<u32>,
+        uniform_bytes: Vec<u8>,
+    ) -> Result<FrameReply, NativeKernelError> {
+        let (reply, receiver) = mpsc::channel();
+        self.telemetry
+            .submitted_frames
+            .fetch_add(1, Ordering::Relaxed);
+        if self
+            .send(ThreadCmd::SubmitFrame {
+                completion: match setup {
+                    Some(_) => FrameCompletion::Display(reply),
+                    None => FrameCompletion::Synchronous(reply),
+                },
+                setup,
+                input_cmds,
+                uniform_bytes,
+            })
+            .is_err()
+        {
+            self.telemetry
+                .submitted_frames
+                .fetch_sub(1, Ordering::Relaxed);
+            return Err(NativeKernelError::ChannelClosed);
+        }
+        Ok(receiver)
+    }
+
     pub fn submit_frame_sync(
         &self,
         input_cmds: Vec<u32>,
         uniform_bytes: Vec<u8>,
     ) -> Result<NativeFrameReceipt, NativeKernelError> {
-        self.telemetry
-            .submitted_frames
-            .fetch_add(1, Ordering::Relaxed);
-        self.call(|reply| ThreadCmd::SubmitFrameSync {
-            input_cmds,
-            uniform_bytes,
-            reply,
-        })
+        self.send_frame(None, input_cmds, uniform_bytes)?
+            .recv()
+            .map_err(|_| NativeKernelError::ChannelClosed)?
+    }
+
+    /// Run the normal planned frame on the same FIFO, retaining its exact reply.
+    /// A second queued submission cannot replace the previous receipt.
+    pub fn enqueue_frame(
+        &self,
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        culls: Vec<NativeCullRequest>,
+        input_cmds: Vec<u32>,
+        uniform_bytes: Vec<u8>,
+    ) -> Result<(), NativeKernelError> {
+        let mut pending = self.pending_frame.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_some() {
+            return Err(NativeKernelError::CoreError(
+                "frame receipt still pending".into(),
+            ));
+        }
+        let setup = FrameSetup {
+            frame_id,
+            width,
+            height,
+            culls,
+            delta_bytes: None,
+        };
+        *pending = Some(self.send_frame(Some(setup), input_cmds, uniform_bytes)?);
+        Ok(())
+    }
+
+    /// Joins command submission, never a GPU fence. Presentation can still be in
+    /// progress. A synchronous detach or readback follows it on this same FIFO.
+    pub fn finish_frame(
+        &self,
+        wait: bool,
+    ) -> Result<Option<NativeFrameReceipt>, NativeKernelError> {
+        let mut pending = self.pending_frame.lock().unwrap_or_else(|e| e.into_inner());
+        let receiver = pending
+            .as_ref()
+            .ok_or_else(|| NativeKernelError::CoreError("no queued frame receipt".into()))?;
+        let result = if wait {
+            receiver
+                .recv()
+                .unwrap_or(Err(NativeKernelError::ChannelClosed))
+        } else {
+            match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => Err(NativeKernelError::ChannelClosed),
+            }
+        };
+        *pending = None;
+        result.map(Some)
     }
 
     /// Enqueues a complete frame (optional scene delta + culls + frame command stream + uniforms)
@@ -2391,14 +2452,17 @@ impl DedicatedNativeRenderThread {
             }
             *in_flight += 1;
         }
-        let send_res = self.send(ThreadCmd::SubmitPipelinedFrameAsync {
-            frame_id,
-            surface_width,
-            surface_height,
-            delta_bytes,
-            culls,
+        let send_res = self.send(ThreadCmd::SubmitFrame {
+            setup: Some(FrameSetup {
+                frame_id,
+                width: surface_width,
+                height: surface_height,
+                delta_bytes,
+                culls,
+            }),
             input_cmds,
             uniform_bytes,
+            completion: FrameCompletion::Pipelined,
         });
         if send_res.is_err() {
             let (lock, cvar) = &*self.in_flight_gate;
@@ -2660,7 +2724,9 @@ impl DedicatedNativeRenderThread {
             timestamp_query: self.telemetry.timestamp_query,
             timestamp_period_ns: self.telemetry.timestamp_period_ns,
             max_texture_array_layers: self.telemetry.max_texture_array_layers,
+            shader_f16: self.telemetry.shader_f16,
             ray_query: self.telemetry.ray_query_caps.supported,
+            texture_atomic64: self.telemetry.texture_atomic64.load(Ordering::Relaxed),
             max_blas_primitive_count: self.telemetry.ray_query_caps.max_blas_primitive_count,
             supports_fused_native_ui_bg: cfg!(feature = "vello-gpu"),
             max_blas_geometry_count: self.telemetry.ray_query_caps.max_blas_geometry_count,

@@ -40,7 +40,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     return out;
   }
   let c = corners[vid % 6u];
-  let life_t = clamp(p.pos_age.w / max(p.vel_life.w, 1e-4), 0.0, 1.0);
+  let life_t = saturate(p.pos_age.w / max(p.vel_life.w, 1e-4));
   let size = p.size_flags.x * mix(1.0, max(p.size_flags.y, 0.0), life_t);
   let world_pos =
     p.pos_age.xyz +

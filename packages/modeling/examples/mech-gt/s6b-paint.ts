@@ -1,4 +1,7 @@
-import { fractalNoise, type Model, normalFromHeight, type Point2, proceduralMaterials, region2d, sel, type StandardMaterialOptions, type TextureSink, textStrokes, textureFrom, type Tuple3 } from '@forgeax/engine-modeling';
+import { fractalNoise, normalFromHeight, proceduralMaterials, type StandardMaterialOptions, type TextureSink, textureFrom } from '@forgeax/engine-modeling/bake';
+import { type Model, type Point2, region2d, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { textStrokes } from '@forgeax/engine-modeling/recipes';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { PAINT } from '../body-panels/panels.ts';
 
 /**
@@ -225,12 +228,12 @@ export function stencilPlate(m: Model, spec: StencilSpec, frame: StencilFrame, o
   m.loft({ profiles: [plate(0, gap), plate(0.002, gap + t)], match: 'index', label, material: stencilSlot(spec.key) });
   // Planar along y: u = x / w, v = -z / w; the plate sits in the cell [0, 1]^2 before it is centred.
   m.uv.project({ mode: 'planar', axis: 'y', scale: w, channel: 'uv1', faces: sel.createdBy(label) });
-  m.translate(sel.createdBy(label), [-w / 2, 0, w / 2]);
+  m.transform(sel.createdBy(label), [1, 0, 0, -w / 2, 0, 1, 0, 0, 0, 0, 1, w / 2]);
   const e = eulerOf(frame);
-  m.rotate(sel.createdBy(label), 'x', e.x);
-  m.rotate(sel.createdBy(label), 'y', e.y);
-  m.rotate(sel.createdBy(label), 'z', e.z);
-  m.translate(sel.createdBy(label), [...frame.o]);
+  m.transform(sel.createdBy(label), rotateMatrix('x', e.x));
+  m.transform(sel.createdBy(label), rotateMatrix('y', e.y));
+  m.transform(sel.createdBy(label), rotateMatrix('z', e.z));
+  m.transform(sel.createdBy(label), translateMatrix([...frame.o]));
 }
 
 /** Euler angles (`Rz * Ry * Rx`, degrees) of the rotation whose columns are the frame axes. */

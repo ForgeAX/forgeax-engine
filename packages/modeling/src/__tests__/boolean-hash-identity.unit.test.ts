@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { SPIKE_CASES } from './boolean-cases';
 
@@ -43,9 +44,9 @@ function gridCut(n: number, batched: boolean): Model {
   if (batched) {
     const all = model();
     for (const t of tools) all.append(t);
-    m.difference(all);
+    m.boolean('difference', all);
   } else {
-    for (const t of tools) m.difference(t);
+    for (const t of tools) m.boolean('difference', t);
   }
   return m;
 }
@@ -57,61 +58,62 @@ const CASES: Record<string, () => Model> = {
   'pattern-union': () => {
     const m = box([100, 10, 100], [50, 5, 50]);
     for (let i = 0; i < 3; i++)
-      for (let j = 0; j < 3; j++) m.union(cylinder(3, 6, [10 + i * 20, 13, 10 + j * 20]));
+      for (let j = 0; j < 3; j++)
+        m.boolean('union', cylinder(3, 6, [10 + i * 20, 13, 10 + j * 20]));
     return m;
   },
   'box-sphere-intersection': () => {
     const m = box([30, 30, 30]);
-    m.intersection(sphere(18, segments(18), Math.ceil(segments(18) / 2)));
+    m.boolean('intersection', sphere(18, segments(18), Math.ceil(segments(18) / 2)));
     return m;
   },
   'cross-cylinders': () => {
     const m = cylinder(10, 40);
     const t = cylinder(10, 40);
-    t.rotate(sel.all(), 'z', 90);
-    m.intersection(t);
+    t.transform(sel.all(), rotateMatrix('z', 90));
+    m.boolean('intersection', t);
     return m;
   },
   'cut-hole': () => {
     const m = box([40, 20, 30], [20, 10, 15]);
-    m.difference(cylinder(5, 30, [20, 10, 15]));
+    m.boolean('difference', cylinder(5, 30, [20, 10, 15]));
     return m;
   },
   'sphere-minus-sphere': () => {
     const m = sphere(10, 48, 24);
-    m.difference(sphere(8, 40, 20, [6, 0, 0]));
+    m.boolean('difference', sphere(8, 40, 20, [6, 0, 0]));
     return m;
   },
   'sphere-intersect-sphere': () => {
     const m = sphere(10, 32, 16);
-    m.intersection(sphere(10, 32, 16, [6, 2, 1]));
+    m.boolean('intersection', sphere(10, 32, 16, [6, 2, 1]));
     return m;
   },
   'box-union-box-touching': () => {
     const m = box([30, 30, 30], [15, 15, 15]);
-    m.union(box([30, 30, 30], [30, 30, 30]));
+    m.boolean('union', box([30, 30, 30], [30, 30, 30]));
     return m;
   },
   'box-diff-box-coplanar': () => {
     const m = box([20, 20, 20]);
-    m.difference(box([10, 20, 10]));
+    m.boolean('difference', box([10, 20, 10]));
     return m;
   },
   'box-split': () => {
     const m = box([20, 20, 20]);
-    m.splitBy(box([10, 30, 10], [3, 0, 0]));
+    m.boolean('split', box([10, 30, 10], [3, 0, 0]));
     return m;
   },
   'cyl-diff-cyl-oblique': () => {
     const m = cylinder(10, 40);
     const t = cylinder(4, 60);
-    t.rotate(sel.all(), 'x', 35);
-    m.difference(t);
+    t.transform(sel.all(), rotateMatrix('x', 35));
+    m.boolean('difference', t);
     return m;
   },
   'union-spheres-chain': () => {
     const m = sphere(6, 24, 12);
-    for (let i = 1; i < 6; i++) m.union(sphere(6, 24, 12, [i * 7, 0, 0]));
+    for (let i = 1; i < 6; i++) m.boolean('union', sphere(6, 24, 12, [i * 7, 0, 0]));
     return m;
   },
 };

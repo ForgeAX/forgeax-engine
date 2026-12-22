@@ -22,7 +22,9 @@ function twoPlanes(detail: boolean) {
   if (detail) {
     for (const v of m.editMesh.vertices()) {
       const [x, y, z] = m.editMesh.position(v);
-      if (x > 0) m.editMesh.setPosition(v, x, y, z + 0.5 * (x - 0.05));
+      m.editSnapshot(m.readSnapshot(), (__draft) => {
+        if (x > 0) __draft.setPosition(v, x, y, z + 0.5 * (x - 0.05));
+      }).unwrap();
     }
   }
   return m;

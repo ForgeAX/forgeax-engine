@@ -50,10 +50,10 @@ use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferError,
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode, MTLDepthClipMode,
-    MTLDepthStencilState, MTLDevice, MTLDrawable, MTLIndexType, MTLLanguageVersion, MTLLibrary,
-    MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder, MTLRenderPipelineState,
-    MTLRenderStages, MTLResource, MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize,
-    MTLTexture, MTLTextureType, MTLTriangleFillMode, MTLWinding,
+    MTLDepthStencilState, MTLDevice, MTLDrawable, MTLEvent, MTLIndexType, MTLLanguageVersion,
+    MTLLibrary, MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder,
+    MTLRenderPipelineState, MTLRenderStages, MTLResource, MTLResourceUsage, MTLSamplerState,
+    MTLSharedEvent, MTLSize, MTLTexture, MTLTextureType, MTLTriangleFillMode, MTLWinding,
 };
 use objc2_quartz_core::CAMetalLayer;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -1534,6 +1534,10 @@ struct CommandState {
 
     /// Timer query that should be executed when the next pass starts.
     pending_timer_queries: Vec<(QuerySet, u32)>,
+    /// Metal event used by `place_acceleration_structure_barrier` to strictly order
+    /// BLAS builds/refits before subsequent TLAS builds and ray-query dispatches.
+    as_barrier_event: Option<Retained<ProtocolObject<dyn MTLEvent>>>,
+    as_barrier_value: u64,
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must

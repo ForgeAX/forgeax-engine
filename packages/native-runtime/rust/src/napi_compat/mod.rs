@@ -112,7 +112,9 @@ pub struct JsThreadStats {
     pub texture_compression_etc2: bool,
     pub texture_compression_astc: bool,
     pub max_texture_array_layers: u32,
+    pub shader_f16: bool,
     pub ray_query: bool,
+    pub texture_atomic64: bool,
     pub max_blas_primitive_count: u32,
     pub max_blas_geometry_count: u32,
     pub max_tlas_instance_count: u32,
@@ -410,6 +412,13 @@ impl NativeRenderKernelHandle {
                 vertex_bytes.as_ref().to_vec(),
                 index_bytes.map(|b| b.as_ref().to_vec()),
             )
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn set_mesh_external_vertex_buffer(&self, id: u32, buffer_id: u32) -> Result<()> {
+        self.rt()?
+            .set_mesh_external_vertex_buffer(id, (buffer_id != 0).then_some(buffer_id))
             .map_err(map_err)
     }
 
@@ -854,7 +863,9 @@ impl NativeRenderKernelHandle {
             texture_compression_etc2: s.texture_compression_etc2,
             texture_compression_astc: s.texture_compression_astc,
             max_texture_array_layers: s.max_texture_array_layers,
+            shader_f16: s.shader_f16,
             ray_query: s.ray_query,
+            texture_atomic64: s.texture_atomic64,
             max_blas_primitive_count: s.max_blas_primitive_count,
             max_blas_geometry_count: s.max_blas_geometry_count,
             max_tlas_instance_count: s.max_tlas_instance_count,

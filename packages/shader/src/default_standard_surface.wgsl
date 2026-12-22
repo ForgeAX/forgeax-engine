@@ -66,7 +66,7 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
   let ray = refract(-normalize(input.viewDirectionWS), normalWS, 1.0 / max(1.0, materialValue.ior));
   if abs(area) > 1e-15 && abs(uvArea) > 1e-16 && mask > 0.0 {
     let scale = sqrt(abs(area / uvArea));
-    let depth = clamp(materialValue.irisDepth, 0.0, 1.0) * radius * scale * max(0.0, 1.0 - dot(radial, radial));
+    let depth = saturate(materialValue.irisDepth) * radius * scale * max(0.0, 1.0 - dot(radial, radial));
     let shift = ray * depth / max(0.15, -dot(ray, plane));
     let offset = (ux * dot(cross(shift, dy), plane)
                + uy * dot(cross(dx, shift), plane)) / area;
@@ -197,7 +197,7 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
 #endif
   let vertexColor = input.vertexColor;
   let baseColor = materialValue.baseColor.rgb * baseSample.rgb * vertexColor.rgb;
-  let metallic = clamp(
+  let metallic = saturate(
 #ifdef METALLIC_TEXTURE_AVAILABLE
     materialValue.metallic * surfaceChannel(metallicSample, u32(materialValue.metallicChannel)),
 #else
@@ -207,8 +207,6 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
     materialValue.metallic,
 #endif
 #endif
-    0.0,
-    1.0,
   );
   let roughness = clamp(
 #ifdef ROUGHNESS_TEXTURE_AVAILABLE
@@ -225,10 +223,10 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
   );
   let emissive = materialValue.emissive * materialValue.emissiveIntensity * emissiveSample.rgb;
 #ifdef OCCLUSION_TEXTURE_AVAILABLE
-  let occlusion = clamp(1.0 + (occlusionSample.r - 1.0) * materialValue.occlusionStrength, 0.0, 1.0);
+  let occlusion = saturate(1.0 + (occlusionSample.r - 1.0) * materialValue.occlusionStrength);
 #else
 #ifdef STANDARD_SURFACE_PACKED_ORM
-  let occlusion = clamp(1.0 + (occlusionSample.r - 1.0) * materialValue.occlusionStrength, 0.0, 1.0);
+  let occlusion = saturate(1.0 + (occlusionSample.r - 1.0) * materialValue.occlusionStrength);
 #else
   let occlusion = 1.0;
 #endif

@@ -394,6 +394,7 @@ impl WgpuKernelExecutor {
             + mat_bytes
             + accel_bytes
             + hzb_bytes
+            + self.scene_4bgl.as_ref().map_or(0, |scene| scene.instance_frustum_bytes())
             + self.pool_memory_bytes()
             + self.vello_gpu_memory_bytes()
     }
@@ -408,6 +409,7 @@ impl WgpuKernelExecutor {
             let vello_before = self.vello_gpu_memory_bytes();
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
+                freed = freed.saturating_add(s4.instance_frustum_bytes());
                 s4.trim_transient_caches();
             }
             if let Some(ref mut hzb) = self.hzb_occlusion {

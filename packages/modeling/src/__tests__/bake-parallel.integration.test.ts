@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { model, sel } from '@forgeax/engine-modeling';
 import {
   type BakeExecutor,
   type BakeOptions,
@@ -10,10 +11,8 @@ import {
   bakePhases,
   bakeSources,
   createBakeCooker,
-  model,
-  sel,
   WorkMeter,
-} from '@forgeax/engine-modeling';
+} from '@forgeax/engine-modeling/bake';
 import { bakeWorkers } from '@forgeax/engine-modeling/tools';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -27,7 +26,7 @@ function fixture(): BakeOptions {
   const low = model();
   low.box({ size: [0.1, 0.1, 0.1], tag: 'bake:a' });
   low.box({ size: [0.05, 0.05, 0.05], center: [0.1, 0, 0], tag: 'bake:b' });
-  low.markSharp(sel.edges.dihedral('>', 40));
+  low.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   low.uv.auto({ resolution: 128, padding: 4 });
   const high = model();
   const rounded = model();
@@ -175,7 +174,10 @@ describe('bake Workers: split and order independence (gate)', () => {
 
 describe('bake Worker bounds', () => {
   const small = (): BakeOptions => ({ ...fixture(), maps: ['normal'], resolution: 64, samples: 1 });
-  const threads = () => readdirSync('/proc/self/task').length;
+  const threads = () =>
+    existsSync('/proc/self/task')
+      ? readdirSync('/proc/self/task').length
+      : process.getActiveResourcesInfo().filter((r) => r === 'MessagePort').length;
   const settled = async (limit: number) => {
     for (let i = 0; i < 100 && threads() > limit; i++) await new Promise((r) => setTimeout(r, 50));
     return threads();

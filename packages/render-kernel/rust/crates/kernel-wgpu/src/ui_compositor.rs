@@ -398,6 +398,9 @@ pub struct PendingUiCompositorRaster {
 }
 
 struct GpuCompositorTex {
+    // The host keeps its layout until all pooled textures are released. The view
+    // lives with this texture. Only the sampler can change between draws.
+    last_binding: Option<(wgpu::Sampler, wgpu::BindGroup)>,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     width: u32,
@@ -429,12 +432,43 @@ impl GpuCompositorTex {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
         Self {
+            last_binding: None,
             texture,
             view,
             width: w,
             height: h,
             bytes,
         }
+    }
+
+    fn binding(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        label: &'static str,
+    ) -> wgpu::BindGroup {
+        if let Some((old, bg)) = &self.last_binding {
+            if old == sampler {
+                return bg.clone();
+            }
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.last_binding = Some((sampler.clone(), bg.clone()));
+        bg
     }
 
     fn destroy(self) {
@@ -561,7 +595,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   if (max_local_r > 0.0) {
     let half_ext = in.local_size * 0.5;
     let dist = sd_rounded_box_4(in.local_pos - half_ext, half_ext, in.radii);
-    mask = mask * clamp(0.5 - dist, 0.0, 1.0);
+    mask = mask * saturate(0.5 - dist);
   }
 
   let max_clip_r = max(max(in.clip_radii.x, in.clip_radii.y), max(in.clip_radii.z, in.clip_radii.w));
@@ -569,7 +603,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let clip_half = max((in.clip_box.zw - in.clip_box.xy) * 0.5, vec2<f32>(0.0));
     let clip_center = (in.clip_box.xy + in.clip_box.zw) * 0.5;
     let cdist = sd_rounded_box_4(in.pos.xy - clip_center, clip_half, in.clip_radii);
-    mask = mask * clamp(0.5 - cdist, 0.0, 1.0);
+    mask = mask * saturate(0.5 - cdist);
   }
 
   let eff = in.params.x * mask;
@@ -591,8 +625,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub(crate) type QuadDraws = Vec<(wgpu::BindGroup, u32, u32)>;
+
 enum ScheduledStage {
-    Quads(Vec<(wgpu::BindGroup, u32, u32)>),
+    Quads(QuadDraws),
     Blur(Vec<UiBackdropBlurRect>),
 }
 
@@ -1374,6 +1410,209 @@ impl UiCompositorHost {
             (&standalone.texture, true, wgpu::Color::TRANSPARENT)
         };
 
+        let stages = self.prepare_stages(
+            device,
+            queue,
+            &plan_snapshot,
+            target_tex,
+            dynamic_textures,
+            static_textures,
+            bg_scene_view,
+            source_target.is_some(),
+        );
+        let target_fmt = target_tex.format();
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut did_composite_work = vello_rasters > 0;
+        let mut cleared_standalone = false;
+
+        if clear_first && stages.is_empty() {
+            let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kernel.ui-compositor.clear-empty"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            did_composite_work = true;
+            cleared_standalone = true;
+        }
+
+        // Pre-stage all Z-interleaved `BackdropBlur` slices once into disjoint uniform/instance
+        // offsets so multiple frosted-glass layers encode into the single frame `CommandEncoder`
+        // without mid-frame `queue.submit(prev_enc.finish())` flushes or per-stage cache thrashing.
+        let prepared_blur = {
+            let blur_stage_slices: Vec<&[UiBackdropBlurRect]> = stages
+                .iter()
+                .filter_map(|s| match s {
+                    ScheduledStage::Blur(rects) => Some(rects.as_slice()),
+                    ScheduledStage::Quads(_) => None,
+                })
+                .collect();
+            if blur_stage_slices.is_empty() {
+                None
+            } else {
+                ui_backdrop_blur.prepare_stages(
+                    device,
+                    queue,
+                    deferred_buffers.as_deref_mut(),
+                    deferred_textures.as_deref_mut(),
+                    target_tex,
+                    &target_view,
+                    plan_snapshot.ui_width,
+                    plan_snapshot.ui_height,
+                    &blur_stage_slices,
+                )
+            }
+        };
+
+        let mut blur_stage_idx = 0usize;
+        for stage in stages {
+            match stage {
+                ScheduledStage::Quads(draws) => {
+                    if draws.is_empty() {
+                        continue;
+                    }
+                    let load = if clear_first && !cleared_standalone {
+                        cleared_standalone = true;
+                        wgpu::LoadOp::Clear(clear_color)
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("kernel.ui-compositor.quads"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    self.draw_quads(&mut rp, target_fmt, draws);
+                    did_composite_work = true;
+                }
+                ScheduledStage::Blur(_blur_rects) => {
+                    if clear_first && !cleared_standalone {
+                        let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("kernel.ui-compositor.pre-blur-clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &target_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        cleared_standalone = true;
+                    }
+                    let stage_idx = blur_stage_idx;
+                    blur_stage_idx += 1;
+                    if let Some(ref prepared) = prepared_blur {
+                        if ui_backdrop_blur.encode_prepared_stage(
+                            encoder,
+                            target_tex,
+                            &target_view,
+                            prepared,
+                            stage_idx,
+                        ) {
+                            did_composite_work = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if source_target.is_none() {
+            self.retained_standalone_composite_epoch = Some(plan_snapshot.compositor_epoch);
+        }
+
+        Ok((did_composite_work, vello_rasters))
+    }
+
+    /// Only retained, compositor-owned textures can be sampled inside the final scene pass.
+    /// Raster updates, promoted canvases and backdrop reads keep their normal command boundary.
+    pub(crate) fn prepare_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        output: u32,
+        target: &wgpu::Texture,
+        dynamic_textures: &HashMap<u32, crate::executor::executor_types::NativeTex>,
+        static_textures: &HashMap<u32, crate::executor::executor_types::NativeTex>,
+    ) -> Option<QuadDraws> {
+        let (id, plan) = self.retained_plan.as_ref()?;
+        if *id != output
+            || self.pending_rasters.iter().any(|item| item.tex_id == output)
+            || plan.ops.is_empty()
+            || !plan.ops.iter().all(|op| {
+                matches!(
+                    op,
+                    UiCompositorOp::DrawTileSlice { .. } | UiCompositorOp::DrawVectorLayer { .. }
+                )
+            })
+        {
+            return None;
+        }
+        // Borrow the current plan without cloning its property trees on every overlay.
+        let retained = self.retained_plan.take()?;
+        self.sync_pools_for_plan(device, &retained.1);
+        let mut stages = self.prepare_stages(
+            device,
+            queue,
+            &retained.1,
+            target,
+            dynamic_textures,
+            static_textures,
+            None,
+            true,
+        );
+        self.retained_plan = Some(retained);
+        match stages.pop()? {
+            ScheduledStage::Quads(draws) if stages.is_empty() => Some(draws),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn draw_quads(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        format: wgpu::TextureFormat,
+        draws: QuadDraws,
+    ) {
+        let vb = self.instance_buf.as_ref().expect("prepared UI instances");
+        let pso = &self.pipelines[&format];
+        pass.set_pipeline(pso);
+        pass.set_vertex_buffer(0, vb.slice(0..self.instance_scratch.len() as u64));
+        for (bg, start, end) in draws {
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..6, start..end);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_stages(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        plan_snapshot: &UiCompositorPlan,
+        target_tex: &wgpu::Texture,
+        dynamic_textures: &HashMap<u32, crate::executor::executor_types::NativeTex>,
+        static_textures: &HashMap<u32, crate::executor::executor_types::NativeTex>,
+        bg_scene_view: Option<&wgpu::TextureView>,
+        has_backdrop: bool,
+    ) -> Vec<ScheduledStage> {
         let target_w = target_tex.width().max(1);
         let target_h = target_tex.height().max(1);
         let target_fmt = target_tex.format();
@@ -1575,7 +1814,7 @@ impl UiCompositorHost {
                     };
 
                     for active_tile in slice_tiles {
-                        let Some(gpu_tile) = self.tiles.get(&active_tile.key) else {
+                        let Some(gpu_tile) = self.tiles.get_mut(&active_tile.key) else {
                             continue;
                         };
                         let x0 = f32::from(active_tile.key.tx) * (UI_TILE_SIZE as f32);
@@ -1590,20 +1829,8 @@ impl UiCompositorHost {
                         {
                             continue;
                         }
-                        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("kernel.ui-compositor.tile-bg"),
-                            layout: bgl,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&gpu_tile.view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(smp),
-                                },
-                            ],
-                        });
+                        let bg =
+                            gpu_tile.binding(device, bgl, smp, "kernel.ui-compositor.tile-bg");
                         push_quad_draw(
                             &mut stages,
                             &mut self.instance_scratch,
@@ -1692,7 +1919,7 @@ impl UiCompositorHost {
                     clip_id,
                     effect_id,
                 } => {
-                    let Some(layer_tex) = self.vector_layers.get(layer_id) else {
+                    let Some(layer_tex) = self.vector_layers.get_mut(layer_id) else {
                         continue;
                     };
                     let (clip_box, clip_radii, opacity) =
@@ -1725,20 +1952,8 @@ impl UiCompositorHost {
                     } else {
                         linear_smp
                     };
-                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("kernel.ui-compositor.layer-bg"),
-                        layout: bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&layer_tex.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(smp),
-                            },
-                        ],
-                    });
+                    let bg =
+                        layer_tex.binding(device, bgl, smp, "kernel.ui-compositor.layer-bg");
                     push_quad_draw(
                         &mut stages,
                         &mut self.instance_scratch,
@@ -1761,7 +1976,7 @@ impl UiCompositorHost {
                     clip_id,
                     effect_id,
                 } => {
-                    if rects.is_empty() || source_target.is_none() {
+                    if rects.is_empty() || !has_backdrop {
                         continue;
                     }
                     let (_, _, opacity_mul) = resolve_clip_and_opacity(*clip_id, *effect_id);
@@ -1827,135 +2042,7 @@ impl UiCompositorHost {
             );
         }
 
-        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut did_composite_work = vello_rasters > 0;
-        let mut cleared_standalone = false;
-
-        if clear_first && stages.is_empty() {
-            let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("kernel.ui-compositor.clear-empty"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            did_composite_work = true;
-            cleared_standalone = true;
-        }
-
-        // Pre-stage all Z-interleaved `BackdropBlur` slices once into disjoint uniform/instance
-        // offsets so multiple frosted-glass layers encode into the single frame `CommandEncoder`
-        // without mid-frame `queue.submit(prev_enc.finish())` flushes or per-stage cache thrashing.
-        let prepared_blur = {
-            let blur_stage_slices: Vec<&[UiBackdropBlurRect]> = stages
-                .iter()
-                .filter_map(|s| match s {
-                    ScheduledStage::Blur(rects) => Some(rects.as_slice()),
-                    ScheduledStage::Quads(_) => None,
-                })
-                .collect();
-            if blur_stage_slices.is_empty() {
-                None
-            } else {
-                ui_backdrop_blur.prepare_stages(
-                    device,
-                    queue,
-                    deferred_buffers.as_deref_mut(),
-                    deferred_textures.as_deref_mut(),
-                    target_tex,
-                    &target_view,
-                    plan_snapshot.ui_width,
-                    plan_snapshot.ui_height,
-                    &blur_stage_slices,
-                )
-            }
-        };
-
-        let mut blur_stage_idx = 0usize;
-        for stage in stages {
-            match stage {
-                ScheduledStage::Quads(draws) => {
-                    if draws.is_empty() {
-                        continue;
-                    }
-                    let Some(ref vb) = self.instance_buf else {
-                        continue;
-                    };
-                    let Some(pso) = self.pipelines.get(&target_fmt) else {
-                        continue;
-                    };
-                    let load = if clear_first && !cleared_standalone {
-                        cleared_standalone = true;
-                        wgpu::LoadOp::Clear(clear_color)
-                    } else {
-                        wgpu::LoadOp::Load
-                    };
-                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("kernel.ui-compositor.quads"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &target_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        ..Default::default()
-                    });
-                    rp.set_pipeline(pso);
-                    rp.set_vertex_buffer(0, vb.slice(0..needed_bytes));
-                    for (bg, start, end) in draws {
-                        rp.set_bind_group(0, &bg, &[]);
-                        rp.draw(0..6, start..end);
-                    }
-                    did_composite_work = true;
-                }
-                ScheduledStage::Blur(_blur_rects) => {
-                    if clear_first && !cleared_standalone {
-                        let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("kernel.ui-compositor.pre-blur-clear"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &target_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            ..Default::default()
-                        });
-                        cleared_standalone = true;
-                    }
-                    let stage_idx = blur_stage_idx;
-                    blur_stage_idx += 1;
-                    if let Some(ref prepared) = prepared_blur {
-                        if ui_backdrop_blur.encode_prepared_stage(
-                            encoder,
-                            target_tex,
-                            &target_view,
-                            prepared,
-                            stage_idx,
-                        ) {
-                            did_composite_work = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        if source_target.is_none() {
-            self.retained_standalone_composite_epoch = Some(plan_snapshot.compositor_epoch);
-        }
-
-        Ok((did_composite_work, vello_rasters))
+        stages
     }
 
     /// Fallback single-quad blit used when a fused 3D background is supplied before any
@@ -2044,3 +2131,7 @@ impl UiCompositorHost {
         rp.draw(0..6, 0..1);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "__tests__/ui_compositor.rs"]
+mod tests;

@@ -32,7 +32,7 @@ fn cloud_shadow_segment(index: u32, count: u32, distanceMeters: f32) -> vec2f {
 }
 
 fn cloud_shadow_ray_octave_tau(baseTau: f32, occlusion: f32, octave: u32) -> f32 {
-  let factor = clamp(occlusion, 0.0, 1.0);
+  let factor = saturate(occlusion);
   if (octave == 0u) { return baseTau; }
   if (octave == 1u) { return baseTau * factor; }
   return baseTau * factor * factor * factor;
@@ -40,7 +40,7 @@ fn cloud_shadow_ray_octave_tau(baseTau: f32, occlusion: f32, octave: u32) -> f32
 
 fn cloud_shadow_map_octave_tau(baseTau: f32, occlusion: f32, octave: u32) -> f32 {
   if (octave == 0u) { return baseTau; }
-  return baseTau * pow(clamp(occlusion, 0.0, 1.0), f32(octave));
+  return baseTau * pow(saturate(occlusion), f32(octave));
 }
 
 // Initialize with vec4f(endMeters, 0, 0, 0); samples are linear midpoints.
@@ -116,12 +116,12 @@ fn cloud_shadow_uv(offset: vec3f, right: vec3f, up: vec3f, widthMeters: f32) -> 
 
 fn cloud_shadow_query_tau(shadowMap: texture_2d<f32>, uv: vec2f, depthMeters: f32, farMeters: f32) -> f32 {
   let receiverMeters = select(depthMeters, clamp(depthMeters, 0.0, max(farMeters, 0.0)), farMeters > 0.0);
-  return cloud_shadow_optical_depth(cloud_shadow_map_load(shadowMap, clamp(uv, vec2f(0.0), vec2f(1.0))), receiverMeters);
+  return cloud_shadow_optical_depth(cloud_shadow_map_load(shadowMap, saturate(uv)), receiverMeters);
 }
 
 fn cloud_shadow_receiver_beer_factor(shadowMap: texture_2d<f32>, uv: vec2f, depthMeters: f32,
   farMeters: f32, strength: f32) -> f32 {
   let inRange = all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0));
   if !inRange && farMeters <= 0.0 { return 1.0; }
-  return mix(1.0, exp(-cloud_shadow_query_tau(shadowMap, uv, depthMeters, farMeters)), clamp(strength, 0.0, 1.0));
+  return mix(1.0, exp(-cloud_shadow_query_tau(shadowMap, uv, depthMeters, farMeters)), saturate(strength));
 }

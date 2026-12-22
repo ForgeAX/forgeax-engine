@@ -1545,6 +1545,26 @@ describe('standalone host', () => {
     });
     expect(page.loading.style.display).toBe('grid');
 
+    const inFlightBeforePrepare = execute('');
+    inFlightBeforePrepare.startup.bindSession('session-inflight');
+    inFlightBeforePrepare.canvas.dispatch('forgeax:frame-submitted', {
+      detail: { frameId: 1, deviceGeneration: 1, worldIdentity: 'session-inflight' },
+    });
+    inFlightBeforePrepare.startup.prepare();
+    inFlightBeforePrepare.canvas.dispatch('forgeax:frame-completed', {
+      detail: {
+        frameId: 1,
+        deviceGeneration: 1,
+        worldIdentity: 'session-inflight',
+        presentation: 'ready',
+      },
+    });
+    expect(inFlightBeforePrepare.loading.attributes.get('data-fading')).toBe('true');
+    const inFlightFade = inFlightBeforePrepare.history.find((entry) => entry.delay === 150)?.id;
+    expect(inFlightFade).toBeDefined();
+    inFlightBeforePrepare.runTimer(inFlightFade);
+    expect(inFlightBeforePrepare.loading.style.display).toBe('none');
+
     const overlap = execute('');
     overlap.startup.bindSession('session-overlap');
     overlap.startup.prepare();

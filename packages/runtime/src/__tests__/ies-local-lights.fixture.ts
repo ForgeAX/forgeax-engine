@@ -207,7 +207,9 @@ export async function verifyLocalIes(
           renderValue(armed);
         }
         const receipt = renderValue(renderer.draw(input));
-        renderValue(await receipt.completed);
+        // Only publication packets need to survive until recycling below. For a
+        // leased scene the readiness helper owns the GPU fence, including first use.
+        if (packet !== undefined) renderValue(await receipt.completed);
         return receipt;
       } finally {
         if (packet !== undefined)

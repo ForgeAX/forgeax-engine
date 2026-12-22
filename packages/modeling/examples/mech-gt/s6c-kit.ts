@@ -1,4 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { type Model, ModelingError, model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
 import { ACCENT, GT_STENCILS, PRIMER, type StencilSpec, stencilPlate } from './s6b-paint.ts';
 
@@ -55,8 +56,8 @@ export function detailSession(name: string): { readonly m: Model; readonly piece
 
 /** Close a detail: tag every face, mark creases sharp, give it meter-scaled box UVs on both channels. */
 export function finishDetail(name: string, m: Model, pieces: readonly string[], dimensions: Record<string, number>, sharp = 35): Result<DetailPart, ModelingError> {
-  m.tag(sel.all(), `detail:${name}`);
-  if (m.count(sel.edges.dihedral('>', sharp)) > 0) m.markSharp(sel.edges.dihedral('>', sharp));
+  m.attributes(sel.all(), { tag: `detail:${name}` });
+  if (m.count(sel.edges.dihedral('>', sharp)) > 0) m.attributes(sel.edges.dihedral('>', sharp), { sharp: true });
   // Stencil plates keep the planar uv1 cell their decal sheet is drawn in.
   const decals = m.inspect().materials.filter((slot) => slot.startsWith('gt-decal-') && m.count(sel.material(slot)) > 0);
   const plain = decals.reduce((faces, slot) => faces.minus(sel.material(slot)), sel.all());
@@ -108,9 +109,9 @@ export function placeOn(m: Model, a: Pick<Anchor, 'origin' | 'normal' | 'tangent
   }
   const deg = 180 / Math.PI;
   for (const [axis, angle] of [['x', rx], ['y', ry], ['z', rz]] as const) {
-    if (Math.abs(angle) > 1e-12) m.rotate(sel.all(), axis, angle * deg);
+    if (Math.abs(angle) > 1e-12) m.transform(sel.all(), rotateMatrix(axis, angle * deg));
   }
-  m.translate(sel.all(), a.origin);
+  m.transform(sel.all(), translateMatrix(a.origin));
 }
 
 /** Place a finished detail on its anchor and tag it with the host part. */
@@ -118,7 +119,7 @@ export function mount(target: Model, part: DetailPart, a: Pick<Anchor, 'origin' 
   const copy = model();
   copy.append(part.model.snapshot());
   placeOn(copy, a);
-  if (a.part !== '') copy.tag(sel.all(), `part:${a.part}`);
+  if (a.part !== '') copy.attributes(sel.all(), { tag: `part:${a.part}` });
   if (copy.poisoned !== undefined) throw copy.poisoned;
   target.append(copy);
 }

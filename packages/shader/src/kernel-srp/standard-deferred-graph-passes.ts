@@ -253,38 +253,50 @@ function buildDeferredGBufferColorAttachments(
   return attachments;
 }
 
-function combineDeferredExcludedQueues(
-  frame: KernelStandardPipelineFrame,
-  forwardOnlyCustom: readonly { readonly queue: number }[],
-): readonly { readonly queue: number }[] {
-  const fssOnly = frame.customScreenShadowQueues ?? [];
-  if (forwardOnlyCustom.length === 0 && fssOnly.length === 0) {
-    return frame.customDeferredGbufferQueues;
+type OpaqueQueue = { readonly queue: number; readonly skinned?: boolean | undefined };
+
+// A queue can own several auxiliary shaders. A Deferred writer wins, otherwise
+// the same queue excluded from the base GBuffer must be shaded exactly once.
+// Reuse scratch within the graph pass, including when material tables change.
+function createDeferredQueuePartition() {
+  const excluded: OpaqueQueue[] = [];
+  const forwardOnly: OpaqueQueue[] = [];
+  const seen = new Set<number>();
+  const partition = { excluded, forwardOnly };
+  function addForward(entry: OpaqueQueue) {
+    if (seen.has(entry.queue)) return;
+    seen.add(entry.queue);
+    excluded.push(entry);
+    forwardOnly.push(entry);
   }
-  return [...frame.customDeferredGbufferQueues, ...forwardOnlyCustom, ...fssOnly];
+  return (frame: KernelStandardPipelineFrame) => {
+    excluded.length = 0;
+    forwardOnly.length = 0;
+    seen.clear();
+    for (const entry of frame.customDeferredGbufferQueues) {
+      seen.add(entry.queue);
+      excluded.push(entry);
+    }
+    if (frame.customGBufferQueues !== undefined) {
+      for (const entry of frame.customGBufferQueues) addForward(entry);
+    }
+    if (frame.customScreenShadowQueues !== undefined) {
+      for (const entry of frame.customScreenShadowQueues) addForward(entry);
+    }
+    for (const entry of frame.customShadowQueues) {
+      if (entry.forwardOnlyInDeferred === true) addForward(entry);
+    }
+    return partition;
+  };
 }
 
-function collectForwardOnlyCustomGBufferQueues(
-  frame: KernelStandardPipelineFrame,
-  skipForwardOnlyQueue: boolean,
-): readonly { readonly queue: number; readonly skinned?: boolean | undefined }[] {
-  const gbufQueues = frame.customGBufferQueues;
-  if (!skipForwardOnlyQueue || gbufQueues === undefined || gbufQueues.length === 0) return [];
-  const deferredSet = new Set<number>();
-  for (let i = 0; i < frame.customDeferredGbufferQueues.length; i++) {
-    const e = frame.customDeferredGbufferQueues[i];
-    if (e !== undefined) deferredSet.add(e.queue);
-  }
-  return gbufQueues.filter((e) => !deferredSet.has(e.queue));
-}
-
-function emitForwardOnlyCustomGBufferDraws(
+function emitForwardOnlyCustomDraws(
   pass: KernelGraphRasterEncoder,
   frame: KernelStandardPipelineFrame,
+  forwardCustom: readonly OpaqueQueue[],
   mask: number,
   drawFlags: number,
 ): void {
-  const forwardCustom = collectForwardOnlyCustomGBufferQueues(frame, true);
   for (let i = 0; i < forwardCustom.length; i++) {
     const entry = forwardCustom[i];
     if (entry === undefined) continue;
@@ -419,6 +431,7 @@ function createDeferredGbufferDrawEncoder(
   includeClusterLod = true,
   seededDepth = false,
 ): (pass: KernelGraphRasterEncoder, frame: KernelStandardPipelineFrame) => void {
+  const partition = skipForwardOnlyQueue ? createDeferredQueuePartition() : undefined;
   return (pass, frame) => {
     if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
     applyPassViewportScissor(pass, frame);
@@ -448,9 +461,9 @@ function createDeferredGbufferDrawEncoder(
         overrideShader,
         passAttachmentId: attachId,
         viewProj: frame.camera.viewProj,
+        recordMainPassDraws: true,
       }) === true;
-    const forwardOnlyCustom = collectForwardOnlyCustomGBufferQueues(frame, skipForwardOnlyQueue);
-    const allDeferredExcluded = combineDeferredExcludedQueues(frame, forwardOnlyCustom);
+    const allDeferredExcluded = partition?.(frame).excluded ?? frame.customDeferredGbufferQueues;
     const emitGbufRange = (
       queueMin: number,
       queueMax: number,
@@ -538,20 +551,53 @@ function createDeferredGbufferDrawEncoder(
     }
     emitSkinnedDeferredGbufferRanges(emitGbufRange, frame, skipForwardOnlyQueue, skinnedShader);
     if (includeClusterLod && clusterRowSliceBgs.length > 0) {
-      encodeClusterLodPairedIndirectDraws(
+      encodeDeferredClusterLodDraws(
         pass,
-        frame.clusterLodMainPlan?.draws,
+        frame,
+        variant,
+        rigidShader,
+        attachId,
         clusterRowSliceBgs,
-        {
-          viewUniformOffset: frame.viewUniformOffset,
-          extraBindings: 0,
-          overrideShader: rigidShader,
-          passAttachmentId: attachId,
-          seededDepth,
-        },
+        seededDepth,
       );
     }
   };
+}
+
+function encodeDeferredClusterLodDraws(
+  pass: KernelGraphRasterEncoder,
+  frame: KernelStandardPipelineFrame,
+  variant: DeferredGbufferVariant,
+  rigidShader: ShaderProgramId,
+  attachId: number,
+  clusterRowSliceBgs: readonly BindingSetId[],
+  seededDepth: boolean,
+): void {
+  let customShaderByQueue: Map<number, ShaderProgramId> | undefined;
+  for (let q = 0; q < frame.customDeferredGbufferQueues.length; q++) {
+    const entry = frame.customDeferredGbufferQueues[q];
+    if (entry === undefined || entry.skinned === true) continue;
+    const cId = selectCustomDeferredQueueShader(entry, variant);
+    if (cId !== 0) {
+      customShaderByQueue ??= new Map<number, ShaderProgramId>();
+      customShaderByQueue.set(entry.queue, cId);
+    }
+  }
+  encodeClusterLodPairedIndirectDraws(pass, frame.clusterLodMainPlan?.draws, clusterRowSliceBgs, {
+    consumer: 'gbuffer',
+    viewUniformOffset: frame.viewUniformOffset,
+    extraBindings: 0,
+    overrideShader: rigidShader,
+    ...(customShaderByQueue !== undefined
+      ? {
+          resolveDrawShader: (d) =>
+            (d.baseQueue !== undefined ? customShaderByQueue.get(d.baseQueue) : undefined) ??
+            rigidShader,
+        }
+      : {}),
+    passAttachmentId: attachId,
+    seededDepth,
+  });
 }
 
 function addDeferredTwoPhaseLatePasses(
@@ -760,8 +806,25 @@ export function addDeferredLightingPass(
   const withSss = dgbuf.subsurfaceDiffuse !== undefined;
   let gbufBg: BindingSetId = 0 as BindingSetId;
   const viewOffsetU32 = new Uint32Array(1);
+  const lightingProgram = (frame: KernelStandardPipelineFrame) => {
+    const shaders = frame.shaders;
+    if (frame.virtualShadowMapPlan?.active) {
+      if (withSss)
+        return withRefl
+          ? shaders.deferredLightingVsmReflectionsSubsurface
+          : shaders.deferredLightingVsmSubsurface;
+      return withRefl ? shaders.deferredLightingVsmReflections : shaders.deferredLightingVsm;
+    }
+    return withSss
+      ? withRefl
+        ? (shaders.deferredLightingReflectionsSubsurface ?? shaders.deferredLightingReflections)
+        : (shaders.deferredLightingSubsurface ?? shaders.deferredLighting)
+      : withRefl
+        ? shaders.deferredLightingReflections
+        : shaders.deferredLighting;
+  };
   return builder.addRasterPass('standard-deferred-lighting', {
-    when: (frame) => !frame.compositeOnly && frame.shaders.deferredLighting !== 0,
+    when: (frame) => !frame.compositeOnly && lightingProgram(frame) !== 0,
     reads: [
       dgbuf.normalPacked,
       dgbuf.specular,
@@ -825,14 +888,7 @@ export function addDeferredLightingPass(
     },
     encode(pass, frame) {
       applyPassViewportScissor(pass, frame);
-      const shader = withSss
-        ? withRefl
-          ? (frame.shaders.deferredLightingReflectionsSubsurface ??
-            frame.shaders.deferredLightingReflections)
-          : (frame.shaders.deferredLightingSubsurface ?? frame.shaders.deferredLighting)
-        : withRefl
-          ? frame.shaders.deferredLightingReflections
-          : frame.shaders.deferredLighting;
+      const shader = lightingProgram(frame);
       const litAttachId = withSss ? (withRefl ? 13 : 12) : withRefl ? 8 : 7;
       pass.setShaderPipeline(shader, 0, litAttachId, 0);
       viewOffsetU32[0] = frame.viewUniformOffset;
@@ -855,6 +911,7 @@ export function addDeferredForwardOpaquePass(
   spotShadowDepth?: KernelGraphTextureHandle,
   pointShadowDepth?: KernelGraphTextureHandle,
 ): Result<void, KernelError> {
+  const partition = createDeferredQueuePartition();
   const reads: KernelGraphTextureHandle[] = [];
   if (shadowDepth !== undefined) reads.push(shadowDepth);
   if (spotShadowDepth !== undefined) reads.push(spotShadowDepth);
@@ -984,7 +1041,13 @@ export function addDeferredForwardOpaquePass(
               };
               emitFwdCustomUnexcluded(2350, 2449);
               emitFwdCustomUnexcluded(2491, 2500);
-              emitForwardOnlyCustomGBufferDraws(pass, frame, mask, occlusionFlags);
+              emitForwardOnlyCustomDraws(
+                pass,
+                frame,
+                partition(frame).forwardOnly,
+                mask,
+                occlusionFlags,
+              );
               if (frame.skinnedObjectCount > 0) {
                 if (frame.unfoggedOpaque === true) {
                   pass.drawRenderers({
@@ -1154,6 +1217,7 @@ export function addDeferredSceneDataPass(
           frame.clusterLodMainPlan?.draws,
           sdClusterRowBgs,
           {
+            consumer: 'sceneData',
             viewUniformOffset: frame.viewUniformOffset,
             extraBindings: 0,
             overrideShader: sh,

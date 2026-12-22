@@ -60,7 +60,7 @@ function skeleton(): Model {
 function slotted(m: Model, slots: readonly [FaceSelector, string][]): MeshAsset {
   const view = model();
   view.append(m.snapshot());
-  for (const [selector, slot] of slots) if (view.count(selector) > 0) view.assign(selector, slot);
+  for (const [selector, slot] of slots) if (view.count(selector) > 0) view.attributes(selector, { material: slot });
   view.uv.project({ mode: 'box', scale: 0.25 });
   const out = view.toMesh({ normals: { mode: 'weighted' } });
   if (!out.ok) throw out.error;

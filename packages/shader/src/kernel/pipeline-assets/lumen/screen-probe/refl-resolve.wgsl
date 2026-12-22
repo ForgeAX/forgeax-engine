@@ -146,7 +146,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var min_hit_t = best_hit_t;
 
   // Step 2: UE 5.8.1 5-tap Spatial Reconstruction (D_GGX / RayPDF) for glossy surfaces (skips mirrors).
-  let kernel_radius = select(0.0, 2.0 * 4.0 * clamp(roughness * 8.0, 0.0, 1.0), roughness > 0.05);
+  let kernel_radius = select(0.0, 2.0 * 4.0 * saturate(roughness * 8.0), roughness > 0.05);
   if (kernel_radius > 2.0) {
     let eff_r = clamp(roughness, 0.04, 1.0);
     let a = eff_r * eff_r;

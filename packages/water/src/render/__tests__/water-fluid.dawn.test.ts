@@ -501,15 +501,22 @@ const drop = {
   foamStrength: 0.8,
 };
 
+async function warmRippleField(scene: Awaited<ReturnType<typeof createScene>>) {
+  scene.water.fluid.reconcile([scene.instance()]).unwrap();
+  for (let index = 0; index < 4; index++) await scene.frame();
+}
+
+async function sampleDrop(scene: Awaited<ReturnType<typeof createScene>>) {
+  scene.water.fluid.enqueueImpulse('fluid', drop).unwrap();
+  for (let index = 0; index < 12; index++) await scene.frame();
+  return scene.frame(true);
+}
+
 describe('water fluid simulation [dawn]', () => {
-  it('raises, spreads, decays, resets and retires a ripple field', async () => {
+  it('raises, spreads and decays a ripple field over 440 consecutive frames', async () => {
     const scene = await createScene();
-    const still = await createScene();
     try {
-      for (const each of [scene, still]) {
-        each.water.fluid.reconcile([each.instance()]).unwrap();
-        for (let index = 0; index < 4; index++) await each.frame();
-      }
+      await warmRippleField(scene);
       expect(scene.host.waterSystems.fluid.status()).toMatchObject({ active: true, issues: [] });
       expect(scene.host.waterSystems.fluid.status().feature).toMatchObject({
         instances: 1,
@@ -519,11 +526,7 @@ describe('water fluid simulation [dawn]', () => {
       const quiet = (await scene.frame(true))?.field;
       expect(quiet).toMatchObject({ energy: 0, reach: 0, foam: 0 });
 
-      scene.water.fluid.enqueueImpulse('fluid', drop).unwrap();
-      for (let index = 0; index < 12; index++) await scene.frame();
-      const early = await scene.frame(true);
-      await still.catchUp(scene.frames);
-      const calm = await still.frame(true);
+      const early = await sampleDrop(scene);
       for (let index = 0; index < 20; index++) await scene.frame();
       const later = (await scene.frame(true))?.field;
       for (let index = 0; index < 400; index++) await scene.frame();
@@ -537,15 +540,30 @@ describe('water fluid simulation [dawn]', () => {
       expect(early?.field?.reach, report).toBeGreaterThan(4);
       expect(later?.reach ?? 0, report).toBeGreaterThan((early?.field?.reach ?? 0) + 4);
       expect(late?.energy ?? 1, report).toBeLessThan((early?.field?.energy ?? 0) * 0.05);
-      // The surface follows the field: same time, same scene, only the drop differs.
+      expect(scene.host.waterSystems.fluid.status().issues).toEqual([]);
+    } finally {
+      scene.dispose();
+    }
+  }, 120_000);
+
+  // Only the picture checks need a time-matched control. Exercise reset while
+  // the first ripple is active, without replaying the long decay on an idle field.
+  it('shows the ripple on the surface, resets it and retires the field', async () => {
+    const scene = await createScene();
+    const still = await createScene();
+    try {
+      await warmRippleField(scene);
+      await warmRippleField(still);
+      await scene.frame();
+      const early = await sampleDrop(scene);
+      await still.catchUp(scene.frames);
+      const calm = await still.frame(true);
       const disturbed = changedPixels(early?.picture as Uint8Array, calm?.picture as Uint8Array);
-      expect(disturbed, report).toBeGreaterThan(200);
+      expect(disturbed, JSON.stringify(early?.field)).toBeGreaterThan(200);
       expect(scene.host.waterSystems.fluid.status().issues).toEqual([]);
 
       // A reset discards the field.
-      scene.water.fluid.enqueueImpulse('fluid', drop).unwrap();
-      for (let index = 0; index < 12; index++) await scene.frame();
-      expect((await scene.frame(true))?.field?.energy).toBeGreaterThan(1e-3);
+      expect((await sampleDrop(scene))?.field?.energy).toBeGreaterThan(1e-3);
       scene.water.fluid.reconcile([scene.instance({ resetRevision: 1 })]).unwrap();
       for (let index = 0; index < 3; index++) await scene.frame();
       expect((await scene.frame(true))?.field).toMatchObject({ energy: 0, foam: 0 });

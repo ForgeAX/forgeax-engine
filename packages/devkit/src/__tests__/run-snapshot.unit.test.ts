@@ -1949,3 +1949,38 @@ it('doctor ignores project output churn while retaining dependency proofs', asyn
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it('normalizes dot and leading-slash package files without duplicate read-only snapshot writes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'engine-snapshot-dot-files-'));
+  try {
+    const project = join(directory, 'project');
+    const dep = join(project, 'node_modules/dot-files-pkg');
+    const snapshotDir = join(directory, 'snapshot');
+    await mkdir(dep, { recursive: true });
+    await writeJson(join(project, 'package.json'), {
+      name: 'dot-files-consumer',
+      version: '1.0.0',
+      dependencies: { 'dot-files-pkg': '1.0.0' },
+    });
+    await writeJson(join(dep, 'package.json'), {
+      name: 'dot-files-pkg',
+      version: '1.0.0',
+      main: './index.js',
+      files: ['.', './index.js', '/sub/helper.js'],
+    });
+    await mkdir(join(dep, 'sub'), { recursive: true });
+    await writeFile(join(dep, 'index.js'), 'export const value = 42;\n');
+    await writeFile(join(dep, 'sub/helper.js'), 'export const helper = true;\n');
+
+    const snapshot = await createRunSnapshot(project, snapshotDir);
+    expect(snapshot.root).toBe(join(snapshotDir, 'project'));
+    expect(await readFile(join(snapshot.root, 'node_modules/dot-files-pkg/index.js'), 'utf8')).toBe(
+      'export const value = 42;\n',
+    );
+    expect(
+      await readFile(join(snapshot.root, 'node_modules/dot-files-pkg/sub/helper.js'), 'utf8'),
+    ).toBe('export const helper = true;\n');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

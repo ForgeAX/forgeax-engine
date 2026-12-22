@@ -1,5 +1,7 @@
 import { generatePackMeshLods } from '@forgeax/engine-import/mesh-lod-generator';
-import { type AssetsJob, type BakeMapKind, bakeMapsParallel, createMeshJobCooker, mipChain, model, sel } from '@forgeax/engine-modeling';
+import { type AssetsJob, createMeshJobCooker } from '@forgeax/engine-modeling/tools';
+import { type BakeMapKind, bakeMapsParallel, mipChain } from '@forgeax/engine-modeling/bake';
+import { model, sel } from '@forgeax/engine-modeling';
 import type { PackOutput } from '@forgeax/engine-pack/source';
 import { type Asset, ok, type TextureAsset } from '@forgeax/engine-types';
 import { composeVariant, prepareSet } from '../scifi-mech/maps.ts';
@@ -94,7 +96,7 @@ const turretJob: AssetsJob<TurretParams> = {
       check(piece.append(low.snapshot()), `append ${part}`);
       const own = part === 'barrel-port' ? sel.tag(part).minus(sel.tag('barrel-starboard')) : sel.tag(part);
       check(piece.delete(sel.all().minus(own)), `isolate ${part}`);
-      check(piece.assign(sel.all(), TURRET.slot), `slot ${part}`);
+      check(piece.attributes(sel.all(), { material: TURRET.slot }), `slot ${part}`);
       const finished = piece.finish({ key: `${TURRET.key}.${part}`, normals: LOW_NORMALS });
       if (!finished.ok) return fail(`finish ${part}`, finished.error);
       Object.assign(out, finished.value);

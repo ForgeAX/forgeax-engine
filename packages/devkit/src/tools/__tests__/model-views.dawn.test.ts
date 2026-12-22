@@ -16,7 +16,8 @@ let directory = '';
 const header = (
   id: string,
 ) => `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
-import { type Drawing, model, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling';
+import { attachDrawing, extrudeDrawingContour, type Drawing } from '@forgeax/engine-modeling/recipes';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a1${id}'),
@@ -37,8 +38,8 @@ const BLOCK = `${header('01')}  build() {
         { id: 'block side', view: 'side', role: 'construction', kind: 'curve', closed: true, curve: { kind: 'polyline', points: [[-0.6, -0.3], [0.6, -0.3], [0.6, 0.3], [-0.6, 0.3]] } },
       ],
     };
-    m.drawing(board);
-    m.extrudeContour(board, 'block side', { depth: [-0.4, 0.4], tag: 'body' });
+    attachDrawing(m, board);
+    extrudeDrawingContour(m, board, 'block side', { depth: [-0.4, 0.4], tag: 'body' });
     m.uv.project({ mode: 'box', scale: 1 });
     return m.finish({ key: 'block' });
   },

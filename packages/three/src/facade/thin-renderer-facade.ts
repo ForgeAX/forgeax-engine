@@ -175,8 +175,7 @@ export class ThinRendererFacade {
     hdrFmt: 'rgba16float' as GPUTextureFormat,
     outFmt: 'rgba8unorm' as GPUTextureFormat,
     counts: { calls: 0, triangles: 0 } as { readonly calls: number; readonly triangles: number },
-    asyncSub: false,
-    asyncFid: -1,
+    queuedFrameId: undefined as number | undefined,
     asyncCachedFid: -1,
     asyncCounts: { calls: 0, triangles: 0 } as {
       readonly calls: number;
@@ -296,7 +295,11 @@ export class ThinRendererFacade {
   }
 
   startInit(): void {
-    this.initP = this.bootHost();
+    this.initP = this.bootHost().catch((error: unknown) => {
+      // Registration can fail after the standard renderer has allocated programs on a borrowed device.
+      this.dispose();
+      throw error;
+    });
     void this.initP.catch(() => undefined);
   }
 
@@ -603,7 +606,7 @@ export class ThinRendererFacade {
     });
     this.assets = this.createAssetBridge(mainSrc, sr);
     this.sceneSync = new SS.ThinThreeSceneSync(mainSrc, this.assets);
-    sr.setTrimHook(() => this.trimResourcePools());
+    sr.setTrimHook(() => this.releaseRetainedViews());
     const ka = target.assets as KA;
     for (const f of fg?.kernelFeatures ?? []) this.registerFeature(f);
     const vf = RK.createFroxelVolumetricFogFeature(ka, {
@@ -1203,11 +1206,10 @@ export class ThinRendererFacade {
       useAsync ? sr.submitExternalSceneFrameAsync(fi) : sr.renderExternalSceneFrame(fi),
     );
     this.st.lastSync = sync.stats;
-    this.st.asyncSub = useAsync;
-    if (useAsync) this.st.asyncFid = receipt.frameId;
+    this.st.queuedFrameId = receipt.queued ? receipt.frameId : undefined;
     this.st.counts = RK.resolveSubmittedFrameDrawCounts(
       receipt,
-      useAsync,
+      receipt.queued === true,
       sr.supportsScene4Bgl,
       sync.fallbackDraws.length,
       sync.stats.triangleCount,
@@ -1559,7 +1561,7 @@ export class ThinRendererFacade {
 
   async waitForGPU(): Promise<void> {
     if (!this.st.sr || !this.st.kernel) return;
-    this.st.sr.flush();
+    unw(this.st.sr.flush());
     await (this.st.kernel as { waitForIdle?: () => Promise<void> }).waitForIdle?.();
     await this.st.dev?.queue.onSubmittedWorkDone?.();
   }
@@ -1569,7 +1571,14 @@ export class ThinRendererFacade {
     )?.waitForPendingShaders?.();
   };
   trimResourcePools(): void {
-    this.st.sr?.trimPoolTextures();
+    if (this.st.sr) unw(this.st.sr.trimPoolTextures());
+    else this.releaseRetainedViews();
+  }
+  private releaseRetainedViews(): void {
+    this.sceneSync?.clearRetainedScene();
+    this.st.auxSync?.clearRetainedScene();
+    this.assets?.trimUnusedShaderPrograms();
+    this.st.auxAb?.trimUnusedShaderPrograms();
     for (const rt of this.isoTargets.values()) rt.dispose();
     this.isoTargets.clear();
   }
@@ -1591,8 +1600,8 @@ export class ThinRendererFacade {
   lastFrameCounts() {
     const resolved = RK.resolveKernelAsyncFrameCounts(
       this.st.kernel,
-      this.st.asyncSub,
-      this.st.asyncFid,
+      this.st.queuedFrameId !== undefined,
+      this.st.queuedFrameId ?? -1,
       this.st.asyncCachedFid,
       this.st.counts,
       this.st.asyncCounts,
@@ -1621,7 +1630,7 @@ export class ThinRendererFacade {
     const ka = this.st.kernel?.assets as KA | undefined;
     this.trimResourcePools();
     if (this.st.cf && ka) ka.destroyTexture(this.st.cf.id);
-    this.targetPool.disposeAll(ka, this.assets);
+    this.targetPool.disposeAll();
     this.tsl.flushCache();
     this.tsl.clearCache();
     for (const d of [

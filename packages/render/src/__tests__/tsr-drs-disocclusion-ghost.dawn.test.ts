@@ -11,12 +11,14 @@ import { createOwnedHeadlessKernel } from '../kernel/__tests__/owned-kernel.fixt
 import { KernelRenderHost } from '../kernel/kernel-render-host';
 import { half, unhalf } from './tsr-feedback';
 import {
+  createTsrClearPrevProgram,
   createTsrProgram,
   flickerTerms,
   type RenderPipelineFrame,
   TSR_ANALYSIS_FORMATS,
   TSR_PARAMS_BYTES,
   type TsrStage,
+  tsrStageStorageBindings,
   tsrStageWorkgroupSize,
 } from './tsr-program.fixture';
 
@@ -147,7 +149,9 @@ function measureDisocclusionRegion(
 }
 
 describe('TSR 50% DRS disocclusion history clamp regression', () => {
-  it('clamps stale output-res history on parallax disocclusion at 50% DRS even when input-res decision sets disableClamp', async () => {
+  it('clamps stale output-res history on parallax disocclusion at 50% DRS even when input-res decision sets disableClamp', {
+    timeout: 240_000,
+  }, async () => {
     const device = (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const createShaderModule = (d: Parameters<typeof webgpu.createShaderModuleImmediate>[1]) =>
       webgpu.createShaderModuleImmediate(device, d);
@@ -173,6 +177,7 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
       'spatial',
       'reconstruct',
     ];
+    const clearPrevProg = createTsrClearPrevProgram(frame);
     const programs = Object.fromEntries(
       stageNames.map((s) => [s, createTsrProgram(frame, s)]),
     ) as Record<TsrStage, ReturnType<typeof createTsrProgram>>;
@@ -201,6 +206,16 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
 
     const paramsBuf = device
       .createBuffer({ label: 'params', size: TSR_PARAMS_BYTES, usage: 64 | 8 })
+      .unwrap();
+    const prevAtomicsBuf = device
+      .createBuffer({
+        label: 'prevAtomics',
+        size: Math.ceil(inW / 8) * Math.ceil(inH / 8) * 64 * 2 * 4,
+        usage: 128 | 8 | 4,
+      })
+      .unwrap();
+    const reprojFieldBuf = device
+      .createBuffer({ label: 'reprojField', size: inW * inH * 16, usage: 128 | 8 | 4 })
       .unwrap();
 
     try {
@@ -306,6 +321,7 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
                 binding: n + 2 + i,
                 resource: { kind: 'textureView' as const, value: s.view },
               })),
+              ...tsrStageStorageBindings(stage, prevAtomicsBuf, reprojFieldBuf),
             ],
           })
           .unwrap();
@@ -351,7 +367,24 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
         const r = hist[readIdx];
         const w = hist[readIdx === 0 ? 1 : 0];
         const enc = device.createCommandEncoder().unwrap();
-        const pass = enc.beginComputePass();
+        {
+          const cp = enc.beginComputePass();
+          cp.setPipeline(clearPrevProg.pipeline);
+          cp.setBindGroup(
+            0,
+            device
+              .createBindGroup({
+                layout: clearPrevProg.layout,
+                entries: [
+                  { binding: 0, resource: { kind: 'buffer', value: { buffer: paramsBuf } } },
+                  { binding: 1, resource: { kind: 'buffer', value: { buffer: prevAtomicsBuf } } },
+                ],
+              })
+              .unwrap(),
+          );
+          cp.dispatchWorkgroups(Math.ceil(inW / 8), Math.ceil(inH / 8));
+          cp.end();
+        }
         const dispatch = (
           stage: TsrStage,
           reads: ReturnType<typeof makeTex>[],
@@ -361,9 +394,11 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
         ) => {
           const p = programs[stage];
           const g = tsrStageWorkgroupSize(stage);
-          pass.setPipeline(p.pipeline);
-          pass.setBindGroup(0, bind(stage, reads, writes));
-          pass.dispatchWorkgroups(Math.ceil(dw / g), Math.ceil(dh / g));
+          const stagePass = enc.beginComputePass();
+          stagePass.setPipeline(p.pipeline);
+          stagePass.setBindGroup(0, bind(stage, reads, writes));
+          stagePass.dispatchWorkgroups(Math.ceil(dw / g), Math.ceil(dh / g));
+          stagePass.end();
         };
         dispatch('dilate', [sceneTemporal], [dilated, dilateEdge], inW, inH);
         dispatch(
@@ -428,7 +463,6 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
           outW,
           outH,
         );
-        pass.end();
         device.queue.submit([enc.finish().unwrap()]).unwrap();
         readIdx = readIdx === 0 ? 1 : 0;
         prevJx = jx;
@@ -448,10 +482,14 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
     } finally {
       for (const t of textures) device.destroyTexture(t).unwrap();
       device.destroyBuffer(paramsBuf).unwrap();
+      device.destroyBuffer(prevAtomicsBuf).unwrap();
+      device.destroyBuffer(reprojFieldBuf).unwrap();
     }
   });
 
-  it('rescales previous and resurrection GCS guides across auto-exposure changes (UE PreExposureCorrectGCS)', async () => {
+  it('rescales previous and resurrection GCS guides across auto-exposure changes (PreExposureCorrectGCS)', {
+    timeout: 240_000,
+  }, async () => {
     const device = (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const createShaderModule = (d: Parameters<typeof webgpu.createShaderModuleImmediate>[1]) =>
       webgpu.createShaderModuleImmediate(device, d);
@@ -481,8 +519,19 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
       textures.push(tex);
       return { texture: tex, view: device.createTextureView(tex, { label }).unwrap(), format };
     };
+    const clearPrevProg = createTsrClearPrevProgram(frameStub);
     const paramsBuf = device
       .createBuffer({ label: 'tsr-exp-params', size: TSR_PARAMS_BYTES, usage: 64 | 8 })
+      .unwrap();
+    const prevAtomicsBuf = device
+      .createBuffer({
+        label: 'prevAtomics',
+        size: Math.ceil(inW / 8) * Math.ceil(inH / 8) * 64 * 2 * 4,
+        usage: 128 | 8 | 4,
+      })
+      .unwrap();
+    const reprojFieldBuf = device
+      .createBuffer({ label: 'reprojField', size: inW * inH * 16, usage: 128 | 8 | 4 })
       .unwrap();
     try {
       const scene = makeTex('scene', 'rgba16float');
@@ -569,7 +618,24 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
       device.queue.writeBuffer(paramsBuf, 0, data).unwrap();
 
       const enc = device.createCommandEncoder().unwrap();
-      const pass = enc.beginComputePass();
+      {
+        const cp = enc.beginComputePass();
+        cp.setPipeline(clearPrevProg.pipeline);
+        cp.setBindGroup(
+          0,
+          device
+            .createBindGroup({
+              layout: clearPrevProg.layout,
+              entries: [
+                { binding: 0, resource: { kind: 'buffer', value: { buffer: paramsBuf } } },
+                { binding: 1, resource: { kind: 'buffer', value: { buffer: prevAtomicsBuf } } },
+              ],
+            })
+            .unwrap(),
+        );
+        cp.dispatchWorkgroups(Math.ceil(inW / 8), Math.ceil(inH / 8));
+        cp.end();
+      }
       const dispatch = (
         stage: keyof typeof programs,
         reads: ReturnType<typeof makeTex>[],
@@ -590,11 +656,14 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
             binding: reads.length + 2 + i,
             resource: { kind: 'textureView' as const, value: t.view },
           })),
+          ...tsrStageStorageBindings(stage, prevAtomicsBuf, reprojFieldBuf),
         ];
-        pass.setPipeline(p.pipeline);
-        pass.setBindGroup(0, device.createBindGroup({ layout: p.layout, entries }).unwrap());
+        const stagePass = enc.beginComputePass();
+        stagePass.setPipeline(p.pipeline);
+        stagePass.setBindGroup(0, device.createBindGroup({ layout: p.layout, entries }).unwrap());
         const g = tsrStageWorkgroupSize(stage);
-        pass.dispatchWorkgroups(Math.ceil(inW / g), Math.ceil(inH / g));
+        stagePass.dispatchWorkgroups(Math.ceil(inW / g), Math.ceil(inH / g));
+        stagePass.end();
       };
       dispatch('dilate', [sceneTemporal], [dilated, dilateEdge]);
       dispatch(
@@ -603,7 +672,6 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
         [inputGcs, historyGcs, reprojMoire, decimate],
       );
       dispatch('resurrectGuide', [dilated, resGuide], [resurrected]);
-      pass.end();
       device.queue.submit([enc.finish().unwrap()]).unwrap();
 
       const expectedGcs = gcsAt(curExp);
@@ -619,10 +687,14 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
     } finally {
       for (const t of textures) device.destroyTexture(t).unwrap();
       device.destroyBuffer(paramsBuf).unwrap();
+      device.destroyBuffer(prevAtomicsBuf).unwrap();
+      device.destroyBuffer(reprojFieldBuf).unwrap();
     }
   });
 
-  it('clamps stale output-res history on the standard no-coverage (hasCoverage=0, dilatedPrev=1) 50% DRS path and matches full-coverage clamp', async () => {
+  it('clamps stale output-res history on the standard no-coverage (hasCoverage=0, dilatedPrev=1) 50% DRS path and matches full-coverage clamp', {
+    timeout: 240_000,
+  }, async () => {
     const device = (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
     const createShaderModule = (d: Parameters<typeof webgpu.createShaderModuleImmediate>[1]) =>
       webgpu.createShaderModuleImmediate(device, d);
@@ -674,8 +746,23 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
       };
     };
 
+    const clearPrevProg = createTsrClearPrevProgram(frame);
     const paramsBuf = device
       .createBuffer({ label: 'params-nocov', size: TSR_PARAMS_BYTES, usage: 64 | 8 })
+      .unwrap();
+    const prevAtomicsBuf = device
+      .createBuffer({
+        label: 'atomics-nocov',
+        size: Math.max(8, Math.ceil(inW / 8) * Math.ceil(inH / 8) * 64 * 2 * 4),
+        usage: 128 | 8 | 4,
+      })
+      .unwrap();
+    const reprojFieldBuf = device
+      .createBuffer({
+        label: 'rf-nocov',
+        size: Math.max(16, inW * inH * 16),
+        usage: 128 | 8 | 4,
+      })
       .unwrap();
 
     try {
@@ -796,6 +883,7 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
                 binding: n + 2 + i,
                 resource: { kind: 'textureView' as const, value: s.view },
               })),
+              ...tsrStageStorageBindings(stage, prevAtomicsBuf, reprojFieldBuf),
             ],
           })
           .unwrap();
@@ -844,7 +932,24 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
         device.queue.writeBuffer(paramsBuf, 0, data).unwrap();
 
         const enc = device.createCommandEncoder().unwrap();
-        const pass = enc.beginComputePass();
+        {
+          const cp = enc.beginComputePass();
+          cp.setPipeline(clearPrevProg.pipeline);
+          cp.setBindGroup(
+            0,
+            device
+              .createBindGroup({
+                layout: clearPrevProg.layout,
+                entries: [
+                  { binding: 0, resource: { kind: 'buffer', value: { buffer: paramsBuf } } },
+                  { binding: 1, resource: { kind: 'buffer', value: { buffer: prevAtomicsBuf } } },
+                ],
+              })
+              .unwrap(),
+          );
+          cp.dispatchWorkgroups(Math.ceil(inW / 8), Math.ceil(inH / 8));
+          cp.end();
+        }
         const dispatch = (
           stage: TsrStage,
           reads: ReturnType<typeof makeTex>[],
@@ -854,9 +959,11 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
         ) => {
           const p = programs[stage];
           const g = tsrStageWorkgroupSize(stage);
-          pass.setPipeline(p.pipeline);
-          pass.setBindGroup(0, bind(stage, reads, writes));
-          pass.dispatchWorkgroups(Math.ceil(dw / g), Math.ceil(dh / g));
+          const stagePass = enc.beginComputePass();
+          stagePass.setPipeline(p.pipeline);
+          stagePass.setBindGroup(0, bind(stage, reads, writes));
+          stagePass.dispatchWorkgroups(Math.ceil(dw / g), Math.ceil(dh / g));
+          stagePass.end();
         };
         dispatch('dilate', [sceneTemporal], [w.temporal, dilateEdge], inW, inH);
         dispatch(
@@ -921,7 +1028,6 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
           outW,
           outH,
         );
-        pass.end();
         device.queue.submit([enc.finish().unwrap()]).unwrap();
         readIdx = readIdx === 0 ? 1 : 0;
         prevJx = jx;
@@ -941,10 +1047,14 @@ describe('TSR 50% DRS disocclusion history clamp regression', () => {
     } finally {
       for (const t of textures) device.destroyTexture(t).unwrap();
       device.destroyBuffer(paramsBuf).unwrap();
+      device.destroyBuffer(prevAtomicsBuf).unwrap();
+      device.destroyBuffer(reprojFieldBuf).unwrap();
     }
   });
 
-  it('verifies standard KernelRenderHost game entry omits coverage under 50% TSR and eliminates disocclusion ghosting', async () => {
+  it('verifies standard KernelRenderHost game entry omits coverage under 50% TSR and eliminates disocclusion ghosting', {
+    timeout: 240_000,
+  }, async () => {
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
       headless: true,

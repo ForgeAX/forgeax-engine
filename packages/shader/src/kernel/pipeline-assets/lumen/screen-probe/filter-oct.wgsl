@@ -65,9 +65,17 @@ fn cs_main(
   let inv_max_angle = 1.0 / (10.0 * PI / 180.0);
 
   let b_disocc = c1.w >= 2.0;
-  let probe_moving = clamp(select(c1.w - 1.0, c1.w - 2.0, b_disocc), 0.0, 1.0);
-  // UE 5.9.0 LumenScreenProbeFiltering.usf: expand to 12 taps only when lighting is moving.
-  let expand_12 = probe_moving > 0.01;
+  let probe_moving = saturate(select(c1.w - 1.0, c1.w - 2.0, b_disocc));
+  // UE 5.9.0 LumenScreenProbeFiltering.usf:424-484: expand spatial filter to 12 taps and relax
+  // angle weight whenever temporal accumulation is reduced (moving hits or lighting jump tail).
+  let global_fast = select(clamp(u_lumen.pre_exposure.w, 0.0, 0.9), 0.0, u_lumen.pre_exposure.w >= 0.99);
+  let local_fast_amt = clamp(u_lumen.rc_origin0.w, 0.0, 0.9);
+  let in_local_jump =
+    local_fast_amt > 0.1 &&
+    u_lumen.local_dirty_sphere.w > 0.0 &&
+    length(cp - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
+  let expand_12 = probe_moving > 0.01 || global_fast > 0.1 || in_local_jump;
+  let relax_angle = b_disocc || expand_12;
 
   let center_valid = cs.a > 0.0005;
   var rad_sum = select(vec3<f32>(0.0), cs.rgb, center_valid);
@@ -139,14 +147,14 @@ fn cs_main(
     let n0 = sp_probe_hdr0[best_nidx];
     let pos_w = best_pos_w;
     var angle_w = 1.0;
-    if (!b_disocc && center_valid) {
+    if (!relax_angle && center_valid) {
       let n_hit_d = min(ns.a, cs.a) * max_dist;
       let n_hit_pos = n0.xyz + cone_dir * n_hit_d;
       let to_hit = n_hit_pos - cp;
       let to_hit_len = length(to_hit);
       if (to_hit_len > 1e-4) {
         let n_angle = acos(clamp(dot(to_hit / to_hit_len, cone_dir), -1.0, 1.0));
-        angle_w = 1.0 - clamp(n_angle * inv_max_angle, 0.0, 1.0);
+        angle_w = 1.0 - saturate(n_angle * inv_max_angle);
       }
     }
     let w = pos_w * angle_w;

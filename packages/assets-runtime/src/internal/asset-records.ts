@@ -1624,12 +1624,16 @@ export class AssetRecords implements AssetReferenceOwner {
   }
 
   /** A public read is an independently owned value, including every binary view. */
-  read<T>(handle: number): Result<T, AssetError> {
+  read<T>(handle: number, storage: 'detached' | 'copy' = 'detached'): Result<T, AssetError> {
+    if (storage === 'copy') {
+      const conflict = this.mutationError();
+      if (conflict !== undefined) return err(conflict);
+    }
     const found = this.storedEntry(handle);
     if (!found.ok) return found;
     const mesh = splitMesh(found.value);
     return mesh === undefined
-      ? this.capture(found.value.value as T, 'detached')
+      ? this.capture(found.value.value as T, storage)
       : ok(copyCpuMesh(mesh) as T);
   }
 

@@ -5,8 +5,8 @@ fn thin_deck(h: f32, p: f32, center: f32, half_w: f32, peak_base: f32, peak_gain
   let d = (h - center) / max(half_w, 0.03);
   let r = 0.38;
   let dist = sqrt(d * d + r * r) - r;
-  let raw = (peak_base + peak_gain * sqrt(clamp(p, 0.0, 1.0))) - 0.19 * dist;
-  return clamp(mix(0.14, raw, v_ramp), 0.0, 1.0);
+  let raw = (peak_base + peak_gain * sqrt(saturate(p))) - 0.19 * dist;
+  return saturate(mix(0.14, raw, v_ramp));
 }
 
 @fragment

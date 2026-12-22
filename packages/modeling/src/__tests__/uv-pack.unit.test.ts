@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { measureUv } from '../compute/uv-ts';
 import { type Model, model, type OpReport } from '../model';
+import { arrayGeometry, rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 type Metrics = Record<string, number>;
@@ -35,7 +36,7 @@ function ringsAndChips(): Model {
       segments: 32,
       label: `w${i}`,
     });
-    m.translate(sel.createdBy(`w${i}`), [i * 2, 0, 0]);
+    m.transform(sel.createdBy(`w${i}`), [1, 0, 0, i * 2, 0, 1, 0, 0, 0, 0, 1, 0]);
   }
   for (let i = 0; i < 24; i++) {
     const [x, z] = [i * 0.3, 3];
@@ -99,7 +100,7 @@ describe('uv.pack raster', () => {
       for (let i = 0; i < 6; i++)
         m.box({ size: [0.6 + 0.1 * i, 0.4, 0.08], center: [i * 1.2, 0, 0] });
       m.bevel(sel.edges.dihedral('>', 30), { width: 0.012, segments: 3 });
-      m.markSharp(sel.edges.dihedral('>', 25));
+      m.attributes(sel.edges.dihedral('>', 25), { sharp: true });
       expect(m.uv.auto({ resolution: 1024, padding: 4 }).status).toBe('ok');
       return m;
     };
@@ -119,7 +120,7 @@ describe('uv.pack raster', () => {
       const m = model();
       for (let i = 0; i < 4; i++)
         m.box({ size: [0.9 + 0.17 * i, 0.5 + 0.11 * i, 0.31 + 0.07 * i], center: [i * 2, 0, 0] });
-      m.markSharp(sel.edges.dihedral('>', 30));
+      m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
       m.uv.unwrap({ seams: 'sharp' });
       expect(m.uv.pack({ resolution: RES, padding: 4, method: 'raster', snap }).status).toBe('ok');
       expect(m.validate({ uniqueUv: true }).issues.map((i) => i.code)).not.toContain('uv-overlap');
@@ -154,8 +155,11 @@ describe('uv.pack raster', () => {
   it('stacks congruent islands on one placement with identical UVs', () => {
     const m = model();
     m.box({ size: [0.2, 0.1, 0.05], label: 'part' });
-    m.array(sel.createdBy('part'), { linear: { count: 5, offset: [0.5, 0, 0] }, label: 'copy' });
-    m.markSharp(sel.edges.dihedral('>', 30));
+    arrayGeometry(m, sel.createdBy('part'), {
+      linear: { count: 5, offset: [0.5, 0, 0] },
+      label: 'copy',
+    });
+    m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     m.uv.unwrap({ seams: 'sharp' });
     const r = m.uv.pack({ resolution: 128, padding: 2, stack: true });
     const k = metrics(r);
@@ -169,11 +173,11 @@ describe('uv.pack raster', () => {
   it('packs several sessions into one atlas (with) and honors a density target', () => {
     const a = model();
     a.box({ size: [1, 1, 1] });
-    a.markSharp(sel.edges.dihedral('>', 30));
+    a.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     a.uv.unwrap({ seams: 'sharp' });
     const b = model();
     b.box({ size: [0.5, 2, 0.5] });
-    b.markSharp(sel.edges.dihedral('>', 30));
+    b.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     b.uv.unwrap({ seams: 'sharp' });
     const both = [a, b];
     for (const m of both)
@@ -201,13 +205,13 @@ describe('uv.pack raster', () => {
     expect(ub.every(([u, v]) => u >= 0 && u <= 1 && v >= 0 && v <= 1)).toBe(true);
     const d = model();
     d.box({ size: [1, 1, 1] });
-    d.markSharp(sel.edges.dihedral('>', 30));
+    d.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     d.uv.unwrap({ seams: 'sharp' });
     const target = metrics(d.uv.pack({ resolution: 512, padding: 4, density: { target: 100 } }));
     expect(target.texelsPerMeter).toBeCloseTo(100, 6);
     const big = model();
     big.box({ size: [1, 1, 1] });
-    big.markSharp(sel.edges.dihedral('>', 30));
+    big.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     big.uv.unwrap({ seams: 'sharp' });
     big.uv.pack({ resolution: 512, padding: 4, density: { target: 300, tolerance: 0.1 } });
     expect(big.poisoned?.code).toBe('model-precondition');
@@ -285,7 +289,7 @@ describe('uv.unwrap rectify', () => {
       radialSegments: 24,
       heightSegments: 4,
     });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     const r = m.uv.auto({ resolution: 256, padding: 2, method: 'rectify' });
     expect(r.status).toBe('ok');
     const info = r.diagnostics?.find((d) => d.severity === 'info' && /uv.auto/.test(d.message));
@@ -298,11 +302,12 @@ describe('uv.unwrap rectify', () => {
   it('warns when a grid does not develop (falsifier: a domed patch)', () => {
     const m = model();
     m.plane({ width: 2, height: 2, widthSegments: 8, heightSegments: 8 });
-    const mesh = m.editMesh;
-    for (const v of mesh.vertices()) {
-      const [x, y] = mesh.position(v) as [number, number, number];
-      mesh.setPosition(v, x, y, 2 * Math.max(0, 1 - (x * x + y * y) / 2));
-    }
+    m.editSnapshot(m.readSnapshot(), (mesh) => {
+      for (const v of mesh.vertices()) {
+        const [x, y] = mesh.position(v) as [number, number, number];
+        mesh.setPosition(v, x, y, 2 * Math.max(0, 1 - (x * x + y * y) / 2));
+      }
+    });
     const r = m.uv.unwrap({ method: 'rectify' });
     expect(r.status).toBe('ok');
     expect(warnings(r).join()).toMatch(/do not develop as straight grids/);
@@ -370,9 +375,9 @@ describe('uv.pack groups and straight orientation', () => {
           center: [i * 2, 0, 0],
           label: `b${i}`,
         });
-        m.tag(sel.createdBy(`b${i}`), i % 2 === 0 ? 'even' : 'odd');
+        m.attributes(sel.createdBy(`b${i}`), { tag: i % 2 === 0 ? 'even' : 'odd' });
       }
-      m.markSharp(sel.edges.dihedral('>', 30));
+      m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
       m.uv.unwrap({ seams: 'sharp' });
       const r = m.uv.pack({
         resolution: 256,
@@ -394,7 +399,7 @@ describe('uv.pack groups and straight orientation', () => {
   it('rotate puts a tilted rectangle on the u/v axes', () => {
     const m = model();
     m.plane({ width: 4, height: 1, widthSegments: 4, heightSegments: 1 });
-    m.rotate(sel.all(), 'y', 33);
+    m.transform(sel.all(), rotateMatrix('y', 33));
     m.uv.unwrap({ seams: 'sharp' });
     expect(m.uv.pack({ resolution: 256, padding: 4, method: 'raster', rotate: true }).status).toBe(
       'ok',

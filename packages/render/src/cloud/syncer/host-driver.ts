@@ -26,6 +26,50 @@ import {
   EcsMediumFrameSync,
   type SurfaceDynamicInputStats,
 } from './index';
+/**
+ * Matches UE 5.9 `VolumetricCloud.usf` (`GetSkySHDiffuseSimple(float3(0, 0, 0))`):
+ * when SkyAtmosphere is absent, clouds sample the isotropic SH diffuse DC term from
+ * the bound Skylight cubemap, falling back to hemisphere Skylight radiance.
+ */
+export function resolveCloudSkyRadiance(
+  envBinding:
+    | {
+        readonly envSkySh?: Float32Array | undefined;
+        readonly envCubeIntensity?: number | undefined;
+        readonly envCubeTint?: readonly [number, number, number] | undefined;
+      }
+    | undefined,
+  skylight:
+    | {
+        readonly skyColor?: readonly [number, number, number] | undefined;
+        readonly groundColor?: readonly [number, number, number] | undefined;
+        readonly intensity?: number | undefined;
+      }
+    | undefined,
+): readonly [number, number, number] | undefined {
+  const sh = envBinding?.envSkySh;
+  const cubeIntensity = envBinding?.envCubeIntensity ?? 0;
+  if (sh !== undefined && sh.length >= 12 && cubeIntensity > 0) {
+    const tint = envBinding?.envCubeTint ?? [1, 1, 1];
+    return [
+      Math.max(0, sh[3] ?? 0) * tint[0] * cubeIntensity,
+      Math.max(0, sh[7] ?? 0) * tint[1] * cubeIntensity,
+      Math.max(0, sh[11] ?? 0) * tint[2] * cubeIntensity,
+    ];
+  }
+  const intensity = skylight?.intensity ?? 0;
+  if (skylight !== undefined && intensity > 0 && skylight.skyColor !== undefined) {
+    const sky = skylight.skyColor;
+    const gnd = skylight.groundColor ?? sky;
+    return [
+      0.5 * (sky[0] + gnd[0]) * intensity,
+      0.5 * (sky[1] + gnd[1]) * intensity,
+      0.5 * (sky[2] + gnd[2]) * intensity,
+    ];
+  }
+  return undefined;
+}
+
 export interface CloudHostHooks {
   readonly assets: KernelAssetApi & KernelOwnedAssetApi;
   readonly renderer: KernelStandardSceneRenderer;
@@ -201,9 +245,11 @@ export class CloudHostDriver {
     this.hooks.renderer.setCloudShadowSource(handle.surfaceShadow);
     this.layer = handle;
     this.hooks.getAtmosphere()?.setCloudShadowSource(handle.atmosphereShadow);
+    this.hooks.getAtmosphere()?.setCloudSkyCaptureSource?.(handle.skyCapture);
     this.hooks.onOwnedDisposer(handle.feature.name, () => {
       this.hooks.renderer.setCloudShadowSource(undefined);
       this.hooks.getAtmosphere()?.setCloudShadowSource(undefined);
+      this.hooks.getAtmosphere()?.setCloudSkyCaptureSource?.(undefined);
       this.layer = undefined;
       handle.dispose();
     });

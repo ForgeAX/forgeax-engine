@@ -1,3 +1,3 @@
-    if ((in.obj_meta.y & light.flags_meta.w) == 0u) {
+    if (!lightingChannelsMatch(light.flags_meta.w, in.obj_meta.y)) {
       continue;
     }

@@ -1,3 +1,4 @@
+import { kelvinToLinearRgb } from '@forgeax/engine-types';
 import type {
   AtmosphereSkyKernelFeatureHandle,
   AtmosphereSkyKernelFeatureOptions,
@@ -13,8 +14,10 @@ import type {
   GtaoKernelFeatureOptions,
   KernelError,
   KernelStandardFrameInput,
-  LightShaftsKernelFeatureHandle,
-  LightShaftsKernelFeatureOptions,
+  LightShaftBloomKernelFeatureHandle,
+  LightShaftBloomKernelFeatureOptions,
+  LightShaftOcclusionKernelFeatureHandle,
+  LightShaftOcclusionKernelFeatureOptions,
   LumenHwrtKernelFeatureHandle,
   LumenHwrtKernelFeatureOptions,
   Result,
@@ -26,8 +29,12 @@ import type {
   TsrKernelFeatureHandle,
   TsrKernelFeatureOptions,
 } from '../core-index.js';
-import { VolumetricFogSamplingValue } from './contracts/index.js';
+import {
+  type LightShaftsInvalidParameterError,
+  VolumetricFogSamplingValue,
+} from './contracts/index.js';
 import type { EcsLumenAutowireConfig } from './contracts/standard-profile.js';
+import { type LightShaftFrameContext, LightShaftSync, type ShaftHost } from './light-shaft-sync.js';
 import { buildAtmosphereSkyParams, writeKernelPoseMatrixAt } from './scene-helpers.js';
 
 export type KernelAmbientOcclusionInput = Readonly<Record<'radius' | 'intensity', number>> & {
@@ -35,6 +42,7 @@ export type KernelAmbientOcclusionInput = Readonly<Record<'radius' | 'intensity'
 } & Partial<Record<'bias' | 'power' | 'fadeDistance' | 'fadeRadius' | 'quality', number>>;
 
 export interface KernelAutowireHostAdapter<TWorld = unknown> {
+  readonly supportsCompute?: boolean;
   readonly outputFormat?: string | undefined;
   enableAtmosphereSky(
     o?: AtmosphereSkyKernelFeatureOptions,
@@ -51,9 +59,12 @@ export interface KernelAutowireHostAdapter<TWorld = unknown> {
   enableVolumetricFog(
     o?: FroxelVolumetricFogFeatureOptions,
   ): Result<FroxelVolumetricFogFeatureHandle, KernelError>;
-  enableLightShafts?(
-    o?: LightShaftsKernelFeatureOptions,
-  ): Result<LightShaftsKernelFeatureHandle, KernelError>;
+  enableLightShaftOcclusion?(
+    o?: LightShaftOcclusionKernelFeatureOptions,
+  ): Result<LightShaftOcclusionKernelFeatureHandle, KernelError>;
+  enableLightShaftBloom?(
+    o?: LightShaftBloomKernelFeatureOptions,
+  ): Result<LightShaftBloomKernelFeatureHandle, KernelError>;
   enableLumenHwrt?(
     o?: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'>,
   ): Result<LumenHwrtKernelFeatureHandle, KernelError>;
@@ -61,6 +72,7 @@ export interface KernelAutowireHostAdapter<TWorld = unknown> {
   setFeatureEnabled(name: string, enabled: boolean): boolean;
   invalidateFeatureGraph?(): void;
   setInAutowireSync?(active: boolean): void;
+  releaseRetiredCameraHistory?(viewKey: string): void;
   resolveVolumeTextureId?(world: TWorld, handle: number): TextureId | undefined;
 }
 
@@ -73,7 +85,6 @@ export interface KernelAutowireComponents {
   readonly SpotLight: unknown;
   readonly Skylight: unknown;
   readonly ScreenSpaceReflection: unknown;
-  readonly LightShafts: { readonly name: string };
   readonly VolumetricFog: { readonly name: string };
   readonly Transform: unknown;
   readonly GlobalTransform: unknown;
@@ -83,10 +94,7 @@ export interface KernelAutowireComponents {
   readonly exposureAutoUe: number;
   readonly aoInherit: number;
   readonly getActiveCameraEntity: (world: unknown) => unknown;
-  readonly resolveLightShafts: (raw: unknown) => {
-    readonly ok: boolean;
-    readonly value?: Record<string, unknown> | undefined;
-  };
+  readonly onLightShaftError: (world: unknown, error: LightShaftsInvalidParameterError) => void;
 }
 
 interface WorldRowLike {
@@ -192,6 +200,19 @@ function readEntityWorldPos(
   return [scratch[12] ?? 0, scratch[13] ?? 0, scratch[14] ?? 0];
 }
 
+function resolveVolumeLightColor(
+  color: ArrayLike<number> | undefined,
+  useTemperature: unknown,
+  temperature: unknown,
+): readonly [number, number, number] {
+  const base = readVec3Clamped(color, 1, 1, 1, 0);
+  if (useTemperature !== true) return base;
+  const kelvin =
+    typeof temperature === 'number' && Number.isFinite(temperature) ? temperature : 6500;
+  const k = kelvinToLinearRgb(kelvin);
+  return [base[0] * k[0], base[1] * k[1], base[2] * k[2]];
+}
+
 function readSun(world: WorldLike, comps: KernelAutowireComponents): SunSnapshot | undefined {
   const q = world.query({ read: [comps.DirectionalLight] });
   if (!q.ok) return undefined;
@@ -200,6 +221,8 @@ function readSun(world: WorldLike, comps: KernelAutowireComponents): SunSnapshot
     const dl = lr.get(comps.DirectionalLight) as {
       readonly direction: ArrayLike<number>;
       readonly color: ArrayLike<number>;
+      readonly useTemperature?: boolean;
+      readonly temperature?: number;
       readonly intensity: number;
       readonly castShadow?: boolean;
       readonly shadowFilter?: number;
@@ -214,7 +237,7 @@ function readSun(world: WorldLike, comps: KernelAutowireComponents): SunSnapshot
       shadowFilter: typeof dl.shadowFilter === 'number' ? Math.round(dl.shadowFilter) : 0,
       rawDir,
       towardSun: [dx / l, dy / l, dz / l],
-      color: readVec3Clamped(dl.color, 1, 1, 1, 0),
+      color: resolveVolumeLightColor(dl.color, dl.useTemperature, dl.temperature),
       intensity:
         typeof dl.intensity === 'number' && Number.isFinite(dl.intensity)
           ? Math.max(0, dl.intensity)
@@ -233,10 +256,17 @@ function resolveSpotForVolume(
   const spotRes = world.get(entity, comps.SpotLight);
   if (!spotRes.ok) return undefined;
   const sl = spotRes.value as {
+    readonly castShadow?: boolean;
+    readonly castVolumetricShadow?: boolean;
+    readonly depthBias?: number;
+    readonly shadowIntensity?: number;
+    readonly pcfKernelSize?: number;
     readonly outerConeDeg: number;
     readonly innerConeDeg: number;
     readonly direction: ArrayLike<number>;
     readonly color: ArrayLike<number>;
+    readonly useTemperature?: boolean;
+    readonly temperature?: number;
     readonly intensity: number;
     readonly range: number;
     readonly decay: number;
@@ -245,14 +275,16 @@ function resolveSpotForVolume(
   const innerDeg = Number.isFinite(sl.innerConeDeg) ? Math.min(sl.innerConeDeg, outerDeg) : 0;
   const pos = readEntityWorldPos(world, comps, entity, scratch);
   const dir = readVec3Clamped(sl.direction, 0, -1, 0, -1e9);
-  const color = readVec3Clamped(sl.color, 1, 1, 1, 0);
+  const color = resolveVolumeLightColor(sl.color, sl.useTemperature, sl.temperature);
   const intensity = Number.isFinite(sl.intensity) ? Math.max(0, sl.intensity) : 1;
   const range = Number.isFinite(sl.range) && sl.range > 0 ? sl.range : 50;
   const decay = Number.isFinite(sl.decay) ? Math.max(0, sl.decay) : 2;
   const outerCos = Math.cos((outerDeg * Math.PI) / 180);
   const innerCos = Math.cos((innerDeg * Math.PI) / 180);
   const key = Number(entity);
+  const shadowed = sl.castShadow === true && sl.castVolumetricShadow === true;
   return {
+    castShadow: shadowed,
     lightKind: 'spot',
     primaryEntityKey: key,
     pointEntityKey: -1,
@@ -266,6 +298,14 @@ function resolveSpotForVolume(
     lightOuterCos: outerCos,
     lightInnerCos: innerCos,
     spotLight: {
+      ...(shadowed
+        ? {
+            shadowEntity: key,
+            shadowBias: sl.depthBias,
+            shadowIntensity: sl.shadowIntensity,
+            pcfWidth: sl.pcfKernelSize,
+          }
+        : {}),
       position: pos,
       direction: dir,
       color,
@@ -288,12 +328,14 @@ function resolvePointForVolume(
   if (!ptRes.ok) return undefined;
   const pl = ptRes.value as {
     readonly color: ArrayLike<number>;
+    readonly useTemperature?: boolean;
+    readonly temperature?: number;
     readonly intensity: number;
     readonly range: number;
     readonly decay: number;
   };
   const pos = readEntityWorldPos(world, comps, entity, scratch);
-  const color = readVec3Clamped(pl.color, 1, 1, 1, 0);
+  const color = resolveVolumeLightColor(pl.color, pl.useTemperature, pl.temperature);
   const intensity = Number.isFinite(pl.intensity) ? Math.max(0, pl.intensity) : 1;
   const range = Number.isFinite(pl.range) && pl.range > 0 ? pl.range : 50;
   const decay = Number.isFinite(pl.decay) ? Math.max(0, pl.decay) : 2;
@@ -325,6 +367,8 @@ function resolveDirForVolume(
   const dl = dirRes.value as {
     readonly direction: ArrayLike<number>;
     readonly color: ArrayLike<number>;
+    readonly useTemperature?: boolean;
+    readonly temperature?: number;
     readonly intensity: number;
     readonly castShadow?: boolean;
   };
@@ -336,7 +380,7 @@ function resolveDirForVolume(
     spotEntityKey: -1,
     lightPosition: [0, 0, 0],
     lightDirection: readVec3Clamped(dl.direction, 0, -1, 0, -1e9),
-    lightColor: readVec3Clamped(dl.color, 1, 1, 1, 0),
+    lightColor: resolveVolumeLightColor(dl.color, dl.useTemperature, dl.temperature),
     lightIntensity: Number.isFinite(dl.intensity) ? Math.max(0, dl.intensity) : 1,
     lightRange: 1e6,
     lightDecay: 0,
@@ -472,6 +516,128 @@ function hasValidBounds3(
   return true;
 }
 
+const MAX_SCENE_LOCAL_VOLUME_LIGHTS = 32;
+
+function collectSceneLocalLightsForVolume(
+  world: WorldLike,
+  comps: KernelAutowireComponents,
+  scratch: Float32Array,
+): FroxelVolumetricPunctualLight[] {
+  const candidates: FroxelVolumetricPunctualLight[] = [];
+  const ptQ = world.query({ read: [comps.PointLight] });
+  if (ptQ.ok) {
+    ptQ.value.forEach((row) => {
+      const resolved = resolvePointForVolume(world, comps, row.entity, scratch);
+      if (resolved?.pointLight && resolved.pointLight.intensity > 0) {
+        candidates.push({ kind: 'point', ...resolved.pointLight });
+      }
+    });
+  }
+  const spQ = world.query({ read: [comps.SpotLight] });
+  if (spQ.ok) {
+    spQ.value.forEach((row) => {
+      const resolved = resolveSpotForVolume(world, comps, row.entity, scratch);
+      if (resolved?.spotLight && resolved.spotLight.intensity > 0) {
+        candidates.push({ kind: 'spot', ...resolved.spotLight });
+      }
+    });
+  }
+  if (candidates.length <= MAX_SCENE_LOCAL_VOLUME_LIGHTS) return candidates;
+  candidates.sort((a, b) => b.intensity - a.intensity);
+  return candidates.slice(0, MAX_SCENE_LOCAL_VOLUME_LIGHTS);
+}
+
+function isValidVolumeEntityRef(ref: unknown): boolean {
+  return ref != null && Number(ref) !== NULL_ENTITY_HANDLE && Number(ref) > 0;
+}
+
+function buildVolumetricMediumBounds(
+  min: ArrayLike<number> | undefined,
+  max: ArrayLike<number> | undefined,
+):
+  | {
+      readonly boundsMin: readonly [number, number, number];
+      readonly boundsMax: readonly [number, number, number];
+    }
+  | undefined {
+  if (!hasValidBounds3(min, max)) return undefined;
+  return {
+    boundsMin: [min?.[0] ?? 0, min?.[1] ?? 0, min?.[2] ?? 0] as const,
+    boundsMax: [max?.[0] ?? 1, max?.[1] ?? 1, max?.[2] ?? 1] as const,
+  };
+}
+
+interface RawVolumetricFogRow {
+  readonly light?: unknown;
+  readonly spotLight?: unknown;
+  readonly density?: unknown;
+  readonly generatedDensity?: unknown;
+  readonly sampling?: unknown;
+  readonly heightFalloff?: unknown;
+  readonly baseHeight?: unknown;
+  readonly boundsMin?: ArrayLike<number>;
+  readonly boundsMax?: ArrayLike<number>;
+  readonly extinction?: ArrayLike<number>;
+  readonly albedo?: ArrayLike<number>;
+  readonly emission?: ArrayLike<number>;
+  readonly anisotropy?: unknown;
+  readonly maxDistance?: unknown;
+}
+
+function buildSingleVolumetricMedium<TWorld>(
+  rawWorld: TWorld,
+  world: WorldLike,
+  host: KernelAutowireHostAdapter<TWorld>,
+  sourceEntity: number,
+  v: RawVolumetricFogRow,
+  resolved: ResolvedVolumeLight,
+  localLights: readonly FroxelVolumetricPunctualLight[] | undefined,
+): FroxelVolumetricMediumInput {
+  const rawExt = readVec3Clamped(v.extinction, 0.04, 0.04, 0.04, 0);
+  const genH = Number(v.generatedDensity ?? 0);
+  const densityHandle = genH > 0 ? genH : Number(v.density ?? 0);
+  const samp = normalizeVolumeSampling(Number(v.sampling ?? 0));
+  const densityTextureId =
+    samp === VolumetricFogSamplingValue.uniform || densityHandle <= 0
+      ? undefined
+      : host.resolveVolumeTextureId?.(rawWorld, densityHandle);
+  const meta = readVolumeDensityAssetMeta(world, densityHandle, samp);
+  const scale = densityTextureId !== undefined ? 1 : meta.scale;
+  const bounds = buildVolumetricMediumBounds(v.boundsMin, v.boundsMax);
+  return {
+    ...(bounds ?? {}),
+    ...(bounds === undefined && samp === VolumetricFogSamplingValue.uniform
+      ? {
+          globalFogEntity: sourceEntity,
+          heightFalloff: clampNum(v.heightFalloff, 0, Infinity, 0),
+          baseHeight: clampNum(v.baseHeight, -Infinity, Infinity, 0),
+        }
+      : {}),
+    extinction: [rawExt[0] * scale, rawExt[1] * scale, rawExt[2] * scale],
+    albedo: readVec3Clamped(v.albedo, 0.85, 0.85, 0.85, 0),
+    emission: readVec3Clamped(v.emission, 0, 0, 0, 0),
+    anisotropy: clampNum(v.anisotropy, -0.95, 0.95, 0),
+    maxDistance: clampNum(v.maxDistance, 0.5, 10_000, 100),
+    ...(densityTextureId === undefined ? {} : { densityTextureId }),
+    densityLogicalDepth: meta.logicalDepth,
+    samplingMode: densityTextureId !== undefined ? samp : 3,
+    primaryLightUnits: 'photometric',
+    lightKind: resolved.lightKind,
+    lightPosition: resolved.lightPosition,
+    lightDirection: resolved.lightDirection,
+    lightColor: resolved.lightColor,
+    lightIntensity: resolved.lightIntensity,
+    lightRange: resolved.lightRange,
+    lightDecay: resolved.lightDecay,
+    lightOuterCos: resolved.lightOuterCos,
+    lightInnerCos: resolved.lightInnerCos,
+    castShadow: resolved.castShadow,
+    ...(resolved.pointLight === undefined ? {} : { pointLight: resolved.pointLight }),
+    ...(resolved.spotLight === undefined ? {} : { spotLight: resolved.spotLight }),
+    ...(localLights === undefined ? {} : { localLights }),
+  };
+}
+
 function extractVolumetricMediaFromWorld<TWorld>(
   rawWorld: TWorld,
   world: WorldLike,
@@ -488,70 +654,28 @@ function extractVolumetricMediaFromWorld<TWorld>(
   if (!fogQ.ok) return { media: [], entities: [] };
   const media: FroxelVolumetricMediumInput[] = [];
   const entities: VolumeLightEntityKeys[] = [];
+  let cachedLocalLights: FroxelVolumetricPunctualLight[] | undefined;
   fogQ.value.forEach((row) => {
     if (media.length >= 11) return;
-    const v = row.get(vfC) as {
-      readonly light?: unknown;
-      readonly spotLight?: unknown;
-      readonly density?: unknown;
-      readonly generatedDensity?: unknown;
-      readonly sampling?: unknown;
-      readonly boundsMin?: ArrayLike<number>;
-      readonly boundsMax?: ArrayLike<number>;
-      readonly extinction?: ArrayLike<number>;
-      readonly albedo?: ArrayLike<number>;
-      readonly emission?: ArrayLike<number>;
-      readonly anisotropy?: unknown;
-      readonly maxDistance?: unknown;
-    };
+    const v = row.get(vfC) as RawVolumetricFogRow;
+    const hasExplicitLight = isValidVolumeEntityRef(v.light) || isValidVolumeEntityRef(v.spotLight);
+    if (!hasExplicitLight && cachedLocalLights === undefined) {
+      cachedLocalLights = collectSceneLocalLightsForVolume(world, comps, scratch);
+    }
+    const localLights =
+      !hasExplicitLight && cachedLocalLights?.length ? cachedLocalLights : undefined;
     const resolved = resolveLightForVolume(world, comps, v.light, v.spotLight, sun, scratch);
-    const rawExt = readVec3Clamped(v.extinction, 0.04, 0.04, 0.04, 0);
-    const genH = Number(v.generatedDensity ?? 0);
-    const densityHandle = genH > 0 ? genH : Number(v.density ?? 0);
-    const samp = normalizeVolumeSampling(Number(v.sampling ?? 0));
-    const densityTextureId =
-      samp === VolumetricFogSamplingValue.uniform || densityHandle <= 0
-        ? undefined
-        : host.resolveVolumeTextureId?.(rawWorld, densityHandle);
-    const meta = readVolumeDensityAssetMeta(world, densityHandle, samp);
-    const scale = densityTextureId !== undefined ? 1 : meta.scale;
-    const bounded = hasValidBounds3(v.boundsMin, v.boundsMax);
-    media.push({
-      ...(bounded
-        ? {
-            boundsMin: [
-              v.boundsMin?.[0] ?? 0,
-              v.boundsMin?.[1] ?? 0,
-              v.boundsMin?.[2] ?? 0,
-            ] as const,
-            boundsMax: [
-              v.boundsMax?.[0] ?? 1,
-              v.boundsMax?.[1] ?? 1,
-              v.boundsMax?.[2] ?? 1,
-            ] as const,
-          }
-        : {}),
-      extinction: [rawExt[0] * scale, rawExt[1] * scale, rawExt[2] * scale],
-      albedo: readVec3Clamped(v.albedo, 0.85, 0.85, 0.85, 0),
-      emission: readVec3Clamped(v.emission, 0, 0, 0, 0),
-      anisotropy: clampNum(v.anisotropy, -0.95, 0.95, 0),
-      maxDistance: clampNum(v.maxDistance, 0.5, 10_000, 100),
-      ...(densityTextureId === undefined ? {} : { densityTextureId }),
-      densityLogicalDepth: meta.logicalDepth,
-      samplingMode: densityTextureId !== undefined ? samp : 3,
-      lightKind: resolved.lightKind,
-      lightPosition: resolved.lightPosition,
-      lightDirection: resolved.lightDirection,
-      lightColor: resolved.lightColor,
-      lightIntensity: resolved.lightIntensity,
-      lightRange: resolved.lightRange,
-      lightDecay: resolved.lightDecay,
-      lightOuterCos: resolved.lightOuterCos,
-      lightInnerCos: resolved.lightInnerCos,
-      castShadow: resolved.castShadow,
-      ...(resolved.pointLight === undefined ? {} : { pointLight: resolved.pointLight }),
-      ...(resolved.spotLight === undefined ? {} : { spotLight: resolved.spotLight }),
-    });
+    media.push(
+      buildSingleVolumetricMedium(
+        rawWorld,
+        world,
+        host,
+        Number(row.entity),
+        v,
+        resolved,
+        localLights,
+      ),
+    );
     entities.push({
       primaryEntityKey: resolved.primaryEntityKey,
       pointEntityKey: resolved.pointEntityKey,
@@ -571,28 +695,30 @@ export class KernelAutowireSync<TWorld = unknown> {
     fog?: FroxelVolumetricFogFeatureHandle | undefined;
     fogEnabled?: boolean | undefined;
     ssr?: SsrKernelFeatureHandle | undefined;
-    shafts?: LightShaftsKernelFeatureHandle | undefined;
     tsr?: TsrKernelFeatureHandle | undefined;
     tsrEnabled?: boolean | undefined;
     taa?: TaaKernelFeatureHandle | undefined;
     taaEnabled?: boolean | undefined;
     taaBlend?: number | undefined;
     ae?: AutoExposureKernelFeatureHandle | undefined;
+    aeEnabled?: boolean;
     aeHalf?: boolean | undefined;
   } = {};
   private pcssActive = false;
-  private lightShaftsActive = false;
+  private primarySunEntity: number | undefined;
+  private readonly shafts = new LightShaftSync();
   private msaaSampleCount: 1 | 4 = 1;
+  private readonly seenCameraKeysByWorld = new WeakMap<object, Set<number>>();
   private volMedia: FroxelVolumetricMediumInput[] = [];
   private volEntities: VolumeLightEntityKeys[] = [];
   private aoInput: KernelAmbientOcclusionInput | undefined;
   private aerialInput: KernelStandardFrameInput['atmosphereAerial'] | undefined;
   private skyIblSig: string | undefined;
-  private skyFound = false;
-  private skyIntensity = 1;
   private atmoEnabled: boolean | undefined;
   private atmoAerialEnabled: boolean | undefined;
   private aerialQuality: 'rgb' | 'fast';
+  private aerialSamples = 2;
+  private atmosphereLightsFog = true;
   private readonly defaultAerialQuality: 'rgb' | 'fast';
   private lumenDiag: {
     requestedMode: 'lumen-hwrt' | 'off';
@@ -618,9 +744,19 @@ export class KernelAutowireSync<TWorld = unknown> {
     this.aerialQuality = defaultAerialQuality;
   }
 
-  setAtmosphereAerialQuality(q: 'rgb' | 'fast' | undefined): void {
+  setAtmosphereAerialQuality(
+    q: 'rgb' | 'fast' | undefined,
+    sampleCountMaxPerSlice = 2,
+    skyAtmosphereAffectsHeightFog = true,
+  ): void {
+    this.atmosphereLightsFog = skyAtmosphereAffectsHeightFog;
+    this.aerialSamples = sampleCountMaxPerSlice;
     this.aerialQuality = q ?? this.defaultAerialQuality;
-    this.h.atmo?.setParams?.({ aerialPerspectiveQuality: this.aerialQuality });
+    this.h.atmo?.setParams?.({
+      aerialPerspectiveQuality: this.aerialQuality,
+      sampleCountMaxPerSlice: this.aerialSamples,
+      skyAtmosphereAffectsHeightFog: this.atmosphereLightsFog,
+    });
   }
   getAtmosphereAerialQuality(): 'rgb' | 'fast' {
     return this.aerialQuality;
@@ -634,17 +770,11 @@ export class KernelAutowireSync<TWorld = unknown> {
   getVolumetricFogHandle = () => this.h.fog;
   getSubsystemsAutowireFlags = () => ({
     pcssActive: this.pcssActive,
-    lightShaftsActive: this.lightShaftsActive,
+    lightShaftsActive: this.shafts.active,
     msaaSampleCount: this.msaaSampleCount,
   });
-  getPhysicalSkyIblInput(hasEquirect: boolean, lumenActive = false) {
-    if (this.skyIblSig === undefined) return { active: false, signature: undefined, intensity: 0 };
-    const skyEnabled = this.skyFound ? this.skyIntensity > 0 : lumenActive;
-    return {
-      active: !hasEquirect && skyEnabled,
-      signature: this.skyIblSig,
-      intensity: this.skyFound ? this.skyIntensity : 1.0,
-    };
+  getAtmosphereIblSignature(): string | undefined {
+    return this.skyIblSig;
   }
   resetTemporalHistory(): void {
     this.h.tsr?.resetHistory();
@@ -735,20 +865,6 @@ export class KernelAutowireSync<TWorld = unknown> {
     }
   }
 
-  private captureSkylight(world: WorldLike): void {
-    this.skyIblSig = undefined;
-    this.skyFound = false;
-    this.skyIntensity = 1;
-    const skyQ = world.query({ read: [this.comps.Skylight] });
-    if (!skyQ?.ok) return;
-    skyQ.value.forEach((sr) => {
-      if (!this.skyFound) {
-        this.skyFound = true;
-        this.skyIntensity = Number(sr.get(this.comps.Skylight).intensity ?? 1);
-      }
-    });
-  }
-
   private syncAtmoAndAo(
     world: WorldLike,
     host: KernelAutowireHostAdapter<TWorld>,
@@ -759,7 +875,7 @@ export class KernelAutowireSync<TWorld = unknown> {
     const atmoC = world.components.resolve(this.comps.Atmosphere.name) ?? this.comps.Atmosphere;
     const atmoQ = world.query({ read: [atmoC] });
     this.aerialInput = undefined;
-    this.captureSkylight(world);
+    this.skyIblSig = undefined;
     let hasAtmo = false;
     let wantAerial = false;
     if (atmoQ?.ok && hasRows(atmoQ.value)) {
@@ -769,13 +885,22 @@ export class KernelAutowireSync<TWorld = unknown> {
         const a = row.get(atmoC);
         wantAerial = !a.backgroundOnly;
         const built = buildAtmosphereSkyParams(a as never, sun);
-        const atmoOpts = { ...built.atmoOpts, aerialPerspectiveQuality: this.aerialQuality };
+        const atmoOpts = {
+          ...built.atmoOpts,
+          aerialPerspectiveQuality: this.aerialQuality,
+          sampleCountMaxPerSlice: this.aerialSamples,
+          skyAtmosphereAffectsHeightFog: this.atmosphereLightsFog,
+        };
         if (!this.h.atmo) {
           const r = host.enableAtmosphereSky(atmoOpts);
           if (r.ok) this.h.atmo = r.value;
         } else this.h.atmo.setParams?.(atmoOpts);
         this.aerialInput = built.aerialInput
-          ? { ...built.aerialInput, fastMode: this.aerialQuality === 'fast' }
+          ? {
+              ...built.aerialInput,
+              fastMode: this.aerialQuality === 'fast',
+              skyAtmosphereAffectsHeightFog: this.atmosphereLightsFog,
+            }
           : undefined;
         this.skyIblSig = JSON.stringify({ sun: sun ?? null, atmo: built.atmoOpts });
       });
@@ -844,9 +969,10 @@ export class KernelAutowireSync<TWorld = unknown> {
     isComp: boolean,
     sun: SunSnapshot | undefined,
   ): void {
-    const extracted = isComp
-      ? { media: [], entities: [] }
-      : extractVolumetricMediaFromWorld(rawWorld, world, this.comps, host, sun, this.scratch);
+    const extracted =
+      isComp || host.supportsCompute === false
+        ? { media: [], entities: [] }
+        : extractVolumetricMediaFromWorld(rawWorld, world, this.comps, host, sun, this.scratch);
     this.volMedia = extracted.media;
     this.volEntities = extracted.entities;
     const want = this.volMedia.length > 0;
@@ -877,11 +1003,10 @@ export class KernelAutowireSync<TWorld = unknown> {
     }
   }
 
-  private syncSsrAndShafts(
+  private syncSsr(
     world: WorldLike,
     host: KernelAutowireHostAdapter<TWorld>,
     isComp: boolean,
-    sun: SunSnapshot | undefined,
     opts?: { readonly [P in 'disablePrepassEffects' | 'disableSsr' | 'disableGtao']?: boolean },
   ): void {
     const ssrQ = world.query({ read: [this.comps.ScreenSpaceReflection] });
@@ -898,42 +1023,54 @@ export class KernelAutowireSync<TWorld = unknown> {
       }
       host.setFeatureEnabled('kernel.ssr', true);
     } else if (this.h.ssr) host.setFeatureEnabled('kernel.ssr', false);
+  }
 
-    let lsParams: Parameters<LightShaftsKernelFeatureHandle['setParams']>[0] | undefined;
-    if (!isComp && sun && sun.intensity > 0) {
-      const lsC = world.components.resolve(this.comps.LightShafts.name) ?? this.comps.LightShafts;
-      const lsq = world.query({ read: [this.comps.Camera, lsC] });
-      if (lsq.ok) {
-        lsq.value.forEach((r) => {
-          if (lsParams) return;
-          const cam = r.get(this.comps.Camera) as {
-            readonly postProcessing?: boolean;
-            readonly near: number;
-            readonly far: number;
-          };
-          const res =
-            cam.postProcessing === false ? undefined : this.comps.resolveLightShafts(r.get(lsC));
-          if (res?.ok && res.value) {
-            lsParams = {
-              active: true,
-              towardSun: sun.towardSun,
-              lightIntensity: sun.intensity,
-              ...res.value,
-              near: cam.near,
-              far: cam.far,
-            } as never;
-          }
-        });
+  detachLightShaftFeature(name: string): void {
+    this.shafts.detach(name);
+  }
+
+  syncLightShafts(world: TWorld, host: ShaftHost, ctx: LightShaftFrameContext): void {
+    host.setInAutowireSync?.(true);
+    try {
+      const error = this.shafts.sync(
+        host,
+        {
+          fullAtmosphereActive: this.atmoEnabled === true && this.atmoAerialEnabled === true,
+          volumetricFogActive: this.h.fogEnabled === true,
+          autoExposureActive: this.h.aeEnabled === true,
+          ...ctx,
+        },
+        this.primarySunEntity,
+      );
+      if (error) this.comps.onLightShaftError(world, error);
+    } finally {
+      host.setInAutowireSync?.(false);
+    }
+  }
+
+  private pruneRetiredCameraKeys(
+    rawWorld: TWorld,
+    world: WorldLike,
+    host: KernelAutowireHostAdapter<TWorld>,
+  ): void {
+    if (typeof rawWorld !== 'object' || rawWorld === null) return;
+    const camQ = world.query({ read: [this.comps.Camera] });
+    if (!camQ.ok) return;
+    const live = new Set<number>();
+    camQ.value.forEach((r) => {
+      live.add(Number(r.entity));
+    });
+    const prev = this.seenCameraKeysByWorld.get(rawWorld);
+    if (prev !== undefined) {
+      for (const oldKey of prev) {
+        if (!live.has(oldKey)) {
+          const vk = `camera:${oldKey}`;
+          if (host.releaseRetiredCameraHistory) host.releaseRetiredCameraHistory(vk);
+          else this.h.tsr?.releaseHistory(vk);
+        }
       }
     }
-    this.lightShaftsActive = Boolean(lsParams);
-    if (lsParams) {
-      if (!this.h.shafts && host.enableLightShafts) {
-        const r = host.enableLightShafts({ enabled: true });
-        if (r.ok) this.h.shafts = r.value;
-      }
-      this.h.shafts?.setParams(lsParams);
-    } else if (this.h.shafts) this.h.shafts.setParams({ active: false });
+    this.seenCameraKeysByWorld.set(rawWorld, live);
   }
 
   private readSelectedCameraTemporalAndAe(
@@ -996,7 +1133,7 @@ export class KernelAutowireSync<TWorld = unknown> {
         host.setFeatureEnabled('kernel.tsr', true);
       }
     } else if (this.h.tsr && Boolean(this.h.tsrEnabled) !== reqTsr) {
-      if (reqTsr && camSel === undefined) this.h.tsr.resetHistory();
+      if (reqTsr && camSel === undefined && resolvedCamKey === null) this.h.tsr.resetHistory();
       host.setFeatureEnabled('kernel.tsr', reqTsr);
       this.h.tsrEnabled = reqTsr;
     }
@@ -1048,6 +1185,7 @@ export class KernelAutowireSync<TWorld = unknown> {
     isComp: boolean,
     camSel?: unknown,
   ): void {
+    if (!isComp) this.pruneRetiredCameraKeys(rawWorld, world, host);
     const { aa, expMode, resolvedCamKey } = this.readSelectedCameraTemporalAndAe(
       rawWorld,
       world,
@@ -1071,6 +1209,7 @@ export class KernelAutowireSync<TWorld = unknown> {
     } else if (this.h.ae) {
       host.setFeatureEnabled('kernel.auto-exposure', wantAe);
     }
+    this.h.aeEnabled = this.h.ae !== undefined && wantAe;
     if (this.h.ae && Boolean(this.h.aeHalf) !== wantAeHalf) {
       host.setFeatureEnabled('kernel.auto-exposure.half', wantAeHalf);
       this.h.aeHalf = wantAeHalf;
@@ -1095,7 +1234,8 @@ export class KernelAutowireSync<TWorld = unknown> {
       }
       this.syncAtmoAndAo(world, host, isComp, sun, opts);
       this.applyVolumetricFog(rawWorld, world, host, isComp, sun);
-      this.syncSsrAndShafts(world, host, isComp, sun, opts);
+      this.primarySunEntity = sun?.entityKey;
+      this.syncSsr(world, host, isComp, opts);
       this.syncTemporalAndAe(rawWorld, world, host, isComp, camSel);
     } finally {
       host.setInAutowireSync?.(false);

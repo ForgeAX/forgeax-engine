@@ -41,15 +41,13 @@ fn softParticle(position: vec4<f32>, alpha: f32, fadeDistance: f32) -> f32 {
   let sceneDepth = textureLoad(scene_depth, pixel, 0);
   if (sceneDepth <= 0.0) { return alpha; }
   if (fadeDistance <= 0.0) { return select(alpha, 0.0, position.z < sceneDepth); }
-  return alpha * clamp((position.z - sceneDepth) / fadeDistance, 0.0, 1.0);
+  return alpha * saturate((position.z - sceneDepth) / fadeDistance);
 }
 
 fn sphereMask(uv: vec2<f32>, radius: f32, hardnessPercent: f32) -> f32 {
   let distance = length(uv - vec2<f32>(0.5));
-  return clamp(
+  return saturate(
     (1.0 - distance / radius) / max(1.0 - hardnessPercent / 100.0, 0.00001),
-    0.0,
-    1.0,
   );
 }
 
@@ -155,7 +153,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let power = input.water_sphere_shading.x;
   let csub = input.color.rgb * input.subsurface_gain;
   let backscatter = csub *
-    pow(clamp(dot(normalize(view.lightDir), viewDirection), 0.0, 1.0), power) *
+    pow(saturate(dot(normalize(view.lightDir), viewDirection)), power) *
     view.lightColor * ((power + 2.0) / 8.0);
   var materialSurface: VsOut;
   materialSurface.clip = input.position;

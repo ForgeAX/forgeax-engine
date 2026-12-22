@@ -8,26 +8,22 @@ fn volumeValue(position: vec3<u32>, extent: vec3<u32>) -> vec4<f32> {
   let uvw = (vec3<f32>(position) + 0.5) / vec3<f32>(extent);
 
   // R: Crisp horizontal wind-shear warp field
-  let r_warp = clamp(
+  let r_warp = saturate(
     0.55 + 0.42 * perlin3_periodic(uvw, 4, SEED + 601u)
          + 0.22 * perlin3_periodic(uvw, 8, SEED + 607u)
          + 0.10 * perlin3_periodic(uvw, 16, SEED + 613u),
-    0.0,
-    1.0,
   );
 
   // G: High-definition Perlin-Worley cauliflower billowing body
-  let p_base = clamp(
+  let p_base = saturate(
     0.52 + 0.56 * perlin3_periodic(uvw, 4, SEED + 701u)
          + 0.28 * perlin3_periodic(uvw, 8, SEED + 709u)
          + 0.14 * perlin3_periodic(uvw, 16, SEED + 719u),
-    0.0,
-    1.0,
   );
   let w_fbm = 0.55 * worley3_periodic(uvw, 6, SEED + 733u)
             + 0.30 * worley3_periodic(uvw, 12, SEED + 739u)
             + 0.15 * worley3_periodic(uvw, 24, SEED + 743u);
-  let pw = clamp(mix(p_base, w_fbm, 0.72), 0.0, 1.0);
+  let pw = saturate(mix(p_base, w_fbm, 0.72));
   let g_body = smoothstep(0.18, 0.86, pw);
 
   // B: High-frequency Worley micro-erosion detail

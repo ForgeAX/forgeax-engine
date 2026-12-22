@@ -8,6 +8,7 @@ __FX_TPL_2__
 @group(1) @binding(2) var s_albedo: sampler;
 @group(1) @binding(6) var t_occlusion: texture_2d<f32>;__FX_TPL_3__
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;__FX_TPL_4__
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 
 struct DepthMaskVsOut {
@@ -41,7 +42,7 @@ fn vs_depth_masked(
   let has_tint = obj.params0.w > 0.0;
   out.tint_a = select(1.0, obj.params0.a, has_tint);
   let has_vcolor = tangent.w > 1.5;
-  out.v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
+  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
   return out;
 }
 
@@ -60,7 +61,7 @@ fn fs_depth_masked(in: DepthMaskVsOut) {
   );
   let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint_a * v_a, 0.0, 1.0);
+  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint_a * v_a);
   if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
     discard;
   }

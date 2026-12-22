@@ -55,7 +55,7 @@ function bentBar(iterations: number): { m: Model; r: OpReport; before: Map<numbe
 function noisySphere(): Model {
   const m = model();
   m.sphere({ radius: 1, widthSegments: 24, heightSegments: 16 });
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot().clone();
   let seed = 12345;
   for (const v of mesh.vertices()) {
     seed = (seed * 1103515245 + 12345) % 2147483648;
@@ -63,6 +63,7 @@ function noisySphere(): Model {
     const p = mesh.position(v);
     mesh.setPosition(v, p[0] * k, p[1] * k, p[2] * k);
   }
+  m.importMesh(mesh).unwrap();
   return m;
 }
 
@@ -111,13 +112,14 @@ describe('arap', () => {
   it('keeps pinned and unselected vertices and moves handles rigidly', () => {
     const m = model();
     m.box({ size: [0.04, 1, 0.04], center: [0, 0.5, 0], segments: [1, 20, 1] });
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot();
     const low = mesh.vertices().filter((v) => mesh.position(v)[1] < 0.2);
     const rest = new Map(mesh.vertices().map((v) => [v, mesh.position(v)] as const));
     const r = m.arap(sel.inBox([-1, 0.19, -1], [1, 2, 1]), {
       handles: [{ selector: sel.extreme('+y'), translate: [0.2, 0, 0] }],
       iterations: 5,
     });
+    mesh = m.readSnapshot();
     expect(r.status).toBe('ok');
     for (const v of low) expect(mesh.position(v)).toEqual(rest.get(v));
     const top = mesh.vertices().filter((v) => (rest.get(v) as Tuple3)[1] > 0.999);
@@ -317,13 +319,15 @@ describe('smooth.implicit', () => {
   it('keeps boundary and sharp vertices by default, and pins selections', () => {
     const m = model();
     m.plane({ width: 1, height: 1, widthSegments: 8, heightSegments: 8 });
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     let seed = 7;
     for (const v of mesh.vertices()) {
       seed = (seed * 1103515245 + 12345) % 2147483648;
       const p = mesh.position(v);
       mesh.setPosition(v, p[0], p[1] + 0.02 * (seed / 2147483648 - 0.5), p[2]);
     }
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     const rest = new Map(mesh.vertices().map((v) => [v, mesh.position(v)] as const));
     const boundary = new Set(
       mesh
@@ -332,13 +336,18 @@ describe('smooth.implicit', () => {
         .flatMap((e) => mesh.edgeVertices(e)),
     );
     const r = m.smooth.implicit(sel.all(), { lambda: 0.5 });
+    mesh = m.readSnapshot();
     expect(r.status).toBe('ok');
     for (const v of boundary) expect(mesh.position(v)).toEqual(rest.get(v));
     const interior = mesh.vertices().filter((v) => !boundary.has(v));
     expect(interior.some((v) => mesh.position(v)[1] !== (rest.get(v) as Tuple3)[1])).toBe(true);
     const free = model();
     free.plane({ width: 1, height: 1, widthSegments: 4, heightSegments: 4 });
-    free.editMesh.setPosition(0, 0.5, 0.2, 0.5);
+    free
+      .editSnapshot(free.readSnapshot(), (__draft) => {
+        __draft.setPosition(0, 0.5, 0.2, 0.5);
+      })
+      .unwrap();
     const moved = free.editMesh.position(0);
     const unpinned = free.smooth.implicit(undefined, { lambda: 1, pin: [] });
     expect(unpinned.status).toBe('ok');
@@ -362,11 +371,12 @@ describe('smooth.implicit', () => {
 
   it('only moves the selected vertices', () => {
     const m = noisySphere();
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot();
     const rest = new Map(mesh.vertices().map((v) => [v, mesh.position(v)] as const));
     const selected = sel.inBox([-2, 0.3, -2], [2, 2, 2]);
     const inside = new Set(selected.evaluate(mesh).flatMap((f) => mesh.faceVertices(f)));
     const r = m.smooth.implicit(selected, { lambda: 1, pin: [] });
+    mesh = m.readSnapshot();
     expect(r.status).toBe('ok');
     for (const v of mesh.vertices())
       if (!inside.has(v)) expect(mesh.position(v)).toEqual(rest.get(v));

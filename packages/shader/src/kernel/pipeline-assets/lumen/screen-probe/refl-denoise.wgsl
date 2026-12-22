@@ -30,8 +30,8 @@ fn unpack_ycc_valid(p: vec2<u32>) -> vec4<f32> {
 
 // UE 5.8.1 MonteCarlo.ush GetSpecularDominantDirFactor(Roughness)
 fn get_specular_dominant_dir_factor(roughness: f32) -> f32 {
-  let a = clamp(roughness, 0.0, 1.0);
-  let smoothness = clamp(1.0 - a, 0.0, 1.0);
+  let a = saturate(roughness);
+  let smoothness = saturate(1.0 - a);
   return smoothness * (sqrt(smoothness) + a);
 }
 
@@ -85,7 +85,7 @@ fn cs_main(
   let curr_m2 = curr_ds_luma * curr_ds_luma;
   let hit_dist = clamp(center_raw.a, 0.0, 48.0);
 
-  if (u_lumen.refl_params.w < 0.5) {
+  if (u_lumen.refl_params.w < 0.5 || u_lumen.refl_params.z < 1.5 || u_lumen.pre_exposure.w >= 0.99) {
     textureStore(out_refl_hist, p, vec4<f32>(curr_rgb, curr_m2));
     textureStore(out_refl_meta, p, vec4<f32>(0.0, hit_dist, 0.0, 1.0));
     return;
@@ -140,7 +140,7 @@ fn cs_main(
   let extent = std_ycc * REFL_NEIGHBORHOOD_CLAMP_SCALE * select(1.0, 2.0, b_reconstructed) + vec3<f32>(0.01);
 
   // Fetch 1: Surface-reprojected history via SceneVelocity + ClipToPrevClip.
-  let ndv = clamp(dot(wn, -view_out), 0.0, 1.0);
+  let ndv = saturate(dot(wn, -view_out));
   let expected_prev_dist = max(length(wp - u_lumen.prev_cam_pos.xyz), 0.1);
   let dither = lumen_ign(vec2<f32>(p), u_lumen.screen_frame.z);
   let base_surf_thresh = expected_prev_dist * 0.03 * mix(0.5, 1.5, dither) / clamp(ndv, 0.1, 1.0);
@@ -157,7 +157,7 @@ fn cs_main(
     let surf_depth_thresh = select(base_surf_thresh, base_surf_thresh * 3.0, reproj.has_obj_vel);
     let hf = reproj.prev_uv * vec2<f32>(dims) - vec2<f32>(0.5);
     let hbase = vec2<i32>(floor(hf));
-    let hfrac = clamp(fract(hf), vec2<f32>(0.0), vec2<f32>(1.0));
+    let hfrac = saturate(fract(hf));
     var h_sum = vec4<f32>(0.0);
     var f_sum = 0.0;
     var hd_sum = 0.0;
@@ -222,7 +222,7 @@ fn cs_main(
       if (prev_huv.x >= 0.0 && prev_huv.x <= 1.0 && prev_huv.y >= 0.0 && prev_huv.y <= 1.0) {
         let hf = prev_huv * vec2<f32>(dims) - vec2<f32>(0.5);
         let hbase = vec2<i32>(floor(hf));
-        let hfrac = clamp(fract(hf), vec2<f32>(0.0), vec2<f32>(1.0));
+        let hfrac = saturate(fract(hf));
         var h_sum = vec4<f32>(0.0);
         var f_sum = 0.0;
         var hw_sum = 0.0;
@@ -300,8 +300,8 @@ fn cs_main(
   let hist_frames = select(hit_frames, surf_frames, surf_alpha > 0.5);
 
   let norm_dist = length(abs(hist_ycc_clamped - hist_ycc_unclamped) / max(extent, vec3<f32>(0.1)));
-  let confidence = 0.75 * clamp(1.0 - norm_dist, 0.0, 1.0) + 0.25;
-  let max_frames = mix(2.0, 12.0, clamp(roughness / 0.05, 0.0, 1.0));
+  let confidence = 0.75 * saturate(1.0 - norm_dist) + 0.25;
+  let max_frames = mix(2.0, 12.0, saturate(roughness / 0.05));
   let num_frames = min(hist_frames * confidence + 1.0, max_frames);
   let alpha = 1.0 / (num_frames + select(0.0, 4.0, b_reconstructed));
   let out_ds = mix(refl_ycocg_to_rgb(hist_ycc_clamped), curr_ds, alpha);

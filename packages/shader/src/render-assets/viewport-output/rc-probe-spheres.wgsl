@@ -54,7 +54,7 @@ struct FsOut {
 
 fn sp_aces_preview(x: vec3<f32>) -> vec3<f32> {
   let v = max(x, vec3<f32>(0.0));
-  return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14));
 }
 
 fn sp_equi_area_encode(dir_in: vec3<f32>) -> vec2<f32> {
@@ -82,7 +82,7 @@ fn sp_equi_area_encode(dir_in: vec3<f32>) -> vec2<f32> {
   }
   uv.x *= select(1.0, -1.0, dir.x < 0.0);
   uv.y *= select(1.0, -1.0, dir.y < 0.0);
-  return clamp(uv * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  return saturate(uv * 0.5 + vec2<f32>(0.5));
 }
 
 fn sp_sample_rc_final_rad(probe_idx: u32, dir: vec3<f32>) -> vec3<f32> {
@@ -96,7 +96,7 @@ fn sp_sample_rc_final_rad(probe_idx: u32, dir: vec3<f32>) -> vec3<f32> {
   let dims = vec2<i32>(textureDimensions(t_rc_final_rad, 0));
   let max_px = dims - vec2<i32>(1);
   let base = vec2<i32>(floor(f));
-  let frac = clamp(fract(f), vec2<f32>(0.0), vec2<f32>(1.0));
+  let frac = saturate(fract(f));
   let p00 = textureLoad(t_rc_final_rad, clamp(base, vec2<i32>(0), max_px), 0);
   let p10 = textureLoad(t_rc_final_rad, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_px), 0);
   let p01 = textureLoad(t_rc_final_rad, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_px), 0);
@@ -191,7 +191,7 @@ fn fs_main(in: VsOut) -> FsOut {
   let rad = sp_sample_rc_final_rad(in.probe_idx, sphere_n);
   let exp_mul = max(u_ae.x, 1e-4) * max(u_sp.dims_exposure.z, 1e-4);
   let mapped = sp_aces_preview(rad * exp_mul);
-  let ndotv = clamp(dot(sphere_n, -rd), 0.0, 1.0);
+  let ndotv = saturate(dot(sphere_n, -rd));
   let rim = smoothstep(0.0, 0.14, ndotv);
   let final_col = mix(mapped * 0.25, mapped, rim);
   return FsOut(vec4<f32>(final_col, 1.0), hit_z);

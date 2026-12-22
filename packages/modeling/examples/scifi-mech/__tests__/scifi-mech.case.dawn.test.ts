@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { World } from '@forgeax/engine-ecs';
 import { packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
-import { studioEnvironment, textureFrom } from '@forgeax/engine-modeling';
+import { studioEnvironment, textureFrom } from '@forgeax/engine-modeling/bake';
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer, Skylight } from '@forgeax/engine-render';
 import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
 import { Transform } from '@forgeax/engine-scene';

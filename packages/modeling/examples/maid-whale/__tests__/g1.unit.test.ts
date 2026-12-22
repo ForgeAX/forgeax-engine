@@ -1,4 +1,5 @@
-import { resolveCurveSpec, sel } from '@forgeax/engine-modeling';
+import { resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
+import { sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
 import { classify, cleanMask, polygonArea, simplifyClosed, traceOutline } from '../calibrate/segment.mjs';
 import { buildCalibration } from '../g1-calibration.pack.ts';

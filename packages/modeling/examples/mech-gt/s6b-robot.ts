@@ -1,4 +1,7 @@
-import { type DesignedContact, type FaceSelector, type JointSpec, type Model, model, nurbs, path, type Point2, sel, type StandardMaterialOptions, type TextureSink, type Tuple3 } from '@forgeax/engine-modeling';
+import { type DesignedContact, type FaceSelector, type JointSpec, type Model, model, path, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { nurbs } from '@forgeax/engine-modeling/surface';
+import type { StandardMaterialOptions, TextureSink } from '@forgeax/engine-modeling/bake';
+import { rotateMatrix, scaleMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import parts from './parts.json' with { type: 'json' };
 import { fenderPatches } from '../body-panels/panels.ts';
@@ -60,10 +63,10 @@ function eulerOfAxes(f: Local): { x: number; y: number; z: number } {
 /** Move the faces of a session built in local coordinates onto the local frame. */
 function placeLocal(m: Model, faces: FaceSelector, f: Local): void {
   const e = eulerOfAxes(f);
-  m.rotate(faces, 'x', e.x);
-  m.rotate(faces, 'y', e.y);
-  m.rotate(faces, 'z', e.z);
-  m.translate(faces, [...f.o]);
+  m.transform(faces, rotateMatrix('x', e.x));
+  m.transform(faces, rotateMatrix('y', e.y));
+  m.transform(faces, rotateMatrix('z', e.z));
+  m.transform(faces, translateMatrix([...f.o]));
 }
 
 /** The car-form fold of a joint: mech-frame point -> car-form model space (the S3 block placement). */
@@ -85,11 +88,11 @@ function foldSession(m: Model, joint: string): void {
   const j = STOWED.joints.find((x) => x.name === joint);
   if (frame === undefined || j === undefined) throw new Error(joint);
   const pm = j.position;
-  m.translate(sel.all(), [-(pm[0] as number), -(pm[1] as number), -(pm[2] as number)]);
-  m.rotate(sel.all(), 'x', frame.rotation.x ?? 0);
-  m.rotate(sel.all(), 'y', frame.rotation.y ?? 0);
-  m.rotate(sel.all(), 'z', frame.rotation.z ?? 0);
-  m.translate(sel.all(), [...frame.position]);
+  m.transform(sel.all(), [1, 0, 0, -(pm[0] as number), 0, 1, 0, -(pm[1] as number), 0, 0, 1, -(pm[2] as number)]);
+  m.transform(sel.all(), rotateMatrix('x', frame.rotation.x ?? 0));
+  m.transform(sel.all(), rotateMatrix('y', frame.rotation.y ?? 0));
+  m.transform(sel.all(), rotateMatrix('z', frame.rotation.z ?? 0));
+  m.transform(sel.all(), translateMatrix([...frame.position]));
 }
 
 /** Member frame of an S3 segment: y along its span, z toward `front` (made perpendicular). */
@@ -236,7 +239,7 @@ function part(c: Ctx, tag: string, build: (p: Model) => void, layer: Layer = 'st
   const p = model();
   build(p);
   if (p.poisoned !== undefined) throw new Error(`${tag}: ${p.poisoned.message}`, { cause: p.poisoned });
-  p.tag(sel.all(), tag);
+  p.attributes(sel.all(), { tag: tag });
   c.m.append(p.snapshot());
 }
 
@@ -282,8 +285,8 @@ function frame(c: Ctx, id: string, tag: string, l: number, sec: SecAt, lateral: 
     const s = sec(k === 0 ? (y + FLANGE.depth) / l : y / l);
     part(c, sub6(collar), (p) => {
       p.extrudePolygon({ points: roundedRect(s.w + 2 * FLANGE.lip, s.d + 2 * FLANGE.lip, s.r + FLANGE.lip), holes: [roundedRect(s.w + 0.002, s.d + 0.002, s.r + 0.001)], depth: FLANGE.depth, label: collar, material: 'gt-metal-steel' });
-      p.rotate(sel.createdBy(collar), 'x', -90);
-      p.translate(sel.createdBy(collar), [0, y, 0]);
+      p.transform(sel.createdBy(collar), rotateMatrix('x', -90));
+      p.transform(sel.createdBy(collar), [1, 0, 0, 0, 0, 1, 0, y, 0, 0, 1, 0]);
         for (const a of [45, 135, 225, 315]) {
         const [bx, bz] = rimPoint(s, 0.0065, a);
         const bolt = `${collar}-bolt-${a}`;
@@ -326,9 +329,9 @@ function plate(c: Ctx, id: string, y0: number, y1: number, sec: SecAt, l: number
         const [x0, z0] = rimPoint(ss, gap + t, a);
         const label = `${id}-bolt-${Math.round(y * 1000)}-${a}`;
         p.cylinder({ radiusTop: 0.0055, radiusBottom: 0.0055, height: 0.005, radialSegments: 6, label, material: 'gt-metal-steel' });
-        p.rotate(sel.createdBy(label), 'z', -90);
-        p.rotate(sel.createdBy(label), 'y', -Math.atan2(nz, nx) * DEG);
-        p.translate(sel.createdBy(label), [x0 + nx * 0.003, y, z0 + nz * 0.003]);
+        p.transform(sel.createdBy(label), rotateMatrix('z', -90));
+        p.transform(sel.createdBy(label), rotateMatrix('y', -Math.atan2(nz, nx) * DEG));
+        p.transform(sel.createdBy(label), [1, 0, 0, x0 + nx * 0.003, 0, 1, 0, y, 0, 0, 1, z0 + nz * 0.003]);
       }
     }
   }, 'armor');
@@ -336,8 +339,8 @@ function plate(c: Ctx, id: string, y0: number, y1: number, sec: SecAt, l: number
 
 /** Turn the faces' +Y (about the origin) onto the direction d. */
 function pointY(m: Model, faces: FaceSelector, d: V): void {
-  m.rotate(faces, 'x', Math.atan2(Math.hypot(d[0], d[2]), d[1]) * DEG);
-  m.rotate(faces, 'y', Math.atan2(d[0], d[2]) * DEG);
+  m.transform(faces, rotateMatrix('x', Math.atan2(Math.hypot(d[0], d[2]), d[1]) * DEG));
+  m.transform(faces, rotateMatrix('y', Math.atan2(d[0], d[2]) * DEG));
 }
 
 /**
@@ -357,7 +360,7 @@ function hose(c: Ctx, id: string, pts: readonly V[], r: number, material: Slot, 
         const label = `${id}-fit-${end}`;
         p.revolve({ points: [[0, -0.0035], [r * 1.65, -0.0035], [r * 1.65, 0.006], [r * 1.45, 0.008], [r * 1.45, 0.016], [bore, 0.016], [bore, -0.0005], [0, -0.0005]], segments: 12, label, material: 'gt-metal-steel' });
         pointY(p, sel.createdBy(label), unit(sub(b as V, a as V)));
-        p.translate(sel.createdBy(label), a as V);
+        p.transform(sel.createdBy(label), translateMatrix(a as V));
       }
     }
     for (const k of clips) {
@@ -367,9 +370,9 @@ function hose(c: Ctx, id: string, pts: readonly V[], r: number, material: Slot, 
       const q = add(p0, mul(sub(p1, p0), k * (pts.length - 1) - i));
       const label = `${id}-clip-${Math.round(k * 100)}`;
       p.torus({ radius: r + 0.0024, tube: 0.0016, radialSegments: 6, tubularSegments: 16, label, material: 'gt-metal-steel' });
-      p.rotate(sel.createdBy(label), 'x', 90);
+      p.transform(sel.createdBy(label), rotateMatrix('x', 90));
       pointY(p, sel.createdBy(label), unit(sub(p1, p0)));
-      p.translate(sel.createdBy(label), q);
+      p.transform(sel.createdBy(label), translateMatrix(q));
     }
   }, 'lines');
 }
@@ -464,7 +467,7 @@ function shells(c: Ctx, f: Local, id: string, side: 'l' | 'r', l: number, sec: S
     const post = (p: Model, label: string, base: V, profile: Point2[]) => {
       p.revolve({ points: profile, segments: 16, label, material: 'gt-metal-steel' });
       pointY(p, sel.createdBy(label), g.axis);
-      p.translate(sel.createdBy(label), base);
+      p.transform(sel.createdBy(label), translateMatrix(base));
     };
     part(c, sub6(`${name}-mount`), (p) => {
       g.posts.forEach((b, i) => post(p, `${name}-tube-${i + 1}`, b, [[DEPLOY.tube[0], 0], [DEPLOY.tube[1], 0], [DEPLOY.tube[1], height], [DEPLOY.tube[0], height]]));
@@ -694,8 +697,8 @@ function phalanx(c: Ctx, ph: Phalanx): void {
   part(c, sub6(ph.id), (p) => {
     const barrel = `${ph.id}-knuckle`;
     p.cylinder({ radiusTop: br, radiusBottom: br, height: w * 0.74, radialSegments: 14, label: barrel, material: 'gt-metal-steel' });
-    p.rotate(sel.createdBy(barrel), 'z', 90);
-    p.translate(sel.createdBy(barrel), [0, br, 0]);
+    p.transform(sel.createdBy(barrel), rotateMatrix('z', 90));
+    p.transform(sel.createdBy(barrel), [1, 0, 0, 0, 0, 1, 0, br, 0, 0, 1, 0]);
     for (const sx of [1, -1] as const) {
       const cheek = `${ph.id}-cheek-${sx > 0 ? 'p' : 'n'}`;
       const x0 = sx * (w * 0.385 + 0.0006);
@@ -731,7 +734,7 @@ function hand(c: Ctx, side: 'l' | 'r'): void {
     p.loft({ profiles: [0.004, pl * 0.5, pl].map((y) => at(roundedRect(bw, bt, bt * 0.3), y)), match: 'index', label: `${id}-palm`, material: 'gt-frame' });
     const cuff = `${id}-cuff`;
     p.revolve({ points: [[0, -0.018], [0.5, -0.018], [0.53, -0.01], [0.5, -0.001], [0, -0.001]], segments: 24, label: cuff, material: 'gt-metal-steel' });
-    p.scale(sel.createdBy(cuff), [w * 0.8, 1, t * 1.06], [0, 0, 0]);
+    p.transform(sel.createdBy(cuff), scaleMatrix([w * 0.8, 1, t * 1.06], [0, 0, 0]), { pivot: [0, 0, 0] });
   });
   const msec = (): Sec => ({ w, d: t, r: t * 0.3 });
   part(c, sub6(`${id}-metacarpal`), (p) => {
@@ -752,7 +755,7 @@ function hand(c: Ctx, side: 'l' | 'r'): void {
     // A layer without parts of this phalanx leaves the session empty: appending it would be a no-op error.
     if (s.count(sel.all()) === 0) continue;
     pointY(s, sel.all(), ph.dir);
-    s.translate(sel.all(), ph.base);
+    s.transform(sel.all(), translateMatrix(ph.base));
     c.m.append(s.snapshot());
   }
 }
@@ -781,8 +784,8 @@ function vfin(c: Ctx, l: number, d: number): void {
     part(c, sub6(id), (p) => {
       // Root boss on the hinge axis (front-back), then the blade swept back-up along x.
       p.cylinder({ radiusTop: VFIN.boss, radiusBottom: VFIN.boss, height: VFIN.t * 1.6, radialSegments: 16, label: `${id}-boss`, material: 'gt-metal' });
-      p.rotate(sel.createdBy(`${id}-boss`), 'x', 90);
-      p.translate(sel.createdBy(`${id}-boss`), h);
+      p.transform(sel.createdBy(`${id}-boss`), rotateMatrix('x', 90));
+      p.transform(sel.createdBy(`${id}-boss`), translateMatrix(h));
       const ks = [0, 0.35, 0.75, 1];
       p.loft({
         profiles: ks.map((k) => {
@@ -798,7 +801,7 @@ function vfin(c: Ctx, l: number, d: number): void {
         label: id,
         material: 'gt-metal',
       });
-      p.rotate(sel.all(), 'z', out * VFIN.stowed, h);
+      p.transform(sel.all(), rotateMatrix('z', out * VFIN.stowed, h), { pivot: h });
     }, 'armor');
   }
 }
@@ -826,7 +829,7 @@ function crest(c: Ctx, l: number, crown: number): void {
     });
     p.loft({ profiles: sections, match: 'index', label: 'head-crest', material: 'gt-metal' });
     // Stowed: turned down flat across the crown (toward +x).
-    p.rotate(sel.all(), 'z', -90, h);
+    p.transform(sel.all(), rotateMatrix('z', -90, h), { pivot: h });
   }, 'armor');
 }
 
@@ -870,8 +873,8 @@ function head(c: Ctx, l: number, size: readonly [number, number, number, number]
     // The neck collar ring under the helmet rim, 1 mm below it.
     const neck = 'head-collar';
     p.revolve({ points: [[0, -1], [0.4, -1], [0.46, -0.5], [0.42, 0], [0, 0]], segments: 24, label: neck, material: 'gt-metal-steel' });
-    p.scale(sel.createdBy(neck), [w * 0.72, l * 0.055, d * 0.72], [0, 0, 0]);
-    p.translate(sel.createdBy(neck), [0, l * 0.04 - 0.001, 0]);
+    p.transform(sel.createdBy(neck), scaleMatrix([w * 0.72, l * 0.055, d * 0.72], [0, 0, 0]), { pivot: [0, 0, 0] });
+    p.transform(sel.createdBy(neck), [1, 0, 0, 0, 0, 1, 0, l * 0.04 - 0.001, 0, 0, 1, 0]);
   });
   crest(c, l, hsec(1).d);
   plate(c, 'head-faceplate', l * 0.1, l * 0.44, hsec, l, 0.003, 0.008, 52, 128, 'gt-metal');
@@ -890,8 +893,8 @@ function head(c: Ctx, l: number, size: readonly [number, number, number, number]
     part(c, sub6(`head-ear-${side}`), (p) => {
       const ear = `head-ear-${side}`;
       p.revolve({ points: [[0, 0], [0.034, 0], [0.036, 0.006], [0.028, 0.012], [0.03, 0.016], [0.018, 0.022], [0, 0.022]], segments: 24, label: ear, material: 'gt-metal-steel' });
-      p.rotate(sel.createdBy(ear), 'z', -90 * sx);
-      p.translate(sel.createdBy(ear), [ex + 0.002 * sx, l * 0.58, -d * 0.12]);
+      p.transform(sel.createdBy(ear), rotateMatrix('z', -90 * sx));
+      p.transform(sel.createdBy(ear), [1, 0, 0, ex + 0.002 * sx, 0, 1, 0, l * 0.58, 0, 0, 1, -d * 0.12]);
       const ant = `head-antenna-${side}`;
       p.loft({
         profiles: [0, 0.5, 1].map((k) => {
@@ -1141,7 +1144,7 @@ function pauldronNumber(c: Ctx, side: 'l' | 'r'): void {
   part(c, sub6(id), (p) => {
     // The plate is flat: numberFrame lifts it over the skin under its footprint.
     stencilPlate(p, numberSpec(side), numberFrame(side), { t: NUMBER.t, gap: NUMBER.gap, label: id });
-    p.tag(sel.all(), 'decal');
+    p.attributes(sel.all(), { tag: 'decal' });
   }, 'armor');
 }
 

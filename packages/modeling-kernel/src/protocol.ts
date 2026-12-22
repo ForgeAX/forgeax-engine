@@ -1,6 +1,10 @@
 import { getNativeModelingExtensionRegistry } from './native-host';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-import { ensureModelingKernelWasm, type ModelingKernelWasmExports } from './wasm-state';
+import {
+  ensureModelingKernelWasm,
+  getModelingKernelWasm,
+  type ModelingKernelWasmExports,
+} from './wasm-state';
 
 /** Extension name registered in ForgeAX `NativeExtensionRegistry` (`forgeax_ext_abi.h`). */
 export const MODELING_EXTENSION_NAME = 'forgeax.modeling';
@@ -99,20 +103,22 @@ export const FXM1_OP = {
 
 export type ModelingProtocolMethod =
   | 'info'
-  | 'session.create'
-  | 'session.destroy'
   | 'fxm1.exec'
   | 'fxm1.exec_parallel'
   | 'surface.generate_pbr'
-  | 'fxm1.reset'
   | `rpc.${string}`;
 
 export interface ModelingProtocolInfo {
   readonly protocol: 'FXM1';
   readonly version: number;
   readonly features: number;
-  readonly liveSessions: number;
+  /** Active Cargo feature names compiled into this kernel binary, derived from `#[cfg]`. */
+  readonly compiledFeatures?: readonly string[];
+  /** Total live retained handles across all protocol arenas (`meshes`, `nurbs_locators`, `tri_bvhs`, `part_sets`, `bake_sessions`). */
+  readonly liveHandles?: number;
   readonly parallel: boolean;
+  /** Compiled RPC route prefixes directly reported by the loaded kernel binary. */
+  readonly rpcRoutes?: readonly string[];
 }
 
 export interface Fxm1ReceiptBlob {
@@ -121,7 +127,6 @@ export interface Fxm1ReceiptBlob {
 }
 
 export interface Fxm1Receipt {
-  readonly sessionHandle: bigint;
   readonly faceCount: number;
   readonly vertexCount: number;
   readonly blobs: readonly Fxm1ReceiptBlob[];
@@ -253,12 +258,7 @@ export class WireEncoder {
  * executed in one cross-boundary round-trip on either Native Extension SPI or WASM.
  */
 export class Fxm1BatchBuilder {
-  private readonly sessionHandle: bigint;
   private readonly ops: { opcode: number; payload: Uint8Array }[] = [];
-
-  constructor(sessionHandle = 0n) {
-    this.sessionHandle = sessionHandle;
-  }
 
   private push(opcode: number, payload: Uint8Array = EMPTY_BYTES): this {
     this.ops.push({ opcode, payload });
@@ -480,7 +480,7 @@ export class Fxm1BatchBuilder {
     const enc = new WireEncoder(total)
       .u32(FXM1_MAGIC)
       .u32(FXM1_VERSION)
-      .u64(this.sessionHandle)
+      .u64(0n)
       .u32(this.ops.length);
     for (const op of this.ops) {
       enc.u16(op.opcode).u16(0).u32(op.payload.byteLength).bytes(op.payload);
@@ -512,7 +512,10 @@ export function decodeFxm1Receipt(bytes: Uint8Array): Fxm1Receipt {
   if (version !== FXM1_VERSION) {
     throw new Error(`Unsupported FXR1 receipt version: ${version}`);
   }
-  const sessionHandle = view.getBigUint64(8, true);
+  const reservedHandle = view.getBigUint64(8, true);
+  if (reservedHandle !== 0n) {
+    throw new Error(`Unsupported non-zero FXR1 session handle: ${reservedHandle}`);
+  }
   const faceCount = view.getUint32(16, true);
   const vertexCount = view.getUint32(20, true);
   const blobCount = view.getUint32(24, true);
@@ -532,7 +535,7 @@ export function decodeFxm1Receipt(bytes: Uint8Array): Fxm1Receipt {
     blobs.push({ kind, bytes: bytes.subarray(offset, offset + len) });
     offset += len;
   }
-  return { sessionHandle, faceCount, vertexCount, blobs };
+  return { faceCount, vertexCount, blobs };
 }
 
 /** Decode an `FXP1` parallel receipt envelope into ordered `Fxm1Receipt` results. */
@@ -565,14 +568,15 @@ export function decodeFxp1Receipts(bytes: Uint8Array): Fxm1Receipt[] {
   return receipts;
 }
 
-/** Create a WASM-backed `ModelingProtocolTransport` using `mk_protocol_invoke`. */
+/** Create a WASM-backed `ModelingProtocolTransport` bound to its originating WASM instance. */
 export function createWasmModelingProtocolTransport(
   wasmOverride?: ModelingKernelWasmExports,
 ): ModelingProtocolTransport {
+  let boundWasm: ModelingKernelWasmExports | undefined = wasmOverride ?? getModelingKernelWasm();
   return {
     kind: 'wasm',
     invoke(method, payload = EMPTY_BYTES) {
-      const wasm = wasmOverride ?? ensureModelingKernelWasm();
+      const wasm = boundWasm ?? ensureModelingKernelWasm();
       if (!wasm) {
         throw new KernelError(
           'kernel-capability-unavailable',
@@ -580,6 +584,7 @@ export function createWasmModelingProtocolTransport(
           'modeling kernel WASM is not initialized; call loadModelingKernel() first',
         );
       }
+      boundWasm = wasm;
       const methodBytes = UTF8_ENC.encode(method);
       const total = methodBytes.byteLength + payload.byteLength;
       const base = wasm.mk_scratch_ensure(total);
@@ -631,18 +636,6 @@ export class ModelingProtocolClient {
     return JSON.parse(UTF8_DEC.decode(raw)) as ModelingProtocolInfo;
   }
 
-  createSession(): bigint {
-    const raw = this.transport.invoke('session.create');
-    return new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigUint64(0, true);
-  }
-
-  destroySession(handle: bigint): boolean {
-    const buf = new Uint8Array(8);
-    new DataView(buf.buffer).setBigUint64(0, handle, true);
-    const raw = this.transport.invoke('session.destroy', buf);
-    return new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true) !== 0;
-  }
-
   exec(batch: Fxm1BatchBuilder | Uint8Array): Fxm1Receipt {
     const payload = batch instanceof Fxm1BatchBuilder ? batch.finish() : batch;
     return decodeFxm1Receipt(this.transport.invoke('fxm1.exec', payload));
@@ -652,10 +645,6 @@ export class ModelingProtocolClient {
     const encoded = batches.map((b) => (b instanceof Fxm1BatchBuilder ? b.finish() : b));
     const envelope = encodeFxp1ParallelEnvelope(encoded);
     return decodeFxp1Receipts(this.transport.invoke('fxm1.exec_parallel', envelope));
-  }
-
-  reset(): void {
-    this.transport.invoke('fxm1.reset');
   }
 
   generateProceduralPbrSurface(options: ProceduralPbrSurfaceOptions): ProceduralPbrSurfaceResult {

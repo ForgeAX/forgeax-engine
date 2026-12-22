@@ -4,11 +4,13 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 
 ## Operation table
 
+Call modeling operations on `m = model()`. Import the free functions that take
+`m` as their first argument from `@forgeax/engine/modeling/recipes`.
+
 | Operation | Roles | Required magnitudes |
 |:--|:--|:--|
 | `box`, `plane`, `polygon`, `sphere`, `torus` | `face` | sizes, radii, segment counts |
 | `cylinder`, `cone`, `revolve`, `extrudePolygon` | `side`, plus `top`/`bottom` caps (`hole` walls for `extrudePolygon` holes) | radii, height or depth, segment counts |
-| `sheet({ thickness, kFactor?, outline, bends })` | `sheet` (one `bend` and `sheet-edge` strip set per bend, only with a `label`) | `thickness`, every bend `radius` (> 0), `angle` in (-180, 180) and not 0; a flat pattern whose bends are straight lines spanning it |
 | `extrude(faces, { distance, region })` | `top`, `side` | `distance` (non-zero) |
 | `extrude(faces, { path, frame?, up?, scale?, twist? })` | `top`, `side` | a path of non-zero length; `scale` > 0 at every station |
 | `offset(faces, { distance, region })` | `top`, `side` | `distance` (non-zero) |
@@ -18,38 +20,37 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 | `append(model or FXEM, { translate? })` | `part` (with `label`) or the operand's own origins | none |
 | `bridge(edges, { segments?, material? })` | `side` | two closed boundary loops of equal size |
 | `loopCut(edges, { cuts })` | none | `cuts` (>= 1); a ring crossing no face is `model-op-no-effect` |
-| `supportLoops(edges, { offset })` | none (strips tagged `support`) | one or two rising offsets below half of each rung; side faces with one selected edge |
+| `addSupportLoops(m, edges, { offset })` | none (strips tagged `support`) | one or two rising offsets below half of each rung; side faces with one selected edge |
 | `bevel(edges, { width, segments, material? })` | `bevel`, `corner` | `width` (> 0, or a list of `{ edges, width }` entries, see [detail](detail.md#bevel)), `segments` (1 to 64); interior edges only |
 | `hole(faces, { kind, diameter \| thread, depth, centers, counterbore?, countersink?, threadGeometry?, segments? \| tolerance? })` | `hole-wall`, `hole-floor` (blind), `counterbore`, `countersink`, `hole-thread` (modeled) | `kind` `simple`, `counterbore`, `countersink` or `tapped`; `depth` > 0 or `'through'`; non-empty `centers` in the face frame, a rim diameter apart; a tapped `thread` is a catalogue designation, a typo is `model-invalid-argument`; a face that is not planar is `model-precondition` (`hole-face`), a blind depth past the solid `hole-through`, a thread that leaves no wall `tap-wall`; `threadGeometry: 'modeled'` sweeps a real helical groove (`thread-length` when `depth` is under one pitch) |
 | `applyDraft(faces, { angle, direction, neutral })` | none (walls keep their faces) | `angle` in (0, 45) degrees, non-zero `direction`; walls are planar prism walls parallel to `direction`, `neutral` planar faces perpendicular to it |
-| `panelLine(edges or { faces, point, normal }, { width, depth, profile?, material? })` | `groove`, `lip` | `width`, `depth` (> 0); `profile` `square` (default), `v` or `u` |
-
+| `cutPanelLine(m, edges or { faces, point, normal }, { width, depth, profile?, material? })` | `groove`, `lip` | `width`, `depth` (> 0); `profile` `square` (default), `v` or `u` |
 | `sweep({ profile, path, frame?, up?, twist?, scale?, closed?, caps?, segments?, sharpAngle? })` | `side`, `start`, `end` | a closed `[x, y]` section (or several), a path of non-zero length |
 | `loft({ profiles, closed?, caps?, match?, segments?, sharpAngle? })` | `side`, `start`, `end` | two or more closed planar 3D sections (three when `closed`) |
-| `pipeNetwork({ nodes, edges, radius, nodeRadius?, edgeRadius?, ringSegments?, strutSegments?, levels?, weld?, bend? })` | labels `node:<i>` (roles `node`, or `cap` on a leaf) and `strut:<e>` (role `strut`); with `weld`, also `weld:<nearest node>` (role `weld`); with `bend`, a bent degree-two node is labelled `node:<i>` with role `bend` | a skeleton graph of finite nodes and distinct edges; every node on an edge; branches at a node at least 15 degrees apart; `nodeRadius[i]` overrides `radius` at node i, `edgeRadius[e]` (a number, or `[atStart, atEnd]`) overrides both ends of strut e; all positive |
+| `buildPipeNetwork(m, { nodes, edges, radius, nodeRadius?, edgeRadius?, ringSegments?, strutSegments?, levels?, weld?, bend? })` | labels `node:<i>` (roles `node`, or `cap` on a leaf) and `strut:<e>` (role `strut`); with `weld`, also `weld:<nearest node>` (role `weld`); with `bend`, a bent degree-two node is labelled `node:<i>` with role `bend` | a skeleton graph of finite nodes and distinct edges; every node on an edge; branches at a node at least 15 degrees apart; `nodeRadius[i]` overrides `radius` at node i, `edgeRadius[e]` (a number, or `[atStart, atEnd]`) overrides both ends of strut e; all positive |
 | `surface({ patches, chord?, angle?, maxSegments?, weld?, sew?, spacing?, blends? })` | each patch `name` (default `surface`), each imprint's `role` (default `imprint`) | NURBS patches that pass `nurbs.checkSurface`; `chord`, `angle` (> 0) |
-| `array(faces or model or FXEM, { linear \| radial \| onCurve })` | `copy` (with `label`) or the sources' origins; `moved` | `count` (>= 2; onCurve >= 1), non-zero `offset` or `axis` |
-| `bisect({ point, normal })` | none | non-zero `normal` |
-| `planeCut({ point, normal, keep, fillHoles?, material? })` | `cap` when filled | `keep: 'positive' or 'negative'` |
+| `arrayGeometry(m, faces or model or FXEM, { linear \| radial \| onCurve })` | `copy` (with `label`) or the sources' origins; `moved` | `count` (>= 2; onCurve >= 1), non-zero `offset` or `axis` |
+| `cutPlane({ point, normal, keep, fillHoles?, material? })` | `cap` when filled | `keep: 'both'` splits without capping. Select `'positive'` or `'negative'` to discard a side |
+| [`boolean(kind, operand, options?)`](booleans.md) | `cutB` on operand faces, `piece` on the retained split piece | Closed, outward-facing operands |
 | `dissolve(edges)`, `split(edges)` | none | interior edges |
 | `orient(faces)`, `triangulate(faces)` | none | none |
 | `fillHoles(edges, { material? })` | `cap` | boundary edges |
 | `lift(meshAsset)` | `face` | float32 positions, a triangle-list submesh |
 | `subdivide(faces?, { levels, scheme?, boundary?, creaseSharpness?, compute? })` | none (children keep their face's role) | `levels` (integer >= 1) |
-| `markCrease(edges, sharpness)` | none | `sharpness` >= 0 (0 clears, `Infinity` = `markSharp`); warns on open-boundary edges for finite values; journal arg `'Infinity'` |
+| `attributes(edges, { crease: sharpness })` | none | `sharpness` >= 0 (0 clears, `Infinity` sets a sharp edge); warns on open-boundary edges for finite values; journal arg `'Infinity'` |
 | `snapToLimit(faces or vertices, { boundary?, budget? })` | none | every vertex on a manifold fan of 3+ edges (or open); no lone infinitely sharp crease end (dart) |
 | `lattice`, `cage`, `bend`, `twist`, `taper`, `curveDeform`, `smooth` (faces or vertices) | none | resolution and offsets, cage points, `angle`, `factor`, a path, `iterations` |
 | `smooth.implicit(faces or vertices?, { lambda, iterations?, pin?, preserveVolume? })`, `arap(faces or vertices, { handles, iterations?, pin? })` | none | `lambda`; at least one handle that moves |
 | `shrinkwrap(faces or vertices, { onto, mode?, direction?, offset?, maxDistance?, falloff? })` | none | `onto` (session, FXEM or faces of this session the wrapped vertices do not touch); at least one vertex with a surface point |
-| `strands(faces, { count, path, comb, combFrame?, rootFaces?, scale?, vary?, seed? })` | `strand`, `tip` (tag `strand:<i>`) | `count` 1 to 512; a region with `count x rootFaces` faces; a path of 2+ points; non-zero `comb` |
+| `growStrands(m, faces, { count, path, comb, combFrame?, rootFaces?, scale?, vary?, seed? })` | `strand`, `tip` (tag `strand:<i>`) | `count` 1 to 512; a region with `count x rootFaces` faces; a path of 2+ points; non-zero `comb` |
 | `spherize(faces or vertices, { factor, center?, radii?, falloff? })` | none | a finite `factor`; positive `radii`; at least one vertex moves |
 | `layer(faces, { offset, thickness?, rim?, conform?, clamp?, taper? })` | `layer`, `inner`, `rim` (none with `taper`) | a finite `offset`, `thickness` >= 0, not both 0 |
 | `mirror({ axis })` | `mirrored` | mesh must lie on one side of the plane |
-| `translate`, `scale`, `rotate` (faces or vertices, optional `{ falloff?, symmetry? }`), `flip`, `delete`, `weld` | none | offsets, positive scale factors, distance; a soft edit moves at least one vertex |
+| `transform(target, matrix, options?)`, `flip`, `delete`, `weld` | none | A row-major 3 by 4 affine matrix for `transform`. Use `translateMatrix`, `rotateMatrix` or `scaleMatrix` from `/recipes`. |
 | `knife({ points, direction?, closed?, through?, snap?, sharp?, seam?, faces? })` | `inside` (closed paths) | 2+ points (3+ closed), a segment length across the sweep, at least one face cut from edge to edge or an edge followed |
-| `tag`, `assign`, `markSharp`, `markSeam`, `uv.project` (`box`, `planar`, `cylinder`) | none | projection `scale` |
-| `color(faces, [r, g, b] \| [r, g, b, a])` | none | linear components in [0, 1]; paints the corner color of the selected faces, unpainted corners export white; one material slot then carries any number of flat finishes in one draw |
-| `markRole(faces, 'form' \| 'detail' \| 'tool')`, `markFloat(faces, float = true)` | none (journal counts per role) | `markRole` writes only the part-role bits and never touches the floating flag, mirrored or edge-round bits; unmarked faces are `form`. `markFloat(sel.all(), false)` is the one way to undo a `details: 'float'` join (a floated shell stays floating through `markRole`); `sel.role(role)` selects, `inspect().roles` counts `form`, `detail`, `tool` and `float` |
+| `attributes(faces, changes)` | none | Set one or more of `tag`, `material`, `color`, `role`, `float` and `bakeGroups`. |
+| `attributes(edges, changes)` | none | Set `sharp`, `seam` or `crease`. Use `crease: 0` to clear a crease. |
+| `uv.project({ mode, scale })` | none | Choose `box`, `planar` or `cylinder` projection. |
 | `featureLine({ name, curve, continuity?, inflections? })` | none (records a feature line; no geometry) | a unique name, a valid NURBS curve, continuity `G0`, `G1` or `G2`; `inflections` ranges `[t0, t1]` with 0 <= t0 < t1 <= 1 |
 | `uv.unwrap({ faces?, method?, seams?, pins?, refine? })`, `uv.pack({ faces?, resolution, padding, rotate?, normalize?, orient?, groups?, tiles?, priority?, fill? })`, `uv.straighten({ edges?, faces?, maxAngle?, maxStretch? })` | none | atlas `resolution` and `padding` (texels) |
 | `uv.auto({ faces?, maxCharts?, maxDistortion?, maxNormalDeviation?, respectSharp?, method?, refine?, resolution, padding, pack? })` | none (role `charted`) | atlas `resolution` and `padding` (texels) |
@@ -57,7 +58,7 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 | `voxel.union(faces?, { voxelSize, radius })`, `voxel.offset(faces?, { voxelSize, distance })`, `voxel.fillHoles(faces?, { voxelSize })` | `surface` | `voxelSize`, `radius` (>= 0), non-zero `distance` |
 | `simplify(faces?, { targetFaces?, maxError?, quadric?, clearance?, maxAspect?, maxValence?, silhouette?, preserve? })` | none (triangles keep their face's role) | `targetFaces` (export triangles; a quad counts 2) or `maxError` (meters) |
 | `cleanup.quads(faces?, { maxAngle?, maxPlanarity? })` | none (quads keep their triangles' attributes) | `maxAngle` in [0, 90) degrees, `maxPlanarity` >= 0 |
-| `lowpoly(faces?, { targetFaces, union?, hardAngle?, silhouette?, quads?, slivers?, uv?, tags? })` | `lowpoly` (every output face) | `targetFaces` (integer >= 4, export triangles), `hardAngle` in (0, 180), every part closed with positive volume |
+| `buildLowpoly(m, facesOrUndefined, { targetFaces, union?, hardAngle?, silhouette?, quads?, slivers?, uv?, tags? })` | `lowpoly` (every output face) | `targetFaces` (integer >= 4, export triangles), `hardAngle` in (0, 180), every part closed with positive volume |
 | `remesh(faces?, { targetEdgeLength, iterations, smoothing?, clearance?, adaptive?, preserve? })` | none (triangles keep their face's role) | `targetEdgeLength` (> 0), `iterations` (1 to 100) |
 | `cleanup.tiling(faces?, { maxError, maxAspect?, iterations?, clearance?, preserve? })` | none (triangles keep their face's role) | `maxError` (> 0), `maxAspect` (> 0), `iterations` (1 to 100) |
 
@@ -123,26 +124,6 @@ no `center`: their profile coordinates place them.
 - Closed results assert a positive enclosed volume. An inside-out profile fails with
   `model-degenerate` and a hint to reverse the point order.
 
-## Sheet metal
-
-`sheet` takes the flat pattern as the data: an outline (with optional holes, a `RegionInput`)
-and a list of straight bends `{ line, angle, radius }`. The folded solid is derived and the
-operation never unfolds a body back. Each bend zone is centered on its line and is as wide as
-the bend allowance `BA = angle(rad) * (radius + k * thickness)` (the `angle` argument is in degrees), `k` being the neutral-axis
-fraction `kFactor` (default 0.44). `sheet.bendAllowance(angle, radius, thickness, k?)` returns
-that length. The zone folds as a faceted arc (5 degrees per facet), so the volume is the
-faceted closed form: it equals flat area x thickness exactly at `k = 0.5` up to the facet
-error (about 2e-3 relative in the tests), and deviates with `k` because the neutral axis
-moves off the mid-plane.
-
-`sheet.flat(spec)`, `sheet.drawing(spec)` and `sheet.dxf(spec)` give the flat pattern as a
-`Region2`, as a `Drawing` (view `flat`; outline and holes `visible`, bend lines `guide`,
-plus a bend table) and as the text from `drawingDxf`; there is no second DXF writer.
-A pattern that cannot fold (a bend line that misses the material, is shorter than the zone
-needs, runs oblique to an outline edge, overlaps another zone, or leaves a disconnected or
-closed-loop body) is `model-precondition` with `detail.reason` `not-sheet` and a `cause`.
-Cut reliefs into the outline with `region2d.difference` before folding.
-
 ## Region operators
 
 `extrude`, `inset` and `offset` share one base, `extrudeRegion` (disconnect ->
@@ -158,7 +139,7 @@ boundaries keep their edge intent and the new rung edges are smooth. `region` is
   directions, least squares on curved regions), clamped at 4 x `distance`, so every
   face plane moves by `distance` where it can. Faces whose plane moved otherwise are
   reported in `diagnostics` with the moved range and how many touch clamped corners.
-- `extrude` asserts its effect (design 7.4, soft): each group moves by `distance` along
+- `extrude` asserts its effect (soft): each group moves by `distance` along
   its normal within `tolerance`, and a closed mesh's volume changes with the sign of
   `distance`; otherwise a warning reports the measured move or volume change (for
   example f64 rounding far from the origin).
@@ -210,7 +191,7 @@ opening. `direction` is `in` (default), `out` or `both`.
   with `detail.check: 'shell-clearance'`. Only `clamp: true` with direction `in` relieves them
   (`detail.relieved`): the near vertices are thinned by bisection to at least a third, or the
   call fails with the located `clearance` error; otherwise the walls stay as planned.
-- Effect assertions (design 7.4, soft): each outer face plane is `thickness` from its inner
+- Effect assertions (soft): each outer face plane is `thickness` from its inner
   copy within `tolerance` plus 0.1 % (curved walls), otherwise a warning lists the faces
   and the measured range; crossings between the shell's faces and any face are detected
   exactly afterwards (hard): the call fails with `model-degenerate` (`detail.pairs`, and
@@ -287,9 +268,9 @@ smooth. Existing UVs therefore survive a cut without re-projection.
   vertices, also from several rings (the five rim rings of a pentagonal cylinder all
   end at its caps). A face crossed by two rings is `model-precondition`. Pick seed edges with
   `sel.edges.parallel(axis)`, `sharp()` or `dihedral()`.
-- `bisect` splits every face the plane crosses (vertices within `tolerance` count as
+- `cutPlane({ point, normal, keep: 'both' })` splits every face the plane crosses (vertices within `tolerance` count as
   on it), pairing crossings along the section line so concave faces split correctly.
-- `planeCut` bisects and deletes the side opposite `keep` (`positive` is the side the
+- `cutPlane` with a single retained side bisects and deletes the side opposite `keep` (`positive` is the side the
   normal points to). Openings stay open unless `fillHoles: true`, which closes each
   opening with an n-gon `cap` (sharp rim; rim material inferred, or `material`
   when the rim uses several slots, otherwise `model-invalid-argument`). Effect assertion: no vertex remains on the

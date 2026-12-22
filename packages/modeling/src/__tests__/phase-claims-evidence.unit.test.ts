@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { type PhaseClaimsCode, type PosePath, rig } from '../rig';
 import { sel } from '../selectors';
 import { expectConserved, expectFalsifiable } from './fixtures/falsifiable';
@@ -45,7 +46,7 @@ function crossing(second: number): Input2 {
   const m = model();
   for (const [k, deg] of [0, 180].entries()) {
     m.box({ size: [0.2, 0.04, 0.04], center: [0.2, 0, 0], label: `bar${k}` });
-    if (deg !== 0) m.rotate(sel.createdBy(`bar${k}`), 'y', deg);
+    if (deg !== 0) m.transform(sel.createdBy(`bar${k}`), rotateMatrix('y', deg));
   }
   const r = rig(m, {
     joints: [

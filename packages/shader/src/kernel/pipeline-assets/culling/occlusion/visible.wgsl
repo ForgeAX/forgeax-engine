@@ -21,8 +21,8 @@ fn visible(box: Aabb) -> f32 {
     lo = min(lo, ndc);
     hi = max(hi, ndc);
   }
-  let uv_lo = clamp(vec2<f32>(lo.x * 0.5 + 0.5, 0.5 - hi.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-  let uv_hi = clamp(vec2<f32>(hi.x * 0.5 + 0.5, 0.5 - lo.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv_lo = saturate(vec2<f32>(lo.x * 0.5 + 0.5, 0.5 - hi.y * 0.5));
+  let uv_hi = saturate(vec2<f32>(hi.x * 0.5 + 0.5, 0.5 - lo.y * 0.5));
   let levels = i32(textureNumLevels(t_pyramid));
   let finest = vec2<i32>(textureDimensions(t_pyramid, 0));
   let extent = (uv_hi - uv_lo) * vec2<f32>(finest);

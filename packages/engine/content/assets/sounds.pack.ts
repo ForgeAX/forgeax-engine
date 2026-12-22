@@ -5,7 +5,7 @@ import {
   CONTENT_SOUND_NAMES,
   CONTENT_SOURCE_KEYS,
   type ContentSoundName,
-} from '../../src/content/ids.ts';
+} from '@forgeax/engine/content';
 
 /** Mono 16-bit PCM; enough for short interface and movement sounds. */
 export const SOUND_SAMPLE_RATE = 22050;

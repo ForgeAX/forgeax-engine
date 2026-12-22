@@ -1,4 +1,5 @@
 import { type DesignedContact, type JointSpec, type Model, model, sel } from '@forgeax/engine-modeling';
+import { translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { localBallBearing, localCoilSpring, localHinge, localSlideRail } from '../local-hardware.ts';
 import parts from './parts.json' with { type: 'json' };
 import { type Mechanism, TRANSFORM } from './pose.ts';
@@ -237,11 +238,11 @@ export function bodyMechanism(g: Model, source: Model, mech: Mechanism, out: { p
     const open = (angleAbout(leafA, moving, pin) + 360) % 360;
     const h = localHinge({ ...HINGE, openAngle: open, name });
     g.append(h.model, { tag: name });
-    g.translate(sel.tag(name), scale(add(h.anchors.axisTop as V3, h.anchors.axisBottom as V3), -0.5) as [number, number, number]);
+    g.transform(sel.tag(name), translateMatrix(scale(add(h.anchors.axisTop as V3, h.anchors.axisBottom as V3), -0.5) as [number, number, number]));
     // Leaf A along +X on the carrier side, leaf B turned by the open angle about the pin.
     orient(g, sel.tag(name), pin, cross(leafA, pin), anchor);
-    g.tag(sel.tag(name).minus(sel.tag(`${name}-b`)), `s7:${name}-a`);
-    g.tag(sel.tag(`${name}-b`), `s7:${name}-b`);
+    g.attributes(sel.tag(name).minus(sel.tag(`${name}-b`)), { tag: `s7:${name}-a` });
+    g.attributes(sel.tag(`${name}-b`), { tag: `s7:${name}-b` });
     out.parts.push({ tag: `s7:${name}-a`, joint: carrier, part: `${name}-a` }, { tag: `s7:${name}-b`, joint: link, part: `${name}-b` });
     // The two halves of a hinge turn on one pin: knuckles and pin keep only running clearance.
     out.contacts.push({ parts: [`${name}-a`, `${name}-b`], tolerance: PIN_TOLERANCE });
@@ -289,11 +290,11 @@ export function bodyMechanism(g: Model, source: Model, mech: Mechanism, out: { p
   g.append(r.model, { tag: name });
   const up = Math.abs(axis[1]) > 0.9 ? across([1, 0, 0], axis) : across([0, 1, 0], axis);
   // Local Z runs along the rail; the carriage starts at the anchor.
-  g.translate(sel.tag(name), [0, -RAIL.width * 0.45, -(r.dimensions.carriageCenter as number)]);
+  g.transform(sel.tag(name), [1, 0, 0, 0, 0, 1, 0, -RAIL.width * 0.45, 0, 0, 1, -(r.dimensions.carriageCenter as number)]);
   orient(g, sel.tag(name), up, axis, anchor);
   const carriage = sel.createdBy(`${name}-carriage`).or(sel.createdBy(`${name}-seal-a`)).or(sel.createdBy(`${name}-seal-b`));
-  g.tag(sel.tag(name).minus(carriage), `s7:${name}`);
-  g.tag(sel.tag(name).and(carriage), `s7:carriage-${id}`);
+  g.attributes(sel.tag(name).minus(carriage), { tag: `s7:${name}` });
+  g.attributes(sel.tag(name).and(carriage), { tag: `s7:carriage-${id}` });
   out.parts.push({ tag: `s7:${name}`, joint: carrier, part: name }, { tag: `s7:carriage-${id}`, joint: link, part: `carriage-${id}` });
   if (has('piston') && placement.pins !== undefined) out.cylinders.push({ name: `cyl-${id}`, carrier, driven: link, base: placement.pins[0], eye: placement.pins[1], pinAxis: across(side, axis) });
   else if (has('piston')) {

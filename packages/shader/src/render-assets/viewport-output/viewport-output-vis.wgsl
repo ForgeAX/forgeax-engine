@@ -68,7 +68,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 @group(0) @binding(18) var t_lumen_rc_occ: texture_2d<f32>;
 
 fn srgb_ch_to_linear(c: f32) -> f32 {
-  let x = clamp(c, 0.0, 1.0);
+  let x = saturate(c);
   return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
 }
 
@@ -91,7 +91,7 @@ fn load_f32_bilinear(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
   let max_px = dims - vec2<i32>(1);
   let f = uv * vec2<f32>(dims) - vec2<f32>(0.5);
   let base = vec2<i32>(floor(f));
-  let frac = clamp(fract(f), vec2<f32>(0.0), vec2<f32>(1.0));
+  let frac = saturate(fract(f));
   let p00 = textureLoad(tex, clamp(base, vec2<i32>(0), max_px), 0);
   let p10 = textureLoad(tex, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_px), 0);
   let p01 = textureLoad(tex, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_px), 0);
@@ -105,7 +105,7 @@ fn decode_scene_velocity(word: u32) -> vec2<f32> {
 }
 
 fn gi_history_heatmap(t_in: f32) -> vec3<f32> {
-  let t = clamp(t_in, 0.0, 1.0);
+  let t = saturate(t_in);
   let c0 = vec3<f32>(0.95, 0.14, 0.08);
   let c1 = vec3<f32>(0.98, 0.72, 0.12);
   let c2 = vec3<f32>(0.12, 0.85, 0.68);
@@ -130,7 +130,7 @@ fn background_checker(screen_px: vec2<i32>) -> vec3<f32> {
 
 fn aces_preview(x: vec3<f32>) -> vec3<f32> {
   let v = max(x, vec3<f32>(0.0));
-  return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14));
 }
 
 fn reconstruct_world_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
@@ -164,7 +164,7 @@ fn vis_equi_area_encode(dir_in: vec3<f32>) -> vec2<f32> {
   }
   uv.x *= select(1.0, -1.0, dir.x < 0.0);
   uv.y *= select(1.0, -1.0, dir.y < 0.0);
-  return clamp(uv * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  return saturate(uv * 0.5 + vec2<f32>(0.5));
 }
 
 fn vis_load_tile_bilinear(tex: texture_2d<f32>, atlas_px_center: vec2<f32>) -> vec4<f32> {
@@ -172,7 +172,7 @@ fn vis_load_tile_bilinear(tex: texture_2d<f32>, atlas_px_center: vec2<f32>) -> v
   let max_px = dims - vec2<i32>(1);
   let f = atlas_px_center - vec2<f32>(0.5);
   let base = vec2<i32>(floor(f));
-  let frac = clamp(fract(f), vec2<f32>(0.0), vec2<f32>(1.0));
+  let frac = saturate(fract(f));
   let p00 = textureLoad(tex, clamp(base, vec2<i32>(0), max_px), 0);
   let p10 = textureLoad(tex, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_px), 0);
   let p01 = textureLoad(tex, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_px), 0);
@@ -239,7 +239,7 @@ fn vis_rc_probe_visibility(
   let variance = clamp(mean_d2 - mean_d * mean_d, min_var, max_var);
   let diff = (dist - chord_bias) - mean_d;
   let cheb = variance / (variance + diff * diff);
-  let vis = occ.z * clamp(cheb * cheb * cheb, 0.0, 1.0);
+  let vis = occ.z * saturate(cheb * cheb * cheb);
   return select(vis, 0.0, vis < 0.05);
 }
 
@@ -306,7 +306,7 @@ fn vis_sample_rc_surface_level(
   let edge_x = min(f.x, max_c - f.x);
   let edge_y = min(f.y, max_c - f.y);
   let edge_z = min(f.z, max_c - f.z);
-  let edge_fade = clamp(min(edge_x, min(edge_y, edge_z)) / 1.5, 0.0, 1.0);
+  let edge_fade = saturate(min(edge_x, min(edge_y, edge_z)) / 1.5);
   return vec4<f32>(irr_sum / w_sum, smoothstep(0.0, 0.015, w_sum) * edge_fade);
 }
 
@@ -408,7 +408,20 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
     return aces_preview(lit_col * exp_mul);
   }
   if (mode == 14u) {
-    let sp = load_f32_uv(t_lumen_sp_oct, sample_uv);
+    // t_lumen_sp_oct stores uniform screen probes in the top (grid_h * oct_res) rows
+    // and adaptive overflow probes below them (atlas_h = grid_h + ceil(grid_h / 2)).
+    // Map full-screen sample_uv into the screen-aligned uniform probe region so probes
+    // fill 100% of the viewport at 1:1 aspect ratio without vertical squashing.
+    let sp_dims = vec2<i32>(textureDimensions(t_lumen_sp_oct, 0));
+    let scene_dims = vec2<i32>(textureDimensions(t_scene, 0));
+    let grid_w = max(1, (scene_dims.x + 15) / 16);
+    var sp_px = clamp(vec2<i32>(floor(sample_uv * vec2<f32>(sp_dims))), vec2<i32>(0), sp_dims - vec2<i32>(1));
+    if (sp_dims.x >= grid_w && sp_dims.y > 1) {
+      let oct_res = f32(sp_dims.x) / f32(grid_w);
+      let uniform_px = sample_uv * vec2<f32>(scene_dims) * (oct_res / 16.0);
+      sp_px = clamp(vec2<i32>(floor(uniform_px)), vec2<i32>(0), sp_dims - vec2<i32>(1));
+    }
+    let sp = textureLoad(t_lumen_sp_oct, sp_px, 0);
     return aces_preview(sp.rgb * inv_pre_exp * exp_mul);
   }
   if (mode == 19u) {
@@ -461,19 +474,19 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
     return background_checker(screen_px);
   }
 
-  let base_linear = clamp(g_diff.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+  let base_linear = saturate(g_diff.rgb);
   let wn_len = length(g_norm.xyz);
   let world_n = select(vec3<f32>(0.0, 1.0, 0.0), g_norm.xyz / wn_len, wn_len > 1e-5);
-  let metallic = clamp(g_mr.r, 0.0, 1.0);
-  let roughness = clamp(g_mr.g, 0.0, 1.0);
-  let mat_ao = clamp(g_mr.b, 0.0, 1.0);
+  let metallic = saturate(g_mr.r);
+  let roughness = saturate(g_mr.g);
+  let mat_ao = saturate(g_mr.b);
 
   switch (mode) {
     case 1u: {
       return base_linear;
     }
     case 2u: {
-      return data_to_linear(clamp(world_n * 0.5 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)));
+      return data_to_linear(saturate(world_n * 0.5 + 0.5));
     }
     case 3u: {
       let inv_d = 1.0 / max(vec2<f32>(d_dims), vec2<f32>(1.0));
@@ -491,7 +504,7 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
           gn = select(-cand, cand, dot(cand, world_n) >= 0.0);
         }
       }
-      return data_to_linear(clamp(gn * 0.5 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)));
+      return data_to_linear(saturate(gn * 0.5 + 0.5));
     }
     case 4u: {
       return data_to_linear(vec3<f32>(metallic));
@@ -514,14 +527,14 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
         } else if (ch == 3u) {
           ao_v = ao_s.a;
         }
-        return data_to_linear(vec3<f32>(clamp(ao_v, 0.0, 1.0)));
+        return data_to_linear(vec3<f32>(saturate(ao_v)));
       }
       return data_to_linear(vec3<f32>(mat_ao));
     }
     case 8u: {
       let max_diff = max(base_linear, vec3<f32>(0.02)) * 1.15;
       let est_emissive = max(lit_col - max_diff, vec3<f32>(0.0));
-      return clamp(est_emissive, vec3<f32>(0.0), vec3<f32>(1.0));
+      return saturate(est_emissive);
     }
     case 9u: {
       // Reverse-Z depth linearization: depth=1.0 at near, depth=0.0 at far.
@@ -531,17 +544,18 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       if (u_vis.mode_dims.w > 0.5) {
         dist = far_p - depth * (far_p - near_p);
       }
-      let vis = clamp(1.0 / (1.0 + max(dist, 0.0) * u_vis.depth_tuning.z), 0.0, 1.0);
+      let vis = saturate(1.0 / (1.0 + max(dist, 0.0) * u_vis.depth_tuning.z));
       return data_to_linear(vec3<f32>(vis));
     }
     case 10u: {
       let albedo_safe = max(base_linear, vec3<f32>(0.06));
-      let irradiance = lit_col / albedo_safe;
-      let clay = irradiance * 0.18 * mat_ao;
-      return aces_preview(clay * exp_mul);
+      // A post-lighting approximation. Indirect terms already include AO;
+      // applying it here again would also occlude direct lighting.
+      let lighting = lit_col / albedo_safe;
+      return aces_preview(lighting * 0.18 * exp_mul);
     }
     case 12u: {
-      // Display incoming diffuse GI irradiance on a neutral 18% grey diffuse receiver (matching lighting-only).
+      // Preview pre-exposed E / pi on a neutral 18% receiver before the material response.
       let gi = load_f32_uv(t_lumen_gi, sample_uv);
       return aces_preview(gi.rgb * inv_pre_exp * 0.18 * exp_mul);
     }
@@ -549,7 +563,7 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       // Display incoming specular radiance at 25% preview reflectance so HDR sky/courtyard highlights do not clip.
       let refl = load_f32_uv(t_lumen_refl, sample_uv);
       let rough_spec = load_f32_uv(t_lumen_rough_spec, sample_uv);
-      let refl_alpha = clamp((0.40 - roughness) / 0.12, 0.0, 1.0);
+      let refl_alpha = saturate((0.40 - roughness) / 0.12);
       let combined_refl = mix(rough_spec.rgb, refl.rgb, refl_alpha) * inv_pre_exp;
       return aces_preview(combined_refl * 0.25 * exp_mul);
     }
@@ -579,9 +593,9 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       }
       let vel_vis = vel * 32.0;
       let vis = vec3<f32>(
-        clamp(max(vel_vis.x, 0.0), 0.0, 1.0),
-        clamp(max(vel_vis.y, 0.0), 0.0, 1.0),
-        clamp(max(-vel_vis.x, 0.0) + max(-vel_vis.y, 0.0), 0.0, 1.0),
+        saturate(max(vel_vis.x, 0.0)),
+        saturate(max(vel_vis.y, 0.0)),
+        saturate(max(-vel_vis.x, 0.0) + max(-vel_vis.y, 0.0)),
       );
       return data_to_linear(vis);
     }

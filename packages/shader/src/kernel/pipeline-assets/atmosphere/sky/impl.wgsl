@@ -35,5 +35,5 @@ fn atmosphere_scene_visibility(m: AtmosphereMedium, p: vec3<f32>) -> f32 {
   let depth_m = clamp(dot(offset, -map_dir), 0.0, max(__FX_TPL_9__.cloudShadowOrigin.w, 0.0));
   let path_m = max(0.0, depth_m - column.x * 1000.0);
   let tau = min(column.z, column.y * path_m);
-  return mix(1.0, exp(-tau), clamp(strength, 0.0, 1.0));
+  return mix(1.0, exp(-tau), saturate(strength));
 }

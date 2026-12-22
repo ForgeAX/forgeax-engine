@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import { buildPipeNetwork } from '../recipes/index';
 import { regen } from '../regen';
 import { sel } from '../selectors';
 
@@ -32,7 +33,7 @@ const CROSS = {
 
 function weld(net: object, extra: object = {}, radius = RHO) {
   const m = model();
-  const report = m.pipeNetwork({
+  const report = buildPipeNetwork(m, {
     radius: R,
     ...net,
     weld: { radius, segments: 4, ...extra },
@@ -174,7 +175,7 @@ describe('pipeNetwork weld (hard joint)', () => {
       { weld: { radius: 0.01, end: 'x' } },
     ]) {
       const m = model();
-      const r = m.pipeNetwork({ radius: R, ...TEE, ...bad } as never);
+      const r = buildPipeNetwork(m, { radius: R, ...TEE, ...bad } as never);
       expect(r.status).toBe('failed');
       if (r.status === 'failed') expect(r.error?.code).toBe('model-invalid-argument');
     }
@@ -212,7 +213,7 @@ describe('pipeNetwork weld (hard joint)', () => {
   it('keeps labels, roles and per-label counts when the size changes (regen)', () => {
     const job = (k: number) => {
       const m = model();
-      m.pipeNetwork({
+      buildPipeNetwork(m, {
         nodes: TEE.nodes.map((p) => p.map((c) => c * k) as Tuple3),
         edges: TEE.edges,
         radius: R * k,

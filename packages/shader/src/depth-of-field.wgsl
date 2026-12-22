@@ -184,7 +184,7 @@ fn sampleCoc(uv : vec2<f32>) -> CocSample {
   let encoded = textureSampleLevel(extra0, linearSampler, uv, 0.0).rg;
   return CocSample(
     select(0.0, encoded.r, validNumber(encoded.r)),
-    select(0.0, clamp(encoded.g, 0.0, 1.0), validNumber(encoded.g)),
+    select(0.0, saturate(encoded.g), validNumber(encoded.g)),
   );
 }
 
@@ -265,7 +265,7 @@ fn prefilter(in : FullscreenOutput, nearSide : bool) -> PrefilterOutput {
   // Reduce color and conservative metadata over the same side-local footprint.
   for (var index = 0u; index < 4u; index += 1u) {
     let offset = vec2<f32>(f32(index & 1u), f32(index >> 1u)) - vec2<f32>(0.5);
-    let uv = clamp(in.uv + offset * texel, vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv = saturate(in.uv + offset * texel);
     let coc = sampleCoc(uv);
     if (!selectedCocForSide(coc.radius, nearSide) || coc.coverage <= 0.0) { continue; }
 
@@ -344,10 +344,8 @@ fn gatherSource(
   let sourceRadius = max(abs(coc), metadata.r);
   // A source circle contributes continuously at its boundary. This keeps
   // coverage conservative while avoiding a binary halo on sharp targets.
-  let supportWeight = clamp(
+  let supportWeight = saturate(
     (sourceRadius + 1.0 - distancePixels) / max(sourceRadius + 1.0, 1.0),
-    0.0,
-    1.0,
   );
   // Half-resolution source color and confidence begin in the 2-3px
   // handoff. Smaller circles remain in the full-resolution paths below.
@@ -384,7 +382,7 @@ fn gatherSource(
 
 fn resolveGather(accumulator : GatherAccumulator, capacity : f32, fallback : vec3<f32>) -> vec4<f32> {
   let positiveWeight = max(accumulator.weight, 1e-5);
-  let alpha = clamp(accumulator.coverage / max(capacity, 1e-5), 0.0, 1.0);
+  let alpha = saturate(accumulator.coverage / max(capacity, 1e-5));
   let color = select(fallback, accumulator.color / positiveWeight, accumulator.weight > 0.0);
   return vec4<f32>(color, alpha);
 }
@@ -411,7 +409,7 @@ fn gather(in : FullscreenOutput, useNear : bool, useFar : bool) -> GatherOutput 
     // All three source-driven kernels visit the same disk. Share only their
     // source facts; color, depth acceptance and coverage remain side-local.
     let offset = sourceDiskOffset(index, tapLimit()) / extent;
-    let uv = clamp(in.uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv = saturate(in.uv + offset);
     let cocSample = sampleCoc(uv);
     let coc = cocSample.radius;
     let cocCoverage = cocSample.coverage;
@@ -433,10 +431,8 @@ fn gather(in : FullscreenOutput, useNear : bool, useFar : bool) -> GatherOutput 
     }
     if (useNear) {
       let sourceRadius = abs(coc);
-      let supportWeight = clamp(
+      let supportWeight = saturate(
         (sourceRadius + 1.0 - distancePixels) / max(sourceRadius + 1.0, 1.0),
-        0.0,
-        1.0,
       );
       // Background coverage remains available for focal destinations. It is
       // the full-resolution near-source transition, not half-resolution blur.
@@ -470,7 +466,7 @@ fn gather(in : FullscreenOutput, useNear : bool, useFar : bool) -> GatherOutput 
   }
   let hasBackground = backgroundWeight > 0.0 && coverageCapacity > 0.0;
   let confidence = select(0.0,
-    clamp(backgroundCoverage / max(coverageCapacity, 1e-5), 0.0, 1.0), hasBackground);
+    saturate(backgroundCoverage / max(coverageCapacity, 1e-5)), hasBackground);
   return GatherOutput(
     resolveGather(near, coverageCapacity, nearFallback),
     resolveGather(far, coverageCapacity, farFallback),
@@ -514,8 +510,7 @@ fn smallBlur(uv : vec2<f32>, nearSide : bool, radiusPixels : f32) -> vec4<f32> {
   var weight = 1.0;
   for (var index = 0u; index < 24u; index += 1u) {
     if (f32(index) >= count) { break; }
-    let sampleUv = clamp(uv + diskOffset(index, count) * radiusPixels / extent,
-      vec2<f32>(0.0), vec2<f32>(1.0));
+    let sampleUv = saturate(uv + diskOffset(index, count) * radiusPixels / extent);
     let cocSample = sampleCoc(sampleUv);
     let sourceCoc = cocSample.radius;
     let sourceCoverage = cocSample.coverage;
@@ -538,7 +533,7 @@ fn smallBlur(uv : vec2<f32>, nearSide : bool, radiusPixels : f32) -> vec4<f32> {
     color += textureSampleLevel(currentColor, linearSampler, sampleUv, 0.0).rgb * sampleWeight;
     weight += sampleWeight;
   }
-  let confidence = clamp((weight - 1.0) / max(weight, 1.0), 0.0, 1.0);
+  let confidence = saturate((weight - 1.0) / max(weight, 1.0));
   return vec4<f32>(color / max(weight, 1.0), confidence);
 }
 
@@ -570,7 +565,7 @@ fn fs_composite(in : FullscreenOutput) -> @location(0) vec4<f32> {
     // These alphas are source coverage, so a sharp destination may receive
     // a valid neighboring near circle. Zero coverage leaves focal pixels
     // untouched; the destination CoC only controls its own large/small mix.
-    let nearCoverage = clamp(background.a, 0.0, 1.0);
+    let nearCoverage = saturate(background.a);
     let nearBase = mix(color, background.rgb, nearCoverage);
     // Reconstruct the destination's small near circle before applying the
     // large near gather. This keeps a foreground silhouette from being
@@ -583,7 +578,7 @@ fn fs_composite(in : FullscreenOutput) -> @location(0) vec4<f32> {
     }
     // Near gather coverage is source-driven: a foreground circle may cover a
     // focal destination even when that destination's CoC is zero.
-    let nearWeight = clamp(nearBlur.a, 0.0, 1.0);
+    let nearWeight = saturate(nearBlur.a);
     if (focalDestination && (nearWeight > 0.0 || nearCoverage > 0.0)) {
       // Keep the full-resolution source-driven kernel independent from the
       // half-resolution gather. Large source circles have zero smallBlur
@@ -594,7 +589,7 @@ fn fs_composite(in : FullscreenOutput) -> @location(0) vec4<f32> {
     color = mix(color, nearBlur.rgb, nearWeight);
   }
   if (params.image.z < 0.5 || params.image.z >= 1.5) {
-    let farWeight = clamp(farBlur.a * largeFactor, 0.0, 1.0);
+    let farWeight = saturate(farBlur.a * largeFactor);
     color = mix(color, farBlur.rgb, farWeight);
   }
   if (hasSmallDestination && coc > 0.001) {

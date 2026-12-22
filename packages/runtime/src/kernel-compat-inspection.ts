@@ -2,6 +2,7 @@
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ANTIALIAS_MSAA,
@@ -37,6 +38,7 @@ import {
   VolumetricFog,
 } from '@forgeax/engine-render';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
+import { resolveDirectionalShadowFilter } from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
 import { materialShaderTemplateOffersPointShadows } from '@forgeax/engine-shader';
 import { type MaterialAsset, ok } from '@forgeax/engine-types';
@@ -307,6 +309,7 @@ const DIRECTIONAL_FILTER_LABELS: Readonly<Record<number, DirectionalShadowFilter
     [DirectionalShadowFilterValue.pcssHigh]: 'pcssHigh',
     [DirectionalShadowFilterValue.pcfVogel]: 'pcfVogel',
     [DirectionalShadowFilterValue.pcfSoft]: 'pcfSoft',
+    [DirectionalShadowFilterValue.pcfMobile3]: 'pcfMobile3',
   });
 
 function buildBloomInspection(
@@ -552,8 +555,11 @@ export function resolveWorldShadowClippingSignature(
   q.value.forEach((row) => {
     if (matched) return;
     if (cameraEntityKey !== undefined && Number(row.entity) !== cameraEntityKey) return;
-    const cam = row.get(Camera);
-    if (cameraEntityKey === undefined && (cam.target ?? 0) !== 0) return;
+    if (
+      cameraEntityKey === undefined &&
+      (world[worldRead].getFieldValue(row.entity, Camera, 'target') ?? 0) !== 0
+    )
+      return;
     matched = true;
     const clip = row.get(ClippingPlanes);
     if (clip === undefined || clip.clipShadows !== true || clip.count <= 0) return;
@@ -1079,9 +1085,15 @@ function buildEnvironmentInspection(
     }
     const sunQ = world.query({ read: [DirectionalLight] });
     if (sunQ.ok) {
+      let selected = false;
+      let castsShadow = false;
       sunQ.value.forEach((row) => {
+        if (castsShadow) return;
         const d = row.get(DirectionalLight);
-        if (d.perPixelAtmosphereTransmittance === true) perPixel = true;
+        if (selected && !d.castShadow) return;
+        selected = true;
+        castsShadow = d.castShadow === true;
+        perPixel = d.perPixelAtmosphereTransmittance === true;
       });
     }
   }
@@ -1307,11 +1319,27 @@ function worldHasSurfaceCloudShadow(world: World): boolean {
   return active;
 }
 
+function includesInspection(
+  opts: CompatInspectOptions | undefined,
+  field: 'renderScene' | 'featureGraph',
+): boolean {
+  return opts?.fields === undefined || opts.fields.includes(field);
+}
+
 function isGiOnlyInspectRequest(inspectOpts: CompatInspectOptions | undefined): boolean {
   return (
     inspectOpts?.fields !== undefined &&
     inspectOpts.fields.length === 1 &&
     inspectOpts.fields[0] === 'gi'
+  );
+}
+
+function hasScreenShadowCoverage(world: World, profile: RenderProfile): boolean {
+  // Both projection routes have paired rigid and skinned depth/receiver programs.
+  // Keep automatic direct CSM for mixed views unless the project requested projection.
+  return (
+    (profile.forwardDirectionalShadowReceiver === 'screen' || !worldHasSkinnedMesh(world)) &&
+    !worldHasSurfaceCloudShadow(world)
   );
 }
 
@@ -1356,8 +1384,11 @@ export function inspectForwardScreenShadowEligibility(
   const camQ = world.query({ read: [Camera], optional: [ClippingPlanes] });
   if (camQ.ok) {
     camQ.value.forEach((row) => {
-      const cam = row.get(Camera);
-      if (Math.round(cam.antialias) === ANTIALIAS_MSAA) cameraUsesMsaa = true;
+      if (
+        Math.round(world[worldRead].getFieldValue(row.entity, Camera, 'antialias') ?? 0) ===
+        ANTIALIAS_MSAA
+      )
+        cameraUsesMsaa = true;
       const clip = row.get(ClippingPlanes);
       if (clip !== undefined && Math.round(clip.count) > 0) cameraHasClippingPlanes = true;
     });
@@ -1372,9 +1403,7 @@ export function inspectForwardScreenShadowEligibility(
       inlineAoPossible: false,
     };
   }
-  const hasSkinnedShadowReceiver = worldHasSkinnedMesh(world);
-  const hasSurfaceCloudShadow = worldHasSurfaceCloudShadow(world);
-  if (cameraHasClippingPlanes || hasSkinnedShadowReceiver || hasSurfaceCloudShadow) {
+  if (cameraHasClippingPlanes || !hasScreenShadowCoverage(world, profile)) {
     return {
       eligible: false,
       reason: 'coverage',
@@ -1712,7 +1741,11 @@ function buildDirectionalShadowInspection(
         found = true;
         const dl = row.get(DirectionalLight);
         if (dl.castShadow !== true) return;
-        requested = DIRECTIONAL_FILTER_LABELS[Math.round(dl.shadowFilter)] ?? 'pcfVogel';
+        const filter = resolveDirectionalShadowFilter(
+          Math.round(dl.shadowFilter),
+          profile.quality?.defaultDirectionalShadowFilter,
+        );
+        requested = DIRECTIONAL_FILTER_LABELS[filter] ?? 'pcfVogel';
         mapSize = Math.max(1, Math.round(dl.mapSize || 2048));
         shadowAngularRadius = Number.isFinite(dl.shadowAngularRadius)
           ? dl.shadowAngularRadius
@@ -1838,6 +1871,10 @@ const CAMERA_ANTIALIAS_LABELS = [
   'msaa-fxaa',
 ] as const;
 
+function usesMsaa(antialias: string): boolean {
+  return antialias === 'msaa' || antialias === 'msaa-fxaa' || antialias === 'msaa+fxaa';
+}
+
 export function resolveCameraAntialiasLabel(
   world: World | undefined,
   cameraEntityKey?: number | undefined,
@@ -1850,10 +1887,13 @@ export function resolveCameraAntialiasLabel(
   qRes.value.forEach((row) => {
     if (found) return;
     if (cameraEntityKey !== undefined && Number(row.entity) !== cameraEntityKey) return;
-    const cam = row.get(Camera);
-    if (cameraEntityKey === undefined && (cam.target ?? 0) !== 0) return;
+    if (
+      cameraEntityKey === undefined &&
+      (world[worldRead].getFieldValue(row.entity, Camera, 'target') ?? 0) !== 0
+    )
+      return;
     found = true;
-    const raw = Math.round(cam.antialias);
+    const raw = Math.round(world[worldRead].getFieldValue(row.entity, Camera, 'antialias') ?? 0);
     result = CAMERA_ANTIALIAS_LABELS[raw] ?? 'none';
   });
   return result;
@@ -1865,7 +1905,10 @@ export function countExplicitlyHiddenEntities(world: World | undefined): number 
   if (!qRes.ok) return 0;
   let count = 0;
   qRes.value.forEach((row) => {
-    if (row.get(Visibility).state === VisibilityStateValue.hidden) {
+    if (
+      world[worldRead].getFieldValue(row.entity, Visibility, 'state') ===
+      VisibilityStateValue.hidden
+    ) {
       count += 1;
     }
   });
@@ -1951,6 +1994,16 @@ function inspectWorldLutAndPostFlags(world: World | undefined): {
 }
 
 function buildOutputInspection(params: {
+  readonly surfaceProfile: KernelRuntimeRenderer['surfaceProfile'];
+  readonly grade:
+    | {
+        readonly format: GPUTextureFormat;
+        readonly width: number;
+        readonly height: number;
+        readonly sampleCount: number;
+        readonly derivedUsage: number;
+      }
+    | undefined;
   readonly state: 'alive' | 'device-lost' | 'recovering' | 'disposed';
   readonly surfaceAvailable: boolean;
   readonly frameId: number;
@@ -1978,7 +2031,8 @@ function buildOutputInspection(params: {
   return {
     ...(autoExposure === undefined ? {} : { autoExposure }),
     displayEncoded,
-    intermediateFormat: 'rgba16float',
+    ...(params.surfaceProfile === undefined ? {} : { surfaceProfile: params.surfaceProfile }),
+    intermediateFormat: params.grade?.format ?? 'rgba16float',
     colorSpace: params.outputColorSpaceReport,
     graphPassNames,
     surfaceStorage,
@@ -1986,7 +2040,15 @@ function buildOutputInspection(params: {
     endpoint: 'surface.storage.raw' as const,
     capability: displayEncoded ? ('rgba16float-renderable' as const) : ('unavailable' as const),
     standardOutputColor: {
-      format: surfaceStorage,
+      format: params.grade?.format ?? surfaceStorage,
+      ...(params.grade === undefined
+        ? {}
+        : {
+            width: params.grade.width,
+            height: params.grade.height,
+            sampleCount: params.grade.sampleCount,
+            usage: params.grade.derivedUsage,
+          }),
       domain: displayEncoded ? ('display-encoded' as const) : ('linear-ldr' as const),
     },
     standardLut: {
@@ -2011,6 +2073,13 @@ function buildOutputInspection(params: {
 
 export interface CompatInspectOptions {
   readonly fields?: readonly string[] | undefined;
+  readonly receipt?:
+    | {
+        readonly frameId: number;
+        readonly deviceGeneration: number;
+        readonly graphGeneration?: number | undefined;
+      }
+    | undefined;
 }
 
 export function buildCompatCapabilities(
@@ -2105,6 +2174,30 @@ function isCompatSsrAdmitted(
  * Lifecycle facts of the kernel-owned producers that report them. A producer that was refused
  * everything it was asked for is `failed`; its issues are in `inspection`.
  */
+function buildCompatGeometryInventoryInspection(
+  host: KernelRenderHost,
+  world: World | undefined,
+  frameId: number,
+  deviceGeneration: number,
+  graphGeneration: number,
+  inspectOpts: CompatInspectOptions | undefined,
+): { readonly geometryInventory?: ReturnType<KernelRenderHost['getSceneGeometryInventory']> } {
+  if (inspectOpts?.fields?.includes('geometryInventory') !== true) return {};
+  const receipt =
+    inspectOpts?.receipt ??
+    (frameId > 0 ? { frameId, deviceGeneration, graphGeneration } : undefined);
+  const inv = host.getSceneGeometryInventory?.({ world, receipt });
+  return inv !== undefined ? { geometryInventory: inv } : {};
+}
+
+function resolveInspectedPasses(
+  host: KernelRenderHost,
+  graph: ReturnType<KernelRenderHost['inspectGraph']>,
+) {
+  const executed = host.getExecutedPassNames();
+  return executed.length > 0 ? executed : (graph?.passes.map((p) => p.name) ?? []);
+}
+
 export function createCompatInspection(params: {
   readonly state: 'alive' | 'device-lost' | 'recovering' | 'disposed';
   readonly surfaceAvailable: boolean;
@@ -2114,6 +2207,7 @@ export function createCompatInspection(params: {
   readonly pendingCompletionCount: number;
   readonly backendKind: KernelRuntimeRenderer['backendKind'];
   readonly outputFormat: GPUTextureFormat;
+  readonly surfaceProfile?: KernelRuntimeRenderer['surfaceProfile'];
   readonly outputColorSpaceReport: OutputColorSpaceReport;
   readonly deviceCaps: KernelDeviceCaps | undefined;
   readonly deviceLimits?: Readonly<Record<string, number>> | undefined;
@@ -2168,8 +2262,7 @@ export function createCompatInspection(params: {
     params.backendKind,
   );
   const graph = params.host.inspectGraph();
-  const executed = params.host.getExecutedPassNames();
-  const rawPasses = executed.length > 0 ? executed : (graph?.passes.map((p) => p.name) ?? []);
+  const rawPasses = resolveInspectedPasses(params.host, graph);
   const antialias = params.temporalSnapshot?.antialias ?? resolveCameraAntialiasLabel(params.world);
   const temporalState = inspectWorldTemporalState(params.world, antialias);
   const hostStats = params.host.stats();
@@ -2234,14 +2327,26 @@ export function createCompatInspection(params: {
         motionBlurActive: temporalState.motionBlur !== undefined,
       })
     : undefined;
+  const output = buildOutputInspection({
+    grade: graph?.resources?.find((resource) => resource.name === 'standard-grade-output'),
+    surfaceProfile: params.surfaceProfile,
+    state: params.state,
+    surfaceAvailable: params.surfaceAvailable,
+    frameId: params.frameId,
+    deviceGeneration: params.deviceGeneration,
+    outputFormat: params.outputFormat,
+    outputColorSpaceReport: params.outputColorSpaceReport,
+    passNames: perFramePassNames,
+    world: params.world,
+    lastObservationDomains: params.lastObservationDomains,
+  });
   return {
     state: params.state,
     surface: params.state === 'alive' && params.surfaceAvailable ? 'available' : 'released',
     renderArchitecture: 'kernel',
     features: params.features,
     ...(waterGraph === undefined ? {} : { waterGraph }),
-    ...(params.inspectOpts?.fields === undefined ||
-    params.inspectOpts.fields.includes('featureGraph')
+    ...(includesInspection(params.inspectOpts, 'featureGraph')
       ? {
           featureGraph: buildCompatFeatureGraphInspection(
             params.profile.renderPath,
@@ -2298,17 +2403,7 @@ export function createCompatInspection(params: {
     capabilities,
     // The device's own limits when its owner reports them.
     limits: params.deviceLimits ?? { maxTextureDimension2D: 8192 },
-    output: buildOutputInspection({
-      state: params.state,
-      surfaceAvailable: params.surfaceAvailable,
-      frameId: params.frameId,
-      deviceGeneration: params.deviceGeneration,
-      outputFormat: params.outputFormat,
-      outputColorSpaceReport: params.outputColorSpaceReport,
-      passNames: perFramePassNames,
-      world: params.world,
-      lastObservationDomains: params.lastObservationDomains,
-    }),
+    output,
     ...buildOptionalPostEffectInspection(dofInspection, params.volumetricFog),
     iblBinding: Object.freeze({
       active:
@@ -2321,6 +2416,10 @@ export function createCompatInspection(params: {
     observation: {
       observationId: 'kernel-compat',
       frameId: params.frameId,
+      ...(output.surfaceProfile === undefined ? {} : { surfaceProfile: output.surfaceProfile }),
+      ...(output.standardOutputColor.width === undefined
+        ? {}
+        : { standardOutputColor: output.standardOutputColor }),
       antialias,
       rgba16floatRenderable: capabilities.rgba16floatRenderable,
       passNames: bloomInfo.perFramePassNames,
@@ -2330,6 +2429,14 @@ export function createCompatInspection(params: {
     featureDiagnostics: params.host.getFeatureDiagnostics(),
     ...buildCompatVisibilityBufferInspection(params.host),
     ...buildCompatClusterLodInspection(params.host),
+    ...buildCompatGeometryInventoryInspection(
+      params.host,
+      params.world,
+      params.frameId,
+      params.deviceGeneration,
+      params.graphGeneration,
+      params.inspectOpts,
+    ),
     ...buildCompatVirtualShadowMapInspection(params.host),
     frustumStats: Object.freeze({ total: hostStats.objectCount, culled: 0 }),
     bindGroupCounts: Object.freeze({ createBindGroup: 0, cacheHits: 0, cacheMisses: 0 }),
@@ -2347,23 +2454,15 @@ export function createCompatInspection(params: {
     instanceCollections: params.sceneExtras.instanceCollections,
     ablation: renderAblation(),
     profile: params.profile,
+    lightShafts: params.host.inspectLightShafts(params.graphGeneration, params.deviceGeneration),
     viewConfiguration: (() => {
       const requestedAa = resolveCameraAntialiasLabel(params.world);
       const isDirectOut =
         params.profile.renderPath !== 'deferred' && params.profile.directOutput === true;
-      const effectiveAa = isDirectOut
-        ? requestedAa === 'msaa-fxaa' || requestedAa === 'msaa+fxaa'
-          ? 'msaa'
-          : requestedAa === 'msaa'
-            ? 'msaa'
-            : 'none'
-        : antialias;
+      const effectiveAa = isDirectOut ? (usesMsaa(requestedAa) ? 'msaa' : 'none') : antialias;
       const effectivePath =
         params.profile.renderPath === 'deferred' ? ('deferred' as const) : ('forward' as const);
-      const geometrySampleCount =
-        effectiveAa === 'msaa' || effectiveAa === 'msaa-fxaa' || effectiveAa === 'msaa+fxaa'
-          ? 4
-          : 1;
+      const geometrySampleCount = usesMsaa(effectiveAa) ? 4 : 1;
       return Object.freeze({
         requested: Object.freeze({
           renderPath: params.profile.renderPath,
@@ -2476,18 +2575,22 @@ export function createCompatInspection(params: {
       params.staticShadowInvalidationReason,
     ),
     capsuleShadow: params.host.inspectCapsuleShadow(),
-    renderScene: buildRenderSceneInspection(
-      params.host,
-      params.frameId,
-      params.deviceGeneration,
-      params.graphGeneration,
-      params.frameRetention,
-      params.world,
-      params.assets,
-      shadowMeta.directionalCascades,
-      params.sceneExtras,
-      params.lastRequestedLane,
-    ),
+    ...(includesInspection(params.inspectOpts, 'renderScene')
+      ? {
+          renderScene: buildRenderSceneInspection(
+            params.host,
+            params.frameId,
+            params.deviceGeneration,
+            params.graphGeneration,
+            params.frameRetention,
+            params.world,
+            params.assets,
+            shadowMeta.directionalCascades,
+            params.sceneExtras,
+            params.lastRequestedLane,
+          ),
+        }
+      : {}),
     temporal: buildCompatTemporalInspection(
       antialias,
       params.frameId,

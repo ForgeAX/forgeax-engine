@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { type Drawing, model } from '..';
 import type { Tuple3 } from '../geom';
+import { model } from '../index';
 import type { ValidateOptions } from '../model-validation';
 import { type NurbsSurface, nurbs } from '../nurbs';
+import type { Drawing } from '../recipes/index';
+import { attachDrawing } from '../recipes/index';
 
 const S = (n: number) => Array.from({ length: n + 1 }, (_, i) => i / n);
 const grid = (f: (a: number, b: number) => Tuple3): NurbsSurface => {
@@ -40,7 +42,11 @@ describe('validate({ strict }) gates warning families', () => {
         { name: 'R', surface: grid((a, b) => [0.4 + 0.4 * a, 0.4 * b, k * 0.4 * a]) },
       ],
     });
-    gate(m, { surfaceQuality: { isoparms: 0, maxNet: [24, 24] } }, 'surface-quality');
+    gate(
+      m,
+      { surfaceQuality: { continuity: 'G1', isoparms: 0, maxNet: [24, 24] } },
+      'surface-quality',
+    );
   });
 
   it('surface-quality: a 0.4 degree kink is flagged by the Class-A defaults', () => {
@@ -52,7 +58,7 @@ describe('validate({ strict }) gates warning families', () => {
         { name: 'R', surface: grid((a, b) => [0.4 + 0.4 * a, 0.4 * b, k * 0.4 * a]) },
       ],
     });
-    const v = m.validate({ surfaceQuality: { isoparms: 0, maxNet: [24, 24] } });
+    const v = m.validate({ surfaceQuality: { continuity: 'G1', isoparms: 0, maxNet: [24, 24] } });
     expect(v.issues.some((i) => i.detail.check === 'surface-continuity')).toBe(true);
   });
 
@@ -66,7 +72,7 @@ describe('validate({ strict }) gates warning families', () => {
         [0.5, 0.18, 0],
       ]),
     });
-    gate(m, { edgeFlow: true }, 'edge-flow');
+    gate(m, { edgeFlow: { coverage: 0.98 } }, 'edge-flow');
   });
 
   it('patch-layout: a declared layout that was never built', () => {
@@ -102,8 +108,8 @@ describe('validate({ strict }) gates warning families', () => {
         },
       ],
     };
-    expect(m.drawing(d).status).toBe('ok');
-    gate(m, { drawing: true }, 'drawing');
+    expect(attachDrawing(m, d).status).toBe('ok');
+    gate(m, { drawing: { minIoU: 0.93 } }, 'drawing');
   });
 
   it('a clean model stays a pass under strict', () => {

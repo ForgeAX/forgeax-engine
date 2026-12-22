@@ -1,5 +1,5 @@
 
-  let _d = clamp(in.pos.z, 0.0, 1.0);
+  let _d = saturate(in.pos.z);
   if (__FX_TPL_0__) {
     let _v = 1.0 - _d;
     var _r = vec4<f32>(fract(_v * vec3<f32>(16777216.0, 65536.0, 256.0)), _v);

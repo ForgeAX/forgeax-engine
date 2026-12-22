@@ -13,6 +13,7 @@ export {
   computeVertexBoundingSphere,
   encloseBoundingSpheres,
 } from './bounding-spheres.js';
+export { buildClosedScanClusterLod, buildScanClusterLod } from './closed-scan.js';
 export { buildClusterLod } from './dag-builder.js';
 export {
   buildCanonicalSingleSubmeshAsset,
@@ -37,6 +38,13 @@ export {
   type WeightedGraphEdge,
   type WeightedGraphInput,
 } from './graph-partitioner.js';
+export {
+  compareMultiMaterialSplitVsUnifiedBaseline,
+  createTwoToneGabledHouseMesh,
+  type SplitByMaterialBaselineComparison,
+  splitMultiMaterialMeshBySubmesh,
+  type TwoToneGabledHouseOptions,
+} from './multimaterial-fixtures.js';
 export {
   type GroupSimplificationInput,
   type GroupSimplificationOutput,

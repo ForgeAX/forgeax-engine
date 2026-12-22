@@ -31,7 +31,7 @@ import {
   createDepthOfFieldKernelFeature,
   sanitizeDofDepthRange,
 } from '../pipeline/features/depth-of-field-feature.js';
-import { createLightShaftsKernelFeature } from '../pipeline/features/light-shafts-feature.js';
+import { createLightShaftBloomKernelFeature } from '../pipeline/features/light-shafts-feature.js';
 import { createPlanarReflectionKernelFeature } from '../pipeline/features/planar-reflection-feature.js';
 import {
   computeStereoEyeRects,
@@ -468,7 +468,7 @@ describe('Stream C4: Depth of Field', () => {
 describe('Stream C4: Light Shafts lazy MSAA, internal half-res scaling, and HDR format', () => {
   it('sizes half-res from internal extent under DRS, respects targets.hdrFormat, and ignores frame.sampleCount on 1x depth', () => {
     const rec = createRecordingAssets({ rejectMsaaDepthShader: true });
-    const shafts = createLightShaftsKernelFeature(rec.assets, {
+    const shafts = createLightShaftBloomKernelFeature(rec.assets, {
       supportsMsaaDepth: true,
       enabled: true,
     }).unwrap();
@@ -485,28 +485,37 @@ describe('Stream C4: Light Shafts lazy MSAA, internal half-res scaling, and HDR 
         sceneExtent: { width: 641, height: 361 },
         hdrFormat: 'rgba8unorm',
       });
+      shafts.setParams({
+        lights: [
+          {
+            lightEntityId: 1,
+            direction: [0, 0, 1],
+            bloomTint: [1, 1, 1],
+            bloomScale: 0.2,
+            bloomThreshold: 0,
+            bloomMaxBrightness: 100,
+            occlusionDepthRange: 1000,
+          },
+        ],
+        manualExposure: 1,
+        autoExposureActive: false,
+      });
       shafts.feature.install(builder, targets).unwrap();
       const compiled = builder.compile({ surfaceSize: { width: 1280, height: 720 } }).unwrap();
       const info = compiled.inspect();
 
       // Explicit ceil(internalW/2) x ceil(internalH/2) = 321 x 181, NOT output 640 x 360.
-      for (const texName of [
-        'standard-light-shafts-mask.tex',
-        'standard-light-shafts-fine.tex',
-        'standard-light-shafts-blur.tex',
-      ]) {
+      for (const texName of ['ls-bloom-a', 'ls-bloom-b']) {
         expect(info.resources.find((r) => r.name === texName)).toMatchObject({
           width: 321,
           height: 181,
-          format: 'rgba8unorm',
+          format: 'rgba16float',
         });
       }
-      expect(info.resources.find((r) => r.name === 'standard-light-shafts.output')).toMatchObject({
-        width: 641,
-        height: 361,
-        format: 'rgba8unorm',
-      });
-
+      expect(
+        rec.shaders.find((s) => s.desc.label?.includes('.apply.'))?.desc.colorTargets?.[0]?.format,
+      ).toBe('rgba8unorm');
+      expect(targets.currentColor).toBe(targets.sceneColor);
       // Recording with frame.sampleCount === 4 on 1x depth must NOT compile MSAA shader.
       const recorder = new FrameRecorder();
       compiled.record(recorder, makeDummyFrame({ sampleCount: 4, supportsScene4Bgl: true }));
@@ -521,22 +530,35 @@ describe('Stream C4: Light Shafts lazy MSAA, internal half-res scaling, and HDR 
 
   it('scales half-res relative to targets.sceneScale when sceneExtent is absent', () => {
     const rec = createRecordingAssets({ rejectMsaaDepthShader: true });
-    const shafts = createLightShaftsKernelFeature(rec.assets, { enabled: true }).unwrap();
+    const shafts = createLightShaftBloomKernelFeature(rec.assets, { enabled: true }).unwrap();
     try {
       const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       const targets = seedBaseTargets(builder, { sceneScale: 0.5 });
+      shafts.setParams({
+        lights: [
+          {
+            lightEntityId: 1,
+            direction: [0, 0, 1],
+            bloomTint: [1, 1, 1],
+            bloomScale: 0.2,
+            bloomThreshold: 0,
+            bloomMaxBrightness: 100,
+            occlusionDepthRange: 1000,
+          },
+        ],
+        manualExposure: 1,
+        autoExposureActive: false,
+      });
       shafts.feature.install(builder, targets).unwrap();
       const info = builder
         .compile({ surfaceSize: { width: 1280, height: 720 } })
         .unwrap()
         .inspect();
-      expect(info.resources.find((r) => r.name === 'standard-light-shafts-mask.tex')).toMatchObject(
-        { width: 320, height: 180 },
-      );
-      expect(info.resources.find((r) => r.name === 'standard-light-shafts.output')).toMatchObject({
-        width: 640,
-        height: 360,
+      expect(info.resources.find((r) => r.name === 'ls-bloom-a')).toMatchObject({
+        width: 320,
+        height: 180,
       });
+      expect(targets.currentColor).toBe(targets.sceneColor);
     } finally {
       shafts.dispose();
     }

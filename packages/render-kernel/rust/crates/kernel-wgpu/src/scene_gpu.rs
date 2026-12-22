@@ -17,6 +17,9 @@ use forgeax_render_kernel_core::scene::RetainedRenderScene;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
+#[path = "instance_frustum.rs"]
+mod instance_frustum;
+
 #[path = "scene_gpu_layouts.rs"]
 mod scene_gpu_layouts;
 #[allow(unused_imports)]
@@ -28,7 +31,8 @@ pub use scene_gpu_layouts::{
     FORWARD_EXTRAS_MIN_SAMPLED_TEXTURES, MESH_SCENE_BGL_BINDINGS,
     MESH_SCENE_CLUSTER_DATA_BINDING, MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS,
     MESH_SCENE_GROUP2_WGSL_BINDINGS, MESH_SCENE_GROUP_INDEX, MESH_SCENE_HZB_BINDING,
-    MESH_SCENE_LIGHT_TREE_BINDING, MESH_SCENE_LTC_GGX_BINDING, MESH_SCENE_LTC_LAMBERT_BINDING,
+    MESH_SCENE_INSTANCE_PAYLOAD_BINDING, MESH_SCENE_LIGHT_TREE_BINDING, MESH_SCENE_LTC_GGX_BINDING,
+    MESH_SCENE_LTC_LAMBERT_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING, MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
     MESH_SCENE_PROBE_PMREM_ARRAY_BINDING, MESH_SCENE_PROBE_TABLE_BINDING,
     MESH_SCENE_SHADOW_POINT_BINDING, MESH_SCENE_SHADOW_SPOT_BINDING, MESH_SCENE_SSAO_MASK_BINDING,
@@ -86,6 +90,22 @@ fn mul_mat4_col_major(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
         out[c + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
     }
     out
+}
+
+/// Resolve retained instance matrices in absolute world space before any
+/// raster-only view translation. Both raster and ray queries consume this order.
+pub(crate) fn batch_worlds<'a>(
+    parent: &'a [f32; 16],
+    batch: &'a forgeax_render_kernel_core::scene::InstanceBatch,
+) -> impl ExactSizeIterator<Item = [f32; 16]> + 'a {
+    let multiply = batch.matrices_local && !is_identity_mat4(parent);
+    batch.matrices.iter().map(move |matrix| {
+        if multiply {
+            mul_mat4_col_major(parent, matrix)
+        } else {
+            *matrix
+        }
+    })
 }
 
 /// Bytes before the first row of the scene bounds buffer: slot base, slot count, row count, and
@@ -371,6 +391,7 @@ pub struct Scene4BglState {
     scene_objects_cap_rows: usize,
     single_objects_cap_rows: usize,
     batch_region_base: u32,
+    instance_frustum: Option<Box<instance_frustum::InstanceFrustum>>,
     scene_lights_buf: wgpu::Buffer,
     scene_lights_cap: usize,
     scene_light_tree_buf: wgpu::Buffer,
@@ -384,6 +405,10 @@ pub struct Scene4BglState {
     cluster_data_buf: wgpu::Buffer,
     cluster_data_cap_words: usize,
     cluster_buf_initialized: bool,
+    instance_payload_buf: wgpu::Buffer,
+    instance_payload_cap_words: usize,
+    instance_payload_buf_initialized: bool,
+    instance_payload_staging: Vec<u32>,
     _default_white_tex: wgpu::Texture,
     pub default_white_view: wgpu::TextureView,
     pub default_white_array_view: wgpu::TextureView,
@@ -445,6 +470,7 @@ pub struct Scene4BglState {
     depth_pos_only_scene_bg: Option<wgpu::BindGroup>,
     depth_pos_only_mat_bgs: HashMap<u32, wgpu::BindGroup>,
     forward_shadow_project_layout: Option<(wgpu::BindGroupLayout, wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
+    raw_shadow_sampler: Option<wgpu::Sampler>,
     non_filtering_sampler: Option<wgpu::Sampler>,
     forward_shadow_project_view_bgs: Vec<wgpu::BindGroup>,
     forward_shadow_project_view_bg_index: HashMap<(u32, u32, u32, u64), usize>,
@@ -513,6 +539,7 @@ impl Scene4BglState {
         forward_extras: bool,
         point_shadow: bool,
         filterable_f16: bool,
+        raw_shadow: bool,
     ) -> Self {
         let bgl_view = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kernel.4bgl.view"),
@@ -605,6 +632,7 @@ impl Scene4BglState {
             forward_extras,
             point_shadow,
             filterable_f16,
+            raw_shadow,
         );
         let bgl_mesh_scene = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kernel.4bgl.mesh-scene"),
@@ -681,6 +709,14 @@ impl Scene4BglState {
             mapped_at_creation: false,
         });
         queue.write_buffer(&cluster_data_buf, 0, &[0u8; 64]);
+        let instance_payload_cap_words = 16usize;
+        let instance_payload_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
+            label: Some("kernel.4bgl.instance-payload"),
+            size: (instance_payload_cap_words * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&instance_payload_buf, 0, &[0u8; 64]);
         let default_white_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-white"),
             size: wgpu::Extent3d {
@@ -1166,6 +1202,7 @@ impl Scene4BglState {
             cloud_shadow: None,
             cloud_shadow_tex_id: None,
         });
+        let raw_shadow_sampler = raw_shadow.then(|| scene_gpu_layouts::create_raw_shadow_sampler(device));
         let mesh_scene_bind_group = Self::make_mesh_scene_bg(
             device,
             &bgl_mesh_scene,
@@ -1174,6 +1211,7 @@ impl Scene4BglState {
             &scene_light_tree_buf,
             &default_shadow_view,
             &shadow_sampler,
+            raw_shadow_sampler.as_ref(),
             &skin_joints_buf,
             &default_env_cube_view,
             &env_cube_sampler,
@@ -1192,6 +1230,7 @@ impl Scene4BglState {
             &default_ltc_view,
             &default_planar_reflection_view,
             &default_planar_reflection_buf,
+            &instance_payload_buf,
         );
 
         let instance_rows_cap = 1024usize;
@@ -1226,6 +1265,7 @@ impl Scene4BglState {
             scene_objects_cap_rows,
             single_objects_cap_rows: scene_objects_cap_rows,
             batch_region_base: scene_objects_cap_rows as u32,
+            instance_frustum: None,
             scene_lights_buf,
             scene_lights_cap,
             scene_light_tree_buf,
@@ -1239,6 +1279,10 @@ impl Scene4BglState {
             cluster_data_buf,
             cluster_data_cap_words,
             cluster_buf_initialized: true,
+            instance_payload_buf,
+            instance_payload_cap_words,
+            instance_payload_buf_initialized: true,
+            instance_payload_staging: Vec::new(),
             _default_white_tex: default_white_tex,
             default_white_view,
             default_white_array_view,
@@ -1296,6 +1340,7 @@ impl Scene4BglState {
             depth_pos_only_scene_bg: None,
             depth_pos_only_mat_bgs: HashMap::new(),
             forward_shadow_project_layout: None,
+            raw_shadow_sampler,
             non_filtering_sampler: None,
             forward_shadow_project_view_bgs: Vec::new(),
             forward_shadow_project_view_bg_index: HashMap::new(),
@@ -1376,6 +1421,7 @@ impl Scene4BglState {
         light_tree_buf: &wgpu::Buffer,
         shadow_csm_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
+        raw_shadow_sampler: Option<&wgpu::Sampler>,
         skin_joints_buf: &wgpu::Buffer,
         env_cube_view: &wgpu::TextureView,
         env_cube_sampler: &wgpu::Sampler,
@@ -1394,6 +1440,7 @@ impl Scene4BglState {
         ltc_ggx_view: &wgpu::TextureView,
         planar_reflection_view: &wgpu::TextureView,
         planar_reflection_buf: &wgpu::Buffer,
+        instance_payload_buf: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         let mut entries = vec![
             wgpu::BindGroupEntry {
@@ -1499,7 +1546,17 @@ impl Scene4BglState {
                     size: NonZeroU64::new(PLANAR_REFLECTION_UNIFORM_BYTES),
                 }),
             },
+            wgpu::BindGroupEntry {
+                binding: MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
+                resource: instance_payload_buf.as_entire_binding(),
+            },
         ]);
+        if let Some(raw) = raw_shadow_sampler {
+            entries.push(wgpu::BindGroupEntry {
+                binding: scene_gpu_layouts::MESH_SCENE_RAW_SHADOW_BINDING,
+                resource: wgpu::BindingResource::Sampler(raw),
+            });
+        }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kernel.4bgl.mesh-scene-bg"),
             layout,
@@ -1832,6 +1889,7 @@ impl Scene4BglState {
             &self.scene_light_tree_buf,
             csm,
             &self.shadow_sampler,
+            self.raw_shadow_sampler.as_ref(),
             &self.skin_joints_buf,
             &self.default_env_cube_view,
             &self.env_cube_sampler,
@@ -1850,6 +1908,7 @@ impl Scene4BglState {
             ltc_ggx,
             planar_tex,
             planar_ubo,
+            &self.instance_payload_buf,
         );
         self.invalidate_shadow_bgs();
     }
@@ -1906,6 +1965,7 @@ impl Scene4BglState {
             &self.scene_light_tree_buf,
             shadow_csm_view,
             &self.shadow_sampler,
+            self.raw_shadow_sampler.as_ref(),
             &self.skin_joints_buf,
             env_cube_view.unwrap_or(&self.default_env_cube_view),
             &self.env_cube_sampler,
@@ -1924,6 +1984,7 @@ impl Scene4BglState {
             ltc_ggx,
             planar_tex,
             planar_ubo,
+            &self.instance_payload_buf,
         )
     }
 
@@ -2058,6 +2119,9 @@ impl Scene4BglState {
     }
 
     pub fn trim_transient_caches(&mut self) {
+        if let Some(plan) = &mut self.instance_frustum {
+            plan.trim();
+        }
         self.invalidate_shadow_bgs();
         self.staging_objects.clear();
         self.staging_objects.shrink_to_fit();
@@ -2719,6 +2783,15 @@ impl Scene4BglState {
         std::mem::take(&mut self.scene_buffers_replaced)
     }
 
+    /// Resolve a live batch offset supplied by the current scene, after GPU scene sync.
+    /// The caller validates membership. This address is in group 2, not the group 3 indirection.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn batch_object_row(&self, offset: u32) -> Option<u32> {
+        let row = self.batch_region_base.checked_add(offset)?;
+        (offset < self.last_batch_identity_len && (row as usize) < self.scene_objects_cap_rows).then_some(row)
+    }
+
     #[inline]
     pub fn batch_instance_rows_base(&self) -> u32 {
         self.dynamic_instance_rows_cap as u32
@@ -2748,6 +2821,22 @@ impl Scene4BglState {
         }
     }
 
+    /// Invalidates incremental GPU scene upload caches on abnormal batch abort so the next
+    /// frame re-uploads authoritative CPU scene state without copying uploads on normal batches
+    /// or issuing GPU writes during abort.
+    pub fn invalidate_gpu_upload_caches(&mut self) {
+        self.last_synced_object_count = usize::MAX;
+        if let Some(bounds) = self.bounds.as_mut() {
+            bounds.need_full = true;
+        }
+        self.pre_view_translation_dirty = true;
+        self.lights_buf_initialized = false;
+        self.cluster_buf_initialized = false;
+        self.last_instance_rows.clear();
+        self.last_batch_identity_len = 0;
+        self.forward_screen_sky_sh_dirty = true;
+    }
+
     /// Incrementally syncs coalesced dirty scene object rows, light table, and instance-row
     /// indirection buffer onto native GPU buffers with zero steady-state allocations.
     pub fn sync_scene_and_instances(
@@ -2766,6 +2855,13 @@ impl Scene4BglState {
         };
         let obj_count = scene.object_count();
         let batch_total = scene.ensure_batch_layout() as usize;
+        if batch_total == 0 {
+            self.instance_frustum = None;
+        } else if self.instance_frustum.is_none()
+            && scene.instance_batches.values().any(|batch| batch.member_bounds.is_some())
+        {
+            self.instance_frustum = Some(Box::default());
+        }
         let mut mesh_scene_bg_dirty = false;
 
         let mut single_cap = self.single_objects_cap_rows.max(256);
@@ -2905,17 +3001,11 @@ impl Scene4BglState {
                 let parent_world = &transforms[parent_row];
                 let skin_slot = skin_slots[parent_row];
                 let skin_f32 = if skin_slot != 0 { skin_slot as f32 } else { 0.0 };
-                let multiply_parent = batch.matrices_local && !is_identity_mat4(parent_world);
                 let has_colors = batch.colors.len() >= batch.count as usize;
                 let n = batch.count as usize;
                 self.staging_objects.clear();
                 self.staging_objects.reserve(n);
-                for i in 0..n {
-                    let raw_world = if multiply_parent {
-                        mul_mat4_col_major(parent_world, &batch.matrices[i])
-                    } else {
-                        batch.matrices[i]
-                    };
+                for (i, raw_world) in batch_worlds(parent_world, batch).enumerate() {
                     let world = translate_world_mat4_f64(raw_world, None, self.pre_view_translation);
                     let params0 = if has_colors {
                         let c = batch.colors[i];
@@ -3020,6 +3110,7 @@ impl Scene4BglState {
                 }),
             );
             retire_buffer(old, &mut deferred_buffers);
+            self.invalidate_forward_screen_shadow_scene_bg();
             self.skin_joints_cap = cap;
             self.skin_joints_buf_ver = self.skin_joints_buf_ver.wrapping_add(1).max(1);
             mesh_scene_bg_dirty = true;
@@ -3109,6 +3200,102 @@ impl Scene4BglState {
             }
             scene.cluster_data_dirty = false;
             self.cluster_buf_initialized = true;
+        }
+
+        // Sync UE 5.9-style per-instance RandomID + PerInstanceCustomData payload (`@group(2) @binding(29)`).
+        if scene.instance_payload_dirty || force_all_batches || !self.instance_payload_buf_initialized {
+            let has_any_payload = !scene.object_instance_payloads.is_empty()
+                || scene.instance_batches.values().any(|b| {
+                    b.count > 0 && (b.num_custom_data_floats > 0 || !b.randoms.is_empty())
+                });
+            self.instance_payload_staging.clear();
+            if has_any_payload {
+                let total_rows = if batch_total > 0 {
+                    (self.batch_region_base as usize).saturating_add(batch_total)
+                } else {
+                    obj_count
+                };
+                let table_words = 1usize.saturating_add(total_rows.saturating_mul(3));
+                self.instance_payload_staging.resize(table_words, 0u32);
+                self.instance_payload_staging[0] = total_rows as u32;
+                for (&object_id, payload) in &scene.object_instance_payloads {
+                    if let Some(&row) = scene.object_to_row.get(&object_id) {
+                        if row < total_rows {
+                            let base = 1 + row * 3;
+                            self.instance_payload_staging[base] = payload.random_id.to_bits();
+                            if !payload.custom_data.is_empty() {
+                                let data_offset = self.instance_payload_staging.len() as u32;
+                                self.instance_payload_staging[base + 1] = data_offset;
+                                self.instance_payload_staging[base + 2] =
+                                    payload.custom_data.len() as u32;
+                                for &v in &payload.custom_data {
+                                    self.instance_payload_staging.push(v.to_bits());
+                                }
+                            }
+                        }
+                    }
+                }
+                if batch_total > 0 {
+                    let batch_base = self.batch_region_base as usize;
+                    for batch in scene.instance_batches.values() {
+                        if batch.count == 0
+                            || (batch.num_custom_data_floats == 0 && batch.randoms.is_empty())
+                        {
+                            continue;
+                        }
+                        let dst_base = batch_base + batch.batch_row_offset as usize;
+                        let stride = batch.num_custom_data_floats as usize;
+                        let n = batch.count as usize;
+                        for i in 0..n {
+                            let row = dst_base + i;
+                            if row >= total_rows {
+                                break;
+                            }
+                            let base = 1 + row * 3;
+                            if i < batch.randoms.len() {
+                                self.instance_payload_staging[base] = batch.randoms[i].to_bits();
+                            }
+                            if stride > 0 && (i + 1) * stride <= batch.custom_data.len() {
+                                let data_offset = self.instance_payload_staging.len() as u32;
+                                self.instance_payload_staging[base + 1] = data_offset;
+                                self.instance_payload_staging[base + 2] = stride as u32;
+                                for &v in &batch.custom_data[i * stride..(i + 1) * stride] {
+                                    self.instance_payload_staging.push(v.to_bits());
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.instance_payload_staging.extend_from_slice(&[0u32; 4]);
+            }
+            let payload_words = self.instance_payload_staging.len().max(4);
+            if payload_words > self.instance_payload_cap_words {
+                let mut cap = self.instance_payload_cap_words.max(16);
+                while cap < payload_words {
+                    cap *= 2;
+                }
+                let old = std::mem::replace(
+                    &mut self.instance_payload_buf,
+                    crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
+                        label: Some("kernel.4bgl.instance-payload"),
+                        size: (cap * 4) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                );
+                retire_buffer(old, &mut deferred_buffers);
+                self.instance_payload_cap_words = cap;
+                mesh_scene_bg_dirty = true;
+                self.invalidate_forward_screen_shadow_scene_bg();
+            }
+            staging.push(
+                &self.instance_payload_buf,
+                0,
+                as_byte_slice(&self.instance_payload_staging),
+            );
+            scene.instance_payload_dirty = false;
+            self.instance_payload_buf_initialized = true;
         }
 
         if mesh_scene_bg_dirty {
@@ -3209,6 +3396,7 @@ impl Scene4BglState {
                 }),
             );
             retire_buffer(old, &mut deferred_buffers);
+            self.invalidate_forward_screen_shadow_scene_bg();
             self.skin_joints_cap = cap;
             self.skin_joints_buf_ver = self.skin_joints_buf_ver.wrapping_add(1).max(1);
             self.rebuild_mesh_scene_bind_groups(device);

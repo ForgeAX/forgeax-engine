@@ -47,6 +47,7 @@ const RESOURCE_FACTS = [
 function surfaceFieldType(type: ShaderReflectionTypeDescriptor): string | undefined {
   if (type.kind === 'scalar') {
     if (type.scalarKind === 'bool' && type.width === 1) return 'bool';
+    if (type.scalarKind === 'uint' && type.width === 4) return 'u32';
     return type.scalarKind === 'float' && type.width === 4 ? 'f32' : undefined;
   }
   if (type.kind === 'vector' && type.scalarKind === 'float' && type.width === 4)

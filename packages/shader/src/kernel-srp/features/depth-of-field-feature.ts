@@ -850,7 +850,7 @@ export function createDepthOfFieldKernelFeature(
     // Samples `sceneColor` and writes `dof-composite-out`.
     samplesSceneColorOnly: true,
     after: ['kernel.oit', 'kernel.vfx', 'kernel.volumetric-fog', 'kernel.water-advanced'],
-    before: ['standard-light-shafts', 'kernel.debug-draw'],
+    before: ['kernel.debug-draw'],
     install(builder, targets) {
       const { resolved1x, depthTarget } = resolveDofDepthTarget(targets);
       if (depthTarget === undefined) return ok(undefined);

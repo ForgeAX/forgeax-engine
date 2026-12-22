@@ -3,7 +3,7 @@
   let unlit_skip_tm = (mat_flags & 262144u) != 0u && u_view.direct_output_params.x >= 0.5 && (unlit_direct_flags & 8u) != 0u;
   let unlit_raw = base * select(u_view.camera_pos_exposure.w, 1.0, unlit_skip_tm);
 __FX_TPL_0__
-  let external_opaque_fog = __FX_TPL_1__;
+  let external_opaque_fog = __FX_SIMPLE_VIEW__ || __FX_TPL_1__;
   var unlit_hdr = unlit_air;
   if (!skip_fog && (is_transparent || !external_opaque_fog)) {
     unlit_hdr = apply_view_fog(unlit_air, in.world_pos, is_additive);

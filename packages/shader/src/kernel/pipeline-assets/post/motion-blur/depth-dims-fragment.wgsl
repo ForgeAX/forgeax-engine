@@ -49,7 +49,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   var weight_sum = 1.0;
   for (var s: i32 = 0; s < taps; s = s + 1) {
     let t = (f32(s) / half_taps) - 0.5;
-    let suv = clamp(in.uv + clamped_uv * t, vec2<f32>(0.0), vec2<f32>(1.0));
+    let suv = saturate(in.uv + clamped_uv * t);
     let s_depth = load_depth(suv, d_dims);
     let sample_lin = linearize_reverse_z(s_depth);
     let same_or_fg = sample_lin <= center_lin + fg_tol;

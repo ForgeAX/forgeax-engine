@@ -36,7 +36,8 @@ export function kernelMat4Perspective(
   out[5] = f;
   out[10] = near * nf;
   out[11] = -1;
-  out[14] = far * near * nf;
+  // The infinite Reverse-Z limit is near. Evaluating Infinity * 0 yields NaN.
+  out[14] = far === Infinity ? near : far * near * nf;
   return out;
 }
 
@@ -379,6 +380,11 @@ export function kernelMat4Invert(m: ArrayLike<number>, out: Float32Array): Float
   return out;
 }
 
+/** Only adaptive scaling uses percentage steps. A fixed pixel target must keep its exact ratio. */
+export function normalizeSceneScale(value: number, fixed = false): number {
+  return fixed ? value : Math.max(0.5, Math.min(1, Math.round(value * 100) / 100));
+}
+
 /**
  * Derives the aligned DRS internal resolution matching `packages/render/src/pipeline/render-extent.ts`
  * (`AXIS_ALIGNMENT = 8`), so scene color, depth, velocity, DoF, jitter, and TSR share one exact lattice.
@@ -387,12 +393,19 @@ export function resolveRenderScaledExtent(
   surfaceWidth: number,
   surfaceHeight: number,
   renderScale: number | undefined,
+  fixedSceneScale = false,
 ): { readonly width: number; readonly height: number } {
   const w = Math.max(1, surfaceWidth | 0);
   const h = Math.max(1, surfaceHeight | 0);
   if (renderScale === undefined || renderScale >= 0.999) {
     return { width: w, height: h };
   }
+  // An explicit pixel budget must survive percentage quantization and DRS alignment.
+  if (fixedSceneScale)
+    return {
+      width: Math.max(1, Math.round(w * renderScale)),
+      height: Math.max(1, Math.round(h * renderScale)),
+    };
   const s = Math.max(0.5, Math.min(1, renderScale));
   if (w < 8 || h < 8) return { width: w, height: h };
   return {
@@ -731,4 +744,13 @@ export function hasPositiveLightRadiance(lt: {
   return (
     lt.intensity > 0 && ((lt.color[0] ?? 0) > 0 || (lt.color[1] ?? 0) > 0 || (lt.color[2] ?? 0) > 0)
   );
+}
+
+/** Scene packing and the forward view must agree on the first eligible shadow caster. */
+export function isDirectionalShadowCaster(light: {
+  readonly kind: string;
+  readonly castShadow?: boolean | undefined;
+  readonly intensity: number;
+}): boolean {
+  return light.kind === 'directional' && light.castShadow === true && light.intensity > 0;
 }

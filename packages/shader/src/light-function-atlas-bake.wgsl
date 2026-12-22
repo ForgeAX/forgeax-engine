@@ -51,24 +51,22 @@ fn encodeLightFunctionOutput(linearColor : vec3<f32>) -> vec4<f32> {
   let safeColor = max(linearColor, vec3<f32>(0.0));
 #ifdef LIGHT_FUNCTION_FORMAT_R8
   let luma = dot(safeColor, vec3<f32>(0.2126, 0.7152, 0.0722));
-  return vec4<f32>(sqrt(clamp(luma, 0.0, 1.0)), 0.0, 0.0, 1.0);
+  return vec4<f32>(sqrt(saturate(luma)), 0.0, 0.0, 1.0);
 #else
 #ifdef LIGHT_FUNCTION_FORMAT_RGBA16F
   return vec4<f32>(clamp(safeColor, vec3<f32>(0.0), vec3<f32>(65504.0)), 1.0);
 #else
   // Default / LIGHT_FUNCTION_FORMAT_RGBA8: gamma-2.0 sqrt encoding for 8-bit dark precision.
-  return vec4<f32>(sqrt(clamp(safeColor, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+  return vec4<f32>(sqrt(saturate(safeColor)), 1.0);
 #endif
 #endif
 }
 
 @fragment
 fn fs_main(in : LightFunctionBakeVertexOutput) -> @location(0) vec4<f32> {
-  let uv = clamp(
+  let uv = saturate(
     in.position.xy * lightFunctionBake.svPositionToUvScaleBias.xy +
       lightFunctionBake.svPositionToUvScaleBias.zw,
-    vec2<f32>(0.0),
-    vec2<f32>(1.0),
   );
   let input = LightFunctionInput(
     uv,

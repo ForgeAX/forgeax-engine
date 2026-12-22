@@ -1,10 +1,5 @@
-// C-403 bolts and rivets as a TRIM sheet: a rivet row along a lap seam (strip, periodic in u),
-// hex bolts with washers on a flange bar (strip, periodic in u), a bolted flange ring (unique
-// region) and a plain row, in one 512^2 atlas at 0.625 mm/texel. Split: the lap step and
-// rivets (<= 3.5 mm) and all bolt heads/washers are baked; the flange bar (4 mm) and flange ring
-// (6 mm) stay low geometry because they carry the silhouette at grazing angles.
-// usage (cwd packages/modeling): tsx examples/tg-cases/c403.mts <outRoot> [spp=4]
 import { readFileSync } from 'node:fs';
+import { arrayGeometry, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { PNG } from 'pngjs';
 import { model, sel } from '@forgeax/engine-modeling';
@@ -36,9 +31,9 @@ const dome: [number, number][] = [[0, 0.002]];
 for (let i = 1; i <= 8; i++) { const a = (i / 8) * (Math.PI / 2); dome.push([0.0045 * Math.sin(a), 0.002 * Math.cos(a)]); }
 dome.reverse();
 rv.revolve({ points: dome, segments: 24, label: 'rivet', tag: 'rivet0', material: 'paint' });
-rv.rotate(sel.tag('rivet0'), 'x', 90, [0, 0, 0]);
-rv.translate(sel.tag('rivet0'), [0.02, 0.052, 0.0015]);
-ok(rv.array(sel.tag('rivet0'), { linear: { count: 8, offset: [0.04, 0, 0] }, label: 'rivets' }), 'rivet array', rv);
+rv.transform(sel.tag('rivet0'), rotateMatrix('x', 90, [0, 0, 0]), { pivot: [0, 0, 0] });
+rv.transform(sel.tag('rivet0'), [1, 0, 0, 0.02, 0, 1, 0, 0.052, 0, 0, 1, 0.0015]);
+ok(arrayGeometry(rv, sel.tag('rivet0'), { linear: { count: 8, offset: [0.04, 0, 0] }, label: 'rivets' }), 'rivet array', rv);
 const rivetTile = fromModel(rv, 'rivet-strip', { mode: 'autoSmooth', angle: 40 });
 hist.step({ op: 'kernel: rivet seam strip', summary: 'plane + lap box (open faces deleted), lap edge bevel 0.7 mm, domed rivet revolve, rotate, translate, array x8 at 40 mm', stats: `${tris(rivetTile)} tris / 320 mm`, ms: Math.round(performance.now() - t0), kernel: History.journal(rv) });
 
@@ -50,10 +45,10 @@ const wsh = localWasher({ size: 'M10', name: 'washer' });
 const wt = wsh.dimensions.thickness!;
 ok(bt.append(wsh.model, { translate: [0, 0, 0], tag: 'b0' }), 'washer', bt);
 ok(bt.append(bolt.model, { translate: [0, wt, 0], tag: 'b0' }), 'bolt', bt);
-bt.rotate(sel.tag('b0'), 'x', 90, [0, 0, 0]);
-bt.planeCut({ point: [0, 0, 0.0002], normal: [0, 0, 1], keep: 'positive' }); // drop the hidden shank below the bar top
-bt.translate(sel.tag('b0'), [0.04, 0.02, 0]);
-ok(bt.array(sel.tag('b0'), { linear: { count: 4, offset: [0.08, 0, 0] }, label: 'bolts' }), 'bolt array', bt);
+bt.transform(sel.tag('b0'), rotateMatrix('x', 90, [0, 0, 0]), { pivot: [0, 0, 0] });
+bt.cutPlane({ point: [0, 0, 0.0002], normal: [0, 0, 1], keep: 'positive' }); // drop the hidden shank below the bar top
+bt.transform(sel.tag('b0'), [1, 0, 0, 0.04, 0, 1, 0, 0.02, 0, 0, 1, 0]);
+ok(arrayGeometry(bt, sel.tag('b0'), { linear: { count: 4, offset: [0.08, 0, 0] }, label: 'bolts' }), 'bolt array', bt);
 bt.plane({ width: TX, height: 0.04, center: [TX / 2, 0.02, 0], material: 'paint', tag: 'bar' });
 const boltTile = fromModel(bt, 'bolt-strip', { mode: 'autoSmooth', angle: 40 });
 hist.step({ op: 'kernel: bolt strip', summary: 'recipes.hexBolt M10 (chamfered hex, thread rings) + recipes.washer M10 appended, rotated to +Z, shank cut at the bar top (planeCut), array x4 at 80 mm on the bar top plane', stats: `${tris(boltTile)} tris / 320 mm`, ms: Math.round(performance.now() - t0), kernel: History.journal(bt) });
@@ -65,15 +60,15 @@ const ring = (r: number, n: number) => Array.from({ length: n }, (_, i) => [r * 
 const b8 = localHexBolt({ size: 'M8', length: 0.012, name: 'fbolt' }), w8 = localWasher({ size: 'M8', name: 'fwasher' });
 const wt8 = w8.dimensions.thickness!;
 ok(fl.append(w8.model, { tag: 'fb' }), 'w8', fl); ok(fl.append(b8.model, { translate: [0, wt8, 0], tag: 'fb' }), 'b8', fl);
-fl.rotate(sel.tag('fb'), 'x', 90, [0, 0, 0]);
-fl.planeCut({ point: [0, 0, 0.0002], normal: [0, 0, 1], keep: 'positive' });
-fl.translate(sel.tag('fb'), [0.06, 0, 0]);
-ok(fl.array(sel.tag('fb'), { radial: { count: 8, axis: 'z', center: [0, 0, 0] }, label: 'fbolts' }), 'radial', fl);
+fl.transform(sel.tag('fb'), rotateMatrix('x', 90, [0, 0, 0]), { pivot: [0, 0, 0] });
+fl.cutPlane({ point: [0, 0, 0.0002], normal: [0, 0, 1], keep: 'positive' });
+fl.transform(sel.tag('fb'), [1, 0, 0, 0.06, 0, 1, 0, 0, 0, 0, 1, 0]);
+ok(arrayGeometry(fl, sel.tag('fb'), { radial: { count: 8, axis: 'z', center: [0, 0, 0] }, label: 'fbolts' }), 'radial', fl);
 fl.extrudePolygon({ points: ring(0.075, 64), holes: [ring(0.045, 64)], depth: 0.006, label: 'ring', tag: 'ring', material: 'paint' });
 fl.delete(sel.createdBy('ring', 'bottom'));
 fl.bevel(sel.createdBy('ring', 'top').toEdges('touching').and(sel.createdBy('ring', 'side').or(sel.createdBy('ring', 'hole')).toEdges('touching')), { width: 0.0012, segments: 2, label: 'ring-chamfer' });
-fl.translate(sel.tag('ring'), [0, 0, -0.006]);
-fl.translate(sel.all(), [0.08, 0.08, 0]);
+fl.transform(sel.tag('ring'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.006]);
+fl.transform(sel.all(), [1, 0, 0, 0.08, 0, 1, 0, 0.08, 0, 0, 1, 0]);
 const flangeTile = fromModel(fl, 'flange', { mode: 'autoSmooth', angle: 40 });
 hist.step({ op: 'kernel: bolted flange ring', summary: 'extrudePolygon ring (OD 150 / ID 90, 6 mm, 64 seg), top rims chamfered (bevel), M8 hexBolt + washer, radial array x8 on a 120 mm circle', stats: `${tris(flangeTile)} tris`, ms: Math.round(performance.now() - t0), kernel: History.journal(fl) });
 

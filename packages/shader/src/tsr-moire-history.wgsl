@@ -87,19 +87,22 @@ fn tsr_moire_history(
   let quantized = floor(count * (255.0 / TSR_MOIRE_MAX_COUNT)) * (TSR_MOIRE_MAX_COUNT / 255.0);
   let inverseCount = select(0.0, 1.0 / count, count > 0.0);
   variation = variation * quantized * inverseCount;
-  let fadeIn = saturate(count * params.flicker.x - 0.5);
+  let thinGradRegion = own.w < -0.5;
+  let finalHistSqrt = select(own.w, -own.w - 1.0, thinGradRegion);
+  let oneMinusFlicker = clamp(1.0 - params.flicker.x, 0.0, 1.0);
+  let thinInvThresh = 1.0 - oneMinusFlicker * oneMinusFlicker * oneMinusFlicker;
+  let invThresh = select(params.flicker.x, thinInvThresh, thinGradRegion);
+  let fadeIn = saturate(count * invThresh - 0.5);
   let error = (abs(variation * inverseCount) + count * TSR_MOIRE_ENCODING_ERROR) * fadeIn;
   let modification = tsrLoadIn(moireFieldTex, pixel).z;
-  let thinWeight = tsrDetectThinRidge(
-    moireFieldTex,
-    tsrLoadIn(moireGuideTex, pixel).a,
-    tsrLoadIn(moireEdgeTex, pixel).b > 0.5,
-    isStatic,
-    pixel,
-  );
+  let flags = tsrDecodeFeatureFlags(params.resurrection.z);
+  let edgeTap = tsrLoadIn(moireEdgeTex, pixel);
+  let decThin = tsrDecodeThinGeometryNorm(edgeTap.r);
   textureStore(moireHistoryOutput, pixel,
-    vec4<f32>(own.w, gradient * (127.0 / 255.0) + 127.0 / 255.0, variation, quantized / TSR_MOIRE_MAX_COUNT));
+    vec4<f32>(finalHistSqrt, gradient * (127.0 / 255.0) + 127.0 / 255.0, variation, quantized / TSR_MOIRE_MAX_COUNT));
   var moireOut = vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0);
-  moireOut.g = thinWeight;
+  if (flags.thinGeometry) {
+    moireOut = vec4<f32>(moireOut.x, decThin.weight, select(0.0, 1.0, decThin.isClusterHole), edgeTap.g);
+  }
   textureStore(moireErrorOutput, pixel, moireOut);
 }

@@ -3,10 +3,11 @@
 // and `@forgeax/engine-shader` `standard-cluster.wgsl` / `cluster-texture-data.wgsl`.
 //
 // Produces:
-//   1. `storageWords` (`group(2) binding(8)` `s_cluster_data: array<u32>`) for WebGPU/Dawn + Rust `kernel-wgpu`
+//   1. `storageWords` (`group(2) binding(16)` `s_cluster_data: array<u32>`) for WebGPU/Dawn + Rust `kernel-wgpu`
 //   2. `fallbackTexWords` (`group(0) binding(13)` `t_cluster_data: texture_2d<u32>`, rgba32uint width=1024) for WebGL2
 //   3. `stats` (`KernelClusterLightingStats`) for `standardLighting` inspection.
 
+import { partitionForwardLightRows } from './forward-light-rows.js';
 import type { KernelStandardCameraInput, KernelStandardLightInput } from './types.js';
 
 export interface KernelClusterGridSize {
@@ -102,21 +103,89 @@ function clusterDepthSlice(
   return slice <= 0 ? 0 : slice >= gridZ ? gridZ - 1 : slice;
 }
 
-/** Extract camera near/far planes supporting both UE5 Reverse-Z and Standard-Z, perspective and ortho. */
-export function resolveClusterCameraNearFar(
-  camera: Pick<KernelStandardCameraInput, 'near' | 'far' | 'proj' | 'projection'>,
-): readonly [number, number] {
-  if (
-    camera.near !== undefined &&
-    Number.isFinite(camera.near) &&
-    camera.near > 0 &&
-    camera.far !== undefined &&
-    Number.isFinite(camera.far) &&
-    camera.far > camera.near
-  ) {
-    return [camera.near, camera.far];
+/**
+ * Invert column-major 4x4 `view` (rejecting singular matrices) and compute
+ * `projOut = viewProj * inv(view)` without heap allocation.
+ */
+function deriveProjFromViewProjAndView(
+  viewProj: ArrayLike<number>,
+  view: ArrayLike<number>,
+  invOut: Float32Array,
+  projOut: Float32Array,
+): Float32Array | undefined {
+  const m00 = entry(view, 0);
+  const m01 = entry(view, 1);
+  const m02 = entry(view, 2);
+  const m03 = entry(view, 3);
+  const m10 = entry(view, 4);
+  const m11 = entry(view, 5);
+  const m12 = entry(view, 6);
+  const m13 = entry(view, 7);
+  const m20 = entry(view, 8);
+  const m21 = entry(view, 9);
+  const m22 = entry(view, 10);
+  const m23 = entry(view, 11);
+  const m30 = entry(view, 12);
+  const m31 = entry(view, 13);
+  const m32 = entry(view, 14);
+  const m33 = entry(view, 15);
+
+  const b00 = m00 * m11 - m01 * m10;
+  const b01 = m00 * m12 - m02 * m10;
+  const b02 = m00 * m13 - m03 * m10;
+  const b03 = m01 * m12 - m02 * m11;
+  const b04 = m01 * m13 - m03 * m11;
+  const b05 = m02 * m13 - m03 * m12;
+  const b06 = m20 * m31 - m21 * m30;
+  const b07 = m20 * m32 - m22 * m30;
+  const b08 = m20 * m33 - m23 * m30;
+  const b09 = m21 * m32 - m22 * m31;
+  const b10 = m21 * m33 - m23 * m31;
+  const b11 = m22 * m33 - m23 * m32;
+
+  const det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return undefined;
+  const invDet = 1 / det;
+
+  invOut[0] = (m11 * b11 - m12 * b10 + m13 * b09) * invDet;
+  invOut[1] = (m02 * b10 - m01 * b11 - m03 * b09) * invDet;
+  invOut[2] = (m31 * b05 - m32 * b04 + m33 * b03) * invDet;
+  invOut[3] = (m22 * b04 - m21 * b05 - m23 * b03) * invDet;
+  invOut[4] = (m12 * b08 - m10 * b11 - m13 * b07) * invDet;
+  invOut[5] = (m00 * b11 - m02 * b08 + m03 * b07) * invDet;
+  invOut[6] = (m32 * b02 - m30 * b05 - m33 * b01) * invDet;
+  invOut[7] = (m20 * b05 - m22 * b02 + m23 * b01) * invDet;
+  invOut[8] = (m10 * b10 - m11 * b08 + m13 * b06) * invDet;
+  invOut[9] = (m01 * b08 - m00 * b10 - m03 * b06) * invDet;
+  invOut[10] = (m30 * b04 - m31 * b02 + m33 * b00) * invDet;
+  invOut[11] = (m21 * b02 - m20 * b04 - m23 * b00) * invDet;
+  invOut[12] = (m11 * b07 - m10 * b09 - m12 * b06) * invDet;
+  invOut[13] = (m00 * b09 - m01 * b07 + m02 * b06) * invDet;
+  invOut[14] = (m31 * b01 - m30 * b03 - m32 * b00) * invDet;
+  invOut[15] = (m20 * b03 - m21 * b01 + m22 * b00) * invDet;
+
+  for (let col = 0; col < 4; col++) {
+    const colBase = col * 4;
+    const r0 = invOut[colBase] as number;
+    const r1 = invOut[colBase + 1] as number;
+    const r2 = invOut[colBase + 2] as number;
+    const r3 = invOut[colBase + 3] as number;
+    for (let row = 0; row < 4; row++) {
+      const value =
+        entry(viewProj, row) * r0 +
+        entry(viewProj, 4 + row) * r1 +
+        entry(viewProj, 8 + row) * r2 +
+        entry(viewProj, 12 + row) * r3;
+      if (!Number.isFinite(value)) return undefined;
+      projOut[colBase + row] = value;
+    }
   }
-  const proj = camera.proj;
+  return projOut;
+}
+
+function resolveCameraNearFarFromProj(
+  proj: ArrayLike<number> | undefined,
+): readonly [number, number] {
   if (proj === undefined || proj.length < 16) return [0.1, 1000];
   const m10 = proj[10] ?? 0;
   const m11 = proj[11] ?? -1;
@@ -149,6 +218,24 @@ export function resolveClusterCameraNearFar(
   const far = m14 / (m10 + 1);
   const safeNear = Math.max(0.001, Math.abs(near));
   return [safeNear, Math.max(safeNear + 0.1, Math.abs(far))];
+}
+
+/** Extract camera near/far planes supporting both UE5 Reverse-Z and Standard-Z, perspective and ortho. */
+export function resolveClusterCameraNearFar(
+  camera: Pick<KernelStandardCameraInput, 'near' | 'far' | 'proj' | 'projection'>,
+  projOverride?: ArrayLike<number>,
+): readonly [number, number] {
+  if (
+    camera.near !== undefined &&
+    Number.isFinite(camera.near) &&
+    camera.near > 0 &&
+    camera.far !== undefined &&
+    Number.isFinite(camera.far) &&
+    camera.far > camera.near
+  ) {
+    return [camera.near, camera.far];
+  }
+  return resolveCameraNearFarFromProj(projOverride ?? camera.proj);
 }
 
 /** Smallest bounding sphere of a spot light's lit sector (mirrors `spotBinningSphere`). */
@@ -510,6 +597,9 @@ export class KernelClusterLightingBuilder {
     active: false,
   });
 
+  private readonly invViewScratch = new Float32Array(16);
+  private readonly derivedProjScratch = new Float32Array(16);
+
   getStats(): KernelClusterLightingStats {
     return this.lastStats;
   }
@@ -530,7 +620,6 @@ export class KernelClusterLightingBuilder {
   private ensureScratch(
     clusterCount: number,
     localCapacity: number,
-    dirCapacity: number,
     gridX: number,
     gridY: number,
     gridZ: number,
@@ -545,12 +634,6 @@ export class KernelClusterLightingBuilder {
     }
     if (this.lightBounds.length < localCapacity * 6) {
       this.lightBounds = new Int32Array(Math.max(16, localCapacity) * 6);
-    }
-    if (this.localIndices.length < localCapacity) {
-      this.localIndices = new Uint32Array(Math.max(16, localCapacity));
-    }
-    if (this.dirIndices.length < dirCapacity) {
-      this.dirIndices = new Uint32Array(Math.max(4, dirCapacity));
     }
     const diffSize = (gridX + 1) * (gridY + 1) * (gridZ + 1);
     if (this.clusterDeltas.length < diffSize) {
@@ -582,10 +665,24 @@ export class KernelClusterLightingBuilder {
     }
   }
 
+  private resolveEffectiveProj(
+    camera: KernelStandardCameraInput,
+    view: ArrayLike<number> | undefined,
+  ): ArrayLike<number> | undefined {
+    if (camera.proj !== undefined && camera.proj.length >= 16) return camera.proj;
+    if (view === undefined || view.length < 16 || camera.viewProj.length < 16) return undefined;
+    return deriveProjFromViewProjAndView(
+      camera.viewProj,
+      view,
+      this.invViewScratch,
+      this.derivedProjScratch,
+    );
+  }
+
   /**
    * Bin `lights` for the current view and populate `storageWords` + `stats`.
-   * When `camera.view` or `camera.proj` is absent (synthetic viewProj-only callers),
-   * emits an inactive 16-word zero header so shaders safely execute the direct loop.
+   * Without a culling grid, forward draws still use distinct global and local
+   * spans. Small planar captures cannot use cells from the main camera.
    */
   build(
     lights: readonly KernelStandardLightInput[],
@@ -594,9 +691,10 @@ export class KernelClusterLightingBuilder {
     viewportHeight: number,
     maxLocalLights = KERNEL_CLUSTER_MAX_LIGHTS,
     grid: KernelClusterGridSize = KERNEL_DEFAULT_CLUSTER_GRID,
+    sharedPlanarView = false,
   ): KernelClusterLightingStats {
     const view = camera.view;
-    const proj = camera.proj;
+    const proj = this.resolveEffectiveProj(camera, view);
     const totalLights = lights.length;
 
     let requestedLocal = 0;
@@ -607,14 +705,25 @@ export class KernelClusterLightingBuilder {
       else requestedLocal++;
     }
 
-    const admittedLimit = Math.max(0, Math.min(maxLocalLights, KERNEL_CLUSTER_MAX_LIGHTS));
+    const admittedLimit = Math.max(
+      0,
+      Math.min(Math.floor(maxLocalLights), KERNEL_CLUSTER_MAX_LIGHTS),
+    );
     const admittedLocal = Math.min(requestedLocal, admittedLimit);
     const droppedLocal = Math.max(0, requestedLocal - admittedLocal);
 
     const hasMatrices =
       view !== undefined && view.length >= 16 && proj !== undefined && proj.length >= 16;
 
-    if (!hasMatrices || admittedLocal === 0) {
+    if (this.localIndices.length < admittedLocal) {
+      this.localIndices = new Uint32Array(Math.max(16, admittedLocal));
+    }
+    if (this.dirIndices.length < dirCount) {
+      this.dirIndices = new Uint32Array(Math.max(4, dirCount));
+    }
+    partitionForwardLightRows(lights, this.dirIndices, this.localIndices, admittedLocal);
+
+    if (!hasMatrices || admittedLocal === 0 || (sharedPlanarView && admittedLocal <= 32)) {
       return this.buildInactive(
         grid,
         requestedLocal,
@@ -630,15 +739,14 @@ export class KernelClusterLightingBuilder {
     const gridY = Math.max(1, grid.y | 0);
     const gridZ = Math.max(1, grid.z | 0);
     const clusterCount = gridX * gridY * gridZ;
-    this.ensureScratch(clusterCount, admittedLocal, dirCount, gridX, gridY, gridZ);
+    this.ensureScratch(clusterCount, admittedLocal, gridX, gridY, gridZ);
 
-    const { localWrite, dirWrite } = this.partitionLightIndices(lights, admittedLocal);
-    const [near, far] = resolveClusterCameraNearFar(camera);
+    const [near, far] = resolveClusterCameraNearFar(camera, proj);
     const logFarOverNear = near > 0 && far > near ? Math.log(far / near) : 1;
 
     this.computeLocalLightBounds(
       lights,
-      localWrite,
+      admittedLocal,
       view,
       proj,
       near,
@@ -649,7 +757,7 @@ export class KernelClusterLightingBuilder {
       gridZ,
     );
 
-    const attemptedTotal = this.accumulateClusterCounts(localWrite, gridX, gridY, gridZ);
+    const attemptedTotal = this.accumulateClusterCounts(admittedLocal, gridX, gridY, gridZ);
     const capacity = KERNEL_CLUSTER_LIGHT_INDEX_CAPACITY;
     const capK =
       attemptedTotal > capacity
@@ -660,9 +768,9 @@ export class KernelClusterLightingBuilder {
     this.ensureIndexList(reserved);
 
     if (capK !== undefined) {
-      this.writeCappedClusterIndices(localWrite, gridX, gridY, clusterCount, reserved);
+      this.writeCappedClusterIndices(admittedLocal, gridX, gridY, clusterCount, reserved);
     } else if (reserved > 0) {
-      this.writeUncappedClusterIndices(localWrite, gridX, gridY);
+      this.writeUncappedClusterIndices(admittedLocal, gridX, gridY);
     }
 
     const gridWordCount = clusterCount * KERNEL_CLUSTER_GRID_STRIDE_U32;
@@ -674,7 +782,7 @@ export class KernelClusterLightingBuilder {
       near,
       far,
       logFarOverNear,
-      dirWrite,
+      dirCount,
       gridWordCount,
       reserved,
       viewportWidth,
@@ -689,7 +797,7 @@ export class KernelClusterLightingBuilder {
       requestedLocal,
       admittedLocal,
       droppedLocal,
-      dirWrite,
+      dirCount,
       occupied,
       reserved,
       capK,
@@ -712,8 +820,21 @@ export class KernelClusterLightingBuilder {
     viewportWidth: number,
     viewportHeight: number,
   ): KernelClusterLightingStats {
-    this.storageWords.fill(0, 0, KERNEL_CLUSTER_HEADER_WORDS);
-    this.storageWordLength = KERNEL_CLUSTER_HEADER_WORDS;
+    // Grid width zero disables spatial culling, not lighting. The two offsets
+    // still address original scene rows, including for a reflected camera.
+    const localOffset = KERNEL_CLUSTER_HEADER_WORDS + dirCount;
+    this.storageWordLength = localOffset + admittedLocal;
+    this.ensureStorageWords(this.storageWordLength);
+    const out = this.storageWords;
+    out.fill(0, 0, KERNEL_CLUSTER_HEADER_WORDS);
+    if (dirCount + admittedLocal > 0) {
+      out[3] = admittedLocal;
+      out[8] = localOffset;
+      out[9] = KERNEL_CLUSTER_HEADER_WORDS;
+      out[10] = dirCount;
+      out.set(this.dirIndices.subarray(0, dirCount), KERNEL_CLUSTER_HEADER_WORDS);
+      out.set(this.localIndices.subarray(0, admittedLocal), localOffset);
+    }
     this.lastFallbackMeta = Object.freeze({
       width: KERNEL_CLUSTER_TEXTURE_WIDTH,
       height: 1,
@@ -750,23 +871,6 @@ export class KernelClusterLightingBuilder {
     return this.lastStats;
   }
 
-  private partitionLightIndices(
-    lights: readonly KernelStandardLightInput[],
-    admittedLocal: number,
-  ): { localWrite: number; dirWrite: number } {
-    let localWrite = 0;
-    let dirWrite = 0;
-    for (let i = 0; i < lights.length; i++) {
-      const lt = lights[i] as KernelStandardLightInput;
-      if (lt.kind === 'directional') {
-        this.dirIndices[dirWrite++] = i;
-      } else if (localWrite < admittedLocal) {
-        this.localIndices[localWrite++] = i;
-      }
-    }
-    return { localWrite, dirWrite };
-  }
-
   private computeLocalLightBounds(
     lights: readonly KernelStandardLightInput[],
     localWrite: number,
@@ -783,9 +887,9 @@ export class KernelClusterLightingBuilder {
     const viewScaleY = cameraAxisLength(view, 1);
     const viewScaleZ = cameraAxisLength(view, 2);
     const perspectiveWOnlyZ =
-      entry(proj, 3) === 0 &&
-      entry(proj, 7) === 0 &&
-      entry(proj, 15) === 0 &&
+      Math.abs(entry(proj, 3)) < 1e-6 &&
+      Math.abs(entry(proj, 7)) < 1e-6 &&
+      Math.abs(entry(proj, 15)) < 1e-6 &&
       Math.abs(entry(proj, 11)) >= 1e-5;
 
     for (let li = 0; li < localWrite; li++) {
@@ -1269,7 +1373,14 @@ export class KernelClusterLightingBuilder {
       }
     }
 
-    const lightSlotCount = Math.min(lights.length, KERNEL_CLUSTER_MAX_LIGHTS + meta.dirCount);
+    // All admitted local indices already refer to the source prefix. When
+    // locals overflow, pack any later suns into the remaining texture rows.
+    const admitted = this.lastStats.admittedLocalLights;
+    const lightSlotCount = admitted + meta.dirCount;
+    const prefix =
+      lights.length === lightSlotCount
+        ? lightSlotCount
+        : (this.localIndices[admitted - 1] ?? -1) + 1;
     const lightWords = lightSlotCount * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS;
     const gridWordCount = meta.gridX * meta.gridY * meta.gridZ * KERNEL_CLUSTER_GRID_STRIDE_U32;
     const indexWordCount = this.lastStats.indexCount;
@@ -1285,7 +1396,7 @@ export class KernelClusterLightingBuilder {
     const u32 = this.fallbackTexWords;
     const f32 = this.fallbackTexF32;
 
-    for (let i = 0; i < lightSlotCount; i++) {
+    for (let i = 0; i < prefix; i++) {
       packFallbackTextureLight(
         f32,
         u32,
@@ -1299,8 +1410,22 @@ export class KernelClusterLightingBuilder {
     if (indexWordCount > 0) {
       u32.set(this.lightIndexList.subarray(0, indexWordCount), indexWordOffset);
     }
-    if (dirWordCount > 0) {
-      u32.set(this.dirIndices.subarray(0, dirWordCount), dirWordOffset);
+    let next = prefix;
+    for (let d = 0; d < dirWordCount; d++) {
+      const source = this.dirIndices[d] as number;
+      if (source < prefix) {
+        u32[dirWordOffset + d] = source;
+      } else {
+        u32[dirWordOffset + d] = next;
+        packFallbackTextureLight(
+          f32,
+          u32,
+          next * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS,
+          lights[source] as KernelStandardLightInput,
+          undefined,
+        );
+        next++;
+      }
     }
 
     this.lastFallbackMeta = Object.freeze({

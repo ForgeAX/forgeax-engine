@@ -6,19 +6,10 @@ import {
   consumeNativeWindowEvents,
   createOrbitDeltaSmoother,
   createRoamCamera,
-  initialHardwareRayTracing,
   initialReflections,
   initialSkyEnvironment,
   roamCameraPose,
 } from '../native-sponza-controls.mjs';
-
-test('initial native hardware RT defaults on and accepts only the closed CLI request', () => {
-  assert.equal(initialHardwareRayTracing(), true);
-  assert.equal(initialHardwareRayTracing('on'), true);
-  assert.equal(initialHardwareRayTracing('off'), false);
-  for (const value of ['', 'false', 'true', 'OFF', '0', 'auto', null, 0])
-    assert.throws(() => initialHardwareRayTracing(value), /must be on or off/);
-});
 
 test('initial reflections and sky environment accept only closed CLI values', () => {
   assert.equal(initialReflections(), true);

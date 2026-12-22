@@ -2,6 +2,7 @@ import { runtimeMaterialShaderId, VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/eng
 import { runtimeAssetRegistry, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { readRenderArrayView, routeWorldError } from '@forgeax/engine-ecs/projection';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { copyMeshAttribute, meshAttributeWindow } from '@forgeax/engine-geometry';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import * as K from '@forgeax/engine-render-kernel';
@@ -22,8 +23,9 @@ import * as fsync from '../bridge/feature-syncers';
 import { extractWorldViewToKernel } from '../bridge/view-extract';
 import type { ExtractedCloudLayer } from '../cloud/extract';
 import type { SurfaceDynamicInputStats } from '../cloud/syncer';
-import { CloudHostDriver } from '../cloud/syncer/host-driver';
+import { CloudHostDriver, resolveCloudSkyRadiance } from '../cloud/syncer/host-driver';
 import {
+  Atmosphere,
   Camera,
   ClippingPlanes,
   CubeCamera,
@@ -59,6 +61,7 @@ import {
 } from '../terrain/submitted';
 import type { SurfaceDynamicInputFrame } from '../water/dynamic-input';
 import { type CreateKernelWater, WaterHostDriver } from '../water/kernel-water';
+import { ReceiptGeometryObservationStore, type ReceiptLookupKey } from './ecs-geometry-inventory';
 export type KernelDisplayCameraView = K.KernelDisplayCameraView;
 type HostSyncOpts = Partial<
   Record<'autoSyncAssets' | 'autoSyncEcsFeatures', boolean | undefined>
@@ -78,10 +81,13 @@ export type KernelRenderWorldOptions = K.KernelRenderWorldBaseOptions & {
   readonly excludedEntities?: ReadonlySet<EntityHandle> | undefined;
   readonly cameraEntity?: EntityHandle | undefined;
   readonly displayCameraViews?: readonly KernelDisplayCameraView[] | undefined;
+  /** Borrow the unjittered camera before scene sync, e.g. for a display pick capture. */
+  readonly onCameraExtracted?: (camera: K.KernelStandardCameraInput) => void;
 };
 export class KernelRenderHost extends K.KernelSrpHostBase<World> {
   private readonly autowireSync: fsync.EcsAutowireSync;
-  private readonly envSync = new K.KernelEnvSync({ Skylight, SkyboxBackground });
+  private readonly envSync = new K.KernelEnvSync({ Skylight, SkyboxBackground, Atmosphere });
+  private lastSkylightDiagnostics: K.EcsSkylightDiagnostics | undefined;
   private readonly envAdapter: K.EcsEnvFeatureHostAdapter;
   private readonly editorAssistanceSync = new fsync.EcsEditorAssistanceSync((m, k) =>
     meshAttributeWindow(m, k as keyof import('@forgeax/engine-types').MeshAsset['attributes']),
@@ -97,6 +103,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     VIDEO_SOURCE_PROVIDER_KEY,
   );
   private terrainReceiptOwner: ReturnType<typeof createTerrainReceiptOwner> | undefined;
+  private readonly geometryReceiptStore = new ReceiptGeometryObservationStore();
   private lastRenderedWorld: World | undefined;
   private lastCameraPosition: readonly [number, number, number] = [0, 0, 0];
   private preOpaqueAoConfig: fsync.EcsAmbientOcclusionInput | undefined;
@@ -132,6 +139,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     createWater?: CreateKernelWater,
   ) {
     super(renderer, kernel, assets, hdrFormat, outputFormat, K.LUMEN_HWRT_FEATURE_IDENTITY);
+    ecsSource.setStreamingDevice(assets, () => kernel.onSubmittedWorkDone?.() ?? Promise.resolve());
     assets.sceneLighting?.setProjectionSource(
       `${LIGHT_FUNCTION_PROJECTION_WGSL}\n${LIGHT_MODIFIER_PROJECTION_WGSL}`,
     );
@@ -320,8 +328,19 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
   setSkinPalette = (k: K.KernelResourceKey, m: Float32Array, c?: number): number =>
     this.ecsSource.setSkinPalette(k, m, c);
   setExternalTextureResolver = (r: unknown) => this.ecsSource.setExternalTextureResolver(r);
-  override setAtmosphereAerialQuality(q: 'rgb' | 'fast' | undefined): void {
-    this.autowireSync.setAtmosphereAerialQuality(q);
+  private useAtmosphereSh = true;
+  override setAtmosphereAerialQuality(
+    q: 'rgb' | 'fast' | undefined,
+    sampleCountMaxPerSlice?: number,
+    skyAtmosphereAffectsHeightFog?: boolean,
+    diffuseIrradiance?: 'cube' | 'sh',
+  ): void {
+    this.useAtmosphereSh = diffuseIrradiance !== 'cube';
+    this.autowireSync.setAtmosphereAerialQuality(
+      q,
+      sampleCountMaxPerSlice,
+      skyAtmosphereAffectsHeightFog,
+    );
   }
   override getAtmosphereAerialQuality(): 'rgb' | 'fast' {
     return this.autowireSync.getAtmosphereAerialQuality();
@@ -330,8 +349,14 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     return this.autowireSync.getAtmosphereAerialInput();
   }
   enableAtmosphereSky(o?: K.AtmosphereSkyKernelFeatureOptions) {
-    const r = this.srp.enableAtmosphereSky(o);
-    if (r.ok && this.cloud.layer) r.value.setCloudShadowSource(this.cloud.layer.atmosphereShadow);
+    const r = this.srp.enableAtmosphereSky({
+      fastAerialDepth: this.qualityBudgets?.fastAerialDepth,
+      ...o,
+    });
+    if (r.ok && this.cloud.layer) {
+      r.value.setCloudShadowSource(this.cloud.layer.atmosphereShadow);
+      r.value.setCloudSkyCaptureSource?.(this.cloud.layer.skyCapture);
+    }
     return r;
   }
   setSurfaceDynamicInput = (f: SurfaceDynamicInputFrame | undefined) =>
@@ -400,6 +425,26 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       readonly gi: K.GiDiagnostics;
     };
   }
+  private syncFrameLightShafts(
+    world: World,
+    camera: K.KernelStandardCameraInput,
+    lights: readonly K.KernelStandardLightInput[],
+    fog: K.KernelStandardFogInput | undefined,
+    isDirect: boolean,
+    isComp: boolean,
+    visActive: boolean,
+  ): void {
+    if (!this.autoSyncEcsFeatures) return;
+    this.autowireSync.syncLightShafts(world, this.autowireAdapter, {
+      camera,
+      lights,
+      fog,
+      lightShafts: this.srp.getLightShaftsProfile(),
+      directOutput: isDirect || isComp || visActive,
+    });
+  }
+  inspectLightShafts = (graphGeneration = 0, deviceGeneration = this.adapted.deviceGen) =>
+    this.srp.inspectLightShafts(graphGeneration, deviceGeneration);
   getSubsystemsStatus = () =>
     K.buildKernelSubsystemsStatus(
       this.water.subsystemsStatus,
@@ -419,7 +464,9 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
   }
   uninstallFeature(name: string): boolean {
     this.adapted.uninstall(name, this.renderer);
-    return this.srp.uninstallOwned(name);
+    const removed = this.srp.uninstallOwned(name);
+    if (removed) this.autowireSync.detachLightShaftFeature(name);
+    return removed;
   }
   collectFeatureSourceFeedback = () => this.adapted.collectFeedback();
   prepareBatchFeatures(
@@ -441,6 +488,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         height: v.height,
         selectedView: K.buildSelectedViewFromCamera(
           extractWorldViewToKernel(world, {
+            defaultDirectionalShadowFilter: this.qualityBudgets?.defaultDirectionalShadowFilter,
             width: v.width,
             height: v.height,
             cameraEntity: v.cameraEntity,
@@ -452,6 +500,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     this.srp.batchFeaturesPrepared = true;
   }
   private readonly autowireAdapter: fsync.EcsAutowireHostAdapter = {
+    supportsCompute: this.renderer.supportsCompute,
     enableAtmosphereSky: (o) =>
       this.srp.atmosphere ? K.ok(this.srp.atmosphere) : this.enableAtmosphereSky(o),
     ...(this.renderer.supportsForwardExtras
@@ -467,13 +516,17 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     setInAutowireSync: (a) => {
       this.srp.inAutowireSync = a;
     },
+    releaseRetiredCameraHistory: (vk) => {
+      this.srp.tsr?.releaseHistory(vk);
+    },
     enableGtao: (o) => this.enableGtao(o),
     enableSsr: (o) => (this.srp.ssr ? K.ok(this.srp.ssr) : this.enableSsr(o)),
     enableTaa: (o) => (this.srp.taa ? K.ok(this.srp.taa) : this.enableTaa(o)),
     enableTsr: (o) => (this.srp.tsr ? K.ok(this.srp.tsr) : this.enableTsr(o)),
     enableVolumetricFog: (o) =>
       this.srp.volumetricFog ? K.ok(this.srp.volumetricFog) : this.enableVolumetricFog(o),
-    enableLightShafts: (o) => this.srp.enableLightShafts(o),
+    enableLightShaftOcclusion: (o) => this.srp.enableLightShaftOcclusion(o),
+    enableLightShaftBloom: (o) => this.srp.enableLightShaftBloom(o),
     enableLumenHwrt: (o) => this.enableLumenHwrt(o),
     setFeatureEnabled: (n, e) => this.setFeatureEnabled(n, e),
     invalidateFeatureGraph: () => this.renderer.invalidateFeatureGraph(),
@@ -500,7 +553,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       q.value.forEach((row) => {
         if (found) return;
         found = true;
-        if (row.get(Camera).postProcessing === false) return;
+        if (w[worldRead].getFieldValue(row.entity, Camera, 'postProcessing') === 0) return;
         const arr = readRenderArrayView(w, row.entity, Camera, 'postEffects');
         if (arr && arr.length > 0) handles = Array.from(arr, Number);
       });
@@ -708,13 +761,14 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       this.srp.syncVelocityDraws(
         wantVel,
         renderScale < 0.999,
-        () =>
+        (emitMatClass) =>
           this.ecsSource.collectVelocityDraws(
             (k) => this.renderer.getMeshRecord(k) as never,
             this.assets,
             this.renderer.supportsCompute,
             this.activeClusterLodEnabled,
             this.sceneVelocityGpuDriven,
+            emitMatClass === true,
           ),
         this.sceneVelocityGpuDriven,
       );
@@ -767,33 +821,69 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     }
     return { dispRes, wantsVisibleSurface, preparedVs };
   }
+  private admitSkylightSelection(world: World): K.Result<K.EcsSkylightSelection, K.KernelError> {
+    const selection = this.envSync.selectSkylight(world);
+    if (!selection.diagnostics.conflict) return K.ok(selection);
+    this.lastSkylightDiagnostics = selection.diagnostics;
+    return K.kernelErr(
+      'kernel-pass-resource-conflict',
+      'Skylight.ambientIrradiance',
+      'zero constant irradiance in an Atmosphere scene',
+      'Clear Skylight.ambientIrradiance or remove Atmosphere before retrying.',
+      selection.diagnostics.entityKey,
+    );
+  }
+  private resetOnWorldSwitch(): void {
+    if (!this.lastRenderedWorld) return;
+    this.autowireSync.resetTemporalHistory();
+    this.srp.tsr?.resetHistory();
+    this.ecsSource.resetVelocityHistory();
+    this.motionBlurSync.reset();
+    this.terrainSync?.clear();
+    this.terrainSync = undefined;
+    this.temporalJitterFrame = 0;
+  }
+  // Callers that project this method with ReturnType keep the ordinary
+  // synchronous contract. A pending receipt requires an explicit opt-in.
   renderWorld(
     world: World,
     options: KernelRenderWorldOptions,
-  ): K.Result<K.FrameSubmitReceipt, K.KernelError> {
+    allowQueue: boolean,
+  ): K.Result<K.FrameSubmitReceipt | K.PendingFrameSubmission, K.KernelError>;
+  renderWorld(
+    world: World,
+    options: KernelRenderWorldOptions,
+  ): K.Result<K.FrameSubmitReceipt, K.KernelError>;
+  renderWorld(
+    world: World,
+    options: KernelRenderWorldOptions,
+    allowQueue = false,
+  ): K.Result<K.FrameSubmitReceipt | K.PendingFrameSubmission, K.KernelError> {
+    // Validate before advancing camera history, uploading or admitting GPU work.
+    const admitted = this.admitSkylightSelection(world);
+    if (!admitted.ok) return admitted;
+    const selection = admitted.value;
     (this.renderer as { beginObserverFrame?(): void }).beginObserverFrame?.();
     try {
-      if (this.lastRenderedWorld && this.lastRenderedWorld !== world) {
-        this.autowireSync.resetTemporalHistory();
-        this.srp.tsr?.resetHistory();
-        this.ecsSource.resetVelocityHistory();
-        this.motionBlurSync.reset();
-        this.terrainSync?.clear();
-        this.terrainSync = undefined;
-        this.temporalJitterFrame = 0;
-      }
+      if (this.lastRenderedWorld !== world) this.resetOnWorldSwitch();
       this.lastRenderedWorld = world;
       this.frameNumber += 1;
       this.temporalJitterFrame += 1;
-      const view = extractWorldViewToKernel(world, {
-        width: options.width,
-        height: options.height,
-        skybox: options.skybox,
-        readbackTicketId: options.readbackTicketId,
-        userData: options.userData,
-        cameraEntity: options.cameraEntity,
-        contactShadows: options.contactShadows,
-      });
+      const view = extractWorldViewToKernel(
+        world,
+        {
+          width: options.width,
+          height: options.height,
+          skybox: options.skybox,
+          readbackTicketId: options.readbackTicketId,
+          userData: options.userData,
+          cameraEntity: options.cameraEntity,
+          contactShadows: options.contactShadows,
+          defaultDirectionalShadowFilter: this.qualityBudgets?.defaultDirectionalShadowFilter,
+        },
+        selection,
+      );
+      options.onCameraExtracted?.(view.camera);
       const lights = this.applyQualityShadowBudgets(
         K.resolveDirectionalShadowTargets(
           options.extraLights?.length ? [...view.lights, ...options.extraLights] : view.lights,
@@ -821,16 +911,21 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         );
         this.preOpaqueAoConfig = this.autowireSync.getAmbientOcclusionInput();
       }
-      const envBinding = this.syncAtmosphereSkyIbl(
-        this.envSync.sync(world, this.assets, this.envAdapter) as Record<string, unknown>,
+      const envBinding = this.srp.syncPhysicalSkyIbl(
+        this.envSync.sync(world, this.assets, this.envAdapter, selection),
+        this.autoSyncEcsFeatures,
+        this.autowireSync.getAtmosphereIblSignature(),
+        this.useAtmosphereSh,
       );
+      this.lastSkylightDiagnostics = envBinding.skylightDiagnostics;
       if (this.autoSyncEcsFeatures) {
         this.water.syncFeatures(world, this.frameNumber, options, view.camera.position);
         this.cloud.syncCloudFrame(
           world,
           lights,
-          (view.skylight as { color?: readonly [number, number, number] } | undefined)?.color,
+          resolveCloudSkyRadiance(envBinding, view.skylight),
         );
+        this.srp.atmosphere?.refreshIblIfCloudChanged?.(view.camera.position);
       }
       if (this.adapted.map.size && this.gpuVertexSync.hasComponents(world)) {
         this.gpuVertexSync.sync(world, this.ecsSource, (f, rn) =>
@@ -850,7 +945,9 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         visActive,
       );
       this.activeClusterLodEnabled = vpPlan.clusterLodEnabled;
+      const queueFrame = allowQueue && this.srp.frameBatchDepth === 0 && !isComp;
       const sr = this.ecsSource.sync(world, {
+        deferCommitDelta: queueFrame,
         deltaSeconds: options.deltaSeconds,
         elapsedSeconds: options.elapsedSeconds,
         excludedEntities: options.excludedEntities,
@@ -859,6 +956,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         cameraEntity: options.cameraEntity,
         keepMeshLevels: isComp,
         clusterLodEnabled: vpPlan.clusterLodEnabled,
+        virtualShadowMapEnabled: K.isVirtualShadowMapOptionEnabled(options.virtualShadowMap),
         forceCpuMorph: options.geometryLane === 'direct',
         preViewTranslation: view.camera.preViewTranslation,
       });
@@ -883,9 +981,15 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         view.camera.position,
         options,
       );
-      if (!preparedAtlas.ok) return preparedAtlas;
+      if (!preparedAtlas.ok) {
+        if (queueFrame) {
+          const committed = this.renderer.flushStagedSceneDelta();
+          if (!committed.ok) return committed;
+        }
+        return preparedAtlas;
+      }
       const preparedLights = preparedAtlas.value;
-      this.renderer.prepareShadowAtlas(view.camera, preparedLights);
+      this.renderer.prepareShadowAtlas(view.camera, preparedLights, options.virtualShadowMap);
       const hasCasters = this.adapted.hasShadowCasters();
       const forceShadow = hasCasters || this.hadFeatureShadowCasters || this.qualityShadowDirty;
       this.hadFeatureShadowCasters = hasCasters;
@@ -959,6 +1063,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         width: options.width,
         height: options.height,
         renderScale,
+        fixedSceneScale: options.fixedSceneScale,
         tsrActive,
         visActive,
         isComp,
@@ -968,6 +1073,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         motionBlurActive: this.motionBlurSync.isActive(),
         hasCameraPostEffects: this.cameraPostEffectsSync.hasActiveEffects(),
       });
+      this.syncFrameLightShafts(world, cam, lights, view.fog, isDirect, isComp, visActive);
       const [scaledW, scaledH] = [
         Math.max(1, Math.round(options.width * renderScale)),
         Math.max(1, Math.round(options.height * renderScale)),
@@ -995,12 +1101,16 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         isComp,
         visActive,
       );
+      if (queueFrame) {
+        // Overlap CPU view preparation with the previous native present. Still
+        // acknowledge the scene before this frame can be admitted or rejected.
+        const committed = this.renderer.flushStagedSceneDelta();
+        if (!committed.ok) return committed;
+      }
       if (!dispRes.ok) return dispRes;
-      const [occRb, wRbs] = [this.srp.takeOcclusionReadback(), this.water.readbacks()];
-      const extraReadbacks =
-        !occRb && !wRbs.length
-          ? options.extraReadbacks
-          : [...(options.extraReadbacks ?? []), ...wRbs, ...(occRb ? [occRb] : [])];
+      const occRb = this.srp.takeOcclusionReadback();
+      const extraReadbacks = this.gatherFrameReadbacks(options.extraReadbacks, occRb);
+      const submitEpochs = this.srp.temporalSubmits.beginSubmission(this.srp.historyPool);
       const receipt = this.renderer.renderCompositeFrame(
         K.buildCompositeFrameInputFromHost({
           view,
@@ -1013,6 +1123,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
           outPolicy,
           aerial: this.autowireSync.getAtmosphereAerialInput(),
           preAo: this.preOpaqueAoConfig,
+          forwardSsaoScale: this.qualityBudgets?.ambientOcclusion.resolutionScale,
           extraReadbacks,
           occlusionCandidates: this.srp.occlusionCull !== undefined,
           occlusionIndirect: this.srp.occlusionCull?.compactedThisFrame,
@@ -1039,33 +1150,75 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
             options.hwrtDirectionalShadow,
           ),
         }),
+        queueFrame,
       );
-      this.srp.settleOcclusion(occRb?.ticketId, receipt.ok);
-      if (receipt.ok) {
-        if (preparedVs !== undefined) {
-          this.visibleSurfaceTracker.commitPreparedFrame();
-          this.lastVisibleSurfaceRecords = preparedVs.records;
-          this.wasVisibleSurfaceActive = true;
-        }
-        this.lightFunctionAtlas.submitted();
-        this.water.submitted();
-        this.srp.recordSubmittedFrame(
-          receipt.value.status,
-          K.collectExecutedPasses(
-            this.renderer.getExecutedPassNames(),
-            this.reflectionSync.getStatus().planarCapturedFacesThisFrame,
-          ),
-          (st) => this.notifySubmitted(st),
+      if (!receipt.ok)
+        return this.finishWorldSubmission(receipt, occRb?.ticketId, preparedVs, submitEpochs);
+      const submission = receipt.value;
+      if ('finish' in submission) {
+        return K.ok(
+          K.pendingFrameSubmission((wait) => {
+            const frame = submission.finish(wait);
+            return (
+              frame && this.finishWorldSubmission(frame, occRb?.ticketId, preparedVs, submitEpochs)
+            );
+          }),
         );
       }
-      if (!receipt.ok && preparedVs !== undefined) {
-        this.visibleSurfaceTracker.discardPreparedFrame();
-      }
-      return receipt;
+      return this.finishWorldSubmission(
+        K.ok(submission),
+        occRb?.ticketId,
+        preparedVs,
+        submitEpochs,
+      );
     } finally {
       (this.renderer as { endObserverFrame?(): void }).endObserverFrame?.();
     }
   }
+  private gatherFrameReadbacks(
+    extraReadbacks: KernelRenderWorldOptions['extraReadbacks'],
+    occRb: ReturnType<typeof this.srp.takeOcclusionReadback>,
+  ) {
+    const wRbs = this.water.readbacks();
+    return !occRb && !wRbs.length
+      ? extraReadbacks
+      : [...(extraReadbacks ?? []), ...wRbs, ...(occRb ? [occRb] : [])];
+  }
+
+  private finishWorldSubmission(
+    receipt: K.Result<K.FrameSubmitReceipt, K.KernelError>,
+    occlusionTicket: number | undefined,
+    preparedVs: K.PreparedKernelVisibleSurfaceFrame | undefined,
+    submitEpochs: readonly number[],
+  ): K.Result<K.FrameSubmitReceipt, K.KernelError> {
+    this.srp.settleOcclusion(occlusionTicket, receipt.ok);
+    if (receipt.ok) {
+      if (preparedVs !== undefined) {
+        this.visibleSurfaceTracker.commitPreparedFrame();
+        this.lastVisibleSurfaceRecords = preparedVs.records;
+        this.wasVisibleSurfaceActive = true;
+      }
+      this.ecsSource.activeStreaming?.notifyFrameSubmitted(
+        () => this.kernel.onSubmittedWorkDone?.() ?? Promise.resolve(),
+      );
+      this.lightFunctionAtlas.submitted();
+      this.water.submitted();
+      this.srp.recordSubmittedFrame(
+        receipt.value.status,
+        K.collectExecutedPasses(
+          this.renderer.getExecutedPassNames(),
+          this.reflectionSync.getStatus().planarCapturedFacesThisFrame,
+        ),
+        (st) => this.notifySubmitted(st),
+        submitEpochs,
+      );
+    } else {
+      this.srp.temporalSubmits.discardImmediate(this.srp.historyPool, submitEpochs);
+      if (preparedVs !== undefined) this.visibleSurfaceTracker.discardPreparedFrame();
+    }
+    return receipt;
+  }
+
   private readEcsDynamicResolutionScale(
     world: World,
     cameraEntity: EntityHandle | undefined,
@@ -1083,7 +1236,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         const d = r.get(DynamicResolution);
         if (Number.isFinite(d.minScale) && Number.isFinite(d.maxScale)) {
           const cl = Math.max(0.5, Math.min(1, d.maxScale));
-          if (cl < 0.999) ecsDrs = cl;
+          ecsDrs = cl < 0.999 ? cl : 1;
         }
       }
     });
@@ -1120,40 +1273,44 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
   private ensureMorphOnDemand(world: World): void {
     if (this.srp.morphGeometry) return;
     const mq = world.query({ with: [MorphWeights] });
-    if (!mq.ok) return;
     let hasMorph = false;
-    mq.value.forEach(() => {
-      hasMorph = true;
-    });
+    if (mq.ok) {
+      mq.value.forEach(() => {
+        hasMorph = true;
+      });
+    }
     if (hasMorph) {
       const mr = this.srp.enableMorphGeometry();
       if (mr.ok) this.ecsSource.morphSync.setMorphFeature(mr.value);
     }
   }
-  private syncAtmosphereSkyIbl(envBinding: Record<string, unknown>): Record<string, unknown> {
-    return this.srp.syncPhysicalSkyIbl(envBinding, this.autoSyncEcsFeatures, (hasEq, lumen) =>
-      this.autowireSync.getPhysicalSkyIblInput(hasEq, lumen),
-    );
+  getSkylightDiagnostics(): K.EcsSkylightDiagnostics | undefined {
+    return this.lastSkylightDiagnostics;
   }
   private syncFrameReflections(
     world: World,
     view: ReturnType<typeof extractWorldViewToKernel>,
     lights: readonly K.KernelStandardLightInput[],
-    envBinding: Record<string, unknown>,
+    envBinding: K.EcsEnvFrameBinding,
     options: KernelRenderWorldOptions,
     shadowCastersRevision?: number,
   ): void {
     const adapter = this.buildReflectionAdapter();
+    const activeCam = options.cameraEntity === undefined ? getActiveCamera(world) : undefined;
     const ctx: K.KernelReflectionSyncContext = {
       width: options.width,
       height: options.height,
       camera: view.camera,
       cameraEntity: options.cameraEntity === undefined ? undefined : Number(options.cameraEntity),
+      ...(activeCam === undefined ? {} : { activeCameraEntity: Number(activeCam.entity) }),
+      ...(activeCam?.viewEntity === undefined
+        ? {}
+        : { activeViewEntity: Number(activeCam.viewEntity) }),
       lights,
       skylight: view.skylight,
       fog: view.fog,
       skybox: view.skybox,
-      envBinding: envBinding as K.EcsEnvFrameBinding,
+      envBinding,
       frameNumber: this.frameNumber,
       deferGpuProbeCapture: this.frameNumber === 1,
       ...(shadowCastersRevision === undefined ? {} : { shadowCastersRevision }),
@@ -1187,6 +1344,59 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     });
     return found;
   }
+  captureSubmittedGeometryReceipt(args: {
+    readonly frameId: number;
+    readonly deviceGeneration: number;
+    readonly graphGeneration: number;
+    readonly width: number;
+    readonly height: number;
+    readonly world?: World | undefined;
+    readonly captureGpuCounters: boolean;
+    readonly freezeSnapshot?: boolean | undefined;
+  }): void {
+    this.geometryReceiptStore.captureSubmittedFrame({
+      frameId: args.frameId,
+      deviceGeneration: args.deviceGeneration,
+      graphGeneration: args.graphGeneration,
+      width: args.width,
+      height: args.height,
+      world: args.world ?? this.lastRenderedWorld,
+      ecsSource: this.ecsSource,
+      renderer: this.renderer,
+      captureGpuCounters: args.captureGpuCounters,
+      freezeSnapshot: args.freezeSnapshot,
+    });
+  }
+
+  resolveReceiptGeometryRoutingObservation(args: {
+    readonly frameId: number;
+    readonly deviceGeneration: number;
+    readonly graphGeneration: number;
+    readonly routingPixels: import('@forgeax/engine-render-kernel').DecodedGeometryRoutingPixels;
+  }): Promise<boolean> {
+    return this.geometryReceiptStore.resolveObservationForReceipt(args);
+  }
+
+  getSceneGeometryInventory(opts?: {
+    readonly world?: World | undefined;
+    readonly receipt?: ReceiptLookupKey | undefined;
+    readonly routingPixels?:
+      | import('@forgeax/engine-render-kernel').DecodedGeometryRoutingPixels
+      | undefined;
+    readonly clusterLodGpuReadback?:
+      | import('@forgeax/engine-render-kernel').ClusterLodGpuReadbackSnapshot
+      | undefined;
+  }): import('@forgeax/engine-render-kernel').SceneGeometryInventory {
+    return this.geometryReceiptStore.queryInventory({
+      ecsSource: this.ecsSource,
+      renderer: this.renderer,
+      fallbackWorld: opts?.world ?? this.lastRenderedWorld,
+      receipt: opts?.receipt,
+      explicitRoutingPixels: opts?.routingPixels,
+      explicitClusterLodGpuReadback: opts?.clusterLodGpuReadback,
+    });
+  }
+
   private syncTerrainForFrame(world: World): void {
     const raw = this.ecsSource.rawSource;
     if (!raw) return;
@@ -1217,7 +1427,6 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     this.lightModifiers?.submitted();
     this.ecsSource.notifyFrameReceipt(st);
     if (st === 'ready') this.terrainSync?.notifyFrameSubmitted();
-    this.srp.historyPool?.advanceFrame();
     this.adapted.notifySubmitted();
   }
   endFrameBatch = () => this.srp.endFrameBatch((st) => this.notifySubmitted(st));
@@ -1232,6 +1441,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     this.terrainReceiptOwner.register(receipt, [{ view: 'main', sections }]);
   }
   dispose(): void {
+    this.geometryReceiptStore.clear();
     this.displayCameraViews.dispose();
     this.adapted.dispose(this.renderer);
     this.srp.dispose();

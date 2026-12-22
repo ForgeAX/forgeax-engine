@@ -103,7 +103,7 @@ describe('Restored Cloud Shadow/3D LUT/Reconstruction, >4-Layer Terrain Bake, & 
 fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> CloudMediumSample {
   let uvw = fract(ctx.positionMeters * 0.0002);
   let lut = textureSampleLevel(densityLut, cloudSampler, uvw, 0.0).r;
-  let ext = clamp(lut * params.densityScale, 0.0, 1.0) * 0.02;
+  let ext = saturate(lut * params.densityScale) * 0.02;
   return CloudMediumSample(ext, vec3f(0.95, 0.95, 0.98), vec3f(0.0), 1.0);
 }
 `;
@@ -303,7 +303,7 @@ fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
   let extent = generatorExtent.xyz;
   let wordsPerRow = generatorExtent.w;
   if (gid.x >= extent.x || gid.y >= extent.y || gid.z >= extent.z) { return; }
-  let v = clamp(volumeValue(gid, extent), vec4<f32>(0.0), vec4<f32>(1.0));
+  let v = saturate(volumeValue(gid, extent));
   let q = vec4<u32>(round(v * 255.0));
   generatorVolume[(gid.z * extent.y + gid.y) * wordsPerRow + gid.x] =
     q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
@@ -473,7 +473,7 @@ fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
   let extent = generatorExtent.xyz;
   let wordsPerRow = generatorExtent.w;
   if (gid.x >= extent.x || gid.y >= extent.y || gid.z >= extent.z) { return; }
-  let v = clamp(volumeValue(gid, extent), vec4<f32>(0.0), vec4<f32>(1.0));
+  let v = saturate(volumeValue(gid, extent));
   let q = vec4<u32>(round(v * 255.0));
   generatorVolume[(gid.z * extent.y + gid.y) * wordsPerRow + gid.x] =
     q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);

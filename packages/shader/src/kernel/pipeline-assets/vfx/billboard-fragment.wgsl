@@ -6,7 +6,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     discard;
   }
   let soft = 1.0 - smoothstep(0.6, 1.0, d);
-  let alpha = clamp(in.color.a * soft, 0.0, 1.0);
+  let alpha = saturate(in.color.a * soft);
   if (alpha < 0.004) {
     discard;
   }

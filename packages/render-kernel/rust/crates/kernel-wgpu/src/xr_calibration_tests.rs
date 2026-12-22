@@ -575,7 +575,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let on_x = step(0.475, max(gy, gz)) * step(0.5, abs(n.x));
         let on_y = step(0.475, max(gx, gz)) * step(0.5, abs(n.y));
         let on_z = step(0.475, max(gx, gy)) * step(0.5, abs(n.z));
-        let line = clamp(on_x + on_y + on_z, 0.0, 1.0);
+        let line = saturate(on_x + on_y + on_z);
         albedo = mix(albedo, albedo * 0.35, line);
     } else if (in.pattern > 1.5 && in.pattern < 2.5) {
         // Floor metric checkerboard + center optical axis rail
@@ -608,7 +608,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     lit = mix(lit, vec3<f32>(0.10, 0.12, 0.16), fog);
 
     // Simple sRGB gamma encode (color target is Rgba8Unorm)
-    let gamma = pow(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    let gamma = pow(saturate(lit), vec3<f32>(1.0 / 2.2));
     return vec4<f32>(gamma, 1.0);
 }
 "#;
@@ -1683,7 +1683,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let on_x = step(0.475, max(gy, gz)) * step(0.5, abs(n.x));
         let on_y = step(0.475, max(gx, gz)) * step(0.5, abs(n.y));
         let on_z = step(0.475, max(gx, gy)) * step(0.5, abs(n.z));
-        let line = clamp(on_x + on_y + on_z, 0.0, 1.0);
+        let line = saturate(on_x + on_y + on_z);
         albedo = mix(albedo, albedo * 0.35, line);
     } else if (in.pattern > 1.5 && in.pattern < 2.5) {
         let cx = floor(in.world_pos.x * 2.0);
@@ -1712,7 +1712,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fog = clamp((dist - 2.0) / 8.0, 0.0, 0.22);
     lit = mix(lit, vec3<f32>(0.10, 0.12, 0.16), fog);
 
-    let gamma = pow(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    let gamma = pow(saturate(lit), vec3<f32>(1.0 / 2.2));
     return vec4<f32>(gamma, 1.0);
 }
 "#;

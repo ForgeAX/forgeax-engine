@@ -29,6 +29,7 @@ type LightMod = Readonly<Record<'lightId' | 'entity', number>> &
   > &
   Partial<Record<'axisX' | 'axisY', ArrayLike<number> | undefined>>;
 export type ExtractWorldToKernelOptions = Readonly<Record<'width' | 'height', number>> & {
+  readonly defaultDirectionalShadowFilter?: 'pcfMobile3' | undefined;
   readonly defaultClearColor?: readonly [number, number, number, number] | undefined;
   readonly skybox?: K.KernelStandardSkyboxInput | undefined;
   readonly readbackTicketId?: number | undefined;
@@ -158,6 +159,21 @@ function extractLensAndPost(
     camC.CAMERA_EXPOSURE_MODE_AUTO,
     camC.CAMERA_EXPOSURE_MODE_AUTO_UE,
   );
+  if (cam.postProcessing !== false) {
+    const local = readCamComp<comp.LocalExposureData>(
+      world,
+      row,
+      effectsSource,
+      rc(world, comp.LocalExposure),
+    );
+    if (
+      local &&
+      (local.highlightContrastScale !== 1 ||
+        local.shadowContrastScale !== 1 ||
+        local.detailStrength !== 1)
+    )
+      out.localExposure = { ...local };
+  }
   const [leRes, lfRes] = [
     comp.resolveLensEffects(
       readCamComp(world, row, effectsSource, rc(world, comp.LensEffects)) as never,
@@ -213,6 +229,7 @@ function buildCameraInputFromRow(
     exposure: post.autoExposure ? 1 : cam.exposure > 0 ? cam.exposure : 1,
     ...(validWp ? { whitePoint: cam.whitePoint } : {}),
     tonemap: TONEMAP_MAP[cam.tonemap] ?? 'aces',
+    ...(cam.postProcessing === false ? { postProcessing: false } : {}),
     cullMask: cam.cullMask >>> 0 || 0xffff_ffff,
     ...clipObj,
     ...post,
@@ -266,6 +283,7 @@ function extractCamera(
       rc(world, comp.ClippingPlanes),
       rc(world, comp.LensEffects),
       rc(world, comp.LensFlare),
+      rc(world, comp.LocalExposure),
       rc(world, comp.MotionBlur),
       rc(world, comp.DepthOfField),
     ],
@@ -343,7 +361,11 @@ function readDirectLightFunction(
       routeWorldError(world, err as never, { systemName: 'RenderSystem.extract (light-function)' }),
   });
 }
-function extractLights(world: World, camPos: readonly [number, number, number]) {
+function extractLights(
+  world: World,
+  camPos: readonly [number, number, number],
+  defaultFilter?: 'pcfMobile3',
+) {
   const [lights, byId] = [[] as K.KernelStandardLightInput[], new Map<number, number>()];
   let [lightModifiers, lightFunctionCandidates, nextId] = [
     undefined as LightMod[] | undefined,
@@ -389,6 +411,8 @@ function extractLights(world: World, camPos: readonly [number, number, number]) 
         K.buildDirectionalLightKernelInput(
           nextId++,
           row.get(comp.DirectionalLight) as unknown as Record<string, unknown>,
+          defaultFilter,
+          Number(row.entity),
         ),
         row.entity,
       );
@@ -432,7 +456,12 @@ function extractLights(world: World, camPos: readonly [number, number, number]) 
         Number(sl.iesProfile),
       ];
       appendExtra(
-        K.buildSpotLightKernelInput(id, m, sl as unknown as Record<string, unknown>),
+        K.buildSpotLightKernelInput(
+          id,
+          m,
+          sl as unknown as Record<string, unknown>,
+          Number(row.entity),
+        ),
         row.entity,
         v3(m, 1, 0, 0),
         v3(m, 0, 1, 0, 4),
@@ -474,10 +503,13 @@ function extractLights(world: World, camPos: readonly [number, number, number]) 
           position,
           direction: [-(f.axisX[0] ?? 1), -(f.axisX[1] ?? 0), -(f.axisX[2] ?? 0)],
           rectHalfHeight: [f.axisY[0] ?? 0, f.axisY[1] ?? 1, f.axisY[2] ?? 0, f.halfHeight],
-          color: v3(rect.color, 1, 1, 1),
+          color: K.resolveLightLinearColor(rect.color, rect.useTemperature, rect.temperature),
           intensity: rect.intensity,
           range: f.halfWidth,
           lightingChannels: rect.lightingChannels >>> 0,
+          ...(Number.isFinite(rect.indirectLightingIntensity)
+            ? { indirectLightingIntensity: Math.max(0, rect.indirectLightingIntensity) }
+            : {}),
         },
         row.entity,
         f.axisX,
@@ -499,22 +531,6 @@ function extractLights(world: World, camPos: readonly [number, number, number]) 
     lightFunctionCandidates,
   };
 }
-function extractSkylight(world: World): K.KernelStandardSkylightInput | undefined {
-  let hasAtmosphere = false;
-  const atmoQ = world.query({ read: [comp.Atmosphere] });
-  if (atmoQ.ok) {
-    atmoQ.value.forEach(() => {
-      hasAtmosphere = true;
-    });
-  }
-  let out: K.KernelStandardSkylightInput | undefined;
-  const q = world.query({ read: [comp.Skylight] });
-  if (q.ok)
-    q.value.forEach((row) => {
-      if (!out) out = K.decodeKernelSkylightInput(row.get(comp.Skylight), hasAtmosphere);
-    });
-  return out;
-}
 function extractFog(world: World): K.KernelStandardFogInput | undefined {
   let out: K.KernelStandardFogInput | undefined;
   const q = world.query({ read: [comp.Fog] });
@@ -523,6 +539,7 @@ function extractFog(world: World): K.KernelStandardFogInput | undefined {
       if (out) return;
       const f = row.get(comp.Fog);
       out = {
+        sourceEntity: Number(row.entity),
         mode:
           f.mode === comp.FogModeValue.linear
             ? 'linear'
@@ -536,6 +553,7 @@ function extractFog(world: World): K.KernelStandardFogInput | undefined {
         far: f.far,
         maxOpacity: f.maxOpacity,
         skyOpacity: f.skyOpacity,
+        sunScatter: f.sunScatter,
       };
     });
   return out;
@@ -548,6 +566,7 @@ export type ExtractedKernelWorldView = Omit<K.KernelStandardFrameInput, 'objects
 export function extractWorldViewToKernel(
   world: World,
   options: ExtractWorldToKernelOptions,
+  selection = K.selectKernelSkylight(world, comp),
 ): ExtractedKernelWorldView {
   const [width, height] = [Math.max(1, options.width | 0), Math.max(1, options.height | 0)];
   const baseCam = extractCamera(
@@ -561,13 +580,9 @@ export function extractWorldViewToKernel(
     options.contactShadows === undefined
       ? baseCam
       : { ...baseCam, contactShadows: options.contactShadows };
-  const raw = extractLights(world, cam.position);
+  const raw = extractLights(world, cam.position, options.defaultDirectionalShadowFilter);
   const { camera, lights } = K.applyKernelPreViewTranslation(cam, raw.lights);
-  const skylight = extractSkylight(world) ?? {
-    skyColor: [0, 0, 0],
-    groundColor: [0, 0, 0],
-    intensity: 0,
-  };
+  const { skylight } = selection;
   const fog = extractFog(world);
   return {
     width,
@@ -652,6 +667,7 @@ export function extractWorldToKernelFrame(
             castShadow,
             receiveShadow,
             frustumCulled: mr.frustumCulled !== false,
+            ...(mr.rayTracingFarField === true ? { rayTracingFarField: true } : {}),
             layerMask: mr.renderLayers >>> 0 || 1,
             tint,
           });

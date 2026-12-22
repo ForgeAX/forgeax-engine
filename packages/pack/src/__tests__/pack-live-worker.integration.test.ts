@@ -317,7 +317,15 @@ describe('live Pack generation isolation in the actual Worker', () => {
       values: parameterValues(definition),
       readByGuid: vi.fn(),
     });
-    expect(result.unwrap()['scene/showcase']).toMatchObject({
+    const scene = result.unwrap()['scene/showcase'];
+    if (scene?.kind !== 'scene') throw new Error('Game3D showcase scene missing');
+    const lights = Object.entries(scene.entities).flatMap(([name, entity]) =>
+      Object.keys(entity.components)
+        .filter((component) => component.endsWith('Light'))
+        .map((component) => [name, component]),
+    );
+    expect(lights).toEqual([['sun', 'DirectionalLight']]);
+    expect(scene).toMatchObject({
       kind: 'scene',
       entities: {
         sun: {
@@ -330,6 +338,48 @@ describe('live Pack generation isolation in the actual Worker', () => {
         },
       },
     });
+  }, 30_000);
+
+  it('publishes the two iron maps from one GPU pass for the Game3D Standard material', async () => {
+    const path = fileURLToPath(
+      new URL('../../../../templates/game-3d/assets/materials.pack.ts', import.meta.url),
+    );
+    const definition = (await loadScriptablePack(path)).unwrap();
+    const built = await executePackBuild(definition, {
+      packageId: definition.packageId,
+      readByGuid: vi.fn(),
+    });
+    if (!built.ok) throw built.error;
+    const outputs = built.value;
+    expect(outputs['generator/rusted-iron']).toMatchObject({
+      kind: 'texture-generator',
+      passes: [{ kind: 'raster', writes: ['albedo', 'orm'] }],
+    });
+    for (const [output, colorSpace] of [
+      ['albedo', 'srgb'],
+      ['orm', 'linear'],
+    ] as const) {
+      expect(outputs[`gpu-texture/rusted-iron/${output}`]).toMatchObject({
+        kind: 'gpu-texture',
+        colorSpace,
+        mips: { kind: 'generate' },
+        source: { kind: 'generated', output },
+      });
+    }
+    const recipe = outputs['generator/rusted-iron'];
+    if (recipe?.kind !== 'texture-generator') throw new Error('Iron generator missing');
+    const iron = recipe.values.ironColor;
+    if (!Array.isArray(iron)) throw new Error('Expected a linear iron swatch');
+    expect(iron[0]).toBeCloseTo(0.13286832, 6);
+    const material = outputs['material/rusted-iron'];
+    if (material?.kind !== 'material') throw new Error('Iron material missing');
+    expect(material.values).toHaveProperty('baseColorTexture');
+    expect(material.values).toHaveProperty('metallicRoughnessTexture');
+    const ground = outputs['material/ground'];
+    if (ground?.kind !== 'material') throw new Error('Ground material missing');
+    const defaultSurface = ground.passes?.[0].program.moduleSlots?.surface;
+    expect(defaultSurface).toBeDefined();
+    expect(material.passes?.[0].program.moduleSlots?.surface).toBe(defaultSurface);
   }, 30_000);
 
   it('keeps live values out of generation across reused Worker leases', async () => {

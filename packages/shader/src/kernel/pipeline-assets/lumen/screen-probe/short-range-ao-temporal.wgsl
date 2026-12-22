@@ -85,7 +85,7 @@ fn cs_main(
     // subtract 0.25 so static reprojection lands exactly on px with zero bilinear drift.
     let hp_f = reproj.prev_uv * vec2<f32>(out_dims) - vec2<f32>(0.25);
     let hbase = vec2<i32>(floor(hp_f));
-    let hfrac = clamp(fract(hp_f), vec2<f32>(0.0), vec2<f32>(1.0));
+    let hfrac = saturate(fract(hp_f));
     var h_sum = vec3<f32>(0.0);
     var hw_sum = 0.0;
     let hd_thresh = max(exp_prev_d * select(0.04, 0.10, reproj.has_obj_vel), 0.04);

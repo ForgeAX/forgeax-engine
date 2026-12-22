@@ -35,13 +35,38 @@ fn fs_main(input: CloudVertex) -> ReconstructOutput {
       textureLoad(t_history_depth, history_coord, 0) * 1000.0);
   }
   let phase = vec2u(cloud.mode0.xy);
-  var current = CloudReconstructionSample(textureSampleLevel(t_trace_far, s_linear, uv, 0.0),
-    textureSampleLevel(t_trace_near, s_linear, uv, 0.0), depth);
-  if all(pixel % vec2u(2u) == phase) {
-    current = CloudReconstructionSample(textureLoad(t_trace_far, coord, 0),
-      textureLoad(t_trace_near, coord, 0), depth);
+  let trace_uv = cloud_reconstruct_phase_uv(pixel, phase, trace_size);
+  let current = CloudReconstructionSample(
+    textureSampleLevel(t_trace_far, s_linear, trace_uv, 0.0),
+    textureSampleLevel(t_trace_near, s_linear, trace_uv, 0.0),
+    depth,
+  );
+  if history_valid {
+    // UE 5.9 VolumetricCloud.usf neighborhood AABB clamping prevents stale reprojected history
+    // from sticking outside the current 3x3 quarter-res trace neighborhood.
+    let last_trace = trace_size - vec2i(1);
+    var far_min = vec4f(65504.0);
+    var far_max = vec4f(0.0);
+    var near_min = vec4f(65504.0);
+    var near_max = vec4f(0.0);
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+      for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+        let nb = clamp(coord + vec2i(ox, oy), vec2i(0), last_trace);
+        let sf = textureLoad(t_trace_far, nb, 0);
+        let sn = textureLoad(t_trace_near, nb, 0);
+        far_min = min(far_min, sf);
+        far_max = max(far_max, sf);
+        near_min = min(near_min, sn);
+        near_max = max(near_max, sn);
+      }
+    }
+    previous = CloudReconstructionSample(
+      clamp(previous.far, far_min, far_max),
+      clamp(previous.near, near_min, near_max),
+      previous.depthMeters,
+    );
   }
-  let result = cloud_reconstruct_sample(current, previous, pixel, phase, previous_uv,
+  let result = cloud_reconstruct_coherent_sample(current, previous, pixel, phase, previous_uv,
     history_valid, 1.0, 1.0, 0.0, cloud.environment.w);
   return ReconstructOutput(result.far, result.near, min(result.depthMeters * __FX_RTPL_1__, __FX_RTPL_2__));
 }

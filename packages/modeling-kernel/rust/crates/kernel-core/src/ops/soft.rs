@@ -69,6 +69,214 @@ pub struct FalloffSpec {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct DecomposedAffine {
+    pub matrix: [f64; 12],
+    pub det: f64,
+    pub explicit_pivot: bool,
+    pub pivot: Vec3,
+    pub delta_t: Vec3,
+    pub rot_axis: Vec3,
+    pub rot_rad: f64,
+    pub stretch: [f64; 9],
+}
+
+fn mat3_det(m: &[f64; 9]) -> f64 {
+    m[0] * (m[4] * m[8] - m[5] * m[7])
+        - m[1] * (m[3] * m[8] - m[5] * m[6])
+        + m[2] * (m[3] * m[7] - m[4] * m[6])
+}
+
+fn mat3_inv_transpose(m: &[f64; 9], det: f64) -> [f64; 9] {
+    let inv = 1.0 / det;
+    [
+        (m[4] * m[8] - m[5] * m[7]) * inv,
+        (m[5] * m[6] - m[3] * m[8]) * inv,
+        (m[3] * m[7] - m[4] * m[6]) * inv,
+        (m[2] * m[7] - m[1] * m[8]) * inv,
+        (m[0] * m[8] - m[2] * m[6]) * inv,
+        (m[1] * m[6] - m[0] * m[7]) * inv,
+        (m[1] * m[5] - m[2] * m[4]) * inv,
+        (m[2] * m[3] - m[0] * m[5]) * inv,
+        (m[0] * m[4] - m[1] * m[3]) * inv,
+    ]
+}
+
+fn mat3_mul_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+fn polar_decompose_pos(m: &[f64; 9]) -> ([f64; 9], [f64; 9]) {
+    let frob = m.iter().map(|&x| x * x).sum::<f64>().sqrt().max(1e-15);
+    let scale = (3.0f64).sqrt() / frob;
+    let mut r = [
+        m[0] * scale, m[1] * scale, m[2] * scale,
+        m[3] * scale, m[4] * scale, m[5] * scale,
+        m[6] * scale, m[7] * scale, m[8] * scale,
+    ];
+    for _ in 0..16 {
+        let d = mat3_det(&r);
+        if d.abs() <= 1e-18 {
+            break;
+        }
+        let it = mat3_inv_transpose(&r, d);
+        let mut diff = 0.0f64;
+        let mut next = [0.0f64; 9];
+        for k in 0..9 {
+            next[k] = 0.5 * (r[k] + it[k]);
+            diff = diff.max((next[k] - r[k]).abs());
+        }
+        r = next;
+        if diff <= 1e-14 {
+            break;
+        }
+    }
+    let mut s = [0.0f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            s[i * 3 + j] = r[i] * m[j] + r[3 + i] * m[3 + j] + r[6 + i] * m[6 + j];
+        }
+    }
+    (r, s)
+}
+
+fn rotation_axis_angle(r: &[f64; 9]) -> (Vec3, f64) {
+    let trace = r[0] + r[4] + r[8];
+    let cos_theta = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0);
+    let theta = crate::dmath::acos(cos_theta);
+    if theta <= 1e-12 {
+        return ([0.0, 0.0, 1.0], 0.0);
+    }
+    let raw = [r[7] - r[5], r[2] - r[6], r[3] - r[1]];
+    let raw_len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+    if raw_len > 1e-7 {
+        return ([raw[0] / raw_len, raw[1] / raw_len, raw[2] / raw_len], theta);
+    }
+    // Near pi: largest column of (R + I) spans the rotation axis.
+    let cols = [
+        [r[0] + 1.0, r[3], r[6]],
+        [r[1], r[4] + 1.0, r[7]],
+        [r[2], r[5], r[8] + 1.0],
+    ];
+    let mut best = cols[0];
+    let mut best_n2 = best[0] * best[0] + best[1] * best[1] + best[2] * best[2];
+    for c in &cols[1..] {
+        let n2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+        if n2 > best_n2 {
+            best = *c;
+            best_n2 = n2;
+        }
+    }
+    let len = best_n2.sqrt().max(1e-15);
+    ([best[0] / len, best[1] / len, best[2] / len], theta)
+}
+
+fn rotate_about_unit_axis(v: Vec3, axis: Vec3, rad: f64) -> Vec3 {
+    if rad.abs() <= 1e-15 {
+        return v;
+    }
+    let c = crate::dmath::cos(rad);
+    let s = crate::dmath::sin(rad);
+    let dot = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+    let cross = [
+        axis[1] * v[2] - axis[2] * v[1],
+        axis[2] * v[0] - axis[0] * v[2],
+        axis[0] * v[1] - axis[1] * v[0],
+    ];
+    let k = (1.0 - c) * dot;
+    [
+        v[0] * c + cross[0] * s + axis[0] * k,
+        v[1] * c + cross[1] * s + axis[1] * k,
+        v[2] * c + cross[2] * s + axis[2] * k,
+    ]
+}
+
+/// Minimum-norm Moore-Penrose solution `c = (I - M)^+ t` via 3x3 Jacobi eigendecomposition.
+fn solve_min_norm_fixed_point(m: &[f64; 9], t: Vec3) -> Vec3 {
+    let a = [
+        1.0 - m[0], -m[1], -m[2],
+        -m[3], 1.0 - m[4], -m[5],
+        -m[6], -m[7], 1.0 - m[8],
+    ];
+    let at_t = [
+        a[0] * t[0] + a[3] * t[1] + a[6] * t[2],
+        a[1] * t[0] + a[4] * t[1] + a[7] * t[2],
+        a[2] * t[0] + a[5] * t[1] + a[8] * t[2],
+    ];
+    let mut h = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            h[i][j] = a[i] * a[j] + a[3 + i] * a[3 + j] + a[6 + i] * a[6 + j];
+        }
+    }
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..24 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = h[0][1].abs();
+        for &(i, j) in &[(0, 2), (1, 2)] {
+            if h[i][j].abs() > max_off {
+                max_off = h[i][j].abs();
+                p = i;
+                q = j;
+            }
+        }
+        if max_off <= 1e-16 {
+            break;
+        }
+        let tau = (h[q][q] - h[p][p]) / (2.0 * h[p][q]);
+        let t_rot = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t_rot * t_rot).sqrt();
+        let s = t_rot * c;
+        let h_pp = h[p][p];
+        let h_qq = h[q][q];
+        let h_pq = h[p][q];
+        h[p][p] = c * c * h_pp - 2.0 * s * c * h_pq + s * s * h_qq;
+        h[q][q] = s * s * h_pp + 2.0 * s * c * h_pq + c * c * h_qq;
+        h[p][q] = 0.0;
+        h[q][p] = 0.0;
+        for r in 0..3 {
+            if r != p && r != q {
+                let h_rp = h[r][p];
+                let h_rq = h[r][q];
+                h[r][p] = c * h_rp - s * h_rq;
+                h[p][r] = h[r][p];
+                h[r][q] = s * h_rp + c * h_rq;
+                h[q][r] = h[r][q];
+            }
+            let v_rp = v[r][p];
+            let v_rq = v[r][q];
+            v[r][p] = c * v_rp - s * v_rq;
+            v[r][q] = s * v_rp + c * v_rq;
+        }
+    }
+    let eigs = [h[0][0], h[1][1], h[2][2]];
+    let max_eig = eigs[0].max(eigs[1]).max(eigs[2]);
+    if max_eig <= 1e-20 {
+        return [0.0, 0.0, 0.0];
+    }
+    let cutoff = 1e-14 * max_eig;
+    let mut c_out = [0.0f64; 3];
+    for k in 0..3 {
+        if eigs[k] > cutoff {
+            let vk = [v[0][k], v[1][k], v[2][k]];
+            let coeff = (vk[0] * at_t[0] + vk[1] * at_t[1] + vk[2] * at_t[2]) / eigs[k];
+            c_out[0] += coeff * vk[0];
+            c_out[1] += coeff * vk[1];
+            c_out[2] += coeff * vk[2];
+        }
+    }
+    c_out
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum WeightedTransform {
     Translate {
         offset: Vec3,
@@ -82,9 +290,92 @@ pub enum WeightedTransform {
         degrees: f64,
         pivot: Vec3,
     },
+    Matrix(DecomposedAffine),
 }
 
 impl WeightedTransform {
+    pub fn from_matrix(
+        matrix: [f64; 12],
+        explicit_pivot: Option<Vec3>,
+    ) -> Result<Self, KernelError> {
+        if !matrix.iter().all(|c| c.is_finite()) {
+            return Err(KernelError::invalid_value(
+                "matrix",
+                "all 12 affine matrix entries must be finite numbers",
+            ));
+        }
+        if let Some(p) = explicit_pivot {
+            if !p.iter().all(|c| c.is_finite()) {
+                return Err(KernelError::invalid_value(
+                    "pivot",
+                    "pivot coordinates must be finite numbers",
+                ));
+            }
+        }
+        let m = [
+            matrix[0], matrix[1], matrix[2],
+            matrix[4], matrix[5], matrix[6],
+            matrix[8], matrix[9], matrix[10],
+        ];
+        let t = [matrix[3], matrix[7], matrix[11]];
+        let det = mat3_det(&m);
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return Err(KernelError::invalid_value(
+                "matrix",
+                "transform matrix must be non-singular (|det| > 1e-12)",
+            ));
+        }
+        let has_explicit = explicit_pivot.is_some();
+        let snap_zero = |v: f64, scale: f64| if v.abs() <= 4.0 * f64::EPSILON * (1.0 + scale.abs()) { 0.0 } else { v };
+        if det > 0.0 {
+            let (r, stretch) = polar_decompose_pos(&m);
+            let (rot_axis, rot_rad) = rotation_axis_angle(&r);
+            let pivot = explicit_pivot.unwrap_or_else(|| solve_min_norm_fixed_point(&m, t));
+            let mc = mat3_mul_vec(&m, pivot);
+            let delta_t = [
+                snap_zero(mc[0] + t[0] - pivot[0], pivot[0]),
+                snap_zero(mc[1] + t[1] - pivot[1], pivot[1]),
+                snap_zero(mc[2] + t[2] - pivot[2], pivot[2]),
+            ];
+            Ok(Self::Matrix(DecomposedAffine {
+                matrix,
+                det,
+                explicit_pivot: has_explicit,
+                pivot,
+                delta_t,
+                rot_axis,
+                rot_rad,
+                stretch,
+            }))
+        } else {
+            let pivot = explicit_pivot.unwrap_or([0.0, 0.0, 0.0]);
+            let mc = mat3_mul_vec(&m, pivot);
+            let delta_t = [
+                snap_zero(mc[0] + t[0] - pivot[0], pivot[0]),
+                snap_zero(mc[1] + t[1] - pivot[1], pivot[1]),
+                snap_zero(mc[2] + t[2] - pivot[2], pivot[2]),
+            ];
+            Ok(Self::Matrix(DecomposedAffine {
+                matrix,
+                det,
+                explicit_pivot: has_explicit,
+                pivot,
+                delta_t,
+                rot_axis: [0.0, 0.0, 1.0],
+                rot_rad: 0.0,
+                stretch: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            }))
+        }
+    }
+
+    pub fn determinant(&self) -> f64 {
+        match *self {
+            Self::Translate { .. } | Self::Rotate { .. } => 1.0,
+            Self::Scale { factor, .. } => factor[0] * factor[1] * factor[2],
+            Self::Matrix(ref d) => d.det,
+        }
+    }
+
     pub fn eval(&self, p: Vec3, w: f64) -> Vec3 {
         match *self {
             Self::Translate { offset } => [
@@ -125,6 +416,40 @@ impl WeightedTransform {
                     _ => [c * x - s * y, s * x + c * y, z],
                 };
                 [q[0] + pivot[0], q[1] + pivot[1], q[2] + pivot[2]]
+            }
+            Self::Matrix(ref d) => {
+                if w == 1.0 {
+                    let m = &d.matrix;
+                    if d.explicit_pivot {
+                        let u = [p[0] - d.pivot[0], p[1] - d.pivot[1], p[2] - d.pivot[2]];
+                        return [
+                            (m[0] * u[0] + m[1] * u[1] + m[2] * u[2]) + (d.pivot[0] + d.delta_t[0]),
+                            (m[4] * u[0] + m[5] * u[1] + m[6] * u[2]) + (d.pivot[1] + d.delta_t[1]),
+                            (m[8] * u[0] + m[9] * u[1] + m[10] * u[2]) + (d.pivot[2] + d.delta_t[2]),
+                        ];
+                    }
+                    return [
+                        m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+                        m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+                        m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11],
+                    ];
+                }
+                if w == 0.0 {
+                    return p;
+                }
+                let u = [p[0] - d.pivot[0], p[1] - d.pivot[1], p[2] - d.pivot[2]];
+                let su_full = mat3_mul_vec(&d.stretch, u);
+                let su = [
+                    u[0] + w * (su_full[0] - u[0]),
+                    u[1] + w * (su_full[1] - u[1]),
+                    u[2] + w * (su_full[2] - u[2]),
+                ];
+                let rsu = rotate_about_unit_axis(su, d.rot_axis, w * d.rot_rad);
+                [
+                    d.pivot[0] + w * d.delta_t[0] + rsu[0],
+                    d.pivot[1] + w * d.delta_t[1] + rsu[1],
+                    d.pivot[2] + w * d.delta_t[2] + rsu[2],
+                ]
             }
         }
     }
@@ -625,8 +950,33 @@ pub fn transform_vertices_plain(
         }
         updates.push((v, q));
     }
+    let flip_needed = transform.determinant() < 0.0 && !updates.is_empty();
+    let faces_to_flip = if flip_needed {
+        let selected_verts: HashSet<i32> = updates.iter().map(|&(v, _)| v).collect();
+        let mut touched_faces = Vec::new();
+        for f in mesh.faces() {
+            let f_verts = mesh.face_vertices(f);
+            let hits = f_verts.iter().filter(|v| selected_verts.contains(v)).count();
+            if hits > 0 {
+                if hits != f_verts.len() {
+                    return Err(KernelError::precondition(
+                        "selection",
+                        "negative-determinant transform requires whole face components so orientation stays consistent",
+                    ));
+                }
+                touched_faces.push(f);
+            }
+        }
+        touched_faces
+    } else {
+        Vec::new()
+    };
+
     for (v, q) in &updates {
         mesh.set_position(*v, q[0], q[1], q[2]);
+    }
+    if !faces_to_flip.is_empty() {
+        crate::ops::wave2::flip_faces(mesh, &faces_to_flip)?;
     }
     Ok(updates.len())
 }
@@ -689,6 +1039,12 @@ pub fn soft_transform_vertices(
     symmetry_x: bool,
     tolerance: f64,
 ) -> Result<SoftTransformReport, KernelError> {
+    if transform.determinant() <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "matrix",
+            "negative-determinant reflection matrices cannot be blended with soft falloff",
+        ));
+    }
     if !symmetry_x {
         let weights = compute_falloff_weights(mesh, seeds, falloff);
         let proposed: Vec<(i32, Vec3)> = weights

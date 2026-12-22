@@ -1,5 +1,6 @@
 import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import * as K from '@forgeax/engine-render-kernel';
 import {
   GlobalTransform,
@@ -224,7 +225,7 @@ function isCameraPostProcessingEnabled(world: World): boolean {
     cq.value.forEach((r) => {
       if (seen) return;
       seen = true;
-      if (r.get(Camera).postProcessing === false) postOn = false;
+      if (world[worldRead].getFieldValue(r.entity, Camera, 'postProcessing') === 0) postOn = false;
     });
   }
   return postOn;

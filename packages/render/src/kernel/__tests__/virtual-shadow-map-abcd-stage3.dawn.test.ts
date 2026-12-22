@@ -5,13 +5,13 @@
 // - Four Modes:
 //   * A: Regular discrete LOD + CSM
 //   * B: GPU-Driven Cluster LOD + CSM
-//   * C: Regular discrete LOD + Near-Layer VSM + CSM Fallback
-//   * D: GPU-Driven Cluster LOD + Near-Layer VSM + CSM Fallback
+//   * C: Regular discrete LOD + two-level VSM
+//   * D: GPU-Driven Cluster LOD + two-level VSM
 // - Five Scenarios:
 //   1. Walk far -> under tree -> past trunk (off-screen/behind-camera tree shadow) -> return (cache hit)
 //   2. Stationary camera + swaying branches (tight branch bounds vs whole-tree bounds) -> wind stop (0 ghosting)
 //   3. Rotating directional light + camera cut -> cold-page spike & clean generation reset
-//   4. Tiny physical page pool & command/work-list capacity overflow -> CSM fallback & full recovery
+//   4. Tiny physical page pool & command/work-list capacity overflow -> VSM coverage & full recovery
 //   5. Disable VSM (0 leaked buffers/passes), device-loss recover(), and sun-shadow-off negative control
 
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -617,8 +617,10 @@ describe.skipIf(SKIP_DAWN)('Stage 3 Matched-Quality A/B/C/D Shadow Verification 
           }
           if (m === 'C' || m === 'D') {
             expect(res.vsmDiag?.active).toBe(true);
+            expect(res.passes.some((p) => p.includes('shadow-csm'))).toBe(false);
+            expect(res.vsmDiag?.csmFallbackBytes).toBe(0);
             expect(res.vsmTel?.bidirectionalConsistencyErrors).toBe(0);
-            expect(res.vsmTel?.fallbackPixelsMissingPage).toBe(0);
+            expect(res.vsmTel?.unmappedPixels).toBe(0);
             if (wp.name === 'return-far') {
               // Returning to previously visited courtyard view hits cached physical pages!
               expect(res.vsmTel?.hitPages).toBeGreaterThan(0);
@@ -634,7 +636,7 @@ describe.skipIf(SKIP_DAWN)('Stage 3 Matched-Quality A/B/C/D Shadow Verification 
               ? {
                   activeBufferBytes: res.vsmDiag.activeBufferBytes,
                   csmFallbackBytes: res.vsmDiag.csmFallbackBytes,
-                  totalShadowBytes: res.vsmDiag.activeBufferBytes + res.vsmDiag.csmFallbackBytes,
+                  totalShadowBytes: res.vsmDiag.activeBufferBytes,
                   cpuPrepMs: Number(res.vsmDiag.cpuPrepMs.toFixed(3)),
                   invalidationReasons: res.vsmDiag.invalidationReasons,
                 }
@@ -837,20 +839,23 @@ describe.skipIf(SKIP_DAWN)('Stage 3 Matched-Quality A/B/C/D Shadow Verification 
       await stepFrame('D');
 
       // =========================================================================
-      // Scenario 4: Tiny page pool & command/worklist overflow -> CSM fallback & recovery
+      // Scenario 4: Tiny page pool & command/worklist overflow -> VSM coverage & recovery
       // =========================================================================
       const tinyPoolFrame = await stepFrame('D', { maxPhysicalPages: 4, maxRasterWindows: 2 });
       saveArtifact(
-        'stage3-mode-D-tiny-pool-fallback.png',
+        'stage3-mode-D-tiny-pool-coverage.png',
         encodePng(VIEW_W, VIEW_H, tinyPoolFrame.pixels),
       );
       expect(tinyPoolFrame.vsmTel?.missingPages).toBeGreaterThan(0);
-      expect(tinyPoolFrame.vsmTel?.fallbackPixelsMissingPage).toBeGreaterThan(0);
+      expect(tinyPoolFrame.vsmTel?.coarseSampledPixels).toBeGreaterThan(0);
+      expect(tinyPoolFrame.vsmTel?.unmappedPixels).toBe(0);
+      expect(tinyPoolFrame.vsmTel?.outsideClipmapPixels).toBe(0);
+      expect(tinyPoolFrame.vsmTel?.vsmSampledPixels).toBe(tinyPoolFrame.vsmTel?.receiverPixels);
       expect(tinyPoolFrame.vsmTel?.bidirectionalConsistencyErrors).toBe(0);
       expect(tinyPoolFrame.vsmDiag?.replacementPeakBytes).toBeGreaterThan(
         tinyPoolFrame.vsmDiag?.poolBytes,
       );
-      const tinyFallbackParity = computeRoiDiff(
+      const tinyCoverageParity = computeRoiDiff(
         coldImages.D,
         tinyPoolFrame.pixels,
         VIEW_W,
@@ -859,7 +864,7 @@ describe.skipIf(SKIP_DAWN)('Stage 3 Matched-Quality A/B/C/D Shadow Verification 
         28,
         114,
       );
-      expect(tinyFallbackParity.meanAbsDiff).toBeLessThan(0.038);
+      expect(tinyCoverageParity.meanAbsDiff).toBeLessThan(0.038);
 
       const tinyWorklistFrame = await stepFrame('D', {
         maxPhysicalPages: 1024,
@@ -872,7 +877,7 @@ describe.skipIf(SKIP_DAWN)('Stage 3 Matched-Quality A/B/C/D Shadow Verification 
       const recoveredFromOverflow = await stepFrame('D');
       expect(recoveredFromOverflow.vsmTel?.missingPages).toBe(0);
       expect(recoveredFromOverflow.vsmTel?.clusterWindowOverflowCount).toBe(0);
-      expect(recoveredFromOverflow.vsmTel?.fallbackPixelsMissingPage).toBe(0);
+      expect(recoveredFromOverflow.vsmTel?.unmappedPixels).toBe(0);
       const postOverflowDiff = computeRoiDiff(
         coldImages.D,
         recoveredFromOverflow.pixels,
@@ -942,10 +947,11 @@ describe.skipIf(SKIP_DAWN)('Stage 3 Matched-Quality A/B/C/D Shadow Verification 
             overflowCounterexample: {
               tinyPoolPages: 4,
               tinyPoolMissingPages: tinyPoolFrame.vsmTel?.missingPages,
-              tinyPoolFallbackPixelRatioMissingPage: Number(
+              tinyPoolCoarseSampledPixels: tinyPoolFrame.vsmTel?.coarseSampledPixels,
+              tinyPoolUnmappedPixelRatio: Number(
                 tinyPoolFrame.vsmTel?.fallbackPixelRatioMissingPage.toFixed(4),
               ),
-              tinyPoolParityMeanAbsDiff: Number(tinyFallbackParity.meanAbsDiff.toFixed(5)),
+              tinyPoolParityMeanAbsDiff: Number(tinyCoverageParity.meanAbsDiff.toFixed(5)),
               tinyWorklistCapIndices: 192,
               tinyWorklistOverflowWindows: tinyWorklistFrame.vsmTel?.clusterWindowOverflowCount,
               replacementPeakBytes: tinyPoolFrame.vsmDiag?.replacementPeakBytes,

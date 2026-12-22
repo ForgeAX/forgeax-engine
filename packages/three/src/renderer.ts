@@ -558,7 +558,7 @@ export class WebGPURenderer {
     if (ticket === undefined) {
       let done: Promise<{ ok: true; value: undefined } | { ok: false; error: unknown }> | undefined;
       host.rcp = {
-        frameId: host.framesSubmitted,
+        frameId: rcp.frameId,
         deviceGeneration: 1,
         presentation: rcp.status === 'ready' ? 'ready' : 'pending',
         get completed() {

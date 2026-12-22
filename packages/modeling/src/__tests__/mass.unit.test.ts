@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { meshVolume, type Tuple3 } from '../geom';
 import { massProperties } from '../mass';
 import { model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { rig } from '../rig';
 import { sel } from '../selectors';
 import { oracle } from './oracles/oracles';
@@ -85,9 +86,9 @@ describe('massProperties area', () => {
     const m = model();
     m.box({ size: [1, 2, 3] });
     const before = area(m);
-    m.rotate(sel.all(), 'x', 37, [1, 2, 3]);
-    m.rotate(sel.all(), 'y', 112, [-1, 0, 4]);
-    m.translate(sel.all(), [5, -7, 11]);
+    m.transform(sel.all(), rotateMatrix('x', 37, [1, 2, 3]), { pivot: [1, 2, 3] });
+    m.transform(sel.all(), rotateMatrix('y', 112, [-1, 0, 4]), { pivot: [-1, 0, 4] });
+    m.transform(sel.all(), [1, 0, 0, 5, 0, 1, 0, -7, 0, 0, 1, 11]);
     expect(Math.abs(area(m) - before)).toBeLessThan(1e-9);
   });
 });
@@ -112,7 +113,7 @@ describe('massProperties shells', () => {
   it('refuses a flat shell enclosing no volume', () => {
     const m = model();
     m.box({ size: [1, 1, 1], center: [0, 0, 0] });
-    m.translate(sel.facing('+y'), [0, -1, 0]);
+    m.transform(sel.facing('+y'), [1, 0, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0]);
     const p = massProperties(m, { density: 1000 });
     expect(p.ok).toBe(false);
     expect(!p.ok && p.error.code).toBe('model-precondition');
@@ -147,7 +148,7 @@ describe('massProperties shells', () => {
     expect(hollow.value.volume).toBeCloseTo(1 - 0.125, 9);
     expect(hollow.value.shells).toBe(2);
     // The same inward shell moved outside the block encloses nothing: inside out.
-    m.translate(sel.createdBy('void'), [3, 0, 0]);
+    m.transform(sel.createdBy('void'), [1, 0, 0, 3, 0, 1, 0, 0, 0, 0, 1, 0]);
     const loose = massProperties(m, { density: 1000 });
     expect(!loose.ok && loose.error.code).toBe('model-precondition');
   });

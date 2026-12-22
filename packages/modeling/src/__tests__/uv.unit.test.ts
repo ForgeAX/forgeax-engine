@@ -71,7 +71,7 @@ describe('uv.unwrap', () => {
 
   it('a tube cut along one seam develops exactly; without the seam it folds (falsifier)', () => {
     const cut = tube();
-    expect(cut.markSeam(frontLine()).roles).toEqual({ edges: 3 });
+    expect(cut.attributes(frontLine(), { seam: true }).roles).toEqual({ edges: 3 });
     const r = cut.uv.unwrap();
     const { metrics } = jobInfo(r);
     expect(metrics.islands).toBe(1);
@@ -96,7 +96,7 @@ describe('uv.unwrap', () => {
 
   it('an edge selector cuts like marked seams (same UVs)', () => {
     const marked = tube();
-    marked.markSeam(frontLine());
+    marked.attributes(frontLine(), { seam: true });
     marked.uv.unwrap();
     const selected = tube();
     expect(selected.uv.unwrap({ seams: frontLine() }).status).toBe('ok');
@@ -107,14 +107,14 @@ describe('uv.unwrap', () => {
   it('a cube with sharp seams gives 6 square islands; a 7-edge cut gives one cross net', () => {
     const cube = model();
     cube.box({ size: [1, 1, 1] });
-    cube.markSharp(sel.edges.dihedral('>', 30));
+    cube.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     const six = cube.uv.unwrap({ seams: 'sharp' });
     expect(jobInfo(six).metrics.islands).toBe(6);
     expect(jobInfo(six).metrics.stretchL2).toBeCloseTo(1, 9);
     expect(cube.validate({ uniqueUv: true }).issues.map((i) => i.code)).not.toContain('uv-overlap');
     const marked = model();
     marked.box({ size: [1, 1, 1] });
-    marked.markSharp(sel.edges.dihedral('>', 30));
+    marked.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     expect(marked.uv.unwrap().status).toBe('failed');
     expect(marked.poisoned?.code).toBe('model-precondition');
 
@@ -122,7 +122,7 @@ describe('uv.unwrap', () => {
     net.box({ size: [1, 1, 1] });
     const top = sel.facing('+y').boundary();
     const front = sel.facing('+z').boundary();
-    net.markSeam(sel.edges.parallel('y').or(top.minus(top.and(front))));
+    net.attributes(sel.edges.parallel('y').or(top.minus(top.and(front))), { seam: true });
     expect(net.count(sel.edges.seam())).toBe(7);
     const one = net.uv.unwrap();
     const { metrics, islands } = jobInfo(one);
@@ -169,7 +169,11 @@ describe('uv.unwrap', () => {
     flat.plane({ width: 1, height: 1, widthSegments: 2, heightSegments: 1 });
     for (const v of flat.editMesh.vertices()) {
       const p = flat.editMesh.position(v);
-      flat.editMesh.setPosition(v, 0, p[1], 0);
+      flat
+        .editSnapshot(flat.readSnapshot(), (__draft) => {
+          __draft.setPosition(v, 0, p[1], 0);
+        })
+        .unwrap();
     }
     flat.uv.unwrap();
     expect(flat.poisoned?.code).toBe('model-degenerate');
@@ -192,13 +196,13 @@ describe('uv.unwrap', () => {
     native.uv.unwrap();
     expect(native.poisoned?.code).toBe('model-capability-unavailable');
     const budget = tube();
-    budget.markSeam(frontLine());
+    budget.attributes(frontLine(), { seam: true });
     budget.uv.unwrap({ budget: 1000 });
     expect(budget.poisoned?.code).toBe('model-work-budget');
     // The direct solve needs no iterations, so an iteration cap only binds the CGLS
     // fallback (an envelope beyond the limit or a singular normal matrix).
     const cap = tube();
-    cap.markSeam(frontLine());
+    cap.attributes(frontLine(), { seam: true });
     const capped = cap.uv.unwrap({ maxIterations: 2 });
     expect(capped.status).toBe('ok');
     expect(jobInfo(capped).metrics.iterations).toBe(0);
@@ -218,7 +222,7 @@ describe('uv.unwrap', () => {
   it('is deterministic: same source, same bytes and cache key', () => {
     const build = () => {
       const m = tube();
-      m.markSeam(frontLine());
+      m.attributes(frontLine(), { seam: true });
       const r = m.uv.unwrap();
       m.uv.pack({ resolution: 512, padding: 4 });
       return {
@@ -237,7 +241,7 @@ describe('uv.pack', () => {
   function cubeIslands(): Model {
     const m = model();
     m.box({ size: [1, 2, 0.5] });
-    m.markSharp(sel.edges.dihedral('>', 30));
+    m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     m.uv.unwrap({ seams: 'sharp' });
     return m;
   }

@@ -15,6 +15,7 @@ import {
 } from '@forgeax/engine-render';
 import { TransparentSort } from '@forgeax/engine-render/authoring';
 import { setReplicaMaterialSlotResolver } from '@forgeax/engine-render-kernel';
+import { type DebugLineLayers, DebugLines, debugLines } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { getReceivedAssetTableForOwner } from './received-asset-table';
 import { applyReceivedActiveCamera } from './received-assets';
@@ -143,5 +144,12 @@ export function applyReceivedScene(
   applyReceivedActiveCamera(world, packet.metadata.activeCamera, (source) =>
     replica.entity(source),
   );
+  if (packet.debugLines !== undefined) {
+    if (packet.debugLines.length > 0) {
+      debugLines(world).replace('__published__', packet.debugLines, packet.debugLines.length);
+    } else if (world.hasResource(DebugLines)) {
+      world.getResource<DebugLineLayers>(DebugLines).clear('__published__');
+    }
+  }
   return ok(undefined);
 }

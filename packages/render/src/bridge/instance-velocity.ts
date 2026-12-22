@@ -1,0 +1,180 @@
+import {
+  type BufferId,
+  kernelMat4Multiply,
+  type SceneVelocityDrawItem,
+  type SkinVelBufferApi,
+} from '@forgeax/engine-render-kernel';
+
+const IDENTITY = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+const VERTEX_COPY_DST = 0x20 | 0x08;
+
+interface MemberPose {
+  readonly currModel: Float32Array;
+  readonly prevModel: Float32Array;
+  moved: boolean;
+}
+
+interface Stream {
+  poses?: MemberPose[];
+  readonly mesh: SceneVelocityDrawItem['meshId'];
+  readonly pairs: Float32Array;
+  buffer?: BufferId;
+  owner: SkinVelBufferApi | undefined;
+  readonly bytes: Uint8Array;
+  // Which half of each pair holds the last submitted transform.
+  historyOffset: 0 | 16 | undefined;
+  prepared: boolean;
+}
+
+/** Slot 1 consumes pairs of current and previous matrices in source ordinal order.
+ * Spatial buckets may change with motion and are not temporal identities. */
+export class InstanceVelocity {
+  private readonly streams = new Map<number, Stream>();
+  private readonly local = new Float32Array(16);
+  private readonly world = new Float32Array(16);
+
+  remove(entity: number): void {
+    const state = this.streams.get(entity);
+    if (state?.buffer !== undefined) state.owner?.destroyBuffer(state.buffer);
+    this.streams.delete(entity);
+  }
+
+  clear(): void {
+    for (const entity of this.streams.keys()) this.remove(entity);
+  }
+
+  finish(submitted: boolean): void {
+    for (const [entity, state] of this.streams) {
+      if (!state.prepared) {
+        this.remove(entity);
+        continue;
+      }
+      if (submitted) state.historyOffset = 0;
+      state.prepared = false;
+    }
+  }
+
+  private acquireStream(
+    entity: number,
+    mesh: Stream['mesh'],
+    count: number,
+    assets: SkinVelBufferApi | undefined,
+  ): Stream {
+    let state = this.streams.get(entity);
+    if (
+      state &&
+      (state.mesh !== mesh || state.pairs.length !== count * 32 || state.owner !== assets)
+    ) {
+      this.remove(entity);
+      state = undefined;
+    }
+    if (!state) {
+      const pairs = new Float32Array(count * 32);
+      state = {
+        mesh,
+        pairs,
+        bytes: new Uint8Array(pairs.buffer),
+        owner: assets,
+        historyOffset: undefined,
+        prepared: false,
+      };
+      this.streams.set(entity, state);
+    }
+    return state;
+  }
+
+  /** Cluster selection uses the published scene row, including its world-space rounding.
+   * Reuse the history storage without allocating or uploading a second instance stream. */
+  prepareRetained(
+    entity: number,
+    base: SceneVelocityDrawItem,
+    count: number,
+    readWorld: (ordinal: number) => { world: Float32Array; offset: number } | undefined,
+  ): readonly MemberPose[] {
+    const state = this.acquireStream(entity, base.meshId, count, undefined);
+    const { pairs, historyOffset } = state;
+    state.poses ??= Array.from({ length: count }, (_, i) => ({
+      currModel: pairs.subarray(i * 32, i * 32 + 16),
+      prevModel: pairs.subarray(i * 32 + 16, i * 32 + 32),
+      moved: false,
+    }));
+    const poses = state.poses;
+    for (let i = 0; i < count; i++) {
+      const row = readWorld(i);
+      const pose = poses[i];
+      if (!row || !pose) continue;
+      pose.moved = false;
+      for (let j = 0; j < 16; j++) {
+        const curr = row.world[row.offset + j] as number;
+        const prev =
+          historyOffset === undefined ? curr : (pairs[i * 32 + historyOffset + j] as number);
+        pose.moved ||= curr !== prev;
+        pose.currModel[j] = curr;
+        pose.prevModel[j] = prev;
+      }
+    }
+    if (historyOffset !== undefined) state.historyOffset = 16;
+    state.prepared = true;
+    return poses;
+  }
+
+  prepare(
+    entity: number,
+    base: SceneVelocityDrawItem,
+    transforms: ArrayLike<number>,
+    assets: SkinVelBufferApi | undefined,
+  ): readonly SceneVelocityDrawItem[] {
+    const count = Math.floor(transforms.length / 16);
+    if (!count) return [];
+    const state = this.acquireStream(entity, base.meshId, count, assets);
+    const { pairs, bytes, historyOffset } = state;
+    let changed = false;
+    let moved = false;
+    for (let i = 0; i < count; i++) {
+      const offset = i * 32;
+      for (let j = 0; j < 16; j++) this.local[j] = transforms[i * 16 + j] as number;
+      kernelMat4Multiply(base.currModel, this.local, this.world);
+      for (let j = 0; j < 16; j++) {
+        const curr = this.world[j] as number;
+        const prev =
+          historyOffset === undefined ? curr : (pairs[offset + historyOffset + j] as number);
+        changed ||= curr !== pairs[offset + j] || prev !== pairs[offset + 16 + j];
+        moved ||= curr !== prev;
+        pairs[offset + j] = curr;
+        pairs[offset + 16 + j] = prev;
+      }
+    }
+    if (historyOffset !== undefined) state.historyOffset = 16;
+    state.prepared = true;
+    const item = { ...base, writeVelocity: base.writeVelocity || moved };
+    if (assets) {
+      if (state.buffer === undefined) {
+        const created = assets.createBuffer(
+          { label: 'velocity.instances', usage: VERTEX_COPY_DST, size: bytes.byteLength },
+          bytes,
+        );
+        if (created.ok) state.buffer = created.value;
+      } else if (changed && !assets.writeBuffer(state.buffer, 0, bytes).ok) {
+        assets.destroyBuffer(state.buffer);
+        delete state.buffer;
+      }
+      if (state.buffer !== undefined) {
+        return [
+          {
+            ...item,
+            currModel: IDENTITY,
+            prevModel: IDENTITY,
+            instanceBuf: state.buffer,
+            instanceCount: count,
+          },
+        ];
+      }
+    }
+    // A backend without the instance stream must still draw every member.
+    return Array.from({ length: count }, (_, i) => ({
+      ...item,
+      currModel: pairs.subarray(i * 32, i * 32 + 16),
+      prevModel: pairs.subarray(i * 32 + 16, i * 32 + 32),
+    }));
+  }
+}

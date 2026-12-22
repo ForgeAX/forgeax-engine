@@ -17,7 +17,7 @@ import {
   modelingFailure,
 } from './errors';
 import { buildLayout, layoutPatches } from './layout';
-import { type CornerChannelName, NONE } from './mesh';
+
 import { kernelErrorToModelingError, type RustEditMeshStore } from './mesh-store-rust';
 import type { DeclaredSeam } from './model-op-types';
 import type { DeclaredLayout } from './model-validation';
@@ -314,43 +314,6 @@ export function splitAlong(
   return res;
 }
 
-const ALIVE = 0x80000000;
-
-/** Copy `uv1` of newly created surface faces to `channel` directly on a `RustEditMeshStore`. */
-export function moveDomainToCarrierOnRustStore(
-  store: RustEditMeshStore,
-  beforeFaces: ReadonlySet<number>,
-  channel: CornerChannelName,
-  diagnostics: OpDiagnostic[],
-): void {
-  const v = store.views();
-  const uv1 = store.channelViews('uv1');
-  const copies: [number, number, number][] = [];
-  let moved = 0;
-  for (let f = 0; f < v.faceHighWater; f++) {
-    if (((v.fGen[f] ?? 0) & ALIVE) === 0 || beforeFaces.has(f)) continue;
-    moved++;
-    if (uv1 === undefined) continue;
-    const start = v.fHalf[f] ?? NONE;
-    if (start === NONE) continue;
-    let h = start;
-    do {
-      if ((uv1.set[h] ?? 0) !== 0) {
-        copies.push([h, uv1.values[h * 2] ?? 0, uv1.values[h * 2 + 1] ?? 0]);
-      }
-      h = v.hNext[h] ?? NONE;
-    } while (h !== start && h !== NONE);
-  }
-  for (const [h, u, w] of copies) store.setCorner(channel, h, [u, w]);
-  if (moved > 0) {
-    diagnostics.push({
-      severity: 'warn',
-      message: `m.surface wrote the patch domain of ${moved} face(s) to ${channel}; their uv1 is a placeholder until uv.lightmap runs again`,
-      detail: { code: 'domain-carrier', carrier: channel, faces: moved },
-    });
-  }
-}
-
 export type ModelSurfaceOptions = Omit<SurfaceOptions, 'patches'> & {
   readonly patches?: readonly SurfacePatch[];
   readonly layout?: string;
@@ -458,15 +421,6 @@ function resolveDeclaredEdges(
   });
 }
 
-function liveFaceSetOfStore(store: RustEditMeshStore): Set<number> {
-  const v = store.views();
-  const out = new Set<number>();
-  for (let f = 0; f < v.faceHighWater; f++) {
-    if (((v.fGen[f] ?? 0) & ALIVE) !== 0) out.add(f);
-  }
-  return out;
-}
-
 function recordBuiltSurfaces(
   patches: readonly SurfacePatch[],
   names: readonly string[],
@@ -503,7 +457,6 @@ export function runSurfaceOnRustStore(
   host: {
     readonly layouts: readonly DeclaredLayout[];
     readonly surfaces: readonly NamedSurface[];
-    readonly domainChannel: CornerChannelName;
     readonly tolerance: number;
     readonly compute: ComputeOptions;
     readonly recordSurface: (
@@ -540,7 +493,6 @@ export function runSurfaceOnRustStore(
   const declared = resolveDeclaredEdges(layout, patches);
   const trimLoops: Point2[][][] = [];
   const seams: { owner: number; seam: SurfaceSeam }[] = [];
-  const before = host.domainChannel !== 'uv1' ? liveFaceSetOfStore(store) : undefined;
   const appended = appendSurfaceOnRustStore(
     store,
     { ...options, patches, blends },
@@ -551,9 +503,6 @@ export function runSurfaceOnRustStore(
     { names, declared, trimLoops, seams },
   );
   if (!appended.ok) return appended;
-  if (before !== undefined) {
-    moveDomainToCarrierOnRustStore(store, before, host.domainChannel, diagnostics);
-  }
   recordBuiltSurfaces(patches, names, trimLoops, seams, options, host.recordSurface);
   return appended;
 }

@@ -25,7 +25,7 @@ describe('validate({ bake }): V1 sharp-not-seam', () => {
 
   it('falsifier: a hard edge line without a UV seam is reported edge by edge', () => {
     const m = plane();
-    m.markSharp(middleLine);
+    m.attributes(middleLine, { sharp: true });
     const [issue, ...rest] = bakeIssues(m.validate({ bake: true }).issues);
     expect(rest).toEqual([]);
     expect(issue).toMatchObject({
@@ -39,7 +39,7 @@ describe('validate({ bake }): V1 sharp-not-seam', () => {
 
   it('cutting the seam along the hard edge (uv.auto respects sharp edges) clears it', () => {
     const m = plane();
-    m.markSharp(middleLine);
+    m.attributes(middleLine, { sharp: true });
     expect(m.uv.auto({ resolution: 64, padding: 2 }).status).toBe('ok');
     expect(bakeIssues(m.validate({ bake: true }).issues)).toEqual([]);
   });
@@ -53,7 +53,7 @@ describe('validate({ bake }): V1 sharp-not-seam', () => {
       check: 'sharp-not-seam',
       count: 24,
     });
-    m.markSharp(middleLine);
+    m.attributes(middleLine, { sharp: true });
     expect(bakeIssues(m.validate().issues)).toEqual([]);
     expect(bakeIssues(m.validate({ bake: { checks: [] } }).issues)).toEqual([]);
   });

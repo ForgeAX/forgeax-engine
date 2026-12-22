@@ -6,9 +6,7 @@
   "license": "Apache-2.0",
   "sideEffects": [
     "./wasm-node.mjs",
-    "./wasm-poly-node.mjs",
-    "./dist/wasm.mjs",
-    "./dist/wasm-poly.mjs"
+    "./wasm-poly-node.mjs"
   ],
   "description": "Engine-agnostic procedural geometry and modeling kernel (Rust/WASM + switchable TS).",
   "exports": {
@@ -34,19 +32,20 @@
       "node": "./wasm-poly-node.mjs",
       "import": "./dist/wasm-poly.mjs"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./wasm/auto": {
+      "types": "./dist/wasm-auto.d.ts",
+      "node": "./wasm-node.mjs",
+      "import": "./dist/wasm-auto.mjs"
+    }
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "!dist/**/*.map",
     "wasm-node.mjs",
     "wasm-poly-node.mjs",
-    "pkg/modeling_kernel.wasm",
-    "pkg/modeling_kernel.wasm.gz",
-    "pkg/modeling_kernel_poly.wasm",
-    "pkg/modeling_kernel_poly.wasm.gz",
-    "pkg/provenance.json",
     "scripts",
     "rust/Cargo.toml",
     "rust/Cargo.lock",

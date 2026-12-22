@@ -38,7 +38,7 @@ struct VolumeParams {
   extinction : vec4<f32>,
   albedo : vec4<f32>,
   emission : vec4<f32>,
-  light_direction : vec4<f32>,
+  light_direction : vec3<f32>, global_view_depth : f32,
   light_color : vec4<f32>,
   optics : vec4<f32>,
   simulation : vec4<f32>,
@@ -46,6 +46,10 @@ struct VolumeParams {
 
 const DIRECT_LIGHT_METADATA_SENTINEL : u32 = 0xffffffffu;
 const DIRECT_LIGHT_TILE_MASK : u32 = 0x3fffffffu;
+// Near-weighted froxel Z distribution (UE 5.9 FroxelGrid.ush spirit): concentrates
+// depth slices closer to the camera so near/mid architectural sunbeams do not alias
+// or cut off prematurely while keeping the exact [ray_near, ray_limit] interval.
+const VOLUME_SLICE_EXPONENT : f32 = 1.5;
 
 struct ClusterUniform {
   grid : vec4<u32>,
@@ -76,6 +80,13 @@ fn reconstruct_world(uv : vec2<f32>, depth : f32) -> vec3<f32> {
   let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
   let world = view.inverseViewProj * ndc;
   return world.xyz / max(abs(world.w), 1e-30);
+}
+
+// A global froxel slice is a view-Z plane. Local media retain their AABB and radial limit.
+fn height_fog_ray_end(direction: vec3<f32>, depth: f32) -> f32 {
+  let span = max(depth - view.temporalProjection.x, 0.0);
+  if view.temporalProjection.z > 0.5 { return span; }
+  return span / (view.worldViewProj * vec4<f32>(direction, 0.0)).w;
 }
 
 fn ray_box_interval(
@@ -129,14 +140,7 @@ fn sample_shadow_2d_array_pcf(
 }
 #endif
 
-fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
-  if (view.cascadeCount < 1.0) { return 1.0; }
-  let count = u32(max(view.cascadeCount, 1.0));
-  if (view_depth > view.splitPlanes[count - 1u].x) { return 1.0; }
-  var layer = count - 1u;
-  for (var index = 0u; index < count - 1u; index = index + 1u) {
-    if (view_depth < view.splitPlanes[index].x) { layer = index; break; }
-  }
+fn volume_sample_cascade_layer(world_position : vec3<f32>, layer : u32) -> vec2<f32> {
   var light_matrix = view.lightViewProj_D;
   switch (layer) {
     case 0u: { light_matrix = view.lightViewProj_A; }
@@ -147,9 +151,11 @@ fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
   let clip = light_matrix * vec4<f32>(world_position, 1.0);
   let projected = clip.xyz / max(abs(clip.w), 1e-5);
   let tile_uv = vec2<f32>(projected.x * 0.5 + 0.5, -projected.y * 0.5 + 0.5);
-  if (!(tile_uv.x >= 0.0 && tile_uv.x <= 1.0 && tile_uv.y >= 0.0 && tile_uv.y <= 1.0 && projected.z >= 0.0 && projected.z <= 1.0)) { return 1.0; }
+  if (!(tile_uv.x >= 0.0 && tile_uv.x <= 1.0 && tile_uv.y >= 0.0 && tile_uv.y <= 1.0 && projected.z >= 0.0 && projected.z <= 1.0)) {
+    return vec2<f32>(1.0, 0.0);
+  }
 #ifdef VOLUME_KERNEL_PIPELINE
-  if (shadow_params.counts.x < 0.5 || layer >= textureNumLayers(shadowMap)) { return 1.0; }
+  if (shadow_params.counts.x < 0.5 || layer >= textureNumLayers(shadowMap)) { return vec2<f32>(1.0, 1.0); }
   let filter_profile = clamp(u32(round(view.directionalShadowFilter.x)), 1u, 6u);
   let half_width = select(
     select(select(1i, 2i, filter_profile == 3u), 0i, filter_profile == 1u),
@@ -158,31 +164,60 @@ fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
   );
   // Reverse-Z comparison (CompareFunction::Greater): add positive depthBias.
   let ref_depth = projected.z + view.depthBias;
-  return sample_shadow_2d_array_pcf(
+  let lit = sample_shadow_2d_array_pcf(
     shadowMap, shadowSampler, tile_uv, i32(layer), ref_depth, half_width,
   );
+  return vec2<f32>(lit, 1.0);
 #else
   let shadow_size = vec2<f32>(textureDimensions(shadowMap, 0));
   let filter_profile = clamp(u32(round(view.directionalShadowFilter.x)), 1u, 6u);
   if (filter_profile == 6u) {
-    return sample_shadow_2d_vogel(shadowMap, shadowSampler, tile_uv, i32(layer),
+    let lit = sample_shadow_2d_vogel(shadowMap, shadowSampler, tile_uv, i32(layer),
       1.0 / shadow_size, projected.z + view.depthBias, vec2<f32>(0.0), tile_uv * shadow_size, vec2<f32>(1.0));
+    return vec2<f32>(lit, 1.0);
   }
-  // Volumetric injection currently owns a depth-only PCF receiver. Directional
-  // PCSS profiles remain an explicit capability fallback here: the surface
-  // directional owner performs blocker search, while volume keeps the same
-  // accepted filter carrier and uses the stable PCF3 receiver instead of
-  // misreading profiles 4/5 as a kernel width.
+  // Froxel injection consumes the accepted filter carrier and uses the stable PCF3 receiver instead of PCSS.
   let volume_kernel = select(
     select(select(3.0, 5.0, filter_profile == 3u), 1.0, filter_profile == 1u),
     3.0,
     filter_profile >= 4u,
   );
-  return sample_shadow_2d_kernel(
+  let lit = sample_shadow_2d_kernel(
     shadowMap, shadowSampler, tile_uv, i32(layer), 1.0 / shadow_size, projected.z,
     0.0, view.depthBias, 1.0, volume_kernel,
   );
+  return vec2<f32>(lit, 1.0);
 #endif
+}
+
+fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
+  if (view.cascadeCount < 1.0) { return 1.0; }
+  let count = u32(max(view.cascadeCount, 1.0));
+  if (view_depth > view.splitPlanes[count - 1u].x) { return 1.0; }
+  var layer = count - 1u;
+  for (var index = 0u; index < count - 1u; index = index + 1u) {
+    if (view_depth < view.splitPlanes[index].x) { layer = index; break; }
+  }
+  let primary = volume_sample_cascade_layer(world_position, layer);
+  if (primary.y < 0.5) {
+    if (layer + 1u < count) {
+      let fallback = volume_sample_cascade_layer(world_position, layer + 1u);
+      return select(1.0, fallback.x, fallback.y > 0.5);
+    }
+    return 1.0;
+  }
+  if (view.cascadeBlend > 0.0 && layer + 1u < count) {
+    let split = view.splitPlanes[layer].x;
+    let width = split * view.cascadeBlend;
+    if (width > 0.0 && view_depth > split - width) {
+      let next = volume_sample_cascade_layer(world_position, layer + 1u);
+      if (next.y > 0.5) {
+        let blend = smoothstep(0.0, 1.0, 1.0 - (split - view_depth) / width);
+        return mix(primary.x, next.x, blend);
+      }
+    }
+  }
+  return primary.x;
 }
 
 fn shadowAtlasTile(light : DirectLightSlot) -> i32 {
@@ -251,9 +286,16 @@ fn spot_shadow_visibility_at(world_position : vec3<f32>) -> f32 {
 fn shadow_visibility_at(world_position : vec3<f32>) -> f32 {
   let in_bounds = all(world_position >= volume_params.bounds_min.xyz) &&
     all(world_position <= volume_params.bounds_max.xyz);
-  if (!in_bounds) { return 0.0; }
+  if (!in_bounds && volume_params.global_view_depth == 0.0) { return 0.0; }
+#ifdef VOLUME_VIRTUAL_SHADOW
+  // Only the scene header carries owner_count. The member lane is a
+  // directional-shadow opt-in, independent of spot and point lights.
+  if (volume_params.bounds_min.w < 0.5) { return 1.0; }
+  return vsmVolumeVisibility(world_position);
+#else
   let view_depth = camera_view_depth(world_position);
   return volume_cascade(world_position, view_depth);
+#endif
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -278,8 +320,12 @@ fn volume_inject(@builtin(global_invocation_id) id : vec3<u32>) {
     volume_params.bounds_min.xyz,
     volume_params.bounds_max.xyz,
   );
-  let ray_near = interval.x;
-  let ray_limit = max(ray_near, min(interval.y, volume_params.optics.x));
+  var ray_near = interval.x;
+  var ray_limit = max(ray_near, min(interval.y, volume_params.optics.x));
+  if volume_params.global_view_depth > 0.0 {
+    ray_near = 0.0;
+    ray_limit = height_fog_ray_end(ray_direction, volume_params.global_view_depth);
+  }
   let mode = u32(round(volume_params.optics.z));
   let uses_spot_shadow = mode == 2u || mode == 3u;
   // Directional misses already contribute zero. Clear retained texels before
@@ -294,8 +340,9 @@ fn volume_inject(@builtin(global_invocation_id) id : vec3<u32>) {
   for (var channel = 0u; channel < 4u; channel = channel + 1u) {
     let logical_slice = (id.z % owner_layers) * 4u + channel;
     if (logical_slice >= logical_depth) { continue; }
-    let slice = clamp((f32(logical_slice) + 0.5) / f32(logical_depth), 0.0, 1.0);
-    let slice_world = ray_origin + ray_direction * mix(ray_near, ray_limit, slice);
+    let slice = saturate((f32(logical_slice) + 0.5) / f32(logical_depth));
+    let slice_t = pow(slice, VOLUME_SLICE_EXPONENT);
+    let slice_world = ray_origin + ray_direction * mix(ray_near, ray_limit, slice_t);
     // A paired Point+Spot volume owns two radiance terms. The spot shadow is
     // stored for the spot term; the integrate stage applies it only to that
     // term so PointLight radiance remains visible outside the spot cone.

@@ -24,6 +24,8 @@ const SEC_FACE_ROLE = 25;
 const SEC_FACE_FLAGS = 26;
 const SEC_FACE_TAGS = 27;
 const SEC_EDGE_FLAGS = 28;
+const SEC_VERTEX_DOMAIN = 29;
+const SEC_CORNER_DOMAIN = 30;
 
 export interface RustFxemNames {
   readonly tags: readonly string[];
@@ -31,6 +33,7 @@ export interface RustFxemNames {
   readonly roles: readonly string[];
   readonly materials: readonly string[];
   readonly tagWords: number;
+  readonly patchCount?: number;
 }
 
 export interface RustStructuredErrorPayload {
@@ -71,6 +74,8 @@ export interface RustExportPacket {
   readonly fFlags: Uint8Array;
   readonly fTags: Uint32Array;
   readonly eFlags: Uint8Array;
+  readonly vertexDomain?: Float32Array;
+  cornerDomain?: Float32Array;
 }
 
 export type RustMeshExportOutcome =
@@ -212,6 +217,8 @@ interface MutableExportPacket {
   fFlags: Uint8Array;
   fTags: Uint32Array;
   eFlags: Uint8Array;
+  vertexDomain?: Float32Array;
+  cornerDomain?: Float32Array;
 }
 
 type SectionReader = (
@@ -291,6 +298,12 @@ const SECTION_READERS: Readonly<Record<number, SectionReader>> = {
   },
   [SEC_EDGE_FLAGS]: (out, raw, off, len) => {
     out.eFlags = raw.slice(off, off + len);
+  },
+  [SEC_VERTEX_DOMAIN]: (out, raw, off, _l, n) => {
+    out.vertexDomain = sliceF32(raw, off, n);
+  },
+  [SEC_CORNER_DOMAIN]: (out, raw, off, _l, n) => {
+    out.cornerDomain = sliceF32(raw, off, n);
   },
 };
 

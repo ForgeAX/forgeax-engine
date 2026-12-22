@@ -74,6 +74,22 @@ function createMockNativeAstcKernel(): RK.RenderKernelExecutionTarget {
   } as unknown as RK.RenderKernelExecutionTarget;
 }
 
+// These tests supply their own scene renderer and bridge. A failed real boot
+// disposes the facade, so a rejected initialization cannot serve as a fixture.
+function createRendererForMockScene(): WebGPURenderer {
+  const boot = vi
+    .spyOn(ThinRendererFacade.prototype as unknown as { bootHost(): Promise<void> }, 'bootHost')
+    .mockResolvedValueOnce(undefined);
+  try {
+    return new WebGPURenderer({
+      alpha: false,
+      forgeax: { kernel: createMockNativeAstcKernel(), headless: true },
+    });
+  } finally {
+    boot.mockRestore();
+  }
+}
+
 describe('Mobile hardware regression coverage (unit)', () => {
   it('Bug 1 & Bug 3A: exposes native ASTC/ETC2 features synchronously before init() and honors respectForceWebGL', () => {
     const mockKernel = createMockNativeAstcKernel();
@@ -2575,18 +2591,14 @@ describe('Mobile hardware regression coverage (unit)', () => {
       ensureSampler: vi.fn(() => RK.ok(1 as RK.SamplerId)),
       getSamplerId: () => 1 as RK.SamplerId,
       removeTexture: vi.fn(),
-      trimPoolTextures: vi.fn(),
+      trimPoolTextures: vi.fn(() => RK.ok(0)),
       dispose: vi.fn(),
     } as unknown as RK.KernelStandardSceneRenderer;
 
-    const renderer = new WebGPURenderer({
-      alpha: false,
-      forgeax: { kernel: createMockNativeAstcKernel(), headless: true },
-    });
+    const renderer = createRendererForMockScene();
     const facade = renderer.facade as ThinRendererFacade;
-    await facade.initP.catch(() => undefined);
+    await facade.initP;
     Object.assign(facade, {
-      initP: Promise.resolve(),
       assets: new ThinThreeAssetBridge(mockTarget),
     });
     (facade as unknown as { st: { sr: unknown } }).st.sr = mockTarget;
@@ -2625,7 +2637,7 @@ describe('Mobile hardware regression coverage (unit)', () => {
       removeMesh: vi.fn(),
       removeMaterial: vi.fn(),
       removeTexture: vi.fn(),
-      trimPoolTextures: vi.fn(),
+      trimPoolTextures: vi.fn(() => RK.ok(0)),
       dispose: vi.fn(),
     } as unknown as RK.KernelStandardSceneRenderer;
 
@@ -2742,14 +2754,10 @@ describe('Mobile hardware regression coverage (unit)', () => {
     expect(registerCustomShader).toHaveBeenCalledTimes(0);
 
     // Also verify ThinRendererFacade.compileScene wires prestageGpuAssets + preserveOpaqueAlpha + targetScene.environmentIntensity
-    const renderer = new WebGPURenderer({
-      alpha: false,
-      forgeax: { kernel: createMockNativeAstcKernel(), headless: true },
-    });
+    const renderer = createRendererForMockScene();
     const facade = renderer.facade as ThinRendererFacade;
-    await facade.initP.catch(() => undefined);
+    await facade.initP;
     Object.assign(facade, {
-      initP: Promise.resolve(),
       assets: bridge,
       sceneSync: sink,
     });
@@ -2903,7 +2911,7 @@ describe('Mobile hardware regression coverage (unit)', () => {
       removeMesh: vi.fn(),
       removeMaterial: vi.fn(),
       removeTexture: vi.fn(),
-      trimPoolTextures: vi.fn(),
+      trimPoolTextures: vi.fn(() => RK.ok(0)),
       dispose: vi.fn(),
     } as unknown as RK.KernelStandardSceneRenderer;
 
@@ -2981,8 +2989,8 @@ describe('Mobile hardware regression coverage (unit)', () => {
       removeMesh: vi.fn(),
       removeMaterial: vi.fn(),
       removeTexture: vi.fn(),
-      trimPoolTextures: vi.fn(),
-      flush: vi.fn(),
+      trimPoolTextures: vi.fn(() => RK.ok(0)),
+      flush: vi.fn(() => RK.ok(undefined)),
       dispose: vi.fn(),
     } as unknown as RK.KernelStandardSceneRenderer;
 
@@ -3135,8 +3143,8 @@ describe('Mobile hardware regression coverage (unit)', () => {
         removeMesh: vi.fn(),
         removeMaterial: vi.fn(),
         removeTexture: vi.fn(),
-        trimPoolTextures: vi.fn(),
-        flush: vi.fn(),
+        trimPoolTextures: vi.fn(() => RK.ok(0)),
+        flush: vi.fn(() => RK.ok(undefined)),
         dispose: vi.fn(),
       } as unknown as RK.KernelStandardSceneRenderer;
 
@@ -3162,19 +3170,15 @@ describe('Mobile hardware regression coverage (unit)', () => {
         ensureMaterial,
       } as never);
 
-      const renderer = new WebGPURenderer({
-        alpha: false,
-        forgeax: { kernel: createMockNativeAstcKernel(), headless: true },
-      });
+      const renderer = createRendererForMockScene();
       const facade = renderer.facade as ThinRendererFacade;
-      await facade.initP.catch(() => undefined);
+      await facade.initP;
       const bridge = new ThinThreeAssetBridge(mockTarget, {
         tslBuilder: facade.tsl,
         resolvePreserveOpaqueAlpha: () => true,
       });
       const sink = new ThinThreeSceneSync(mockSource, bridge);
       Object.assign(facade, {
-        initP: Promise.resolve(),
         assets: bridge,
         sceneSync: sink,
       });
@@ -3267,8 +3271,8 @@ describe('Mobile hardware regression coverage (unit)', () => {
       removeMesh: vi.fn(),
       removeMaterial: vi.fn(),
       removeTexture: vi.fn(),
-      trimPoolTextures: vi.fn(),
-      flush: vi.fn(),
+      trimPoolTextures: vi.fn(() => RK.ok(0)),
+      flush: vi.fn(() => RK.ok(undefined)),
       dispose: vi.fn(),
     } as unknown as RK.KernelStandardSceneRenderer;
 
@@ -3331,14 +3335,10 @@ describe('Mobile hardware regression coverage (unit)', () => {
     const subUpdateWorldSpy = vi.spyOn(subGroup, 'updateWorldMatrix');
     const subUpdateMatrixSpy = vi.spyOn(subGroup, 'updateMatrixWorld');
 
-    const renderer = new WebGPURenderer({
-      alpha: false,
-      forgeax: { kernel: createMockNativeAstcKernel(), headless: true },
-    });
+    const renderer = createRendererForMockScene();
     const facade = renderer.facade as ThinRendererFacade;
-    await facade.initP.catch(() => undefined);
+    await facade.initP;
     Object.assign(facade, {
-      initP: Promise.resolve(),
       assets: bridge,
       sceneSync: sink,
     });
@@ -3523,8 +3523,8 @@ describe('Mobile hardware regression coverage (unit)', () => {
         removeMesh: vi.fn(),
         removeMaterial: vi.fn(),
         removeTexture: vi.fn(),
-        trimPoolTextures: vi.fn(),
-        flush: vi.fn(),
+        trimPoolTextures: vi.fn(() => RK.ok(0)),
+        flush: vi.fn(() => RK.ok(undefined)),
         dispose: vi.fn(),
       } as unknown as RK.KernelStandardSceneRenderer;
 
@@ -3555,19 +3555,15 @@ describe('Mobile hardware regression coverage (unit)', () => {
         destroyTexture: vi.fn(),
       };
 
-      const renderer = new WebGPURenderer({
-        alpha: false,
-        forgeax: { kernel: createMockNativeAstcKernel(), headless: true },
-      });
+      const renderer = createRendererForMockScene();
       const facade = renderer.facade as ThinRendererFacade;
-      await facade.initP.catch(() => undefined);
+      await facade.initP;
       const bridge = new ThinThreeAssetBridge(mockTarget, {
         tslBuilder: facade.tsl,
         resolvePreserveOpaqueAlpha: () => false,
       });
       const sink = new ThinThreeSceneSync(mockSource, bridge);
       Object.assign(facade, {
-        initP: Promise.resolve(),
         assets: bridge,
         sceneSync: sink,
       });

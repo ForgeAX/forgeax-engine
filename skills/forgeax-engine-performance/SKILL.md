@@ -10,6 +10,8 @@ description: >-
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
+For generated programs, use [shader optimization](../forgeax-engine-shader-optimization/SKILL.md) to trace uniform writers, specialize stable inputs and verify selected draws.
+
 Identify the expensive owner, remove redundant work at its actual change
 frequency, and verify the requested workload. Follow the checkout's
 [delivery and rendering gates](../../AGENTS.md).
@@ -346,7 +348,7 @@ retain public independent iterators, nested-read isolation and failure closure.
    and native payload identity, scene, backend, Workers,
    quality and actions. Preserve original failures. A content/profile/ABI change
    needs a fresh baseline. Unexplained rendering follows
-   [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md).
+   [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md).
 2. Attribute the actual expensive population before editing. Separate ordinary
    completion throughput, intrusive profiling and private diagnostic controls.
    Name removable work and a counterexample that could falsify the change.
@@ -488,7 +490,7 @@ the same workload, backend, quality and library configuration across runs.
 | Question | Read from the owner |
 | --- | --- |
 | Which built-in source-template options were actually selected? | Explicitly select `shaderTemplates` on the actual Renderer. It returns cached selections, requests, hits, cumulative compiler milliseconds and the `identifier` / `definesKey` list. Count legal combinations separately with the [publication roster test](../../packages/vite-plugin-shader/src/__tests__/variant-row-counts.unit.test.ts). |
-| What did a submitted draw actually bind? | Open a real frame with [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md#game-cli-entry). Use `rhi summary --passes` to locate the pass and `rhi inspect --work-index` for pipeline and bindings. |
+| What did a submitted draw actually bind? | Open a real frame with [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md). Use `rhi summary --passes` to locate the pass and `rhi inspect --work-index` for pipeline and bindings. |
 
 For atmosphere, request `environment` with `rasterPassRequests`.
 `environment.transport` reports the installed View's solar mode, AP quality,
@@ -629,7 +631,7 @@ or publication-credit noise.
 
 1. **Capture** a representative steady-state frame of the frozen scene with a
    recorder-enabled host (`dev start --rhi-capture true`, then `rhi capture`;
-   see [RHI Debug capture](../forgeax-engine-rhi-debug/SKILL.md#game-cli-entry)).
+   see [RHI Debug capture](../../packages/rhi-debug/features/rhi-frame-debug.md)).
    Skip warm-up frames and record the build identity with the tape; tapes stay
    outside source.
 2. **Rank** passes: `forgeax rhi timing T.rhitape` prints whole-frame
@@ -1389,8 +1391,8 @@ the generated PNGs after inspecting the images and real interactions.
 | Heap attribution, scratch, ECS, outputs and ownership counterexamples | [Numeric allocation ownership](#numeric-allocation-ownership) and [ECS memory contract](../../packages/ecs/README.md#numeric-memory-services) |
 | Static contracts, uniform-derived math and cold resource ownership | [Specialize shader code at compile time](#specialize-shader-code-at-compile-time) and [Audit shader and pipeline work](#audit-shader-and-pipeline-work) |
 | Coverage, filtering and retained shadow correctness | [Audit shader and pipeline work](#audit-shader-and-pipeline-work) and [Render contract](../../packages/render/README.md) |
-| Native phases, contact complexity and replay | [Physics skill](../forgeax-engine-physics/SKILL.md) and [Preserve scheduling, physics and delayed work](#preserve-scheduling-physics-and-delayed-work) |
-| GPU capture, pass timing and replay attribution | [Optimize GPU frames from a capture](#optimize-gpu-frames-from-a-capture) and [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
+| Native phases, contact complexity and replay | [Physics skill](../../packages/physics/features/physics-rapier.md) and [Preserve scheduling, physics and delayed work](#preserve-scheduling-physics-and-delayed-work) |
+| GPU capture, pass timing and replay attribution | [Optimize GPU frames from a capture](#optimize-gpu-frames-from-a-capture) and [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
 | Capture adapters and analytical tools | Local scripts table below (`node <skill>/scripts/<tool> --help`) |
 
 Analysis and rendering entrypoints read local artifacts using Node built-ins;

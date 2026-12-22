@@ -11,7 +11,6 @@ import {
 } from '@forgeax/modeling-kernel/poly';
 import { maxOf, minOf } from './arrays';
 import { type PartList, partList, validParts } from './compute/uv-ts';
-import type { ResolvedDrawing } from './drawing';
 import {
   degenerateGeometry,
   invalidArgument,
@@ -44,15 +43,7 @@ import {
   type WatertightReport,
 } from './model-validation';
 import type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibility';
-import {
-  MAX_VIEWS,
-  measureShutLinesOnRustMesh,
-  type ShutLineOptions,
-  type ShutLineReport,
-  shutLineChecks,
-  type VisibilityAudit,
-  type VisibilityOptions,
-} from './shut-lines';
+import { MAX_VIEWS, type VisibilityAudit, type VisibilityOptions } from './shut-lines';
 
 const ALIVE = 0x80000000;
 const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
@@ -472,85 +463,6 @@ function normalizeValidateCoreCoverage(
   return { checked: coverage.checked, unchecked };
 }
 
-/** Measure DTS shut-lines directly on a `RustEditMeshStore`. */
-export function rustStoreShutLines(
-  store: RustEditMeshStore,
-  options: ShutLineOptions,
-  drawings: readonly ResolvedDrawing[] = [],
-): Result<ShutLineReport, ModelingError> {
-  return measureShutLinesOnRustMesh(store.rustMesh, options, drawings);
-}
-
-/** Merge Rust-measured shut-lines validation results into an already computed `ValidationReport`. */
-export function applyRustShutLinesValidation(
-  store: RustEditMeshStore,
-  base: ValidationReport,
-  shutLines: ShutLineOptions,
-  drawings: readonly ResolvedDrawing[],
-): ValidationReport {
-  const ledger = new CoverageLedger();
-  const extraIssues: Issue<ValidationCode>[] = [];
-  let pass = base.pass;
-
-  const measured = rustStoreShutLines(store, shutLines, drawings);
-  const rows = Array.isArray(shutLines?.table) ? shutLines.table.map((row) => row.id) : [];
-  if (!measured.ok) {
-    extraIssues.push({
-      code: 'shut-line',
-      severity: 'error',
-      detail: { check: 'options', error: measured.error },
-    });
-    ledger.enumerated['shut-line'] = rows;
-    for (const subject of rows) ledger.skip('shut-line', subject, 'missing-input');
-    pass = false;
-  } else {
-    pass &&= measured.value.pass;
-    ledger.enumerated['shut-line'] = rows;
-    const done = new Set<string>();
-    for (const row of measured.value.rows) {
-      if (row.status === 'unmeasured') ledger.skip('shut-line', row.id, 'missing-input');
-      else done.add(row.id);
-      if (row.status === 'fail' || row.status === 'unmeasured') {
-        extraIssues.push({ code: 'shut-line', severity: 'error', detail: { ...row } });
-      }
-      if (row.status === 'excepted') {
-        extraIssues.push({
-          code: 'shut-line',
-          severity: 'warn',
-          detail: { check: 'excepted', ...row },
-        });
-      }
-      if (row.exception !== undefined && row.status !== 'unmeasured') {
-        const unused = shutLineChecks(row.exception.limits).filter(
-          (check) => !row.excepted.includes(check) && !row.failures.includes(check),
-        );
-        if (unused.length > 0) {
-          extraIssues.push({
-            code: 'shut-line',
-            severity: 'warn',
-            detail: { check: 'exception-unused', id: row.id, unused, exception: row.exception },
-          });
-        }
-      }
-    }
-    ledger.evaluated['shut-line'] = done;
-  }
-
-  const baseCoverage: Coverage<ValidationCode> = {
-    checked: base.coverage.checked,
-    unchecked: base.coverage.unchecked.filter(
-      (entry) => !(entry.code === 'shut-line' && entry.reason === 'not-requested'),
-    ),
-  };
-  const coverage = mergeCoverage(baseCoverage, ledger.coverage());
-  return {
-    ...base,
-    coverage,
-    pass: pass && coverage.checked.length > 0,
-    issues: extraIssues.length > 0 ? [...base.issues, ...extraIssues] : base.issues,
-  };
-}
-
 function islandPartsOnRustStore(
   store: RustEditMeshStore,
   measured: RustUvMeasureResult,
@@ -791,7 +703,6 @@ export function rustStoreValidateCore(
       store,
       effectiveTolerance,
       options.watertight === true ? {} : options.watertight,
-      options.shutLines,
     );
     if (wt.ok) {
       watertight = wt.value.report;
@@ -850,10 +761,5 @@ export function runHybridRustValidate(
     report = applyTsMeshAddonsValidation(mesh, report, options);
   }
   const inputs: ValidationInputs = { mesh, ...sessionInputs };
-  if (options.shutLines === undefined) {
-    return runValidationChecks(inputs, options, report);
-  }
-  const { shutLines, ...restOptions } = options;
-  const base = runValidationChecks(inputs, restOptions, report);
-  return applyRustShutLinesValidation(store, base, shutLines, sessionInputs.drawings);
+  return runValidationChecks(inputs, options, report);
 }

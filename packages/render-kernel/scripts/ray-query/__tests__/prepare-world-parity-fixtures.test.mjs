@@ -32,7 +32,6 @@ test('clean-checkout canonical world parity fixture imports belong to the planne
     plan.commands[0].slice(2)).map((entry) => entry.manifest.name));
   const producerFiles = [
     resolve(root, 'packages/render-kernel/scripts/ray-query/world-traversal-native.fixture.ts'),
-    resolve(root, 'packages/render-kernel/src/host-bridge/global-sdf/global-sdf.ts'),
   ];
   const required = producerFiles.flatMap((path) => {
     const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest);
@@ -46,7 +45,6 @@ test('clean-checkout canonical world parity fixture imports belong to the planne
       return name.startsWith('@forgeax/') ? [name.split('/').slice(0, 2).join('/')] : [];
     });
   });
-  assert(required.includes('@forgeax/engine-geometry'), 'Use the actual visibility field import');
   for (const name of required) assert(selected.has(name), `Clean parity input is not built: ${name}`);
   assert(!selected.has('@forgeax/engine-render'), 'Do not replace the narrow producer with full Render');
 });

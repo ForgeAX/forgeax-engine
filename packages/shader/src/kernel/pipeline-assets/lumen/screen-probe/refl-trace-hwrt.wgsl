@@ -18,7 +18,7 @@ __FX_TPL_2__
 @group(0) @binding(10) var t_rc_occ: texture_2d<f32>;
 @group(0) @binding(11) var s_lin: sampler;
 @group(0) @binding(12) var out_refl_raw: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(13) var t_rt_textures: binding_array<texture_2d<f32>, 1024>;
+@group(0) @binding(13) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
 @group(0) @binding(14) var<storage, read> s_lights: array<SceneLightGpu>;
 @group(0) @binding(15) var<storage, read> s_light_tree: array<LightTreeNode>;
 // Declared for LUMEN_RC_SAMPLING_WGSL parser visibility; pruned by wgpu auto-BGL when unused.
@@ -29,6 +29,14 @@ __FX_TPL_2__
 @group(0) @binding(20) var<storage, read> s_page_table: array<vec2<u32>>;
 @group(0) @binding(21) var t_sc_depth: texture_2d<f32>;
 @group(0) @binding(22) var t_sc_final: texture_2d<f32>;
+@group(0) @binding(23) var s_rt_rep: sampler;
+// UE 5.9.0 FLumenSurfaceCacheFeedback raw ring: [0]=count, [1]=cap, [2+2*i]=PackedA, [3+2*i]=PackedB.
+@group(0) @binding(24) var<storage, read_write> s_sc_feedback: array<atomic<u32>>;
+@group(0) @binding(25) var<storage, read> s_wlg: array<u32>;
+@group(0) @binding(26) var far_field_tlas: acceleration_structure;
+@group(0) @binding(27) var<storage, read> far_field_instances: array<SceneRtInstance>;
+@group(0) @binding(28) var<storage, read_write> s_custom_ctrl: array<atomic<u32>>;
+@group(0) @binding(29) var<storage, read_write> s_custom_hits: array<RtCustomHitRecord>;
 
 __FX_TPL_1__
 
@@ -64,9 +72,41 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var hit_dist = max_dist;
 
   for (var bounce = 0u; bounce < max_bounces; bounce += 1u) {
-    let hit = rt_trace_primary_masked(cur_origin, cur_rd, cur_tmin, max_dist, 0xffu);
+    let near_tmax = select(
+      max_dist,
+      rt_clip_and_dither_near_field(
+        cur_origin,
+        cur_rd,
+        vec2<u32>(tp),
+        u_lumen.far_field1.x,
+        max_dist,
+        u_lumen.far_field1.y,
+        frame_u,
+      ),
+      u_lumen.far_field0.x > 0.5,
+    );
+    let hit = rt_trace_primary_masked(cur_origin, cur_rd, cur_tmin, near_tmax, RT_MASK_OPAQUE_REFLECTION);
     if (hit.kind == RAY_QUERY_INTERSECTION_NONE) {
-      traced_rad += throughput * lumen_sample_sky(cur_rd, path_rough, t_sky_env, s_lin, u_lumen);
+      let lighting_mode_ff = u32(u_lumen.prev_cam_pos.w + 0.5);
+      let ff_allow_hl = lighting_mode_ff != 0u && bounce == 0u;
+      let ff = rt_trace_far_field_continuation(
+        cur_origin,
+        cur_rd,
+        near_tmax,
+        RT_MASK_OPAQUE_REFLECTION,
+        cone_spread,
+        base_seed ^ (bounce * 0x9e3779b9u),
+        ff_allow_hl,
+        stoch,
+      );
+      if (ff.w >= 0.0) {
+        if (bounce == 0u) {
+          hit_dist = ff.w;
+        }
+        traced_rad += throughput * ff.rgb;
+      } else {
+        traced_rad += throughput * lumen_sample_sky(cur_rd, path_rough, t_sky_env, s_lin, u_lumen);
+      }
       break;
     }
     if (bounce == 0u) {
@@ -87,15 +127,53 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inst_rough = clamp(inst.albedo_roughness.w, 0.04, 1.0);
     let next_est_rough = clamp(1.0 - (1.0 - path_rough) * (1.0 - inst_rough), 0.04, 1.0);
     let may_recurse = (bounce + 1u < max_bounces) && (next_est_rough < min(max_rough, 0.30));
-    let want_sc = !may_recurse && ((lighting_mode == 0u) || (lighting_mode == 2u && (bounce > 0u || path_rough >= 0.4)));
+    let is_custom_surf = (inst.geom.z & RT_MAT_FLAG_CUSTOM_SURFACE) != 0u;
+    let custom_bin = select(RT_CUSTOM_BIN_NONE, rt_lookup_custom_bin(inst.ids.w), is_custom_surf);
+    let want_sc = !may_recurse && ((lighting_mode == 0u) || (lighting_mode == 2u && (bounce > 0u || path_rough >= 0.4 || (is_custom_surf && custom_bin == RT_CUSTOM_BIN_NONE))));
     if (want_sc) {
-      let sc_fast = lumen_eval_surface_cache_fast(inst, hit.primitive_index, cur_rd, hit_pos, tri_len);
-      if (sc_fast.w < -0.5) {
+      let sc_fast = lumen_eval_surface_cache_fast_ex(inst, hit.primitive_index, cur_rd, hit_pos, tri_len);
+      if (sc_fast.status < -0.5) {
         break;
       }
-      if (sc_fast.w > 0.5) {
-        traced_rad += throughput * sc_fast.xyz;
+      if (sc_fast.status > 0.5) {
+        // UE 5.9.0 LumenSurfaceCacheFeedback (TileSize=16 bit-reversed Morton jitter, ResLevelBias=-0.5):
+        if (bounce == 0u && sc_fast.card_idx != SC_INVALID_MESH_CARDS) {
+          let jf = frame_u & 255u;
+          let mx = (jf & 1u) | (((jf >> 2u) & 1u) << 1u) | (((jf >> 4u) & 1u) << 2u) | (((jf >> 6u) & 1u) << 3u);
+          let my = ((jf >> 1u) & 1u) | (((jf >> 3u) & 1u) << 1u) | (((jf >> 5u) & 1u) << 2u) | (((jf >> 7u) & 1u) << 3u);
+          let jx = reverseBits(mx) >> 28u;
+          let jy = reverseBits(my) >> 28u;
+          if ((u32(tp.x) & 15u) == jx && (u32(tp.y) & 15u) == jy) {
+            let cap = (arrayLength(&s_sc_feedback) - 2u) >> 1u;
+            if (cap > 0u) {
+              let sample_radius = max(hit.t * cone_spread, 0.01);
+              let sample_res = (2.0 * max(sc_fast.card_max_ext, 0.01)) / sample_radius;
+              let desired_res = clamp(u32(max(floor(log2(max(sample_res, 1.0)) - 0.5), 3.0)), 3u, 11u);
+              let slot = atomicAdd(&s_sc_feedback[0], 1u);
+              if (slot < cap) {
+                let packed_a = (sc_fast.card_idx & 0xffffffu) | (desired_res << 24u);
+                let packed_b = (sc_fast.page_xy.x & 0xffu) | ((sc_fast.page_xy.y & 0xffu) << 8u);
+                atomicStore(&s_sc_feedback[2u + slot * 2u], packed_a);
+                atomicStore(&s_sc_feedback[3u + slot * 2u], packed_b);
+              }
+            }
+          }
+        }
+        traced_rad += throughput * sc_fast.radiance;
         break;
+      }
+    }
+    if (lighting_mode != 0u && custom_bin != RT_CUSTOM_BIN_NONE) {
+      let rec = RtCustomHitRecord(
+        vec4<f32>(cur_origin, hit.t),
+        vec4<f32>(cur_rd, cone_spread),
+        vec4<u32>(inst_idx, hit.primitive_index, pack2x16unorm(hit.barycentrics), custom_bin),
+        vec4<u32>(u32(tp.x), u32(tp.y), base_seed ^ (bounce * 0x9e3779b9u), ray.probe_info.z),
+        vec4<f32>(throughput, hit_dist),
+        vec4<f32>(traced_rad, max_dist),
+      );
+      if (rt_enqueue_custom_hit(custom_bin, rec)) {
+        return;
       }
     }
     let need_spec_surf = (bounce == 0u) && (cone_spread < 0.08);

@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
-import type { PoseCode } from '../pose-report';
+import { rotateMatrix } from '../recipes/index';
 import { rig } from '../rig';
 import { sel } from '../selectors';
-import { expectConserved, expectFalsifiable } from './fixtures/falsifiable';
 
 /**
  * A block figure facing +z: pelvis and chest on hinges about z (front view tilts), two legs
@@ -13,7 +12,6 @@ function figure(o: { arms?: boolean; stilts?: boolean; thin?: boolean; sheet?: b
   const m = model();
   const box = (label: string, size: [number, number, number], center: [number, number, number]) =>
     m.box({ size, center, label });
-  // A box on stilts: a wide slab torso on two thin legs.
   box('pelvis', o.stilts ? [0.9, 0.1, 0.3] : [0.4, 0.2, 0.2], [0, 1.0, 0]);
   box('chest', o.stilts ? [1.0, 0.9, 0.35] : [0.5, 0.5, 0.25], [0, o.stilts ? 1.5 : 1.4, 0]);
   for (const [side, x] of [
@@ -32,7 +30,7 @@ function figure(o: { arms?: boolean; stilts?: boolean; thin?: boolean; sheet?: b
   if (o.sheet) m.plane({ width: 0.3, height: 0.3, center: [0, 0.5, 0.3], label: 'sheet' });
   if (o.thin) {
     m.box({ size: [0.02, 3, 0.02], center: [1.5, 1.5, 0], label: 'bar' });
-    m.rotate(sel.createdBy('bar'), 'z', 45);
+    m.transform(sel.createdBy('bar'), rotateMatrix('z', 45));
   }
   const r = rig(m, {
     joints: [
@@ -66,72 +64,63 @@ const OPTIONS = {
 } as const;
 
 describe('rig.poseReport', () => {
-  it('reports a symmetric stance as balanced and grounded but without contrapposto', () => {
+  it('measures symmetric stance tilts, balance margin, feet grounding, and silhouette objectively', () => {
     const report = figure().poseReport({}, OPTIONS);
     if (!report.ok) throw report.error;
     expect(report.value).toMatchObject({
       hips: 0,
       shoulders: 0,
       counterTilt: 0,
-      contrapposto: false,
     });
-    expect(report.value.issues.map((i) => i.code)).toContain('no-contrapposto');
-    expect(report.value.issues.map((i) => i.code)).not.toContain('unbalanced');
-    expect(report.value.issues.map((i) => i.code)).not.toContain('not-grounded');
     expect(report.value.margin).toBeGreaterThan(0);
     expect(report.value.feet.every((f) => f.grounded)).toBe(true);
     expect(report.value.silhouette.fill).toBeGreaterThan(0.3);
     expect(report.value.silhouette.fill).toBeLessThan(1);
+    expect('pass' in report.value).toBe(false);
+    expect('issues' in report.value).toBe(false);
   });
 
-  it('finds the counter-tilt of a contrapposto', () => {
+  it('measures hip and shoulder counter-tilt accurately', () => {
     const report = figure().poseReport({ pelvis: 6, chest: -12 }, OPTIONS);
     if (!report.ok) throw report.error;
     expect(report.value.hips).toBeCloseTo(6, 6);
     expect(report.value.shoulders).toBeCloseTo(-6, 6);
-    expect(report.value.contrapposto).toBe(true);
-    expect(report.value.issues.map((i) => i.code)).not.toContain('no-contrapposto');
+    expect(report.value.counterTilt).toBeCloseTo(-12, 6);
   });
 
-  it('flags a foot lifted 5 cm and a centre of mass outside the feet', () => {
+  it('measures foot lift gap, negative balance margin when leaning, and rejects unknown foot parts', () => {
     const r = figure();
     const lifted = r.poseReport({ 'step-l': 0.05 }, OPTIONS);
     if (!lifted.ok) throw lifted.error;
-    expect(lifted.value.issues.map((i) => i.code)).toContain('not-grounded');
-    expect(lifted.value.feet.find((f) => f.part === 'leg-l')?.gap).toBeCloseTo(0.05, 9);
+    const leftFoot = lifted.value.feet.find((f) => f.part === 'leg-l');
+    expect(leftFoot?.gap).toBeCloseTo(0.05, 9);
+    expect(leftFoot?.grounded).toBe(false);
     const leaning = r.poseReport({ pelvis: 90 }, OPTIONS);
     if (!leaning.ok) throw leaning.error;
-    expect(leaning.value.issues.map((i) => i.code)).toContain('unbalanced');
     expect(leaning.value.margin).toBeLessThan(0);
     expect(r.poseReport({}, { ...OPTIONS, feet: ['nope'] }).ok).toBe(false);
   });
 
-  it('fails a box on stilts and passes arms clear of the torso', () => {
-    // Falsifier: the slab torso in a balanced contrapposto passed every check before.
+  it('measures silhouette negative space difference between slab torso and clear arms', () => {
     const stilts = figure({ stilts: true }).poseReport({ pelvis: 6, chest: -12 }, OPTIONS);
     if (!stilts.ok) throw stilts.error;
-    expect(stilts.value.issues.map((i) => i.code)).toContain('no-negative-space');
-    expect(stilts.value.issues.map((i) => i.code)).not.toContain('unbalanced');
     expect(stilts.value.silhouette.negativeSpace).toBeLessThan(0.01);
     const armed = figure({ arms: true }).poseReport({ pelvis: 6, chest: -12 }, OPTIONS);
     if (!armed.ok) throw armed.error;
-    expect(armed.value.issues.map((i) => i.code)).not.toContain('no-negative-space');
     expect(armed.value.silhouette.negativeSpace).toBeGreaterThan(0.1);
   });
 
-  it('reads the line of action: straight when symmetric, curved in a contrapposto', () => {
+  it('measures midline deviation objectively for symmetric vs posed stance', () => {
     const r = figure({ arms: true });
     const still = r.poseReport({}, OPTIONS);
-    expect(still.ok && still.value.lineOfAction.shape).toBe('straight');
-    expect(still.ok && still.value.issues.map((i) => i.code)).toContain('straight-line-of-action');
+    if (!still.ok) throw still.error;
+    expect(still.value.lineOfAction.deviation).toBeLessThan(0.01);
     const posed = r.poseReport({ pelvis: 6, chest: -12 }, OPTIONS);
     if (!posed.ok) throw posed.error;
-    expect(posed.value.lineOfAction.shape).not.toBe('straight');
-    expect(posed.value.issues.map((i) => i.code)).not.toContain('straight-line-of-action');
+    expect(posed.value.lineOfAction.deviation).toBeGreaterThan(still.value.lineOfAction.deviation);
   });
 
-  it('reports open parts and refuses poses past a limit', () => {
-    // Falsifier: a 3 x 3 m open wing off a small body was silently massless and balanced.
+  it('reports open massless parts and refuses poses past joint limits unless clamp is requested', () => {
     const m = model();
     m.box({ size: [0.2, 1, 0.2], center: [0, 0.5, 0], label: 'leg' });
     m.box({ size: [0.6, 0.05, 0.6], center: [0, 0.025, 0], label: 'foot' });
@@ -154,7 +143,6 @@ describe('rig.poseReport', () => {
     const report = r.poseReport({}, { feet: ['body'] });
     if (!report.ok) throw report.error;
     expect(report.value.massless).toEqual(['wing']);
-    expect(report.value.issues.map((i) => i.code)).toContain('massless');
     // Past a limit the report refuses by default; asked to clamp, it says so.
     expect(r.poseReport({ tilt: 30 }, { feet: ['body'] }).ok).toBe(false);
     const clamped = r.poseReport({ tilt: 30 }, { feet: ['body'], limits: 'clamp' });
@@ -171,68 +159,6 @@ describe('rig.poseReport', () => {
     sheet.bindRigid(sel.createdBy('p'), 'root', { part: 'p' });
     const none = sheet.poseReport({}, { feet: ['p'] });
     expect(none.ok && none.value.margin).toBeUndefined();
-    expect(none.ok && none.value.issues.map((i) => i.code)).toContain('massless');
-  });
-
-  it('lists the gates it did not check as unchecked coverage', () => {
-    const r = figure({ arms: true });
-    const bare = r.poseReport({}, {});
-    if (!bare.ok) throw bare.error;
-    const left = bare.value.coverage.unchecked.map((u) => [u.code, u.reason]);
-    expect(left).toEqual([
-      ['no-contrapposto', 'not-requested'],
-      ['unbalanced', 'not-requested'],
-      ['not-grounded', 'not-requested'],
-    ]);
-    const full = r.poseReport({}, OPTIONS);
-    if (!full.ok) throw full.error;
-    expect(full.value.coverage.unchecked).toEqual([]);
-    const half = r.poseReport({}, { hips: OPTIONS.hips });
-    if (!half.ok) throw half.error;
-    expect(half.value.coverage.unchecked[0]).toMatchObject({
-      code: 'no-contrapposto',
-      reason: 'missing-input',
-    });
-  });
-
-  it('accounts for every subject', () => {
-    const r = figure({ arms: true }).poseReport({}, OPTIONS);
-    if (!r.ok) throw r.error;
-    expectConserved(r.value.coverage, {
-      'no-contrapposto': 1,
-      unbalanced: 1,
-      'not-grounded': 2,
-      'thin-silhouette': 1,
-      'no-negative-space': 1,
-      'straight-line-of-action': 1,
-      massless: 5,
-    });
-  });
-
-  it('has a falsifier per code', () => {
-    interface Case {
-      readonly rig: ReturnType<typeof figure>;
-      readonly pose: Record<string, number>;
-    }
-    const posed = { pelvis: 6, chest: -12 };
-    const run = (c: Case) => {
-      const out = c.rig.poseReport(c.pose, OPTIONS);
-      if (!out.ok) throw out.error;
-      return out.value;
-    };
-    const arms = figure({ arms: true });
-    expectFalsifiable<Case, PoseCode>(
-      run,
-      { rig: arms, pose: posed },
-      {
-        'no-contrapposto': { rig: arms, pose: {} },
-        unbalanced: { rig: arms, pose: { ...posed, pelvis: 90 } },
-        'not-grounded': { rig: arms, pose: { ...posed, 'step-l': 0.05 } },
-        'thin-silhouette': { rig: figure({ arms: true, thin: true }), pose: posed },
-        'no-negative-space': { rig: figure({ stilts: true }), pose: posed },
-        'straight-line-of-action': { rig: arms, pose: {} },
-        massless: { rig: figure({ arms: true, sheet: true }), pose: posed },
-      },
-    );
+    expect(none.ok && none.value.massless).toEqual(['p']);
   });
 });

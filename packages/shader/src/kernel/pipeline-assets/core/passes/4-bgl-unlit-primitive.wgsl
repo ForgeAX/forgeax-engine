@@ -70,7 +70,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let mat_flags = u32(u_mat.pbr_params.w + 0.5);
   let v_col = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let rgb = tex.rgb * u_mat.albedo.rgb * in.color.rgb * v_col.rgb * u_view.camera_pos_exposure.w;
-  let alpha = clamp(tex.a * u_mat.albedo.a * in.color.a * v_col.a, 0.0, 1.0);
+  let alpha = saturate(tex.a * u_mat.albedo.a * in.color.a * v_col.a);
   applyLodCoverage(in.pos.xy, in.lod_fade);
   if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
     discard;

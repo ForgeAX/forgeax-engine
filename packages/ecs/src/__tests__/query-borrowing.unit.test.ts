@@ -290,3 +290,23 @@ describe('borrowed-array-view', () => {
     });
   });
 });
+
+it('discovers a later matching table after a borrowed traversal with no matches', () => {
+  const Tag = defineComponent('FirstBorrowAfterSpawn', { count: 'u32' });
+  const world = new World();
+  const retained = world.query({ read: [Tag] }).unwrap();
+  const seen: number[] = [];
+  const collect = () =>
+    retained.forEach((row) => {
+      seen.push(row.get(Tag).count);
+    });
+  collect();
+  expect(seen).toEqual([]);
+  const first = world.spawn({ component: Tag, data: { count: 7 } }).unwrap();
+  collect();
+  world.despawn(first).unwrap();
+  collect();
+  world.spawn({ component: Tag, data: { count: 11 } }).unwrap();
+  collect();
+  expect(seen).toEqual([7, 11]);
+});

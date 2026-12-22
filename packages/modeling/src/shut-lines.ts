@@ -16,127 +16,54 @@ import {
 } from './errors';
 import type { Tuple3 } from './geom';
 import type { EditMesh, PartRole } from './mesh';
-import { kernelErrorToModelingError, syncTsToRust } from './mesh-store-rust';
+import {
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  syncTsToRust,
+} from './mesh-store-rust';
 
 /**
- * Shut-line gauge: every seam of a dimensional technical
- * specification row is measured between two panels (face tags) along their outer edges.
- * The gap is taken on the theoretical line: each panel's skin line is the tangent of its skin
- * (its faces other than edge treatment, `FACE_EDGE_ROUND`) at the skin's last point before the
- * edge, extended to that panel's own edge wall, so edge rounds and chamfers do not change it
- * and a skin rolling tightly right past its edge is followed. The visual gap is measured where
- * each section leaves its skin line (edge rounds widen it). Flush is the larger of the step
- * between the two skin lines in their bisector frame and a lip standing proud of its skin line;
- * parallelism is the spread of the gap along the line; symmetry compares a row with its
- * mirrored row; coverage is the share of the line's stations that could be measured.
+ * Pure geometric seam specification between two panels (named by face tags).
+ * Project-specific zone tolerances, pass/fail limits and exceptions live in
+ * project code rather than the general modeling library.
  */
-export type ShutLineZone = 'A' | 'B' | 'C';
-
-/**
- * Limits of a seam (meters): gap band, largest flush step, parallelism and symmetry deltas,
- * and the largest visual gap.
- */
-export interface ShutLineLimits {
-  readonly gap: readonly [number, number];
-  readonly flush: number;
-  readonly parallelism: number;
-  readonly symmetry: number;
-  readonly visualGap: number;
-}
-
-/**
- * Zones (nominal gap 3.5 mm): A visible upper and side panels, B bumpers,
- * intakes, lamps and arch lips, C the underside. The visual gap limit is the gap band's top
- * plus two of the zone's largest edge radii (R2 edge R: A 1.2, B 1.5, C 0.5 mm).
- */
-export const DTS_ZONES: Readonly<Record<ShutLineZone, ShutLineLimits>> = {
-  A: {
-    gap: [0.00325, 0.00375],
-    flush: 0.0003,
-    parallelism: 0.0003,
-    symmetry: 0.0003,
-    visualGap: 0.00615,
-  },
-  B: {
-    gap: [0.0031, 0.0039],
-    flush: 0.0005,
-    parallelism: 0.0005,
-    symmetry: 0.0005,
-    visualGap: 0.0069,
-  },
-  C: {
-    gap: [0.003, 0.004],
-    flush: 0.001,
-    parallelism: 0.001,
-    symmetry: Number.POSITIVE_INFINITY,
-    visualGap: 0.005,
-  },
-};
-
-/** One DTS row: a seam between two panels, named by their face tags. */
-export interface DtsRow {
+export interface SeamPair {
   readonly id: string;
   readonly parts: readonly [string, string];
-  /** Default 'A'. */
-  readonly zone?: ShutLineZone;
-  /** Tighter limits than the zone's (each value inside the zone default). */
-  readonly limits?: Partial<ShutLineLimits>;
-  /**
-   * The row of the mirrored seam (left/right pair), which names this row back: symmetry
-   * compares their mean gaps.
-   */
+  /** Optional mirrored seam ID whose mean gap is compared for geometric symmetryDelta. */
   readonly mirror?: string;
-  /**
-   * The drawn panel break this seam realises: a `break` curve of an attached drawing. The
-   * seam's centre line, seen in that view, must lie on it within its tolerance over the span
-   * both share, covering at least LINE_COVERAGE of it (inside its `inset`).
-   */
+  /** Optional drawn break curve reference (`drawing` + `item`) for geometric curve deviation. */
   readonly break?: { readonly drawing: string; readonly item: string };
-  /**
-   * An accepted deviation: a check that fails the row's limits but stays inside these
-   * explicitly looser bounds is excepted rather than failed (coverage, unmeasured and break
-   * cannot be excepted).
-   */
-  readonly exception?: ShutLineException;
-  /**
-   * A clearance item instead of a gap band: a designed separation (a tyre in its arch) whose
-   * smallest distance between the two parts' faces must be at least `min` (meters). Its checks
-   * are `clearance` and `unmeasured` (no face of a part, or none within max(reach, 2 x min));
-   * it takes no `limits`, `exception` or `mirror`.
-   */
+  /** Measure minimum part-to-part separation instead of theoretical skin-line gap/flush. */
+  readonly clearance?: boolean | { readonly min?: number };
+}
+
+/** Designed boundary pair used by watertightness checks. */
+export interface DesignedSeamPair {
+  readonly id: string;
+  readonly parts: readonly [string, string];
+  readonly zone?: 'A' | 'B' | 'C';
+  readonly maxVisualGap?: number;
+  readonly limits?: { readonly gap?: readonly [number, number]; readonly visualGap?: number };
+  readonly exception?: {
+    readonly limits: { readonly gap?: readonly [number, number]; readonly visualGap?: number };
+    readonly reason: string;
+    readonly date: string;
+  };
   readonly clearance?: { readonly min: number };
 }
 
-/** Looser bounds accepted for a row, with the reason and the ISO date (yyyy-mm-dd) of the decision. */
-export interface ShutLineException {
-  readonly limits: Partial<ShutLineLimits>;
-  readonly reason: string;
-  readonly date: string;
-}
-
-export interface ShutLineOptions {
-  readonly table: readonly DtsRow[];
-  /** Station spacing along the edges, m (default 0.01). */
+export interface ShutLineMeasureOptions {
+  readonly table: readonly SeamPair[];
+  /** Station spacing along the edges in meters (default 0.01). */
   readonly step?: number;
-  /** Largest distance between the two panels' edges at a station, m (default 0.012). */
+  /** Maximum reach between the two panels' edges at a station in meters (default 0.012). */
   readonly reach?: number;
-  /**
-   * Length at each end of a seam left out of the parallelism and the coverage (three-panel
-   * corners), m (default 0.01).
-   */
+  /** Length at each seam end excluded from parallelism and coverage in meters (default 0.01). */
   readonly ends?: number;
+  /** Optional resolved drawings when any seam specifies `break`. */
+  readonly drawings?: readonly ResolvedDrawing[];
 }
-
-export type ShutLineCheck =
-  | 'unmeasured'
-  | 'clearance'
-  | 'gap'
-  | 'flush'
-  | 'parallelism'
-  | 'symmetry'
-  | 'break'
-  | 'coverage'
-  | 'visual-gap';
 
 export interface ShutLineStats {
   readonly min: number;
@@ -148,82 +75,48 @@ export interface ShutLineStats {
 }
 
 export interface ShutLineUncovered {
-  /** The first out-of-reach station of the stretch. */
   readonly from: Tuple3;
-  /** The last out-of-reach station of the stretch. */
   readonly to: Tuple3;
-  /** Gap between the measured stations (or chain ends) that bound the stretch, m. */
   readonly length: number;
 }
 
-export interface ShutLineRow {
+export type UnmeasuredSeamReason = 'missing-part' | 'no-stations';
+
+export interface ShutLineMeasurementRow {
   readonly id: string;
   readonly parts: readonly [string, string];
-  readonly zone: ShutLineZone;
-  readonly limits: ShutLineLimits;
-  /** Stations measured (both panels' edges). */
+  readonly measured: boolean;
+  readonly unmeasuredReason?: UnmeasuredSeamReason;
   readonly samples: number;
-  /** Stations of the line, away from its ends, that could not be measured. */
   readonly skipped: number;
-  /** Measured share of the line's stations away from its ends. */
   readonly coverage: number;
-  /** Arc length of the declared chains (each chain whole, end to end), m. */
   readonly declaredLength?: number;
-  /** `declaredLength` less the uncovered stretches, m. */
   readonly measuredLength?: number;
-  /** Declared stretches whose stations are out of reach. */
   readonly uncovered?: readonly ShutLineUncovered[];
-  /** Gap on the theoretical line along the two skin lines' mean direction, m. */
   readonly gap?: ShutLineStats;
-  /** Gap between the points where sections first fall 0.1 mm below their skin lines, m. */
   readonly visualGap?: ShutLineStats;
-  /** Largest flush step, m. */
   readonly flush?: number;
-  /** Gap max - min away from the ends, m. */
   readonly parallelism?: number;
-  /** |mean gap - mirrored row's mean gap|, m. */
   readonly symmetryDelta?: number;
-  /** Station with the gap farthest from its band. */
   readonly worst?: { readonly at: Tuple3; readonly gap: number; readonly flush: number };
-  /** The seam centre line against its drawn break (rows with `break`), m and share. */
   readonly break?: { readonly max: number; readonly back: number; readonly coverage: number };
-  /** Checks that fail the limits and are not excepted. */
-  readonly failures: readonly ShutLineCheck[];
-  /** Checks that fail the limits but pass the row's exception. */
-  readonly excepted: readonly ShutLineCheck[];
-  readonly exception?: ShutLineException;
-  /** A clearance row's smallest distance between the parts and where it is (a vertex of either). */
-  readonly clearance?: { readonly min: number; readonly distance: number; readonly at: Tuple3 };
-  readonly status: ShutLineStatus;
+  readonly clearance?: { readonly distance: number; readonly at: Tuple3 };
 }
 
-/** 'fail' with any non-excepted failure, 'excepted' when every deviation is excepted. */
-export type ShutLineStatus = 'pass' | 'fail' | 'excepted' | 'unmeasured';
+export interface ShutLineMeasurementReport {
+  readonly rows: readonly ShutLineMeasurementRow[];
+}
 
-export interface ShutLineReport {
-  readonly rows: readonly ShutLineRow[];
-  /** No row fails or is unmeasured (excepted rows pass; a stricter gate checks counts.excepted). */
-  readonly pass: boolean;
-  readonly counts: Readonly<Record<ShutLineStatus, number>>;
+export interface ShutLineMeshSource {
+  readonly poisoned?: ModelingError | undefined;
+  /** @internal */
+  _liveRustStore?(): RustEditMeshStore | undefined;
+  /** @internal */
+  _liveRustMesh?(): RustEditMesh | undefined;
+  diagnostics?(): { readonly drawings: readonly ResolvedDrawing[] };
 }
 
 const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
-
-/** The check each limit bounds. */
-const LIMIT_CHECK = {
-  gap: 'gap',
-  flush: 'flush',
-  parallelism: 'parallelism',
-  symmetry: 'symmetry',
-  visualGap: 'visual-gap',
-} as const satisfies Record<keyof ShutLineLimits, ShutLineCheck>;
-
-/** The checks a set of limits bounds. */
-export function shutLineChecks(limits: Partial<ShutLineLimits>): ShutLineCheck[] {
-  return (Object.keys(LIMIT_CHECK) as (keyof ShutLineLimits)[]).flatMap((key) =>
-    limits[key] === undefined ? [] : [LIMIT_CHECK[key]],
-  );
-}
 
 function invalid(expected: string, detail: Record<string, unknown> = {}): ModelingError {
   return modelingError('model-invalid-argument', expected, detail);
@@ -241,48 +134,89 @@ function domainErrorToModelingError(payload: RustAnalysisErrorPayload): Modeling
   );
 }
 
-function prepareShutLineInputs(
-  options: ShutLineOptions,
+function prepareSeamRow(
+  row: SeamPair,
   drawings: readonly ResolvedDrawing[],
-): Result<readonly RustPreResolvedBreak[], ModelingError> {
-  const table: readonly DtsRow[] = Array.isArray(options?.table) ? options.table : [];
-  if (table.length === 0) return err(invalid('a seam table has at least one row'));
-
-  const breaks: RustPreResolvedBreak[] = [];
-  for (const row of table) {
-    if (row?.break === undefined) continue;
-    const d = drawings.find((x) => x.name === row.break?.drawing);
-    const item = d?.items.find((i) => i.id === row.break?.item);
-    const view = d?.views.find((v) => v.id === item?.view);
-    const line = d?.curves.find((c) => c.id === row.break?.item)?.points;
-    if (
-      item?.kind !== 'curve' ||
-      item.role !== 'break' ||
-      view === undefined ||
-      line === undefined
-    ) {
-      return err(
-        invalid('a row break names a break curve of an attached drawing', {
-          row: row.id,
-          break: row.break,
-        }),
-      );
-    }
-    const base = drawingBaseView(view, d?.views ?? []);
-    const { frame } = drawingViewFrame(base);
-    breaks.push({
-      id: row.id,
-      viewFrame: {
-        origin: [0, 0, 0],
-        right: frame.right,
-        up: frame.up,
-        forward: frame.toward,
-      },
-      polyline2d: line,
-      inset: item.inset ?? 0,
-      tolerance: item.tolerance ?? 0.002,
-    });
+  breaks: RustPreResolvedBreak[],
+): Result<Record<string, unknown>, ModelingError> {
+  if (row === null || typeof row !== 'object') {
+    return err(invalid('each seam row is an object'));
   }
+  if (row.clearance === null) {
+    return err(invalid('clearance is a boolean or { min }', { id: row.id }));
+  }
+  if (row.break !== undefined) {
+    const resolved = resolveBreak(row, drawings);
+    if (!resolved.ok) return resolved;
+    breaks.push(resolved.value);
+  }
+  const isClearance =
+    row.clearance === true || (typeof row.clearance === 'object' && row.clearance !== undefined);
+  const minClearance =
+    typeof row.clearance === 'object' && row.clearance !== undefined
+      ? (row.clearance.min ?? 1e-6)
+      : 1e-6;
+  if (isClearance && !(Number.isFinite(minClearance) && minClearance > 0)) {
+    return err(invalid('clearance.min is a positive number of meters', { id: row.id }));
+  }
+  return ok({
+    id: row.id,
+    parts: row.parts,
+    ...(row.mirror === undefined ? {} : { mirror: row.mirror }),
+    ...(row.break === undefined ? {} : { break: row.break }),
+    ...(isClearance ? { clearance: { min: minClearance } } : {}),
+  });
+}
+
+function resolveBreak(
+  row: SeamPair,
+  drawings: readonly ResolvedDrawing[],
+): Result<RustPreResolvedBreak, ModelingError> {
+  const d = drawings.find((x) => x.name === row.break?.drawing);
+  const item = d?.items.find((i) => i.id === row.break?.item);
+  const view = d?.views.find((v) => v.id === item?.view);
+  const line = d?.curves.find((c) => c.id === row.break?.item)?.points;
+  if (item?.kind !== 'curve' || item.role !== 'break' || view === undefined || line === undefined) {
+    return err(
+      invalid('a row break names a break curve of an attached drawing', {
+        row: row.id,
+        break: row.break,
+      }),
+    );
+  }
+  const base = drawingBaseView(view, d?.views ?? []);
+  const { frame } = drawingViewFrame(base);
+  return ok({
+    id: row.id,
+    viewFrame: {
+      origin: [0, 0, 0],
+      right: frame.right,
+      up: frame.up,
+      forward: frame.toward,
+    },
+    polyline2d: line,
+    inset: item.inset ?? 0,
+    tolerance: item.tolerance ?? 0.002,
+  });
+}
+
+function prepareSeamMeasurementInputs(
+  options: ShutLineMeasureOptions,
+  drawings: readonly ResolvedDrawing[],
+): Result<
+  {
+    readonly rustOptions: {
+      readonly table: readonly Record<string, unknown>[];
+      readonly step?: number;
+      readonly reach?: number;
+      readonly ends?: number;
+    };
+    readonly breaks: readonly RustPreResolvedBreak[];
+  },
+  ModelingError
+> {
+  const table: readonly SeamPair[] = Array.isArray(options?.table) ? options.table : [];
+  if (table.length === 0) return err(invalid('a seam table has at least one row'));
 
   const step = options.step ?? 0.01;
   const reach = options.reach ?? 0.012;
@@ -299,95 +233,173 @@ function prepareShutLineInputs(
     return err(invalid('ends is a number of meters >= 0', { ends }));
   }
 
+  const breaks: RustPreResolvedBreak[] = [];
+  const rustTable: Record<string, unknown>[] = [];
   for (const row of table) {
-    if (row !== null && typeof row === 'object') {
-      if (row.limits === null) {
-        const zone = row.zone ?? 'A';
-        return err(
-          invalid('limits is an object', {
-            id: row.id,
-            zone,
-            limits: row.limits,
-            zoneLimits: zone in DTS_ZONES ? DTS_ZONES[zone] : undefined,
-          }),
-        );
-      }
-      if (row.exception === null) {
-        return err(invalid('exception is an object', { id: row.id, exception: row.exception }));
-      }
-      if (row.clearance === null) {
-        return err(invalid('clearance.min is a positive number of meters', { id: row.id }));
-      }
-    }
+    const encoded = prepareSeamRow(row, drawings, breaks);
+    if (!encoded.ok) return encoded;
+    rustTable.push(encoded.value);
   }
 
-  return ok(breaks);
-}
-
-/** @internal Measure DTS shut-lines directly on a live `RustEditMesh` handle. */
-export function measureShutLinesOnRustMesh(
-  rustMesh: RustEditMesh,
-  options: ShutLineOptions,
-  drawings: readonly ResolvedDrawing[] = [],
-): Result<ShutLineReport, ModelingError> {
-  const prepared = prepareShutLineInputs(options, drawings);
-  if (!prepared.ok) return prepared;
-
-  const res = rustMeshShutLines(rustMesh, options, prepared.value);
-  if (!res.ok) return err(kernelErrorToModelingError(res.error));
-  if (!res.value.ok) return err(domainErrorToModelingError(res.value.error));
-
-  const raw = res.value.value;
-  const rows: ShutLineRow[] = raw.rows.map((row) => {
-    const { seamPoints: _seamPoints, ...rest } = row;
-    return rest as ShutLineRow;
-  });
   return ok({
-    rows,
-    pass: raw.pass,
-    counts: raw.counts,
+    rustOptions: {
+      table: rustTable,
+      ...(options.step === undefined ? {} : { step: options.step }),
+      ...(options.reach === undefined ? {} : { reach: options.reach }),
+      ...(options.ends === undefined ? {} : { ends: options.ends }),
+    },
+    breaks,
   });
 }
 
-export function measureShutLines(
-  mesh: EditMesh,
-  options: ShutLineOptions,
-  drawings: readonly ResolvedDrawing[] = [],
-): Result<ShutLineReport, ModelingError> {
-  const prepared = prepareShutLineInputs(options, drawings);
-  if (!prepared.ok) return prepared;
+function toPureGeometricReport(
+  rawRows: readonly Record<string, unknown>[],
+  hasPartTag: (tag: string) => boolean,
+): ShutLineMeasurementReport {
+  const rows: ShutLineMeasurementRow[] = rawRows.map((raw) => {
+    const id = raw.id as string;
+    const parts = raw.parts as readonly [string, string];
+    const samples = raw.samples as number;
+    const skipped = raw.skipped as number;
+    const coverage = raw.coverage as number;
+    const clearanceRaw = raw.clearance as
+      | { readonly distance: number; readonly at: Tuple3 }
+      | undefined;
+    const measured = samples > 0 || clearanceRaw !== undefined;
+    const unmeasuredReason: UnmeasuredSeamReason | undefined = measured
+      ? undefined
+      : !hasPartTag(parts[0]) || !hasPartTag(parts[1])
+        ? 'missing-part'
+        : 'no-stations';
+    return {
+      id,
+      parts,
+      measured,
+      ...(unmeasuredReason === undefined ? {} : { unmeasuredReason }),
+      samples,
+      skipped,
+      coverage,
+      ...(raw.declaredLength === undefined ? {} : { declaredLength: raw.declaredLength as number }),
+      ...(raw.measuredLength === undefined ? {} : { measuredLength: raw.measuredLength as number }),
+      ...(raw.uncovered === undefined
+        ? {}
+        : { uncovered: raw.uncovered as readonly ShutLineUncovered[] }),
+      ...(raw.gap === undefined ? {} : { gap: raw.gap as ShutLineStats }),
+      ...(raw.visualGap === undefined ? {} : { visualGap: raw.visualGap as ShutLineStats }),
+      ...(raw.flush === undefined ? {} : { flush: raw.flush as number }),
+      ...(raw.parallelism === undefined ? {} : { parallelism: raw.parallelism as number }),
+      ...(raw.symmetryDelta === undefined ? {} : { symmetryDelta: raw.symmetryDelta as number }),
+      ...(raw.worst === undefined
+        ? {}
+        : {
+            worst: raw.worst as {
+              readonly at: Tuple3;
+              readonly gap: number;
+              readonly flush: number;
+            },
+          }),
+      ...(raw.break === undefined
+        ? {}
+        : {
+            break: raw.break as {
+              readonly max: number;
+              readonly back: number;
+              readonly coverage: number;
+            },
+          }),
+      ...(clearanceRaw === undefined
+        ? {}
+        : { clearance: { distance: clearanceRaw.distance, at: clearanceRaw.at } }),
+    };
+  });
+  return { rows };
+}
 
-  const synced = syncTsToRust(mesh);
+function isModelSource(source: EditMesh | ShutLineMeshSource): source is ShutLineMeshSource {
+  return typeof (source as ShutLineMeshSource)._liveRustMesh === 'function';
+}
+
+/**
+ * Pure geometric shut-line and clearance measurement: samples seam stations, measures
+ * theoretical and visual two-side gaps, signed/bisector flush step, parallelism, symmetry delta,
+ * curve break deviation and unmeasured reasons without applying project-specific zone tolerances.
+ */
+export function measureShutLines(
+  source: EditMesh | ShutLineMeshSource,
+  options: ShutLineMeasureOptions,
+  drawingsArg?: readonly ResolvedDrawing[],
+): Result<ShutLineMeasurementReport, ModelingError> {
+  if (isModelSource(source)) {
+    if (source.poisoned !== undefined) return err(source.poisoned);
+    const drawings = drawingsArg ?? source.diagnostics?.().drawings ?? [];
+    const prepared = prepareSeamMeasurementInputs(options, drawings);
+    if (!prepared.ok) return prepared;
+    const liveStore = source._liveRustStore?.();
+    const rustMesh = liveStore?.rustMesh ?? source._liveRustMesh?.();
+    if (rustMesh === undefined) {
+      return err(modelingError('model-precondition', 'the session owns an active mesh', {}));
+    }
+    const res = rustMeshShutLines(
+      rustMesh,
+      prepared.value.rustOptions as unknown as Parameters<typeof rustMeshShutLines>[1],
+      prepared.value.breaks,
+    );
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
+    if (!res.value.ok) return err(domainErrorToModelingError(res.value.error));
+    const views = rustMesh.views();
+    const tagList = liveStore?.tagNames ?? [];
+    const hasTag = (name: string): boolean => {
+      const idx = tagList.indexOf(name);
+      if (idx < 0) return false;
+      const word = idx >>> 5;
+      const mask = 1 << (idx & 31);
+      for (let f = 0; f < views.faceHighWater; f++) {
+        if (((views.fGen[f] ?? 0) & 0x80000000) === 0) continue;
+        if (((views.fTags[f * views.tagWords + word] ?? 0) & mask) !== 0) return true;
+      }
+      return false;
+    };
+    return ok(
+      toPureGeometricReport(
+        res.value.value.rows as unknown as readonly Record<string, unknown>[],
+        hasTag,
+      ),
+    );
+  }
+
+  const drawings = drawingsArg ?? options.drawings ?? [];
+  const prepared = prepareSeamMeasurementInputs(options, drawings);
+  if (!prepared.ok) return prepared;
+  const synced = syncTsToRust(source);
   if (!synced.ok) return synced;
   const store = synced.value;
   try {
-    const res = rustMeshShutLines(store.rustMesh, options, prepared.value);
+    const res = rustMeshShutLines(
+      store.rustMesh,
+      prepared.value.rustOptions as unknown as Parameters<typeof rustMeshShutLines>[1],
+      prepared.value.breaks,
+    );
     if (!res.ok) return err(kernelErrorToModelingError(res.error));
     if (!res.value.ok) return err(domainErrorToModelingError(res.value.error));
-
-    const raw = res.value.value;
-    const rows: ShutLineRow[] = raw.rows.map((row) => {
-      const { seamPoints: _seamPoints, ...rest } = row;
-      return rest as ShutLineRow;
-    });
-    return ok({
-      rows,
-      pass: raw.pass,
-      counts: raw.counts,
-    });
+    const hasTag = (name: string): boolean => {
+      const idx = source.tagIndex(name, false);
+      return idx >= 0 && source.faces().some((f) => source.hasTag(f, idx));
+    };
+    return ok(
+      toPureGeometricReport(
+        res.value.value.rows as unknown as readonly Record<string, unknown>[],
+        hasTag,
+      ),
+    );
   } finally {
     store.dispose();
   }
 }
 
 export interface VisibilityOptions {
-  /** Viewpoints on a Fibonacci sphere around the bounding box (default 96). */
   readonly views?: number;
-  /** Roles that block sight (default form and detail: a tool is never part of the asset). */
   readonly occluders?: readonly PartRole[];
-  /** Sample points per face: the centroid, or the centroid and three points toward its corners (default 1). */
   readonly samples?: 1 | 4;
-  /** Exposure under which a part counts as hidden (default 0.02). */
   readonly minVisible?: number;
 }
 
@@ -399,9 +411,7 @@ export interface PartVisibility {
   readonly role: PartRole;
   readonly faces: number;
   readonly area: number;
-  /** Area-weighted share of the viewpoints facing a face that see it (0 hidden, 1 fully exposed). */
   readonly visible: number;
-  /** Viewpoints that see any face of the part. */
   readonly views: number;
   readonly tags: readonly string[];
 }
@@ -432,12 +442,10 @@ export interface VisibilitySceneSampler {
     otherFace?: number,
     otherNormal?: Tuple3,
   ): void;
-  /** Vectorized batch visibility query over all eyes in a single Rust FFI call. */
   sampleBatch(
     queries: readonly RustTriBvhVisibilityQuery[],
     recordSeen?: boolean,
   ): RustTriBvhVisibilityBatchResult;
-  /** Release the underlying Rust BVH handle early (also freed on GC). */
   dispose(): void;
 }
 

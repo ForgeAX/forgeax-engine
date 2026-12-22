@@ -1,5 +1,6 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { readMutationEpoch } from '@forgeax/engine-ecs/projection';
+import { readMutationEpoch, routeWorldError } from '@forgeax/engine-ecs/projection';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import * as K from '@forgeax/engine-render-kernel';
 import {
   type EcsLumenAutowireConfig,
@@ -43,7 +44,6 @@ const AUTOWIRE_COMPS: K.KernelAutowireComponents = {
   SpotLight: comp.SpotLight,
   Skylight: comp.Skylight,
   ScreenSpaceReflection: comp.ScreenSpaceReflection,
-  LightShafts: comp.LightShafts,
   VolumetricFog,
   Transform,
   GlobalTransform,
@@ -53,7 +53,8 @@ const AUTOWIRE_COMPS: K.KernelAutowireComponents = {
   exposureAutoUe: camC.CAMERA_EXPOSURE_MODE_AUTO_UE,
   aoInherit: AMBIENT_OCCLUSION_INHERIT,
   getActiveCameraEntity: (w) => getActiveCamera(w as World)?.entity,
-  resolveLightShafts: (raw) => comp.resolveLightShafts(raw as never) as never,
+  onLightShaftError: (world, error) =>
+    routeWorldError(world as World, error, { systemName: 'KernelRenderHost.light-shafts' }),
 };
 
 export class EcsAutowireSync extends K.KernelAutowireSync<World> {
@@ -64,7 +65,11 @@ export class EcsAutowireSync extends K.KernelAutowireSync<World> {
 
 export class EcsEnvSync extends K.KernelEnvSync {
   constructor() {
-    super({ Skylight: comp.Skylight, SkyboxBackground: comp.SkyboxBackground });
+    super({
+      Skylight: comp.Skylight,
+      SkyboxBackground: comp.SkyboxBackground,
+      Atmosphere: comp.Atmosphere,
+    });
   }
 }
 
@@ -91,7 +96,10 @@ export function createOitSubsurfaceFeatureSyncer(
       const camQ = ctx.world.query({ read: [camC.Camera] });
       if (camQ.ok)
         camQ.value.forEach((r) => {
-          if (r.get(camC.Camera).transparency === camC.TRANSPARENCY_WEIGHTED_BLENDED)
+          if (
+            ctx.world[worldRead].getFieldValue(r.entity, camC.Camera, 'transparency') ===
+            camC.TRANSPARENCY_WEIGHTED_BLENDED
+          )
             wantsOit = true;
         });
       const transparentFacts = [];

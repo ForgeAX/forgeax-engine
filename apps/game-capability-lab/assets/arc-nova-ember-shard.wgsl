@@ -53,7 +53,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let prism = 0.58 + 0.42 * cos(vec3<f32>(0.0, 2.1, 4.2) + input.uv.y * 11.0 + normal * 2.0);
   let emissive = input.emissive_intensity.rgb * input.emissive_intensity.a
     * (vec3<f32>(0.22) + input.color.rgb * 0.78);
-  let coat = clamp(input.surface.z, 0.0, 1.0);
+  let coat = saturate(input.surface.z);
   let rgb = input.color.rgb * (facet + bands * 0.22)
     + emissive * prism * (0.3 + fresnel * 0.9)
     + prism * coat * fresnel * 0.35;

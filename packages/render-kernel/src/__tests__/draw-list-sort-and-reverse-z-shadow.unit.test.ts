@@ -411,6 +411,7 @@ describe('Stream D1: TransparentSortConfig bits, Reverse-Z shadows, typed shadow
         calls.push(`shadow:${csm},${spot},${pt}`),
       set_scene_ltc_textures: (l: number, g: number) => calls.push(`ltc:${l},${g}`),
       set_scene_planar_reflection: (t: number, b: number) => calls.push(`planar:${t},${b}`),
+      set_reflection_probes: () => {},
     } as unknown as RawWasmWgpuKernel;
     const mod = {
       kernelWasmMemory: () => new WebAssembly.Memory({ initial: 1 }),
@@ -435,9 +436,16 @@ describe('Stream D1: TransparentSortConfig bits, Reverse-Z shadows, typed shadow
     // Backward-compat setSceneShadowMap forwards to setSceneShadowArrays(id, 0, 0).
     kernel.assets.setSceneShadowMap?.(21 as TextureId);
     kernel.assets.setSceneLtcTextures?.(31 as TextureId, 32 as TextureId);
+    expect(kernel.hasSceneReflectionBindings).toBe(false);
     kernel.assets.setScenePlanarReflection?.(41 as TextureId, 42 as BufferId);
 
     expect(calls).toEqual(['shadow:11,12,13', 'shadow:21,0,0', 'ltc:31,32', 'planar:41,42']);
+    expect(kernel.hasSceneReflectionBindings).toBe(true);
+    kernel.assets.setReflectionProbes?.({ pmremArray: 51 as TextureId, table: 52 as BufferId });
+    kernel.assets.setScenePlanarReflection?.(0, 0);
+    expect(kernel.hasSceneReflectionBindings).toBe(true);
+    kernel.assets.setReflectionProbes?.(undefined);
+    expect(kernel.hasSceneReflectionBindings).toBe(false);
 
     const rec = new FrameRecorder();
     rec.reset(1, 64, 64);

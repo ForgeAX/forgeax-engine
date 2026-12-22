@@ -10,6 +10,9 @@ const DEFAULT_EXCLUDED_PUBLIC_SKILLS = new Set([
   'forgeax-engine-debug',
   'forgeax-engine-evolve',
   'forgeax-engine-performance',
+  'forgeax-engine-shader-optimization',
+  'forgeax-engine-vsthree',
+  'forgeax-engine-wechat',
   'forgeax-scriptable-pack-review',
   'forgeax-engine-sdk',
 ]);

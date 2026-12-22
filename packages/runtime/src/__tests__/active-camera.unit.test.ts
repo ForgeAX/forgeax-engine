@@ -38,6 +38,12 @@ import {
   selectActiveCameraIndex,
   setActiveCamera,
 } from '../../../render/src/systems/active-camera';
+import {
+  applyReceivedScene,
+  createReceivedReplica,
+  decodeRenderPublication,
+} from '../publication/index';
+import { createRenderPublisher } from '../publication/record';
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -201,5 +207,52 @@ describe('w7 — extractFrame ActiveCamera selection', () => {
     void assets;
     const view = extractWorldViewToKernel(world, { width: 100, height: 100 });
     expect(view.camera.fov).toBeCloseTo(0.9, 5);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Layer C — worker publication round-trip preserves ActiveCamera.viewEntity
+// ═══════════════════════════════════════════════════════════════════════════════
+
+describe('w7 — ActiveCamera.viewEntity publication round-trip', () => {
+  it('publishes, decodes, and remaps both entity and viewEntity onto the received World', () => {
+    const sourceWorld = new World();
+    const assets = makeAssets();
+    const gameCamera = spawnCamera(sourceWorld, 0.8);
+    const observerCamera = spawnCamera(sourceWorld, 1.1);
+    setActiveCamera(sourceWorld, observerCamera, gameCamera);
+
+    const publisher = createRenderPublisher(sourceWorld, assets, {
+      worldId: 'test-world',
+      generation: 1,
+    });
+    try {
+      const candidate = publisher.prepare(0).unwrap();
+      expect(candidate.packet.metadata.activeCamera).toEqual({
+        entity: Number(observerCamera),
+        viewEntity: Number(gameCamera),
+      });
+      const decoded = decodeRenderPublication(candidate.message).unwrap();
+      expect(decoded.metadata.activeCamera).toEqual({
+        entity: Number(observerCamera),
+        viewEntity: Number(gameCamera),
+      });
+
+      const receivedWorld = new World();
+      const replica = createReceivedReplica(receivedWorld);
+      applyReceivedScene(receivedWorld, replica, decoded, () => false).unwrap();
+
+      const localObserver = replica.entity(Number(observerCamera));
+      const localGame = replica.entity(Number(gameCamera));
+      expect(localObserver).toBeDefined();
+      expect(localGame).toBeDefined();
+      expect(getActiveCamera(receivedWorld)).toEqual({
+        entity: localObserver,
+        viewEntity: localGame,
+      });
+      candidate.accept();
+    } finally {
+      publisher.dispose();
+    }
   });
 });

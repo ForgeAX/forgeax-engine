@@ -18,6 +18,8 @@ pub const SCENE_LIGHT_STRIDE_BYTES: usize = LIGHT_GPU_BYTES;
 /// - `MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS`: minimal layout (`0..=7, 14, 16, 22..=27`) when both
 ///   `extended_lighting` and `forward_extras` are disabled (`max_sampled_textures < 20`).
 pub const MESH_SCENE_GROUP_INDEX: u32 = 2;
+// Appending this sampler keeps all previous Vulkan descriptor indices stable.
+pub const MESH_SCENE_RAW_SHADOW_BINDING: u32 = 28;
 pub const MESH_SCENE_LIGHT_TREE_BINDING: u32 = 14;
 pub const MESH_SCENE_CLUSTER_DATA_BINDING: u32 = 16;
 pub const MESH_SCENE_HZB_BINDING: u32 = 17;
@@ -31,19 +33,22 @@ pub const MESH_SCENE_LTC_LAMBERT_BINDING: u32 = 24;
 pub const MESH_SCENE_LTC_GGX_BINDING: u32 = 25;
 pub const MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING: u32 = 26;
 pub const MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING: u32 = 27;
+/// UE 5.9 `FInstanceSceneData` / `InstancePayloadData` read-only storage buffer (`RandomID` + `PerInstanceCustomData`).
+pub const MESH_SCENE_INSTANCE_PAYLOAD_BINDING: u32 = 29;
 pub const REFLECTION_PROBE_TABLE_UNIFORM_BYTES: u64 = 800;
 /// Byte size of `PlanarReflectionUniform` (`mat4x4<f32>` 64B + 3 × `vec4<f32>` 48B = 112B).
 pub const PLANAR_REFLECTION_UNIFORM_BYTES: u64 = 112;
 /// Minimum vertex-stage storage buffers required by `LAYOUT_FAMILY_SCENE_4BGL`
-/// (`s_objects`, `s_skin_joints`, `s_instance_rows`; `s_lights` is fragment-only).
-pub const SCENE_4BGL_MIN_VERTEX_SSBOS: u32 = 3;
+/// (`s_objects`, `s_skin_joints`, `s_instance_payload`, `s_instance_rows`; `s_lights` is fragment-only).
+pub const SCENE_4BGL_MIN_VERTEX_SSBOS: u32 = 4;
 /// Minimum fragment-stage storage buffers required by base `LAYOUT_FAMILY_SCENE_4BGL`
-/// (`s_objects`, `s_lights`, `s_light_tree`, `s_cluster_data`, `s_instance_rows`).
-pub const SCENE_4BGL_MIN_FRAGMENT_SSBOS: u32 = 5;
+/// (`s_objects`, `s_lights`, `s_light_tree`, `s_cluster_data`, `s_instance_payload`, `s_instance_rows`).
+pub const SCENE_4BGL_MIN_FRAGMENT_SSBOS: u32 = 6;
 /// Thresholds for `extended_lighting` (adds bindings `8..=13, 15`: +2 fragment SSBOs, +4 textures).
 /// Combined sampled texture count: PBR (5 + 16 = 21) / Deferred (7 + 16 = 23) <= 28.
+/// Combined fragment SSBOs: 6 base + 2 extended = 8 <= WebGPU minimum spec floor.
 pub const EXTENDED_LIGHTING_MIN_SAMPLED_TEXTURES: u32 = 28;
-pub const EXTENDED_LIGHTING_MIN_STORAGE_BUFFERS: u32 = 7;
+pub const EXTENDED_LIGHTING_MIN_STORAGE_BUFFERS: u32 = 8;
 pub const EXTENDED_LIGHTING_MIN_ARRAY_LAYERS: u32 = 32;
 /// Threshold for `forward_extras` (adds bindings `17..=21`: HZB, SSR history, SSAO mask, probes).
 /// Base Wave D Group 2 uses 8 textures (7 w/o point); PBR=13, Deferred=15 <= 16 WebGPU floor.
@@ -57,7 +62,7 @@ pub const SKY_SH_UNIFORM_BYTES: usize = 112;
 pub const SKYLIGHT_UNIFORM_BYTES: usize = 80;
 pub const MESH_SCENE_BGL_BINDINGS: &[u32] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27,
+    26, 27, MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
 ];
 pub const MESH_SCENE_GROUP2_WGSL_BINDINGS: &[u32] = &[
     0,
@@ -81,6 +86,7 @@ pub const MESH_SCENE_GROUP2_WGSL_BINDINGS: &[u32] = &[
     MESH_SCENE_LTC_GGX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
+    MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
 ];
 pub const MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS: &[u32] = &[
     0,
@@ -99,6 +105,7 @@ pub const MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS: &[u32] = &[
     MESH_SCENE_LTC_GGX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
+    MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
 ];
 
 /// Returns the ordered list of Group 2 (`bgl_mesh_scene`) WGSL binding indices active for the
@@ -107,8 +114,9 @@ pub fn mesh_scene_group2_bindings(
     extended_lighting: bool,
     forward_extras: bool,
     point_shadow: bool,
+    raw_shadow: bool,
 ) -> Vec<u32> {
-    let mut out = Vec::with_capacity(28);
+    let mut out = Vec::with_capacity(29);
     out.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
     if extended_lighting {
         out.extend_from_slice(&[8, 9, 10, 11, 12, 13]);
@@ -136,7 +144,11 @@ pub fn mesh_scene_group2_bindings(
         MESH_SCENE_LTC_GGX_BINDING,
         MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING,
         MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
+        MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
     ]);
+    if raw_shadow {
+        out.push(MESH_SCENE_RAW_SHADOW_BINDING);
+    }
     out
 }
 
@@ -201,6 +213,7 @@ pub(crate) fn mesh_scene_layout_entries(
     forward_extras: bool,
     point_shadow: bool,
     filterable_f16: bool,
+    raw_shadow: bool,
 ) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = vec![
         wgpu::BindGroupLayoutEntry {
@@ -425,8 +438,34 @@ pub(crate) fn mesh_scene_layout_entries(
             },
             count: None,
         },
+        wgpu::BindGroupLayoutEntry {
+            binding: MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
     ]);
+    if raw_shadow {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: MESH_SCENE_RAW_SHADOW_BINDING,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+            count: None,
+        });
+    }
     entries
+}
+
+pub(super) fn create_raw_shadow_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    // Nearest + clamp-to-edge. Comparison sampling would discard the receiver depths.
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("kernel.shadow.raw-depth"),
+        ..Default::default()
+    })
 }
 
 impl Scene4BglState {
@@ -733,18 +772,11 @@ impl Scene4BglState {
             return Some(idx);
         }
         self.ensure_forward_shadow_project_layout(device);
-        if self.non_filtering_sampler.is_none() {
-            self.non_filtering_sampler = Some(device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("kernel.forward-shadow-proj.nonfilter-sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                min_filter: wgpu::FilterMode::Nearest,
-                mag_filter: wgpu::FilterMode::Nearest,
-                ..Default::default()
-            }));
+        if self.raw_shadow_sampler.is_none() && self.non_filtering_sampler.is_none() {
+            self.non_filtering_sampler = Some(create_raw_shadow_sampler(device));
         }
         let (bgl_view, _, _) = self.forward_shadow_project_layout.as_ref()?;
-        let nf_sampler = self.non_filtering_sampler.as_ref()?;
+        let nf_sampler = self.raw_shadow_sampler.as_ref().or(self.non_filtering_sampler.as_ref())?;
         let csm = csm_view
             .or(self.shadow_csm_view.as_ref())
             .unwrap_or(&self.default_shadow_view);
@@ -930,6 +962,16 @@ impl Scene4BglState {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
                     binding: 6,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
@@ -954,6 +996,16 @@ impl Scene4BglState {
                 wgpu::BindGroupLayoutEntry {
                     binding: 14,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -1173,6 +1225,10 @@ impl Scene4BglState {
                         resource: self.scene_lights_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.skin_joints_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 6,
                         resource: wgpu::BindingResource::Sampler(&self.env_cube_sampler),
                     },
@@ -1187,6 +1243,10 @@ impl Scene4BglState {
                     wgpu::BindGroupEntry {
                         binding: 14,
                         resource: self.scene_light_tree_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
+                        resource: self.instance_payload_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 32,
@@ -1459,7 +1519,7 @@ impl Scene4BglState {
         }
     }
 
-    fn make_visible_surface_rows_bg(
+    pub(super) fn make_visible_surface_rows_bg(
         device: &wgpu::Device,
         bgl_inst: &wgpu::BindGroupLayout,
         label: &str,
@@ -1660,27 +1720,43 @@ mod tests {
     }
 
     #[test]
+    fn vulkan_raw_shadow_slot_follows_every_mesh_scene_layout() {
+        for extended in [false, true] {
+            for extras in [false, true] {
+                for point in [false, true] {
+                    let entries = mesh_scene_layout_entries(extended, extras, point, true, true);
+                    let ids: Vec<_> = entries.iter().map(|entry| entry.binding).collect();
+                    assert_eq!(ids, mesh_scene_group2_bindings(extended, extras, point, true));
+                    assert_eq!(&ids[..ids.len()-1], mesh_scene_group2_bindings(extended, extras, point, false));
+                    assert_eq!(ids.last(), Some(&MESH_SCENE_RAW_SHADOW_BINDING));
+                    assert_eq!(entries.last().unwrap().ty, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mesh_scene_s_lights_is_fragment_only_and_bindings_match_ssot_tables() {
-        let full = mesh_scene_layout_entries(true, true, true, true);
+        let full = mesh_scene_layout_entries(true, true, true, true, false);
         let full_ids: Vec<u32> = full.iter().map(|e| e.binding).collect();
         assert_eq!(full_ids.as_slice(), MESH_SCENE_BGL_BINDINGS);
-        assert_eq!(full_ids, mesh_scene_group2_bindings(true, true, true));
+        assert_eq!(full_ids, mesh_scene_group2_bindings(true, true, true, false));
 
-        let no_ext = mesh_scene_layout_entries(false, true, true, true);
+        let no_ext = mesh_scene_layout_entries(false, true, true, true, false);
         let no_ext_ids: Vec<u32> = no_ext.iter().map(|e| e.binding).collect();
         assert_eq!(no_ext_ids.as_slice(), MESH_SCENE_GROUP2_WGSL_BINDINGS);
-        assert_eq!(no_ext_ids, mesh_scene_group2_bindings(false, true, true));
+        assert_eq!(no_ext_ids, mesh_scene_group2_bindings(false, true, true, false));
 
-        let base = mesh_scene_layout_entries(false, false, true, true);
+        let base = mesh_scene_layout_entries(false, false, true, true, false);
         let base_ids: Vec<u32> = base.iter().map(|e| e.binding).collect();
         assert_eq!(base_ids.as_slice(), MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS);
-        assert_eq!(base_ids, mesh_scene_group2_bindings(false, false, true));
+        assert_eq!(base_ids, mesh_scene_group2_bindings(false, false, true, false));
 
-        let base_no_point = mesh_scene_layout_entries(false, false, false, false);
+        let base_no_point = mesh_scene_layout_entries(false, false, false, false, false);
         let base_no_point_ids: Vec<u32> = base_no_point.iter().map(|e| e.binding).collect();
         assert_eq!(
             base_no_point_ids,
-            mesh_scene_group2_bindings(false, false, false)
+            mesh_scene_group2_bindings(false, false, false, false)
         );
         assert!(!base_no_point_ids.contains(&MESH_SCENE_SHADOW_POINT_BINDING));
         // Non-f16-filterable LTC bindings must request filterable=false so 64x64 rgba16float LUTs
@@ -1774,8 +1850,8 @@ mod tests {
                         )
                 })
                 .count();
-            // Group 2 vertex SSBOs: s_objects (0) and s_skin_joints (4); Group 3 adds s_instance_rows (0) = 3 total.
-            assert_eq!(vertex_ssbo_count, 2);
+            // Group 2 vertex SSBOs: s_objects (0), s_skin_joints (4), and s_instance_payload (29); Group 3 adds s_instance_rows (0) = 4 total.
+            assert_eq!(vertex_ssbo_count, 3);
         }
     }
 
@@ -1783,15 +1859,15 @@ mod tests {
     fn extended_lighting_and_forward_extras_limit_gates_match_thresholds() {
         let mut limits = wgpu::Limits::default();
         limits.max_sampled_textures_per_shader_stage = 28;
-        limits.max_storage_buffers_per_shader_stage = 6;
+        limits.max_storage_buffers_per_shader_stage = 7;
         limits.max_texture_array_layers = 256;
         assert!(
             !supports_extended_lighting_for_limits(false, &limits),
-            "6 SSBOs must NOT enable extended_lighting (requires >= 7)"
+            "7 SSBOs must NOT enable extended_lighting (requires >= 8)"
         );
         assert!(supports_forward_extras_for_limits(&limits));
 
-        limits.max_storage_buffers_per_shader_stage = 7;
+        limits.max_storage_buffers_per_shader_stage = 8;
         assert!(supports_extended_lighting_for_limits(false, &limits));
         assert!(
             !supports_extended_lighting_for_limits(true, &limits),

@@ -200,6 +200,57 @@ function createMockCAbiHost() {
 }
 
 describe('createCabiNativeAddon', () => {
+  it('preserves queued frame identity, exact byte windows, polls and execution errors', () => {
+    const { host } = createMockCAbiHost();
+    const seen: unknown[][] = [];
+    const addon = createCabiNativeAddon({
+      ...host,
+      kernelEnqueueFrame: (_, frame, width, height, culls, commands, uniforms) => {
+        seen.push([frame, width, height, [...culls], [...commands], [...uniforms]]);
+      },
+      kernelFinishFrameJson: (_, wait) => {
+        if (!wait) return '';
+        if (seen.length !== 1) throw new Error('plan rejected');
+        return JSON.stringify({ frameId: 13, pendingPipelineCount: 2, submittedDrawCount: 7 });
+      },
+    });
+    const kernel = new addon.NativeRenderKernelHandle(2, null);
+    const bytes = new Uint8Array([0, 2, 4, 6, 8]);
+    const enqueue = () =>
+      kernel.enqueueFrame(
+        13,
+        320,
+        180,
+        bytes.subarray(1, 3),
+        new Uint32Array([1, 0x04030201, 5]).subarray(1, 2),
+        bytes.subarray(3, 4),
+      );
+    enqueue();
+    expect(seen).toEqual([[13n, 320, 180, [2, 4], [1, 2, 3, 4], [6]]]);
+    expect(kernel.finishFrame(false)).toBeUndefined();
+    expect(kernel.finishFrame(true)).toEqual({
+      frameId: 13,
+      pendingPipelineCount: 2,
+      submittedDrawCount: 7,
+    });
+    enqueue();
+    expect(() => kernel.finishFrame(true)).toThrow('plan rejected');
+    kernel.dispose();
+  });
+
+  it('reports a missing native vertex override instead of acknowledging a no-op', () => {
+    const { host } = createMockCAbiHost();
+    const addon = createCabiNativeAddon(host);
+    const kernel = new addon.NativeRenderKernelHandle(2, null);
+    try {
+      expect(() => kernel.setMeshExternalVertexBuffer(17, 42)).toThrow(
+        'missing required capability: kernelSetMeshExternalVertexBuffer',
+      );
+    } finally {
+      kernel.dispose();
+    }
+  });
+
   it('batches Canvas2D draw ops into a single FXC2 flush before readback or upload', () => {
     const { host, calls } = createMockCAbiHost();
     const addon = createCabiNativeAddon(host);

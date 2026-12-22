@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { draft } from '../shell';
 import { expectContract } from './contract';
@@ -89,7 +90,7 @@ describe('applyDraft', () => {
 
   it('rejects walls or neutral faces that are not a prism about the direction', () => {
     const tilted = block([0.3, 0.2, 0.3]);
-    tilted.rotate(sel.all(), 'x', 10);
+    tilted.transform(sel.all(), rotateMatrix('x', 10));
     const wall = tilted.applyDraft(sides, {
       angle: 3,
       direction: [0, 1, 0],

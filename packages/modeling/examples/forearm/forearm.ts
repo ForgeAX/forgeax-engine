@@ -1,4 +1,5 @@
 import { type ArapOptions, type BendOptions, type Model, model, sel } from '@forgeax/engine-modeling';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { MECH } from '../mech-gt/proportions.ts';
 
@@ -79,7 +80,7 @@ export function buildForearm(
   // Raised plate over the wrist half of the outer face, its outline sharp.
   m.inset(sel.createdBy('guard', 'side').and(sel.facing('+x', 60)).and(inRows([-0.67, -0.43])), { thickness: 0.012, region: 'merged', label: 'panel' });
   m.extrude(sel.createdBy('panel', 'inner'), { distance: 0.01, region: 'merged', label: 'plate' });
-  m.markSharp(sel.createdBy('plate', 'top').boundary().or(sel.createdBy('plate').boundary()));
+  m.attributes(sel.createdBy('plate', 'top').boundary().or(sel.createdBy('plate').boundary()), { sharp: true });
 
   // Comparison session: the same blank, fitted with the plain bend deformer.
   const bent = session('bent');
@@ -89,20 +90,20 @@ export function buildForearm(
   m.arap(sel.all(), arapFit(p));
   // Fair the wrist panel ARAP bent; band, cuff and the plate's sharp outline stay put.
   m.smooth.implicit(inRows(ZONES.wristPanel), { lambda: 0.1, iterations: 2, pin: ['sharp', inRows(ZONES.pinned), inRows(ZONES.wristCuff)], preserveVolume: true });
-  m.assign(sel.tag('forearm'), 'paint');
-  m.assign(sel.createdBy('plate'), 'trim');
+  m.attributes(sel.tag('forearm'), { material: 'paint' });
+  m.attributes(sel.createdBy('plate'), { material: 'trim' });
   m.uv.project({ mode: 'box', scale: 0.25 });
-  m.translate(sel.all(), [...ELBOW]);
+  m.transform(sel.all(), translateMatrix([...ELBOW]));
 
   // Plain bend (bendFit): bend the elbow end, flip, bend the wrist end, flip back.
   bent.bend(sel.all(), bendFit(p).elbow);
-  bent.rotate(sel.all(), 'z', 180, [0, 0, 0]);
+  bent.transform(sel.all(), rotateMatrix('z', 180, [0, 0, 0]), { pivot: [0, 0, 0] });
   bent.bend(sel.all(), bendFit(p).wrist);
-  bent.rotate(sel.all(), 'z', 180, [0, 0, 0]);
-  bent.assign(sel.tag('forearm'), 'paint');
-  bent.assign(sel.createdBy('plate'), 'trim');
+  bent.transform(sel.all(), rotateMatrix('z', 180, [0, 0, 0]), { pivot: [0, 0, 0] });
+  bent.attributes(sel.tag('forearm'), { material: 'paint' });
+  bent.attributes(sel.createdBy('plate'), { material: 'trim' });
   bent.uv.project({ mode: 'box', scale: 0.25 });
-  bent.translate(sel.all(), [...ELBOW]);
+  bent.transform(sel.all(), translateMatrix([...ELBOW]));
   return m;
 }
 
@@ -124,10 +125,11 @@ export function compareFits(blank: Uint8Array, p: ForearmParameters = FOREARM_DE
   const measure = (fit: (copy: Model) => void): FitMetrics => {
     const copy = model();
     copy.append(blank);
-    const mesh = copy.editMesh;
-    const rest = new Map(mesh.vertices().map((v) => [v, mesh.position(v)] as const));
+    const before = copy.editMesh;
+    const rest = new Map(before.vertices().map((v) => [v, before.position(v)] as const));
     fit(copy);
     if (copy.poisoned !== undefined) throw copy.poisoned;
+    const mesh = copy.editMesh;
     const distance = (a: readonly number[], b: readonly number[]) => Math.hypot(...a.map((c, k) => c - (b[k] as number)));
     let max = 0;
     let sum = 0;
@@ -156,9 +158,9 @@ export function compareFits(blank: Uint8Array, p: ForearmParameters = FOREARM_DE
     arap: measure((copy) => copy.arap(sel.all(), arapFit(p))),
     bend: measure((copy) => {
       copy.bend(sel.all(), bendFit(p).elbow);
-      copy.rotate(sel.all(), 'z', 180, [0, 0, 0]);
+      copy.transform(sel.all(), rotateMatrix('z', 180, [0, 0, 0]), { pivot: [0, 0, 0] });
       copy.bend(sel.all(), bendFit(p).wrist);
-      copy.rotate(sel.all(), 'z', 180, [0, 0, 0]);
+      copy.transform(sel.all(), rotateMatrix('z', 180, [0, 0, 0]), { pivot: [0, 0, 0] });
     }),
   };
 }

@@ -19,12 +19,16 @@
       shading_model = COMPACT_PREINTEGRATED_SKIN;
       custom_d = encodeSubsurfaceMaterial(u_mat.subsurface.rgb, u_mat.subsurface.a);
     } else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
-      shading_model = COMPACT_TWO_SIDED_FOLIAGE;
+      shading_model = select(
+        COMPACT_TWO_SIDED_FOLIAGE,
+        COMPACT_TWO_SIDED_FOLIAGE | COMPACT_TWO_SIDED_FOLIAGE_UE5_BIT,
+        _model_code == 6u,
+      );
       let _dt_rgb = select(vec3<f32>(1.0), u_mat.subsurface.rgb, any(u_mat.subsurface.rgb > vec3<f32>(0.0)));
-      custom_d = encodeStandardDiffuseTransmission(vec4<f32>(_dt_rgb, clamp(u_mat.clip_control.w, 0.0, 1.0)), true);
+      custom_d = encodeStandardDiffuseTransmission(vec4<f32>(_dt_rgb, saturate(u_mat.clip_control.w)), true);
     } else if (u_mat.subsurface.a > 0.1 && any(u_mat.subsurface.rgb > vec3<f32>(0.0))) {
       shading_model = COMPACT_SUBSURFACE_PROFILE;
-      custom_d = (u32(round(clamp(u_mat.subsurface.a, 0.0, 1.0) * 255.0)) << 24u) | _compact_prof_id;
+      custom_d = (u32(round(saturate(u_mat.subsurface.a) * 255.0)) << 24u) | _compact_prof_id;
     }
     let compact_words = encodeCompactGBuffer(n, metallic, dielectric_f0_s, roughness, base, ao, shading_model, obj_flags);
     out.gbuffer_a = compact_words.x;

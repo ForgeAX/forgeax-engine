@@ -76,7 +76,7 @@ fn receiverClip(position : vec2<f32>, depth : f32) -> vec4<f32> {
 fn projectionGather(atlas : texture_depth_2d_array, layer : i32, uv : vec2<f32>,
     adjustedReference : vec4<f32>, baseReference : f32, invTransition : f32) -> vec4<f32> {
   let depth = textureGather(atlas, projectionDepthSampler, uv, layer);
-  return clamp(max(adjustedReference, vec4<f32>(baseReference)) - depth * invTransition, vec4<f32>(0.0), vec4<f32>(1.0));
+  return saturate(max(adjustedReference, vec4<f32>(baseReference)) - depth * invTransition);
 }
 
 fn projectionRow(left : vec4<f32>, right : vec4<f32>, phase : f32) -> vec2<f32> {
@@ -180,7 +180,7 @@ fn directionalCascadeBlend(first : u32, count : u32, viewDepth : f32) -> f32 {
   if (first + 1u >= count || blendFrac <= 0.0) { return 0.0; }
   let splitDist = view.splitPlanes[first].x;
   let start = splitDist * (1.0 - blendFrac);
-  return clamp((viewDepth - start) / max(splitDist - start, 1e-5), 0.0, 1.0);
+  return saturate((viewDepth - start) / max(splitDist - start, 1e-5));
 }
 
 fn receiverViewDepth(pixel : vec2<f32>, depth : f32, clip : vec4<f32>) -> f32 {
@@ -249,7 +249,7 @@ fn sampleShadow2dVogel(atlas : texture_depth_2d_array, uv : vec2<f32>, layer : i
     let pt = SHADOW_VOGEL_OFFSETS[i];
     let off = vec2<f32>(pt.x * rot.x - pt.y * rot.y, pt.x * rot.y + pt.y * rot.x);
     let sampleUv = clamp(uv + off * texel, physTexel * 0.5, extent - physTexel * 0.5);
-    let tapDepth = clamp(depthRef + max(0.0, dot(grad, sampleUv - uv)), 0.0, 1.0);
+    let tapDepth = saturate(depthRef + max(0.0, dot(grad, sampleUv - uv)));
     lit += textureSampleCompareLevel(atlas, shadowSampler, sampleUv, layer, tapDepth);
   }
   return lit * 0.2;
@@ -424,6 +424,13 @@ fn screenDirectionalCascade(clip : vec4<f32>, layer : u32, pixel : vec2<f32>,
       receiverAxisDepthDelta(coord, vec2<i32>(1, 0), depth, extent),
       receiverAxisDepthDelta(coord, vec2<i32>(0, 1), depth, extent));
     gradient = receiverShadowGradient(matrix, clip, projected, reliable);
+  }
+  if (profile == 8u) {
+    // Match the raw receiver. The projected path already binds a non-filtering sampler.
+    let first = view.splitPlanes[0];
+    let scale = 1.0 / max(1e-5, 2.5 * first.y / max(first.z, 1e-5));
+    return projectionPcf(shadowMap, i32(layer), projected.xy,
+      clamp(projected.z + view.cascadeMeta.y, 1e-5, 1.0), scale, 3u, select(vec2<f32>(0.0), gradient, view.splitPlanes[0].w < 0.5));
   }
   if (profile == 4u || profile == 5u || profile == 7u) {
     let texelGradient = select(vec2<f32>(0.0), gradient * screenToShadow.atlas.y, view.splitPlanes[0].w < 0.5);

@@ -12,6 +12,7 @@ import {
   sel,
   type Tuple3,
 } from '@forgeax/engine-modeling';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { BOW1, BOW2, G1, G2, HOOD, M1, M2, SKIN, TARGET } from './hood-data.ts';
 
@@ -283,7 +284,7 @@ export function buildPinJoint(d: number, name: string): Model {
       tag: `${name}-clevis`,
       material: 'steel',
     });
-    ch.rotate(sel.all(), 'x', -90);
+    ch.transform(sel.all(), rotateMatrix('x', -90));
     joint.append(ch, { translate: [0, yStart, 0] });
     void suffix;
   }
@@ -304,8 +305,8 @@ export function buildPinJoint(d: number, name: string): Model {
     tag: `${name}-lug`,
     material: 'steel',
   });
-  lug.rotate(sel.all(), 'x', -90);
-  lug.translate(sel.all(), [0, -lugT / 2, 0]);
+  lug.transform(sel.all(), rotateMatrix('x', -90));
+  lug.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, -lugT / 2, 0, 0, 1, 0]);
   lug.box({
     size: [d * 2.0, lugT, d * 1.4],
     center: [d * 2.5, 0, 0],
@@ -338,7 +339,7 @@ export function buildPinJoint(d: number, name: string): Model {
       tag: `${name}-${piece}`,
       material: 'steel',
     });
-    ann.rotate(sel.all(), 'x', -90);
+    ann.transform(sel.all(), rotateMatrix('x', -90));
     joint.append(ann, { translate: [0, yPos, 0] });
   }
   return joint;
@@ -354,9 +355,9 @@ export function buildHood(parameters: HoodParameters = HOOD_DEFAULTS, session: S
   const skin: Point2[] = [...SKIN.map(([x, y]) => [x, y - 0.004] as Point2), ...[...SKIN].reverse()];
   // The roof and windshield run across the whole car, past the mechanism planes.
   m.extrudePolygon({ points: skin, depth: parameters.width + 0.2, label: 'skin' });
-  m.translate(sel.createdBy('skin'), [0, 0, Math.min(parameters.hoodEdge, -0.2)]);
+  m.transform(sel.createdBy('skin'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, Math.min(parameters.hoodEdge, -0.2)]);
   m.extrudePolygon({ points: [...HOOD].reverse(), depth: parameters.width, label: 'hood' });
-  m.translate(sel.createdBy('hood'), [0, 0, parameters.hoodEdge]);
+  m.transform(sel.createdBy('hood'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, parameters.hoodEdge]);
   const [w, t] = parameters.bar;
   const trim = 2.5 * parameters.pin;
   const section: Point2[] = [
@@ -403,17 +404,17 @@ export function buildHood(parameters: HoodParameters = HOOD_DEFAULTS, session: S
     segments: 32,
     label: 'rod',
   });
-  cylinder.rotate(sel.all(), 'z', turn);
+  cylinder.transform(sel.all(), rotateMatrix('z', turn));
   m.append(cylinder.snapshot(), { translate: [C0[0], C0[1], zc] });
   for (const p of hoodPivots(parameters)) {
     const piece = buildPinJoint(parameters.pin, p.name);
-    piece.rotate(sel.all(), 'x', 90);
+    piece.transform(sel.all(), rotateMatrix('x', 90));
     // The clevis points away from the middle of the lug's swing, so the lug turns symmetrically.
     const middle = (p.swing[0] + p.swing[1]) / 2;
     const lugTurn = (p.lugAngle * 180) / Math.PI;
     const host = sel.all().minus(sel.createdBy(`${p.name}-lug`));
-    piece.rotate(host, 'z', lugTurn + middle);
-    piece.rotate(sel.createdBy(`${p.name}-lug`), 'z', lugTurn);
+    piece.transform(host, rotateMatrix('z', lugTurn + middle));
+    piece.transform(sel.createdBy(`${p.name}-lug`), rotateMatrix('z', lugTurn));
     m.append(piece.snapshot(), { translate: [p.at[0], p.at[1], p.z] });
   }
   m.uv.project({ mode: 'box', scale: 0.5 });

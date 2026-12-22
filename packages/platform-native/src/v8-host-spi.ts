@@ -29,6 +29,8 @@ export interface V8HostGlobals {
     readonly platform: NativeOsPlatform;
     readonly arch: 'arm64' | 'x64';
     readonly hardwareConcurrency: number;
+    readonly observedLogicalCores?: number;
+    readonly memoryGiB?: number;
     readonly v8Version?: string;
     readonly osVersion?: string;
     readonly deviceModel?: string;
@@ -156,6 +158,8 @@ export function createV8HostSpi(
     platform: host.platform,
     arch: host.arch,
     hardwareConcurrency: host.hardwareConcurrency,
+    ...(host.observedLogicalCores ? { observedLogicalCores: host.observedLogicalCores } : {}),
+    ...(host.memoryGiB ? { memoryGiB: host.memoryGiB } : {}),
     ...(typeof host.osVersion === 'string' && host.osVersion.length > 0
       ? { osVersion: host.osVersion }
       : {}),

@@ -24,7 +24,7 @@ function expectCurvedContract(m: Model): void {
 function cube(sharp = false): Model {
   const m = model();
   m.box({ size: [1, 1, 1], tag: 'shell' });
-  if (sharp) m.markSharp(sel.edges.all());
+  if (sharp) m.attributes(sel.edges.all(), { sharp: true });
   return m;
 }
 
@@ -81,7 +81,7 @@ describe('subdivide (compute job, TS Catmull-Clark baseline)', () => {
     const smooth = cube();
     smooth.subdivide(undefined, { levels: 2 });
     const creased = cube();
-    creased.markSharp(sel.edges.parallel('y'));
+    creased.attributes(sel.edges.parallel('y'), { sharp: true });
     expect(sharpEdges(creased.editMesh)).toBe(4);
     creased.subdivide(undefined, { levels: 2 });
     expect(sharpEdges(creased.editMesh)).toBe(16);
@@ -105,7 +105,7 @@ describe('subdivide (compute job, TS Catmull-Clark baseline)', () => {
       (() => {
         const copy = model();
         copy.append(m.snapshot());
-        copy.markSharp(sel.edges.all(), false);
+        copy.attributes(sel.edges.all(), { sharp: false });
         return copy.snapshot();
       })(),
     );
@@ -114,7 +114,7 @@ describe('subdivide (compute job, TS Catmull-Clark baseline)', () => {
   it('propagates material, label, role and tags to child faces', () => {
     const m = cube();
     m.inset(sel.facing('+y'), { thickness: 0.1, region: 'merged', label: 'pad' });
-    m.assign(sel.createdBy('pad', 'inner'), 'glow');
+    m.attributes(sel.createdBy('pad', 'inner'), { material: 'glow' });
     const r = m.subdivide(undefined, { levels: 2 });
     expect(r.status).toBe('ok');
     expect(m.count(sel.createdBy('pad', 'inner'))).toBe(16);
@@ -281,7 +281,7 @@ describe('subdivide (compute job, TS Catmull-Clark baseline)', () => {
         region: 'merged',
         label: 'recess',
       });
-      m.markSharp(sel.createdBy('recess').toEdges('touching'));
+      m.attributes(sel.createdBy('recess').toEdges('touching'), { sharp: true });
       return m;
     };
     const thin = panel(0.035);

@@ -7,9 +7,10 @@
 
 ## 快速开始
 
+- **特性树与单特性文档（首选入口）**：[特性目录](references/feature-catalog.md)（层次化能力总览，直链 `references/features/` 下的独立特性文档）。
 - **工程规则与命令**：游戏根目录 `AGENTS.md`。
 - **能力与默认行为**：[Engine 概览](ENGINE-OVERVIEW.md)。
-- **导入路径与签名**：[API 索引](references/api-index.md)（按需查阅，比翻 `node_modules` 更快）。
+- **导入路径与签名**：[API 索引](references/api-index.md)，或直接通过 `pnpm exec forgeax api <Symbol>` 按需查询精确的公共 TypeScript/WGSL 声明——支持点分成员（`Materials.standard`、`mat4.lookAt`）、逗号批量查询（`forgeax api "Atmosphere,Fog,PlanarReflection"`）、常量/参数表运行时值检查（`--values`）、符号/成员/模块增强搜索（`--search <词>`）、WGSL 表面契约查询（`--wgsl SurfaceInput`）与 `--facade <名>`，无需手翻 `node_modules`。
 - **CLI 参数**：`pnpm exec forgeax help --tree --json` 或 `pnpm exec forgeax help <command> --json`。
 
 在 Engine 安装目录外新建项目时需指定模板（`game-3d` 提供可运行的 3D 示例，`empty` 为空白起点；省略 `--template` 会返回 `engine-template-required`）：
@@ -102,35 +103,26 @@ export const hud: Plugin.Object<Record<string, never>> = {
 };
 ```
 
-## 专题技能路由（按需打开）
+## 特性树导航（按需查阅）
 
-引擎能力只有在 `forge.json`、插件、组件、资产或相机配置中显式使用时才会启用。按需打开对应技能即可：
+引擎能力只有在 `forge.json`、插件、组件、资产或相机配置中显式使用时才会启用。先看[特性目录](references/feature-catalog.md)，再按需打开其中链接的 1–3 篇单特性文档即可：
 
-| 需求 | 技能 |
+| 领域 | 特性树分支 |
 |:--|:--|
-| 帧循环、执行层级、输入、插件装配 | `forgeax-engine-app`、`forgeax-engine-ecs` |
-| 场景、资源导入（glTF/FBX/纹理/音频/字体）、Pack、GUID 加载 | `forgeax-engine-assets` |
-| `.pack.ts` 中的程序化或可编辑硬表面网格建模 | `forgeax-engine-modeling` |
-| PBR 材质、纹理、自定义 WGSL 着色器 | `forgeax-engine-material`、`forgeax-engine-shader` |
-| 光照、阴影、天空、雾、抗锯齿、后处理、体积云 | [`forgeax-engine-render-pipeline`](../forgeax-engine-render-pipeline/SKILL.zh-CN.md) |
-| 自定义体积云纹理组制作 | [`forgeax-engine-cloud-authoring`](../forgeax-engine-cloud-authoring/SKILL.zh-CN.md) |
-| 湖、河、海、波浪、泡沫、浮力、水下 | [`forgeax-engine-water`](../forgeax-engine-water/SKILL.zh-CN.md) |
-| 粒子、轨迹、条带、光束、GPU VFX | `forgeax-engine-vfx` |
-| 刚体、碰撞体、射线检测、角色运动 | `forgeax-engine-physics` |
-| 寻路、NavMesh、避障 | `forgeax-engine-navigation` |
-| HUD、菜单、弹窗、可移植 HTML/CSS UI | `forgeax-engine-ui` |
-| BGM、SFX、3D 空间音频、音频总线 | `forgeax-engine-audio` |
-| 即时模式调试图形 | `forgeax-engine-debug-draw` |
-| 黑帧、错误绑定、GPU Pass 检查 | `forgeax-engine-rhi-debug` |
-| CLI 命令、实时开发、预览、游玩脚本、打包 | [`forgeax-engine-cli`](../forgeax-engine-cli/SKILL.zh-CN.md) |
+| 帧循环、ECS、场景层级/路径、数学、输入、拾取 | `core`（`core.engine`、`core.types`、`core.math`、`core.plugin`、`core.ecs`、`core.scene`、`core.app`、`core.runtime`、`core.input`） |
+| Scriptable Pack、AssetRegistry、glTF/FBX/图像/网格导入、几何体、NavMesh、建模 | `assets`（`assets.pack`、`assets.runtime`、`assets.import`、`assets.gltf`、`assets.fbx`、`assets.image`、`assets.mesh-io`、`assets.geometry`、`assets.modeling`） |
+| 标准管线、光影、大气、体积云、雾效、GI、反射、PBR 材质、后处理、调试绘制、WGSL 着色器、水体、地形、VFX、3D 文字 | `rendering`（`rendering.render`、`rendering.shader`、`rendering.water`、`rendering.terrain`、`rendering.vfx`、`rendering.font`、`rendering.three`） |
+| 物理、骨骼动画、空间音频、可移植 UI/HUD、OpenXR/WebXR | `simulation`（`simulation.physics`、`simulation.animation`、`simulation.audio`、`simulation.ui`、`simulation.xr`） |
+| 微信小游戏目标 | `platform`（`platform.wechat`） |
+| DevKit CLI、实时取帧/求值/游玩、RHI GPU 截帧与回放、CPU 性能剖析 | `tooling`（`tooling.devkit`、`tooling.rhi-debug`、`tooling.profiler`） |
 
-如需查看引擎能力全名清单，可按需查阅[能力目录](references/feature-catalog.md)。
+完整特性列表与每篇特性文档直链见[特性目录](references/feature-catalog.md)。
 
 <a id="visual-inspection-commands"></a>
 
 ## 画面检查命令
 
-- `forgeax dev look --hide-ui true --json`：针对已运行的 `dev start --headless true` owner 截取场景 PNG（支持 `--viewports WxH,...`、`--cameras '[{position,target,lens?}]'` 其中 `lens.fov` 为弧度、`--view luminance` 与 `--samples '[[x,y]]'`）。
+- `forgeax dev look --hide-ui true --output <dir> --json`：针对已运行的 `dev start --headless true` owner 直接输出场景 PNG 到 `<dir>`（支持 `--viewports WxH,...`、`--cameras '[{name?,position,target,up?,lens?}]'` 其中 `lens.fov` 为弧度、`--view luminance` 与 `--samples '[[x,y]]'`）。
 - `forgeax asset preview --kind scene --guid <guid> --json`：不运行游戏逻辑，直接通过创作相机渲染 `SceneAsset`。
 - `forgeax project play <script> --json`：在全新运行时执行真实输入游玩脚本并应用 `dev verify` 验收门禁。
 

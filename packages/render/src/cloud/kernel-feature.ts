@@ -9,6 +9,7 @@ import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 //                  reconstruction with reprojected history -> in-place depth-aware resolve
 
 import {
+  type AtmosphereSkyKernelFeatureHandle,
   type BindingSetBuilder,
   type BindingSetId,
   CLOUD_SHADOW_SPATIAL_PASSES,
@@ -40,6 +41,7 @@ import {
   CLOUD_FRAME_MATERIAL_VEC4S,
   type CloudKernelMedium,
   cloudComposeWgsl,
+  cloudIblCubeWgsl,
   cloudProbeWgsl,
   cloudReconstructWgsl,
   cloudShadowFilterWgsl,
@@ -192,7 +194,7 @@ export function buildCloudComposeInPlaceWgsl(msaaDepth: boolean): string {
     )
     .replace(
       'return vec4f(max(cloud_compose_transport(background.rgb, vec4f(transport.rgb * cloud_pre_exp, transport.a)), vec3f(0.0)), background.a);',
-      'return vec4f(max(transport.rgb * cloud_pre_exp, vec3f(0.0)), clamp(transport.a, 0.0, 1.0));',
+      'return vec4f(max(transport.rgb * cloud_pre_exp, vec3f(0.0)), saturate(transport.a));',
     );
 }
 
@@ -408,6 +410,10 @@ export interface CloudKernelFeatureOptions {
   readonly samplesMotionInput?: boolean | undefined;
 }
 
+export type CloudKernelSkyCaptureSource = NonNullable<
+  Parameters<NonNullable<AtmosphereSkyKernelFeatureHandle['setCloudSkyCaptureSource']>>[0]
+>;
+
 export interface CloudKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   readonly shadowFeature: KernelRenderFeature<KernelStandardPipelineFrame>;
@@ -421,6 +427,8 @@ export interface CloudKernelFeatureHandle {
   readonly surfaceShadow: KernelStandardCloudShadowSource;
   /** The same map and placement at the layer's atmosphere strength, for the sky's ray march. */
   readonly atmosphereShadow: KernelStandardCloudShadowSource;
+  /** Real-time SkyLight cubemap capture hook compositing volumetric clouds over the physical sky. */
+  readonly skyCapture: CloudKernelSkyCaptureSource;
   inspect(): CloudKernelInspection;
   dispose(): void;
 }
@@ -470,6 +478,7 @@ export function createCloudKernelFeature(
     code: () => string,
     colorFormats: readonly GPUTextureFormat[],
     colorTargets?: readonly KernelColorTargetDesc[],
+    vertexEntryPoint = 'vs_main',
   ): Result<ShaderProgramId, KernelError> => {
     const existing = programs.get(key);
     if (existing !== undefined) return ok(existing);
@@ -478,7 +487,7 @@ export function createCloudKernelFeature(
     if (failed !== undefined) return failed;
     const registered = assets.registerShaderProgram({
       code: code(),
-      vertexEntryPoint: 'vs_main',
+      vertexEntryPoint,
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
       ...(colorTargets !== undefined ? { colorTargets } : { colorFormats }),
@@ -513,6 +522,10 @@ export function createCloudKernelFeature(
     if (shadow !== undefined) assets.destroyShaderProgram(shadow);
     programs.delete(`shadow.${programMediumKey}`);
     failedPrograms.delete(`shadow.${programMediumKey}`);
+    const iblCube = programs.get(`ibl-cube.${programMediumKey}`);
+    if (iblCube !== undefined) assets.destroyShaderProgram(iblCube);
+    programs.delete(`ibl-cube.${programMediumKey}`);
+    failedPrograms.delete(`ibl-cube.${programMediumKey}`);
     programMediumKey = undefined;
   };
   // Register only single-sample base shaders eagerly; MSAA (`texture_depth_multisampled_2d`)
@@ -582,6 +595,11 @@ export function createCloudKernelFeature(
 
   const frameData = new Float32Array(CLOUD_FRAME.floats);
   const frameBytes = new Uint8Array(frameData.buffer);
+  const iblFrameData = new Float32Array(CLOUD_FRAME.floats);
+  const iblFrameBytes = new Uint8Array(iblFrameData.buffer);
+  const iblCubeTargets: readonly KernelColorTargetDesc[] = [
+    { format: 'rgba16float', blendState: CLOUD_IN_PLACE_RESOLVE_BLEND_STATE },
+  ];
   const inverseViewProj = new Float32Array(16);
   const previousViewProj = new Float32Array(16);
   const shadowOrigin: [number, number, number] = [0, 0, 0];
@@ -802,10 +820,11 @@ export function createCloudKernelFeature(
     atmoState?: CloudAtmosphereFrameState | undefined,
   ): void => {
     const camera = frame.camera;
+    const isTemporalIsolated = camera.skipTemporal === true;
     kernelMat4Invert(camera.viewProj, inverseViewProj);
     frameData.set(inverseViewProj, CLOUD_FRAME.invViewProj);
     frameData.set(
-      hasPreviousViewProj ? previousViewProj : camera.viewProj,
+      !isTemporalIsolated && hasPreviousViewProj ? previousViewProj : camera.viewProj,
       CLOUD_FRAME.prevViewProj,
     );
     const phase = lastPhase * 2;
@@ -1145,6 +1164,7 @@ export function createCloudKernelFeature(
   ): Result<void, KernelError> => {
     let composeBindings = 0;
     const finishResolveFrame = (frame: KernelStandardPipelineFrame) => {
+      if (frame.camera.skipTemporal === true) return;
       previousViewProj.set(frame.camera.viewProj);
       hasPreviousViewProj = true;
       frames++;
@@ -1270,23 +1290,45 @@ export function createCloudKernelFeature(
       const slots: (TemporalHistorySlot | undefined)[] = [undefined, undefined, undefined];
       const slotNames = ['far', 'near', 'depth'] as const;
       let slotFrame = -1;
+      let slotSkipTemporal = false;
+      let slotWidth = -1;
+      let slotHeight = -1;
       const ensureSlots = (frame: KernelStandardPipelineFrame) => {
-        if (slotFrame === frames) return;
-        slotFrame = frames;
-        if (quarterExtent !== undefined) {
-          traceWidth = quarterExtent.width;
-          traceHeight = quarterExtent.height;
+        const skipTemporal = frame.camera.skipTemporal === true;
+        let nextTraceW: number;
+        let nextTraceH: number;
+        if (quarterExtent !== undefined && !skipTemporal) {
+          nextTraceW = quarterExtent.width;
+          nextTraceH = quarterExtent.height;
         } else {
           const internalW = Math.max(1, Math.round(frame.width * sceneScale));
           const internalH = Math.max(1, Math.round(frame.height * sceneScale));
-          traceWidth = Math.max(1, Math.ceil(Math.max(1, Math.ceil(internalW / 2)) / 2));
-          traceHeight = Math.max(1, Math.ceil(Math.max(1, Math.ceil(internalH / 2)) / 2));
+          nextTraceW = Math.max(1, Math.ceil(Math.max(1, Math.ceil(internalW / 2)) / 2));
+          nextTraceH = Math.max(1, Math.ceil(Math.max(1, Math.ceil(internalH / 2)) / 2));
         }
+        if (
+          slotFrame === frames &&
+          slotSkipTemporal === skipTemporal &&
+          slotWidth === nextTraceW &&
+          slotHeight === nextTraceH
+        ) {
+          return;
+        }
+        slotFrame = frames;
+        slotSkipTemporal = skipTemporal;
+        slotWidth = nextTraceW;
+        slotHeight = nextTraceH;
+        traceWidth = nextTraceW;
+        traceHeight = nextTraceH;
+        const prefix = skipTemporal
+          ? `${CLOUD_KERNEL_FEATURE}.capture-history`
+          : `${CLOUD_KERNEL_FEATURE}.history`;
         for (let index = 0; index < 3; index++) {
-          const acquired = historyPool.acquire(
-            `${CLOUD_KERNEL_FEATURE}.history-${slotNames[index]}`,
-            { width: traceWidth * 2, height: traceHeight * 2, format: lane },
-          );
+          const acquired = historyPool.acquire(`${prefix}-${slotNames[index]}`, {
+            width: traceWidth * 2,
+            height: traceHeight * 2,
+            format: lane,
+          });
           slots[index] = acquired.ok ? acquired.value : undefined;
         }
       };
@@ -1342,22 +1384,27 @@ export function createCloudKernelFeature(
       ) => {
         const current = layer as CloudKernelLayer;
         ensureSlots(frame);
-        const valid = slots.every((slot) => slot?.historyValid === true);
-        const didReset = pendingReset || !valid;
-        if (didReset) {
-          historyResets++;
-          phaseCounter = 0;
-          const reasons = [...pendingResetReasons];
-          if (!valid && !reasons.includes('allocation')) reasons.push('allocation');
-          if (reasons.length === 0) reasons.push('initialization');
-          lastResetReasons = reasons;
+        if (frame.camera.skipTemporal === true) {
+          lastPhase = 0;
+          historyUsed = false;
         } else {
-          lastResetReasons = [];
+          const valid = slots.every((slot) => slot?.historyValid === true);
+          const didReset = pendingReset || !valid;
+          if (didReset) {
+            historyResets++;
+            phaseCounter = 0;
+            const reasons = [...pendingResetReasons];
+            if (!valid && !reasons.includes('allocation')) reasons.push('allocation');
+            if (reasons.length === 0) reasons.push('initialization');
+            lastResetReasons = reasons;
+          } else {
+            lastResetReasons = [];
+          }
+          lastPhase = phaseCounter & 3;
+          historyUsed = valid && !pendingReset && hasPreviousViewProj;
+          pendingReset = false;
+          pendingResetReasons = [];
         }
-        lastPhase = phaseCounter & 3;
-        historyUsed = valid && !pendingReset && hasPreviousViewProj;
-        pendingReset = false;
-        pendingResetReasons = [];
         const hasAtmoTrans =
           atmoSources?.transmittance !== undefined ||
           current.atmosphereSources?.transmittance !== undefined;
@@ -1568,6 +1615,214 @@ export function createCloudKernelFeature(
     };
   };
 
+  /** Program clouds default `extinctionPerMeter` to `-1` (meaning "use authored material value"). */
+  const isCloudSkyCaptureEligible = (
+    current: CloudKernelLayer | undefined,
+  ): current is CloudKernelLayer => {
+    if (current === undefined || current.diagnosticMode !== 0) return false;
+    if (current.medium === 'program') {
+      return current.program !== undefined && current.extinctionPerMeter !== 0;
+    }
+    return current.extinctionPerMeter > 0;
+  };
+
+  /** Quantized SkyLight cubemap capture signature & pass preparation for real-time sky+cloud IBL. */
+  const skyCapture: CloudKernelSkyCaptureSource = {
+    getSignature(cameraPosition) {
+      const current = layer;
+      if (!isCloudSkyCaptureEligible(current)) {
+        return undefined;
+      }
+      const wx = Math.round(current.windOffsetMeters[0] / 32);
+      const wy = Math.round(current.windOffsetMeters[1] / 32);
+      const wz = Math.round(current.windOffsetMeters[2] / 32);
+      const cx = cameraPosition !== undefined ? Math.round(cameraPosition[0] / 64) : 0;
+      const cz = cameraPosition !== undefined ? Math.round(cameraPosition[2] / 64) : 0;
+      const toLight = normalize3(current.directionToLight);
+      const programParamSig =
+        current.medium === 'program' && current.program?.parameters !== undefined
+          ? Array.from(current.program.parameters, (v) => v.toFixed(3)).join(',')
+          : '';
+      return [
+        mediumKey(current),
+        current.historyEpoch,
+        current.bottomMeters.toFixed(1),
+        current.thicknessMeters.toFixed(1),
+        current.layoutScaleMeters.toFixed(1),
+        current.coverageBias.toFixed(3),
+        current.extinctionPerMeter.toExponential(3),
+        current.albedo[0].toFixed(3),
+        current.albedo[1].toFixed(3),
+        current.albedo[2].toFixed(3),
+        current.weights[0].toFixed(2),
+        current.weights[1].toFixed(2),
+        current.weights[2].toFixed(2),
+        current.weights[3].toFixed(2),
+        toLight[0].toFixed(3),
+        toLight[1].toFixed(3),
+        toLight[2].toFixed(3),
+        current.sunIlluminance[0].toFixed(2),
+        current.sunIlluminance[1].toFixed(2),
+        current.sunIlluminance[2].toFixed(2),
+        wx,
+        wy,
+        wz,
+        cx,
+        cz,
+        programParamSig,
+      ].join('|');
+    },
+    prepare(frame, resources, atmosphere) {
+      const current = layer;
+      if (!isCloudSkyCaptureEligible(current)) {
+        return undefined;
+      }
+      const key = mediumKey(current);
+      const wgsl = current.medium === 'program' ? current.program?.wgsl : undefined;
+      const programTextures = current.medium === 'program' ? current.program?.textures : undefined;
+      const programSamplerName =
+        current.medium === 'program' ? current.program?.samplerName : undefined;
+      const compiled = program(
+        `ibl-cube.${key}`,
+        () => cloudIblCubeWgsl(current.medium, wgsl, programTextures, programSamplerName),
+        [],
+        iblCubeTargets,
+        'vs_ibl_cube',
+      );
+      if (!compiled.ok) return undefined;
+
+      const writeIblVec = (offset: number, x: number, y: number, z: number, w: number) => {
+        iblFrameData[offset] = x;
+        iblFrameData[offset + 1] = y;
+        iblFrameData[offset + 2] = z;
+        iblFrameData[offset + 3] = w;
+      };
+      iblFrameData.fill(0);
+      const cam = frame.camera.position;
+      const camX = Math.round(cam[0] / 64) * 64;
+      const camY = Math.max(0, Math.min(cam[1], 1000));
+      const camZ = Math.round(cam[2] / 64) * 64;
+      writeIblVec(CLOUD_FRAME.camera, camX, camY, camZ, 0);
+      writeIblVec(
+        CLOUD_FRAME.layer,
+        current.bottomMeters,
+        current.thicknessMeters,
+        current.entryLimitMeters,
+        current.traceLimitMeters,
+      );
+      writeIblVec(
+        CLOUD_FRAME.optical,
+        current.layoutScaleMeters,
+        current.coverageBias,
+        current.extinctionPerMeter,
+        current.skipEmpty ? 1 : 0,
+      );
+      iblFrameData.set(current.albedo, CLOUD_FRAME.albedo);
+      writeIblVec(
+        CLOUD_FRAME.weights,
+        current.weights[0],
+        current.weights[1],
+        current.weights[2],
+        current.weights[3],
+      );
+      writeIblVec(
+        CLOUD_FRAME.windErosion,
+        current.windOffsetMeters[0],
+        current.windOffsetMeters[1],
+        current.windOffsetMeters[2],
+        current.weights[4],
+      );
+      writeIblVec(CLOUD_FRAME.probe, 0, 0, 0, current.useDetail ? 1 : 0);
+      const material = current.medium === 'program' ? current.program?.parameters : undefined;
+      for (let index = 0; index < CLOUD_FRAME_MATERIAL_VEC4S * 4; index++) {
+        iblFrameData[CLOUD_FRAME.material + index] = material?.[index] ?? 0;
+      }
+      const captureSamples = Math.max(
+        16,
+        Math.min(32, Math.round(CLOUD_BASE_VIEW_SAMPLES * current.viewSampleCountScale * 0.5)),
+      );
+      writeIblVec(CLOUD_FRAME.sampling, captureSamples, 48, current.stopTransmittance, 0);
+      writeIblVec(CLOUD_FRAME.phase, current.phase[0], current.phase[1], current.phase[2], 1.0);
+      writeIblVec(
+        CLOUD_FRAME.multipleScattering,
+        current.multipleScattering[0],
+        current.multipleScattering[1],
+        current.multipleScattering[2],
+        Math.max(0, Math.min(2, Math.round(current.multipleScattering[3]))),
+      );
+      writeIblVec(
+        CLOUD_FRAME.shadow,
+        current.selfShadow ? 1 : 0,
+        Math.max(2, Math.min(4, Math.round(current.shadowSamples))),
+        current.shadowDistanceMeters,
+        0,
+      );
+      const toLight = normalize3(current.directionToLight);
+      const groundSolar = current.groundSolarTransmittance ?? [1, 1, 1];
+      writeIblVec(
+        CLOUD_FRAME.skyAmbient,
+        current.skyRadiance[0],
+        current.skyRadiance[1],
+        current.skyRadiance[2],
+        1,
+      );
+      writeIblVec(
+        CLOUD_FRAME.environment,
+        current.perSampleTransmittance !== false ? 1 : 0,
+        current.skyLight ? 1 : 0,
+        0,
+        CLOUD_DISOCCLUSION_LIMIT_METERS,
+      );
+      writeIblVec(CLOUD_FRAME.sunDirection, toLight[0], toLight[1], toLight[2], 0);
+      writeIblVec(
+        CLOUD_FRAME.sunIlluminance,
+        current.sunIlluminance[0],
+        current.sunIlluminance[1],
+        current.sunIlluminance[2],
+        0,
+      );
+      writeIblVec(
+        CLOUD_FRAME.emissive,
+        current.emissivePerMeter[0],
+        current.emissivePerMeter[1],
+        current.emissivePerMeter[2],
+        0,
+      );
+      writeIblVec(CLOUD_FRAME.groundSolar, groundSolar[0], groundSolar[1], groundSolar[2], 0);
+      writeIblVec(
+        CLOUD_FRAME.atmosphereOriginRadius,
+        0,
+        0,
+        0,
+        atmosphere.planetRadiusMeters * 0.001,
+      );
+      writeIblVec(
+        CLOUD_FRAME.atmosphereGeometry,
+        atmosphere.atmosphereHeightMeters * 0.001,
+        0,
+        0,
+        0,
+      );
+      const tint = frame.envCubeTint;
+      writeIblVec(CLOUD_FRAME.fogColorDensity, tint?.[0] ?? 1, tint?.[1] ?? 1, tint?.[2] ?? 1, 1);
+      // Enable aerial perspective fade near the horizon, disable height fog in sky IBL capture.
+      writeIblVec(CLOUD_FRAME.fogHeightOpacity, 0, 0, 1, 0);
+
+      const slice = resources.writeUniform(iblFrameBytes);
+      const set = resources.beginBindingSet();
+      set.bindUniformSlice(0, slice.offset, slice.length);
+      bindMedium(set, 2, frame, current);
+      set.bindTexture(7, frame.defaultWhiteTexture);
+      bindProgramTextures(set, 8, current);
+      resources.bindTexture(set, 21, atmosphere.transmittance);
+      resources.bindTexture(set, 22, atmosphere.distantSkyLight);
+      return {
+        shader: compiled.value,
+        bindings: set.finish() as BindingSetId,
+      };
+    },
+  };
+
   return ok({
     feature,
     shadowFeature,
@@ -1658,6 +1913,7 @@ export function createCloudKernelFeature(
       castShadow(cameraPosition, wantsShadowMap()?.surfaceStrength ?? 0),
     atmosphereShadow: (cameraPosition) =>
       castShadow(cameraPosition, wantsShadowMap()?.atmosphereStrength ?? 0),
+    skyCapture,
     inspect() {
       const map = wantsShadowMap();
       const texture = publishedShadowTexture();

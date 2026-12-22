@@ -36,6 +36,7 @@ struct BlasStore<'a> {
     blas: Arc<Blas>,
     entries: hal::AccelerationStructureEntries<'a, dyn hal::DynBuffer>,
     scratch_buffer_offset: u64,
+    is_update: bool,
 }
 
 struct UnsafeTlasStore<'a> {
@@ -300,12 +301,18 @@ pub(crate) fn build_acceleration_structures(
         });
     }
 
-    let Some(scratch_size) =
-        wgt::BufferSize::new(max(scratch_buffer_blas_size, scratch_buffer_tlas_size))
-    else {
-        // if the size is zero there is nothing to build
+    let blas_present = !blas_storage.is_empty();
+    let tlas_present = !tlas_storage.is_empty();
+    if !blas_present && !tlas_present {
         return Ok(());
-    };
+    }
+
+    let raw_scratch_size = max(scratch_buffer_blas_size, scratch_buffer_tlas_size);
+    let scratch_size = wgt::BufferSize::new(
+        raw_scratch_size
+            .max(u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment).max(256)),
+    )
+    .unwrap();
 
     if scratch_size.get() == u64::MAX {
         return Err(crate::device::DeviceError::OutOfMemory.into());
@@ -346,9 +353,6 @@ pub(crate) fn build_acceleration_structures(
             scratch_buffer_offset: *scratch_buffer_offset,
         })
     }
-
-    let blas_present = !blas_storage.is_empty();
-    let tlas_present = !tlas_storage.is_empty();
 
     let raw_encoder = &mut state.raw_encoder;
 
@@ -935,9 +939,21 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 }
 
                 {
+                    let is_update = blas.update_mode
+                        == wgt::AccelerationStructureUpdateMode::PreferUpdate
+                        && blas
+                            .flags
+                            .contains(wgt::AccelerationStructureFlags::ALLOW_UPDATE)
+                        && blas.built_index.read().is_some()
+                        && !matches!(*blas.compacted_state.lock(), BlasCompactState::Compacted);
+                    let required_scratch = if is_update {
+                        blas.size_info.update_scratch_size
+                    } else {
+                        blas.size_info.build_scratch_size
+                    };
                     let scratch_buffer_offset = *scratch_buffer_blas_size;
                     *scratch_buffer_blas_size = scratch_buffer_blas_size.saturating_add(align_to(
-                        blas.size_info.build_scratch_size,
+                        required_scratch,
                         u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
                     ));
 
@@ -945,6 +961,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         blas: blas.clone(),
                         entries: hal::AccelerationStructureEntries::Triangles(triangle_entries),
                         scratch_buffer_offset,
+                        is_update,
                     });
                 }
             }
@@ -1064,9 +1081,21 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                 }
 
                 {
+                    let is_update = blas.update_mode
+                        == wgt::AccelerationStructureUpdateMode::PreferUpdate
+                        && blas
+                            .flags
+                            .contains(wgt::AccelerationStructureFlags::ALLOW_UPDATE)
+                        && blas.built_index.read().is_some()
+                        && !matches!(*blas.compacted_state.lock(), BlasCompactState::Compacted);
+                    let required_scratch = if is_update {
+                        blas.size_info.update_scratch_size
+                    } else {
+                        blas.size_info.build_scratch_size
+                    };
                     let scratch_buffer_offset = *scratch_buffer_blas_size;
                     *scratch_buffer_blas_size = scratch_buffer_blas_size.saturating_add(align_to(
-                        blas.size_info.build_scratch_size,
+                        required_scratch,
                         u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
                     ));
 
@@ -1074,6 +1103,7 @@ fn iter_blas<'snatch_guard: 'buffers, 'buffers>(
                         blas: blas.clone(),
                         entries: hal::AccelerationStructureEntries::AABBs(aabb_entries),
                         scratch_buffer_offset,
+                        is_update,
                     });
                 }
             }
@@ -1102,10 +1132,8 @@ fn map_blas<'a>(
         blas,
         entries,
         scratch_buffer_offset,
+        is_update,
     } = storage;
-    if blas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate {
-        log::debug!("only rebuild implemented")
-    }
     let raw = blas.try_raw(snatch_guard)?;
 
     let state_lock = blas.compacted_state.lock();
@@ -1115,17 +1143,22 @@ fn map_blas<'a>(
         ));
     }
 
-    if blas
-        .flags
-        .contains(wgpu_types::AccelerationStructureFlags::ALLOW_COMPACTION)
+    if !*is_update
+        && blas
+            .flags
+            .contains(wgpu_types::AccelerationStructureFlags::ALLOW_COMPACTION)
     {
         blases_compactable.push((blas.compaction_buffer.as_ref().unwrap().as_ref(), raw));
     }
     Ok(hal::BuildAccelerationStructureDescriptor {
         entries,
-        mode: hal::AccelerationStructureBuildMode::Build,
+        mode: if *is_update {
+            hal::AccelerationStructureBuildMode::Update
+        } else {
+            hal::AccelerationStructureBuildMode::Build
+        },
         flags: blas.flags,
-        source_acceleration_structure: None,
+        source_acceleration_structure: if *is_update { Some(raw) } else { None },
         destination_acceleration_structure: raw,
         scratch_buffer,
         scratch_buffer_offset: *scratch_buffer_offset,
@@ -1153,11 +1186,28 @@ fn build_blas<'a>(
     }
 
     if blas_present {
+        let has_update = blas_descriptors
+            .iter()
+            .any(|d| d.mode == hal::AccelerationStructureBuildMode::Update);
+        let (from_usage, to_usage) = if has_update {
+            (
+                hal::AccelerationStructureUses::BUILD_INPUT
+                    | hal::AccelerationStructureUses::BUILD_OUTPUT
+                    | hal::AccelerationStructureUses::SHADER_INPUT,
+                hal::AccelerationStructureUses::BUILD_OUTPUT
+                    | hal::AccelerationStructureUses::BUILD_INPUT,
+            )
+        } else {
+            (
+                hal::AccelerationStructureUses::BUILD_INPUT,
+                hal::AccelerationStructureUses::BUILD_OUTPUT,
+            )
+        };
         unsafe {
             cmd_buf_raw.place_acceleration_structure_barrier(hal::AccelerationStructureBarrier {
                 usage: hal::StateTransition {
-                    from: hal::AccelerationStructureUses::BUILD_INPUT,
-                    to: hal::AccelerationStructureUses::BUILD_OUTPUT,
+                    from: from_usage,
+                    to: to_usage,
                 },
             });
 

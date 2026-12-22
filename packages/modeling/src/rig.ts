@@ -24,7 +24,6 @@ import {
   toQuaternion,
 } from './affine';
 import { maxOf, minOf, pushAll } from './arrays';
-import { extractFaces } from './boolean';
 import { registerCapturedRig } from './capture';
 import {
   type ComputeJobReport,
@@ -34,7 +33,7 @@ import {
   runComputeJob,
   type SkinBone,
 } from './compute/job';
-import { SKIN_INFLUENCES, tsSkinBackend } from './compute/skin-ts';
+import { rustSkinBackend, SKIN_INFLUENCES } from './compute/skin-rust';
 import { atan2, hypot3 } from './dmath';
 import {
   degenerateGeometry,
@@ -69,39 +68,28 @@ import {
   testPose,
 } from './interference';
 import { rigActuation, solidProperties } from './mass';
-import type { EditMesh } from './mesh';
+import { type EditMesh, nextPatchId } from './mesh';
 import { meshShells } from './mesh-topology';
 import type { Model, OpStatus } from './model';
-import { model } from './model';
 import { rigMotionReport } from './motion-report';
 import { rigPhaseClaims, rigSweep, type SweepOverlap, type SweptVolume } from './motion-space';
 import {
   convexHull,
   insideMargin,
   lineOfAction,
-  NEGATIVE_SPACE,
   negativeSpace,
-  type PoseCode,
   type PoseReport,
   type PoseReportOptions,
   rigStopReport,
   silhouetteFill,
 } from './pose-report';
 import type { Point2 } from './primitives';
-import { type Coverage, coverageOf, type Issue } from './report';
-import {
-  buildPiece,
-  type MountedJoint,
-  type MountHardwareOptions,
-  type MountHardwareReport,
-  planHardware,
-} from './rig-hardware';
+import type { Coverage, Issue } from './report';
 import {
   AXES,
   clampValue,
   compileJoints,
   finite,
-  isRange,
   KEY,
   lerp,
   motion,
@@ -123,8 +111,7 @@ import {
   orientation,
   solveLinear,
 } from './rig-loops';
-import { buildRigManifest, type RigManifest } from './rig-manifest';
-import { type FaceSelector, sel, triangleCount } from './selectors';
+import type { FaceSelector } from './selectors';
 import { type DraftFace, draftFace, draftInputs, SurfaceQuery } from './shell';
 
 export type { Affine, Angles } from './affine';
@@ -299,16 +286,9 @@ export interface MotionReportOptions {
   readonly fps?: number;
   /** Joint speed below which a group is still (rad/s or m/s, default 0.02). */
   readonly still?: number;
-  /** Optional time stamps to check for a still hold of `hold` frames after each (default 8). */
+  /** Optional time stamps at which to count following still frames. */
   readonly readPoints?: readonly { readonly phase: string; readonly at: number }[];
-  readonly hold?: number;
 }
-
-/**
- * Readability of a motion: `concurrent` when fewer than 90 % of the frames move at
- * most one main group, `short-hold` when a read point is not followed by a still hold.
- */
-export type MotionCode = 'concurrent' | 'short-hold';
 
 export interface MotionReport {
   readonly fps: number;
@@ -325,8 +305,6 @@ export interface MotionReport {
     readonly at: number;
     readonly held: number;
   }[];
-  /** What fails (severity `warn`), with the measured values in `detail`. */
-  readonly issues: readonly Issue<MotionCode>[];
 }
 
 export interface RigSweepOptions extends PoseOptions {
@@ -422,10 +400,10 @@ export interface ReleaseReport {
 }
 
 /** Steel, the default density of `actuation` (kg/m^3). */
-export const STEEL_DENSITY = 7850;
+const DEFAULT_ACTUATION_DENSITY = 7850;
 
 export interface ActuationOptions extends PoseOptions {
-  /** Density of every part, or per part name (kg/m^3, default `STEEL_DENSITY`). */
+  /** Density of every part, or per part name (kg/m^3, default 7850). */
   readonly density?: number | Readonly<Record<string, number>>;
   /** Gravity in model space (m/s^2, default [0, -9.81, 0]). */
   readonly gravity?: Tuple3;
@@ -818,32 +796,6 @@ export class Rig {
   /** Output source key of the last finish() (`scene/<key>`); absent before it. */
   get output(): string | undefined {
     return this.exported === undefined ? undefined : `scene/${this.exported.key}`;
-  }
-
-  /**
-   * The joint manifest: joint kinds, axes, limits, stops, mimic relations and part bindings as a
-   * schema-validated document a game can pose without this class. Refuses rigs with closed loops.
-   */
-  manifest(): Result<RigManifest, ModelingError> {
-    if (this.failure !== undefined) return err(this.failure);
-    const parts = this.resolveAll();
-    if (!parts.ok) return parts;
-    return buildRigManifest({
-      joints: this._table,
-      parts: parts.value.parts
-        .map((p) => ({
-          part: p.name,
-          joints: [p.joint],
-          skinned: false,
-        }))
-        .concat(
-          parts.value.skins.map((s) => ({ part: s.name, joints: [...s.joints], skinned: true })),
-        ),
-      loops: this.closures.length > 0,
-      ...(this.exported === undefined
-        ? {}
-        : { finished: { key: this.exported.key, form: this.exported.form } }),
-    });
   }
 
   /** The clips the last finish() exported with `clips`: name, source key, loop, duration, frames. */
@@ -1348,13 +1300,15 @@ export class Rig {
   > {
     const weights: { joint: number; rest: Tuple3; mass: number }[] = [];
     const massless: string[] = [];
+    const snap = this.source.readSnapshot();
     for (const part of parts) {
       if (!part.closed) {
         massless.push(part.name);
         continue;
       }
-      const d = typeof density === 'number' ? density : (density?.[part.name] ?? STEEL_DENSITY);
-      const props = solidProperties(this.source.editMesh, part.faces, d);
+      const d =
+        typeof density === 'number' ? density : (density?.[part.name] ?? DEFAULT_ACTUATION_DENSITY);
+      const props = solidProperties(snap, part.faces, d);
       if (!props.ok) return props;
       weights.push({ joint: part.joint, rest: props.value.centroid, mass: props.value.mass });
     }
@@ -1441,7 +1395,7 @@ export class Rig {
       up[2] * across[0] - up[0] * across[2],
       up[0] * across[1] - up[1] * across[0],
     ]);
-    const mesh = this.source.editMesh;
+    const mesh = this.source.readSnapshot();
     const deltas = this.deltas(resolved.value, posed.value);
     const feet: { part: string; gap: number; grounded: boolean }[] = [];
     const support: Point2[] = [];
@@ -1505,90 +1459,14 @@ export class Rig {
       ),
     };
     const line = lineOfAction(shape.raster);
-    const issues: Issue<PoseCode>[] = [];
-    const flag = (code: PoseCode, detail: Readonly<Record<string, unknown>>) =>
-      issues.push({ code, severity: 'warn', detail });
-    let counterTilt: number | undefined;
-    let contrapposto: boolean | undefined;
-    if (hips.value !== undefined && shoulders.value !== undefined) {
-      counterTilt = shoulders.value - hips.value;
-      contrapposto =
-        hips.value * shoulders.value < 0 &&
-        Math.abs(counterTilt) >= 5 &&
-        Math.abs(counterTilt) <= 15;
-      if (!contrapposto) {
-        flag('no-contrapposto', { hips: hips.value, shoulders: shoulders.value, counterTilt });
-      }
-    }
-    if (margin !== undefined && !(margin > 0)) flag('unbalanced', { margin, centroid });
-    const lifted = feet.filter((f) => !f.grounded);
-    if (lifted.length > 0) flag('not-grounded', { feet: lifted, contact });
-    if (silhouette.fill < 0.41) flag('thin-silhouette', { fill: silhouette.fill, threshold: 0.41 });
-    if (silhouette.negativeSpace < NEGATIVE_SPACE) {
-      flag('no-negative-space', {
-        negativeSpace: silhouette.negativeSpace,
-        threshold: NEGATIVE_SPACE,
-      });
-    }
-    if (line.shape === 'straight') flag('straight-line-of-action', { deviation: line.deviation });
-    if (massless.length > 0) flag('massless', { parts: massless });
-    const lineSubject = ['hips/shoulders'];
-    const haveLine = hips.value !== undefined && shoulders.value !== undefined;
-    const haveFeet = (options.feet ?? []).length > 0;
-    const haveMass = mass !== 0;
-    const coverage = coverageOf<PoseCode>(
-      {
-        'no-contrapposto': lineSubject,
-        unbalanced: ['balance'],
-        'not-grounded': haveFeet ? (options.feet as readonly string[]) : ['feet'],
-        'thin-silhouette': ['silhouette'],
-        'no-negative-space': ['silhouette'],
-        'straight-line-of-action': ['silhouette'],
-        massless: resolved.value.map((part) => part.name),
-      },
-      {
-        ...(haveLine ? { 'no-contrapposto': new Set(lineSubject) } : {}),
-        ...(haveFeet && haveMass ? { unbalanced: new Set(['balance']) } : {}),
-        ...(haveFeet ? { 'not-grounded': new Set(feet.map((f) => f.part)) } : {}),
-        'thin-silhouette': new Set(['silhouette']),
-        'no-negative-space': new Set(['silhouette']),
-        'straight-line-of-action': new Set(['silhouette']),
-        massless: new Set(resolved.value.map((part) => part.name)),
-      },
-      [
-        ...(haveLine
-          ? []
-          : [
-              {
-                code: 'no-contrapposto' as const,
-                subject: 'hips/shoulders',
-                reason:
-                  options.hips === undefined && options.shoulders === undefined
-                    ? ('not-requested' as const)
-                    : ('missing-input' as const),
-              },
-            ]),
-        ...(haveFeet
-          ? haveMass
-            ? []
-            : [
-                {
-                  code: 'unbalanced' as const,
-                  subject: 'balance',
-                  reason: 'missing-input' as const,
-                },
-              ]
-          : [
-              { code: 'unbalanced' as const, subject: 'balance', reason: 'not-requested' as const },
-              { code: 'not-grounded' as const, subject: 'feet', reason: 'not-requested' as const },
-            ]),
-      ],
-    );
+    const counterTilt =
+      hips.value !== undefined && shoulders.value !== undefined
+        ? shoulders.value - hips.value
+        : undefined;
     return ok({
       ...(hips.value === undefined ? {} : { hips: hips.value }),
       ...(shoulders.value === undefined ? {} : { shoulders: shoulders.value }),
       ...(counterTilt === undefined ? {} : { counterTilt }),
-      ...(contrapposto === undefined ? {} : { contrapposto }),
       centroid,
       support: hull,
       ...(margin === undefined ? {} : { margin }),
@@ -1597,9 +1475,6 @@ export class Rig {
       lineOfAction: line,
       massless,
       clamped: posed.value.clamped,
-      coverage,
-      pass: issues.length === 0 && coverage.checked.length > 0,
-      issues,
     });
   }
 
@@ -2371,167 +2246,6 @@ export class Rig {
    * other parts, of the other joints' hardware and of `within`; what cannot is reported in
    * `unroutable` and not built.
    */
-  mountHardware(options: MountHardwareOptions = {}): MountHardwareReport {
-    if (this.failure !== undefined) {
-      return {
-        status: 'skipped',
-        joints: [],
-        pieces: 0,
-        triangles: 0,
-        embedded: 0,
-        unroutable: [],
-      };
-    }
-    const fail = (error: ModelingError): MountHardwareReport => {
-      this.failure = error;
-      return {
-        status: 'failed',
-        joints: [],
-        pieces: 0,
-        triangles: 0,
-        embedded: 0,
-        unroutable: [],
-        error,
-      };
-    };
-    const resolved = this._resolve();
-    if (!resolved.ok) return fail(resolved.error);
-    for (const [name, value] of [
-      ['clearance', options.clearance],
-      ['seat', options.seat],
-      ['gap', options.gap],
-    ] as const) {
-      if (value !== undefined && (!finite(value) || value < 0)) {
-        return fail(
-          modelingError('model-invalid-argument', `a non-negative ${name} in meters`, {
-            [name]: value,
-          }),
-        );
-      }
-    }
-    const parts = resolved.value;
-    const mesh = this.source.editMesh;
-    const geometry = parts.map((p) => partGeometry(mesh, p.name, p.faces, p.closed));
-    const rest = this.pose({});
-    if (!rest.ok) return fail(rest.error);
-    const joints = this._table.map((j) => {
-      const m = j.restWorld;
-      const [x, y, z] = j.axis;
-      return {
-        name: j.name,
-        parent: j.parent,
-        kind: j.kind,
-        axis: [
-          (m[0] as number) * x + (m[1] as number) * y + (m[2] as number) * z,
-          (m[4] as number) * x + (m[5] as number) * y + (m[6] as number) * z,
-          (m[8] as number) * x + (m[9] as number) * y + (m[10] as number) * z,
-        ] as Tuple3,
-        anchor: [m[3], m[7], m[11]] as Tuple3,
-        ...(j.kind === 'prismatic' && isRange(j.limits) ? { limits: j.limits } : {}),
-      };
-    });
-    const roots = this.rootJoints(options.roots);
-    if (!roots.ok) return fail(roots.error);
-    const placement = this.placement(parts, rest.value);
-    // Joints existing hardware already links at rest keep it and get no element; neither
-    // do the roots and the joints above them, which never move the structure.
-    const unlinked = new Set(
-      this.groupsAt(parts, geometry, placement, options.gap ?? 5e-4, options.hardware, roots.value)
-        .unlinked,
-    );
-    const linked = new Set(parts.map((p) => p.joint).filter((j) => !unlinked.has(j)));
-    for (const r of roots.value) {
-      for (let j = r; j >= 0; j = (this._table[j] as JointRecord).parent) linked.add(j);
-    }
-    // Clearance holds in every given pose: per pose, each joint's rest-to-posed transform.
-    const frames: Affine[][] = [];
-    for (const pose of options.poses ?? []) {
-      const posedPose = this.pose(pose, options);
-      if (!posedPose.ok) return fail(posedPose.error);
-      frames.push(
-        this._table.map((joint, j) =>
-          multiply((posedPose.value.joints[j] as JointPose).world, invertRigid(joint.restWorld)),
-        ),
-      );
-    }
-    const plan = planHardware(
-      joints,
-      parts.map((p, i) => ({ joint: p.joint, geometry: geometry[i] as PartGeometry })),
-      placement,
-      linked,
-      frames,
-      options,
-    );
-    const scratch = model();
-    for (const piece of plan.pieces) {
-      const material = piece.material === 'metal' ? options.metal : options.frame;
-      buildPiece(
-        scratch,
-        piece,
-        `hardware:${(this._table[piece.joint] as JointRecord).name}`,
-        material,
-      );
-    }
-    // Hardware carries the UV channels the session's parts carry (box projected).
-    for (const channel of ['uv0', 'uv1'] as const) {
-      if (channel === 'uv0' || this.source.editMesh.channels.has(channel)) {
-        scratch.uv.project({ mode: 'box', scale: 0.25, channel });
-      }
-    }
-    if (scratch.poisoned !== undefined) return fail(scratch.poisoned);
-    const triangles = triangleCount(scratch.editMesh);
-    if (plan.pieces.length > 0) {
-      const appended = this.source.append(scratch.snapshot(), { label: 'hardware' });
-      if (appended.status !== 'ok') {
-        return fail(
-          appended.error ?? modelingError('model-invalid-argument', 'the hardware appends', {}),
-        );
-      }
-    }
-    const mounted: MountedJoint[] = [];
-    for (const row of plan.joints) {
-      const name = (this._table[row.index] as JointRecord).name;
-      if (!plan.pieces.some((p) => p.joint === row.index)) continue;
-      const part = `mount-${name}`;
-      const bound = this.bindRigid(sel.tag(`hardware:${name}`), name, { part });
-      if (bound.status !== 'ok')
-        return fail(
-          bound.error ?? modelingError('model-invalid-argument', 'the mount binds', { part }),
-        );
-      for (const [i, tolerance] of plan.seats.get(row.index) ?? []) {
-        this.designed.push({ parts: [part, (parts[i] as ResolvedPart).name], tolerance });
-      }
-      const { index: _index, ...rest } = row;
-      mounted.push({
-        joint: name,
-        part,
-        pieces: plan.pieces.filter((p) => p.joint === row.index).length,
-        ...rest,
-      });
-    }
-    // Parent-side halves ride joints whose own row may list no element pieces.
-    for (const index of new Set(plan.pieces.map((p) => p.joint))) {
-      if (plan.joints.some((row) => row.index === index)) continue;
-      const name = (this._table[index] as JointRecord).name;
-      const bound = this.bindRigid(sel.tag(`hardware:${name}`), name, { part: `mount-${name}` });
-      if (bound.status !== 'ok')
-        return fail(bound.error ?? modelingError('model-invalid-argument', 'the mount binds', {}));
-    }
-    const nameOf = (j: number) => (this._table[j] as JointRecord).name;
-    return {
-      status: 'ok',
-      joints: mounted,
-      pieces: plan.pieces.length,
-      triangles,
-      embedded: plan.embedded,
-      unroutable: plan.unroutable.map((u) => ({
-        joint: nameOf(u.joint),
-        what: u.what,
-        parts: u.parts.map((i) => (parts[i] as ResolvedPart).name),
-      })),
-    };
-  }
-
   /**
    * Whether every rigid part hangs off the root through touching hardware at each pose
    * (F1 criterion 13). Parts connect when their surfaces come within `gap` (or one encloses
@@ -2557,7 +2271,7 @@ export class Rig {
     }
     const roots = this.rootJoints(options.roots);
     if (!roots.ok) return roots;
-    const mesh = this.source.editMesh;
+    const mesh = this.source.readSnapshot();
     const parts: ResolvedPart[] = [];
     for (const part of resolved.value) {
       const closed: boolean[] = [];
@@ -2783,9 +2497,9 @@ export class Rig {
         );
       return ok(slots.map((n) => guid(options.materials?.[n] as string)));
     };
-    const mesh = this.source.editMesh;
+    const mesh = this.source.readSnapshot();
     if (options.form === 'skinned') {
-      const skinned = this.skinnedMesh(all.value, normals);
+      const skinned = this.skinnedMesh(all.value, normals, mesh);
       if (!skinned.ok) {
         const cause = skinned.error;
         return modelingFailure(
@@ -3062,7 +2776,7 @@ export class Rig {
         "bindRigid(sel.all(), '<root joint>') binds the whole session",
       );
     }
-    const mesh = this.source.editMesh;
+    const mesh = this.source.readSnapshot();
     const owner = new Map<number, number>();
     for (const [b, binding] of this.bindings.entries()) {
       const ids = binding.faces.resolve(mesh);
@@ -3152,8 +2866,12 @@ export class Rig {
   }
 
   /** Run (or reuse) the `skin.bind` job of one region and map it back to rig joints. */
-  private skinWeights(skin: ResolvedSkin, resolved: Resolved): Result<SkinWeights, ModelingError> {
-    const compacted = this.source.editMesh._compactFaces(skin.faces);
+  private skinWeights(
+    skin: ResolvedSkin,
+    resolved: Resolved,
+    snap = this.source.readSnapshot(),
+  ): Result<SkinWeights, ModelingError> {
+    const compacted = snap._compactFaces(skin.faces);
     const { vertexMap } = compacted;
     const vertices = new Int32Array(compacted.mesh.vertexCount);
     for (let v = 0; v < vertexMap.length; v++) {
@@ -3204,11 +2922,11 @@ export class Rig {
       },
     };
     const context = this.source.computeContext;
-    const backend = resolveBackend('skin.bind', context.policy, tsSkinBackend, context.native);
+    const backend = resolveBackend('skin.bind', context.policy, rustSkinBackend, context.native);
     const key = backend.ok ? computeCacheKey(request, backend.value.identity) : undefined;
     const cached = key === undefined ? undefined : this.weightCache.get(key);
     if (cached !== undefined && cached.part === skin.name) return ok(cached);
-    const job = runComputeJob(request, tsSkinBackend, context);
+    const job = runComputeJob(request, rustSkinBackend, context);
     if (!job.ok) {
       const cause = job.error;
       return modelingFailure(
@@ -3321,7 +3039,7 @@ export class Rig {
         gap: c.gap,
       });
     }
-    const mesh = this.source.editMesh;
+    const mesh = this.source.readSnapshot();
     return ok({
       parts: resolved.value,
       geometry: resolved.value.map((p) => partGeometry(mesh, p.name, p.faces, p.closed)),
@@ -3548,19 +3266,20 @@ export class Rig {
     if (!all.ok) return all;
     const posed = this.pose(pose, options);
     if (!posed.ok) return posed;
-    const mesh = this.source.editMesh.clone();
+    const restSnap = this.source.readSnapshot();
+    const mesh = restSnap.clone();
     const done = new Set<number>();
     const jointDelta = this._table.map((joint, j) =>
       multiply((posed.value.joints[j] as JointPose).world, invertRigid(joint.restWorld)),
     );
     for (const skin of all.value.skins) {
-      const weights = this.skinWeights(skin, all.value);
+      const weights = this.skinWeights(skin, all.value, restSnap);
       if (!weights.ok) return weights;
       const { vertices, joints, weights: w } = weights.value;
       for (let r = 0; r < vertices.length; r++) {
         const v = vertices[r] as number;
         if (all.value.rigidVertex.has(v)) continue;
-        const p = this.source.editMesh.position(v);
+        const p = restSnap.position(v);
         const out: Tuple3 = [0, 0, 0];
         for (let k = 0; k < SKIN_INFLUENCES; k++) {
           const weight = w[r * SKIN_INFLUENCES + k] as number;
@@ -3588,15 +3307,20 @@ export class Rig {
 
   /** The part's faces alone (attributes, corners, edge intent), with positions mapped by `m`. */
   partMesh(source: EditMesh, part: ResolvedPart, m: Affine): EditMesh {
-    // compact() puts the extracted faces in canonical order, as for the whole session.
-    const mesh = extractFaces(source, part.faces).compact().mesh;
+    // The resolved faces already belong to this snapshot. Compact only this part.
+    const mesh = source._compactFaces(part.faces).mesh;
+    mesh.patchCount = nextPatchId(mesh.channels.get('domain'), mesh.halfHighWater);
     for (const v of mesh.vertices()) mesh.setPosition(v, ...applyPoint(m, mesh.position(v)));
     return mesh;
   }
 
-  private skinnedMesh(resolved: Resolved, normals: NormalMode): Result<MeshAsset, ModelingError> {
+  private skinnedMesh(
+    resolved: Resolved,
+    normals: NormalMode,
+    snap = this.source.readSnapshot(),
+  ): Result<MeshAsset, ModelingError> {
     const parts = resolved.parts;
-    const { mesh: compacted, faceMap, vertexMap } = this.source.editMesh.compact();
+    const { mesh: compacted, faceMap, vertexMap } = snap.compact();
     const exported = exportMesh(compacted, { normals });
     if (!exported.ok) return exported;
     const jointOfFace = new Int32Array(compacted.faceCount).fill(-1);
@@ -3614,7 +3338,7 @@ export class Rig {
     // Compacted vertex -> (weights, row) of the bindAuto region that owns it.
     const blended = new Map<number, { readonly weights: SkinWeights; readonly row: number }>();
     for (const skin of resolved.skins) {
-      const weights = this.skinWeights(skin, resolved);
+      const weights = this.skinWeights(skin, resolved, snap);
       if (!weights.ok) return weights;
       for (let r = 0; r < weights.value.vertices.length; r++) {
         const c = vertexMap[weights.value.vertices[r] as number] as number;

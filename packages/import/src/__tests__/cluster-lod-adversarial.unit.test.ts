@@ -16,8 +16,11 @@ import {
   inspectDecodedCutTopology,
 } from '../cluster-lod/index.js';
 
+// Full offline bakes use the same wall-clock allowance as the multi-material fixtures.
 describe('Stage 1 adversarial offline Cluster LOD geometry & refusal guards', () => {
-  it('simplifies a coplanar flat plane with zero surface error and exact perimeter preservation', () => {
+  it('simplifies a coplanar flat plane with zero surface error and exact perimeter preservation', {
+    timeout: 30_000,
+  }, () => {
     const plane = createFlatPlaneClusterMesh(32, 32);
     const res = buildClusterLod(plane, { sourceKey: 'adversarial/flat-plane' });
     expect(res.ok).toBe(true);
@@ -243,7 +246,13 @@ describe('Stage 1 adversarial offline Cluster LOD geometry & refusal guards', ()
         },
       ],
     };
-    const multiMatRes = buildClusterLod(multiMat);
+    const multiMatAllowed = buildClusterLod(multiMat);
+    expect(multiMatAllowed.ok).toBe(true);
+    if (multiMatAllowed.ok) {
+      expect(multiMatAllowed.value.asset.header.version).toBe(2);
+      expect(multiMatAllowed.value.asset.materialSlots).toEqual([0, 1]);
+    }
+    const multiMatRes = buildClusterLod(multiMat, { allowMultiMaterial: false });
     expect(multiMatRes.ok).toBe(false);
     if (!multiMatRes.ok) {
       expect(multiMatRes.error.code).toBe('cluster-lod-multi-material-unsupported');

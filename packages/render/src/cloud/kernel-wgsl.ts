@@ -231,3 +231,31 @@ export function cloudShadowFilterWgsl(): string {
     String(cloudProgramWgsl('procedural', undefined)),
   );
 }
+
+/** Six-face SkyLight cubemap capture shader for real-time sky+cloud specular IBL and SH. */
+export function cloudIblCubeWgsl(
+  medium: CloudKernelMedium,
+  programWgsl?: string,
+  programTextures?: readonly CloudKernelProgramTextureBinding[],
+  programSamplerName?: string,
+): string {
+  const probeAtmo = RENDER_WGSL_ASSETS['cloud/kernel/probe-atmo-bindings'];
+  const traceRay = TRACE_RAY_WGSL.replace(
+    '@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;',
+    `@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;\n${probeAtmo}`,
+  )
+    .replace(
+      't_shadow_map, t_pattern, t_pattern)',
+      't_shadow_map, t_atmo_transmittance, t_atmo_distant_sky)',
+    )
+    .replace('sample, t_pattern, t_pattern)', 'sample, t_atmo_transmittance, t_atmo_distant_sky)');
+  return RENDER_WGSL_ASSETS['cloud/kernel/ibl-cube']
+    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl)))
+    .replaceAll('__FX_RTPL_1__', String(mediumBindingsWgsl(medium, 2)))
+    .replaceAll('__FX_RTPL_2__', String(traceRay))
+    .replaceAll(
+      '__FX_RTPL_3__',
+      String(programBindingsWgsl(8, programTextures, programSamplerName)),
+    )
+    .replaceAll('__FX_RTPL_4__', '');
+}

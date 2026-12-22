@@ -6,6 +6,7 @@ import type {
   ShaderEntryPointEffects,
 } from '@forgeax/engine-types';
 import { type RhiCaps, RhiError, type RhiLimits } from '@forgeax/engine-types/internal/rhi';
+import { validateVirtualShadowMapProfile } from '../../core-index.js';
 import {
   createUiCompositor as createKernelUiCompositor,
   type UiCompositorHandle,
@@ -25,9 +26,9 @@ import {
   STANDARD_MAX_LIGHT_COUNT,
   STANDARD_PIPELINE_ID,
   STANDARD_POST_STAGE_NAMES,
+  validateLightShaftsProfile,
 } from './standard-profile.js';
 import type { ViewportHitResult } from './viewport-hit.js';
-
 export const createRenderUiCompositor = (
   options: Omit<
     Parameters<typeof createKernelUiCompositor>[0],
@@ -39,9 +40,8 @@ export const createRenderUiCompositor = (
     gamutWgsl: renderOutputGamutWgsl(),
     createContractError: (d: string) => new RendererContractFailureError('draw', `UI raster: ${d}`),
   });
-
 const RENDER_PROFILE_KEYS = new Set(
-  'quality,configurationRevision,atmosphereLutModel,cloudMode0Model,realtimeSkyCapture,outputContract,forwardPrepass,directOutput,featureReadOnlyDepthBatching,roughRefraction,featureReadOnlyDepthBatchDiagnostic,pipelineId,lightCount,renderPath,gbufferFormat,atmosphere,deferredDirectionalShadowReceiver,forwardDirectionalShadowReceiver,forwardShadowViewFade,forwardShadowSpotFilter,subsurfaceQuality,visibleSurface,visibilityBuffer,clusterLod,virtualShadowMap,gi,pbr,contactShadows,ibl,ambientOcclusion,volumetricFog,gpuOcclusion,gbufferBatchOrderDiagnostic,postStages'.split(
+  'quality,configurationRevision,atmosphereLutModel,cloudMode0Model,realtimeSkyCapture,outputContract,forwardPrepass,directOutput,featureReadOnlyDepthBatching,roughRefraction,featureReadOnlyDepthBatchDiagnostic,pipelineId,lightCount,renderPath,gbufferFormat,atmosphere,deferredDirectionalShadowReceiver,forwardDirectionalShadowReceiver,forwardShadowViewFade,forwardShadowSpotFilter,subsurfaceQuality,visibleSurface,visibilityBuffer,clusterLod,virtualShadowMap,gi,pbr,contactShadows,ibl,ambientOcclusion,volumetricFog,lightShafts,gpuOcclusion,gbufferBatchOrderDiagnostic,postStages'.split(
     ',',
   ),
 );
@@ -77,6 +77,7 @@ export function validateRenderProfile(profile: RenderProfile): string | undefine
     () => validateStandardPipelineSelection(profile),
     () => validateAtmosphereProfile(profile.atmosphere),
     () => validateVolumetricFogProfile(profile.volumetricFog),
+    () => validateLightShaftsProfile(profile.lightShafts),
     () => validateDiagnosticFlags(profile),
     () => validateClusterLodProfile(profile.clusterLod),
     () => validateVirtualShadowMapProfile(profile.virtualShadowMap),
@@ -172,6 +173,7 @@ function validateAtmosphereProfile(atmosphere: RenderProfile['atmosphere']): str
   return undefined;
 }
 function validAtmosphereSetting(key: string, value: unknown): boolean {
+  if (key === 'diffuseIrradiance') return value === undefined || value === 'cube' || value === 'sh';
   return key === 'aerialPerspectiveQuality'
     ? value === undefined || value === 'fast' || value === 'rgb'
     : key === 'skyAtmosphereAffectsHeightFog'
@@ -203,7 +205,6 @@ function validateVolumetricFogProfile(volume: RenderProfile['volumetricFog']): s
 }
 const OPTIONAL_BOOLEAN_FLAGS = [
   'roughRefraction',
-  'forwardPrepass',
   'directOutput',
   'featureReadOnlyDepthBatching',
   'featureReadOnlyDepthBatchDiagnostic',
@@ -212,6 +213,9 @@ const OPTIONAL_BOOLEAN_FLAGS = [
   'gpuOcclusion',
 ] as const;
 function validateDiagnosticFlags(profile: RenderProfile): string | undefined {
+  const policy = profile.forwardPrepass;
+  if (policy !== undefined && policy !== 'auto' && typeof policy !== 'boolean')
+    return 'RenderProfile.forwardPrepass must be auto or boolean';
   for (const field of OPTIONAL_BOOLEAN_FLAGS)
     if (profile[field] !== undefined && typeof profile[field] !== 'boolean')
       return `RenderProfile.${field} must be boolean`;
@@ -225,7 +229,43 @@ const CLUSTER_LOD_PROFILE_KEYS = new Set([
   'targetPixelsPerEdge',
   'shadowTargetPixelsPerEdge',
   'maxShadowInstances',
+  'reuseShadowCuts',
+  'twoPassOcclusion',
+  'gpuTraversalMode',
+  'motionHistoryMode',
+  'cpuSelectionMode',
+  'outputCapacityOverride',
 ]);
+function validateClusterLodModes(
+  clusterLod: Exclude<RenderProfile['clusterLod'], boolean | undefined>,
+): string | undefined {
+  const { gpuTraversalMode, motionHistoryMode, cpuSelectionMode, twoPassOcclusion } = clusterLod;
+  if (twoPassOcclusion !== undefined && typeof twoPassOcclusion !== 'boolean')
+    return 'RenderProfile.clusterLod.twoPassOcclusion must be boolean';
+  if (twoPassOcclusion && gpuTraversalMode !== 'hierarchy-frustum')
+    return 'RenderProfile.clusterLod.twoPassOcclusion requires hierarchy-frustum';
+  if (
+    gpuTraversalMode !== undefined &&
+    gpuTraversalMode !== 'flat' &&
+    gpuTraversalMode !== 'hierarchy-frustum'
+  )
+    return 'RenderProfile.clusterLod.gpuTraversalMode must be flat or hierarchy-frustum';
+  if (
+    motionHistoryMode !== undefined &&
+    motionHistoryMode !== 'cut-signature' &&
+    motionHistoryMode !== 'rigid-transform'
+  )
+    return 'RenderProfile.clusterLod.motionHistoryMode must be cut-signature or rigid-transform';
+  if (
+    cpuSelectionMode !== undefined &&
+    cpuSelectionMode !== 'full-cpu-cut' &&
+    cpuSelectionMode !== 'tier-proxy'
+  )
+    return 'RenderProfile.clusterLod.cpuSelectionMode must be full-cpu-cut or tier-proxy';
+  if (cpuSelectionMode === 'tier-proxy' && motionHistoryMode !== 'rigid-transform')
+    return 'RenderProfile.clusterLod.cpuSelectionMode tier-proxy requires rigid-transform motion history';
+  return undefined;
+}
 function validateClusterLodProfile(clusterLod: RenderProfile['clusterLod']): string | undefined {
   if (clusterLod === undefined || typeof clusterLod === 'boolean') return undefined;
   if (
@@ -233,6 +273,10 @@ function validateClusterLodProfile(clusterLod: RenderProfile['clusterLod']): str
     Object.keys(clusterLod).some((key) => !CLUSTER_LOD_PROFILE_KEYS.has(key))
   )
     return 'RenderProfile.clusterLod must be a boolean or valid ClusterLod options object';
+  const modeError = validateClusterLodModes(clusterLod);
+  if (modeError !== undefined) return modeError;
+  if (clusterLod.reuseShadowCuts !== undefined && typeof clusterLod.reuseShadowCuts !== 'boolean')
+    return 'RenderProfile.clusterLod.reuseShadowCuts must be boolean';
   if (clusterLod.enabled !== undefined && typeof clusterLod.enabled !== 'boolean')
     return 'RenderProfile.clusterLod.enabled must be boolean';
   if (
@@ -251,59 +295,13 @@ function validateClusterLodProfile(clusterLod: RenderProfile['clusterLod']): str
       !validAtmosphereNumber(clusterLod.maxShadowInstances, 0, 65536))
   )
     return 'RenderProfile.clusterLod.maxShadowInstances must be an integer in [0, 65536]';
+  if (
+    clusterLod.outputCapacityOverride !== undefined &&
+    (!Number.isInteger(clusterLod.outputCapacityOverride) ||
+      !validAtmosphereNumber(clusterLod.outputCapacityOverride, 3, 16777216))
+  )
+    return 'RenderProfile.clusterLod.outputCapacityOverride must be an integer in [3, 16777216]';
   return undefined;
-}
-const VSM_PROFILE_KEYS = new Set([
-  'enabled',
-  'firstLevelExtent',
-  'snapPages',
-  'maxPhysicalPages',
-  'maxPoolBytes',
-  'maxRasterWindows',
-  'maxWindowClusterIndices',
-  'debugMode',
-]);
-const VSM_DEBUG_MODES = new Set(['vsm-pages', 'vsm-slots', 'vsm-invalidation', 'vsm-fallback']);
-function isOptionalIntInRange(v: unknown, lo: number, hi: number): boolean {
-  return v === undefined || (Number.isInteger(v) && validAtmosphereNumber(v, lo, hi));
-}
-function validateVirtualShadowMapBudgets(
-  vsm: Exclude<RenderProfile['virtualShadowMap'], boolean | undefined>,
-): string | undefined {
-  if (!isOptionalIntInRange(vsm.maxPhysicalPages, 1, 2048))
-    return 'RenderProfile.virtualShadowMap.maxPhysicalPages must be an integer in [1, 2048]';
-  if (
-    vsm.maxPoolBytes !== undefined &&
-    (!Number.isInteger(vsm.maxPoolBytes) || vsm.maxPoolBytes < 65536)
-  )
-    return 'RenderProfile.virtualShadowMap.maxPoolBytes must be an integer >= 65536';
-  if (!isOptionalIntInRange(vsm.maxRasterWindows, 1, 256))
-    return 'RenderProfile.virtualShadowMap.maxRasterWindows must be an integer in [1, 256]';
-  if (
-    vsm.maxWindowClusterIndices !== undefined &&
-    (!Number.isInteger(vsm.maxWindowClusterIndices) || vsm.maxWindowClusterIndices < 12)
-  )
-    return 'RenderProfile.virtualShadowMap.maxWindowClusterIndices must be an integer >= 12';
-  return undefined;
-}
-function validateVirtualShadowMapProfile(
-  vsm: RenderProfile['virtualShadowMap'],
-): string | undefined {
-  if (vsm === undefined || typeof vsm === 'boolean') return undefined;
-  if (!isPlainRecord(vsm) || Object.keys(vsm).some((key) => !VSM_PROFILE_KEYS.has(key)))
-    return 'RenderProfile.virtualShadowMap must be a boolean or valid VirtualShadowMap options object';
-  if (vsm.enabled !== undefined && typeof vsm.enabled !== 'boolean')
-    return 'RenderProfile.virtualShadowMap.enabled must be boolean';
-  if (vsm.firstLevelExtent !== undefined && !validAtmosphereNumber(vsm.firstLevelExtent, 1, 8192))
-    return 'RenderProfile.virtualShadowMap.firstLevelExtent must be in [1, 8192]';
-  if (!isOptionalIntInRange(vsm.snapPages, 1, 64))
-    return 'RenderProfile.virtualShadowMap.snapPages must be an integer in [1, 64]';
-  if (
-    vsm.debugMode !== undefined &&
-    (typeof vsm.debugMode !== 'string' || !VSM_DEBUG_MODES.has(vsm.debugMode))
-  )
-    return 'RenderProfile.virtualShadowMap.debugMode must be a valid VSM debug mode';
-  return validateVirtualShadowMapBudgets(vsm);
 }
 function validateGbufferBatchOrderDiagnostic(
   diagnostic: RenderProfile['gbufferBatchOrderDiagnostic'],
@@ -322,7 +320,7 @@ function validateGbufferBatchOrderDiagnostic(
       : undefined;
 }
 const LUMEN_GI_KEYS = new Set(
-  'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,reflectionsEnabled,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity'.split(
+  'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,surfaceCacheMaxLightsPerTile,radiosityEnabled,reflectionsEnabled,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity,farFieldEnabled,farFieldOcclusionOnly,farFieldMaxTraceDistance,farFieldBias,farFieldDitherScale,nearFieldSceneRadius'.split(
     ',',
   ),
 );
@@ -342,7 +340,25 @@ function validLumenGiScalarRange(key: string, value: unknown): boolean | undefin
             ? isFiniteInRange(value, 0, 64)
             : key === 'aoIntensity'
               ? isFiniteInRange(value, 0, 8)
-              : undefined;
+              : key === 'farFieldMaxTraceDistance'
+                ? isFiniteInRange(value, 1, 1_000_000)
+                : key === 'farFieldBias' || key === 'farFieldDitherScale'
+                  ? isFiniteInRange(value, 0, 1_000)
+                  : key === 'nearFieldSceneRadius'
+                    ? isFiniteInRange(value, 1, 100_000)
+                    : undefined;
+}
+function isValidSurfaceCacheAtlasSize(value: unknown): boolean {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 128 &&
+    value <= 4096 &&
+    value % 128 === 0
+  );
+}
+function isValidSurfaceCacheLightsPerTile(value: unknown): boolean {
+  return value === 1 || value === 2 || value === 4 || value === 8 || value === 16 || value === 32;
 }
 function validLumenSurfaceCacheOption(key: string, value: unknown): boolean | undefined {
   switch (key) {
@@ -353,15 +369,15 @@ function validLumenSurfaceCacheOption(key: string, value: unknown): boolean | un
         value === 'hit-lighting'
       );
     case 'surfaceCacheAtlasSize':
-      return (
-        typeof value === 'number' &&
-        Number.isInteger(value) &&
-        value >= 128 &&
-        value <= 4096 &&
-        value % 128 === 0
-      );
+      return isValidSurfaceCacheAtlasSize(value);
     case 'surfaceCacheMaxCapturesPerFrame':
       return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 1024;
+    case 'surfaceCacheMaxLightsPerTile':
+      return isValidSurfaceCacheLightsPerTile(value);
+    case 'radiosityEnabled':
+    case 'farFieldEnabled':
+    case 'farFieldOcclusionOnly':
+      return typeof value === 'boolean';
     default:
       return undefined;
   }
@@ -602,6 +618,7 @@ export function freezeRenderProfile(profile: RenderProfile): RenderProfile {
       ...(ambientOcclusion.gtao === undefined ? {} : { gtao: freezeOpt(ambientOcclusion.gtao) }),
     }),
     ...(volumetricFog === undefined ? {} : { volumetricFog: freezeOpt(volumetricFog) }),
+    ...(profile.lightShafts === undefined ? {} : { lightShafts: freezeOpt(profile.lightShafts) }),
     postStages: Object.freeze([...profile.postStages]) as RenderProfile['postStages'],
   });
 }

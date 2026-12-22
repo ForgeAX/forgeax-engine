@@ -27,21 +27,37 @@ pub const OP_SLAB_UPSERT_NODES: u16 = 0x0C;
 pub const OP_SLAB_FREE_SLOTS: u16 = 0x0D;
 pub const OP_SLAB_SET_LOCAL_TRS: u16 = 0x0E;
 pub const OP_SLAB_COMPUTE_SKIN_JOINTS: u16 = 0x0F;
+/// Sets per-object UE 5.9-style instance payload (`RandomID` + `PerInstanceCustomData` floats)
+/// for individual / CPU-expanded object rows.
+pub const OP_SET_INSTANCE_PAYLOAD: u16 = 0x10;
 
 /// Flags encoded in the upper 16 bits of `OP_SET_INSTANCES` `word0`.
 pub const INSTANCE_FLAG_HAS_COLORS: u16 = 1 << 0;
 pub const INSTANCE_FLAG_WRITE_INDEX: u16 = 1 << 1;
 pub const INSTANCE_FLAG_WORLD_SPACE: u16 = 1 << 2;
+pub const INSTANCE_FLAG_MEMBER_BOUNDS: u16 = 1 << 3;
+/// Appends `[num_custom_data_floats: u32, custom_data: f32[num_custom_data_floats * count]]`.
+pub const INSTANCE_FLAG_HAS_CUSTOM_DATA: u16 = 1 << 4;
+/// Appends `randoms: f32[count]` (UE 5.9 `PerInstanceRandom` in `[0, 1)`).
+pub const INSTANCE_FLAG_HAS_RANDOMS: u16 = 1 << 5;
 
 /// High-bit tag in `PHYS_DRAW*` `first_instance` indicating an `InstanceBatch` offset
 /// inside `Scene4BglState`'s pre-filled batch identity region of `instance_rows_buf`.
 pub const BATCH_INSTANCE_BIT: u32 = 0x8000_0000;
 
+/// Per-object UE 5.9 `FInstanceSceneData` payload (`RandomID` + `PerInstanceCustomData`).
+#[derive(Debug, Clone, Default)]
+pub struct ObjectInstancePayload {
+    pub random_id: f32,
+    pub custom_data: Vec<f32>,
+}
+
 /// Retained bulk instance batch attached to a single `SceneObject` (`object_id`).
-/// Allows a Three.js `InstancedMesh` with tens of thousands of instances to participate
+/// Allows an instanced mesh with tens of thousands of instances to participate
 /// in culling and draw-list planning as 1 object row instead of exploding into N rows.
 #[derive(Debug, Clone)]
 pub struct InstanceBatch {
+    pub member_bounds: Option<[f32; 6]>,
     pub count: u32,
     pub batch_row_offset: u32,
     pub batch_row_capacity: u32,
@@ -52,6 +68,9 @@ pub struct InstanceBatch {
     pub param_z: f32,
     pub matrices: Vec<[f32; 16]>,
     pub colors: Vec<[f32; 3]>,
+    pub num_custom_data_floats: u32,
+    pub custom_data: Vec<f32>,
+    pub randoms: Vec<f32>,
 }
 
 pub const OBJ_FLAG_VISIBLE: u32 = 1 << 0;
@@ -62,6 +81,19 @@ pub const OBJ_FLAG_TRANSPARENT: u32 = 1 << 4;
 pub const OBJ_FLAG_MASKED: u32 = 1 << 5;
 pub const OBJ_FLAG_GPU_DRIVEN: u32 = 1 << 6;
 pub const OBJ_FLAG_STATIC: u32 = 1 << 7;
+/// UE 5.9.0 `ERayTracingSceneLayer::FarField` explicit opt-in flag (HLOD / Landscape / distant architecture).
+pub const OBJ_FLAG_RAY_TRACING_FAR_FIELD: u32 = 1 << 8;
+/// Raster-only scene row excluded from TLAS/BLAS and Surface Cache (e.g. discrete raster LOD slots).
+pub const OBJ_FLAG_SKIP_RT: u32 = 1 << 9;
+/// RT and Surface-Cache-only proxy row (`OBJ_FLAG_VISIBLE == 0`, skipped by raster/cull/shadow passes).
+pub const OBJ_FLAG_RT_ONLY: u32 = 1 << 10;
+
+/// Returns true iff an object row participates in hardware ray tracing and Lumen Surface Cache.
+#[inline]
+pub const fn obj_flags_participate_in_rt(obj_flags: u32) -> bool {
+    (obj_flags & (OBJ_FLAG_VISIBLE | OBJ_FLAG_RT_ONLY)) != 0
+        && (obj_flags & OBJ_FLAG_SKIP_RT) == 0
+}
 
 pub const LIGHT_KIND_DIRECTIONAL: u8 = 0;
 pub const LIGHT_KIND_POINT: u8 = 1;
@@ -144,6 +176,8 @@ pub struct LightRecord {
     pub intensity: f32,
     pub color: [f32; 3],
     pub outer_cone_cos: f32,
+    /// UE 5.9 `ULightComponentBase::IndirectLightingIntensity` (defaults to `1.0`; `0.0` disables GI).
+    pub indirect_lighting_intensity: f32,
     /// Rect: unit half-height axis and length. Others: `[inner_cone_cos, decay, shadow_intensity, 0]`.
     pub extra: [f32; 4],
     /// Emitting source half axis and radius.
@@ -218,6 +252,9 @@ pub struct RetainedRenderScene {
     pub skin_dirty_ranges: Vec<(u32, u32)>,
     /// Bulk `InstancedMesh` batches keyed by owning `object_id` (`OP_SET_INSTANCES`).
     pub instance_batches: HashMap<u32, InstanceBatch, FastBuildHasher>,
+    /// Per-object UE 5.9 `RandomID` + `PerInstanceCustomData` payloads (`OP_SET_INSTANCE_PAYLOAD`).
+    pub object_instance_payloads: HashMap<u32, ObjectInstancePayload, FastBuildHasher>,
+    pub instance_payload_dirty: bool,
     pub total_batch_instances: u32,
     live_batch_capacity: u32,
     batch_free_ranges: Vec<(u32, u32)>,
@@ -273,6 +310,8 @@ impl RetainedRenderScene {
             skin_joints: Vec::with_capacity(64),
             skin_dirty_ranges: Vec::with_capacity(16),
             instance_batches: HashMap::with_capacity_and_hasher(64, FastBuildHasher),
+            object_instance_payloads: HashMap::with_capacity_and_hasher(64, FastBuildHasher),
+            instance_payload_dirty: false,
             total_batch_instances: 0,
             live_batch_capacity: 0,
             batch_free_ranges: Vec::with_capacity(16),
@@ -305,6 +344,8 @@ impl RetainedRenderScene {
         self.clear_dirty_rows();
         self.object_to_row.clear();
         self.instance_batches.clear();
+        self.object_instance_payloads.clear();
+        self.instance_payload_dirty = true;
         self.total_batch_instances = 0;
         self.live_batch_capacity = 0;
         self.batch_free_ranges.clear();
@@ -827,6 +868,17 @@ impl RetainedRenderScene {
                             read_f32(bytes, base + 52),
                             read_f32(bytes, base + 56),
                         ];
+                        let has_indirect_scale = ((meta >> 24) & 1) != 0;
+                        let indirect_lighting_intensity = if has_indirect_scale {
+                            let raw_ind = read_f32(bytes, base + 60);
+                            if raw_ind.is_finite() {
+                                raw_ind.max(0.0)
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        };
                         self.lights.push(LightRecord {
                             light_id,
                             kind,
@@ -839,6 +891,7 @@ impl RetainedRenderScene {
                             intensity,
                             color,
                             outer_cone_cos,
+                            indirect_lighting_intensity,
                             extra: [
                                 read_f32(bytes, base + 64),
                                 read_f32(bytes, base + 68),
@@ -926,7 +979,10 @@ impl RetainedRenderScene {
                 OP_SET_INSTANCES => {
                     // Header: word0 = OP_SET_INSTANCES | (op_flags << 16), word1 = payload byte length.
                     // Payload: [object_id: u32, instance_count: u32, param_y: f32, param_z: f32,
-                    //           matrices: f32[16 * count], optional colors: f32[3 * count]].
+                    //           matrices: f32[16 * count],
+                    //           optional colors: f32[3 * count],
+                    //           optional customData: [numCustomDataFloats: u32, f32[num * count]],
+                    //           optional randoms: f32[count]].
                     let aligned = (count_or_len + 3) & !3;
                     if aligned < 16 || cursor + aligned > end {
                         return Err(DeltaError::MalformedPayload);
@@ -935,6 +991,8 @@ impl RetainedRenderScene {
                     let has_colors = (op_flags & INSTANCE_FLAG_HAS_COLORS) != 0;
                     let write_index = (op_flags & INSTANCE_FLAG_WRITE_INDEX) != 0;
                     let matrices_local = (op_flags & INSTANCE_FLAG_WORLD_SPACE) == 0;
+                    let has_custom_data = (op_flags & INSTANCE_FLAG_HAS_CUSTOM_DATA) != 0;
+                    let has_randoms = (op_flags & INSTANCE_FLAG_HAS_RANDOMS) != 0;
                     let object_id = read_u32(bytes, cursor);
                     let inst_count = read_u32(bytes, cursor + 4);
                     let param_y = read_f32(bytes, cursor + 8);
@@ -942,11 +1000,45 @@ impl RetainedRenderScene {
                     let n = inst_count as usize;
                     let mat_bytes = n.saturating_mul(64);
                     let col_bytes = if has_colors { n.saturating_mul(12) } else { 0 };
-                    if 16usize.saturating_add(mat_bytes).saturating_add(col_bytes) > aligned {
+                    let bounds_offset = 16usize.saturating_add(mat_bytes).saturating_add(col_bytes);
+                    let has_bounds = (op_flags & INSTANCE_FLAG_MEMBER_BOUNDS) != 0;
+                    let fixed_bytes = bounds_offset.saturating_add(if has_bounds { 24 } else { 0 });
+                    if fixed_bytes > aligned {
                         return Err(DeltaError::MalformedPayload);
                     }
+                    let mut extra_cursor = cursor + fixed_bytes;
+                    let (num_custom_floats, custom_data_base) = if has_custom_data && n > 0 {
+                        if extra_cursor + 4 > cursor + aligned {
+                            return Err(DeltaError::MalformedPayload);
+                        }
+                        let num = read_u32(bytes, extra_cursor);
+                        let data_base = extra_cursor + 4;
+                        let custom_bytes = (num as usize).saturating_mul(n).saturating_mul(4);
+                        if data_base.saturating_add(custom_bytes) > cursor + aligned {
+                            return Err(DeltaError::MalformedPayload);
+                        }
+                        extra_cursor = data_base + custom_bytes;
+                        (num, data_base)
+                    } else {
+                        (0u32, extra_cursor)
+                    };
+                    let randoms_base = if has_randoms && n > 0 {
+                        let rand_bytes = n.saturating_mul(4);
+                        if extra_cursor.saturating_add(rand_bytes) > cursor + aligned {
+                            return Err(DeltaError::MalformedPayload);
+                        }
+                        let base = extra_cursor;
+                        extra_cursor += rand_bytes;
+                        let _ = extra_cursor;
+                        base
+                    } else {
+                        extra_cursor
+                    };
                     if inst_count == 0 {
                         if let Some(old) = self.instance_batches.remove(&object_id) {
+                            if old.num_custom_data_floats > 0 || !old.randoms.is_empty() {
+                                self.instance_payload_dirty = true;
+                            }
                             self.free_batch_range(old.batch_row_offset, old.batch_row_capacity);
                         }
                     } else {
@@ -974,6 +1066,7 @@ impl RetainedRenderScene {
                         };
                         let batch = self.instance_batches.entry(object_id).or_insert_with(|| {
                             InstanceBatch {
+                                member_bounds: None,
                                 count: inst_count,
                                 batch_row_offset: row_offset,
                                 batch_row_capacity: row_capacity,
@@ -984,8 +1077,23 @@ impl RetainedRenderScene {
                                 param_z,
                                 matrices: Vec::with_capacity(n),
                                 colors: Vec::with_capacity(if has_colors { n } else { 0 }),
+                                num_custom_data_floats: 0,
+                                custom_data: Vec::new(),
+                                randoms: Vec::new(),
                             }
                         });
+                        batch.member_bounds = if has_bounds {
+                            let bounds = std::array::from_fn(|i| {
+                                read_f32(bytes, cursor + bounds_offset + i * 4)
+                            });
+                            Some(bounds).filter(|b: &[f32; 6]| {
+                                b.iter().all(|x| x.is_finite()) && (0..3).all(|i| b[i] <= b[i + 3])
+                            })
+                        } else {
+                            None
+                        };
+                        let had_payload =
+                            batch.num_custom_data_floats > 0 || !batch.randoms.is_empty();
                         batch.count = inst_count;
                         batch.batch_row_offset = row_offset;
                         batch.batch_row_capacity = row_capacity;
@@ -1015,6 +1123,27 @@ impl RetainedRenderScene {
                                     read_f32(bytes, off + 8),
                                 ]);
                             }
+                        }
+                        batch.num_custom_data_floats = num_custom_floats;
+                        batch.custom_data.clear();
+                        if num_custom_floats > 0 {
+                            let total_floats = (num_custom_floats as usize).saturating_mul(n);
+                            batch.custom_data.reserve(total_floats);
+                            for k in 0..total_floats {
+                                batch
+                                    .custom_data
+                                    .push(read_f32(bytes, custom_data_base + k * 4));
+                            }
+                        }
+                        batch.randoms.clear();
+                        if has_randoms {
+                            batch.randoms.reserve(n);
+                            for i in 0..n {
+                                batch.randoms.push(read_f32(bytes, randoms_base + i * 4));
+                            }
+                        }
+                        if had_payload || num_custom_floats > 0 || has_randoms {
+                            self.instance_payload_dirty = true;
                         }
                     }
                     cursor += aligned;
@@ -1125,6 +1254,50 @@ impl RetainedRenderScene {
                     }
                     cursor += needed;
                 }
+                OP_SET_INSTANCE_PAYLOAD => {
+                    // Header: word0 = OP_SET_INSTANCE_PAYLOAD, word1 = payload byte length (4B aligned).
+                    // Payload: [entry_count: u32, entries...] where each entry is:
+                    //   [object_id: u32, random_id: f32, custom_data_count: u32, custom_data: f32[count]].
+                    let aligned = (count_or_len + 3) & !3;
+                    if aligned < 4 || cursor + aligned > end {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    let op_end = cursor + aligned;
+                    let entry_count = read_u32(bytes, cursor) as usize;
+                    let mut p = cursor + 4;
+                    for _ in 0..entry_count {
+                        if p + 12 > op_end {
+                            return Err(DeltaError::MalformedPayload);
+                        }
+                        let object_id = read_u32(bytes, p);
+                        let random_id = read_f32(bytes, p + 4);
+                        let custom_count = read_u32(bytes, p + 8) as usize;
+                        p += 12;
+                        let data_bytes = custom_count.saturating_mul(4);
+                        if p.saturating_add(data_bytes) > op_end {
+                            return Err(DeltaError::MalformedPayload);
+                        }
+                        if random_id == 0.0 && custom_count == 0 {
+                            if self.object_instance_payloads.remove(&object_id).is_some() {
+                                self.instance_payload_dirty = true;
+                            }
+                        } else {
+                            let entry = self
+                                .object_instance_payloads
+                                .entry(object_id)
+                                .or_default();
+                            entry.random_id = random_id;
+                            entry.custom_data.clear();
+                            entry.custom_data.reserve(custom_count);
+                            for k in 0..custom_count {
+                                entry.custom_data.push(read_f32(bytes, p + k * 4));
+                            }
+                            self.instance_payload_dirty = true;
+                        }
+                        p += data_bytes;
+                    }
+                    cursor += aligned;
+                }
                 _ => return Err(DeltaError::MalformedPayload),
             }
         }
@@ -1216,7 +1389,13 @@ impl RetainedRenderScene {
 
     fn remove_object(&mut self, object_id: u32) {
         if let Some(old) = self.instance_batches.remove(&object_id) {
+            if old.num_custom_data_floats > 0 || !old.randoms.is_empty() {
+                self.instance_payload_dirty = true;
+            }
             self.free_batch_range(old.batch_row_offset, old.batch_row_capacity);
+        }
+        if self.object_instance_payloads.remove(&object_id).is_some() {
+            self.instance_payload_dirty = true;
         }
         let Some(row) = self.object_to_row.remove(&object_id) else {
             return;
@@ -1224,6 +1403,9 @@ impl RetainedRenderScene {
         let last = self.object_ids.len() - 1;
         if row != last {
             let moved_id = self.object_ids[last];
+            if self.object_instance_payloads.contains_key(&moved_id) {
+                self.instance_payload_dirty = true;
+            }
             self.object_ids.swap_remove(row);
             self.mesh_ids.swap_remove(row);
             self.submesh_start.swap_remove(row);

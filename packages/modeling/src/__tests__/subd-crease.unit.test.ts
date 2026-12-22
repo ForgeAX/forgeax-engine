@@ -109,7 +109,7 @@ describe('byte stability of infinite creases', () => {
         const mesh = m.editMesh;
         const edges = mesh.edges();
         const eFlags = m.store.views().eFlags;
-        if (kind === 'all') m.markSharp(sel.edges.all());
+        if (kind === 'all') m.attributes(sel.edges.all(), { sharp: true });
         if (kind === 'loop') for (const e of faceLoop(mesh, 5)) eFlags[e] = EDGE_SHARP;
         if (kind === 'dart') eFlags[edges[3] as number] = EDGE_SHARP;
         if (kind === 'open') {
@@ -149,21 +149,23 @@ describe('authoring API', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
     const pair = new Selector('edge', 'the first two edges', (mesh) => mesh.edges().slice(0, 2));
-    expect(m.markCrease(pair, 1.5).roles.edges).toBe(2);
+    expect(m.attributes(pair, { crease: 1.5 }).roles.edges).toBe(2);
     const edge = m.editMesh.edges()[0] as number;
     expect(flagSharpness(m.editMesh.eFlags[edge] as number)).toBe(1.5);
     expect(edgeSharpness(m.editMesh, edge)).toBe(1.5);
-    expect(m.markCrease(pair, 0).status).toBe('ok');
+    expect(m.attributes(pair, { crease: 0 }).status).toBe('ok');
     expect(edgeSharpness(m.editMesh, edge)).toBe(0);
     expect(flagSharpness(withCrease(0, CREASE_INFINITE))).toBe(Infinity);
-    expect(m.markCrease(sel.edges.all(), 2).status).toBe('ok');
+    expect(m.attributes(sel.edges.all(), { crease: 2 }).status).toBe('ok');
     for (const invalid of [-1, Number.NaN, -2]) {
       const clean = model();
       clean.box({ size: [1, 1, 1] });
-      expect(clean.markCrease(sel.edges.all(), invalid).error?.code).toBe('model-invalid-argument');
+      expect(clean.attributes(sel.edges.all(), { crease: invalid }).error?.code).toBe(
+        'model-invalid-argument',
+      );
       clean.dispose();
     }
-    expect(m.markSharp(sel.edges.all(), false).status).toBe('ok');
+    expect(m.attributes(sel.edges.all(), { sharp: false }).status).toBe('ok');
     expect(m.editMesh.edges().map((x) => m.editMesh.eFlags[x])).toEqual(
       m.editMesh.edges().map(() => 0),
     );
@@ -172,7 +174,7 @@ describe('authoring API', () => {
   it('warns when a sharpness is not representable', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    const r = m.markCrease(sel.edges.all(), 1.1);
+    const r = m.attributes(sel.edges.all(), { crease: 1.1 });
     expect(r.status).toBe('ok');
     expect(JSON.stringify(r.diagnostics ?? r)).toMatch(/quantiz|quarter|1\/4/i);
   });
@@ -310,9 +312,10 @@ describe('neck-seam fold', () => {
   function neck(): { m: ReturnType<typeof model>; ring: number[] } {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    const mesh = m.editMesh;
-    for (const f of mesh.faces()) mesh.removeFace(f);
-    for (const v of mesh.vertices()) mesh.removeVertex?.(v);
+    m.editSnapshot(m.readSnapshot(), (mesh) => {
+      for (const f of mesh.faces()) mesh.removeFace(f);
+      for (const v of mesh.vertices()) mesh.removeVertex?.(v);
+    });
     return { m, ring: [] };
   }
   it('half-sharp lowers the maximum fold angle against full-sharp and smooth', () => {
@@ -343,29 +346,31 @@ describe('neck-seam fold', () => {
 
 function cage0(rows: number, sides: number, fold: number): EditMesh {
   const m = model();
-  const mesh = m.editMesh;
-  const id: number[] = [];
-  for (let r = 0; r < rows; r++) {
-    const y = r < 2 ? r : 2 + (r - 2) * Math.cos(fold);
-    const z = r < 2 ? 0 : (r - 2) * Math.sin(fold);
-    const yy = r < 2 ? r : y;
-    for (let i = 0; i < sides; i++) {
-      const a = (2 * Math.PI * i) / sides;
-      id.push(mesh.addVertex(Math.cos(a) * 0.5, yy, z + Math.sin(a) * 0.5));
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const id: number[] = [];
+    for (let r = 0; r < rows; r++) {
+      const y = r < 2 ? r : 2 + (r - 2) * Math.cos(fold);
+      const z = r < 2 ? 0 : (r - 2) * Math.sin(fold);
+      const yy = r < 2 ? r : y;
+      for (let i = 0; i < sides; i++) {
+        const a = (2 * Math.PI * i) / sides;
+        id.push(mesh.addVertex(Math.cos(a) * 0.5, yy, z + Math.sin(a) * 0.5));
+      }
     }
-  }
-  for (let r = 0; r + 1 < rows; r++) {
-    for (let i = 0; i < sides; i++) {
-      const j = (i + 1) % sides;
-      const f = mesh.addFace([
-        id[r * sides + i] as number,
-        id[r * sides + j] as number,
-        id[(r + 1) * sides + j] as number,
-        id[(r + 1) * sides + i] as number,
-      ]);
-      if (!f.ok) throw f.error;
+    for (let r = 0; r + 1 < rows; r++) {
+      for (let i = 0; i < sides; i++) {
+        const j = (i + 1) % sides;
+        const f = mesh.addFace([
+          id[r * sides + i] as number,
+          id[r * sides + j] as number,
+          id[(r + 1) * sides + j] as number,
+          id[(r + 1) * sides + i] as number,
+        ]);
+        if (!f.ok) throw f.error;
+      }
     }
-  }
+  });
+  const mesh = m.readSnapshot();
   return mesh;
 }
 

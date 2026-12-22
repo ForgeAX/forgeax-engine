@@ -14,6 +14,7 @@ import type {
   TextureId,
 } from '../../handles.js';
 import { SceneDeltaWriter } from '../../scene-delta.js';
+import { buildKernel4BglCustomSurfaceProgram } from '../shaders.js';
 import { KernelStandardSceneRenderer } from '../standard-renderer.js';
 
 function createUiUploadMockKernel(withAsync: boolean): {
@@ -70,6 +71,37 @@ function createUiUploadMockKernel(withAsync: boolean): {
   return { kernel, syncUpload, asyncUpload };
 }
 
+it('relinks retained Forward surfaces against the recovered device capability', () => {
+  const { kernel } = createUiUploadMockKernel(false);
+  let generation = 0;
+  const renderer = KernelStandardSceneRenderer.create(
+    {
+      ...kernel,
+      get prefersSpecializedOpaquePbr() {
+        return generation !== 1;
+      },
+      recoverDevice: () => ok(++generation),
+    },
+    { outputFormat: 'bgra8unorm', retainForRecovery: true },
+  ).unwrap();
+  try {
+    const source = buildKernel4BglCustomSurfaceProgram({
+      skinned: false,
+      extraVec4Count: 0,
+      fsSurfaceWgsl: '  base = vec3<f32>(0.4);',
+    });
+    renderer.registerCustomShader('lit', source).unwrap();
+    const original = renderer.getCustomShaderCode('lit');
+    expect(original).toContain('override fx_pass_variant:');
+    renderer.recover().unwrap();
+    expect(renderer.getCustomShaderCode('lit')).toContain('const fx_pass_variant:');
+    renderer.recover().unwrap();
+    expect(renderer.getCustomShaderCode('lit')).toBe(original);
+  } finally {
+    renderer.dispose();
+  }
+});
+
 describe('UI overlay async upload and recovery buffer reuse', () => {
   it('reuses the retained UI overlay byte buffer across same-size recovery snapshots and reallocates on resize', () => {
     const store = new KernelStandardRecoveryStore(true);
@@ -110,6 +142,35 @@ describe('UI overlay async upload and recovery buffer reuse', () => {
     expect(buf3).not.toBe(buf1);
     expect(buf3?.byteLength).toBe(frame3.byteLength);
     expect(buf3?.[0]).toBe(33);
+  });
+
+  it('retains native UI on clean frames without CPU pixels and advances only accepted revisions', () => {
+    const { kernel: base, syncUpload, asyncUpload } = createUiUploadMockKernel(true);
+    const kernel = { ...base, recoverDevice: () => ok(1) };
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      outputFormat: 'bgra8unorm',
+      retainForRecovery: true,
+    }).unwrap();
+    const calls: number[][] = [];
+    try {
+      const paint = (time: number, target: unknown, id: number, rev: number) => {
+        expect(target).toBe(kernel);
+        calls.push([time, id, rev]);
+        return time === 2 ? null : time === 3 ? ('texture' as const) : ('compositor' as const);
+      };
+      for (const time of [1, 2, 3, 4])
+        renderer.paintNativeUi(time, 8, time === 4 ? 16 : 8, paint).unwrap();
+      expect(calls.map((c) => c[2])).toEqual([1, 2, 2, 3]);
+      expect(new Set(calls.map((c) => c[1])).size).toBe(1);
+      renderer.recover().unwrap();
+      const restored = vi.fn(() => 'compositor' as const);
+      renderer.paintNativeUi(5, 8, 16, restored).unwrap();
+      expect(restored).toHaveBeenCalledWith(5, kernel, expect.any(Number), 4, true);
+      expect(syncUpload).not.toHaveBeenCalled();
+      expect(asyncUpload).not.toHaveBeenCalled();
+    } finally {
+      renderer.dispose();
+    }
   });
 
   it('uses non-blocking async upload for same-size UI overlay repaints and sync upload on first/resized frames', () => {

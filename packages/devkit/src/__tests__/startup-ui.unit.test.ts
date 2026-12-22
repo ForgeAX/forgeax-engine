@@ -214,3 +214,11 @@ describe('project startup presentation', () => {
       expect(() => validateStartupUi(input)).toThrow();
   });
 });
+
+it('extends the game viewport under cutouts without padding the whole canvas', () => {
+  const html = hostStartupDocument('Mobile');
+  const page = new DOMParser().parseFromString(html, 'text/html');
+  expect(page.querySelector('meta[name="viewport"]')?.getAttribute('content')).toContain(
+    'viewport-fit=cover',
+  );
+});

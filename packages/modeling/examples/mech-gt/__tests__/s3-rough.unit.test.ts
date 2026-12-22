@@ -1,18 +1,12 @@
-import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { type Model, sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
+import { bounds } from './bounds';
 import parts from '../parts.json' with { type: 'json' };
 import { TRANSFORM } from '../pose';
 import { CAR, MECH } from '../proportions';
 import { buildS3, buildS3Car, mechSegments, segmentSpan, STOWED } from '../s3-rough';
 
 /** C-100 stage S3: the car rough model as NURBS panels and the mech volumes of the same part list. */
-function bounds(m: Model, faces: FaceSelector) {
-  const p = faces.toVerts('touching').evaluate(m.editMesh).map((v) => m.editMesh.position(v as number));
-  expect(p.length).toBeGreaterThan(0);
-  const min = [0, 1, 2].map((k) => Math.min(...p.map((q) => q[k] as number)));
-  const max = [0, 1, 2].map((k) => Math.max(...p.map((q) => q[k] as number)));
-  return { min, max, size: (k: number) => (max[k] as number) - (min[k] as number), center: (k: number) => ((max[k] as number) + (min[k] as number)) / 2 };
-}
 const ids = new Set([...parts.parts.map((p) => p.id), ...TRANSFORM.pieces.map((p) => p.id)]);
 const partTags = (m: Model) => m.inspect().tags.filter((t) => t.startsWith('part:')).map((t) => t.slice(5));
 
@@ -26,9 +20,9 @@ describe('C-100 S3 car rough model', () => {
 
   it('keeps the S1 length, width and height within 2 %', () => {
     const all = bounds(car, sel.all());
-    expect(Math.abs(all.size(2) - CAR.length.value) / CAR.length.value).toBeLessThanOrEqual(0.02);
-    expect(Math.abs(all.size(0) - CAR.width.value) / CAR.width.value).toBeLessThanOrEqual(0.02);
-    expect(Math.abs(all.size(1) - CAR.height.value) / CAR.height.value).toBeLessThanOrEqual(0.02);
+    expect(Math.abs(all.size[2]! - CAR.length.value) / CAR.length.value).toBeLessThanOrEqual(0.02);
+    expect(Math.abs(all.size[0]! - CAR.width.value) / CAR.width.value).toBeLessThanOrEqual(0.02);
+    expect(Math.abs(all.size[1]! - CAR.height.value) / CAR.height.value).toBeLessThanOrEqual(0.02);
   });
 
   it('every panel is a part-list part or S4 piece; the C-106 hood and fenders and the wheels are among them', () => {
@@ -66,7 +60,7 @@ describe('C-100 S3 mech volumes', () => {
       const { start, end } = segmentSpan(s);
       const shift = (k: number) => ((MECH.joints.find((j) => j.name === s.joint)?.position[k] as number) - (STOWED.joints.find((j) => j.name === s.joint)?.position[k] as number));
       const mid = [0, 1, 2].map((k) => ((start[k] as number) + (end[k] as number)) / 2 + shift(k));
-      expect([s.part, Math.hypot(...[0, 1, 2].map((k) => b.center(k) - (mid[k] as number))) < 0.05]).toEqual([s.part, true]);
+      expect([s.part, Math.hypot(...[0, 1, 2].map((k) => b.center[k]! - (mid[k] as number))) < 0.05]).toEqual([s.part, true]);
     }
     expect(MECH.joints.length).toBe(19);
   });

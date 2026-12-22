@@ -853,8 +853,13 @@ export async function createScriptablePackProductCache(options: {
   const write: ScriptablePackBuildProductCache['write'] = async (subject, product) => {
     const startedAt = performance.now();
     if (!cacheable(product)) {
+      const badEvidence = product.externalEvidence.some(
+        (row) =>
+          !AssetGuid.parse(row.guid).ok ||
+          (row.usage !== 'reference' && typeof row.digest !== 'string'),
+      );
       timing('skip', subject.sourcePath, startedAt, {
-        reason: product.externalEvidence.length ? 'external-evidence' : 'unversioned-cooker',
+        reason: badEvidence ? 'external-evidence' : 'unversioned-cooker',
       });
       return;
     }

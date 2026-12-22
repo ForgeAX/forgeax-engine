@@ -8,15 +8,17 @@ import { encodePng } from '@forgeax/engine-image/png';
 import {
   type ColoredTriangles,
   coloredMesh,
-  curvatureComb,
-  curvatureShading,
   ORTHO_VIEW_NAMES,
   ORTHO_VIEWS,
   type OrthoView,
   type OverlayKind,
+} from '@forgeax/engine-modeling/recipes';
+import {
+  curvatureComb,
+  curvatureShading,
   surfaceField,
   zebraStripes,
-} from '@forgeax/engine-modeling';
+} from '@forgeax/engine-modeling/surface';
 import {
   type CaptureReport,
   type CaptureRequest,
@@ -1155,6 +1157,10 @@ export function annotateView(
   };
 }
 
+function isSurfaceView(mode: RenderArgs['mode']): mode is AnalysisMode {
+  return mode === 'zebra' || mode === 'curvature-gaussian' || mode === 'curvature-mean';
+}
+
 /**
  * The surface view of a render: one surface field over the exported state (exact on the
  * session's NURBS patches), shaded once for curvature or per camera for zebra stripes.
@@ -1164,10 +1170,13 @@ function analysisOf(
   payload: RenderPayload,
 ): { readonly state: Analysis; readonly facts: Record<string, unknown> } | Failure | undefined {
   const mode = args.mode;
-  if (mode !== 'zebra' && mode !== 'curvature-gaussian' && mode !== 'curvature-mean')
-    return undefined;
+  if (!isSurfaceView(mode)) return undefined;
   const surfaces = payload.drawing.surfaces.map((s) => s.surface);
-  const field = surfaceField(payload.mesh, surfaces);
+  const field = surfaceField(
+    payload.mesh,
+    surfaces,
+    payload.vertexDomain === undefined ? {} : { domain: payload.vertexDomain },
+  );
   if (!field.ok)
     return fail(field.error.code, field.error.expected, field.error.hint, field.error.detail);
   const source = {
@@ -1481,7 +1490,7 @@ function captureModel(
       ...(overlays.includes('edges') && args.frame !== undefined
         ? { overlayBounds: args.frame }
         : {}),
-      render: true,
+      render: isSurfaceView(args.mode) ? 'surface' : true,
       ...(args.xray === undefined ? {} : { xray: args.xray }),
       ...(args.explode === undefined ? {} : { explode: args.explode }),
       ...(args.section === undefined ? {} : { section: args.section }),

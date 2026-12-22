@@ -13,6 +13,41 @@
 @group(0) @binding(7) var guideOutput: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var decisionOutput: texture_storage_2d<rgba8unorm, write>;
 
+@group(0) @binding(20) var<storage, read_write> reprojectionField: array<vec4<u32>>;
+
+fn tsrOverwriteReprojectionFieldWithResurrection(pixel: vec2<i32>, resurrectActive: bool) {
+  if (!resurrectActive) { return; }
+  let viewportMax = max(vec2<u32>(params.inputSize), vec2<u32>(1u));
+  let idx = u32(pixel.y) * viewportMax.x + u32(pixel.x);
+  if (idx >= arrayLength(&reprojectionField)) { return; }
+  let rf = reprojectionField[idx];
+  if ((rf.z & 0x03fffff0u) == 0u) { return; }
+  let currDeviceZ = tsrUnpackRfCurrDeviceZ(rf.w, params.depthModel.z > 0.0);
+  let uv = (vec2<f32>(pixel) + 0.5) / params.inputSize - params.jitter;
+  let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let resClip = params.clipToResurrectionClip * vec4<f32>(ndc, currDeviceZ, 1.0);
+  if (resClip.w <= 1e-6) { return; }
+  let invW = 1.0 / resClip.w;
+  let resMotionUv = uv - tsrScreenToUv(resClip.xy * invW);
+  let inW = max(params.inputSize.x, 1.0);
+  let inH = max(params.inputSize.y, 1.0);
+  let j0 = vec2<f32>(
+    1.0 - params.clipToResurrectionClip[0].x * invW,
+    params.clipToResurrectionClip[0].y * (inH / inW) * invW,
+  );
+  let j1 = vec2<f32>(
+    params.clipToResurrectionClip[1].x * (inW / inH) * invW,
+    1.0 - params.clipToResurrectionClip[1].y * invW,
+  );
+  reprojectionField[idx] = vec4<u32>(
+    encodeSceneVelocity(resMotionUv),
+    tsrEncodeReprojectionJacobian(j0, j1),
+    rf.z | TSR_RF_FLAG_RESURRECTED,
+    rf.w,
+  );
+}
+
+
 var<workgroup> rejectTileA: array<vec2<u32>, 784>;
 var<workgroup> rejectTileB: array<vec2<u32>, 784>;
 var<workgroup> rejectTileD: array<u32, 576>;
@@ -33,7 +68,7 @@ fn tsrRejectUnpack3(p: vec2<u32>) -> vec3<f32> {
   return vec3<f32>(unpack2x16float(p.x), unpack2x16float(p.y).x);
 }
 fn tsrPack111110(v: vec3<f32>) -> u32 {
-  let c = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+  let c = saturate(v);
   return u32(round(c.x * 2047.0)) | (u32(round(c.y * 2047.0)) << 11u) | (u32(round(c.z * 1023.0)) << 22u);
 }
 fn tsrUnpack111110(p: u32) -> vec3<f32> {
@@ -279,25 +314,38 @@ fn tsrStep4Pixel(
 
   let moireTexel = tsrLoadIn(tsrMoireError, tileOrigin + vec2<i32>(lx, ly));
   let moireError = select(0.0, moireTexel.r, useMoire);
-  let thinWeight = select(0.0, moireTexel.g, useMoire && (params.resurrection.z & 4u) != 0u);
+  let flags = tsrDecodeFeatureFlags(params.resurrection.z);
+  let thinWeight = select(0.0, moireTexel.g, useMoire && flags.thinGeometry && moireTexel.g > (1.0 / 127.0));
+  if (thinWeight > 0.0) {
+    let dLo = max(vec2<i32>(3), minL) - vec2<i32>(3);
+    let dHi = min(vec2<i32>(24), maxL) - vec2<i32>(3);
+    var lcLo = vec3<f32>(1e30);
+    var lcHi = vec3<f32>(-1e30);
+    for (var dy = -1; dy <= 1; dy++) {
+      let dry = clamp(ly - 3 + dy, dLo.y, dHi.y) * 22;
+      for (var dx = -1; dx <= 1; dx++) {
+        let drx = clamp(lx - 3 + dx, dLo.x, dHi.x);
+        let lc = tsrUnpack111110(rejectTileD[u32(dry + drx)]);
+        lcLo = min(lcLo, lc);
+        lcHi = max(lcHi, lc);
+      }
+    }
+    boxLow = lcLo;
+    boxHigh = lcHi;
+  }
   let inputBoxSize = tsrRejectUnpack3(s3BoxSize);
   var clampError = max(error, variation);
   clampError = max(clampError, inputBoxSize * (TSR_FILTERING_WEIGHT * 0.25));
-  clampError = clampError + error + inputBoxSize * (0.35 * thinWeight);
+  clampError = clampError + error;
   boxLow = boxLow - clampError;
   boxHigh = boxHigh + clampError;
   let moireSize = vec3<f32>(TSR_MOIRE_LUMA_TO_CHANNEL * moireError);
   let filteredHistory = tsrRejectUnpack3(s3FiltHist);
   let filteredInput = tsrRejectUnpack3(s3Blur);
-  let tightPixelAnim = (params.resurrection.z & 8u) != 0u;
-  let rangeLow = filteredInput - inputBoxSize - clampError;
-  let rangeHigh = filteredInput + inputBoxSize + clampError;
-  let moireLow = select(boxHigh - moireSize, max(rangeLow, boxHigh - moireSize), tightPixelAnim);
-  let moireHigh = select(boxLow + moireSize, min(rangeHigh, boxLow + moireSize), tightPixelAnim);
   let clampedFiltered = tsrFastClamp(
     filteredHistory,
-    min(boxLow, moireLow),
-    max(boxHigh, moireHigh),
+    min(boxLow, boxHigh - moireSize),
+    max(boxHigh, boxLow + moireSize),
   );
   let clampedEnergy = abs(clampedFiltered - filteredHistory);
   let energySum = clampedEnergy.x + clampedEnergy.y + clampedEnergy.z;
@@ -523,9 +571,44 @@ fn tsr_reject_fused(
     workgroupBarrier();
     let i3_0 = u32(c3_0.y * 28 + c3_0.x);
     rejectTileA[i3_0] = r3_0.blur; rejectTileB[i3_0] = r3_0.tv;
+    rejectTileD[lane] = tsrPack111110(tsrRejectUnpack3(r3_0.filtHist));
     if (n3_1 < 484u) {
       let i3_1 = u32(c3_1.y * 28 + c3_1.x);
       rejectTileA[i3_1] = r3_1.blur; rejectTileB[i3_1] = r3_1.tv;
+      rejectTileD[n3_1] = tsrPack111110(tsrRejectUnpack3(r3_1.filtHist));
+    }
+    if (useMoire && tsrDecodeFeatureFlags(params.resurrection.z).thinGeometry) {
+      workgroupBarrier();
+      let bLo = max(vec2<i32>(3), minL);
+      let bHi = min(vec2<i32>(24), maxL);
+      var lc0 = 0u;
+      var lc1 = 0u;
+      for (var k = 0u; k < 2u; k++) {
+        let nl = lane + k * 256u;
+        if (nl < 484u) {
+          let qc = tsrDivMod(nl, 22u, 2979u) + vec2<i32>(3);
+          let qRaw = tsrLoadIn(tsrMoireError, tileOrigin + qc).g;
+          let qRelax = vec3<f32>(select(0.0, qRaw, qRaw > (1.0 / 127.0)));
+          var inMin = vec3<f32>(1e30); var inMax = vec3<f32>(-1e30);
+          var hiMin = vec3<f32>(1e30); var hiMax = vec3<f32>(-1e30);
+          for (var dy = -1; dy <= 1; dy++) {
+            let ry = clamp(qc.y + dy, bLo.y, bHi.y);
+            for (var dx = -1; dx <= 1; dx++) {
+              let rx = clamp(qc.x + dx, bLo.x, bHi.x);
+              let bi = tsrRejectUnpack3(rejectTileA[u32(ry * 28 + rx)]);
+              let bh = tsrUnpack111110(rejectTileD[u32((ry - 3) * 22 + (rx - 3))]);
+              inMin = min(inMin, bi); inMax = max(inMax, bi);
+              hiMin = min(hiMin, bh); hiMax = max(hiMax, bh);
+            }
+          }
+          let fhQ = tsrUnpack111110(rejectTileD[nl]);
+          let packedLc = tsrPack111110(tsrFastClamp(fhQ, mix(inMin, hiMin, qRelax), mix(inMax, hiMax, qRelax)));
+          if (k == 0u) { lc0 = packedLc; } else { lc1 = packedLc; }
+        }
+      }
+      workgroupBarrier();
+      rejectTileD[lane] = lc0;
+      if (n3_1 < 484u) { rejectTileD[n3_1] = lc1; }
     }
     workgroupBarrier();
 
@@ -564,29 +647,27 @@ fn tsr_reject_fused(
 
     if (passIdx == 0u) {
       blend = measured;
-      var candidatePixel = false;
-      if (inside && params.resurrection.x != 0u && blend.rejection < 0.5) {
-        resurrection = tsrLoadIn(tsrResurrected, pixel);
-        if (resurrection.a >= 0.0) {
-          candidatePixel = true;
-          atomicOr(&rejectAnyResurrect, 1u);
-        }
+      let prevQ = tsrHalf(blend.rejection);
+      if (inside && params.resurrection.x != 0u && prevQ < tsrHalf(0.5)) {
+        atomicOr(&rejectAnyResurrect, 1u);
       }
       workgroupBarrier();
       if (lane == 0u) { rejectDoResurrect = atomicLoad(&rejectAnyResurrect); }
       workgroupBarrier();
       if (workgroupUniformLoad(&rejectDoResurrect) == 0u) { break; }
 
-      closer = tsrCooperativeCloser(groupOrigin, coreLocal, lane, candidatePixel);
+      if (inside) { resurrection = tsrLoadIn(tsrResurrected, pixel); }
+      let resOnScreen = inside && resurrection.a >= 0.0;
+      closer = tsrCooperativeCloser(groupOrigin, coreLocal, lane, resOnScreen);
       if (lane == 0u) { atomicStore(&rejectAnyResurrect, 0u); }
       workgroupBarrier();
-      if (closer) { atomicOr(&rejectAnyResurrect, 1u); }
+      if (closer && prevQ < tsrHalf(0.5)) { atomicOr(&rejectAnyResurrect, 1u); }
       workgroupBarrier();
       if (lane == 0u) { rejectDoResurrect = atomicLoad(&rejectAnyResurrect); }
       workgroupBarrier();
       if (workgroupUniformLoad(&rejectDoResurrect) == 0u) { break; }
     } else {
-      if (closer && measured.rejection - blend.rejection > 0.1) {
+      if (closer && tsrHalf(measured.rejection) - tsrHalf(blend.rejection) > tsrHalf(0.1)) {
         resurrect = true;
         blend = measured;
       }
@@ -612,8 +693,8 @@ fn tsr_reject_fused(
   let aliasingVisible = (atomicLoad(&rejectAlias[lane >> 5u]) & (1u << (lane & 31u))) != 0u;
   let freshHistory = disoccluded && !resurrect;
   let spatialAntiAlias = aliasingVisible && (rejection < 0.25 || freshHistory);
-  let ratio = params.inputSize.x / params.outputSize.x;
-  let theoric = 1.0 / (1.0 + TSR_HISTORY_SAMPLE_COUNT / (ratio * ratio));
+  let inputRatioS = tsrInputResolutionFraction(params);
+  let theoric = 1.0 / (1.0 + tsrDecodeMaxHistorySamples(params) / max(inputRatioS * inputRatioS, 1e-6));
   let total = select(saturate(1.0 - rejection * 4.0), 1.0, disoccluded);
   let blendFinal = max(max(theoric, 1.0 - rejection), total);
   let exposedInput = tsrAddPerceptionAdd(tsrGcsToLinear(input));
@@ -643,4 +724,5 @@ fn tsr_reject_fused(
   let mask = (select(0.0, 1.0, spatialAntiAlias) + select(0.0, 2.0, resurrect)) * (1.0 / 255.0);
   textureStore(guideOutput, pixel, vec4<f32>(guide, inputUncertainty));
   textureStore(decisionOutput, pixel, vec4<f32>(rejection, disableClamp, 1.0 - increaseValidity, mask));
+  tsrOverwriteReprojectionFieldWithResurrection(pixel, resurrect);
 }

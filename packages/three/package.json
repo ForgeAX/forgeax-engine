@@ -505,9 +505,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
-    "!src/generated/**",
+    "!dist/**/*.map",
     "README.md",
     "COMPATIBILITY.md",
     "migrations",

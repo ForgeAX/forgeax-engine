@@ -69,7 +69,8 @@ pub const FACE_ROLE_SHIFT: u8 = 2;
 pub const FACE_ROLE_MASK: u8 = 3 << FACE_ROLE_SHIFT;
 pub const FACE_FLOAT: u8 = 16;
 
-pub const CHANNEL_COUNT: usize = 9;
+pub const RENDER_CHANNEL_COUNT: usize = 9;
+pub const CHANNEL_COUNT: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -83,10 +84,24 @@ pub enum CornerChannelKind {
     Uv6 = 6,
     Uv7 = 7,
     Color = 8,
+    Domain = 9,
 }
 
 impl CornerChannelKind {
     pub const ALL: [CornerChannelKind; CHANNEL_COUNT] = [
+        Self::Uv0,
+        Self::Uv1,
+        Self::Uv2,
+        Self::Uv3,
+        Self::Uv4,
+        Self::Uv5,
+        Self::Uv6,
+        Self::Uv7,
+        Self::Color,
+        Self::Domain,
+    ];
+
+    pub const RENDER: [CornerChannelKind; RENDER_CHANNEL_COUNT] = [
         Self::Uv0,
         Self::Uv1,
         Self::Uv2,
@@ -102,9 +117,14 @@ impl CornerChannelKind {
         Self::ALL.get(id as usize).copied()
     }
 
+    pub const fn is_render(self) -> bool {
+        !matches!(self, Self::Domain)
+    }
+
     pub const fn dim(self) -> usize {
         match self {
             Self::Color => 4,
+            Self::Domain => 3,
             _ => 2,
         }
     }
@@ -120,6 +140,7 @@ impl CornerChannelKind {
             Self::Uv6 => "uv6",
             Self::Uv7 => "uv7",
             Self::Color => "color",
+            Self::Domain => "domain",
         }
     }
 }
@@ -167,6 +188,7 @@ pub struct EditMesh {
     pub tag_words: usize,
 
     pub channels: [Option<CornerChannel>; CHANNEL_COUNT],
+    pub patch_count: u32,
     pub tag_names: Vec<String>,
     pub label_names: Vec<String>,
     pub role_names: Vec<String>,
@@ -215,6 +237,7 @@ impl Clone for EditMesh {
             f_tags: self.f_tags.clone(),
             tag_words: self.tag_words,
             channels: self.channels.clone(),
+            patch_count: self.patch_count,
             tag_names: self.tag_names.clone(),
             label_names: self.label_names.clone(),
             role_names: self.role_names.clone(),
@@ -254,6 +277,7 @@ impl EditMesh {
             f_tags: Vec::new(),
             tag_words: 1,
             channels: Default::default(),
+            patch_count: 0,
             tag_names: Vec::new(),
             label_names: vec![String::new()],
             role_names: vec![String::new()],
@@ -708,6 +732,22 @@ impl EditMesh {
             return None;
         }
         Some(&ch.values[hu * ch.dim..(hu + 1) * ch.dim])
+    }
+
+    pub fn domain_patch_count(&self) -> u32 {
+        let mut count = self.patch_count;
+        if let Some(ch) = self.channels[CornerChannelKind::Domain as usize].as_ref() {
+            let h_max = (self.half_high_water.max(0) as usize).min(ch.set.len());
+            for hu in 0..h_max {
+                if ch.set[hu] != 0 {
+                    let pid = ch.values[hu * 3].round() as i32;
+                    if pid >= 0 && (pid as u32) + 1 > count {
+                        count = (pid as u32) + 1;
+                    }
+                }
+            }
+        }
+        count
     }
 
     pub fn reserve_tag_words(&mut self, words: usize) {

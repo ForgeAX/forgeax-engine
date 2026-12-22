@@ -62,6 +62,7 @@ const CHANNEL_CODES: readonly CornerChannelName[] = [
   'uv6',
   'uv7',
   'color',
+  'domain',
 ];
 
 type Payload = Float64Array | Float32Array | Int32Array | Uint32Array | Uint8Array;
@@ -72,6 +73,7 @@ interface Strings {
   readonly roles: readonly string[];
   readonly materials: readonly string[];
   readonly tagWords: number;
+  readonly patchCount?: number;
 }
 
 function align(n: number): number {
@@ -149,6 +151,7 @@ export function encodeCompactedSnapshot({ mesh }: ReturnType<EditMesh['compact']
     roles: mesh.roleNames,
     materials: mesh.materialNames,
     tagWords: mesh.tagWords,
+    ...(mesh.patchCount > 0 ? { patchCount: mesh.patchCount } : {}),
   };
   sections.push([SECTION.strings, new TextEncoder().encode(JSON.stringify(strings))]);
 
@@ -225,12 +228,27 @@ function parseStrings(raw: Uint8Array): Strings | undefined {
     return undefined;
   }
   if (typeof parsed !== 'object' || parsed === null) return undefined;
-  const { tags, labels, roles, materials, tagWords } = parsed as Record<string, unknown>;
+  const { tags, labels, roles, materials, tagWords, patchCount } = parsed as Record<
+    string,
+    unknown
+  >;
   if (!isNameTable(tags) || !isNameTable(labels) || !isNameTable(roles) || !isNameTable(materials))
     return undefined;
   if (labels.length === 0 || roles.length === 0 || materials.length === 0) return undefined;
   if (typeof tagWords !== 'number') return undefined;
-  return { tags, labels, roles, materials, tagWords };
+  if (
+    patchCount !== undefined &&
+    (typeof patchCount !== 'number' || !Number.isInteger(patchCount) || patchCount < 0)
+  )
+    return undefined;
+  return {
+    tags,
+    labels,
+    roles,
+    materials,
+    tagWords,
+    patchCount: patchCount ?? 0,
+  };
 }
 
 /**
@@ -250,15 +268,10 @@ export function decodeSnapshot(bytes: Uint8Array): Result<EditMesh, ModelingErro
   }
 }
 
-function decodeChecked(bytes: Uint8Array): Result<EditMesh, ModelingError> {
-  if (bytes.byteLength < HEADER_BYTES) return invalid('truncated header');
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint32(0, true) !== MAGIC) return invalid('magic');
-  const version = view.getUint16(4, true);
-  if (version !== FXEM_VERSION) return invalid('version', { version });
-  const v = view.getUint32(8, true);
-  const h = view.getUint32(12, true);
-  const f = view.getUint32(16, true);
+function decodeSections(
+  bytes: Uint8Array,
+  view: DataView,
+): Result<Map<number, Payload>, ModelingError> {
   const count = view.getUint32(20, true);
   if (HEADER_BYTES + count * ENTRY_BYTES > bytes.byteLength)
     return invalid('truncated section table');
@@ -285,6 +298,21 @@ function decodeChecked(bytes: Uint8Array): Result<EditMesh, ModelingError> {
         : new type(new Uint8Array(bytes.subarray(start, start + length)).buffer, 0, length / size);
     sections.set(kind, data);
   }
+  return ok(sections);
+}
+
+function decodeChecked(bytes: Uint8Array): Result<EditMesh, ModelingError> {
+  if (bytes.byteLength < HEADER_BYTES) return invalid('truncated header');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== MAGIC) return invalid('magic');
+  const version = view.getUint16(4, true);
+  if (version !== FXEM_VERSION) return invalid('version', { version });
+  const v = view.getUint32(8, true);
+  const h = view.getUint32(12, true);
+  const f = view.getUint32(16, true);
+  const decoded = decodeSections(bytes, view);
+  if (!decoded.ok) return decoded;
+  const sections = decoded.value;
   const read = <T extends Payload>(kind: number, length: number): T | undefined => {
     const data = sections.get(kind);
     return data?.length === length ? (data as T) : undefined;
@@ -347,6 +375,7 @@ function decodeChecked(bytes: Uint8Array): Result<EditMesh, ModelingError> {
 
   const mesh = new EditMesh();
   mesh.reserve(v, h, f, tagWords);
+  mesh.patchCount = strings.patchCount ?? 0;
   for (const name of strings.tags) mesh.tagNames.push(name);
   mesh.labelNames.length = 0;
   for (const name of strings.labels) mesh.labelNames.push(name);

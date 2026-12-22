@@ -18,6 +18,7 @@ __FX_TPL_8__
 __FX_TPL_9__
 
 __FX_TPL_10__
+__FX_TPL_11__
 
 struct GBufferOut {
   @location(0) normal_out: vec4<f32>,
@@ -38,7 +39,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
   let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), flip_y);
   let sample_duv_dx = select(duv_dx, vec2<f32>(duv_dx.x, -duv_dx.y), flip_y);
   let sample_duv_dy = select(duv_dy, vec2<f32>(duv_dy.x, -duv_dy.y), flip_y);
-  let surface_mip_bias = clamp(bitcast<f32>(u_view.view_flags.z), -16.0, 15.99);
+  let surface_mip_bias = bitcast<f32>(u_view.view_flags.z);
   let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, surface_mip_bias);
   let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, sample_uv, surface_mip_bias).xyz;
   let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, sample_uv, surface_mip_bias);
@@ -53,8 +54,8 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
   let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
+  var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
+  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a);
   let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
   let flat_cross = cross(dpos_dy, dpos_dx);
   let flat_len = length(flat_cross);
@@ -111,9 +112,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
     let use_cp0 = has_cp0 && (!has_cp1 || d0 <= d1);
     n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
   }
-  let roughness = clamp(specularAntiAliasedRoughness(u_mat.pbr_params.x * mr_tex.g, normal_spread), 0.045, 1.0);
-  let metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  let ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
+  var roughness = clamp(specularAntiAliasedRoughness(u_mat.pbr_params.x * mr_tex.g, normal_spread), 0.045, 1.0);
+__FX_TPL_12__
+  let metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
+  let ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
   let vn_raw = (u_view.view_mat * vec4<f32>(n, 0.0)).xyz;
   let vn_len = length(vn_raw);
   let vn = select(vec3<f32>(0.0, 0.0, 1.0), vn_raw / vn_len, vn_len > 1e-6);
@@ -126,13 +128,13 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
   }
   var out: GBufferOut;
   out.normal_out = vec4<f32>(n_encoded, 1.0);
-  out.diffuse_out = vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+  out.diffuse_out = vec4<f32>(saturate(base), alpha);
   let q_roughness = round(roughness * 255.0) / 255.0;
-  let gb_ior = max(u_mat.physical0.w, 1.0);
+  let gb_ior = u_mat.physical0.w;
   let gb_ior_r = (gb_ior - 1.0) / (gb_ior + 1.0);
-  let gb_spec_i = max(u_mat.physical2.z, 0.0);
+  let gb_spec_i = u_mat.physical2.z;
   let gb_f0_s = min(gb_ior_r * gb_ior_r, 1.0) * clamp(gb_spec_i, 0.0, 2.0);
-  out.metal_rough_out = vec4<f32>(metallic, q_roughness, ao, clamp(gb_f0_s / 0.16, 0.0, 1.0));
-  out.roughness_out = vec4<f32>(q_roughness, q_roughness, q_roughness, clamp(gb_spec_i, 0.0, 1.0));
+  out.metal_rough_out = vec4<f32>(metallic, q_roughness, ao, saturate(gb_f0_s / 0.16));
+  out.roughness_out = vec4<f32>(q_roughness, q_roughness, q_roughness, saturate(gb_spec_i));
   return out;
 }

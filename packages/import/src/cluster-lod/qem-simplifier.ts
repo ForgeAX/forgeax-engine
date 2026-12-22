@@ -2,11 +2,13 @@
 // simplifier for merged Cluster LOD replacement groups (Section 02).
 
 import { encodeDecodedPosKey } from './boundary-verifier.js';
+import { DeterministicCandidateHeap } from './candidate-heap.js';
 import type { HierarchyVertexPool } from './topology-domain.js';
 
 export interface GroupSimplificationInput {
   readonly pool: HierarchyVertexPool;
   readonly mergedIndices: Uint32Array;
+  readonly mergedMaterials?: Uint16Array | undefined;
   readonly targetTriangles: number;
   /** Global directed `posA:posB` keys belonging to the original open mesh silhouette. */
   readonly openSilhouetteGlobalEdges: ReadonlySet<string>;
@@ -18,6 +20,7 @@ export interface GroupSimplificationInput {
 
 export interface GroupSimplificationOutput {
   readonly indices: Uint32Array;
+  readonly triMaterials: Uint16Array;
   readonly localError: number;
   readonly extraProtectedTriangles: number;
   readonly unlockedOpenSilhouetteKeys: ReadonlySet<string>;
@@ -38,78 +41,6 @@ interface CollapseCandidate {
   readonly hiPos: number;
 }
 
-class DeterministicCandidateHeap {
-  private readonly items: CollapseCandidate[] = [];
-
-  get size(): number {
-    return this.items.length;
-  }
-
-  push(item: CollapseCandidate): void {
-    this.items.push(item);
-    this.siftUp(this.items.length - 1);
-  }
-
-  pop(): CollapseCandidate | undefined {
-    const n = this.items.length;
-    if (n === 0) return undefined;
-    const top = this.items[0];
-    const last = this.items.pop() as CollapseCandidate;
-    if (n > 1) {
-      this.items[0] = last;
-      this.siftDown(0);
-    }
-    return top;
-  }
-
-  private less(a: CollapseCandidate, b: CollapseCandidate): boolean {
-    if (a.cost !== b.cost) return a.cost < b.cost;
-    if (a.loPos !== b.loPos) return a.loPos < b.loPos;
-    if (a.hiPos !== b.hiPos) return a.hiPos < b.hiPos;
-    return a.from < b.from;
-  }
-
-  private siftUp(idx: number): void {
-    let i = idx;
-    while (i > 0) {
-      const parent = (i - 1) >> 1;
-      const cur = this.items[i] as CollapseCandidate;
-      const par = this.items[parent] as CollapseCandidate;
-      if (!this.less(cur, par)) break;
-      this.items[i] = par;
-      this.items[parent] = cur;
-      i = parent;
-    }
-  }
-
-  private siftDown(idx: number): void {
-    let i = idx;
-    const n = this.items.length;
-    while (true) {
-      const left = i * 2 + 1;
-      const right = left + 1;
-      let best = i;
-      if (
-        left < n &&
-        this.less(this.items[left] as CollapseCandidate, this.items[best] as CollapseCandidate)
-      ) {
-        best = left;
-      }
-      if (
-        right < n &&
-        this.less(this.items[right] as CollapseCandidate, this.items[best] as CollapseCandidate)
-      ) {
-        best = right;
-      }
-      if (best === i) break;
-      const tmp = this.items[i] as CollapseCandidate;
-      this.items[i] = this.items[best] as CollapseCandidate;
-      this.items[best] = tmp;
-      i = best;
-    }
-  }
-}
-
 interface LocalGroupWorkspace {
   readonly pool: HierarchyVertexPool;
   readonly localPosCount: number;
@@ -117,12 +48,15 @@ interface LocalGroupWorkspace {
   readonly localToGlobalPos: Int32Array;
   readonly triVerts: Int32Array;
   readonly triPos: Int32Array;
+  readonly triMaterials: Uint16Array;
+  readonly hasMultipleMaterials: boolean;
   readonly triActive: Uint8Array;
   readonly incidentTris: Set<number>[];
   readonly mandatoryLocked: Uint8Array;
   readonly optionalLocked: Uint8Array;
   readonly locked: Uint8Array;
   readonly protectedDirectedSegments: Set<string>;
+  readonly protectedMaterialDirectedSegments: Set<string>;
   readonly unlockedOpenSilhouetteKeys: Set<string>;
   readonly quadrics: Float64Array;
   readonly quadricWeights: Float64Array;
@@ -267,6 +201,18 @@ function buildLocalWorkspace(input: GroupSimplificationInput): LocalGroupWorkspa
     (incidentTris[triPos[t * 3 + 2] as number] as Set<number>).add(t);
   }
 
+  const triMaterials =
+    input.mergedMaterials !== undefined && input.mergedMaterials.length === triCount
+      ? Uint16Array.from(input.mergedMaterials)
+      : new Uint16Array(triCount);
+  let hasMultipleMaterials = false;
+  const mat0 = triMaterials[0] ?? 0;
+  for (let t = 1; t < triCount; t++) {
+    if ((triMaterials[t] ?? 0) !== mat0) {
+      hasMultipleMaterials = true;
+      break;
+    }
+  }
   const ws: LocalGroupWorkspace = {
     pool,
     localPosCount,
@@ -274,12 +220,15 @@ function buildLocalWorkspace(input: GroupSimplificationInput): LocalGroupWorkspa
     localToGlobalPos: Int32Array.from(localToGlobalList),
     triVerts,
     triPos,
+    triMaterials,
+    hasMultipleMaterials,
     triActive: new Uint8Array(triCount).fill(1),
     incidentTris,
     mandatoryLocked: new Uint8Array(localPosCount),
     optionalLocked: new Uint8Array(localPosCount),
     locked: new Uint8Array(localPosCount),
     protectedDirectedSegments: new Set<string>(),
+    protectedMaterialDirectedSegments: new Set<string>(),
     unlockedOpenSilhouetteKeys: new Set<string>(),
     quadrics: new Float64Array(localPosCount * 10),
     quadricWeights: new Float64Array(localPosCount),
@@ -313,7 +262,15 @@ function classifyGroupBoundaryAndLocks(
     const v = Number(dKey.slice(sep + 2));
     const rev = directedMap.get(`${v}->${u}`);
     if (rev === undefined) {
-      lockUncancelledEdge(ws, input, u, v, dKey);
+      lockUncancelledEdge(ws, input, u, v, dKey, ws.triMaterials[info.t] ?? 0);
+      continue;
+    }
+    const matA = ws.triMaterials[info.t] ?? 0;
+    const matB = ws.triMaterials[rev.t] ?? 0;
+    if (matA !== matB) {
+      ws.mandatoryLocked[u] = 1;
+      ws.mandatoryLocked[v] = 1;
+      ws.protectedMaterialDirectedSegments.add(`${matA}:${dKey}`);
       continue;
     }
     if (input.lockHardEdges && u < v && hasSplitWedgeAcrossInternalEdge(ws, info, rev)) {
@@ -333,6 +290,7 @@ function lockUncancelledEdge(
   u: number,
   v: number,
   dKey: string,
+  mat: number,
 ): void {
   const gu = ws.localToGlobalPos[u] as number;
   const gv = ws.localToGlobalPos[v] as number;
@@ -341,12 +299,14 @@ function lockUncancelledEdge(
     ws.mandatoryLocked[u] = 1;
     ws.mandatoryLocked[v] = 1;
     ws.protectedDirectedSegments.add(dKey);
+    if (ws.hasMultipleMaterials) ws.protectedMaterialDirectedSegments.add(`${mat}:${dKey}`);
     return;
   }
   if (input.lockOpenBoundary) {
     ws.optionalLocked[u] = 1;
     ws.optionalLocked[v] = 1;
     ws.protectedDirectedSegments.add(dKey);
+    if (ws.hasMultipleMaterials) ws.protectedMaterialDirectedSegments.add(`${mat}:${dKey}`);
     return;
   }
   const ku = encodeDecodedPosKey(
@@ -387,10 +347,15 @@ function accumulateInitialQuadrics(ws: LocalGroupWorkspace): void {
     addPlaneQuadric(ws.quadrics, ws.quadricWeights, p2, nx, ny, nz, d, area);
 
     const ps = [p0, p1, p2];
+    const mat = ws.triMaterials[t] ?? 0;
     for (let e = 0; e < 3; e++) {
       const u = ps[e] as number;
       const v = ps[(e + 1) % 3] as number;
-      if (ws.protectedDirectedSegments.has(`${u}->${v}`)) {
+      const dKey = `${u}->${v}`;
+      if (
+        ws.protectedDirectedSegments.has(dKey) ||
+        ws.protectedMaterialDirectedSegments.has(`${mat}:${dKey}`)
+      ) {
         addBoundaryBarrierQuadric(ws, u, v, nx, ny, nz);
       }
     }
@@ -621,6 +586,12 @@ function computeSharedEdgeAttributePenalty(
     if (ws.triActive[t] !== 0 && (ws.incidentTris[to] as Set<number>).has(t)) shared.push(t);
   }
   if (shared.length === 0 || shared.length > 2) return -1;
+  if (
+    shared.length === 2 &&
+    (ws.triMaterials[shared[0] as number] ?? 0) !== (ws.triMaterials[shared[1] as number] ?? 0)
+  ) {
+    return -1;
+  }
 
   const fromCharts = countDistinctChartsAtPos(ws, from);
   if (fromCharts.length > 2) return -1;
@@ -762,11 +733,64 @@ function preservesLocalBoundaryAndManifold(
     if (!recordDirectedTriangleEdges(afterDir, a0, a1, a2, true)) return false;
   }
 
+  if (
+    !preservesProtectedSegments(
+      ws.protectedDirectedSegments,
+      computeNetUncancelled(beforeDir),
+      computeNetUncancelled(afterDir),
+    )
+  ) {
+    return false;
+  }
+  if (ws.protectedMaterialDirectedSegments.size === 0) return true;
+
+  const beforeMatDir = new Map<string, number>();
+  const afterMatDir = new Map<string, number>();
+  for (const t of affectedTris) {
+    const mat = ws.triMaterials[t] ?? 0;
+    const p0 = ws.triPos[t * 3] as number;
+    const p1 = ws.triPos[t * 3 + 1] as number;
+    const p2 = ws.triPos[t * 3 + 2] as number;
+    recordMatDirectedEdges(beforeMatDir, mat, p0, p1, p2);
+    if (sharedSet.has(t)) continue;
+    const a0 = p0 === from ? to : p0;
+    const a1 = p1 === from ? to : p1;
+    const a2 = p2 === from ? to : p2;
+    recordMatDirectedEdges(afterMatDir, mat, a0, a1, a2);
+  }
   return preservesProtectedSegments(
-    ws.protectedDirectedSegments,
-    computeNetUncancelled(beforeDir),
-    computeNetUncancelled(afterDir),
+    ws.protectedMaterialDirectedSegments,
+    computeMatNetUncancelled(beforeMatDir),
+    computeMatNetUncancelled(afterMatDir),
   );
+}
+
+function recordMatDirectedEdges(
+  counts: Map<string, number>,
+  mat: number,
+  p0: number,
+  p1: number,
+  p2: number,
+): void {
+  const ps = [p0, p1, p2];
+  for (let e = 0; e < 3; e++) {
+    const k = `${mat}:${ps[e]}->${ps[(e + 1) % 3]}`;
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+}
+
+function computeMatNetUncancelled(dirCounts: ReadonlyMap<string, number>): Map<string, number> {
+  const net = new Map<string, number>();
+  for (const [mKey, count] of dirCounts) {
+    const colon = mKey.indexOf(':');
+    const mat = mKey.slice(0, colon);
+    const dKey = mKey.slice(colon + 1);
+    const sep = dKey.indexOf('->');
+    const rev = `${mat}:${dKey.slice(sep + 2)}->${dKey.slice(0, sep)}`;
+    const diff = count - (dirCounts.get(rev) ?? 0);
+    if (diff > 0) net.set(mKey, diff);
+  }
+  return net;
 }
 
 function computeNetUncancelled(dirCounts: ReadonlyMap<string, number>): Map<string, number> {
@@ -1023,7 +1047,7 @@ function findBestAttributePair(
 
 function refreshOneRingCandidates(
   ws: LocalGroupWorkspace,
-  heap: DeterministicCandidateHeap,
+  heap: DeterministicCandidateHeap<CollapseCandidate>,
   center: number,
 ): void {
   const ring = collectActiveNeighbors(ws, center);
@@ -1053,7 +1077,10 @@ function refreshOneRingCandidates(
   }
 }
 
-function seedAllCandidates(ws: LocalGroupWorkspace, heap: DeterministicCandidateHeap): void {
+function seedAllCandidates(
+  ws: LocalGroupWorkspace,
+  heap: DeterministicCandidateHeap<CollapseCandidate>,
+): void {
   const edgeSet = new Set<string>();
   for (let t = 0; t < ws.triActive.length; t++) {
     if (ws.triActive[t] === 0) continue;
@@ -1077,7 +1104,7 @@ function seedAllCandidates(ws: LocalGroupWorkspace, heap: DeterministicCandidate
 
 export function simplifyGroupMesh(input: GroupSimplificationInput): GroupSimplificationOutput {
   const ws = buildLocalWorkspace(input);
-  const heap = new DeterministicCandidateHeap();
+  const heap = new DeterministicCandidateHeap<CollapseCandidate>();
   seedAllCandidates(ws, heap);
 
   let maxErrorSq = 0;
@@ -1102,13 +1129,16 @@ export function simplifyGroupMesh(input: GroupSimplificationInput): GroupSimplif
   }
 
   const outIndices = new Uint32Array(ws.activeTriCount * 3);
+  const outMaterials = new Uint16Array(ws.activeTriCount);
   let cursor = 0;
+  let triWrite = 0;
   let extraProtectedTriangles = 0;
   for (let t = 0; t < ws.triActive.length; t++) {
     if (ws.triActive[t] === 0) continue;
     outIndices[cursor] = ws.triVerts[t * 3] as number;
     outIndices[cursor + 1] = ws.triVerts[t * 3 + 1] as number;
     outIndices[cursor + 2] = ws.triVerts[t * 3 + 2] as number;
+    outMaterials[triWrite++] = ws.triMaterials[t] ?? 0;
     cursor += 3;
 
     const p0 = ws.triPos[t * 3] as number;
@@ -1123,6 +1153,7 @@ export function simplifyGroupMesh(input: GroupSimplificationInput): GroupSimplif
 
   return {
     indices: outIndices,
+    triMaterials: outMaterials,
     localError: Math.fround(Math.sqrt(Math.max(0, maxErrorSq))),
     extraProtectedTriangles,
     unlockedOpenSilhouetteKeys: ws.unlockedOpenSilhouetteKeys,

@@ -18,9 +18,9 @@ export default definePack({
       region: 'merged',
       label: 'visor-depth',
     });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     m.uv.project({ mode: 'box', scale: 0.5 });
-    m.assign(sel.createdBy('visor-depth', 'top'), 'glow');
+    m.attributes(sel.createdBy('visor-depth', 'top'), { material: 'glow' });
     return m.finish({ key: 'helmet', normals: { mode: 'weighted' } });
   },
 });

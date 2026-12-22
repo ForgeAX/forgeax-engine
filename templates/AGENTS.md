@@ -6,12 +6,12 @@ TypeScript game on `@forgeax/engine`. This project pins its `@forgeax/engine` ve
 
 ## Quick references (on demand)
 
-Look up only what the current task needs — no upfront plan or full read is required before writing code:
+Start from the **Feature Tree** to build a quick mental map, then open only the 1–3 focused feature docs your task needs — no upfront plan or full read is required before writing code:
 
+- **Feature Tree & per-feature docs (start here)**: [Feature catalog](skills/forgeax-engine-authoring/references/feature-catalog.md) (hierarchical capability tree linking directly to per-feature contracts under `skills/forgeax-engine-authoring/references/features/`)
 - **Engine map & defaults**: [Engine overview](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
-- **Imports & signatures**: [API index](skills/forgeax-engine-authoring/references/api-index.md)
+- **Imports & signatures**: `pnpm exec forgeax api "SymA,SymB" [--values]` (dotted members, comma-batched queries, `--search`, `--wgsl`) or [API index](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI commands & flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`
-- **Topic guides** (open only when needed): `forgeax-engine-app` (loop/input), `forgeax-engine-ecs`, `forgeax-engine-render-pipeline` (camera/lights/sky/post), `forgeax-engine-material` / `forgeax-engine-shader`, `forgeax-engine-modeling`, `forgeax-engine-physics`, `forgeax-engine-ui`, `forgeax-engine-vfx`, `forgeax-engine-water`, `forgeax-engine-audio`, `forgeax-engine-assets`, `forgeax-engine-cli`.
 
 ## Engine contracts
 
@@ -32,6 +32,7 @@ Look up only what the current task needs — no upfront plan or full read is req
 Common commands:
 
 ```bash
+pnpm exec forgeax api "Materials.standard,Atmosphere" --values  # live API/WGSL inspection (prefer over grepping node_modules)
 pnpm exec forgeax project check --json                          # project and dependency check
 pnpm exec forgeax dev start --headless true                     # warm dev server (optional)
 pnpm exec forgeax dev look --hide-ui true --json                # capture scene PNG after visual edits

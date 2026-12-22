@@ -43,31 +43,33 @@ beforeAll(() => {
   initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
 });
 
-it('runs retained mesh extensions in their own WASM instance after reinitialization', () => {
+it('blocks WASM replacement while a retained mesh is live and rejects stale handles after clean reinitialization', () => {
+  const bytes = readFileSync(modelingKernelWasmUrl());
   const original = createRustEditMesh().unwrap();
   try {
     original.box({ size: [1, 1, 1] }).unwrap();
     const faces = liveFaces(original);
     const expected = rustExtQuality(original, faces).unwrap();
-    initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+    expect(() => initModelingKernelWasmSync(bytes)).toThrow(/remain allocated/);
     expect(rustExtResolveTJunctions(original, 0.001).unwrap()).toBe(0);
-    const other = createRustEditMesh().unwrap();
-    try {
-      expect(rustExtQuality(original, faces).unwrap()).toEqual(expected);
-      for (const result of [
-        rustExtHausdorff(original, faces, other, []),
-        original.assignFrom(other),
-        original.appendMesh(other),
-        original.booleanOp(other, 'union'),
-      ]) {
-        expect(result).toMatchObject({ ok: false, error: { code: 'kernel-invalid-handle' } });
-      }
-      expect(rustExtQuality(original, faces).unwrap()).toEqual(expected);
-    } finally {
-      other.dispose();
-    }
+    expect(rustExtQuality(original, faces).unwrap()).toEqual(expected);
   } finally {
     original.dispose();
+  }
+
+  initModelingKernelWasmSync(bytes);
+  const other = createRustEditMesh().unwrap();
+  try {
+    for (const result of [
+      rustExtHausdorff(original, [0], other, []),
+      original.assignFrom(other),
+      original.appendMesh(other),
+      original.booleanOp(other, 'union'),
+    ]) {
+      expect(result).toMatchObject({ ok: false, error: { code: 'kernel-invalid-handle' } });
+    }
+  } finally {
+    other.dispose();
   }
 });
 

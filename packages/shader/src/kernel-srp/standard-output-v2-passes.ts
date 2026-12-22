@@ -4,9 +4,11 @@
 // dead `standard-ldr-color`, and `_AE_TEX` shader permutations.
 
 import {
+  STANDARD_OUTPUT_V2_DITHER_POLICY,
   STANDARD_OUTPUT_V2_ENTRY_POINTS,
   type StandardOutputV2EntryPoint,
 } from '../embedded-wgsl.js';
+import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 import {
   type BloomBlurUboBank,
   bloomDownsamplePassName,
@@ -38,7 +40,9 @@ import {
   addTonemapGlarePass,
   resolveLensFlareConsumer,
 } from './lens-post.js';
+import { resolveRenderScaledExtent } from './math.js';
 import {
+  isUnorm8DisplayFormat,
   packStandardOutputV2Params,
   planStandardOutputV2Route,
   resolveOutputPremultipliedAlpha,
@@ -85,7 +89,7 @@ interface AutoExposureCandidateBinding {
   readonly resolveBufferId: (() => BufferId) | undefined;
 }
 
-function resolveV2AutoExposureCandidate(
+export function resolveV2AutoExposureCandidate(
   targets: MutableKernelPipelineTargets,
 ): AutoExposureCandidateBinding {
   const bufferHandle = targets.extraBuffers[AUTO_EXPOSURE_CANDIDATE_BUFFER_SLOT];
@@ -150,7 +154,7 @@ export function ensureSharedPostSceneColorHalf(
     outputHeight: outH,
     autoExposureEnabled,
     autoExposureHalfRes,
-    bloomEnabled: topology.bloomEnabled,
+    bloomEnabled: topology.bloomEnabled || topology.localExposure !== undefined,
     lensFlareEnabled: topology.hasLensFlare === true,
     tsrActive,
     tsrUsingCompute: tsrHalf !== undefined,
@@ -485,6 +489,7 @@ export function addStandardBloomV2Passes(
 }
 
 interface V2PassDescriptor {
+  readonly outputContract: KernelStandardGraphTopology['outputContract'];
   readonly passName: string;
   readonly entryPoint: StandardOutputV2EntryPoint;
   readonly source: KernelGraphTextureHandle;
@@ -590,7 +595,7 @@ function resolveV2UboBytes(
   return frame.standardOutputV2GradeUboBytes ?? frame.tonemapUboBytes;
 }
 
-function bindV2CandidateBuffer(
+export function bindV2CandidateBuffer(
   b0: ReturnType<import('./kernel-interfaces.js').KernelGraphFrameResources['beginBindingSet']>,
   frame: KernelStandardPipelineFrame,
   res: import('./kernel-interfaces.js').KernelGraphFrameResources,
@@ -617,6 +622,17 @@ function addStandardOutputV2Pass(
       : undefined;
   const policyWords = resolveV2PassPolicyWords(desc.route, desc.uboKind);
   const passUboBytes = new Uint8Array(STANDARD_OUTPUT_V2_UBO_FLOATS * 4);
+  // The attachment owns the quantization step. Do not infer it from the
+  // camera or from a linear intermediate that can be shared by multiple passes.
+  const quantizationStep =
+    desc.outputContract !== 'standard-output-v1' &&
+    policyWords.finishInGrade === 1 &&
+    policyWords.ditherPolicy === STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish &&
+    desc.uboKind !== 'final' &&
+    isUnorm8DisplayFormat(desc.destination.format)
+      ? 1 / 255
+      : 0;
+  const passUboF32 = new Float32Array(passUboBytes.buffer);
   const passUboU32 = new Uint32Array(
     passUboBytes.buffer,
     passUboBytes.byteOffset,
@@ -646,6 +662,11 @@ function addStandardOutputV2Pass(
         passUboU32,
         policyWords,
       );
+      // Tone mapping can change while this graph is reused.
+      passUboF32[22] =
+        frame.camera.postProcessing !== false && passUboF32[3] === TONEMAP_SHADER_MODE.ueFilmic
+          ? quantizationStep
+          : 0;
       const u = res.writeUniform(passUboBytes);
       const b0 = res.beginBindingSet();
       res.bindTexture(b0, 0, desc.source);
@@ -723,7 +744,7 @@ export interface StandardOutputV2PhaseResult {
 /**
  * Authoritative `standard-output-v2` (#5410) output routing:
  *   - Case A (`direct-grade`): 1 pass `standard-grade` directly to output surface.
- *   - Case B (`grade-final-fxaa`): `standard-grade` -> `standard-final` (`fs_final_fxaa`).
+ *   - Case B: grade, optional scene FXAA, then display finish.
  *   - Case C (`linear-ldr-seam`): `standard-grade` -> `standard-ldr-linear` ->
  *     barrel-distortion / LDR readback -> `standard-encode` (`fs_encode`)
  *     [+ optional `standard-final`].
@@ -792,6 +813,7 @@ function addGradeOrGlarePass(
     );
   }
   return addStandardOutputV2Pass(builder, {
+    outputContract: ctx.topology.outputContract,
     passName: STANDARD_GRADE_STAGE_LABEL,
     entryPoint: ctx.route.gradeEntryPoint,
     source: ctx.preTonemapHdr,
@@ -814,24 +836,52 @@ function addStandardOutputV2DirectOrFxaa(
   if (ctx.route.caseKind === 'direct-grade') {
     return addGradeOrGlarePass(builder, ctx, ctx.finalDest, preserveFinalSurface, false);
   }
-  const interRes = builder.createTexture(STANDARD_GRADE_OUTPUT_TARGET, {
+  const { surfaceWidth, surfaceHeight, renderScale } = ctx.topology;
+  const upscale = ctx.route.finalEntryPoint === STANDARD_OUTPUT_V2_ENTRY_POINTS.spatialFinish;
+  const size = !upscale
+    ? {}
+    : surfaceWidth !== undefined && surfaceHeight !== undefined
+      ? resolveRenderScaledExtent(surfaceWidth, surfaceHeight, renderScale, true)
+      : { scale: renderScale ?? 1 };
+  const sceneTarget = {
     format: ctx.route.fxaaIntermediateFormat ?? ctx.topology.outputFormat,
     colorDomain: COLOR_DOMAIN_DISPLAY_ENCODED,
-  });
+    ...size,
+  };
+  const interRes = builder.createTexture(STANDARD_GRADE_OUTPUT_TARGET, sceneTarget);
   if (!interRes.ok) return interRes;
   const gradeRes = addGradeOrGlarePass(builder, ctx, interRes.value, false, false);
   if (!gradeRes.ok) return gradeRes;
-  return addStandardOutputV2Pass(builder, {
-    passName: STANDARD_FINAL_STAGE_LABEL,
-    entryPoint: STANDARD_OUTPUT_V2_ENTRY_POINTS.finalFxaa,
-    source: interRes.value,
-    destination: ctx.finalDest,
+  const finish = {
+    outputContract: ctx.topology.outputContract,
     bindCandidateUbo: false,
     bindColorLut: false,
-    preserveOutsidePixels: preserveFinalSurface,
-    uboKind: 'final',
+    uboKind: 'final' as const,
     route: ctx.route,
     ae: ctx.ae,
+  };
+  let source = interRes.value;
+  if (upscale) {
+    const aa = builder.createTexture('standard-scene-fxaa-output', sceneTarget);
+    if (!aa.ok) return aa;
+    const filtered = addStandardOutputV2Pass(builder, {
+      ...finish,
+      passName: 'standard-scene-fxaa',
+      entryPoint: STANDARD_OUTPUT_V2_ENTRY_POINTS.sceneFxaa,
+      source,
+      destination: aa.value,
+      preserveOutsidePixels: false,
+    });
+    if (!filtered.ok) return filtered;
+    source = aa.value;
+  }
+  return addStandardOutputV2Pass(builder, {
+    ...finish,
+    passName: STANDARD_FINAL_STAGE_LABEL,
+    entryPoint: ctx.route.finalEntryPoint ?? STANDARD_OUTPUT_V2_ENTRY_POINTS.finalFxaa,
+    source,
+    destination: ctx.finalDest,
+    preserveOutsidePixels: preserveFinalSurface,
   });
 }
 
@@ -915,6 +965,7 @@ function addLinearSeamEncodeAndFinalPasses(
   }
   const encodeRoute = useV1LinearFxaa ? { ...ctx.route, usesFxaa: false } : ctx.route;
   const encRes = addStandardOutputV2Pass(builder, {
+    outputContract: ctx.topology.outputContract,
     passName: STANDARD_ENCODE_STAGE_LABEL,
     entryPoint: STANDARD_OUTPUT_V2_ENTRY_POINTS.encode,
     source: currentLinear,
@@ -929,6 +980,7 @@ function addLinearSeamEncodeAndFinalPasses(
   if (!encRes.ok) return encRes;
   if (!runFinalFxaa) return ok(undefined);
   return addStandardOutputV2Pass(builder, {
+    outputContract: ctx.topology.outputContract,
     passName: STANDARD_FINAL_STAGE_LABEL,
     entryPoint: STANDARD_OUTPUT_V2_ENTRY_POINTS.finalFxaa,
     source: encodeDest,
@@ -974,8 +1026,19 @@ function addStandardOutputV2LinearSeam(
 function planV2RouteFromSeam(
   topology: KernelStandardGraphTopology,
   allowSecondary: boolean,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
 ): StandardOutputV2RoutePlan {
   return planStandardOutputV2Route({
+    spatialUpscale:
+      topology.fixedSceneScale === true &&
+      (topology.renderScale ?? 1) < 0.999 &&
+      topology.hasLensFlare !== true &&
+      !features.some(
+        (f) =>
+          f.enabled !== false &&
+          f.stage === 'before-post' &&
+          (f.name === 'kernel.tsr' || f.name === 'kernel.taa'),
+      ),
     hasLdrReadback: topology.hasLdrReadback === true,
     barrelDistortion: topology.hasBarrelDistortion === true,
     fxaa: topology.fxaaEnabled,
@@ -994,7 +1057,7 @@ export function resolveStandardOutputV2Route(
   topology: KernelStandardGraphTopology,
   _features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
 ): StandardOutputV2RoutePlan {
-  return planV2RouteFromSeam(topology, true);
+  return planV2RouteFromSeam(topology, true, _features);
 }
 
 export function addStandardOutputV2Phase(
@@ -1015,7 +1078,7 @@ export function addStandardOutputV2Phase(
     );
   }
   const seam = classifySeamFeatures(features);
-  const route = planV2RouteFromSeam(topology, glareOrBloomTex !== undefined);
+  const route = planV2RouteFromSeam(topology, glareOrBloomTex !== undefined, features);
 
   const finalTargetRes = asyncOrSyncFinalDest(
     builder,
@@ -1118,12 +1181,22 @@ export function packStandardOutputV2FrameUniforms(
   if (bloom?.enabled === true) {
     const rawThreshold = bloom.threshold ?? 1.0;
     const rawSmoothWidth = input.camera.bloomSmoothWidth ?? bloom.smoothWidth;
+    // Match UE 5.9 PostProcessBloom.usf:54 (`TotalLuminance = Luminance(LinearColor) * ExposureScale`):
+    // sceneColor is stored in `L * preExposure` while `gradeScene` applies `camera.exposure`, so
+    // an explicit threshold >= 0 converts into pre-exposed scene space via `safePreExp / manualExp`.
+    const rawExposure = input.camera.exposure;
+    const safeManualExp =
+      rawExposure !== undefined && Number.isFinite(rawExposure) && rawExposure > 0
+        ? rawExposure
+        : 1.0;
+    const thresholdScale = safePreExp / safeManualExp;
     packBloomPrefilterUniform(bloomPrefilterUboF32, {
       outputWidth: Math.max(1, width),
       outputHeight: Math.max(1, height),
       hasPostSceneColorHalf: true,
-      threshold: rawThreshold >= 0 ? rawThreshold * safePreExp : rawThreshold,
-      smoothWidth: rawSmoothWidth !== undefined ? rawSmoothWidth * safePreExp : 0.01 * safePreExp,
+      threshold: rawThreshold >= 0 ? rawThreshold * thresholdScale : rawThreshold,
+      smoothWidth:
+        rawSmoothWidth !== undefined ? rawSmoothWidth * thresholdScale : 0.01 * thresholdScale,
       packed: packedBloom,
       quality: bloomQuality,
     });

@@ -39,6 +39,7 @@ import {
   lumenOptionsFromStandardGi,
   type RenderQualityBudgets,
   type StandardGiProfile,
+  type StandardLightShaftsProfile,
   type ViewportOutputInspection,
   type ViewportOutputMode,
 } from './contracts/index.js';
@@ -133,8 +134,11 @@ export class KernelSrpHostBase<TWorld = unknown> {
   clearUiOverlay = () => this.renderer.clearUiOverlay();
   setDebugLines = (v: Float32Array | null) => this.renderer.setDebugLines(v);
   clearDebugLines = () => this.renderer.clearDebugLines();
-  installKernelFeature = (f: KernelRenderFeature<KernelStandardPipelineFrame>) =>
-    this.renderer.registerFeature(f);
+  installKernelFeature = (f: KernelRenderFeature<KernelStandardPipelineFrame>) => {
+    const r = this.renderer.registerFeature(f);
+    if (r.ok) this.srp.temporalSubmits.trackFeature(f);
+    return r;
+  };
   bindOverlayLineSource = (
     src: DebugDrawBatchSource | null,
     opts?: Omit<DebugDrawKernelFeatureOptions, 'source'>,
@@ -183,6 +187,8 @@ export class KernelSrpHostBase<TWorld = unknown> {
   };
   enableLumenHwrt = (o?: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'>) =>
     this.srp.enableLumenHwrt(o);
+  setLightShaftsProfile = (input?: Partial<StandardLightShaftsProfile>): void =>
+    this.srp.setLightShaftsProfile(input);
   inspectDepthOfField = () => this.srp.inspectDepthOfField();
   inspectCapsuleShadow = (): CapsuleShadowInspection | undefined => this.srp.inspectCapsuleShadow();
   enableAutoExposure = (o?: AutoExposureKernelFeatureOptions) => this.srp.enableAutoExposure(o);
@@ -238,13 +244,14 @@ export class KernelSrpHostBase<TWorld = unknown> {
     const prev = this.qualityBudgets;
     if (
       prev?.shadowMapSize !== budgets?.shadowMapSize ||
+      prev?.defaultDirectionalShadowFilter !== budgets?.defaultDirectionalShadowFilter ||
       prev?.shadowCascades !== budgets?.shadowCascades
     ) {
       this.qualityShadowDirty = true;
     }
     this.qualityBudgets = budgets;
     if (budgets !== undefined && budgets.shadowMapSize > 0) {
-      this.renderer.setDefaultShadowMapSize?.(budgets.shadowMapSize);
+      this.renderer.setDefaultShadowMapSize?.(Math.min(budgets.shadowMapSize, 2048));
     }
   }
   getQualityBudgets(): RenderQualityBudgets | undefined {
@@ -255,7 +262,13 @@ export class KernelSrpHostBase<TWorld = unknown> {
   ): readonly KernelStandardLightInput[] {
     const b = this.qualityBudgets;
     if (!b || !lights.length) return lights;
-    const maxMap = b.shadowMapSize > 0 ? b.shadowMapSize : undefined;
+    const defaultMap = b.shadowMapSize > 0 ? b.shadowMapSize : undefined;
+    const maxMap =
+      defaultMap !== undefined
+        ? defaultMap >= 2048
+          ? Math.max(defaultMap, 4096)
+          : defaultMap
+        : undefined;
     let mut: KernelStandardLightInput[] | undefined;
     for (let i = 0; i < lights.length; i++) {
       const l = lights[i];
@@ -263,7 +276,7 @@ export class KernelSrpHostBase<TWorld = unknown> {
       const nm =
         maxMap !== undefined && l.kind !== 'point'
           ? l.shadowMapSize === undefined
-            ? maxMap
+            ? defaultMap
             : Math.min(l.shadowMapSize, maxMap)
           : l.shadowMapSize;
       const nc =
@@ -365,6 +378,9 @@ export class KernelSrpHostBase<TWorld = unknown> {
         ...(cap.postMipGenTextureIds === undefined
           ? {}
           : { postMipGenTextureIds: cap.postMipGenTextureIds }),
+        ...(cap.postPrefilterMipGens === undefined
+          ? {}
+          : { postPrefilterMipGens: cap.postPrefilterMipGens }),
         ...(cap.shadowCastersRevision === undefined
           ? {}
           : { shadowCastersRevision: cap.shadowCastersRevision }),
@@ -443,6 +459,11 @@ export class KernelSrpHostBase<TWorld = unknown> {
         );
   getVirtualShadowMapDiagnostics = () => this.renderer.getVirtualShadowMapDiagnostics();
   readVirtualShadowMapTelemetry = () => this.renderer.readVirtualShadowMapTelemetry();
+  readVirtualShadowMapOwnership = () => this.renderer.readVirtualShadowMapOwnership();
+  readVirtualShadowMapAttribution = () => this.renderer.readVirtualShadowMapAttribution();
+  invalidateVirtualShadowMap = (
+    target: import('../core-index.js').VirtualShadowMapDirtyTarget = 'all',
+  ) => this.renderer.invalidateVirtualShadowMap(target);
   protected resolveFrameScaleAndOutputPolicy(
     options: {
       readonly width: number;

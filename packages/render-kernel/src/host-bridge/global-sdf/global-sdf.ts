@@ -121,12 +121,7 @@ export function planGlobalSdfComposition(
   const normalized = normalizeGlobalSdfGrid(grid);
   if (!normalized.ok) return normalized;
   const frozen = normalized.value;
-  const packed = packSdfScene(
-    source,
-    1024,
-    Math.max(1, boundsOptions.capacity ?? source.length),
-    boundsOptions.sourceEpoch,
-  );
+  const packed = packSdfScene(source, 1024, Math.max(1, boundsOptions.capacity ?? source.length));
   if (!packed.ok) return packed;
   const sources = source.map((m) => ({
     instanceId: m.instanceId,
@@ -176,8 +171,6 @@ export function planGlobalSdfComposition(
     voxelCount: count,
     sources,
     data,
-    surface: packed.value.surface,
-    placementBounds: packed.value.placementBounds,
     sourceExpected,
     boundsIndexCoverage: pool.value.coverage,
   });
@@ -210,19 +203,10 @@ export function packGlobalSdfObjectBounds(source: readonly SdfMeshInstance[]) {
             true,
           );
       }
-    const b =
-      !('missing' in m.field) && m.field.policy.kind === 'sampled-visibility'
-        ? m.field.policy.traceBounds
-        : m.field.bounds;
+    const b = m.field.bounds;
     [
       ...b.min,
-      'missing' in m.field
-        ? 0
-        : Number(
-            m.field.policy.kind === 'sampled-visibility'
-              ? m.field.policy.mostlyTwoSided
-              : m.field.policy.kind === 'two-sided',
-          ),
+      'missing' in m.field ? 0 : Number(m.field.policy.kind === 'two-sided'),
       ...b.max,
       0,
       ...scales,

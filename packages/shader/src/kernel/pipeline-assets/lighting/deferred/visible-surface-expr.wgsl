@@ -55,7 +55,7 @@ __FX_TPL_16__
   let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
   let base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
+  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a);
   let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
   let flat_cross = cross(dpos_dy, dpos_dx);
   let flat_len = length(flat_cross);
@@ -130,20 +130,20 @@ __FX_TPL_17__
     return out;
   }
   let roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g, 0.04), normal_spread), 0.04, 1.0);
-  let metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  let specular_intensity = max(u_mat.physical2.z, 0.0);
-  let ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
-  let ior = max(u_mat.physical0.w, 1.0);
+  let metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
+  let specular_intensity = u_mat.physical2.z;
+  let ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
+  let ior = u_mat.physical0.w;
   let ior_r = (ior - 1.0) / (ior + 1.0);
-  let spec_col = max(u_mat.physical3.rgb, vec3<f32>(0.0));
+  let spec_col = u_mat.physical3.rgb;
   let f0_dielectric = min(vec3<f32>(ior_r * ior_r) * spec_col, vec3<f32>(1.0)) * clamp(specular_intensity, 0.0, 2.0);
-  let spec_f90 = clamp(specular_intensity, 0.0, 1.0);
+  let spec_f90 = saturate(specular_intensity);
   let emissive = u_mat.emissive_occ.rgb * emissive_tex;
   out.hdr_emissive = vec4<f32>(kernel_sanitize_hdr(emissive * u_view.camera_pos_exposure.w), alpha);
   out.normal_packed = encodeStandardGBufferNormal(n, roughness, ao, false);
   out.specular_packed = encodeStandardReflectance(f0_dielectric, spec_f90);
   out.albedo_packed = encodeStandardReflectance(base, metallic);
-  let sss_profile = pack4x8unorm(clamp(u_mat.subsurface, vec4<f32>(0.0), vec4<f32>(1.0)));
+  let sss_profile = pack4x8unorm(saturate(u_mat.subsurface));
   out.context_packed = vec2<u32>(select(STANDARD_GBUFFER_NO_RECEIVE_BIT, 0u, in.obj_meta.x != 0u), sss_profile);
   let receiver_n = select(geom_n, raw_tri_geom, dot(raw_tri_geom, raw_tri_geom) > 0.0);
   out.receiver_packed = vec2<u32>(encodeStandardReceiverNormal(receiver_n), in.obj_meta.y);

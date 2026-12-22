@@ -3,6 +3,7 @@ import { measureUv } from '../compute/uv-ts';
 import { dot, faceNormal } from '../geom';
 import { EDGE_SEAM, EDGE_SHARP } from '../mesh';
 import { type Model, model, type OpReport } from '../model';
+import { buildLowpoly } from '../recipes/index';
 import { sel } from '../selectors';
 
 function info(report: OpReport): Record<string, number> {
@@ -77,12 +78,12 @@ describe('uv.plan', () => {
     const m = model();
     m.box({ size: [1, 1, 1], segments: [2, 2, 2] });
     const before = seamCount(m);
-    m.tag(sel.facing('+y'), 'top');
+    m.attributes(sel.facing('+y'), { tag: 'top' });
     info(m.uv.plan({ hardAngle: 180 }));
     expect(seamCount(m)).toBeGreaterThan(before);
     const k = model();
     k.box({ size: [1, 1, 1], segments: [2, 2, 2] });
-    k.markSharp(sel.edges.dihedral('>', 40));
+    k.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     info(k.uv.plan({ hardAngle: 180, respectSharp: true }));
     for (const e of k.editMesh.edges()) {
       if (((k.editMesh.eFlags[e] as number) & EDGE_SHARP) !== 0) {
@@ -95,7 +96,7 @@ describe('uv.plan', () => {
     const build = () => {
       const m = model();
       m.plane({ width: 4, height: 1, widthSegments: 16, heightSegments: 1 });
-      m.tag(sel.inBox([-0.5, -1, -1], [-0.25, 1, 1]), 'strip');
+      m.attributes(sel.inBox([-0.5, -1, -1], [-0.25, 1, 1]), { tag: 'strip' });
       return m;
     };
     const apart = info(build().uv.plan({ minWidth: 0 }));
@@ -110,7 +111,7 @@ describe('uv.plan', () => {
 
     const marked = model();
     marked.box({ size: [4, 1, 1], segments: [16, 1, 1] });
-    marked.markSeam(sel.edges.dihedral('>', 40));
+    marked.attributes(sel.edges.dihedral('>', 40), { seam: true });
     const kept = seamCount(marked);
     info(marked.uv.plan({ minWidth: 5, hardAngle: 180 }));
     expect(seamCount(marked)).toBeGreaterThanOrEqual(kept);
@@ -120,7 +121,7 @@ describe('uv.plan', () => {
     const build = () => {
       const m = model();
       m.plane({ width: 10, height: 10, widthSegments: 10, heightSegments: 20 });
-      m.tag(sel.inBox([-6, 4.4, -1], [6, 6, 1]), 'strip');
+      m.attributes(sel.inBox([-6, 4.4, -1], [6, 6, 1]), { tag: 'strip' });
       return m;
     };
     const apart = info(build().uv.plan({ minWidth: 0 }));
@@ -149,7 +150,7 @@ describe('uv.plan', () => {
   it('manual mode takes only marked seams and ignores hard edges, materials and tags', () => {
     const m = model();
     m.box({ size: [1, 1, 1], segments: [2, 2, 2] });
-    m.tag(sel.facing('+y'), 'top');
+    m.attributes(sel.facing('+y'), { tag: 'top' });
     const facts = info(m.uv.plan({ manual: true, maxStretch: 3 }));
     expect(facts.semantic).toBe(0);
     const measured = measureUv(m.editMesh);
@@ -157,7 +158,7 @@ describe('uv.plan', () => {
     expect(measured.value.flipped).toBe(0);
     const k = model();
     k.box({ size: [1, 1, 1], segments: [2, 2, 2] });
-    k.markSeam(sel.edges.dihedral('>', 40));
+    k.attributes(sel.edges.dihedral('>', 40), { seam: true });
     info(k.uv.plan({ manual: true }));
     expect(seamCount(k)).toBe(24);
   });
@@ -190,7 +191,7 @@ describe('uv.plan', () => {
     const build = () => {
       const m = model();
       m.box({ size: [4, 1, 1], segments: [16, 1, 1] });
-      m.markSeam(sel.edges.dihedral('>', 40));
+      m.attributes(sel.edges.dihedral('>', 40), { seam: true });
       return m;
     };
     const kept = build();
@@ -238,7 +239,7 @@ describe('seams planned on the form survive lowpoly', () => {
     m.bevel(sel.edges.dihedral('>', 40), { width: 0.2, segments: 3 });
     const planned = info(m.uv.plan({ hardAngle: 75, maxStretch: 1.6, refine: 'slim' }));
     const before = seamLength(m);
-    expect(m.lowpoly(undefined, { targetFaces: 160, quads: false }).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, { targetFaces: 160, quads: false }).status).toBe('ok');
     const simplified = seamLength(m);
     // Measured: 28.65 m planned, 28.56 m after the simplifier (the collapsed fans move seam vertices by millimetres).
     expect(simplified).toBeGreaterThan(0.95 * before);

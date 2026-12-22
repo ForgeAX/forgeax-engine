@@ -4,7 +4,7 @@
   var env_irr = hemi_irr;
   var env_cc = env_rad;
   if (u_view.env_meta.x > 0.0) {
-    let ibl_s = u_view.env_meta.x * max(u_mat.normal_extra.z, 0.0);
+    let ibl_s = u_view.env_meta.x * u_mat.normal_extra.z;
     env_rad = samplePmrem(prefilterMap, s_env_cube, vec3<f32>(r_dir.x, -r_dir.y, r_dir.z), roughness) * ibl_s;
     env_cc = samplePmrem(prefilterMap, s_env_cube, vec3<f32>(cc_r_dir.x, -cc_r_dir.y, cc_r_dir.z), clearcoat_rough) * ibl_s;
   }

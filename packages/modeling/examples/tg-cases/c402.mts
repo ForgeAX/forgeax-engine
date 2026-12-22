@@ -1,8 +1,5 @@
-// C-402 nets (see-through): welded wire mesh, expanded-metal grating, chain-link. High = kernel
-// periods (cylinders, tilted strand boxes, rounded zig-zag sweeps cut to one period); low = one
-// quad per panel with tiling uv + opacity cutout (albedo.A, alphaCutoff 0.5). Bright backdrop.
-// usage (cwd packages/modeling): tsx examples/tg-cases/c402.mts <outRoot> [spp=4]
 import { join } from 'node:path';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { model, path, sel } from '@forgeax/engine-modeling';
 import { bakeModule, fromModel, grid, History, merge, meshBytes, type Module, planarUv, replicate, save, type Scene, tris, writeMesh } from './lib.mts';
 
@@ -17,8 +14,8 @@ let t0 = performance.now();
 const wm = model();
 wm.cylinder({ radiusTop: WR, radiusBottom: WR, height: WP, radialSegments: 12, openEnded: true, center: [WP / 2, WP / 2, -WR], material: 'galv', tag: 'wy' });
 wm.cylinder({ radiusTop: WR, radiusBottom: WR, height: WP, radialSegments: 12, openEnded: true, center: [0, 0, 0], material: 'galv', tag: 'wx' });
-wm.rotate(sel.tag('wx'), 'z', 90, [0, 0, 0]);
-wm.translate(sel.tag('wx'), [WP / 2, WP / 2, WR]);
+wm.transform(sel.tag('wx'), rotateMatrix('z', 90, [0, 0, 0]), { pivot: [0, 0, 0] });
+wm.transform(sel.tag('wx'), [1, 0, 0, WP / 2, 0, 1, 0, WP / 2, 0, 0, 1, WR]);
 const welded = fromModel(wm, 'welded', { mode: 'smooth' });
 hist.step({ op: 'kernel: welded mesh period', summary: '2 open cylinders (r 1.6 mm, 12 seg) exactly one 25 mm period long, x wire rotated and laid on the y wire', stats: `${tris(welded)} tris / period`, ms: Math.round(performance.now() - t0), kernel: History.journal(wm) });
 
@@ -30,9 +27,9 @@ const segs: [number, number, number, number][] = [[0, 0, EL / 2, ES / 2], [EL / 
 segs.forEach(([x0, y0, x1, y1], i) => {
   const k = `s${i}`, len = Math.hypot(x1 - x0, y1 - y0) + 0.0035;
   em.box({ size: [len, 0.0035, 0.0015], center: [0, 0, 0], material: 'paint', tag: k });
-  em.rotate(sel.tag(k), 'x', 30, [0, 0, 0]);
-  em.rotate(sel.tag(k), 'z', (Math.atan2(y1 - y0, x1 - x0) * 180) / Math.PI, [0, 0, 0]);
-  em.translate(sel.tag(k), [(x0 + x1) / 2, (y0 + y1) / 2, 0]);
+  em.transform(sel.tag(k), rotateMatrix('x', 30, [0, 0, 0]), { pivot: [0, 0, 0] });
+  em.transform(sel.tag(k), rotateMatrix('z', (Math.atan2(y1 - y0, x1 - x0) * 180) / Math.PI, [0, 0, 0]), { pivot: [0, 0, 0] });
+  em.transform(sel.tag(k), [1, 0, 0, (x0 + x1) / 2, 0, 1, 0, (y0 + y1) / 2, 0, 0, 1, 0]);
 });
 const expanded = fromModel(em, 'expanded', { mode: 'flat' });
 hist.step({ op: 'kernel: expanded-metal period', summary: '4 strand boxes (3.5 x 1.5 mm) per 40 x 20 mm diamond, rotated 30 deg about the strand axis (the characteristic tilt), turned and placed node to node', stats: `${tris(expanded)} tris / period`, ms: Math.round(performance.now() - t0), kernel: History.journal(em) });
@@ -49,8 +46,8 @@ const zig = (xe: number, ze: number, xo: number, zo: number) => {
 };
 cl.sweep({ profile: circ(CR, 10), path: path.polyline(zig(0, -CR, CA, CR), { radius: 0.005, segments: 5 }), caps: false, material: 'galv', tag: 'w0' });
 cl.sweep({ profile: circ(CR, 10), path: path.polyline(zig(2 * CA, CR, CA, -CR), { radius: 0.005, segments: 5 }), caps: false, material: 'galv', tag: 'w1' });
-cl.planeCut({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive' });
-cl.planeCut({ point: [0, CP, 0], normal: [0, 1, 0], keep: 'negative' });
+cl.cutPlane({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive' });
+cl.cutPlane({ point: [0, CP, 0], normal: [0, 1, 0], keep: 'negative' });
 const chain = fromModel(cl, 'chain', { mode: 'smooth' }, false);
 hist.step({ op: 'kernel: chain-link period', summary: '2 zig-zag polylines (bends rounded r 5 mm) swept with a 1.5 mm circle, over/under by z = -+r at the bends, 2 planeCuts to one 50 mm period', stats: `${tris(chain)} tris / period`, ms: Math.round(performance.now() - t0), kernel: History.journal(cl) });
 

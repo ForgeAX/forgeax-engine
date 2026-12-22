@@ -10,6 +10,7 @@ import {
   bakeMeshMaps,
   buildGpuBakeBvhGroups,
   buildGpuBakeBvhGroupsChecked,
+  createModelingProtocolClient,
   createRustEditMesh,
   createRustPbrSurface,
   generatePerlinFbm,
@@ -18,7 +19,7 @@ import {
   liveRustSurfaceCount,
   loadModelingKernel,
   resolveBakeCageRust,
-  rustBrepBuildBox,
+  rustNurbsInterpolate,
   unloadModelingKernelWasm,
 } from '../index';
 
@@ -114,11 +115,25 @@ describe('Dual-tier WASM distribution (runtime-poly vs full)', () => {
     fbm.dispose();
     surf.dispose();
 
-    // Disabled CAD B-Rep RPC and Bake BVH/Cage helpers return clean capability-unavailable
-    const brepRes = rustBrepBuildBox({ size: [1, 1, 1] });
-    expect(brepRes.ok).toBe(false);
-    if (!brepRes.ok) {
-      expect(brepRes.error.code).toBe('kernel-capability-unavailable');
+    // Compiled RPC route discovery & full-only NURBS / Bake BVH / Cage capability checks
+    const polyInfo = createModelingProtocolClient().info();
+    expect(polyInfo.rpcRoutes).toBeDefined();
+    expect(polyInfo.rpcRoutes).not.toContain('rpc.nurbs.');
+    expect(polyInfo.rpcRoutes).not.toContain('rpc.quad.');
+    expect(polyInfo.rpcRoutes).not.toContain('rpc.bake.');
+    expect(polyInfo.rpcRoutes).not.toContain('rpc.brep.');
+    expect(polyInfo.rpcRoutes).not.toContain('rpc.font.');
+
+    const nurbsRes = rustNurbsInterpolate(
+      [
+        [0, 0, 0],
+        [1, 1, 0],
+      ],
+      { degree: 1 },
+    );
+    expect(nurbsRes.ok).toBe(false);
+    if (!nurbsRes.ok) {
+      expect(nurbsRes.error.code).toBe('kernel-capability-unavailable');
     }
 
     const dummyBvhInput = {
@@ -172,9 +187,22 @@ describe('Dual-tier WASM distribution (runtime-poly vs full)', () => {
     await loadModelingKernel();
     expect(getLoadedModelingKernelTier()).toBe('full');
 
-    // CAD B-Rep now succeeds after transparent upgrade to full!
-    const brepBox = rustBrepBuildBox({ size: [2, 3, 4] });
-    expect(brepBox.ok).toBe(true);
+    // Compiled full routes include NURBS/quad/bake and omit retired B-Rep/font routes
+    const fullInfo = createModelingProtocolClient().info();
+    expect(fullInfo.rpcRoutes).toContain('rpc.nurbs.');
+    expect(fullInfo.rpcRoutes).toContain('rpc.quad.');
+    expect(fullInfo.rpcRoutes).toContain('rpc.bake.');
+    expect(fullInfo.rpcRoutes).not.toContain('rpc.brep.');
+    expect(fullInfo.rpcRoutes).not.toContain('rpc.font.');
+
+    const nurbsCurve = rustNurbsInterpolate(
+      [
+        [0, 0, 0],
+        [1, 1, 0],
+      ],
+      { degree: 1 },
+    );
+    expect(nurbsCurve.ok).toBe(true);
 
     // Loading poly after full is a zero-cost no-op preserving full capabilities
     await loadModelingKernelPoly();

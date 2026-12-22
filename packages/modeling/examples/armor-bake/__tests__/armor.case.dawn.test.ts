@@ -1,20 +1,9 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  bakeSurface,
-  decodeSnapshot,
-  EditMesh,
-  encodeSnapshot,
-  MATERIAL_ID_PALETTE,
-  type Model,
-  measureUv,
-  model,
-  type StandardMaterialOptions,
-  sel,
-  type TextureSink,
-  textureFrom,
-} from '@forgeax/engine-modeling';
+import { bakeSurface, MATERIAL_ID_PALETTE, type StandardMaterialOptions, type TextureSink, textureFrom } from '@forgeax/engine-modeling/bake';
+import { decodeSnapshot, EditMesh, encodeSnapshot, measureUv } from '@forgeax/engine-modeling/recipes';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
 import { createModelingTools } from '@forgeax/engine-modeling/tools';
 import { deriveVertexLayoutProjection, unpackInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
@@ -124,7 +113,7 @@ function mapQuad(slot: string): MeshAsset {
 function comparison(base: Model, detail: Model, slot: string): MeshAsset {
   const view = model();
   view.append(base.snapshot());
-  view.assign(sel.all(), slot);
+  view.attributes(sel.all(), { material: slot });
   view.append(detail.snapshot(), { translate: [0, 0, -OFFSET] });
   const out = view.toMesh({ normals: BASE_NORMALS });
   if (!out.ok) throw out.error;
@@ -134,7 +123,7 @@ function comparison(base: Model, detail: Model, slot: string): MeshAsset {
 function single(m: Model, slot: string): MeshAsset {
   const view = model();
   view.append(m.snapshot());
-  view.assign(sel.all(), slot);
+  view.attributes(sel.all(), { material: slot });
   const out = view.toMesh({ normals: BASE_NORMALS });
   if (!out.ok) throw out.error;
   return out.value.mesh;

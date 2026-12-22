@@ -555,6 +555,10 @@ fn evaluateShadowSurface(in : VsOut, frontFacing : bool) -> SurfaceData {
 #endif
     view.fogHeightOpacity.w,
     0.0,
+    0.0,
+    vec3<f32>(1.0),
+    0u,
+    0u,
   );
 #ifdef STANDARD_STOCK_SURFACE_AVAILABLE
   var shadowMaterial = material;

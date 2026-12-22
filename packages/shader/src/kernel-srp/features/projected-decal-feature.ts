@@ -804,7 +804,12 @@ export function createProjectedDecalKernelFeature(
     return projected;
   };
 
-  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+  const feature: KernelRenderFeature<KernelStandardPipelineFrame> & {
+    getProjectedDecalHandle(): ProjectedDecalKernelFeatureHandle;
+  } = {
+    getProjectedDecalHandle() {
+      return handle;
+    },
     name,
     stage,
     before: [
@@ -896,7 +901,7 @@ export function createProjectedDecalKernelFeature(
     },
   };
 
-  return ok({
+  const handle: ProjectedDecalKernelFeatureHandle = {
     feature,
     supported: true,
     setDecals(next) {
@@ -941,5 +946,6 @@ export function createProjectedDecalKernelFeature(
         assets.destroyShaderProgram(applyDeferredCompactShader);
       }
     },
-  });
+  };
+  return ok(handle);
 }

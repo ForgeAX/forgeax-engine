@@ -1,5 +1,6 @@
 
 __FX_TPL_0__
+__FX_TPL_2__
 
 fn fb_calc_receiver_plane_gradient(m: mat4x4<f32>, n: vec3<f32>) -> vec2<f32> {
   let r0 = vec3<f32>(m[0].x, m[1].x, m[2].x);
@@ -145,7 +146,7 @@ fn fb_sample_dir_cascade(cascade_idx: u32, world_pos: vec3<f32>, geom_n: vec3<f3
   let max_uv = vec2<f32>(1.0) - texel * 0.5;
   let suv = clamp(tile_uv, min_uv, max_uv);
   let filter_flags = u32(max(u_scene.shadow_params.z, 0.0) + 0.5);
-  let filter_profile = filter_flags & 0xfu;
+  let filter_profile = __FX_TPL_1__;
   let use_plane_grad = (filter_flags & 16u) == 0u;
   let grad = select(vec2<f32>(0.0), fb_calc_receiver_plane_gradient(m_sh, geom_n), use_plane_grad);
   let r2_sh = vec3<f32>(m_sh[0].z, m_sh[1].z, m_sh[2].z);
@@ -158,7 +159,8 @@ fn fb_sample_dir_cascade(cascade_idx: u32, world_pos: vec3<f32>, geom_n: vec3<f3
     abs_nz_sh > 1e-4 && normal_bias > 0.0,
   );
   let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);
-  let ref_d = clamp(sh_ndc.z + max(u_scene.shadow_meta.z, 0.0) + receiver_slope_bias, 0.0, 1.0);
+  let ref_d = saturate(sh_ndc.z + max(u_scene.shadow_meta.z, 0.0) + receiver_slope_bias);
+__FX_TPL_3__
   if (filter_profile == 4u || filter_profile == 5u) {
     let grad_px = grad / dims_px;
     let origin_px = suv * dims_px;
@@ -186,7 +188,7 @@ fn fb_sample_dir_cascade(cascade_idx: u32, world_pos: vec3<f32>, geom_n: vec3<f3
     }
     let tap_ref = select(
       ref_d,
-      clamp(ref_d + max(0.0, dot(grad, tap_uv - suv)), 0.0, 1.0),
+      saturate(ref_d + max(0.0, dot(grad, tap_uv - suv))),
       tap > 0u,
     );
     lit = lit + shadow_sample_compare_2d_array_manual(t_shadow_csm, tap_uv, layer, tap_ref);
@@ -214,7 +216,7 @@ fn fb_sample_spot_shadow(slot_idx: u32, world_pos: vec3<f32>, geom_n: vec3<f32>)
   let min_uv = texel * 0.5;
   let max_uv = vec2<f32>(1.0) - texel * 0.5;
   let suv = clamp(tile_uv, min_uv, max_uv);
-  let ref_d = clamp(sh_ndc.z + max(u_scene.shadow_meta.z, 0.0005), 0.0, 1.0);
+  let ref_d = saturate(sh_ndc.z + max(u_scene.shadow_meta.z, 0.0005));
   var lit = 0.0;
   for (var tap = 0u; tap < 5u; tap = tap + 1u) {
     var tap_uv = suv;

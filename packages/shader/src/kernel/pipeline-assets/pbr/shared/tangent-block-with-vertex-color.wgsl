@@ -1,5 +1,5 @@
   let has_vcolor = tangent.w > 1.5;
-  out.v_color = select(vec3<f32>(1.0, 1.0, 1.0), tangent.xyz, has_vcolor);
+__FX_VERTEX_COLOR__
   let has_tangent = !has_vcolor && abs(tangent.w) > 0.5;
   if (has_tangent) {
     let wt = (__FX_TPL_0__ * vec4<f32>(tangent.xyz, 0.0)).xyz;

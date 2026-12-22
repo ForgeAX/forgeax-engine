@@ -129,7 +129,9 @@ describe('validate', () => {
     m.uv.project({ mode: 'box', scale: 1 });
     m.extrude(sel.facing('+y'), { distance: 1, region: 'merged' });
     expect(issues(m, 'uv-missing')[0]?.detail).toEqual({ faces: 4 });
-    m.editMesh.addVertex(5, 5, 5);
+    m.editSnapshot(m.readSnapshot(), (__draft) => {
+      __draft.addVertex(5, 5, 5);
+    }).unwrap();
     expect(issues(m, 'isolated-vertex')[0]?.detail.count).toBe(1);
     const flat = model();
     flat.cylinder({ radiusTop: 1, radiusBottom: 1, height: 1, radialSegments: 8 });
@@ -144,7 +146,7 @@ describe('validate', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
     m.box({ size: [2e-5, 2e-5, 2e-5], center: [2, 0, 0] });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     m.uv.auto({ resolution: 1024, padding: 4 });
     const tiny = sel.inBox([1.9, -1, -1], [2.1, 1, 1]).evaluate(m.editMesh);
     const h = m.editMesh.faceHalves(tiny[0] as number);

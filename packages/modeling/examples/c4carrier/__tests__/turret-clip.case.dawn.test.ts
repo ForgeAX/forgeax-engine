@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { mipChain, model, sel, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling';
+import { mipChain, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
+import { model, sel } from '@forgeax/engine-modeling';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
@@ -68,7 +69,7 @@ describe.skipIf(!READY)('C-600 turret rig clip (Dawn)', () => {
   it('renders the fire cycle frames and the strip', { timeout: 3600000 }, async () => {
     const low = model({ budget: { work: 4e9 } });
     low.append(new Uint8Array(readFileSync(join(WORK, 'low-uv.fxem'))));
-    low.assign(sel.all(), 'baked');
+    low.attributes(sel.all(), { material: 'baked' });
     const rig = turretRig(low);
     const posed = CLIP_FRAMES.map((f) => {
       const pose = rig.sample(FIRE_CYCLE, f.u);

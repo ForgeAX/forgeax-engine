@@ -87,14 +87,23 @@ fn f_schlick(vDotH : f32, f0 : vec3<f32>) -> vec3<f32> {
 // coefficients (multiples of 1/4096) keeps ess_loss free of catastrophic
 // cancellation so Turquin 1/Ess - 1 stays accurate in f32 across all GPUs.
 // Inputs use perceptual roughness. F90 and multiple-scatter remain caller-owned.
-fn approximateDirectDfg(roughness: f32, nDotV: f32) -> vec2<f32> {
-  let r = clamp(roughness, 0.0, 1.0);
-  let v = clamp(nDotV, 0.0, 1.0);
+// The direct lobe consumes only energy. The full fit also uses the basis for Fresnel bias.
+struct DirectDfgTerms {
+  energy: f32,
+  r: f32,
+  v: f32,
+  sv: f32,
+  g: f32,
+  h: f32,
+};
+
+fn directDfgTerms(roughness: f32, nDotV: f32) -> DirectDfgTerms {
+  let r = saturate(roughness);
+  let v = saturate(nDotV);
   let a = r * r;
   let sv = sqrt(v);
   let g = a / max(a + v, 1e-5);
   let h = r / max(r + sv, 1e-5);
-  let h2 = h * h;
   let omr = 1.0 - r;
   let omr2 = omr * omr;
   let oms = 1.0 - sv;
@@ -110,7 +119,22 @@ fn approximateDirectDfg(roughness: f32, nDotV: f32) -> vec2<f32> {
       vec4<f32>(g * (1.0 - g), h * (1.0 - h), g * omr, h * omr),
       vec4<f32>(0.611572265625, -0.27978515625, -0.08154296875, 0.1259765625),
     );
-  let energy = clamp(1.0 - ess_loss, 0.0, 1.0);
+  return DirectDfgTerms(saturate(1.0 - ess_loss), r, v, sv, g, h);
+}
+
+fn approximateDirectDfg(roughness: f32, nDotV: f32) -> vec2<f32> {
+  return dfgFromTerms(directDfgTerms(roughness, nDotV));
+}
+
+fn dfgFromTerms(terms: DirectDfgTerms) -> vec2<f32> {
+  let energy = terms.energy;
+  let r = terms.r;
+  let v = terms.v;
+  let sv = terms.sv;
+  let g = terms.g;
+  let h = terms.h;
+  let a = r * r;
+  let h2 = h * h;
   let u = 1.0 - v;
   let u2 = u * u;
   let f5 = u2 * u2 * u;
@@ -136,7 +160,7 @@ fn sampleDirectDfg(roughness: f32, nDotV: f32, useLut: bool,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   if (useLut) {
     return textureSampleLevel(directDfgLut, directDfgSampler,
-      clamp(vec2<f32>(roughness, nDotV), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rg;
+      saturate(vec2<f32>(roughness, nDotV)), 0.0).rg;
   }
 #endif
   return approximateDirectDfg(roughness, nDotV);
@@ -481,7 +505,7 @@ var<private> irisLighting: IrisLighting;
 fn prepareIris(iris: vec4f, cornea: vec3f, distance: f32) -> IrisLighting {
   let plane = iris.xyz * inverseSqrt(max(dot(iris.xyz, iris.xyz), 1e-12));
   let mask = saturate(iris.w);
-  let c = mix(plane, -cornea, mask * clamp(distance, 0.0, 1.0));
+  let c = mix(plane, -cornea, mask * saturate(distance));
   return IrisLighting(plane, mask, c * inverseSqrt(max(dot(c,c), 1e-12)));
 }
 

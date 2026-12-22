@@ -1,5 +1,7 @@
-import { type FaceSelector, meshVolume, type Model, model, resolveCurveSpec, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { meshVolume, resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
+import { bounds } from './bounds';
 import parts from '../parts.json' with { type: 'json' };
 import { CAR, FRONT_TIRE_DIAMETER, REAR_TIRE_DIAMETER } from '../proportions';
 import { BOARD, BODY_PARTS, buildS2Body, FIT_TOLERANCE, WHEELS } from '../s2-body';
@@ -7,14 +9,6 @@ import { BOARD, BODY_PARTS, buildS2Body, FIT_TOLERANCE, WHEELS } from '../s2-bod
 /** C-100 stage S2: the three-view body against the S1 frame, final-target criterion 2 (2 %). */
 const TOLERANCE = 0.02;
 const deviation = (measured: number, target: number) => Math.abs(measured - target) / target;
-
-function bounds(m: Model, faces: FaceSelector) {
-  const points = faces.evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v)));
-  expect(points.length).toBeGreaterThan(0);
-  const min = [0, 1, 2].map((k) => Math.min(...points.map((p) => p[k] as number)));
-  const max = [0, 1, 2].map((k) => Math.max(...points.map((p) => p[k] as number)));
-  return { size: (k: number) => (max[k] as number) - (min[k] as number), center: (k: number) => ((max[k] as number) + (min[k] as number)) / 2, min, max };
-}
 
 /** Largest distance of a face vertex from the line of its longest edge. */
 function width(points: readonly Tuple3[]): number {
@@ -52,17 +46,17 @@ describe('C-100 S2 body block from three views', () => {
 
   it('matches the S1 frame: length, width, height and wheelbase within 2 %', () => {
     const all = bounds(m, sel.all());
-    expect(deviation(all.size(2), CAR.length.value)).toBeLessThanOrEqual(TOLERANCE);
-    expect(deviation(all.size(0), CAR.width.value)).toBeLessThanOrEqual(TOLERANCE);
-    expect(deviation(all.size(1), CAR.height.value)).toBeLessThanOrEqual(TOLERANCE);
+    expect(deviation(all.size[2]!, CAR.length.value)).toBeLessThanOrEqual(TOLERANCE);
+    expect(deviation(all.size[0]!, CAR.width.value)).toBeLessThanOrEqual(TOLERANCE);
+    expect(deviation(all.size[1]!, CAR.height.value)).toBeLessThanOrEqual(TOLERANCE);
     expect(all.min[1]).toBeCloseTo(0, 9);
     const front = bounds(m, sel.createdBy('wheel-fl'));
     const rear = bounds(m, sel.createdBy('wheel-rl'));
-    expect(deviation(front.center(2) - rear.center(2), CAR.wheelbase.value)).toBeLessThanOrEqual(TOLERANCE);
-    expect(deviation(front.size(1), FRONT_TIRE_DIAMETER)).toBeLessThanOrEqual(TOLERANCE);
-    expect(deviation(rear.size(1), REAR_TIRE_DIAMETER)).toBeLessThanOrEqual(TOLERANCE);
+    expect(deviation(front.center[2]! - rear.center[2]!, CAR.wheelbase.value)).toBeLessThanOrEqual(TOLERANCE);
+    expect(deviation(front.size[1]!, FRONT_TIRE_DIAMETER)).toBeLessThanOrEqual(TOLERANCE);
+    expect(deviation(rear.size[1]!, REAR_TIRE_DIAMETER)).toBeLessThanOrEqual(TOLERANCE);
     const shell = bounds(m, body);
-    expect(deviation(shell.size(2), CAR.length.value)).toBeLessThanOrEqual(TOLERANCE);
+    expect(deviation(shell.size[2]!, CAR.length.value)).toBeLessThanOrEqual(TOLERANCE);
     expect(shell.min[1]).toBeCloseTo(CAR.groundClearance.value, 2);
   });
 
@@ -95,17 +89,17 @@ describe('C-100 S2 body block from three views', () => {
       expect(ids.has(part)).toBe(true);
       expect([part, m.count(sel.tag(part)) > 0]).toEqual([part, true]);
     }
-    const faces = body.evaluate(m.editMesh);
-    for (const f of faces) {
-      const owners = BODY_PARTS.filter((p) => sel.tag(p).evaluate(m.editMesh).includes(f as never));
-      expect(owners).toHaveLength(1);
+    const mesh = m.readSnapshot();
+    const byPart = BODY_PARTS.map((p) => new Set(sel.tag(p).evaluate(mesh)));
+    for (const f of body.evaluate(mesh)) {
+      expect(byPart.filter((faces) => faces.has(f))).toHaveLength(1);
     }
     for (const part of BODY_PARTS.filter((p) => p.endsWith('-l'))) {
       const l = bounds(m, sel.tag(part));
       const r = bounds(m, sel.tag(`${part.slice(0, -2)}-r`));
-      expect(l.center(0)).toBeGreaterThan(0);
-      expect(r.center(0)).toBeLessThan(0);
-      expect(Math.abs(l.center(2) - r.center(2))).toBeLessThan(0.05);
+      expect(l.center[0]!).toBeGreaterThan(0);
+      expect(r.center[0]!).toBeLessThan(0);
+      expect(Math.abs(l.center[2]! - r.center[2]!)).toBeLessThan(0.05);
     }
     expect(m.count(sel.material('glass').and(sel.tag('windshield')))).toBe(m.count(sel.tag('windshield')));
     expect(m.count(sel.material('glass').minus(sel.tag('windshield')))).toBeGreaterThan(0);

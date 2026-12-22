@@ -20,6 +20,7 @@ import {
   PhysicsWorldResource,
   RigidBody,
   RigidBodyTypeValue,
+  Wind,
 } from '@forgeax/engine-physics';
 import {
   ChildOf,
@@ -220,5 +221,130 @@ describeDualBackend('deformable-character', () => {
       report('paddle', leftBehind);
       expect(leftBehind['2']).toBe(0);
     });
+
+    it('keeps a denim cape outside the body across circular walk, dash, stop and crosswind', async () => {
+      const denimCape = () => {
+        const rest: number[] = [];
+        const triangles: number[] = [];
+        const pinned: number[] = [];
+        for (let j = 0; j < NV; j++)
+          for (let i = 0; i < NU; i++) {
+            rest.push(0, (-LENGTH * j) / (NV - 1), WIDTH * (i / (NU - 1) - 0.5));
+            if (j === 0) pinned.push(i);
+            if (i < NU - 1 && j < NV - 1) {
+              const a = j * NU + i;
+              triangles.push(a, a + 1, a + NU + 1, a, a + NU + 1, a + NU);
+            }
+          }
+        const count = rest.length / 3;
+        const mesh = createMeshBuilder({
+          attributes: {
+            position: Float32Array.from(rest),
+            normal: Float32Array.from({ length: count * 3 }, (_, k) => (k % 3 === 0 ? 1 : 0)),
+            tangent: Float32Array.from({ length: count * 4 }, (_, k) =>
+              k % 4 === 2 || k % 4 === 3 ? 1 : 0,
+            ),
+            uv: Float32Array.from({ length: count * 2 }, () => 0),
+          },
+          indices: Uint32Array.from(triangles),
+        })
+          .build()
+          .unwrap();
+        return bakeClothSurface('denim-cape-wind', mesh, rest, triangles, {
+          pinnedNodes: pinned,
+          physics: { preset: 'denim' },
+        }).unwrap();
+      };
+
+      const rapier = await loadRapier3D();
+      // Exact phase offsets (initTicks) that previously triggered slanted hem penetration
+      // when detect_rigid_vertices rejected unexposed vertices on the whipping bottom hem.
+      for (const initTicks of [140, 165, 405]) {
+        const assets = new AssetRegistry();
+        const world = new World({ assets });
+        for (const component of [Transform, GlobalTransform, ChildOf, Children, Cloth, Flesh])
+          world.components.register(component).unwrap();
+        registerPropagateTransforms(world);
+        const pw = createRapier3DPhysicsWorld(rapier);
+        world.insertResource(PhysicsWorldResource, pw);
+        world.insertResource(Wind, { velocity: [5, 0, 1.5], turbulence: 0.3 });
+        const teardown = registerPhysicsSystems(world);
+        try {
+          const walkRadius = 1.15;
+          const centreX = 0;
+          const centreZ = 0.4;
+          const centreY = 0.8;
+          const character = world
+            .spawn(
+              { component: Transform, data: { pos: [centreX + walkRadius, centreY, centreZ] } },
+              { component: RigidBody, data: { type: RigidBodyTypeValue.kinematic } },
+              {
+                component: Collider,
+                data: {
+                  shape: ColliderShapeValue.capsule,
+                  radius: RADIUS,
+                  halfHeight: HALF_HEIGHT,
+                },
+              },
+            )
+            .unwrap();
+          const worn = world
+            .spawn(
+              { component: Transform, data: { pos: [-(RADIUS + 0.04), 0.45, 0] } },
+              { component: ChildOf, data: { parent: character } },
+              { component: Cloth, data: { asset: assets.create(denimCape()).unwrap() as never } },
+              { component: Deformable, data: { enabled: true, windScale: 0.25 } },
+            )
+            .unwrap();
+
+          let angle = 0;
+          let maxInside = 0;
+          const stepTicks = (ticks: number, speed: number, measure: boolean) => {
+            for (let t = 0; t < ticks; t++) {
+              if (speed !== 0) {
+                angle += (speed / walkRadius) * (1 / 60);
+                const yaw = -angle - Math.PI / 2;
+                world
+                  .set(character, Transform, {
+                    pos: [
+                      centreX + walkRadius * Math.cos(angle),
+                      centreY,
+                      centreZ + walkRadius * Math.sin(angle),
+                    ],
+                    quat: [0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)],
+                  })
+                  .unwrap();
+              }
+              world.update(1 / 60);
+              if (!measure) continue;
+              const body = world.get(character, Transform).unwrap().pos;
+              const particles = pw.getDeformableParticles?.(Number(worn as EntityHandle));
+              if (!particles?.ok) throw new Error('cape is not simulated');
+              const p = particles.value.positions;
+              let inside = 0;
+              for (let n = 0; n < p.length; n += 3) {
+                const dx = (p[n] as number) - (body[0] as number);
+                const dy = (p[n + 1] as number) - (body[1] as number);
+                const dz = (p[n + 2] as number) - (body[2] as number);
+                const along = Math.max(-HALF_HEIGHT, Math.min(HALF_HEIGHT, dy));
+                if (Math.hypot(dx, dy - along, dz) < RADIUS - 0.01) inside += 1;
+              }
+              maxInside = Math.max(maxInside, inside);
+            }
+          };
+
+          // Warm up with variable offset before the measured walk -> dash -> walk -> stop cycle.
+          stepTicks(initTicks, 1.4, false);
+          stepTicks(60, 1.4, true);
+          stepTicks(90, 10, true);
+          stepTicks(90, 1.4, true);
+          stepTicks(120, 0, true);
+          expect(maxInside, `initTicks=${initTicks}: cape nodes inside capsule`).toBe(0);
+        } finally {
+          teardown();
+          pw.dispose();
+        }
+      }
+    }, 60_000);
   });
 });

@@ -4,7 +4,8 @@
 // the case history record. Runs in the Engine worktree (tsx, cwd packages/modeling).
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { bakeMaps, type Model, model } from '@forgeax/engine-modeling';
+import { bakeMaps } from '@forgeax/engine-modeling/bake';
+import { type Model, model } from '@forgeax/engine-modeling';
 import { encodeTextureToKtx2 } from '@forgeax/engine-image/ktx2-encode';
 import { computeTangentVec4 } from '@forgeax/engine-geometry';
 import type { MeshAsset } from '@forgeax/engine-types';

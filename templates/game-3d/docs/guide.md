@@ -16,7 +16,7 @@ can each be deleted as a whole; then remove their GUID references as the table b
 | `assets/player/` | Direct `InputSnapshot` sampling (`player-input.ts`), fixed-step game-owned gravity/jump calling `PhysicsWorld.moveAndSlide`, walk animation, jump / land / save sound cues over the Engine Content starter sounds (`player-sounds.ts`), the `game-3d.player` read projection, HUD state sent to the UI. Provides the `game3dPlayer` service. | Delete it; also remove its GUID from `world.pack.ts`. |
 | `assets/player/character.pack.ts`, `shared/player-rig.ts` | Procedural skinned character: mesh, skeleton, skin, walk clip. The robot is a placeholder. | Reshape the mesh and materials into your game's hero; the skeleton and walk clip can stay. |
 | `assets/camera/` | Pointer-lock third-person camera: an `eye` and a `look` point eased toward their goals and written with `setTransformLookAt`, with raycast wall clearance; snaps after `game3dPlayer.teleport`. Orbit math lives in `assets/shared/third-person.ts`. Change the camera by changing how those two points move. | Delete it; also remove its GUID from `world.pack.ts`. |
-| `assets/materials.pack.ts`, `shaders/` | GPU-generated paving texture with mipmaps and an anisotropic sampler; rusted iron uses an import-first Surface shader. | Delete each shader with its generator or material. |
+| `assets/materials.pack.ts`, `shaders/` | GPU-generated paving and rusted iron textures with mipmaps. | Delete each shader with its generator or material. |
 | `assets/geometry.pack.ts` | Primitive meshes for the ground and rusted iron sphere directly ahead of the player, with matching static colliders. The character has multiple submeshes. | Remove unused meshes and their scene entities. |
 | `assets/ui/` | One UiAsset (`guide.ui.html/css`). World→UI: `player-hud.ts` subscribes to the `PlayerHud` game channel for state and sends the save-checkpoint command back. The checkpoint itself is the `CheckpointSave` format in `player/checkpoint.ts`. Touch: `player-controls.ts` forwards the on-screen stick, look drag and buttons over `PlayerHud`, HUD hidden on touch. The screen-centre crosshair is off by default; set `crosshair: true` in the `plugin/host` config of `ui.pack.ts` to show it while the pointer is locked. `forge.json#roots.frontend` holds the GUID of its `plugin/host` output. | Delete it; also remove `roots.frontend` from `forge.json`. |
 | `assets/shared/` | What features share without importing each other: package ids and GUID helpers, the `PlayerHud` game channel with its state and command types (`player-protocol.ts`), the `game3dPlayer` service type (input, look angles, `teleport` / `onTeleport`), the player rig and third-person tuning. | Shrink as features go. |
@@ -103,13 +103,16 @@ minification and mip interpolation, repeat addressing and `maxAnisotropy: 16`.
 The texture contains a seamless 2-by-2 cell repeat, with sRGB encoding and
 linear-light mip averaging. No CPU pixel buffer or per-frame texture upload is needed.
 
-## Import-first Surface material example
+## Rusted iron GPU texture
 
-[`assets/shaders/rusted-iron.wgsl`](../assets/shaders/rusted-iron.wgsl) declares
-`game_3d::rusted_iron_surface` and implements only `evaluate_surface(SurfaceInput) -> SurfaceData`.
-[`assets/materials.pack.ts`](../assets/materials.pack.ts) calls `Materials.standard({ surfaceModule, parameters })`:
-`surfaceModule` names the imported module and `parameters` is its root parameter contract; the
-material values then fill those parameters.
+[The generator](../assets/shaders/rusted-iron.wgsl) reconstructs positions on the static
+sphere from its UVs and the center and radius in `assets/shared/iron-sphere.ts`.
+The Pack converts the sRGB swatches to linear light before sending them to the GPU.
+A single raster pass evaluates the rust field and writes two 512 × 256 maps.
+[The Standard material](../assets/materials.pack.ts) samples the sRGB albedo and
+linear roughness (G) and metallic (B) with generated mipmaps. Longitude repeats,
+and latitude clamps at the poles. The pattern stays on the surface if the prop moves.
+Changing the generator inputs regenerates the maps.
 
 ## Procedural character
 

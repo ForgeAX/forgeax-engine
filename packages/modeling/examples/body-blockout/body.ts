@@ -1,10 +1,6 @@
-import {
-  type Drawing,
-  type Model,
-  model,
-  resolveCurveSpec,
-  sel,
-} from '@forgeax/engine-modeling/poly';
+import { type Drawing, resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { attachDrawing, intersectThreeView, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { CAR, FRONT_TIRE_DIAMETER, REAR_TIRE_DIAMETER } from '../mech-gt/proportions.ts';
 
@@ -158,14 +154,14 @@ function axleCylinder(
   options: { readonly label?: string; readonly material?: string },
 ): void {
   m.cylinder({ radiusTop: radius, radiusBottom: radius, height: length, radialSegments: 32, tag, ...options });
-  m.rotate(sel.tag(tag), 'z', 90);
-  m.translate(sel.tag(tag), [center[0], center[1], center[2]]);
+  m.transform(sel.tag(tag), rotateMatrix('z', 90));
+  m.transform(sel.tag(tag), [1, 0, 0, center[0], 0, 1, 0, center[1], 0, 0, 1, center[2]]);
 }
 
 export function buildBody(session: SessionFactory = () => model()): Model {
   const m = session('body');
-  m.drawing(BOARD);
-  m.threeView(BOARD, ['profile', 'plan outline', 'section'], { label: 'hull', material: 'paint' });
+  attachDrawing(m, BOARD);
+  intersectThreeView(m, BOARD, ['profile', 'plan outline', 'section'], { label: 'hull', material: 'paint' });
   m.checkpoint('hull');
   // Wheel arches: a short cylinder per wheel, from inside the track out through the side.
   for (const wheel of WHEELS) {
@@ -175,18 +171,18 @@ export function buildBody(session: SessionFactory = () => model()): Model {
     axleCylinder(m, `arch-${wheel.name}`, wheel.d / 2 + ARCH_GAP, length, [x, wheel.d / 2, wheel.z], {
       material: 'trim',
     });
-    m.difference(sel.tag(`arch-${wheel.name}`), { label: `arch-${wheel.name}`, material: 'trim' });
+    m.boolean('difference', sel.tag(`arch-${wheel.name}`), { label: `arch-${wheel.name}`, material: 'trim' });
   }
   m.checkpoint('arches');
   // Greenhouse: the hull faces above the beltline between the A and C pillars become glass.
-  m.assign(sel.material('paint').and(sel.inBox([-W, 0.9, -1.2], [W, H + 0.1, 0.85], { by: 'centroid' })), 'glass');
+  m.attributes(sel.material('paint').and(sel.inBox([-W, 0.9, -1.2], [W, H + 0.1, 0.85], { by: 'centroid' })), { material: 'glass' });
   for (const wheel of WHEELS) {
     axleCylinder(m, `wheel-${wheel.name}`, wheel.d / 2, wheel.w, [wheel.x, wheel.d / 2, wheel.z], {
       label: `wheel-${wheel.name}`,
       material: 'tire',
     });
   }
-  m.markSharp(sel.edges.dihedral('>', 50));
+  m.attributes(sel.edges.dihedral('>', 50), { sharp: true });
   m.uv.project({ mode: 'box', scale: 1 });
   return m;
 }

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { deserialize, serialize } from 'node:v8';
-import { createMeshJobCooker } from '@forgeax/engine/modeling';
+import { createMeshJobCooker } from '@forgeax/engine/modeling/tools';
 import { S6_JOBS } from '../../../../packages/modeling/examples/mech-gt/s6-job.ts';
 import { S7_JOB } from '../../../../packages/modeling/examples/mech-gt/s7-job.ts';
 

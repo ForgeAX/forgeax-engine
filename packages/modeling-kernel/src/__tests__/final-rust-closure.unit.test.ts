@@ -19,9 +19,6 @@ import {
   type RustMotionBound,
   type RustNurbsSurface,
   type RustViewFrame,
-  rustDrawingHlrMeshViewLines,
-  rustDrawingHlrWithoutCovered,
-  rustDrawingMaskFill,
   rustDrawingMaskIoU,
   rustDrawingPerspectiveIoU,
   rustDrawingSilhouetteIoU,
@@ -45,11 +42,6 @@ import {
   rustPartSetScanPathSamples,
   rustPartSetTestPose,
   rustPartWallThickness,
-  rustRaster2dDownsample,
-  rustRaster2dFillDisk,
-  rustRaster2dFillRings,
-  rustRaster2dStrokePolyline,
-  rustRaster2dStrokeRing,
   rustTrimCopyBaked,
   rustTrimHeightfieldMaps,
   rustTrimNormalizeCurvature,
@@ -875,162 +867,24 @@ describe('W2.1 RustTriangleBvh handle lifecycle and queries', () => {
 });
 
 // =============================================================================
-// W2.2 Drawing HLR & Raster / IoU
+// W2.2 Drawing IoU
 // =============================================================================
 
-describe('W2.2 Drawing HLR, Raster2D, and Silhouette/Perspective IoU', () => {
-  it('computes orthographic HLR mesh view lines and subtracts covered segments', () => {
-    const startMeshes = liveRustMeshCount();
-    const mesh = createRustEditMesh().unwrap();
-
-    try {
-      // Large front box occluding half of a rear box -> produces both visible and hidden lines.
-      mesh.box({ size: [2, 2, 1], center: [0, 0, 1] }).unwrap();
-      mesh.box({ size: [1.5, 1, 1], center: [1.0, 0, -1] }).unwrap();
-
-      const frontFrame: RustViewFrame = {
-        right: [1, 0, 0],
-        up: [0, 1, 0],
-        toward: [0, 0, 1],
-      };
-      const lines = expectDomainOk(
-        rustDrawingHlrMeshViewLines(mesh, frontFrame, {
-          id: 'front',
-          creaseAngle: 30,
-          sharp: true,
-        }).unwrap(),
-      );
-      expect(lines.length).toBeGreaterThan(0);
-      expect(lines.some((l) => l.role === 'visible')).toBe(true);
-      expect(lines.some((l) => l.role === 'hidden')).toBe(true);
-      expect(lines.every((l) => l.view === 'front' && l.points.length >= 2)).toBe(true);
-
-      // Subtract middle visible segment [2, 6] from hidden segment [0, 10] -> [0, 2] and [6, 10].
-      const rem = rustDrawingHlrWithoutCovered(
-        [
-          [0, 0],
-          [10, 0],
-        ],
-        [
-          [
-            [2, 0],
-            [6, 0],
-          ],
-        ],
-        1e-4,
-      ).unwrap();
-      expect(rem.length).toBe(2);
-      expect(rem[0]?.[0][0]).toBeCloseTo(0, 5);
-      expect(rem[0]?.[1][0]).toBeCloseTo(2, 5);
-      expect(rem[1]?.[0][0]).toBeCloseTo(6, 5);
-      expect(rem[1]?.[1][0]).toBeCloseTo(10, 5);
-
-      // Flat Float64Array overload matches tuple overload.
-      const remFlat = rustDrawingHlrWithoutCovered(
-        [
-          [0, 0],
-          [10, 0],
-        ],
-        new Float64Array([0, 0, 10, 0]),
-        1e-4,
-      ).unwrap();
-      expect(remFlat.length).toBe(0);
-    } finally {
-      mesh.dispose();
-    }
-    expect(liveRustMeshCount()).toBe(startMeshes);
-  });
-
-  it('rasterizes rings, polylines, disks, rings, and box-downsamples RGBA8 buffers', () => {
-    const w = 32;
-    const h = 32;
-    const rgba = new Uint8ClampedArray(w * h * 4);
-    for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
-
-    // Even-odd square [4, 28] with hole [12, 20] (Rgba alpha is in [0, 1]).
-    rustRaster2dFillRings(
-      rgba,
-      w,
-      h,
-      [
-        [
-          [4, 4],
-          [28, 4],
-          [28, 28],
-          [4, 28],
-        ],
-        [
-          [12, 12],
-          [20, 12],
-          [20, 20],
-          [12, 20],
-        ],
-      ],
-      { r: 255, g: 0, b: 0, a: 1 },
-    ).unwrap();
-    // Pixel (8, 8) is inside outer ring and outside hole -> red.
-    const idxFill = (8 * w + 8) * 4;
-    expect(rgba[idxFill]).toBeGreaterThan(200);
-    // Center pixel (16, 16) is inside the hole -> untouched black background.
-    const idxHole = (16 * w + 16) * 4;
-    expect(rgba[idxHole]).toBe(0);
-
-    // Stroke a dashed green polyline across the middle.
-    rustRaster2dStrokePolyline(
-      rgba,
-      w,
-      h,
-      [
-        [2, 16],
-        [30, 16],
-      ],
-      2,
-      { r: 0, g: 255, b: 0, a: 1 },
-      [4, 2],
-      false,
-    ).unwrap();
-    const idxStroke = (16 * w + 4) * 4;
-    expect(rgba[idxStroke + 1]).toBeGreaterThan(150);
-
-    // Fill a blue disk at center (16, 16) radius 3.
-    rustRaster2dFillDisk(rgba, w, h, 16, 16, 3, { r: 0, g: 0, b: 255, a: 1 }).unwrap();
-    expect(rgba[idxHole + 2]).toBeGreaterThan(200);
-
-    // Stroke a white ring at (16, 16) radius 10.
-    rustRaster2dStrokeRing(rgba, w, h, 16, 16, 10, 2, { r: 255, g: 255, b: 255, a: 1 }).unwrap();
-    const idxRing = (16 * w + 26) * 4;
-    expect(rgba[idxRing]).toBeGreaterThan(150);
-    expect(rgba[idxRing + 1]).toBeGreaterThan(150);
-    expect(rgba[idxRing + 2]).toBeGreaterThan(150);
-
-    // Downsample 32x32 by factor 2 -> 16x16 RGBA8 buffer.
-    const down = rustRaster2dDownsample(rgba, w, 16, 16, 2).unwrap();
-    expect(down.byteLength).toBe(16 * 16 * 4);
-    expect(down.some((byte) => byte > 0)).toBe(true);
-  });
-
-  it('computes mask fill, mask IoU, orthographic silhouette IoU, and perspective IoU', () => {
+describe('W2.2 Drawing Mask and Silhouette/Perspective IoU', () => {
+  it('computes mask IoU, orthographic silhouette IoU, and perspective IoU', () => {
     const startMeshes = liveRustMeshCount();
     const boxA = makeBoxMesh([2, 2, 2], [0, 0, 0]);
     const boxB = makeBoxMesh([2, 2, 2], [0, 0, 0]);
     const boxShifted = makeBoxMesh([2, 2, 2], [0.5, 0, 0]);
 
     try {
-      // Mask fill and mask IoU.
+      // Mask IoU on two overlapping 8x8 squares in a 16x16 grid.
       const maskA = new Uint8Array(16 * 16);
       const maskB = new Uint8Array(16 * 16);
-      rustDrawingMaskFill(maskA, 16, 16, 0, 0, 1, [
-        [2, 2],
-        [10, 2],
-        [10, 10],
-        [2, 10],
-      ]).unwrap();
-      rustDrawingMaskFill(maskB, 16, 16, 0, 0, 1, [
-        [6, 2],
-        [14, 2],
-        [14, 10],
-        [6, 10],
-      ]).unwrap();
+      for (let y = 2; y < 10; y++) {
+        for (let x = 2; x < 10; x++) maskA[y * 16 + x] = 1;
+        for (let x = 6; x < 14; x++) maskB[y * 16 + x] = 1;
+      }
 
       const selfIou = expectDomainOk(rustDrawingMaskIoU(maskA, maskA).unwrap());
       expect(selfIou.iou).toBeCloseTo(1.0, 6);

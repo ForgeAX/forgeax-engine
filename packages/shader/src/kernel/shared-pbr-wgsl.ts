@@ -1,4 +1,10 @@
 import {
+  FORWARD_NO_EXTRA_DIRECTIONALS,
+  FORWARD_NO_LOCALS,
+  FORWARD_PASS_LIGHTING_WGSL,
+  FORWARD_PRIMARY_ONLY,
+} from './forward-pass-variant.js';
+import {
   KERNEL_LTC_CORE_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
@@ -9,6 +15,8 @@ import {
   KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL,
   KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT,
+  KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
@@ -47,6 +55,8 @@ export {
   KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL,
   KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT,
+  KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
@@ -299,24 +309,41 @@ export function kernelPbrVertex(
   skinned: boolean,
   withVertexColor = false,
   withVertexIndex = false,
+  opaqueInputs?: { readonly uv: boolean; readonly gradient: boolean },
 ): string {
+  const uv = opaqueInputs?.uv ?? true;
+  const tangent = opaqueInputs?.gradient ?? true;
+  const color = withVertexColor && !opaqueInputs;
   const transform = skinned ? 'skin_mat' : 'obj.world';
-  const tangentBlock = withVertexColor
-    ? PIPELINE_WGSL_ASSETS['pbr/shared/tangent-block-with-vertex-color'].replaceAll(
-        '__FX_TPL_0__',
-        String(transform),
-      )
-    : PIPELINE_WGSL_ASSETS['pbr/shared/tangent-block-without-vertex-color'].replaceAll(
-        '__FX_TPL_0__',
-        String(transform),
-      );
+  const tangentBlock = !tangent
+    ? ''
+    : withVertexColor
+      ? PIPELINE_WGSL_ASSETS['pbr/shared/tangent-block-with-vertex-color']
+          .replaceAll(
+            '__FX_VERTEX_COLOR__',
+            color
+              ? '  out.v_color = select(vec3<f32>(1.0, 1.0, 1.0), tangent.xyz, has_vcolor);'
+              : '',
+          )
+          .replaceAll('__FX_TPL_0__', String(transform))
+      : PIPELINE_WGSL_ASSETS['pbr/shared/tangent-block-without-vertex-color'].replaceAll(
+          '__FX_TPL_0__',
+          String(transform),
+        );
   return PIPELINE_WGSL_ASSETS['pbr/shared/tangent-block-vs-out']
+    .replaceAll('__FX_UV_OUT__', uv ? '  @location(2) uv: vec2<f32>,' : '')
+    .replaceAll('__FX_UV_IN__', uv ? '  @location(2) uv: vec2<f32>,' : '')
+    .replaceAll('__FX_UV_ASSIGN__', uv ? '  out.uv = uv;' : '')
+    .replaceAll('__FX_TAN_OUT__', tangent ? '  @location(3) world_t: vec4<f32>,' : '')
+    .replaceAll('__FX_TAN_IN__', tangent ? '  @location(3) tangent: vec4<f32>,' : '')
     .replaceAll(
       '__FX_TPL_0__',
       String(
-        withVertexColor
-          ? '\n  @location(5) v_color: vec3<f32>,\n  @location(6) world_b: vec3<f32>,'
-          : '\n  @location(5) world_b: vec3<f32>,',
+        !tangent
+          ? ''
+          : color
+            ? '\n  @location(5) v_color: vec3<f32>,\n  @location(6) world_b: vec3<f32>,'
+            : '\n  @location(5) world_b: vec3<f32>,',
       ),
     )
     .replaceAll('__FX_TPL_1__', String(skinned ? KERNEL_SKIN_INPUTS : ''))
@@ -347,6 +374,8 @@ export function kernelSceneLightModulationWgsl(wgsl: string): string {
 }
 
 export interface KernelPbrLightingOptions {
+  readonly passShadowFilter?: boolean | undefined;
+  readonly directionalShadow?: 'virtual' | 'cascaded' | undefined;
   /** Emit Wave D 3-typed-array shadow sampling (`t_shadow_csm`, `t_shadow_spot`, gated `t_shadow_point`) + Heitz 64x64 LTC LUTs. */
   readonly typedShadowArrays?: boolean | undefined;
   /** Include `@group(2) @binding(23) t_shadow_point` cube-array sampling (default `true`). */
@@ -368,6 +397,8 @@ export function kernelPbrLighting(
     options?.standardPbrOnly === true ? KERNEL_WGSL_PBR_BRDF_STANDARD : KERNEL_WGSL_PBR_BRDF;
   if (options?.typedShadowArrays === true) {
     const typedShadows = kernelReverseZTypedShadowWgsl({
+      passShadowFilter: options.passShadowFilter,
+      directionalShadow: options.directionalShadow,
       compare,
       pointShadow: options.pointShadow !== false,
       manualCompare2dArray: options.manualCompare2dArray === true,
@@ -384,6 +415,7 @@ ${ltcWgsl}
 ${solarWgsl}`;
   }
   return PIPELINE_WGSL_ASSETS['pbr/shared/solar']
+    .replaceAll('__FX_CHANNELS_MATCH__', PIPELINE_WGSL_ASSETS['pbr/shared/lighting-channels-match'])
     .replaceAll('__FX_TPL_0__', String(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL))
     .replaceAll('__FX_TPL_1__', String(DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL))
     .replaceAll(
@@ -439,6 +471,16 @@ function buildKernelPunctualShadowWgsl(typedShadowArrays: boolean): string {
 export type KernelForwardScreenMode = 'none' | 'route-a' | 'route-b';
 
 export interface KernelPbrDirectLightingOptions {
+  /** The owning forward material declares the pass override. */
+  readonly passLighting?: boolean | undefined;
+  /** The stock opaque entry has no custom light hooks or alternate channel mask. */
+  readonly defaultOpaque?: boolean | undefined;
+  /** A custom surface can replace F0 after the dielectric/metallic mix. */
+  readonly mixedF0Override?: boolean | undefined;
+  readonly preLoopWgsl?: string | undefined;
+  readonly directDeltaWgsl?: string | undefined;
+  readonly separateSheen?: boolean | undefined;
+  readonly projectedLocalShadow?: string | undefined;
   /** Use Wave D 3-typed-array shadow signatures (`t_shadow_csm`, `t_shadow_spot`, gated `t_shadow_point`). */
   readonly typedShadowArrays?: boolean | undefined;
   /** Evaluate RectArea lights with 64x64 Heitz LTC LUTs (`eval_rect_area_ltc_standard`). */
@@ -459,7 +501,7 @@ function buildKernelRectAreaBranchWgsl(
   standardPbrOnly = false,
 ): string {
   if (!physical || !extendedLights) {
-    return `\n    if (kind == 0u) {`;
+    return `\n    {`;
   }
   const rectBase = standardPbrOnly ? 'base' : 'base * (1.0 - transmission)';
   const rectCall = ltcLuts
@@ -493,7 +535,21 @@ function buildKernelDirShadowBranchWgsl(
   const primaryCheck =
     forwardScreenMode === 'route-a'
       ? PIPELINE_WGSL_ASSETS['pbr/shared/primary-check']
-      : `        if (is_primary_dir || light.flags_meta.z > 0u) {`;
+      : forwardScreenMode === 'route-b'
+        ? `        if (is_primary_dir && !is_transparent && u_view.shadow_pcss_params.z > 0.5) {
+          let dir_sh = decode_light_shadow_params(light.extra);
+          atten = mix(1.0, _fsd_contact, dir_sh.x);
+          contact_applied = true;
+        } else if (is_primary_dir || light.flags_meta.z > 0u) {`
+        : forwardScreenMode === 'none' && physical && extendedLights
+          ? `        if (!/*__FX_SIMPLE_VIEW__*/false && is_primary_dir && !is_transparent && u_view.shadow_pcss_params.z > 0.5) {
+          let dir_sh = decode_light_shadow_params(light.extra);
+          let dims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
+          let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+          atten = mix(1.0, textureLoad(t_scene_backdrop, px, 0).r, dir_sh.x);
+          contact_applied = true;
+        } else if (is_primary_dir || light.flags_meta.z > 0u) {`
+          : `        if (is_primary_dir || light.flags_meta.z > 0u) {`;
   const contactBlock =
     forwardScreenMode === 'route-b'
       ? PIPELINE_WGSL_ASSETS['pbr/shared/contact-shadow-route-b']
@@ -545,6 +601,34 @@ export function kernelLightWalkOpen(index: string, light: string, position: stri
     .replaceAll('__FX_TPL_25__', String(index));
 }
 
+/** Route all scene-indexed forward materials through the same view spans. */
+export function kernelForwardLightTraversal(
+  directional: string,
+  local: string,
+  passLighting = false,
+): string {
+  return PIPELINE_WGSL_ASSETS['pbr/shared/world-pos']
+    .replaceAll(
+      '__FX_TPL_5__',
+      passLighting ? `  let _light_variant = ${FORWARD_PASS_LIGHTING_WGSL};\n` : '',
+    )
+    .replaceAll(
+      '__FX_TPL_0__',
+      passLighting ? `(_light_variant & ${FORWARD_PRIMARY_ONLY}u) != 0u` : 'false',
+    )
+    .replaceAll(
+      '__FX_TPL_3__',
+      passLighting ? `(_light_variant & ${FORWARD_NO_EXTRA_DIRECTIONALS}u) != 0u` : 'false',
+    )
+    .replaceAll(
+      '__FX_TPL_4__',
+      passLighting ? `(_light_variant & ${FORWARD_NO_LOCALS}u) != 0u` : 'false',
+    )
+    .replaceAll('__FX_TPL_1__', directional)
+    .replaceAll('__FX_TPL_2__', local);
+}
+
+// The geometry and normal inputs have been sampled by the material fragment.
 function selectKernelPbrBrdfWgsl(
   physical: boolean,
   standardPbrOnly: boolean,
@@ -557,7 +641,7 @@ function selectKernelPbrBrdfWgsl(
   }
   if (standardPbrOnly) {
     return {
-      physicalSetup: PIPELINE_WGSL_ASSETS['pbr/shared/physical-setup-transmission'],
+      physicalSetup: PIPELINE_WGSL_ASSETS['pbr/shared/physical-setup-standard'],
       brdfCall: `eval_pbr_brdf_standard(n, v, l, spec_l, spec_energy, base, f0, spec_f90, roughness, ndotv, ms_comp, kd_f0_d, kd_one_minus_m)`,
     };
   }
@@ -567,30 +651,26 @@ function selectKernelPbrBrdfWgsl(
   };
 }
 
-// The geometry and normal inputs have been sampled by the material fragment.
-export function kernelPbrDirectLighting(
-  localShadows: boolean,
-  extendedLights = false,
-  physical = false,
-  clustered = false,
-  options?: KernelPbrDirectLightingOptions,
-): string {
-  const typedShadowArrays = options?.typedShadowArrays === true;
-  const ltcLuts = options?.ltcLuts === true;
+interface ForwardLightInputs {
+  readonly localShadows: boolean;
+  readonly extendedLights: boolean;
+  readonly physical: boolean;
+  readonly options: KernelPbrDirectLightingOptions | undefined;
+  readonly radiance: string;
+  readonly allowBacklitDirectLighting: boolean;
+  readonly standardPbrOnly: boolean;
+}
+
+function forwardDirectionalContribution({
+  localShadows,
+  extendedLights,
+  physical,
+  options,
+  radiance,
+  allowBacklitDirectLighting,
+}: ForwardLightInputs): string {
   const forwardScreenMode = options?.forwardScreenMode ?? 'none';
   const solarTransmittance = options?.solarTransmittance === true;
-  const standardPbrOnly = options?.standardPbrOnly === true;
-  const allowBacklitDirectLighting = options?.allowBacklitDirectLighting === true;
-  const frontFaceLightGuard = allowBacklitDirectLighting
-    ? ''
-    : '\n      if (dot(n, l) <= 0.0) {\n        continue;\n      }';
-  const punctualShadowBlock = localShadows ? buildKernelPunctualShadowWgsl(typedShadowArrays) : '';
-  const rectAreaBranch = buildKernelRectAreaBranchWgsl(
-    physical,
-    extendedLights,
-    ltcLuts,
-    standardPbrOnly,
-  );
   const dirShadowBranch = buildKernelDirShadowBranchWgsl(
     localShadows,
     physical,
@@ -603,6 +683,39 @@ export function kernelPbrDirectLighting(
         String(KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE),
       )
     : '';
+  return PIPELINE_WGSL_ASSETS['pbr/shared/forward-directional']
+    .replaceAll('__FX_DIRECTION_KIND__', options?.directDeltaWgsl ? '    const kind = 0u;\n' : '')
+    .replaceAll(
+      '__FX_TPL_5__',
+      extendedLights ? 'lightingChannelsMatch(light.flags_meta.w, in.obj_meta.y) && ' : '',
+    )
+    .replaceAll('__FX_DIRECTION_FACING__', allowBacklitDirectLighting ? 'true' : 'dot(n, l) > 0.0')
+    .replaceAll('__FX_TPL_7__', dirShadowBranch)
+    .replaceAll('__FX_TPL_8__', solarModBlock)
+    .replaceAll('__FX_TPL_16__', radiance);
+}
+
+function forwardLocalContribution({
+  localShadows,
+  extendedLights,
+  physical,
+  options,
+  radiance,
+  allowBacklitDirectLighting,
+  standardPbrOnly,
+}: ForwardLightInputs): string {
+  const typedShadowArrays = options?.typedShadowArrays === true;
+  const ltcLuts = options?.ltcLuts === true;
+  const frontFaceLightGuard = allowBacklitDirectLighting
+    ? ''
+    : '\n      if (dot(n, l) <= 0.0) {\n        continue;\n      }';
+  const punctualShadowBlock = localShadows ? buildKernelPunctualShadowWgsl(typedShadowArrays) : '';
+  const rectAreaBranch = buildKernelRectAreaBranchWgsl(
+    physical,
+    extendedLights,
+    ltcLuts,
+    standardPbrOnly,
+  );
   const decayBlock = extendedLights
     ? PIPELINE_WGSL_ASSETS['pbr/shared/decay-block']
     : `      let inv_rng_sq = select(0.0, 1.0 / (rng * rng), rng > 0.0 && rng < 1e8);
@@ -612,34 +725,14 @@ export function kernelPbrDirectLighting(
         let cone = smoothstep(outer_cos, inner_cos, cos_theta);`
     : `        let inner_cos = min(1.0, outer_cos + (1.0 - outer_cos) * 0.35);
         let cone = smoothstep(outer_cos, max(inner_cos, outer_cos + 0.001), cos_theta);`;
-  const { physicalSetup, brdfCall } = selectKernelPbrBrdfWgsl(physical, standardPbrOnly);
   const channelFilter = extendedLights ? PIPELINE_WGSL_ASSETS['pbr/shared/channel-filter'] : '';
   const sourceExtentBlock =
     physical && extendedLights ? PIPELINE_WGSL_ASSETS['pbr/shared/source-extent-block'] : '';
-  const precompPhysical = physical ? PIPELINE_WGSL_ASSETS['pbr/shared/precomp-physical'] : '';
-  const dirShadowSetup = localShadows
-    ? `  var dir_shadow = 1.0;`
-    : `  let dir_shadow = select(1.0, eval_shadow(in.world_pos, geom_n, cam_dist, in.pos.xy), in.obj_meta.x != 0u);`;
-  return PIPELINE_WGSL_ASSETS['pbr/shared/dir-shadow-setup']
-    .replaceAll('__FX_TPL_0__', String(physicalSetup))
-    .replaceAll('__FX_TPL_1__', String(dirShadowSetup))
-    .replaceAll('__FX_TPL_2__', String(precompPhysical))
-    .replaceAll(
-      '__FX_TPL_3__',
-      String(physical && extendedLights ? '\n  var contact_applied = false;' : ''),
-    )
-    .replaceAll(
-      '__FX_TPL_4__',
-      String(
-        clustered
-          ? PIPELINE_WGSL_ASSETS['pbr/shared/world-pos']
-          : kernelLightWalkOpen('i', 'light', 'in.world_pos'),
-      ),
-    )
-    .replaceAll('__FX_TPL_5__', String(channelFilter))
+  return PIPELINE_WGSL_ASSETS['pbr/shared/forward-local']
+    .replaceAll('__FX_FRONT_GUARD__', frontFaceLightGuard)
+    .replaceAll('__FX_TPL_5__', channelFilter)
+    .replaceAll('__FX_TPL_16__', (options?.projectedLocalShadow ?? '') + radiance)
     .replaceAll('__FX_TPL_6__', String(rectAreaBranch))
-    .replaceAll('__FX_TPL_7__', String(dirShadowBranch))
-    .replaceAll('__FX_TPL_8__', String(solarModBlock))
     .replaceAll('__FX_TPL_9__', String(sourceExtentBlock))
     .replaceAll('__FX_TPL_10__', String(decayBlock))
     .replaceAll('__FX_TPL_11__', String(spotBlock))
@@ -651,9 +744,92 @@ export function kernelPbrDirectLighting(
           ? PIPELINE_WGSL_ASSETS['pbr/shared/forward-sun-shadow-eval']
           : '',
       ),
+    );
+  // Screen-space projection also has a tree-only entry without a view grid.
+}
+
+export function kernelPbrDirectLighting(
+  localShadows: boolean,
+  extendedLights = false,
+  physical = false,
+  clustered = false,
+  options?: KernelPbrDirectLightingOptions,
+): string {
+  const standardPbrOnly = options?.standardPbrOnly === true;
+  const allowBacklitDirectLighting = options?.allowBacklitDirectLighting === true;
+  const { physicalSetup, brdfCall } = selectKernelPbrBrdfWgsl(physical, standardPbrOnly);
+  // Reuse the input to mix. Undoing it loses precision for near-metals.
+  const dielectric = options?.mixedF0Override
+    ? '(f0 - base * metallic) / max(kd_one_minus_m, 1e-4)'
+    : standardPbrOnly
+      ? 'f0_dielectric'
+      : 'f0_irid_d';
+  const precompPhysical = physical
+    ? PIPELINE_WGSL_ASSETS['pbr/shared/precomp-physical']
+        .replaceAll('__FX_TPL_0__', dielectric)
+        .replaceAll(
+          '__FX_COMPENSATION__',
+          standardPbrOnly
+            ? 'pbr_comp_from_energy(f0, shared_dfg.energy)'
+            : 'pbr_multiscatter_comp(f0, roughness, ndotv)',
+        )
+    : '';
+  const passLighting = clustered && options?.passLighting === true;
+  const dirShadowSetup = localShadows
+    ? `  var dir_shadow = 1.0;`
+    : `  let dir_shadow = select(1.0, eval_shadow(in.world_pos, geom_n, cam_dist, in.pos.xy), in.obj_meta.x != 0u);`;
+  const evaluation = options?.separateSheen
+    ? PIPELINE_WGSL_ASSETS['core/clearcoat']
+    : `      direct = direct + ${brdfCall} * radiance;`;
+  const radiance = PIPELINE_WGSL_ASSETS['pbr/shared/direct-radiance']
+    .replaceAll('__FX_DIRECT_EVAL__', evaluation)
+    .replaceAll(
+      '__FX_DIRECT_DELTA__',
+      options?.directDeltaWgsl ? `\n${options.directDeltaWgsl}` : '',
+    );
+  const inputs = {
+    localShadows,
+    extendedLights,
+    physical,
+    options,
+    radiance,
+    allowBacklitDirectLighting,
+    standardPbrOnly,
+  };
+  const directional = forwardDirectionalContribution(inputs);
+  const local = forwardLocalContribution(inputs);
+  const accumulation = clustered
+    ? kernelForwardLightTraversal(directional, local, passLighting)
+    : `${kernelLightWalkOpen('i', 'light', 'in.world_pos')}
+    if (light.flags_meta.x == 0u) {
+${directional}
+    } else {
+${local}
+    }
+  }`;
+  // Keep the shared Fresnel terms live for IBL even when no direct light can
+  // contribute. Direct-only BRDF preparation and traversal have the same scope.
+  const guardDirect = standardPbrOnly && extendedLights && options?.defaultOpaque === true;
+  return PIPELINE_WGSL_ASSETS['pbr/shared/dir-shadow-setup']
+    .replaceAll(
+      '__FX_SHEEN_ACCUMULATOR__',
+      options?.separateSheen ? '\n  var sheen_direct = vec3<f32>(0.0);' : '',
     )
-    .replaceAll('__FX_TPL_14__', String(brdfCall))
-    .replaceAll('__FX_TPL_15__', frontFaceLightGuard);
+    .replaceAll('__FX_PRE_LOOP__', options?.preLoopWgsl ? `${options.preLoopWgsl}\n` : '')
+    .replaceAll(
+      '__FX_DIRECT_BEGIN__',
+      guardDirect ? '  if (u_view.light_meta.x > 0u && in.obj_meta.y != 0u) {\n' : '',
+    )
+    .replaceAll('__FX_DIRECT_END__', guardDirect ? '\n  }' : '')
+    .replaceAll('__FX_TPL_5__', String(KERNEL_VIEW_FLAG_IS_ORTHO))
+    .replaceAll('__FX_TPL_0__', physicalSetup)
+    .replaceAll('__FX_TPL_1__', dirShadowSetup)
+    .replaceAll('__FX_TPL_2__', precompPhysical)
+    .replaceAll(
+      '__FX_TPL_3__',
+      physical && extendedLights ? '\n  var contact_applied = false;' : '',
+    )
+    .replaceAll('__FX_TPL_4__', accumulation);
 }
 
 const KERNEL_SHADOW_CASTER_PROJECT = PIPELINE_WGSL_ASSETS[
@@ -842,10 +1018,34 @@ export function kernelDebugLinesShader(): string {
   return PIPELINE_WGSL_ASSETS['pbr/shared/debug-view-uniform'];
 }
 
-/** Demand-driven 3-bit WebGL2 Uniform PBR BGL variant flags (base = 11 textures, max all-on = 16/16). */
+/** Both opaque and OIT consume the same UBO order and the same clustered index spans. */
+export function kernelUniformDirectLighting(options: {
+  readonly brdf: string;
+  readonly ltc: string;
+  readonly contact: boolean;
+  readonly locals: boolean;
+}): string {
+  const directional = PIPELINE_WGSL_ASSETS['core/passes/uniform-directional']
+    .replaceAll('__FX_TPL_0__', options.contact ? '        atten = atten * fb_contact_vis;' : '')
+    .replaceAll('__FX_TPL_1__', String(KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE))
+    .replaceAll('__FX_TPL_2__', options.brdf);
+  const local = options.locals
+    ? PIPELINE_WGSL_ASSETS['core/passes/uniform-local']
+        .replaceAll('__FX_TPL_0__', options.ltc)
+        .replaceAll('__FX_TPL_1__', options.brdf)
+    : '';
+  return PIPELINE_WGSL_ASSETS['core/passes/uniform-direct']
+    .replaceAll('__FX_TPL_0__', options.locals ? 'u_scene.cluster_grid.x > 0u' : 'false')
+    .replaceAll('__FX_TPL_1__', directional)
+    .replaceAll('__FX_TPL_2__', local);
+}
+
+/** Demand-driven WebGL2 Uniform PBR texture flags (base = 11 textures, max all-on = 16/16). */
 export const UNIFORM_PBR_FLAG_INLINE_SSR = 1;
 export const UNIFORM_PBR_FLAG_PLANAR_REFLECTION = 2;
 export const UNIFORM_PBR_FLAG_RECT_AREA_LTC = 4;
+/** Inverse flag: the default full program must retain local lighting. */
+export const UNIFORM_PBR_FLAG_NO_LOCAL = 8;
 export const UNIFORM_PBR_FLAGS_OIT_ALL =
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION | UNIFORM_PBR_FLAG_RECT_AREA_LTC;
 export const UNIFORM_PBR_FLAGS_ALL = UNIFORM_PBR_FLAG_INLINE_SSR | UNIFORM_PBR_FLAGS_OIT_ALL;

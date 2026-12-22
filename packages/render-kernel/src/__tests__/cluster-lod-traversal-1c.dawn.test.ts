@@ -7,6 +7,7 @@ import {
   CLUSTER_LOD_CLUSTER_STRIDE_BYTES,
   CLUSTER_LOD_GROUP_FLAG_DISABLED,
   CLUSTER_LOD_GROUP_STRIDE_BYTES,
+  CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES,
   CLUSTER_LOD_VISIBLE_RECORD_BYTES,
   type ClusterLodAssetTables,
   evaluateClusterLodHierarchyFilterCpu,
@@ -15,7 +16,8 @@ import {
   packClusterLodSelectUniform,
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
-import { KernelStandardSceneRenderer } from '../index.js';
+import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
+import { createSceneVelocityKernelFeature, KernelStandardSceneRenderer } from '../index.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const U = {
@@ -118,11 +120,13 @@ function translationMat4(x: number, y: number, z: number): Float32Array {
  *   and produces coarse cluster 36 (shared across different spatial nodes!).
  * - Optional `disableGroup0` sets CLUSTER_LOD_GROUP_FLAG_DISABLED on group 0 to test upstream rejection.
  */
-function buildAdversarialPqAsset(disableGroup0: boolean): {
+function buildAdversarialPqAsset(
+  disableGroup0: boolean,
+  fineCount = 36,
+): {
   readonly tables: ClusterLodAssetTables;
   readonly vertices: Float32Array;
 } {
-  const fineCount = 36;
   const totalClusters = fineCount + 1; // +1 coarse cluster 36 produced by group 0
   const trisPerFine = 2; // 6 indices
   const trisCoarse = 2; // 6 indices
@@ -318,6 +322,8 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
       const runView = async (args: {
         readonly eye: readonly [number, number, number];
         readonly target: readonly [number, number, number];
+        readonly meshKey?: string;
+        readonly tierSafetyMultiplier?: number;
         readonly ortho?: boolean;
         readonly overrideProjectedScale?: number;
         readonly maxVisibleClustersOverride?: number;
@@ -340,6 +346,7 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
             clusterLod: {
               enabled: true,
               gpuTraversalMode: 'hierarchy-frustum',
+              tierSafetyMultiplier: args.tierSafetyMultiplier,
               targetPixelsPerEdge: 1.5,
               ...(args.overrideProjectedScale !== undefined
                 ? { overrideProjectedScale: args.overrideProjectedScale }
@@ -355,11 +362,12 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
               near: 0.25,
               far: 400,
               position: [args.eye[0], args.eye[1], args.eye[2]],
-              isOrthographic: args.ortho === true,
+              projection: args.ortho ? 'orthographic' : 'perspective',
               clearColor: [0.02, 0.03, 0.05, 1],
             },
             lights: [
               {
+                id: 1,
                 kind: 'directional',
                 direction: [0, -1, 0],
                 color: [1, 1, 1],
@@ -368,7 +376,7 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
             ],
             objects: args.objects.map((o) => ({
               entityId: o.entityId,
-              meshKey: 't04.pq',
+              meshKey: args.meshKey ?? 't04.pq',
               materialKey: 't04.mat',
               worldMatrix: o.world,
             })),
@@ -528,6 +536,72 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
       expect(rootPrunedCpu.visitedNodes).toBe(1);
       expect(rootPrunedCpu.candidateClusters).toBe(0);
       expect(rootPrunedCpu.visibleClusterIds.length).toBe(0);
+
+      // A full level spans 1,024 leaves. A wide tree must not exhaust the visible list.
+      const wide = buildAdversarialPqAsset(false, 16383);
+      renderer
+        .ensureMesh({
+          key: 't04.wide',
+          vertices: wide.vertices,
+          indices: wide.tables.fallbackIndices,
+          boundsMin: wide.tables.boundsMin,
+          boundsMax: wide.tables.boundsMax,
+        })
+        .unwrap();
+      expect(
+        renderer.registerMeshClusterLod('t04.wide', { ...wide.tables, maxOutputIndices: 6000000 })
+          .ok,
+      ).toBe(true);
+      const wideRes = await runView({
+        meshKey: 't04.wide',
+        tierSafetyMultiplier: 5,
+        eye: [0, 0, 80],
+        target: [0, 0, 0],
+        overrideProjectedScale: 0.5,
+        objects: [{ entityId: 2, world: translationMat4(0, 0, 0) }],
+      });
+      expect(wideRes.gpu?.fallbackInstances).toBe(0);
+      expect(wideRes.gpu?.gpuVisitedNodes).toBe(2047);
+      expect(wideRes.gpu?.selectedClusters).toBe(16383);
+      expect(wideRes.gpu?.submittedIndices).toBe(wide.tables.fallbackIndices.length);
+      const draw = renderer.getClusterLodMainDraws()[0];
+      expect(draw?.outputCapacity).toBeGreaterThanOrEqual(wide.tables.fallbackIndices.length * 5);
+      expect(draw?.outputCapacity).toBeLessThan(6000000);
+      expect(wideRes.diag?.views[0]?.viewBatchBufferBytes).toBeGreaterThan(
+        (draw?.outputCapacity ?? 0) * 4 +
+          wide.tables.clusterCount * CLUSTER_LOD_VISIBLE_RECORD_BYTES,
+      );
+
+      // A stride change must not retain all the old batches for two more frames.
+      const largeView = await runView({
+        meshKey: 't04.wide',
+        tierSafetyMultiplier: 16,
+        eye: [0, 0, 80],
+        target: [0, 0, 0],
+        overrideProjectedScale: 0.5,
+        objects: Array.from({ length: 11 }, (_, i) => ({
+          entityId: i + 2,
+          world: translationMat4(0, 0, -i),
+        })),
+      });
+      expect(largeView.gpu?.fallbackInstances).toBe(0);
+      expect(largeView.diag?.views[0]?.viewBatchBufferBytes).toBeGreaterThan(
+        CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES,
+      );
+      const back = await runView({
+        meshKey: 't04.wide',
+        tierSafetyMultiplier: 5,
+        eye: [0, 0, 80],
+        target: [0, 0, 0],
+        overrideProjectedScale: 0.5,
+        objects: [{ entityId: 2, world: translationMat4(0, 0, 0) }],
+      });
+      expect(back.gpu?.submittedIndices).toBe(wideRes.gpu?.submittedIndices);
+      expect(back.diag?.activeDynamicBufferBytes).toBeLessThanOrEqual(
+        (largeView.diag?.activeDynamicBufferBytes ?? 0) -
+          (largeView.diag?.views[0]?.viewBatchBufferBytes ?? 0) +
+          CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES,
+      );
     } finally {
       renderer.dispose();
       kernel.dispose();
@@ -1038,4 +1112,298 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32> 
     targetTexB.destroy();
     kernel.dispose();
   }, 60_000);
+});
+
+it('uses submitted depth to defer static clusters, retests disocclusion and restores paired commands', async () => {
+  const kernel = await createOwnedHeadlessKernel();
+  const renderer = KernelStandardSceneRenderer.create(kernel, {
+    headless: true,
+    outputFormat: 'rgba8unorm',
+  }).unwrap();
+  if (!kernel.assets) throw new Error('Missing native asset API');
+  const velocity = createSceneVelocityKernelFeature(kernel.assets).unwrap();
+  const errors: string[] = [];
+  const off = kernel.onDeviceError((s) => errors.push(s));
+  try {
+    const { vertices, tables } = buildAdversarialPqAsset(false, 41);
+    renderer
+      .ensureMesh({
+        key: 'rock',
+        vertices,
+        indices: tables.fallbackIndices,
+        boundsMin: tables.boundsMin,
+        boundsMax: tables.boundsMax,
+      })
+      .unwrap();
+    renderer
+      .ensureMaterial({
+        key: 'opaque',
+        shadingModel: 'standard',
+        doubleSided: true,
+        baseColor: [0.8, 0.75, 0.7, 1],
+        roughness: 0.6,
+        metallic: 0.05,
+      })
+      .unwrap();
+    expect(renderer.registerMeshClusterLod('rock', tables).ok).toBe(true);
+    const source = renderer.createSceneSource('cluster-depth').unwrap();
+    velocity.setActive(true);
+    velocity.setEmitDepthVelocity(true);
+    velocity.setEmitCoverage(false);
+    renderer.registerFeature(velocity.feature).unwrap();
+    const back = translationMat4(0, 0, 0);
+    const front = translationMat4(0, 0, 7);
+    front[0] = front[5] = front[10] = 4;
+    let ticket = 9000;
+    let historyVersion = 0;
+    type Mode = 'lookUp' | 'reactive' | 'animated' | 'invalid' | 'moving';
+    const sample = async (
+      wall: boolean,
+      key = 'a',
+      cap?: number,
+      enabled = true,
+      turn = 0,
+      move = false,
+      outside = false,
+      mode?: Mode,
+    ) => {
+      const lookUp = mode === 'lookUp';
+      const objects = (wall ? [back, outside ? translationMat4(300, 0, 7) : front] : [back]).map(
+        (worldMatrix, i) => ({
+          entityId: 100 + i,
+          meshKey: 'rock',
+          materialKey: 'opaque',
+          worldMatrix,
+        }),
+      );
+      const view = lookAtMat4([0, 0, 10], [turn, lookUp ? 10 : 0, 0]),
+        proj = perspectiveRevZMat4(Math.PI / 3, 1, 0.25, 400);
+      // Match the ECS host order. The source assigns render IDs during sync, before
+      // velocity draws are prepared, including on first admission and reinsertion.
+      source.syncIncremental({ upserts: objects, removedEntityIds: wall ? [] : [101] }).unwrap();
+      const ids = objects.map(({ entityId }) => source.getObjectId(entityId));
+      velocity.setDraws(
+        objects.map(({ worldMatrix }, i) => ({
+          objectId: ids[i],
+          meshId: renderer.getMeshRecord('rock')?.meshId,
+          vertexCount: vertices.length / 12,
+          vertexStrideBytes: 48,
+          indexBuf: undefined,
+          indexCount: tables.fallbackIndices.length,
+          isUint32: true,
+          currModel: worldMatrix,
+          prevModel: mode === 'moving' && i === 0 ? translationMat4(-0.3, 0, 0) : worldMatrix,
+          writeVelocity: move || (mode === 'moving' && i === 0),
+          motionValid: mode !== 'invalid' || i !== 0,
+          reactive: mode === 'reactive' && i === 0 ? 1 : 0,
+          hasPixelAnimation: mode === 'animated' && i === 0,
+        })),
+      );
+      const velocityId = velocity.getVelocityTextureId();
+      const velocityTicket = ++ticket;
+      renderer
+        .renderCompositeFrame({
+          width: 129,
+          height: 129,
+          mrtGBuffer: true,
+          lights: [],
+          camera: {
+            position: [0, 0, 10],
+            view,
+            proj,
+            viewProj: mulMat4(proj, view),
+            near: 0.25,
+            far: 400,
+            viewHistoryKey: key,
+            historyVersion,
+            clearColor: [0, 0, 0, 1],
+          },
+          clusterLod: {
+            enabled: true,
+            gpuTraversalMode: 'hierarchy-frustum',
+            twoPassOcclusion: enabled,
+            motionHistoryMode: 'rigid-transform',
+            maxVisibleClustersOverride: cap,
+          },
+          readbackTicketId: ++ticket,
+          extraReadbacks:
+            velocityId === undefined
+              ? undefined
+              : [{ textureId: velocityId, ticketId: velocityTicket, format: 'rg32uint' }],
+        })
+        .unwrap();
+      const pixels = (await renderer.readbackTicket(ticket)).unwrap().pixels;
+      const words =
+        velocityId === undefined
+          ? undefined
+          : (await renderer.readbackTicket(velocityTicket)).unwrap().pixels;
+      const velocityView = words && new DataView(words.buffer, words.byteOffset, words.byteLength);
+      const offset = (64 * 129 + 64) * 8;
+      const motion = velocityView?.getUint32(offset, true);
+      const velocityDepthWord = velocityView?.getUint32(offset + 4, true);
+      const counters = await renderer.readClusterLodGpuCounters();
+      if (!counters) throw new Error('Missing GPU counters');
+      const draws = renderer.getClusterLodMainDraws();
+      expect(ids).not.toContain(undefined);
+      expect(draws.map((d) => d.objectId).sort()).toEqual(
+        (lookUp ? ids.slice(1) : outside ? ids.slice(0, 1) : ids.slice()).sort(),
+      );
+      const passes = renderer.getExecutedPassNames().slice();
+      const main = counters.views.find((v) => !v.isShadow && v.view === 'main');
+      if (!main) throw new Error('Missing main view');
+      const slots = main.batches.flatMap((b) => b.instances ?? []);
+      expect(slots.map((s) => s.mainDraw?.objectId).sort()).toEqual(
+        draws.map((d) => d.objectId).sort(),
+      );
+      expect(passes).toContain('standard-gbuffer');
+      for (const slot of slots) {
+        const route = slot.mainDraw;
+        if (!route) throw new Error('Missing cluster draw attribution');
+        for (const encoded of [route.selectedPasses, route.fallbackPasses]) {
+          expect(encoded).toContain('forward');
+          expect(encoded).toContain('gbuffer');
+          expect(encoded.some((p) => p === 'depth' || p === 'velocity')).toBe(true);
+        }
+        expect(slot.selectedIndexCount * slot.selectedInstanceCount).toBeLessThanOrEqual(
+          route.outputCapacity,
+        );
+        if (slot.fallbackTriangles > 0)
+          expect(slot.fallbackIndexCount).toBe(route.fallbackRangeIndexCount);
+      }
+      expect(errors).toEqual([]);
+      return {
+        eligible: slots.filter((s) => s.mainDraw?.hzbEligible).length,
+        velocityDepthWord,
+        motion,
+        pixels,
+        ids,
+        backCutChanged: draws.find((d) => d.objectId === ids[0])?.cutChanged,
+        wallCutChanged: draws.find((d) => d.objectId === ids[1])?.cutChanged,
+        passes,
+        selected: counters.submittedIndices,
+        fallback: counters.fallbackIndices,
+      };
+    };
+    const cold = await sample(true);
+    const full = await sample(true, 'other');
+    expect(cold.ids).toEqual(full.ids);
+    expect(cold.selected).toBe(full.selected);
+    expect(equalBytes(cold.pixels, full.pixels)).toBe(true);
+    expect(full.passes).toContain('cluster-lod-hzb-history');
+    expect(full.passes).not.toContain('cluster-lod-hzb-retest');
+    const hidden = await sample(true, 'other');
+    expect(hidden.passes).toContain('cluster-lod-depth-recovery');
+    expect(hidden.selected).toBeLessThan(full.selected);
+    expect(hidden.eligible).toBe(2);
+    expect(full.eligible).toBe(0);
+    expect(equalBytes(hidden.pixels, full.pixels)).toBe(true);
+    const cleared = await sample(false, 'other');
+    expect(cleared.passes).toContain('cluster-lod-depth-recovery');
+    expect(source.getObjectId(101)).toBeUndefined();
+    const open = await sample(false, 'other');
+    expect(cleared.selected).toBeGreaterThan(0);
+    expect(cleared.selected).toBe(open.selected);
+    expect(equalBytes(cleared.pixels, open.pixels)).toBe(true);
+    const turned = await sample(false, 'other', undefined, true, 6);
+    expect(turned.passes).toContain('cluster-lod-depth-recovery');
+    const returned = await sample(false, 'other');
+    expect(equalBytes(returned.pixels, open.pixels)).toBe(true);
+    const moved = await sample(true, 'other', undefined, true, 0, true);
+    expect(moved.ids[0]).toBe(cold.ids[0]);
+    expect(moved.ids[1]).not.toBe(cold.ids[1]);
+    expect(moved.passes).not.toContain('cluster-lod-hzb-retest');
+    expect(moved.passes).not.toContain('cluster-lod-depth-recovery');
+    expect(moved.passes).not.toContain('cluster-lod-hzb-finalize');
+    expect(moved.passes).toContain('cluster-lod-hzb-history');
+    expect(moved.selected).toBe(full.selected);
+    expect(moved.eligible).toBe(0);
+    expect(equalBytes(moved.pixels, full.pixels)).toBe(true);
+    const stationary = await sample(true, 'other');
+    expect(stationary.passes).toContain('cluster-lod-depth-recovery');
+    expect(stationary.selected).toBe(hidden.selected);
+    expect(equalBytes(stationary.pixels, full.pixels)).toBe(true);
+    historyVersion++;
+    const cut = await sample(true, 'other');
+    expect(cut.passes).not.toContain('cluster-lod-hzb-retest');
+    expect(cut.selected).toBe(full.selected);
+    expect(equalBytes(cut.pixels, full.pixels)).toBe(true);
+    const reseeded = await sample(true, 'other');
+    expect(reseeded.selected).toBe(hidden.selected);
+    expect(equalBytes(reseeded.pixels, full.pixels)).toBe(true);
+    const outside = await sample(true, 'other', undefined, true, 0, true, true);
+    expect(outside.ids).toEqual(reseeded.ids);
+    expect(equalBytes(outside.pixels, open.pixels)).toBe(true);
+    const reentered = await sample(true, 'other', undefined, true, 0, true);
+    expect(reentered.ids).toEqual(outside.ids);
+    expect(reentered.wallCutChanged).toBe(true);
+    expect(equalBytes(reentered.pixels, full.pixels)).toBe(true);
+    const settled = await sample(true, 'other');
+    expect(settled.wallCutChanged).toBe(false);
+    expect(settled.selected).toBe(hidden.selected);
+    // Pitch up until the back row leaves the frustum. The front wall
+    // remains at the lower edge and predicts occlusion on the return.
+    const sampleMode = (wall: boolean, mode: Mode) =>
+      sample(wall, 'other', undefined, true, 0, false, false, mode);
+    const lookUp = () => sampleMode(true, 'lookUp');
+    await lookUp();
+    const hiddenAgain = await sample(true, 'other');
+    expect(hiddenAgain.backCutChanged).toBe(true);
+    expect(hiddenAgain.fallback).toBe(0);
+    expect(hiddenAgain.passes).toContain('cluster-lod-hzb-retest');
+    expect(hiddenAgain.selected).toBe(hidden.selected);
+    expect(equalBytes(hiddenAgain.pixels, full.pixels)).toBe(true);
+    await lookUp();
+    // Remove the wall during the same turn. The reentered row still writes
+    // invalid velocity, but current depth must restore every visible index.
+    const revealed = await sample(false, 'other');
+    expect(revealed.backCutChanged).toBe(true);
+    expect(revealed.fallback).toBe(0);
+    expect(revealed.selected).toBe(open.selected);
+    expect(equalBytes(revealed.pixels, open.pixels)).toBe(true);
+    expect(revealed.passes).toContain('cluster-lod-hzb-retest');
+    expect(revealed.velocityDepthWord).toBe(0xffffffff);
+    // Static depth resumes on the following frame without a velocity write.
+    const again = await sample(false, 'other');
+    expect(again.velocityDepthWord).toBe(0);
+    const overflow = await sample(false, 'other', 1);
+    expect(overflow.fallback).toBe(tables.fallbackIndices.length);
+    expect(overflow.selected).toBe(0);
+    expect(equalBytes(overflow.pixels, open.pixels)).toBe(true);
+    const recovered = await sample(false, 'other');
+    expect(recovered.fallback).toBe(0);
+    expect(recovered.selected).toBe(open.selected);
+    expect(equalBytes(recovered.pixels, open.pixels)).toBe(true);
+    for (const mode of ['moving', 'reactive', 'animated', 'invalid'] as const) {
+      const visible = await sampleMode(false, mode);
+      expect(visible.selected).toBe(open.selected);
+      expect(equalBytes(visible.pixels, open.pixels)).toBe(true);
+      if (mode === 'invalid') expect(visible.velocityDepthWord).toBe(0xffffffff);
+      else {
+        expect(visible.velocityDepthWord).toBeDefined();
+        expect(visible.velocityDepthWord).not.toBe(0xffffffff);
+        const flags = (visible.velocityDepthWord ?? 0) >>> 30;
+        expect(flags).toBe(mode === 'reactive' ? 2 : mode === 'animated' ? 1 : 0);
+        if (mode === 'moving') {
+          expect(visible.motion).toBeDefined();
+          expect(visible.motion).not.toBe(0);
+          expect(visible.motion).not.toBe(0x7fff7fff);
+        }
+      }
+      await lookUp();
+      const returned = await sampleMode(true, mode);
+      expect(returned.backCutChanged).toBe(true);
+      expect(returned.selected).toBe(full.selected);
+      expect(returned.fallback).toBe(0);
+      expect(equalBytes(returned.pixels, full.pixels)).toBe(true);
+      await sample(false, 'other');
+    }
+    const reference = await sample(false, 'other', undefined, false);
+    expect(reference.selected).toBe(open.selected);
+    expect(equalBytes(reference.pixels, open.pixels)).toBe(true);
+  } finally {
+    off();
+    velocity.dispose();
+    renderer.dispose();
+    kernel.dispose();
+  }
 });

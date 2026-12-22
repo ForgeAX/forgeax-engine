@@ -57,6 +57,8 @@ impl Default for super::CommandState {
             vertex_buffer_size_map: Default::default(),
             immediates: Vec::new(),
             pending_timer_queries: Vec::new(),
+            as_barrier_event: None,
+            as_barrier_value: 0,
         }
     }
 }
@@ -2276,10 +2278,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         );
                 }
                 crate::AccelerationStructureBuildMode::Update => unsafe {
+                    let src = &descriptor.source_acceleration_structure.unwrap().raw;
+                    let dst = &descriptor.destination_acceleration_structure.raw;
+                    let in_place = core::ptr::eq(Retained::as_ptr(src), Retained::as_ptr(dst));
                     command_encoder.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
-                        &descriptor.source_acceleration_structure.unwrap().raw,
+                        src,
                         &acceleration_structure_descriptor,
-                        Some(&descriptor.destination_acceleration_structure.raw),
+                        if in_place { None } else { Some(dst) },
                         Some(&descriptor.scratch_buffer.raw),
                         descriptor.scratch_buffer_offset as usize,
                     );
@@ -2290,8 +2295,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn place_acceleration_structure_barrier(
         &mut self,
-        _barriers: crate::AccelerationStructureBarrier,
+        barriers: crate::AccelerationStructureBarrier,
     ) {
+        if !barriers
+            .usage
+            .from
+            .contains(crate::AccelerationStructureUses::BUILD_OUTPUT)
+        {
+            return;
+        }
+        self.leave_blit();
+        self.leave_acceleration_structure_builder();
+        let Some(raw) = self.raw_cmd_buf.as_ref() else {
+            return;
+        };
+        let event = self
+            .state
+            .as_barrier_event
+            .get_or_insert_with(|| self.shared.device.newEvent().unwrap());
+        self.state.as_barrier_value = self.state.as_barrier_value.wrapping_add(1);
+        let value = self.state.as_barrier_value;
+        raw.encodeSignalEvent_value(event, value);
+        raw.encodeWaitForEvent_value(event, value);
     }
 
     unsafe fn read_acceleration_structure_compact_size(

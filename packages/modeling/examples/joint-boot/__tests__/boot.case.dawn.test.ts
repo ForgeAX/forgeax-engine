@@ -1,16 +1,8 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  EDGE_SHARP,
-  EditMesh,
-  encodeSnapshot,
-  type FaceSelector,
-  type Model,
-  model,
-  type OpReport,
-  sel,
-} from '@forgeax/engine-modeling';
+import { EDGE_SHARP, EditMesh, encodeSnapshot } from '@forgeax/engine-modeling/recipes';
+import { type FaceSelector, type Model, model, type OpReport, sel } from '@forgeax/engine-modeling';
 import { createModelingTools } from '@forgeax/engine-modeling/tools';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';
@@ -117,10 +109,10 @@ function ribbons(m: Model, width: number, keep: (mesh: EditMesh, e: number) => b
 function overlaid(snapshot: Uint8Array, overlay: Uint8Array | undefined, slot: string, faces: readonly [FaceSelector, string][] = []): MeshAsset {
   const view = model();
   view.append(snapshot);
-  for (const [selector, name] of faces) if (view.count(selector) > 0) view.assign(selector, name);
+  for (const [selector, name] of faces) if (view.count(selector) > 0) view.attributes(selector, { material: name });
   if (overlay !== undefined) {
     view.append(overlay, { tag: 'overlay' });
-    view.assign(sel.tag('overlay'), slot);
+    view.attributes(sel.tag('overlay'), { material: slot });
   }
   view.uv.project({ mode: 'box', scale: 0.5 });
   const out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 40 } });
@@ -138,7 +130,7 @@ function sessionOf(snapshot: Uint8Array): Model {
 function section(m: Model): Model {
   const cut = model();
   cut.append(m.snapshot());
-  cut.planeCut({ point: [KNEE[0], KNEE[1], KNEE[2]], normal: [-DIRECTION[0], 0, -DIRECTION[2]], keep: 'positive', fillHoles: true, material: 'section' });
+  cut.cutPlane({ point: [KNEE[0], KNEE[1], KNEE[2]], normal: [-DIRECTION[0], 0, -DIRECTION[2]], keep: 'positive', fillHoles: true, material: 'section' });
   return cut;
 }
 
@@ -244,7 +236,7 @@ describe('C-108 case evidence on the real renderer (Dawn)', () => {
       const sharpOverlay = ribbons(boot, 0.0025, (mesh, e) => ((mesh.eFlags[e] as number) & EDGE_SHARP) !== 0);
       const sourceTags = (() => {
         const view = sessionOf(union.snapshot);
-        for (const tag of SOURCE_TAGS) if (view.count(sel.tag(tag)) > 0) view.assign(sel.tag(tag), `tag:${tag}`);
+        for (const tag of SOURCE_TAGS) if (view.count(sel.tag(tag)) > 0) view.attributes(sel.tag(tag), { material: `tag:${tag}` });
         view.uv.project({ mode: 'box', scale: 0.5 });
         const out = view.toMesh({ normals: { mode: 'weighted' } });
         if (!out.ok) throw out.error;

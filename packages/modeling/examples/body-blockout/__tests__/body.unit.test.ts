@@ -1,4 +1,5 @@
-import { meshVolume, resolveCurveSpec, sel } from '@forgeax/engine-modeling';
+import { meshVolume, resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
+import { sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
 import { CAR } from '../../mech-gt/proportions.ts';
 import { BOARD, buildBody, FIT_TOLERANCE, WHEELS } from '../body.ts';
@@ -29,11 +30,8 @@ describe('C-105 body blockout from three views', () => {
       expect(contour.value.points.length).toBeLessThan(item.curve.points.length / 2);
     }
     const body = sel.material('paint').or(sel.material('glass')).or(sel.material('trim'));
-    const points = body
-      .evaluate(m.editMesh)
-      .flatMap((f) => m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v)));
-    const extent = (k: number) =>
-      Math.max(...points.map((p) => p[k] as number)) - Math.min(...points.map((p) => p[k] as number));
+    const { min, max } = m.bounds(body).unwrap();
+    const extent = (k: 0 | 1 | 2) => max[k] - min[k];
     const slack = FIT_TOLERANCE + 2 * 0.0005;
     expect(Math.abs(extent(2) - CAR.length.value)).toBeLessThanOrEqual(slack);
     expect(Math.abs(extent(0) - CAR.width.value)).toBeLessThanOrEqual(slack);

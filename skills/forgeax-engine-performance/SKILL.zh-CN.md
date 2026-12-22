@@ -4,6 +4,8 @@
 
 供人阅读的简体中文版本；工具固定入口为 SKILL.md。
 
+优化生成的程序时，按[着色器优化](../forgeax-engine-shader-optimization/SKILL.zh-CN.md)追查 Uniform 写入、按稳定输入生成代码，并核验实际绘制。
+
 先定位成本最高的 owner，按实际变化频率移除冗余工作，再验证用户要求的工作负载。遵守[交付与渲染门禁](../../AGENTS.zh-CN.md)。压缩后的发布大小、解码成本、各 owner 的传输副本分开报告。原生 LOD carrier 在独立 Renderer 之间共享原始 plain/zstd 的单个 owned URL，dispose 后 revoke；各 consumer 保留精确 shader roster 和真实解码。保留 GPU completion 失败样本；allocation 下降不能证明恢复成功。
 
 CI CPU ratio 通过 pnpm ci:focus --kind performance --select ecs-ratios 或 render-ratios 复现，保留完整 single-worker、无 instrumentation 的 project 及 CPU admission 诊断。ratio 断言通过与总 sampling 超时是不同问题。daily 仅延后无断言诊断数据流，受门禁约束的 paired sample、workload、threshold、case bound 均不变。visibility 保两条各101 sample、10k entity 数据流；flat 诊断留在 full profile。比较相同 profile，保留失败。可复用行动规则归此入口，配合包契约与 `scripts/` 本地分析工具使用；raw capture 与带日期测量留源码检出目录之外。经验更新直接维护本入口规则。
@@ -93,7 +95,7 @@ movement route 需全 character footprint 避障，含 transport 反馈延迟/tu
 
 asset admission 先失败保留 named startup stage/failed scene，collector 内不重试 generation/延 deadline。健康 fresh owner+同 payload 验证后重启完整 cohort，不混之前成功 window 和后来 count/census。未复现 registration stall 仍 unproven。V8 inferred class 名可能 iterator 非 function Object() { [native code] }，查 generated 位置。live Query 已保留则不加 cache；完整同步内部 walk 若 row 不 escape 可借 Query.forEach cursor，保留 public 独立 iterator/nested isolation/failure close。
 
-1. 全 build 成功终态后冻结 source/build/native payload、scene/backend/Workers/quality/actions，保原失败；content/profile/ABI 变要新 baseline，渲染不明走[RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md)。
+1. 全 build 成功终态后冻结 source/build/native payload、scene/backend/Workers/quality/actions，保原失败；content/profile/ABI 变要新 baseline，渲染不明走[RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md)。
 2. 编辑前归因真实昂贵 population，分普通 completion 吞吐/侵入 profile/private control；指出可移工作和反证。
 3. 先列有界已归因机会，选中全部实现后联合 build/regression/game capture，不每点广测。量完整 replacement 的 key/validation/allocation/retained/publication/upload/retire。
 4. semantic control 后比预选 matched window；implementation/helper/wholeWorker/未完成 target 分报，已验证 owner 变化合批后再广跑。
@@ -170,7 +172,7 @@ pass 归因用真实 Render Worker/local Renderer 既有[GPU timing](../../packa
 
 presented rate 低于 target、CPU 在预算内且 GPU timestamp union≥budget 才 GPU-bound。先以单代表 captured frame 做 benchmark；tape 固定 command/resource/graph，排 CPU/vsync/pacing/publication-credit 噪声。
 
-1. 冻结 scene 稳态、跳 warmup，recorder host（dev start --rhi-capture true→rhi capture），保留 build identity/tape 源外，见[RHI capture](../forgeax-engine-rhi-debug/SKILL.zh-CN.md#game-cli-entry)。
+1. 冻结 scene 稳态、跳 warmup，recorder host（dev start --rhi-capture true→rhi capture），保留 build identity/tape 源外，见[RHI capture](../../packages/rhi-debug/features/rhi-frame-debug.md)。
 2. rhi timing T.rhitape 报 union p50/95%interval/drift/top/preflight，--json 全 pass。首行 INVALID（前后 GPU 忙/quantized timestamp）丢。summary --passes --json 将 target/draw/pipeline 映 owner。
 3. 改前估候选：--skip '<regex>'/--skip-passes/--skip-works 加 ABBA 变体，paired delta/significant 估删除收益；--isolate 读独立 cost、sum 仅上界。先最大可去成本，小 delta 加--ci-ms0.05。
 4. 同 scene state 新 build 重 capture，timing after --compare before，交错两 tape、paired union verdict/per-pass；rhi read/同 tick 截图验图。
@@ -424,9 +426,9 @@ report 默认当前目录 packages/rhi-debug/dist/index.mjs，另安装--rhi-mod
 | key/fanout/rollback/VFX/publication | [移除 CPU 准备和集合工作](#remove-cpu-preparation-and-collection-work) |
 | heap/scratch/ECS/output/反例 | [数值分配所有权](#数值分配所有权)、[ECS memory](../../packages/ecs/README.md#numeric-memory-services) |
 | static/uniformderived/coldresource | [编译期 shader 特化](#编译期-shader-特化)、[Render 契约](../../packages/render/README.md) |
-| coverage/filter/shadow | [Render 契约](../../packages/render/README.md)、[RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
-| native/contact/replay | [Physics 技能](../forgeax-engine-physics/SKILL.zh-CN.md)、[保持调度、物理和延迟工作](#保持调度物理和延迟工作) |
-| GPU 捕获与 pass 计时 | [从捕获优化 GPU 帧](#optimize-gpu-frames-from-a-capture)、[RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
+| coverage/filter/shadow | [Render 契约](../../packages/render/README.md)、[RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
+| native/contact/replay | [Physics 技能](../../packages/physics/features/physics-rapier.md)、[保持调度、物理和延迟工作](#保持调度物理和延迟工作) |
+| GPU 捕获与 pass 计时 | [从捕获优化 GPU 帧](#optimize-gpu-frames-from-a-capture)、[RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
 | adapter/工具 | 下方本地脚本表（`node <skill>/scripts/<tool> --help`） |
 
 analysis/render 用 Nodebuilt-in 读 local，原名恢复用 caller 固定 TSparser。capture adapter 在 publicprojectplay，需 browser/GPU 准入，tooloutput 不资格认定 deliverygate。

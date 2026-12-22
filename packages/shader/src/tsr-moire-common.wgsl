@@ -10,6 +10,11 @@ const TSR_MOIRE_ENCODING_ERROR: f32 = 1.0 / 127.0;
 const TSR_MOIRE_MIN_BLEND: f32 = 0.05;
 const TSR_MOIRE_MAX_COUNT: f32 = 20.0;
 const TSR_MOIRE_LUMA_ENCODING_ERROR: f32 = 0.5 / 255.0;
+const TSR_MOIRE_VALID_GEOMETRY_GRADIENT_THRESHOLD: f32 = 0.00007;
+
+fn tsrFastClamp1(x: f32, lo: f32, hi: f32) -> f32 {
+  return min(max(x, lo), hi);
+}
 
 fn tsrMoireGradient(encoded: f32) -> f32 { return encoded * (255.0 / 127.0) - 1.0; }
 
@@ -47,11 +52,19 @@ fn tsrMoireClamp(inputLumaTex: texture_2d<f32>, historyTex: texture_2d<f32>,
   let own = tsrMoireSquared(inputLumaTex, pixel);
   let inputC2 = min(max(own, inputBound.x), inputBound.y);
   let historyC2 = min(max(tsrMoireSquared(historyTex, pixel), historyBound.x), historyBound.y);
-  let sceneGcs = tsrLinearToGcs(
-    tsrLoadIn(opaqueTex, pixel).rgb * tsrSceneToExposed(params.flicker.z, params.preExposure.x),
+  let rawSceneTap = tsrLoadIn(opaqueTex, pixel);
+  let hasSepTrans = (params.resurrection.w & 1u) != 0u;
+  let sceneGcs = select(
+    tsrLinearToGcs(rawSceneTap.rgb * tsrSceneToExposed(params.flicker.z, params.preExposure.x)),
+    rawSceneTap.rgb,
+    hasSepTrans,
   );
-  let sceneLuma = dot(sceneGcs * sceneGcs, vec3<f32>(1.0 / 3.0));
-  let modification = max(abs(own - sceneLuma) - TSR_MOIRE_LUMA_ENCODING_ERROR, 0.0);
+  let sceneSmcs = sceneGcs * sceneGcs;
+  let sceneLuma = dot(sceneSmcs, vec3<f32>(1.0 / 3.0));
+  var modification = max(abs(own - sceneLuma) - TSR_MOIRE_LUMA_ENCODING_ERROR, 0.0);
+  if (hasSepTrans) {
+    modification = max(modification, clamp(1.0 - rawSceneTap.a, 0.0, 1.0));
+  }
   return vec4<f32>(inputC2, historyC2, modification, own);
 }
 
@@ -200,51 +213,22 @@ fn tsrMoireHistory(updateTex: texture_2d<f32>, fieldTex: texture_2d<f32>,
   let quantized = floor(count * (255.0 / TSR_MOIRE_MAX_COUNT)) * (TSR_MOIRE_MAX_COUNT / 255.0);
   let inverseCount = select(0.0, 1.0 / count, count > 0.0);
   variation = variation * quantized * inverseCount;
-  let fadeIn = saturate(count * params.flicker.x - 0.5);
+  let thinGradRegion = own.w < -0.5;
+  let finalHistSqrt = select(own.w, -own.w - 1.0, thinGradRegion);
+  let oneMinusFlicker = clamp(1.0 - params.flicker.x, 0.0, 1.0);
+  let thinInvThresh = 1.0 - oneMinusFlicker * oneMinusFlicker * oneMinusFlicker;
+  let invThresh = select(params.flicker.x, thinInvThresh, thinGradRegion);
+  let fadeIn = saturate(count * invThresh - 0.5);
   let error = (abs(variation * inverseCount) + count * TSR_MOIRE_ENCODING_ERROR) * fadeIn;
   let modification = tsrLoadIn(fieldTex, pixel).z;
-  let thinWeight = tsrDetectThinRidge(fieldTex, tsrLoadIn(guideTex, pixel).a, tsrLoadIn(edgeTex, pixel).b > 0.5, isStatic, pixel);
+  let flags = tsrDecodeFeatureFlags(params.resurrection.z);
+  let edgeTap = tsrLoadIn(edgeTex, pixel);
+  let decThin = tsrDecodeThinGeometryNorm(edgeTap.r);
   var moireOut = vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0);
-  moireOut.g = thinWeight;
+  if (flags.thinGeometry) {
+    moireOut = vec4<f32>(moireOut.x, decThin.weight, select(0.0, 1.0, decThin.isClusterHole), edgeTap.g);
+  }
   return TsrMoireHistoryResult(
-    vec4<f32>(own.w, gradient * (127.0 / 255.0) + 127.0 / 255.0, variation, quantized / TSR_MOIRE_MAX_COUNT),
+    vec4<f32>(finalHistSqrt, gradient * (127.0 / 255.0) + 127.0 / 255.0, variation, quantized / TSR_MOIRE_MAX_COUNT),
     moireOut);
-}
-
-fn tsrRidgeAxisScore(center: f32, sideA: f32, sideB: f32, tanA: f32, tanB: f32) -> f32 {
-  let dA = center - sideA;
-  let dB = center - sideB;
-  if (dA * dB <= 0.0) {
-    return 0.0;
-  }
-  let strength = min(abs(dA), abs(dB));
-  let tangentDiff = min(abs(center - tanA), abs(center - tanB));
-  return select(0.0, strength, tangentDiff < strength * 0.65);
-}
-
-fn tsrThinSignal(fieldTex: texture_2d<f32>, p: vec2<i32>, histWeight: f32) -> f32 {
-  let f = tsrLoadIn(fieldTex, p);
-  return max(f.w, f.y * histWeight);
-}
-
-fn tsrDetectThinRidge(fieldTex: texture_2d<f32>, guideAlpha: f32, depthEdge: bool, isStatic: f32, pixel: vec2<i32>) -> f32 {
-  if ((params.resurrection.z & 4u) == 0u || guideAlpha < 0.5) {
-    return 0.0;
-  }
-  let hw = saturate(isStatic * 2.0 - 1.0);
-  let c = tsrThinSignal(fieldTex, pixel, hw);
-  let w = tsrThinSignal(fieldTex, pixel + vec2<i32>(-1, 0), hw);
-  let e = tsrThinSignal(fieldTex, pixel + vec2<i32>(1, 0), hw);
-  let n = tsrThinSignal(fieldTex, pixel + vec2<i32>(0, -1), hw);
-  let s = tsrThinSignal(fieldTex, pixel + vec2<i32>(0, 1), hw);
-  let nw = tsrThinSignal(fieldTex, pixel + vec2<i32>(-1, -1), hw);
-  let ne = tsrThinSignal(fieldTex, pixel + vec2<i32>(1, -1), hw);
-  let sw = tsrThinSignal(fieldTex, pixel + vec2<i32>(-1, 1), hw);
-  let se = tsrThinSignal(fieldTex, pixel + vec2<i32>(1, 1), hw);
-  let sH = tsrRidgeAxisScore(c, n, s, w, e);
-  let sV = tsrRidgeAxisScore(c, w, e, n, s);
-  let sD1 = tsrRidgeAxisScore(c, nw, se, ne, sw);
-  let sD2 = tsrRidgeAxisScore(c, ne, sw, nw, se);
-  let peak = max(max(sH, sV), max(sD1, sD2));
-  return saturate((peak - 0.03) * 6.0) * select(0.65, 1.0, depthEdge);
 }

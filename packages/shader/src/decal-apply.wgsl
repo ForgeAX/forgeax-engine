@@ -73,7 +73,7 @@ fn fs_default_gbuffer(@builtin(position) pixel : vec4<f32>) -> DefaultDecalSurfa
       output.normal = (a & 0xc0000000u) | (encoded & 0x3fffffffu);
     }
     if (roughness.a > 0.0) {
-      let encoded = u32(round(clamp(composed.w, 0.0, 1.0) * 255.0));
+      let encoded = u32(round(saturate(composed.w) * 255.0));
       output.material = (b & 0xff00ffffu) | (encoded << 16u);
     }
   }

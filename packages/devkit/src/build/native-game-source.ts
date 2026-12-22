@@ -219,7 +219,20 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     features: [gameVfx.feature, ...gameFeatures.features],
     ${options.water === true ? 'water: kernelWater,' : ''}
     ${wechatProfiler}
-    ui: ${player ? "{ kind: 'rgba', paint: time => ui.paint(time) }" : "{ kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) }"},
+    ui: ${
+      player
+        ? `useNativeUi && isTouchDevice && (initialStats.backendName === 'Vulkan' || initialStats.backendName === 'Metal') && ui.paintBackend() === 'vello_gpu'
+      ? { kind: 'native', paint(time, target, id, revision, reset) {
+          if (reset) {
+            ui.setCompositorEnabled(false);
+            ui.setCompositorEnabled(true);
+          }
+          if (!ui.paintIntoKernel(time, target, id, revision)) return null;
+          return ui.isCompositorActive() ? 'compositor' : 'texture';
+        } }
+      : { kind: 'rgba', paint: time => ui.paint(time) }`
+        : "{ kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) }"
+    },
     bundler: {
       ...forgeaxBundlerAdapter({ shaderManifestUrl: ${packageUrl} + 'shaders/manifest.json' }),
       readShaderManifest: ${readShaderManifest},

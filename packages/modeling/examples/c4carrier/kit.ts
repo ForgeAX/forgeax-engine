@@ -1,3 +1,4 @@
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { type Model, type OpReport, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
 
 /** Throws the first failure of an operation with its structured detail. */
@@ -99,30 +100,30 @@ export function stadiumSection(half: number, radius: number, y: number, z: numbe
 /** Prism of a (z, y) side profile spanning x0..x1 (an extrudePolygon turned about Y, as the house window wedge). */
 export function extrudeZY(m: Model, points: readonly Point2[], x0: number, x1: number, label: string): OpReport {
   const r = check(m.extrudePolygon({ points: [...points], depth: x1 - x0, label }), label);
-  check(m.rotate(sel.all(), 'y', -90));
-  check(m.translate(sel.all(), [x1, 0, 0]));
+  check(m.transform(sel.all(), rotateMatrix('y', -90)));
+  check(m.transform(sel.all(), [1, 0, 0, x1, 0, 1, 0, 0, 0, 0, 1, 0]));
   return r;
 }
 
 /** Prism of an (x, y) front profile spanning z0..z1. */
 export function extrudeXY(m: Model, points: readonly Point2[], z0: number, z1: number, label: string): OpReport {
   const r = check(m.extrudePolygon({ points: [...points], depth: z1 - z0, label }), label);
-  check(m.translate(sel.all(), [0, 0, z0]));
+  check(m.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, z0]));
   return r;
 }
 
 /** Prism of an (x, z) plan polygon spanning y0..y1. */
 export function extrudeXZ(m: Model, points: readonly Point2[], y0: number, y1: number, label: string): OpReport {
   const r = check(m.extrudePolygon({ points: [...points], depth: y1 - y0, label }), label);
-  check(m.rotate(sel.all(), 'x', 90));
-  check(m.translate(sel.all(), [0, y1, 0]));
+  check(m.transform(sel.all(), rotateMatrix('x', 90)));
+  check(m.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, y1, 0, 0, 1, 0]));
   return r;
 }
 
 /** Cylinder along an axis (`'x' | 'y' | 'z'`) centred at `center`. */
 export function bar(m: Model, axis: 'x' | 'y' | 'z', center: Tuple3, length: number, radius: number, segments = 12, label?: string): OpReport {
   const r = check(m.cylinder({ radiusTop: radius, radiusBottom: radius, height: length, radialSegments: segments, center, ...(label === undefined ? {} : { label }) }), label ?? 'bar');
-  if (axis === 'x') check(m.rotate(sel.all(), 'z', 90, center));
-  if (axis === 'z') check(m.rotate(sel.all(), 'x', 90, center));
+  if (axis === 'x') check(m.transform(sel.all(), rotateMatrix('z', 90, center), { pivot: center }));
+  if (axis === 'z') check(m.transform(sel.all(), rotateMatrix('x', 90, center), { pivot: center }));
   return r;
 }

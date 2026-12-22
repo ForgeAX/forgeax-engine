@@ -6,7 +6,7 @@ import type { BoundaryChain } from '../model-validation';
 import { type NurbsSurface, nurbs } from '../nurbs';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
-import type { DtsRow } from '../shut-lines';
+import { type DesignedSeamPair, measureShutLines } from '../shut-lines';
 
 /** A planar patch o + s U + t V (s, t in [0, 1]), its normal U x V. */
 function patch(o: Tuple3, u: Tuple3, v: Tuple3): NurbsSurface {
@@ -110,7 +110,7 @@ describe('validate({ watertight })', () => {
         center: [sign * (0.05 + gap / 2), 0, 0],
         tag: `part:${name}`,
       });
-      m.tag(sel.tag(`part:${name}`), `skin:${name}`);
+      m.attributes(sel.tag(`part:${name}`), { tag: `skin:${name}` });
       if (shelled) {
         const op = m.shell(sel.tag(`part:${name}`), { thickness: 0.003, label: `wall-${name}` });
         expect(op.status).toBe('ok');
@@ -124,7 +124,7 @@ describe('validate({ watertight })', () => {
     .toEdges('contained')
     .and(sel.edges.parallel('y'));
   const open = sel.edges.parallel('x').or(far);
-  const table: DtsRow[] = [{ id: 'D01', parts: ['skin:a', 'skin:b'] }];
+  const table: DesignedSeamPair[] = [{ id: 'D01', parts: ['skin:a', 'skin:b'] }];
 
   it.each([
     [0.0035, false],
@@ -143,9 +143,6 @@ describe('validate({ watertight })', () => {
     expect(shut.map((c) => c.part).sort()).toEqual(['part:a', 'part:b']);
     for (const c of shut) expect(Math.abs((c.gap as number) - gap)).toBeLessThan(gap * 0.1);
     expect(undesigned(chains)).toEqual([]);
-
-    const viaShutLines = m.validate({ watertight: { open }, shutLines: { table } });
-    expect(viaShutLines.watertight?.chains).toEqual(declared.watertight?.chains);
 
     const bare = m.validate({ watertight: { open } });
     expect(bare.pass).toBe(false);
@@ -180,20 +177,20 @@ describe('validate({ watertight })', () => {
     expect(declared.issues.find((i) => i.detail.check === 'cross-part')?.severity).toBe('info');
   });
 
-  it('checks a designed separation as a DTS clearance row, not an exemption', () => {
+  it('measures the same separation at two explicit watertightness limits', () => {
     const m = panels(0.03, false);
-    const row = (min: number): DtsRow[] => [
+    const row = (min: number): DesignedSeamPair[] => [
       { id: 'C1', parts: ['skin:a', 'skin:b'], clearance: { min } },
     ];
     const clear = m.validate({ watertight: { open, table: row(0.02) } });
     expect(clear.pass).toBe(true);
     expect(clear.watertight?.crossPart.map((x) => x.designed)).toEqual(['clearance']);
     expect(undesigned(clear.watertight?.chains ?? [])).toEqual([]);
-    const gauge = m.shutLines({ table: row(0.02) });
-    expect(gauge.ok && gauge.value.rows[0]?.status).toBe('pass');
+    const gauge = measureShutLines(m, { table: row(0.02) });
+    expect(gauge.ok && gauge.value.rows[0]?.measured).toBe(true);
     expect(gauge.ok && gauge.value.rows[0]?.clearance?.distance).toBeCloseTo(0.03, 6);
 
-    const tight = m.validate({ watertight: { open }, shutLines: { table: row(0.04) } });
+    const tight = m.validate({ watertight: { open, table: row(0.04) } });
     expect(tight.pass).toBe(false);
     const cross = tight.issues.find((i) => i.detail.check === 'cross-part');
     expect([cross?.severity, cross?.detail.designed, cross?.detail.min]).toEqual([
@@ -201,13 +198,15 @@ describe('validate({ watertight })', () => {
       'clearance',
       0.04,
     ]);
-    const failed = tight.issues.find((i) => i.code === 'shut-line');
-    expect(failed?.detail.failures).toEqual(['clearance']);
+    const remeasured = measureShutLines(m, { table: row(0.04) });
+    expect(remeasured.ok && remeasured.value.rows[0]?.clearance?.distance).toBeCloseTo(0.03, 6);
 
     const bare = m.validate({ watertight: { open } });
     expect(bare.watertight?.crossPart.map((x) => x.designed)).toEqual([undefined]);
     expect(bare.pass).toBe(false);
-    const bad = m.shutLines({ table: [{ ...row(0.02)[0], limits: { flush: 0.0001 } } as DtsRow] });
+    const bad = measureShutLines(m, {
+      table: row(0),
+    });
     expect(bad.ok).toBe(false);
   });
 
@@ -249,8 +248,8 @@ describe('validate({ watertight })', () => {
       center: [0.05175, 0, 0],
       tag: 'part:b',
     });
-    m.tag(sel.tag('part:a'), 'skin:a');
-    m.tag(sel.tag('part:b'), 'skin:b');
+    m.attributes(sel.tag('part:a'), { tag: 'skin:a' });
+    m.attributes(sel.tag('part:b'), { tag: 'skin:b' });
     const report = m.validate({ watertight: { open, table } });
     expect(report.pass).toBe(false);
     const rest = undesigned(report.watertight?.chains ?? []);
@@ -373,13 +372,13 @@ describe('validate({ watertight: { reference } })', () => {
         center: [sign * (0.05 + gap / 4), 0, lift],
         tag: `part:${name}`,
       });
-      m.tag(sel.tag(`part:${name}`), `skin:${name}`);
+      m.attributes(sel.tag(`part:${name}`), { tag: `skin:${name}` });
     }
     if (drop !== undefined)
       expect(m.delete(sel.inBox(drop, [drop[0] + 0.04, drop[1] + 0.02, 1])).status).toBe('ok');
     return m;
   }
-  const table: DtsRow[] = [{ id: 'D01', parts: ['skin:a', 'skin:b'] }];
+  const table: DesignedSeamPair[] = [{ id: 'D01', parts: ['skin:a', 'skin:b'] }];
   // The outer rim of the two panels only: never the shut line or a hole cut inside them.
   const outer = sel.edges
     .parallel('y')
@@ -435,6 +434,37 @@ describe('validate({ watertight: { reference } })', () => {
     expect(report.watertight?.coverage?.uncovered).toBeGreaterThan(0.0002);
   });
 
+  it('locates two disconnected holes separately on their respective panels', () => {
+    const m = split(0.0035);
+    try {
+      const left = sel.inBox([-0.07, -0.01, -1], [-0.03, 0.01, 1]);
+      const right = sel.inBox([0.03, -0.01, -1], [0.07, 0.01, 1]);
+      // The cut removes whole cells. Use their extents, not the centers of the selection boxes.
+      const cuts = [left, right].map((faces) => m.bounds(faces).unwrap());
+      expect(m.delete(left.or(right)).status).toBe('ok');
+      const report = m.validate({
+        watertight: { open: outer, table, reference: { surface: reference, tolerance: TOL } },
+      });
+      const holes = errors(report).map(
+        (issue) => issue.detail as { at: Tuple3; part: string; area: number },
+      );
+      holes.sort((a, b) => a.at[0] - b.at[0]);
+      expect(holes.map((h) => h.part)).toEqual(['part:a', 'part:b']);
+      cuts.forEach(({ min, max }, i) => {
+        const hole = holes[i];
+        expect(hole?.at[0]).toBeCloseTo((min[0] + max[0]) / 2, 2);
+        expect(hole?.area).toBeGreaterThan(0.0002);
+        expect(hole?.area).toBeLessThan(0.0005);
+      });
+      expect(holes.reduce((area, h) => area + h.area, 0)).toBeCloseTo(
+        report.watertight?.coverage?.uncovered ?? -1,
+        9,
+      );
+    } finally {
+      m.dispose();
+    }
+  });
+
   it('(a) reports a panel deleted from a complete skin as one region of its area', () => {
     const m = split(0.0035);
     expect(m.delete(sel.tag('part:b')).status).toBe('ok');
@@ -449,7 +479,7 @@ describe('validate({ watertight: { reference } })', () => {
   });
 
   it('(b) excuses a DTS gap within its widest gap + edge round, not twice that', () => {
-    const widened: DtsRow[] = [
+    const widened: DesignedSeamPair[] = [
       { id: 'D02', parts: ['skin:a', 'skin:b'], limits: { gap: [0.002, 0.007] } },
     ];
     const declared = split(0.006).validate({

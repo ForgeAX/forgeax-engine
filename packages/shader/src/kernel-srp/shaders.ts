@@ -1,3 +1,4 @@
+export { linkForwardPass, type SceneShaderSource } from '../kernel/forward-pass-variant.js';
 // Authoritative KernelStandardPipeline WGSL re-exports from @forgeax/engine-shader.
 export {
   applyCustomGroup1Wgsl,
@@ -6,8 +7,10 @@ export {
   buildKernel4BglCustomGBufferWgsl,
   buildKernel4BglCustomShadowCasterWgsl,
   buildKernel4BglCustomShadowWgsl,
+  buildKernel4BglCustomSurfaceProgram,
   buildKernel4BglCustomSurfaceWgsl,
   buildKernel4BglPbrOitWgsl,
+  buildKernel4BglPbrProgram,
   buildKernel4BglPbrWgsl,
   buildKernelDeferredLightingWgsl,
   buildKernelUniformPbrOitWgsl,
@@ -36,6 +39,7 @@ export {
   type KernelUniformPbrOitOptions,
   type KernelUniformPbrOptions,
   UNIFORM_PBR_FLAG_INLINE_SSR,
+  UNIFORM_PBR_FLAG_NO_LOCAL,
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
   UNIFORM_PBR_FLAGS_ALL,

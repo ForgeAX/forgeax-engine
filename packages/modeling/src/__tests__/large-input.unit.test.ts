@@ -18,7 +18,7 @@ describe('large inputs never ride on call arguments', () => {
     m.plane({ width: 1, height: 1, widthSegments: 450, heightSegments: 450 });
     const bytes = m.snapshot();
     const attempt = m.try((inner) => {
-      inner.tag(sel.all(), 'x');
+      inner.attributes(sel.all(), { tag: 'x' });
     });
     expect(attempt.ok).toBe(true);
     expect(m.snapshot().byteLength).toBeGreaterThanOrEqual(bytes.byteLength);

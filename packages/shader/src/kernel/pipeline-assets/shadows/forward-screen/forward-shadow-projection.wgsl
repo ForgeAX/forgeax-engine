@@ -201,7 +201,7 @@ fn evaluate_directional_effects(in: VsOut) -> vec4<f32> {
   if (u_proj.effects.x > 0.5 && u_view.light_meta.y != 0u) {
     let cam_dist = length(u_view.camera_pos_exposure.xyz - world_pos);
     let raw_vis = eval_shadow(world_pos, geom_n, cam_dist, in.pos.xy);
-    shadow = mix(1.0, raw_vis, clamp(u_proj.cs_proj_meta.w, 0.0, 1.0));
+    shadow = mix(1.0, raw_vis, saturate(u_proj.cs_proj_meta.w));
   }
   if (u_proj.effects.y > 0.5 && shadow > 0.0) {
     shadow = shadow * proj_contact_shadow(px, idims, dims, depth, world_pos, geom_n);
@@ -324,7 +324,7 @@ fn eval_point_shadow_single(
     ndc_xy = vec2<f32>(select(d.x, -d.x, d.z >= 0.0), d.y) / z_eye;
   }
   let in_range = z_eye > near_z && z_eye < far_z;
-  let tile_uv = clamp(vec2<f32>(ndc_xy.x * 0.5 + 0.5, 0.5 - ndc_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let tile_uv = saturate(vec2<f32>(ndc_xy.x * 0.5 + 0.5, 0.5 - ndc_xy.y * 0.5));
   let slot = base_slot + face;
   let cols_u = max(u32(u_view.shadow_atlas_meta.z + 0.5), 1u);
   let cols = f32(cols_u);
@@ -339,7 +339,7 @@ fn eval_point_shadow_single(
   let atlas_uv = clamp(rect_xy + tile_uv * rect_zw, min_uv, max_uv);
   let safe_z = max(z_eye, near_z);
   let ndc_z = (far_z * (safe_z - near_z)) / max(safe_z * (far_z - near_z), 1e-5);
-  let cmp_depth = select(ndc_z - depth_bias, clamp(ndc_z - 0.0005, 0.0, 1.0), ecs_bias_mode);
+  let cmp_depth = select(ndc_z - depth_bias, saturate(ndc_z - 0.0005), ecs_bias_mode);
   return select(1.0, textureSampleCompareLevel(t_shadow, s_shadow, atlas_uv, cmp_depth), in_range);
 }
 
@@ -401,8 +401,8 @@ fn eval_point_projection(
   if (layer < 0) { return vec4<f32>(1.0); }
   let p_cast = u_view.point_shadows[u32(layer)];
   let p_slot = u32(p_cast.y);
-  let p_fade = clamp(u_proj.point_fade[u32(layer) & 3u], 0.0, 1.0);
-  let p_sh_int = clamp(light.extra.z, 0.0, 1.0) * p_fade;
+  let p_fade = saturate(u_proj.point_fade[u32(layer) & 3u]);
+  let p_sh_int = saturate(light.extra.z) * p_fade;
   let p_near = max(p_cast.z, 0.02);
   let p_far = max(p_cast.w, p_near + 0.5);
   let p_has_bias = light.direction_intensity.z > 0.5;
@@ -457,7 +457,7 @@ fn eval_spot_gather(slot: u32, world_pos: vec3<f32>) -> vec2<f32> {
   let footprint = atlas_uv * atlas_dims - 0.5;
   let phase = fract(footprint);
   let center = (floor(footprint) + 1.0) * texel;
-  let ref_d = clamp(shadow_ndc.z - u_view.ground_color_bias.w, 0.0, 1.0);
+  let ref_d = saturate(shadow_ndc.z - u_view.ground_color_bias.w);
   let g_tl = select(vec4<f32>(0.0), vec4<f32>(1.0), vec4<f32>(ref_d) <= textureGather(t_shadow, s_depth_nonfilter, clamp(center - texel, min_uv, max_uv)));
   let g_tr = select(vec4<f32>(0.0), vec4<f32>(1.0), vec4<f32>(ref_d) <= textureGather(t_shadow, s_depth_nonfilter, clamp(center + vec2<f32>(texel.x, -texel.y), min_uv, max_uv)));
   let g_bl = select(vec4<f32>(0.0), vec4<f32>(1.0), vec4<f32>(ref_d) <= textureGather(t_shadow, s_depth_nonfilter, clamp(center + vec2<f32>(-texel.x, texel.y), min_uv, max_uv)));
@@ -490,7 +490,7 @@ fn eval_spot_projection(
     sp = sample_spot_shadow_pcf(slot, receiver.position, geom_n, l_dir, sp_sh.y, sp_sh.z);
   }
   if (sp.y <= 0.5) { return vec4<f32>(1.0); }
-  return vec4<f32>(mix(1.0, sp.x, sp_sh.x * clamp(fade_weight, 0.0, 1.0)));
+  return vec4<f32>(mix(1.0, sp.x, sp_sh.x * saturate(fade_weight)));
 }
 
 @fragment

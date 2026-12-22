@@ -23,6 +23,7 @@ fn eval_scene_reflection_probes(
   r_dir: vec3<f32>,
   roughness: f32,
 ) -> vec4<f32> {
+  if (skip_scene_captures()) { return vec4<f32>(0.0); }
   let count = min(u_reflection_probes.header.x, 16u);
   if (count == 0u) {
     return vec4<f32>(0.0);
@@ -85,5 +86,5 @@ fn eval_scene_reflection_probes(
   if (acc_w <= 1e-6) {
     return vec4<f32>(0.0);
   }
-  return vec4<f32>(acc_rgb / acc_w, clamp(acc_w, 0.0, 1.0));
+  return vec4<f32>(acc_rgb / acc_w, saturate(acc_w));
 }

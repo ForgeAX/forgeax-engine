@@ -141,6 +141,7 @@ const FILTER_TAPS = {
   pcf5: 25,
   pcfVogel: 5,
   pcfSoft: 16,
+  pcfMobile3: 16,
   pcssMedium: 16,
   pcssHigh: 32,
 } satisfies Record<DirectionalShadowProfile, number>;

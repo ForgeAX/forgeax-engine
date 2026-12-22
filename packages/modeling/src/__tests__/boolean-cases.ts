@@ -1,6 +1,7 @@
 import { atan2, cos, sin } from '../dmath';
 import type { Tuple3 } from '../geom';
 import { type Model, model, type OpReport } from '../model';
+import { arrayGeometry, rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { mulberry32 } from './support/fuzz';
 
@@ -47,14 +48,14 @@ const round = (x: number, step = 0.001) => Math.round(x / step) * step;
 function differenceWithIdentity(
   m: Model,
   tool: Model,
-  options: Parameters<Model['difference']>[1],
+  options: Parameters<Model['boolean']>[2],
   record: (report: OpReport, identity?: IdentityCheck) => void,
 ): OpReport {
   const copy = model();
   copy.append(m.snapshot());
-  const shared = copy.intersection(tool);
+  const shared = copy.boolean('intersection', tool);
   const before = m.validate().volume;
-  const report = m.difference(tool, options);
+  const report = m.boolean('difference', tool, options);
   record(report, {
     before,
     after: m.validate().volume,
@@ -92,7 +93,7 @@ function plateHoles(seed: number): SpikeCase {
           });
         }
       }
-      record(m.difference(tools, { label: 'drill' }));
+      record(m.boolean('difference', tools, { label: 'drill' }));
       return { model: m, volume: L * t * W - cols * rows * prism(segments, radius, t) };
     },
   };
@@ -134,7 +135,7 @@ function slots(seed: number): SpikeCase {
               center: [x, y, z],
             });
           }
-          record(slot.union(ends, { label: 'slot-end' }));
+          record(slot.boolean('union', ends, { label: 'slot-end' }));
         }
         tools.append(slot);
       }
@@ -142,7 +143,7 @@ function slots(seed: number): SpikeCase {
         differenceWithIdentity(m, tools, { label: 'slot' }, record);
         return { model: m };
       }
-      record(m.difference(tools, { label: 'slot' }));
+      record(m.boolean('difference', tools, { label: 'slot' }));
       return { model: m, volume: L * t * W - count * length * width * Math.min(depth, t) };
     },
   };
@@ -175,7 +176,7 @@ function nested(seed: number): SpikeCase {
       const floor = t / 2 - p;
       const pocket = model();
       pocket.box({ size: [pl, p + 0.01, pw], center: [0, floor + (p + 0.01) / 2, 0] });
-      record(m.difference(pocket, { label: 'pocket' }));
+      record(m.boolean('difference', pocket, { label: 'pocket' }));
       const boss = model();
       boss.cylinder({
         radiusTop: rb,
@@ -184,7 +185,7 @@ function nested(seed: number): SpikeCase {
         radialSegments: nb,
         center: [offset[0], floor + hb / 2 - 0.001, offset[1]],
       });
-      record(m.union(boss, { label: 'boss' }));
+      record(m.boolean('union', boss, { label: 'boss' }));
       const hole = model();
       hole.cylinder({
         radiusTop: rh,
@@ -193,7 +194,7 @@ function nested(seed: number): SpikeCase {
         radialSegments: nh,
         center: [offset[0], 0, offset[1]],
       });
-      record(m.difference(hole, { label: 'bore' }));
+      record(m.boolean('difference', hole, { label: 'bore' }));
       const top = floor + hb;
       const volume = L * t * W - pl * pw * p + prism(nb, rb, hb) - prism(nh, rh, top + t / 2);
       if (counterbore) {
@@ -238,22 +239,22 @@ function coplanar(seed: number): SpikeCase {
       switch (kind) {
         case 0: {
           tool.box({ size: [a / 2, c, b / 2], center: [a / 4, c, 0] });
-          record(m.union(tool, { label: 'stack' }));
+          record(m.boolean('union', tool, { label: 'stack' }));
           return { model: m, volume: a * b * c * 1.25 };
         }
         case 1: {
           tool.box({ size: [a / 3, c / 2, b / 3], center: [a / 2 - a / 6, c / 4, 0] });
-          record(m.difference(tool, { label: 'notch' }));
+          record(m.boolean('difference', tool, { label: 'notch' }));
           return { model: m, volume: a * b * c - (a / 3) * (b / 3) * (c / 2) };
         }
         case 2: {
           tool.box({ size: [a, c, b], center: [a / 2, c / 2, b / 2] });
-          record(m.intersection(tool, { label: 'corner' }));
+          record(m.boolean('intersection', tool, { label: 'corner' }));
           return { model: m, volume: (a * b * c) / 8 };
         }
         case 3: {
           tool.box({ size: [a, c, b] });
-          record(m.union(tool, { label: 'same' }));
+          record(m.boolean('union', tool, { label: 'same' }));
           return { model: m, volume: a * b * c };
         }
         default: {
@@ -265,7 +266,7 @@ function coplanar(seed: number): SpikeCase {
             radialSegments: 12,
             center: [0, -c / 4, 0],
           });
-          record(m.difference(tool, { label: 'blind' }));
+          record(m.boolean('difference', tool, { label: 'blind' }));
           return { model: m, volume: a * b * c - prism(12, radius, c / 2) };
         }
       }
@@ -308,9 +309,9 @@ function radial(seed: number): SpikeCase {
             radialSegments: segments,
             label: `spoke-${i}`,
           });
-          tools.rotate(sel.createdBy(`spoke-${i}`), 'z', 90);
-          tools.translate(sel.createdBy(`spoke-${i}`), [R * 0.85, 0, 0]);
-          tools.rotate(sel.createdBy(`spoke-${i}`), 'y', (360 / count) * i + 7);
+          tools.transform(sel.createdBy(`spoke-${i}`), rotateMatrix('z', 90));
+          tools.transform(sel.createdBy(`spoke-${i}`), [1, 0, 0, R * 0.85, 0, 1, 0, 0, 0, 0, 1, 0]);
+          tools.transform(sel.createdBy(`spoke-${i}`), rotateMatrix('y', (360 / count) * i + 7));
         }
         differenceWithIdentity(m, tools, { label: 'spoke' }, record);
         return { model: m };
@@ -335,11 +336,11 @@ function radial(seed: number): SpikeCase {
             center: [center[0], t / 2 + hole * 0.5, center[2]],
             label: `sink-${i}`,
           });
-          tools.rotate(sel.createdBy(`sink-${i}`), 'x', 180, [
-            center[0],
-            t / 2 + hole * 0.5,
-            center[2],
-          ]);
+          tools.transform(
+            sel.createdBy(`sink-${i}`),
+            rotateMatrix('x', 180, [center[0], t / 2 + hole * 0.5, center[2]]),
+            { pivot: [center[0], t / 2 + hole * 0.5, center[2]] },
+          );
           tools.cylinder({
             radiusTop: hole,
             radiusBottom: hole,
@@ -350,7 +351,7 @@ function radial(seed: number): SpikeCase {
         }
       }
       if (kind === 0) {
-        record(m.difference(tools, { label: 'hole' }));
+        record(m.boolean('difference', tools, { label: 'hole' }));
         return { model: m, volume: prism(48, R, t) - count * prism(segments, hole, t) };
       }
       differenceWithIdentity(m, tools, { label: 'countersink' }, record);
@@ -448,9 +449,9 @@ function radialWindows(seed: number): SpikeCase {
       }
       const tools = model();
       tools.extrudePolygon({ points: outline, depth: t + 0.06, label: 'window' });
-      tools.rotate(sel.all(), 'x', -90);
-      tools.translate(sel.all(), [0, -0.02, 0]);
-      tools.array(sel.all(), { radial: { count: spokes, axis: 'y' }, label: 'windows' });
+      tools.transform(sel.all(), rotateMatrix('x', -90));
+      tools.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, -0.02, 0, 0, 1, 0]);
+      arrayGeometry(tools, sel.all(), { radial: { count: spokes, axis: 'y' }, label: 'windows' });
       differenceWithIdentity(m, tools, { label: 'windows' }, record);
       return { model: m };
     },
@@ -482,17 +483,26 @@ function freeform(seed: number): SpikeCase {
         } else {
           tools.box({ size: [size, 0.08, size * (0.5 + r())], label });
         }
-        tools.rotate(sel.createdBy(label), 'x', r() * 80 - 40);
-        tools.rotate(sel.createdBy(label), 'z', r() * 80 - 40);
-        tools.rotate(sel.createdBy(label), 'y', r() * 360);
-        tools.translate(sel.createdBy(label), [
+        tools.transform(sel.createdBy(label), rotateMatrix('x', r() * 80 - 40));
+        tools.transform(sel.createdBy(label), rotateMatrix('z', r() * 80 - 40));
+        tools.transform(sel.createdBy(label), rotateMatrix('y', r() * 360));
+        tools.transform(sel.createdBy(label), [
+          1,
+          0,
+          0,
           (r() - 0.5) * 0.15,
+          0,
+          1,
+          0,
           (r() - 0.5) * 0.02,
+          0,
+          0,
+          1,
           (r() - 0.5) * 0.1,
         ]);
       }
       if (union) {
-        record(m.union(tools, { label: 'add' }));
+        record(m.boolean('union', tools, { label: 'add' }));
         return { model: m };
       }
       differenceWithIdentity(m, tools, { label: 'cut' }, record);

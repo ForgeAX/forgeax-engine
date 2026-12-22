@@ -431,6 +431,78 @@ function createSurfaceCacheProbeFeature(
   };
 }
 
+function tallySpOutcomePixels(outcomePx: Uint8Array) {
+  let skyMiss = 0;
+  let backfaceReject = 0;
+  let fallback = 0;
+  let scZeroBlack = 0;
+  let scLit = 0;
+  let heroRays = 0;
+  let heroScZeroBlack = 0;
+  let heroScLit = 0;
+  let heroLumaSum = 0;
+  for (let i = 0; i < outcomePx.length; i += 4) {
+    const r = (outcomePx[i] ?? 0) / 255;
+    const g = outcomePx[i + 1] ?? 0;
+    const isHero = (outcomePx[i + 2] ?? 0) > 128;
+    if (isHero) heroRays++;
+    if (g < 32) {
+      skyMiss++;
+    } else if (g < 96) {
+      backfaceReject++;
+    } else if (g < 160) {
+      fallback++;
+    } else if (g < 224) {
+      scZeroBlack++;
+      if (isHero) heroScZeroBlack++;
+    } else {
+      scLit++;
+      if (isHero) {
+        heroScLit++;
+        heroLumaSum += r ** 2.2 * 4.0;
+      }
+    }
+  }
+  return {
+    skyMiss,
+    backfaceReject,
+    fallback,
+    scZeroBlack,
+    scLit,
+    heroRays,
+    heroScZeroBlack,
+    heroScLit,
+    heroLumaSum,
+  };
+}
+
+function extractTapeComputeDispatches(tape: Tape): Map<string, string[]> {
+  const passDispatches = new Map<string, string[]>();
+  const passLabels = new Map<string, string>();
+  for (const ev of tape.events) {
+    if (ev.kind === 'beginComputePass') {
+      passLabels.set(ev.passHandleId, ev.desc?.label ?? '');
+    } else if (ev.kind === 'dispatchWorkgroups') {
+      const lbl = passLabels.get(ev.passHandleId) ?? '';
+      let list = passDispatches.get(lbl);
+      if (!list) {
+        list = [];
+        passDispatches.set(lbl, list);
+      }
+      list.push(`direct(${ev.x},${ev.y},${ev.z})`);
+    } else if (ev.kind === 'dispatchWorkgroupsIndirect') {
+      const lbl = passLabels.get(ev.passHandleId) ?? '';
+      let list = passDispatches.get(lbl);
+      if (!list) {
+        list = [];
+        passDispatches.set(lbl, list);
+      }
+      list.push(`indirect(${ev.indirectBufferHandleId}+${ev.indirectOffset})`);
+    }
+  }
+  return passDispatches;
+}
+
 describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radiosity)', () => {
   it('captures standard & custom evaluate_surface albedo/normal/emissive into 6-axis MeshCards with zero Pink coverage gaps', async () => {
     const W = 128;
@@ -441,7 +513,6 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
     const historyPool = new TemporalHistoryPool(kernel.assets);
     const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool,
-      hardwareRayQuery: true,
       surfaceCacheAtlasSize: 512,
       surfaceCacheMaxCapturesPerFrame: 64,
     });
@@ -605,7 +676,6 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
     const historyPool = new TemporalHistoryPool(kernel.assets);
     const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool,
-      hardwareRayQuery: true,
       surfaceCacheAtlasSize: 256, // Tiny 256x256 atlas (4 full pages) forces sub-bin packing & eviction
       surfaceCacheMaxCapturesPerFrame: 48,
     });
@@ -736,7 +806,6 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
     const historyPool = new TemporalHistoryPool(kernel.assets);
     const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool,
-      hardwareRayQuery: true,
       lightingMode: 'surface-cache',
       skyColor: [0, 0, 0],
       skyIntensity: 0,
@@ -818,7 +887,7 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
           direction: [-0.71, 0.0, -0.71],
           color: [1.0, 0.96, 0.9],
           intensity: 4.0,
-          castShadow: false,
+          castShadow: true,
         },
       ];
 
@@ -913,7 +982,6 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
     const historyPool = new TemporalHistoryPool(kernel.assets);
     const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool,
-      hardwareRayQuery: true,
       lightingMode: 'surface-cache',
       giEnabled: true,
       reflectionsEnabled: true,
@@ -1080,7 +1148,6 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
     const historyPool = new TemporalHistoryPool(kernel.assets);
     const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool,
-      hardwareRayQuery: true,
       lightingMode: 'surface-cache',
       radiosityEnabled: false,
       skyColor: [0, 0, 0],
@@ -1245,7 +1312,6 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
       lightingMode: 'surface-cache',
       giEnabled: true,
       reflectionsEnabled: false,
-      hardwareRayQuery: true,
       surfaceCacheAtlasSize: 1024,
       surfaceCacheMaxCapturesPerFrame: 64,
       radiosityEnabled: false,
@@ -1634,7 +1700,6 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
     const historyPool = new TemporalHistoryPool(kernel.assets);
     const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool,
-      hardwareRayQuery: true,
       surfaceCacheAtlasSize: 1024,
       surfaceCacheMaxCapturesPerFrame: 64,
     });
@@ -1968,4 +2033,436 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
       session.dispose();
     }
   }, 30_000);
+
+  it('lights Surface Cache pages beyond 16,384 via UE 5.9 adaptive indirect dispatch and reports Screen Probe HWRT ray outcomes', async () => {
+    const W = 96;
+    const H = 96;
+    const session = openNativeRayQuerySession({ width: W, height: H, directOutput: false });
+    if (!session) return;
+    const { renderer, kernel } = session;
+    const historyPool = new TemporalHistoryPool(kernel.assets);
+    const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
+      historyPool,
+      lightingMode: 'surface-cache',
+      giEnabled: true,
+      reflectionsEnabled: false,
+      giIntensity: 1.5,
+      raysPerProbe: 8,
+      skyColor: [0, 0, 0],
+      skyIntensity: 0,
+      surfaceCacheAtlasSize: 4096,
+      surfaceCacheMaxCapturesPerFrame: 2048,
+    });
+    expect(lumenRes.ok).toBe(true);
+    if (!lumenRes.ok) {
+      session.dispose();
+      return;
+    }
+
+    // Real-GPU Screen Probe HWRT ray-outcome diagnostic shader mirroring `trace-hwrt.wgsl` +
+    // `lumen_eval_surface_cache_fast`: casts a full hemisphere of rays from a shaded receiver
+    // point `(0, 0.4, -5.5)` into the live TLAS and classifies every ray into:
+    //   G = 0/255   -> sky_miss
+    //   G = 64/255  -> backface_reject (status == -1.0, single-sided backface discarded)
+    //   G = 128/255 -> hit_lighting_fallback (status == 0.0, yellow/pink/uncaptured)
+    //   G = 192/255 -> sc_hit_zero_black (status == 1.0 && max(rad) <= 1e-4, silent black!)
+    //   G = 255/255 -> sc_hit_lit (status == 1.0 && max(rad) > 1e-4)
+    //   R = clamp(luma / 4.0, 0, 1), B = 1 if hit on hero rock wall (z < -9.5).
+    const spOutcomeWgsl = `
+enable wgpu_ray_query;
+
+struct ProbeUbo {
+  origin_pad: vec4<f32>,
+  hero_z_pad: vec4<f32>,
+};
+
+struct ProbeRtInstance {
+  world: mat4x4<f32>,
+  prev_world: mat4x4<f32>,
+  ids: vec4<u32>,
+  flags_meta: vec4<u32>,
+  albedo_roughness: vec4<f32>,
+  emissive_metallic: vec4<f32>,
+  tri_meta: vec4<u32>,
+  tex_slots: vec4<u32>,
+  uv_xform0: vec4<f32>,
+  uv_xform1: vec4<f32>,
+  subsurface: vec4<f32>,
+};
+
+struct ProbeRtTriangle {
+  uv01: vec4<f32>,
+  uv2_pad: vec2<f32>,
+  n0_oct: u32,
+  n1_oct: u32,
+  n2_oct: u32,
+  face_n_oct: u32,
+  face_t_oct: u32,
+  uv_density: f32,
+};
+
+${PIPELINE_WGSL_ASSETS['lumen/surface-cache/final-sampling']}
+
+@group(0) @binding(0) var<uniform> u_probe: ProbeUbo;
+@group(0) @binding(1) var tlas: acceleration_structure;
+@group(0) @binding(2) var<storage, read> s_rt_instances: array<ProbeRtInstance>;
+@group(0) @binding(3) var<storage, read> s_rt_triangles: array<ProbeRtTriangle>;
+@group(0) @binding(4) var<storage, read> s_mesh_cards: array<GpuMeshCards>;
+@group(0) @binding(5) var<storage, read> s_cards: array<GpuCardData>;
+@group(0) @binding(6) var<storage, read> s_page_table: array<vec2<u32>>;
+@group(0) @binding(7) var t_sc_depth: texture_2d<f32>;
+@group(0) @binding(8) var t_sc_final: texture_2d<f32>;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
+}
+
+fn decode_oct(packed: u32) -> vec3<f32> {
+  let u = unpack2x16snorm(packed);
+  var v = vec3<f32>(u.x, u.y, 1.0 - abs(u.x) - abs(u.y));
+  if (v.z < 0.0) {
+    let ox = (1.0 - abs(v.y)) * select(-1.0, 1.0, v.x >= 0.0);
+    let oy = (1.0 - abs(v.x)) * select(-1.0, 1.0, v.y >= 0.0);
+    v.x = ox;
+    v.y = oy;
+  }
+  return normalize(v);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  // Cone/hemisphere of rays centered on -Z (towards hero rock wall) with wide angular spread.
+  let sx = in.uv.x * 2.0 - 1.0;
+  let sy = (1.0 - in.uv.y) * 2.0 - 1.0;
+  let rd = normalize(vec3<f32>(sx * 1.25, sy * 0.75 + 0.12, -1.0));
+  let origin = u_probe.origin_pad.xyz;
+
+  var rq: ray_query;
+  rayQueryInitialize(&rq, tlas, RayDesc(0x01u, 0x03u, 0.02, 80.0, origin, rd));
+  rayQueryProceed(&rq);
+  let hit = rayQueryGetCommittedIntersection(&rq);
+  if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0); // sky_miss
+  }
+  let inst = s_rt_instances[hit.instance_custom_data];
+  let hit_pos = origin + rd * hit.t;
+  let is_hero = select(0.0, 1.0, hit_pos.z < u_probe.hero_z_pad.x);
+  let mc_idx = inst.tex_slots.w;
+  if (mc_idx == SC_INVALID_MESH_CARDS || mc_idx >= arrayLength(&s_mesh_cards)) {
+    return vec4<f32>(0.0, 0.22, is_hero, 1.0); // hit_lighting_fallback (sRGB ~128)
+  }
+  let tri = s_rt_triangles[inst.tri_meta.x + hit.primitive_index];
+  let ln = decode_oct(tri.face_n_oct);
+  let m0 = inst.world[0].xyz;
+  let m1 = inst.world[1].xyz;
+  let m2 = inst.world[2].xyz;
+  var wn = normalize(cross(m1, m2) * ln.x + cross(m2, m0) * ln.y + cross(m0, m1) * ln.z);
+  let is_double_sided = (inst.tri_meta.z & 1u) != 0u;
+  if (dot(wn, rd) > 0.0) {
+    if (!is_double_sided) {
+      return vec4<f32>(0.0, 0.05, is_hero, 1.0); // backface_reject (sRGB ~64)
+    }
+    wn = -wn;
+  }
+  let sc = sample_lumen_mesh_cards_final(mc_idx, hit_pos, wn);
+  if (!sc.valid) {
+    return vec4<f32>(0.0, 0.22, is_hero, 1.0); // hit_lighting_fallback (sRGB ~128)
+  }
+  let mx = max(sc.radiance.r, max(sc.radiance.g, sc.radiance.b));
+  let luma = dot(sc.radiance, vec3<f32>(0.2126, 0.7152, 0.0722));
+  if (mx <= 1e-4) {
+    return vec4<f32>(0.0, 0.52, is_hero, 1.0); // sc_hit_zero_black (sRGB ~190)
+  }
+  return vec4<f32>(clamp(luma / 4.0, 0.0, 1.0), 1.0, is_hero, 1.0); // sc_hit_lit (sRGB 255)
+}
+`;
+    const shOutcomeRes = kernel.assets.registerShaderProgram({
+      code: spOutcomeWgsl,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: 0,
+      colorFormats: ['rgba16float'],
+      label: 'test.sp-outcome-probe',
+    });
+    expect(shOutcomeRes.ok).toBe(true);
+    if (!shOutcomeRes.ok) {
+      lumenRes.value.dispose();
+      historyPool.dispose();
+      session.dispose();
+      return;
+    }
+    const shOutcome = shOutcomeRes.value;
+
+    let activeView: 'albedo' | 'direct' | 'final' | 'sp-outcome' = 'albedo';
+    const outcomeUbo = new Float32Array([0, 0.8, -5.5, 0, -9.5, 0, 0, 0]);
+    const outcomeUboBytes = new Uint8Array(outcomeUbo.buffer);
+
+    const sc3dCode = RENDER_WGSL_ASSETS['viewport-output/sc-cards-3d-vis'].replaceAll(
+      '__FX_RTPL_SC_COMMON__',
+      PIPELINE_WGSL_ASSETS['lumen/surface-cache/common'],
+    );
+    const sh3d = kernel.assets
+      .registerShaderProgram({
+        code: sc3dCode,
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: ['rgba16float'],
+        label: 'test.sc16k.3d',
+      })
+      .unwrap();
+
+    const invVp = new Float32Array(16);
+    const scUbo = new Float32Array(24);
+    const scUboBytes = new Uint8Array(scUbo.buffer);
+
+    const diagFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+      name: 'test.sc16k-diag',
+      stage: 'after-opaque',
+      after: ['lumen-hwrt'],
+      install(builder, targets) {
+        const outTex = builder.createTexture('test.sc16k.out', { format: 'rgba16float' });
+        if (!outTex.ok) return outTex;
+        let bg3d = 0;
+        let bgOut = 0;
+        const p3d = builder.addRasterPass('test.sc16k.3d', {
+          when: () => activeView === 'albedo' || activeView === 'direct' || activeView === 'final',
+          colorAttachments: [{ target: outTex.value, loadOp: 'clear', storeOp: 'store' }],
+          prepare(frame, res) {
+            const modeIdx = activeView === 'albedo' ? 1 : activeView === 'direct' ? 4 : 0;
+            kernelMat4Invert(frame.camera.viewProj, invVp);
+            scUbo.set(invVp, 0);
+            scUbo.set(
+              [
+                frame.camera.position[0],
+                frame.camera.position[1],
+                frame.camera.position[2],
+                modeIdx,
+              ],
+              16,
+            );
+            scUbo.set([1, frame.width, frame.height, 0], 20);
+            const sl = res.writeUniform(scUboBytes);
+            const b = res.beginBindingSet();
+            b.bindUniformSlice(0, sl.offset, sl.length);
+            b.bindSceneScParams(1);
+            b.bindSceneTlas(2);
+            b.bindSceneRtInstances(3);
+            b.bindSceneRtTriangles(4);
+            b.bindSceneScMeshCards(5);
+            b.bindSceneScCards(6);
+            b.bindSceneScPageTable(7);
+            b.bindSceneScDepthAtlas(8);
+            b.bindSceneScAlbedoAtlas(9);
+            b.bindSceneScNormalAtlas(10);
+            b.bindSceneScEmissiveAtlas(11);
+            b.bindSceneScDirectAtlas(12);
+            b.bindSceneScFinalAtlas(13);
+            b.bindSceneScIndirectAtlas(14);
+            bg3d = b.finish();
+          },
+          encode(pass) {
+            if (bg3d !== 0) pass.drawFullscreen(sh3d, bg3d as BindingSetId);
+          },
+        });
+        if (!p3d.ok) return p3d;
+        const pOut = builder.addRasterPass('test.sc16k.sp-outcome', {
+          when: () => activeView === 'sp-outcome',
+          colorAttachments: [{ target: outTex.value, loadOp: 'clear', storeOp: 'store' }],
+          prepare(_frame, res) {
+            const sl = res.writeUniform(outcomeUboBytes);
+            const b = res.beginBindingSet();
+            b.bindUniformSlice(0, sl.offset, sl.length);
+            b.bindSceneTlas(1);
+            b.bindSceneRtInstances(2);
+            b.bindSceneRtTriangles(3);
+            b.bindSceneScMeshCards(4);
+            b.bindSceneScCards(5);
+            b.bindSceneScPageTable(6);
+            b.bindSceneScDepthAtlas(7);
+            b.bindSceneScFinalAtlas(8);
+            bgOut = b.finish();
+          },
+          encode(pass) {
+            if (bgOut !== 0) pass.drawFullscreen(shOutcome, bgOut as BindingSetId);
+          },
+        });
+        if (!pOut.ok) return pOut;
+        targets.setCurrentColor?.(outTex.value);
+        return ok(undefined);
+      },
+    };
+
+    renderer.registerFeature(lumenRes.value.feature).unwrap();
+    renderer.registerFeature(diagFeature).unwrap();
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'forgeax-sc16k-'));
+    try {
+      renderer.ensureMesh({ key: 'filler', ...createStaticBoxMesh(0.12, 0.12, 0.12) }).unwrap();
+      renderer.ensureMesh({ key: 'hero-wall', ...createStaticBoxMesh(6.0, 4.0, 0.4) }).unwrap();
+      renderer.ensureMesh({ key: 'receiver', ...createStaticBoxMesh(5.0, 0.15, 4.0) }).unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'mat-filler',
+          baseColor: [0.4, 0.4, 0.4, 1],
+          roughness: 0.9,
+          metallic: 0,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'mat-hero',
+          baseColor: [0.85, 0.48, 0.22, 1],
+          roughness: 0.85,
+          metallic: 0,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'mat-recv',
+          baseColor: [0.8, 0.8, 0.8, 1],
+          roughness: 0.9,
+          metallic: 0,
+        })
+        .unwrap();
+
+      // 2,800 small boxes behind camera (z = +2.5..+6.0 -> viewer_dist 2.5..7.5m -> 16,800 pages < 16,800)
+      // pushing the sunlit hero rock wall at z = -11.0 (viewer_dist ~10.6m) strictly to page_idx >= 16,800!
+      const objects: Array<{
+        entityId: number;
+        meshKey: string;
+        materialKey: string;
+        worldMatrix: Float32Array;
+      }> = [];
+      for (let i = 0; i < 2800; i++) {
+        const col = i % 40;
+        const row = Math.floor(i / 40) % 14;
+        const layer = Math.floor(i / 560);
+        objects.push({
+          entityId: 100 + i,
+          meshKey: 'filler',
+          materialKey: 'mat-filler',
+          worldMatrix: translationMat4((col - 19.5) * 0.35, -1.0 + row * 0.35, 2.5 + layer * 0.65),
+        });
+      }
+      // Sunlit hero rock wall at z = -11.0 (strictly beyond page_idx 16,384)
+      objects.push({
+        entityId: 9001,
+        meshKey: 'hero-wall',
+        materialKey: 'mat-hero',
+        worldMatrix: translationMat4(0, 2.0, -11.0),
+      });
+      // Shaded floor at z = -5.5
+      objects.push({
+        entityId: 9002,
+        meshKey: 'receiver',
+        materialKey: 'mat-recv',
+        worldMatrix: translationMat4(0, 0.0, -5.5),
+      });
+
+      const frameDesc = {
+        width: W,
+        height: H,
+        camera: makeCamera(W, H, [0, 1.8, 0], [0, 1.8, -11.0]),
+        objects,
+        lights: [
+          {
+            id: 1,
+            kind: 'directional' as const,
+            direction: [0.0, -0.35, -0.937] as const,
+            color: [1.0, 0.96, 0.9] as const,
+            intensity: 8.0,
+            castShadow: true,
+          },
+        ],
+        ambientColor: [0, 0, 0] as const,
+        mrtGBuffer: true,
+      };
+
+      // Warm up 12 frames so all ~16,812 pages (including hero wall at page_idx >= 16,800) are captured.
+      activeView = 'albedo';
+      let albedoPx = new Uint8Array(0);
+      for (let f = 0; f < 12; f++) {
+        albedoPx = new Uint8Array(renderer.renderWitnessFrame(frameDesc).unwrap().image.pixels);
+        historyPool.advanceFrame();
+      }
+
+      // Capture 1 frame RHI tape to inspect exact sc-build-priority-hist dispatch & num_pages.
+      activeView = 'direct';
+      const tapePath = join(tempDir, 'sc16k.rhitape');
+      const capPromise = kernel.captureRhiFrame({ frames: 1, outputPath: tapePath });
+      const directPx = new Uint8Array(renderer.renderWitnessFrame(frameDesc).unwrap().image.pixels);
+      historyPool.advanceFrame();
+      const capRes = await capPromise;
+      expect(capRes.ok).toBe(true);
+
+      activeView = 'final';
+      const finalPx = new Uint8Array(renderer.renderWitnessFrame(frameDesc).unwrap().image.pixels);
+      historyPool.advanceFrame();
+
+      activeView = 'sp-outcome';
+      const outcomePx = new Uint8Array(
+        renderer.renderWitnessFrame(frameDesc).unwrap().image.pixels,
+      );
+      historyPool.advanceFrame();
+
+      const alb = sampleRegionRgb(albedoPx, W, H, 0.3, 0.25, 0.7, 0.65);
+      const dir = sampleRegionRgb(directPx, W, H, 0.3, 0.25, 0.7, 0.65);
+      const fin = sampleRegionRgb(finalPx, W, H, 0.3, 0.25, 0.7, 0.65);
+
+      const {
+        skyMiss,
+        backfaceReject,
+        fallback,
+        scZeroBlack,
+        scLit,
+        heroRays,
+        heroScZeroBlack,
+        heroScLit,
+        heroLumaSum,
+      } = tallySpOutcomePixels(outcomePx);
+
+      const decoded = decodeTape(await readFile(tapePath));
+      expect(decoded.ok).toBe(true);
+      const tape: Tape = decoded.ok ? decoded.value : ({} as Tape);
+      const passDispatches = extractTapeComputeDispatches(tape);
+      const findDisp = (needle: string) =>
+        [...passDispatches.entries()].find(([k]) => k.includes(needle))?.[1] ?? [];
+      const histDisp = findDisp('sc-build-priority-hist');
+      const listDisp = findDisp('sc-build-update-list');
+      const radHistDisp = findDisp('sc-rad-build-priority-hist');
+
+      // Verify UE 5.9 adaptive indirect dispatch (no hardcoded 256-group / 16,384-page ceiling!).
+      expect(histDisp.some((d) => d.startsWith('indirect('))).toBe(true);
+      expect(listDisp.some((d) => d.startsWith('indirect('))).toBe(true);
+      expect(radHistDisp.some((d) => d.startsWith('indirect('))).toBe(true);
+
+      // Hero wall is captured (valid brown albedo, zero pink).
+      expect(alb.pinkRatio).toBeLessThan(0.01);
+      expect(alb.r).toBeGreaterThan(0.4);
+      // Hero wall at page_idx >= 16,800 MUST receive real direct + final lighting (NOT silent black!).
+      expect(dir.r).toBeGreaterThan(0.35);
+      expect(fin.r).toBeGreaterThan(0.25);
+      expect(heroRays).toBeGreaterThan(500);
+      expect(heroScZeroBlack).toBe(0);
+      expect(heroScLit).toBeGreaterThan(heroRays * 0.9);
+      expect(heroLumaSum / Math.max(1, heroScLit)).toBeGreaterThan(0.5);
+      expect(skyMiss).toBeGreaterThan(0);
+      expect(scLit + scZeroBlack + fallback + backfaceReject + skyMiss).toBe(W * H);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+      kernel.assets.destroyShaderProgram(sh3d);
+      kernel.assets.destroyShaderProgram(shOutcome);
+      lumenRes.value.dispose();
+      historyPool.dispose();
+      session.dispose();
+    }
+  }, 60_000);
 });

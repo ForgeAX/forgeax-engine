@@ -55,6 +55,15 @@ import {
   type WaterInfoPublished,
 } from './water-info-kernel-feature';
 import {
+  boundsXZOverlap,
+  buildSubdividedOceanGridMesh,
+  clipWaterMeshByHigherBodies,
+  computeWaterBodyRenderPriority,
+  extractBodyWorldFootprint,
+  type WaterBodyWorldFootprint,
+  type WorldBoundsXZ,
+} from './water-overlap-clip.js';
+import {
   buildWaterSlw4BglShader,
   WATER_MATERIAL_COMPACT_FALLBACK_LAYOUT,
   WATER_MATERIAL_FRAME_LAYOUT,
@@ -83,10 +92,13 @@ const OCEAN_CLIPMAP_RING_COUNT = 5;
 const IDENTITY_MATRIX4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const SCRATCH_OBB_AFFINE = new Float32Array(12);
 
+// Cellular sea-foam Worley ridge octaves [cellCount, seed, weight] (matches UE 5.9 T_Water_Foam
+// lacy bubble-web ridges with genuinely open dark water pores inside cells).
 const DEFAULT_FOAM_OCTAVES = [
-  [6, 17, 0.48],
-  [13, 53, 0.34],
-  [24, 101, 0.26],
+  [8, 17, 0.44],
+  [19, 53, 0.34],
+  [39, 101, 0.24],
+  [73, 193, 0.14],
 ] as const;
 
 // Periodic isotropic multi-octave FBM octaves [cellCount, seed, amplitude] for broadband capillary ripples.
@@ -233,12 +245,16 @@ export function buildDefaultPorousFoamRgba(size = 256): Uint8Array {
     const v = (y + 0.5) / size;
     for (let x = 0; x < size; x++) {
       const u = (x + 0.5) / size;
+      // Cellular Worley F1 is small at cell centers (dark open-water pores) and peaks along cell
+      // boundaries (bright lacy sea-foam filaments), matching UE 5.9 T_Water_Foam porous structure.
       let webSignal = 0;
       for (const [cells, seed, weight] of DEFAULT_FOAM_OCTAVES) {
-        webSignal += (1 - evaluatePeriodicWorleyF1(u, v, cells, seed)) * weight;
+        const f1 = evaluatePeriodicWorleyF1(u, v, cells, seed);
+        const ridge = Math.min(1, Math.max(0, (f1 - 0.18) / 0.58));
+        webSignal += ridge * ridge * weight;
       }
       const clampedWeb = Math.min(1, Math.max(0, webSignal));
-      const luminanceByte = Math.round(Math.min(1, Math.max(0, clampedWeb ** 1.35)) * 255);
+      const luminanceByte = Math.round(Math.min(1, Math.max(0, clampedWeb ** 1.15)) * 255);
       const offset = (y * size + x) * 4;
       rgba[offset] = luminanceByte;
       rgba[offset + 1] = luminanceByte;
@@ -709,6 +725,7 @@ export interface PackWaterSlwUniformsInput {
   readonly waterLevelY: number;
   readonly fixedWaterDepthM: number;
   readonly matAsset: MaterialAsset | undefined;
+  readonly farMatAsset?: MaterialAsset | undefined;
   readonly zoneBed?: Pick<WaterFluidBed, 'minX' | 'minZ' | 'invSpanX' | 'invSpanZ'> | undefined;
   readonly bedLevelOffsetM?: number | undefined;
   readonly farBounds: readonly [number, number, number, number];
@@ -940,6 +957,83 @@ export function packWaterSlwUniforms(out: Float32Array, input: PackWaterSlwUnifo
     switches?.waterReflections === false ? 0 : Math.min(1, Math.max(0, specularScale / 0.225));
   const ssrEnabled = switches?.waterSsr === false ? 0 : 1;
   writeUniformSlot(out, 31, wpoWaveScale, refractionBottom, reflectionScale, ssrEnabled);
+  const causticsMaxIntensity = readMaterialScalar(values, 'causticsMaxIntensity', 1.0, 0.0);
+  if (input.farMatAsset !== undefined) {
+    const farValues = input.farMatAsset.values ?? {};
+    const farSwitches = input.farMatAsset.staticSwitches;
+    const farSpecularScale = readMaterialScalar(farValues, 'specular', specularScale);
+    const farRootF0 = Math.sqrt(Math.max(0.015, Math.min(0.08, 0.08 * farSpecularScale)));
+    const farPhysicalIor = (1 + farRootF0) / Math.max(1 - farRootF0, 0.1);
+    const farReflectionScale =
+      farSwitches?.waterReflections === false
+        ? 0
+        : Math.min(1, Math.max(0, farSpecularScale / 0.225));
+    writeVec3UniformSlot(
+      out,
+      32,
+      readMaterialVec3(
+        farValues,
+        'absorptionPerM',
+        readMaterialVec3(values, 'absorptionPerM', [0.38, 0.085, 0.032]),
+      ),
+      readMaterialScalar(farValues, 'phaseG', readMaterialScalar(values, 'phaseG', 0.22)),
+    );
+    writeVec3UniformSlot(
+      out,
+      33,
+      readMaterialVec3(
+        farValues,
+        'scatteringPerM',
+        readMaterialVec3(values, 'scatteringPerM', [0.025, 0.055, 0.068]),
+      ),
+      farPhysicalIor,
+    );
+    writeVec3UniformSlot(
+      out,
+      34,
+      readMaterialVec3(
+        farValues,
+        'waterAlbedo',
+        readMaterialVec3(values, 'waterAlbedo', [0.04, 0.14, 0.2]),
+      ),
+      farReflectionScale,
+    );
+    writeUniformSlot(
+      out,
+      35,
+      readMaterialScalar(farValues, 'roughness', readMaterialScalar(values, 'roughness', 0.02)),
+      readMaterialScalar(
+        farValues,
+        'fresnelRoughness',
+        readMaterialScalar(values, 'fresnelRoughness', 0.12),
+      ),
+      readMaterialScalar(
+        farValues,
+        'distantNormalStrength',
+        readMaterialScalar(values, 'distantNormalStrength', 0.06),
+      ),
+      readMaterialScalar(
+        farValues,
+        'distantNormalTilingM',
+        readMaterialScalar(values, 'distantNormalTilingM', 120.0, 1.0),
+        1.0,
+      ),
+    );
+    writeUniformSlot(
+      out,
+      36,
+      1.0,
+      readMaterialScalar(farValues, 'foamAmount', readMaterialScalar(values, 'foamAmount', 0.85)),
+      readMaterialScalar(
+        farValues,
+        'normalStrength',
+        readMaterialScalar(values, 'normalStrength', 0.25),
+      ),
+      causticsMaxIntensity,
+    );
+  } else {
+    writeUniformSlot(out, 36, 0.0, 0.0, 0.0, causticsMaxIntensity);
+  }
   packWaterSlwFieldAndExclusions(out, input);
 }
 
@@ -979,6 +1073,7 @@ interface TrackedWaterEntry {
   assetHandle: number;
   revision: number;
   zoneRevision: number;
+  overlapSignature: string;
   worldMatrix: Float32Array;
   layerMask: number;
   farBounds: readonly [number, number, number, number];
@@ -989,6 +1084,111 @@ interface TrackedWaterEntry {
   lastDrawOrdinal: number;
   lastTextures: WaterDrawSurfaceTextures | undefined;
   foamNormalTexKey: string;
+}
+
+interface SyncCandidateBody {
+  entity: number;
+  bodyHandle: AssetHandle;
+  asset: WaterBodyAsset;
+  revision: number;
+  layerMask: number;
+  readonly worldMatrix: Float32Array;
+  priority: number;
+  footprint: WaterBodyWorldFootprint | undefined;
+  boundsXZ: WorldBoundsXZ | undefined;
+}
+
+function hashOverlapSignature(sig: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < sig.length; i++) {
+    h ^= sig.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+function resolveCandidateBoundsXZ(
+  asset: WaterBodyAsset,
+  worldMatrix: Float32Array,
+  zone: ResolvedZoneExtents,
+  footprint: WaterBodyWorldFootprint | undefined,
+): WorldBoundsXZ | undefined {
+  if (asset.type !== 'ocean') return footprint?.boundsXZ;
+  const cx = (asset.oceanCenterM ? asset.oceanCenterM[0] : 0) + Number(worldMatrix[12] ?? 0);
+  const cz = (asset.oceanCenterM ? asset.oceanCenterM[1] : 0) + Number(worldMatrix[14] ?? 0);
+  const halfX = Math.max(8, (asset.oceanExtentM ? asset.oceanExtentM[0] : zone.innerSpanX) * 0.5);
+  const halfZ = Math.max(8, (asset.oceanExtentM ? asset.oceanExtentM[1] : zone.innerSpanZ) * 0.5);
+  const base: WorldBoundsXZ = [cx - halfX, cz - halfZ, cx + halfX, cz + halfZ];
+  if (!footprint) return base;
+  return [
+    Math.min(base[0], footprint.boundsXZ[0]),
+    Math.min(base[1], footprint.boundsXZ[1]),
+    Math.max(base[2], footprint.boundsXZ[2]),
+    Math.max(base[3], footprint.boundsXZ[3]),
+  ];
+}
+
+function buildOverlappedOceanMesh(
+  asset: WaterBodyAsset,
+  zone: ResolvedZoneExtents,
+  worldMatrix: Float32Array,
+  higherFootprints: readonly WaterBodyWorldFootprint[],
+): BuiltWaterMesh {
+  const waterY = asset.baseHeightM + (asset.heightOffsetM ?? 0);
+  const cx = asset.oceanCenterM ? asset.oceanCenterM[0] : 0;
+  const cz = asset.oceanCenterM ? asset.oceanCenterM[1] : 0;
+  const innerSpanX = Math.max(
+    16,
+    Math.min(16384, asset.oceanExtentM ? asset.oceanExtentM[0] : zone.innerSpanX),
+  );
+  const innerSpanZ = Math.max(
+    16,
+    Math.min(16384, asset.oceanExtentM ? asset.oceanExtentM[1] : zone.innerSpanZ),
+  );
+  const grid = buildSubdividedOceanGridMesh(cx, cz, innerSpanX, innerSpanZ, waterY);
+  const clipped = clipWaterMeshByHigherBodies(grid, worldMatrix, higherFootprints);
+  const inner: BuiltWaterMesh = {
+    vertices: clipped.vertices,
+    indices: clipped.indices,
+    farBounds: [innerSpanX * 0.5, innerSpanZ * 0.5, innerSpanX * 0.5, innerSpanZ * 0.5],
+    localAabb: [
+      cx - innerSpanX * 0.5,
+      waterY,
+      cz - innerSpanZ * 0.5,
+      cx + innerSpanX * 0.5,
+      waterY,
+      cz + innerSpanZ * 0.5,
+    ],
+  };
+  return appendOceanFarSkirtMesh(inner, asset, zone);
+}
+
+function resolveWaterBodyMeshWithOverlap(
+  world: World,
+  registry: WaterRegistryLike,
+  asset: WaterBodyAsset,
+  zone: ResolvedZoneExtents,
+  worldMatrix: Float32Array,
+  higherFootprints: readonly WaterBodyWorldFootprint[],
+): ResolvedWaterBodyMeshResult {
+  if (higherFootprints.length === 0) return resolveWaterBodyMesh(world, registry, asset, zone);
+  if (asset.type === 'ocean' && (asset.geometrySnapshot?.queryFootprint.holes.length ?? 0) === 0) {
+    return {
+      ok: true,
+      mesh: buildOverlappedOceanMesh(asset, zone, worldMatrix, higherFootprints),
+    };
+  }
+  const resolved = resolveWaterBodyMesh(world, registry, asset, zone);
+  if (!resolved.ok) return resolved;
+  const clipped = clipWaterMeshByHigherBodies(resolved.mesh, worldMatrix, higherFootprints);
+  return {
+    ok: true,
+    mesh: {
+      ...resolved.mesh,
+      vertices: clipped.vertices,
+      indices: clipped.indices,
+    },
+  };
 }
 
 interface PreparedLiveBody {
@@ -1316,6 +1516,7 @@ interface ResolvedZoneExtents {
   readonly farSpanZ: number;
   readonly targetCellM: number;
   readonly revision: number;
+  readonly farMaterialGuid: string | undefined;
 }
 
 function resolveZoneExtents(world: World, registry: WaterRegistryLike): ResolvedZoneExtents {
@@ -1326,6 +1527,7 @@ function resolveZoneExtents(world: World, registry: WaterRegistryLike): Resolved
   let farSpanZ = 256;
   let targetCellM = 2.0;
   let revision = 0;
+  let farMaterialGuid: string | undefined;
 
   const spans = queryResult.ok ? queryResult.value.spans() : undefined;
   if (spans?.ok) {
@@ -1338,6 +1540,9 @@ function resolveZoneExtents(world: World, registry: WaterRegistryLike): Resolved
         if (revisionResult.ok) revision = (revision * 31 + revisionResult.value) | 0;
         const zoneAsset = readWaterRegistryAsset<WaterZoneAsset>(registry, handle);
         if (!zoneAsset) continue;
+        if (farMaterialGuid === undefined && zoneAsset.farMaterialGuid) {
+          farMaterialGuid = zoneAsset.farMaterialGuid;
+        }
         const zoneSpanX = Math.min(32768, Math.max(16, zoneAsset.extentM.spanXM));
         const zoneSpanZ = Math.min(32768, Math.max(16, zoneAsset.extentM.spanZM));
         innerSpanX = Math.max(innerSpanX, zoneSpanX);
@@ -1362,7 +1567,7 @@ function resolveZoneExtents(world: World, registry: WaterRegistryLike): Resolved
       }
     }
   }
-  return { innerSpanX, innerSpanZ, farSpanX, farSpanZ, targetCellM, revision };
+  return { innerSpanX, innerSpanZ, farSpanX, farSpanZ, targetCellM, revision, farMaterialGuid };
 }
 
 function matchesBodyUnderwaterSummary(
@@ -1589,6 +1794,37 @@ function appendOceanFarSkirtMesh(
   };
 }
 
+function isWaterBodyMeshReady(
+  world: World,
+  registry: WaterRegistryLike,
+  asset: WaterBodyAsset,
+): boolean {
+  if (asset.type === 'ocean') {
+    const hasIslandCutout = (asset.geometrySnapshot?.queryFootprint.holes.length ?? 0) > 0;
+    if (!hasIslandCutout || !asset.visibleMeshGuid) return true;
+    return (
+      readWorldAssetByGuid<MeshAsset>(world, registry, asset.visibleMeshGuid, 'mesh') !== undefined
+    );
+  }
+  if (asset.type === 'river') {
+    if (!asset.riverSegmentMeshGuids?.length) return false;
+    for (const segGuid of asset.riverSegmentMeshGuids) {
+      if (readWorldAssetByGuid<MeshAsset>(world, registry, segGuid, 'mesh') === undefined) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const targetGuid =
+    asset.type === 'custom'
+      ? (asset.customMeshOverrideGuid ?? asset.visibleMeshGuid)
+      : asset.visibleMeshGuid;
+  return (
+    targetGuid !== undefined &&
+    readWorldAssetByGuid<MeshAsset>(world, registry, targetGuid, 'mesh') !== undefined
+  );
+}
+
 /**
  * Strictly consumes pre-cooked/registered MeshAsset handles from WaterRegistryLike
  * (or WaterZone-coupled ocean grid tiles) aligned with UE 5.9.0 FWaterMeshSceneProxy.
@@ -1733,6 +1969,9 @@ export class EcsWaterSync {
   private readonly underwaterSummariesScratch: EcsBodyUnderwaterSummary[] = [];
   private readonly liveEntitiesScratch = new Set<number>();
   private readonly liveBodiesScratch: PreparedLiveBody[] = [];
+  private readonly candidatePool: SyncCandidateBody[] = [];
+  private readonly candidatesScratch: SyncCandidateBody[] = [];
+  private readonly higherFootprintsScratch: WaterBodyWorldFootprint[] = [];
   private readonly uploadBodiesScratch: WaterWaveUploadBody[] = [];
   private readonly infoDescriptorsScratch: (WaterInfoDescriptorInput | undefined)[] = [];
   private readonly worldMatrixScratch = new Float32Array(16);
@@ -1942,6 +2181,7 @@ export class EcsWaterSync {
     registry: WaterRegistryLike,
     entry: TrackedWaterEntry,
     asset: WaterBodyAsset,
+    zoneExtents: ResolvedZoneExtents,
     elapsedSeconds: number,
     previousElapsedSeconds: number,
     entity: number,
@@ -1952,6 +2192,18 @@ export class EcsWaterSync {
       ? readWorldAssetByGuid<MaterialAsset>(world, registry, asset.surfaceMaterialGuid, 'material')
       : undefined;
     const materialAsset = rawMaterial ? materializeSurfaceDefaults(rawMaterial) : undefined;
+    let farMaterialAsset: MaterialAsset | undefined;
+    if (asset.type === 'ocean') {
+      const ownedZoneFarGuid = asset.zoneGuid
+        ? readWorldAssetByGuid<WaterZoneAsset>(world, registry, asset.zoneGuid, 'water-zone')
+            ?.farMaterialGuid
+        : undefined;
+      const farMatGuid = ownedZoneFarGuid ?? zoneExtents.farMaterialGuid;
+      const rawFarMaterial = farMatGuid
+        ? readWorldAssetByGuid<MaterialAsset>(world, registry, farMatGuid, 'material')
+        : undefined;
+      farMaterialAsset = rawFarMaterial ? materializeSurfaceDefaults(rawFarMaterial) : undefined;
+    }
     const values = materialAsset?.values ?? {};
     const resolveTextureKey = (rawValue: MaterialValue | null | undefined, fallbackKey: string) =>
       ensureWaterTextureRef(this.source, registry, rawValue, this.uploadedTextureRevisions) ??
@@ -2022,6 +2274,7 @@ export class EcsWaterSync {
       waterLevelY,
       fixedWaterDepthM,
       matAsset: materialAsset,
+      farMatAsset: farMaterialAsset,
       zoneBed: bed,
       bedLevelOffsetM: bed ? waterLevelY - bed.levelY : 0,
       farBounds: entry.farBounds,
@@ -2152,6 +2405,56 @@ export class EcsWaterSync {
     this.underwaterSummariesScratch.push(summary);
   }
 
+  private uploadTrackedMesh(
+    world: World,
+    registry: WaterRegistryLike,
+    entity: number,
+    asset: WaterBodyAsset,
+    zone: ResolvedZoneExtents,
+    worldMatrixScratch: Float32Array,
+    higherFootprints: readonly WaterBodyWorldFootprint[],
+    existing: TrackedWaterEntry | undefined,
+    meshKey: string,
+  ):
+    | {
+        readonly farBounds: readonly [number, number, number, number];
+        readonly localAabb: WorldAabb6;
+        readonly oceanClipmap: OceanClipmapSpec | undefined;
+      }
+    | undefined {
+    const resolvedMesh = resolveWaterBodyMeshWithOverlap(
+      world,
+      registry,
+      asset,
+      zone,
+      worldMatrixScratch,
+      higherFootprints,
+    );
+    if (!resolvedMesh.ok) {
+      this.unreadyDiagnostics.push({
+        entity,
+        bodyType: asset.type,
+        reason: resolvedMesh.reason,
+        ...(resolvedMesh.missingGuid ? { missingGuid: resolvedMesh.missingGuid } : {}),
+      });
+      return undefined;
+    }
+    if (resolvedMesh.mesh.indices.length < 3) return undefined;
+    if (existing && existing.meshKey !== meshKey) {
+      this.source.removeMesh(existing.meshKey);
+    }
+    this.source.ensureMesh({
+      key: meshKey,
+      vertices: resolvedMesh.mesh.vertices,
+      indices: resolvedMesh.mesh.indices,
+    });
+    return {
+      farBounds: resolvedMesh.mesh.farBounds,
+      localAabb: resolvedMesh.mesh.localAabb,
+      oceanClipmap: resolvedMesh.mesh.oceanClipmap,
+    };
+  }
+
   private ensureTrackedEntry(
     world: World,
     registry: WaterRegistryLike,
@@ -2162,6 +2465,8 @@ export class EcsWaterSync {
     asset: WaterBodyAsset,
     layerMask: number,
     worldMatrixScratch: Float32Array,
+    higherFootprints: readonly WaterBodyWorldFootprint[],
+    overlapSignature: string,
     upsertsOut: KernelStandardRenderObjectInput[],
   ): TrackedWaterEntry | undefined {
     const existing = this.tracked.get(entity);
@@ -2169,6 +2474,7 @@ export class EcsWaterSync {
       !existing ||
       existing.assetHandle !== assetHandle ||
       existing.revision !== revision ||
+      existing.overlapSignature !== overlapSignature ||
       (asset.type === 'ocean' && existing.zoneRevision !== zone.revision);
 
     if (
@@ -2180,32 +2486,28 @@ export class EcsWaterSync {
       return existing;
     }
 
-    const meshKey = `ecs:water-mesh:${entity}:${assetHandle}:${revision}:${zone.revision}`;
+    const overlapTag =
+      overlapSignature.length > 0 ? `:ov${hashOverlapSignature(overlapSignature)}` : '';
+    const meshKey = `ecs:water-mesh:${entity}:${assetHandle}:${revision}:${zone.revision}${overlapTag}`;
     let farBounds = existing?.farBounds ?? ([0, 0, 0, 0] as const);
     let localAabb = existing?.localAabb ?? ([0, 0, 0, 0, 0, 0] as const);
     let oceanClipmap = existing?.oceanClipmap;
     if (assetChanged || !existing) {
-      const resolvedMesh = resolveWaterBodyMesh(world, registry, asset, zone);
-      if (!resolvedMesh.ok) {
-        this.unreadyDiagnostics.push({
-          entity,
-          bodyType: asset.type,
-          reason: resolvedMesh.reason,
-          ...(resolvedMesh.missingGuid ? { missingGuid: resolvedMesh.missingGuid } : {}),
-        });
-        return undefined;
-      }
-      if (existing && existing.meshKey !== meshKey) {
-        this.source.removeMesh(existing.meshKey);
-      }
-      this.source.ensureMesh({
-        key: meshKey,
-        vertices: resolvedMesh.mesh.vertices,
-        indices: resolvedMesh.mesh.indices,
-      });
-      farBounds = resolvedMesh.mesh.farBounds;
-      localAabb = resolvedMesh.mesh.localAabb;
-      oceanClipmap = resolvedMesh.mesh.oceanClipmap;
+      const uploaded = this.uploadTrackedMesh(
+        world,
+        registry,
+        entity,
+        asset,
+        zone,
+        worldMatrixScratch,
+        higherFootprints,
+        existing,
+        meshKey,
+      );
+      if (!uploaded) return undefined;
+      farBounds = uploaded.farBounds;
+      localAabb = uploaded.localAabb;
+      oceanClipmap = uploaded.oceanClipmap;
     }
 
     const verticalPadM = Math.max(1.5, (asset.maxWaveHeightM ?? 0.5) * 2.0 + 1.0);
@@ -2216,6 +2518,7 @@ export class EcsWaterSync {
       entry.assetHandle = assetHandle;
       entry.revision = revision;
       entry.zoneRevision = zone.revision;
+      entry.overlapSignature = overlapSignature;
       entry.worldMatrix = worldMatrix;
       entry.layerMask = layerMask;
       entry.farBounds = farBounds;
@@ -2229,6 +2532,7 @@ export class EcsWaterSync {
         assetHandle,
         revision,
         zoneRevision: zone.revision,
+        overlapSignature,
         worldMatrix,
         layerMask,
         farBounds,
@@ -2302,18 +2606,13 @@ export class EcsWaterSync {
     }
   }
 
-  private syncBodySpan(
+  private collectCandidateSpan(
     world: World,
     registry: WaterRegistryLike,
     entities: Readonly<Uint32Array>,
     transformCols: TransformSpanColumns,
     spanLength: number,
     zoneExtents: ResolvedZoneExtents,
-    exclusions: readonly PooledExclusionRecord[],
-    activeCamPos: readonly [number, number, number],
-    elapsedSeconds: number,
-    previousElapsedSeconds: number,
-    upsertsOut: KernelStandardRenderObjectInput[],
   ): void {
     const reader = world[worldRead];
     for (let i = 0; i < spanLength; i++) {
@@ -2332,41 +2631,112 @@ export class EcsWaterSync {
       if (!asset || asset.renderOptions?.visible === false || !this.ensureShaderAndDefaults()) {
         continue;
       }
-
       const entity = Number(entityHandle);
       const revisionResult = registry.revision(bodyHandle);
       const revision = revisionResult.ok ? revisionResult.value : 0;
       const layerValue = reader.getFieldValue(entityHandle, Layer, 'value');
       const layerMask = layerValue !== undefined ? 1 << ((layerValue >>> 0) & 31) : 1;
-      writeSpanEntityWorldMatrix(world, entityHandle, transformCols, i, this.worldMatrixScratch);
 
+      const idx = this.candidatesScratch.length;
+      let candidate = this.candidatePool[idx];
+      if (!candidate) {
+        candidate = {
+          entity: 0,
+          bodyHandle,
+          asset,
+          revision: 0,
+          layerMask: 1,
+          worldMatrix: new Float32Array(16),
+          priority: 0,
+          footprint: undefined,
+          boundsXZ: undefined,
+        };
+        this.candidatePool.push(candidate);
+      }
+      writeSpanEntityWorldMatrix(world, entityHandle, transformCols, i, candidate.worldMatrix);
+      const readyForOverlap = isWaterBodyMeshReady(world, registry, asset);
+      const footprint = readyForOverlap
+        ? extractBodyWorldFootprint(asset, candidate.worldMatrix)
+        : undefined;
+      candidate.entity = entity;
+      candidate.bodyHandle = bodyHandle;
+      candidate.asset = asset;
+      candidate.revision = revision;
+      candidate.layerMask = layerMask;
+      candidate.priority = computeWaterBodyRenderPriority(asset);
+      candidate.footprint = footprint;
+      candidate.boundsXZ = readyForOverlap
+        ? resolveCandidateBoundsXZ(asset, candidate.worldMatrix, zoneExtents, footprint)
+        : undefined;
+      this.candidatesScratch.push(candidate);
+    }
+  }
+
+  private collectHigherOverlaps(target: SyncCandidateBody): string {
+    this.higherFootprintsScratch.length = 0;
+    const targetBounds = target.boundsXZ;
+    if (!targetBounds || this.candidatesScratch.length <= 1) return '';
+    let sig = '';
+    for (let j = 0; j < this.candidatesScratch.length; j++) {
+      const other = this.candidatesScratch[j] as SyncCandidateBody;
+      if (other.entity === target.entity || !other.footprint) continue;
+      const higher =
+        other.priority > target.priority ||
+        (other.priority === target.priority && other.entity > target.entity);
+      if (!higher || !boundsXZOverlap(targetBounds, other.footprint.boundsXZ)) continue;
+      this.higherFootprintsScratch.push(other.footprint);
+      const m = other.worldMatrix;
+      sig += `${other.entity}:${Number(other.bodyHandle)}:${other.revision}:${Math.round((m[0] ?? 1) * 1e3)},${Math.round((m[2] ?? 0) * 1e3)},${Math.round((m[12] ?? 0) * 1e3)},${Math.round((m[14] ?? 0) * 1e3)};`;
+    }
+    if (sig.length > 0) {
+      const tm = target.worldMatrix;
+      sig += `@${Math.round((tm[0] ?? 1) * 1e3)},${Math.round((tm[2] ?? 0) * 1e3)},${Math.round((tm[12] ?? 0) * 1e3)},${Math.round((tm[14] ?? 0) * 1e3)}`;
+    }
+    return sig;
+  }
+
+  private syncCollectedCandidates(
+    world: World,
+    registry: WaterRegistryLike,
+    zoneExtents: ResolvedZoneExtents,
+    exclusions: readonly PooledExclusionRecord[],
+    activeCamPos: readonly [number, number, number],
+    elapsedSeconds: number,
+    previousElapsedSeconds: number,
+    upsertsOut: KernelStandardRenderObjectInput[],
+  ): void {
+    for (let i = 0; i < this.candidatesScratch.length; i++) {
+      const c = this.candidatesScratch[i] as SyncCandidateBody;
+      const overlapSignature = this.collectHigherOverlaps(c);
       const entry = this.ensureTrackedEntry(
         world,
         registry,
-        entity,
-        Number(bodyHandle),
-        revision,
+        c.entity,
+        Number(c.bodyHandle),
+        c.revision,
         zoneExtents,
-        asset,
-        layerMask,
-        this.worldMatrixScratch,
+        c.asset,
+        c.layerMask,
+        c.worldMatrix,
+        this.higherFootprintsScratch,
+        overlapSignature,
         upsertsOut,
       );
       if (!entry) continue;
-
       const waterLevelY =
-        asset.baseHeightM + (asset.heightOffsetM ?? 0) + Number(this.worldMatrixScratch[13]);
-      this.liveEntitiesScratch.add(entity);
-      this.recordUnderwaterSummary(entity, waterLevelY, entry.worldAabb);
+        c.asset.baseHeightM + (c.asset.heightOffsetM ?? 0) + Number(c.worldMatrix[13]);
+      this.liveEntitiesScratch.add(c.entity);
+      this.recordUnderwaterSummary(c.entity, waterLevelY, entry.worldAabb);
       this.liveBodiesScratch.push(
         this.prepareLiveBody(
           world,
           registry,
           entry,
-          asset,
+          c.asset,
+          zoneExtents,
           elapsedSeconds,
           previousElapsedSeconds,
-          entity,
+          c.entity,
           exclusions,
           activeCamPos,
         ),
@@ -2415,23 +2785,29 @@ export class EcsWaterSync {
       resolveWorldCameraPosition(world, this.worldMatrixScratch, this.cameraPosScratch);
     this.liveEntitiesScratch.clear();
     this.liveBodiesScratch.length = 0;
+    this.candidatesScratch.length = 0;
     this.underwaterSummariesScratch.length = 0;
 
     for (const span of spans.value) {
-      this.syncBodySpan(
+      this.collectCandidateSpan(
         world,
         registry,
         span.entities,
         span.get(Transform),
         span.length,
         zoneExtents,
-        exclusions,
-        activeCamPos,
-        elapsedSeconds,
-        previousElapsedSeconds,
-        upsertsOut,
       );
     }
+    this.syncCollectedCandidates(
+      world,
+      registry,
+      zoneExtents,
+      exclusions,
+      activeCamPos,
+      elapsedSeconds,
+      previousElapsedSeconds,
+      upsertsOut,
+    );
 
     if (this.assets !== undefined) {
       setWaterAdvancedSceneExclusions(this.assets, exclusions);
@@ -2451,6 +2827,8 @@ export class EcsWaterSync {
     this.underwaterSummariesScratch.length = 0;
     this.liveEntitiesScratch.clear();
     this.liveBodiesScratch.length = 0;
+    this.candidatesScratch.length = 0;
+    this.higherFootprintsScratch.length = 0;
     this.cameraPositionOverride = undefined;
     this.shaderRegistered = false;
     this.customShaderAvailable = false;

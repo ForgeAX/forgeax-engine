@@ -1,4 +1,6 @@
-import { type Drawing, type Model, model } from '@forgeax/engine-modeling';
+import type { Drawing } from '@forgeax/engine-modeling/recipes';
+import { type Model, model } from '@forgeax/engine-modeling';
+import { attachDrawing } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { LEG, type LegParameters, type LegSpec, legSpec } from './spec.ts';
 
@@ -45,6 +47,7 @@ export function legDrawing(s: LegSpec): Drawing {
         measure: 'distance',
         refs: ['knee', 'hip'],
         value: s.thigh.length,
+        tolerance: 0.002,
         basis: 'derived',
       },
       {
@@ -55,6 +58,7 @@ export function legDrawing(s: LegSpec): Drawing {
         measure: 'distance',
         refs: ['ankle', 'knee'],
         value: s.shin.length,
+        tolerance: 0.002,
         basis: 'derived',
       },
       {
@@ -88,7 +92,7 @@ export function buildLeg(
 ): Model {
   const s = legSpec(p);
   const m = session('spec-single-source');
-  m.drawing(legDrawing(s));
+  attachDrawing(m, legDrawing(s));
   thigh(m, s);
   shin(m, s);
   m.uv.project({ mode: 'box', scale: 0.5 });

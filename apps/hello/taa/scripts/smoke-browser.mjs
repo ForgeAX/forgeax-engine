@@ -22,7 +22,13 @@ import {
 import { createFeatureEvidence, emitRequiredUnavailable } from './required-evidence.mjs';
 import { createBrowserFeatureObservation } from './feature-evidence-producer.mjs';
 import { withTimeout } from './smoke-carrier.mjs';
-import { compareDecodedRgb, validateMotionBlurTrace } from './smoke-browser-observations.mjs';
+import {
+  compareDecodedRgb,
+  frameIdOf,
+  hasAcceptedTaaHistory,
+  isTaaControlFrame,
+  validateMotionBlurTrace,
+} from './smoke-browser-observations.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
@@ -308,9 +314,6 @@ const collectBrowserProvenance = async () => {
   };
 };
 
-const frameIdOf = (state) =>
-  typeof state?.frame === 'number' ? state.frame : state?.frame?.frameId;
-
 const readInspection = async () => {
   const state = await page.evaluate(() => {
     const text = document.querySelector('#inspection')?.textContent ?? '';
@@ -354,6 +357,14 @@ const waitForInspection = async (predicate, label) => {
     await sleep(PACK_READINESS_POLL_MS);
   }
   fail(`${label} did not publish the expected state within ${waitMs}ms: ${JSON.stringify(latest)}`);
+};
+
+// Each control synchronously republishes the UI with the previous render
+// receipt. Require a submission after the click, even on a busy page.
+const waitForTaaControl = async (target, label) => {
+  const afterClick = frameIdOf(await readInspection());
+  if (!Number.isFinite(afterClick)) fail(`${label} has no submitted frame id`);
+  return waitForInspection((state) => isTaaControlFrame(state, afterClick, target), label);
 };
 
 const compositorReadback = async (label) => {
@@ -446,7 +457,7 @@ const assertOnState = (state, label) => {
   if (state.antialias !== 'taa') {
     fail(`${label}: antialias=${state.antialias ?? 'unknown'}, expected taa`);
   }
-  if (state.temporal?.status !== 'stable' || state.temporal.historyValid !== true) {
+  if (!hasAcceptedTaaHistory(state)) {
     fail(`${label}: TAA history is not stable and valid: ${JSON.stringify(state.temporal)}`);
   }
   if (state.taa?.enabled !== true || state.taa?.historyOwner !== 'renderer-temporal') {
@@ -796,15 +807,7 @@ try {
       undefined,
       { timeout: 5000 },
     );
-    const taaOnlyState = await waitForInspection(
-      (state) =>
-        frameIdOf(state) > initialFrame &&
-        state.antialias === 'taa' &&
-        state.taa?.enabled === true &&
-        state.dynamicResolution?.enabled === false &&
-        state.dynamicResolution?.internal === null,
-      'TAA-only toggle',
-    );
+    const taaOnlyState = await waitForTaaControl('taa', 'TAA-only toggle');
     if (
       taaOnlyState.antialias !== 'taa' ||
       taaOnlyState.taa?.enabled !== true ||
@@ -821,14 +824,7 @@ try {
       undefined,
       { timeout: 5000 },
     );
-    const fixedTaaBeforeToggle = await waitForInspection(
-      (state) =>
-        frameIdOf(state) > frameIdOf(taaOnlyState) &&
-        state.dynamicResolution?.enabled === true &&
-        state.dynamicResolution?.coverageProducer === true &&
-        state.dynamicResolution?.internal !== null,
-      'fixed TAAU toggle',
-    );
+    const fixedTaaBeforeToggle = await waitForTaaControl('taau', 'fixed TAAU toggle');
     assertOnState(fixedTaaBeforeToggle, 'fixed TAAU after Dynamic Resolution toggle');
 
     await page.locator('#taa-toggle').click();
@@ -837,15 +833,7 @@ try {
       undefined,
       { timeout: 5000 },
     );
-    const taaOffState = await waitForInspection(
-      (state) =>
-        frameIdOf(state) > frameIdOf(fixedTaaBeforeToggle) &&
-        state.antialias === 'none' &&
-        state.taa?.enabled === false &&
-        state.dynamicResolution?.enabled === false &&
-        state.dynamicResolution?.internal === null,
-      'TAA-off toggle',
-    );
+    const taaOffState = await waitForTaaControl('off', 'TAA-off toggle');
     if (
       taaOffState.antialias !== 'none' ||
       taaOffState.taa?.enabled !== false ||
@@ -861,15 +849,7 @@ try {
       undefined,
       { timeout: 5000 },
     );
-    const taaRestoredState = await waitForInspection(
-      (state) =>
-        frameIdOf(state) > frameIdOf(taaOffState) &&
-        state.antialias === 'taa' &&
-        state.taa?.enabled === true &&
-        state.dynamicResolution?.enabled === false &&
-        state.dynamicResolution?.internal === null,
-      'TAA restore',
-    );
+    const taaRestoredState = await waitForTaaControl('taa', 'TAA restore');
     if (taaRestoredState.antialias !== 'taa' || taaRestoredState.taa?.enabled !== true || taaRestoredState.dynamicResolution?.enabled !== false) {
       fail(`TAA restore did not produce the TAA-only carrier: ${JSON.stringify(taaRestoredState)}`);
     }
@@ -880,14 +860,7 @@ try {
       undefined,
       { timeout: 5000 },
     );
-    const fixedTaaRestored = await waitForInspection(
-      (state) =>
-        frameIdOf(state) > frameIdOf(taaRestoredState) &&
-        state.dynamicResolution?.enabled === true &&
-        state.dynamicResolution?.coverageProducer === true &&
-        state.dynamicResolution?.internal !== null,
-      'fixed TAAU restore',
-    );
+    const fixedTaaRestored = await waitForTaaControl('taau', 'fixed TAAU restore');
     assertOnState(fixedTaaRestored, 'fixed TAAU after TAA restore');
     const fixedTaaRestoredReadback = await compositorReadback(captureLabel('taa-on-taau-restored'));
 
@@ -1026,11 +999,11 @@ try {
         onOffDifferent: true,
       },
       toggleTrace: {
-        taaOnly: { frame: frameIdOf(taaOnlyState), antialias: taaOnlyState.antialias, dynamicResolution: taaOnlyState.dynamicResolution },
-        fixedBeforeTaaOff: { frame: frameIdOf(fixedTaaBeforeToggle), dynamicResolution: fixedTaaBeforeToggle.dynamicResolution },
-        taaOff: { frame: frameIdOf(taaOffState), antialias: taaOffState.antialias, dynamicResolution: taaOffState.dynamicResolution },
-        taaRestored: { frame: frameIdOf(taaRestoredState), antialias: taaRestoredState.antialias, dynamicResolution: taaRestoredState.dynamicResolution },
-        fixedRestored: { frame: frameIdOf(fixedTaaRestored), dynamicResolution: fixedTaaRestored.dynamicResolution },
+        taaOnly: { frame: frameIdOf(taaOnlyState), antialias: taaOnlyState.antialias, dynamicResolution: taaOnlyState.dynamicResolution, temporal: taaOnlyState.temporal },
+        fixedBeforeTaaOff: { frame: frameIdOf(fixedTaaBeforeToggle), dynamicResolution: fixedTaaBeforeToggle.dynamicResolution, temporal: fixedTaaBeforeToggle.temporal },
+        taaOff: { frame: frameIdOf(taaOffState), antialias: taaOffState.antialias, dynamicResolution: taaOffState.dynamicResolution, temporal: taaOffState.temporal },
+        taaRestored: { frame: frameIdOf(taaRestoredState), antialias: taaRestoredState.antialias, dynamicResolution: taaRestoredState.dynamicResolution, temporal: taaRestoredState.temporal },
+        fixedRestored: { frame: frameIdOf(fixedTaaRestored), dynamicResolution: fixedTaaRestored.dynamicResolution, temporal: fixedTaaRestored.temporal },
       },
       taaResolutionComparison: {
         taaOnly: {

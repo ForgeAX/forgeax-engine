@@ -39,6 +39,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       discard;
     }
   }
-  let d = clamp(in.pos.z, 0.0, 1.0);
+  let d = saturate(in.pos.z);
   return vec4<f32>(d, d, d, 1.0);
 }

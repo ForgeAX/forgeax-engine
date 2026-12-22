@@ -8,6 +8,12 @@ fn d_ggx(ndoth: f32, alpha_r: f32) -> f32 {
 __FX_TPL_2__
 
 fn v_ggx_smith_correlated(ndotv: f32, ndotl: f32, alpha_r: f32) -> f32 {
+  if (__FX_MOBILE_BRDF__) {
+    let a = max(alpha_r, 0.001);
+    let gv = ndotl * (ndotv * (1.0 - a) + a);
+    let gl = ndotv * (ndotl * (1.0 - a) + a);
+    return 0.5 / max(gv + gl, 1e-5);
+  }
   let a2 = max(alpha_r * alpha_r, 1e-6);
   let ggx_v = ndotl * sqrt(a2 + (1.0 - a2) * ndotv * ndotv);
   let ggx_l = ndotv * sqrt(a2 + (1.0 - a2) * ndotl * ndotl);
@@ -15,7 +21,7 @@ fn v_ggx_smith_correlated(ndotv: f32, ndotl: f32, alpha_r: f32) -> f32 {
 }
 
 fn f_schlick(cos_theta: f32, f0: vec3<f32>, f90: f32) -> vec3<f32> {
-  let u = clamp(1.0 - cos_theta, 0.0, 1.0);
+  let u = saturate(1.0 - cos_theta);
   let u2 = u * u;
   return f0 + (vec3<f32>(f90) - f0) * (u2 * u2 * u);
 }
@@ -23,8 +29,11 @@ fn f_schlick(cos_theta: f32, f0: vec3<f32>, f90: f32) -> vec3<f32> {
 fn pbr_multiscatter_comp(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
   // Turquin (2019) / UE EnergyConservation direct-light GGX multiple-scattering factor:
   // 1 + F0 * (1 / Ess - 1), reusing the analytic split-sum DFG integral.
-  let dfg = env_approximate_dfg(roughness, ndotv);
-  let ess = max(dfg.x + dfg.y, 1e-4);
+  return pbr_comp_from_energy(f0, directDfgTerms(roughness, ndotv).energy);
+}
+fn pbr_comp_from_energy(f0: vec3<f32>, energy: f32) -> vec3<f32> {
+  if (__FX_MOBILE_BRDF__) { return vec3<f32>(1.0); }
+  let ess = max(energy, 1e-4);
   return vec3<f32>(1.0) + f0 * (1.0 / ess - 1.0);
 }
 
@@ -34,7 +43,7 @@ fn pbr_dielectric_kd(f0: vec3<f32>, spec_f90: f32, base: vec3<f32>, metallic: f3
   let one_minus_m = max(1.0 - metallic, 0.0);
   let f0_d = select(
     vec3<f32>(0.04),
-    clamp((f0 - base * metallic) / max(one_minus_m, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0)),
+    saturate((f0 - base * metallic) / max(one_minus_m, 1e-4)),
     one_minus_m > 1e-3,
   );
   let f_d = f_schlick(hdotv, f0_d, spec_f90);
@@ -125,15 +134,15 @@ fn punctual_specular_source(
     let segment = 2.0 * source.xyz;
     let r_dot_seg = dot(r, segment);
     let denom = max(dot(segment, segment) - r_dot_seg * r_dot_seg, 1e-8);
-    let t = clamp((dot(r, start) * r_dot_seg - dot(start, segment)) / denom, 0.0, 1.0);
+    let t = saturate((dot(r, start) * r_dot_seg - dot(start, segment)) / denom);
     closest = start + segment * t;
-    let line_alpha = clamp(alpha + half_len * 0.5 * inverseSqrt(max(dot(closest, closest), 1e-8)), 0.0, 1.0);
+    let line_alpha = saturate(alpha + half_len * 0.5 * inverseSqrt(max(dot(closest, closest), 1e-8)));
     energy = alpha / max(line_alpha, 1e-8);
   }
   if (source.w > 0.0) {
     let to_ray = dot(closest, r) * r - closest;
-    closest = closest + to_ray * clamp(source.w * inverseSqrt(max(dot(to_ray, to_ray), 1e-12)), 0.0, 1.0);
-    let sphere_alpha = clamp(alpha + source.w * 0.5 * inverseSqrt(max(dot(closest, closest), 1e-8)), 0.0, 1.0);
+    closest = closest + to_ray * saturate(source.w * inverseSqrt(max(dot(to_ray, to_ray), 1e-12)));
+    let sphere_alpha = saturate(alpha + source.w * 0.5 * inverseSqrt(max(dot(closest, closest), 1e-8)));
     let ratio = alpha / max(sphere_alpha, 1e-8);
     energy = energy * ratio * ratio;
   }
@@ -248,7 +257,7 @@ fn eval_pbr_brdf_aniso(
   let ndoth = max(dot(n, h), 0.0);
   let hdotv = max(dot(h, v), 0.0);
   let alpha_r = max(roughness * roughness, 0.002);
-  let aniso_c = clamp(anisotropy, 0.0, 1.0);
+  let aniso_c = saturate(anisotropy);
   let at = mix(alpha_r, 1.0, aniso_c * aniso_c);
   let ab = alpha_r;
   let tdoth = dot(aniso_t, h);
@@ -311,7 +320,7 @@ fn eval_pbr_brdf_ext(
   var v_term: f32;
   if (anisotropy > 0.001) {
     let ab = max(alpha_r, 0.002);
-    let aniso_c = clamp(anisotropy, 0.0, 1.0);
+    let aniso_c = saturate(anisotropy);
     let at = mix(ab, 1.0, aniso_c * aniso_c);
     let tdoth = dot(aniso_t, h);
     let bdoth = dot(aniso_b, h);
@@ -337,7 +346,7 @@ fn ibl_sheen_brdf(dot_nv: f32, sheen_rough: f32) -> f32 {
   let r_inv = 1.0 / (r + 0.1);
   let a = -1.9362 + r * 1.0678 + r2 * 0.4573 - r_inv * 0.8469;
   let b = -0.6014 + r * 0.5538 - r2 * 0.4670 - r_inv * 0.1255;
-  return clamp(exp(a * clamp(dot_nv, 0.0, 1.0) + b), 0.0, 1.0);
+  return saturate(exp(a * saturate(dot_nv) + b));
 }
 fn eval_direct_sheen(
   n: vec3<f32>,
@@ -402,7 +411,7 @@ fn eval_physical_brdf(
       let sheen_brdf = sheen_color * sheen * d_charlie(sheen_rough, ndoth) * v_neubelt(ndotv, max(ndotl, 1e-4)) * ndotl;
       let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
       let sheen_albedo = max(ibl_sheen_brdf(ndotv, sheen_rough), ibl_sheen_brdf(ndotl, sheen_rough));
-      let albedo_scale = clamp(1.0 - sheen * sheen_max * sheen_albedo, 0.0, 1.0);
+      let albedo_scale = saturate(1.0 - sheen * sheen_max * sheen_albedo);
       out = out * albedo_scale + sheen_brdf;
     }
     if (clearcoat > 0.0) {
@@ -413,7 +422,7 @@ fn eval_physical_brdf(
       let cc_a = cc_r * cc_r;
       let cc_d = d_ggx(ndoth, cc_a);
       let cc_v = 1.0 / (4.0 * hdotv * hdotv + 1e-5);
-      let cc_f = 0.04 + 0.96 * pow(clamp(1.0 - hdotv, 0.0, 1.0), 5.0);
+      let cc_f = 0.04 + 0.96 * pow(saturate(1.0 - hdotv), 5.0);
       let cc_spec = cc_d * cc_v * cc_f * spec_energy * ndotl_s;
       out = out * (1.0 - clearcoat * cc_f) + vec3<f32>(clearcoat * cc_spec);
     }

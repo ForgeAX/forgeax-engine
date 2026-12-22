@@ -102,7 +102,9 @@ fn cs_main(
   let closest_front = f32(atomicLoad(&wg_closest_front_mm)) * 0.001;
   let probe_valid = (num_back < 26u) && (closest_front > 0.01 * spacing);
   let raw_valid_f = select(0.0, 1.0, probe_valid);
-  let accum_cnt = rc_meta[probe_idx].reserved.x;
+  let rc_epoch = u_rc.params5.x;
+  let stale_epoch = (rc_epoch != 0u) && (rc_meta[probe_idx].reserved.y != rc_epoch);
+  let accum_cnt = select(rc_meta[probe_idx].reserved.x, 0u, stale_epoch);
   let prev_valid_f = clamp(rc_meta[probe_idx].world_offset_valid.w, 0.0, 1.0);
   let valid_alpha = 1.0 / min(f32(accum_cnt) + 1.0, 4.0);
   let valid_f = select(raw_valid_f, mix(prev_valid_f, raw_valid_f, valid_alpha), accum_cnt > 0u);
@@ -110,6 +112,7 @@ fn cs_main(
   if (flat == 0u) {
     rc_meta[probe_idx].world_offset_valid.w = valid_f;
     rc_meta[probe_idx].reserved.x = min(accum_cnt + 1u, 4u);
+    rc_meta[probe_idx].reserved.y = rc_epoch;
   }
 
   // 3. Convolve 8x8 Clarberg equal-area shared radiance -> 8x8 (6x6 + 1px border) irradiance atlas.

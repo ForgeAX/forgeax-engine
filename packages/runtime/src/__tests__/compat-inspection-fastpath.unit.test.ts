@@ -1,6 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   Camera,
   DirectionalLight,
@@ -15,6 +16,31 @@ import {
   createCompatInspection,
   inspectForwardScreenShadowEligibility,
 } from '../kernel-compat-inspection';
+import { KernelCompatTargetRegistry } from '../kernel-compat-targets';
+
+describe('display-only target planning', () => {
+  it('does no offscreen or snapshot work without targets or armed requests', () => {
+    const registry = new KernelCompatTargetRegistry(
+      {} as never,
+      {
+        setRenderTargetTextureResolver() {},
+      } as never,
+    );
+    const world = new World();
+    world.spawn({ component: Camera, data: {} }).unwrap();
+    const queries = vi.spyOn(world, 'query');
+    const allocate = vi.fn(() => 1);
+    const frame = registry.prepareFrame(world, 1280, 720, allocate, 1);
+    frame.commit(1, 1);
+    expect(frame.offscreenPasses).toHaveLength(0);
+    expect(frame.snapshotCopies).toHaveLength(0);
+    expect(frame.extraReadbacks).toHaveLength(0);
+    expect(frame.cameraViewSnapshotPasses).toHaveLength(0);
+    expect(queries).not.toHaveBeenCalled();
+    expect(allocate).not.toHaveBeenCalled();
+    expect(registry.prepareFrame(world, 720, 1280, allocate, 2)).toBe(frame);
+  });
+});
 
 describe('compat inspection fast-path & shadow lane deduplication', () => {
   it('returns gi directly without querying world or snapshotting assets when fields is ["gi"]', () => {
@@ -119,4 +145,27 @@ describe('compat inspection fast-path & shadow lane deduplication', () => {
     );
     expect(withoutCloudShadow.eligible).toBe(true);
   });
+});
+
+it('allows an explicit screen receiver for skin while respecting forced-off prepass and direct output', () => {
+  const world = new World();
+  world.spawn({ component: Camera, data: {} }).unwrap();
+  world.spawn({ component: MeshRenderer, data: {} }, { component: Skin, data: {} }).unwrap();
+  world
+    .spawn({
+      component: DirectionalLight,
+      data: { direction: [0, -1, 0], color: [1, 1, 1], intensity: 2, castShadow: true },
+    })
+    .unwrap();
+  const inspect = (extra: Record<string, unknown>) =>
+    inspectForwardScreenShadowEligibility(
+      world,
+      { renderPath: 'forward', ...extra } as never,
+      false,
+    );
+  const screen = { forwardDirectionalShadowReceiver: 'screen' };
+  expect(inspect({}).eligible).toBe(false);
+  expect(inspect(screen)).toMatchObject({ eligible: true, hasDirectionalShadow: true });
+  expect(inspect({ ...screen, forwardPrepass: false }).eligible).toBe(false);
+  expect(inspect({ ...screen, directOutput: true }).eligible).toBe(false);
 });

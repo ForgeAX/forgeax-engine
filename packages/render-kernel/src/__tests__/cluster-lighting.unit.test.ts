@@ -2,6 +2,11 @@ import type {
   KernelStandardCameraInput,
   KernelStandardLightInput,
 } from '@forgeax/engine-shader/kernel-srp';
+import {
+  FALLBACK_SCENE_UBO_FLOATS,
+  kernelMat4Multiply,
+  packFallbackSceneUniform,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   KERNEL_CLUSTER_HEADER_WORDS,
@@ -58,6 +63,81 @@ function makeIdentityView(camZ = 0): Float32Array {
 }
 
 describe('KernelClusterLightingBuilder', () => {
+  it('keeps the primary directional first, preserves source slots and separates locals with or without grid culling', () => {
+    const builder = new KernelClusterLightingBuilder();
+    const view = makeIdentityView(4);
+    const proj = makeOrthoReverseZ(-1, 1, -1, 1, 0.1, 10);
+    const camera: KernelStandardCameraInput = {
+      position: [0, 0, 4],
+      viewProj: kernelMat4Multiply(proj, view, new Float32Array(16)),
+      view,
+      proj,
+      near: 0.1,
+      far: 10,
+      projection: 'orthographic',
+    };
+    const lamp = {
+      id: 1,
+      kind: 'point',
+      position: [0, 0, 0],
+      range: 100,
+      color: [1, 1, 1],
+      intensity: 1,
+    } as const;
+    const fill = { ...lamp, id: 2, kind: 'directional', direction: [0, -1, 0] } as const;
+    const sun = { ...fill, id: 4, castShadow: true };
+    const lights: KernelStandardLightInput[] = [
+      lamp,
+      fill,
+      { ...lamp, id: 3, kind: 'spot' },
+      sun,
+      { ...fill, id: 5 },
+    ];
+    const grid = { x: 1, y: 1, z: 1 };
+    for (const flat of [false, true, false]) {
+      const stats = builder.build(lights, camera, 64, 64, 32, grid, flat);
+      const data = builder.getStorageWords();
+      expect(stats.active).toBe(!flat);
+      expect(Array.from(data.slice(data[9], (data[9] ?? 0) + (data[10] ?? 0)))).toEqual([3, 1, 4]);
+      expect(Array.from(data.slice(data[8], (data[8] ?? 0) + (data[3] ?? 0)))).toEqual([0, 2]);
+      if (!flat) {
+        const plan = builder.packFallbackTexture(lights);
+        const words = builder.getFallbackTextureBytes(plan.height);
+        const indices = new Uint32Array(words.buffer, words.byteOffset + 4 * plan.dirWordOffset, 3);
+        expect(Array.from(indices)).toEqual([3, 1, 4]);
+      }
+    }
+    builder.build(lights, camera, 64, 64, 0, grid);
+    const capped = builder.getStorageWords();
+    expect(capped[3]).toBe(0);
+    expect(Array.from(capped.slice(16))).toEqual([3, 1, 4]);
+    builder.build([fill], camera, 64, 64);
+    expect(Array.from(builder.getStorageWords().slice(16))).toEqual([0]);
+    builder.build([], camera, 64, 64);
+    expect(builder.getStorageWords()[10]).toBe(0);
+    expect(builder.getStorageWords()).toHaveLength(KERNEL_CLUSTER_HEADER_WORDS);
+  });
+
+  it('reserves a direct uniform row for a primary beyond the 32-light limit', () => {
+    const view = makeIdentityView(4);
+    const point = { kind: 'point', intensity: 1, color: [0, 0, 1] } as const;
+    const lights: KernelStandardLightInput[] = Array.from({ length: 35 }, (_, id) => ({
+      ...point,
+      id,
+    }));
+    lights.push({ id: 35, kind: 'directional', castShadow: true, intensity: 8, color: [1, 0, 0] });
+    const ubo = new Float32Array(FALLBACK_SCENE_UBO_FLOATS);
+    packFallbackSceneUniform(
+      ubo,
+      { width: 32, height: 32, camera: { viewProj: view, position: [0, 0, 4] }, lights },
+      undefined,
+    );
+    expect(ubo[27]).toBe(32);
+    expect(ubo[136 + 12]).toBe(0);
+    expect(ubo[136 + 7]).toBe(8);
+    expect(ubo[136 + 16 + 12]).toBe(1);
+  });
+
   it('extracts near/far accurately for Reverse-Z perspective and orthographic cameras', () => {
     const persp = makePerspectiveReverseZ(Math.PI / 3, 16 / 9, 0.25, 250);
     const [pNear, pFar] = resolveClusterCameraNearFar({ proj: persp });
@@ -165,6 +245,62 @@ describe('KernelClusterLightingBuilder', () => {
     expect(stats.admittedLocalLights).toBe(3);
     expect(stats.occupied).toBe(0);
     expect(stats.indexCount).toBe(0);
+  });
+
+  it('derives proj from viewProj * inv(view) when camera.proj is omitted and stays inactive on missing or singular view', () => {
+    const view = makeIdentityView(30);
+    const proj = makePerspectiveReverseZ((40 * Math.PI) / 180, 1, 0.1, 100);
+    const viewProj = new Float32Array(16);
+    for (let col = 0; col < 4; col++) {
+      for (let row = 0; row < 4; row++) {
+        viewProj[col * 4 + row] =
+          (proj[row] ?? 0) * (view[col * 4] ?? 0) +
+          (proj[4 + row] ?? 0) * (view[col * 4 + 1] ?? 0) +
+          (proj[8 + row] ?? 0) * (view[col * 4 + 2] ?? 0) +
+          (proj[12 + row] ?? 0) * (view[col * 4 + 3] ?? 0);
+      }
+    }
+    const lights: KernelStandardLightInput[] = [
+      { kind: 'point', position: [0, 0, 0.35], color: [1, 1, 1], intensity: 3, range: 0.6 },
+      { kind: 'point', position: [2.5, -2.5, 0.35], color: [0, 1, 1], intensity: 3, range: 0.6 },
+    ];
+
+    const explicitBuilder = new KernelClusterLightingBuilder();
+    const explicitStats = explicitBuilder.build(
+      lights,
+      { viewProj, view, proj, position: [0, 0, 30] },
+      512,
+      512,
+      1024,
+    );
+    const derivedBuilder = new KernelClusterLightingBuilder();
+    const derivedStats = derivedBuilder.build(
+      lights,
+      { viewProj, view, position: [0, 0, 30] },
+      512,
+      512,
+      1024,
+    );
+
+    expect(derivedStats.active).toBe(true);
+    expect(derivedStats.occupied).toBe(explicitStats.occupied);
+    expect(derivedStats.indexCount).toBe(explicitStats.indexCount);
+    const explicitFb = explicitBuilder.packFallbackTexture(lights);
+    const derivedFb = derivedBuilder.packFallbackTexture(lights);
+    expect(derivedFb.near).toBeCloseTo(explicitFb.near, 3);
+    expect(derivedFb.far).toBeCloseTo(explicitFb.far, 1);
+
+    const noViewStats = derivedBuilder.build(lights, { viewProj, position: [0, 0, 30] }, 512, 512);
+    expect(noViewStats.active).toBe(false);
+
+    const singularView = new Float32Array(16);
+    const singularStats = derivedBuilder.build(
+      lights,
+      { viewProj, view: singularView, position: [0, 0, 30] },
+      512,
+      512,
+    );
+    expect(singularStats.active).toBe(false);
   });
 
   it('encodes OP_SET_CLUSTER_DATA in SceneDeltaWriter', () => {

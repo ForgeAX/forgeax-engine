@@ -2,6 +2,7 @@ import atmosphereBackgroundRaw from './atmosphere-background.wgsl?raw';
 import atmosphereComposeRaw from './atmosphere-compose.wgsl?raw';
 import atmosphereCoordinatesRaw from './atmosphere-coordinates.wgsl?raw';
 import atmosphereCubemapRaw from './atmosphere-cubemap.wgsl?raw';
+import atmosphereIblPrefilterRaw from './atmosphere-ibl-prefilter.wgsl?raw';
 import atmosphereLutsRaw from './atmosphere-luts.wgsl?raw';
 import atmosphereLutsFragmentRaw from './atmosphere-luts-fragment.wgsl?raw';
 import atmosphereOpticsRaw from './atmosphere-optics.wgsl?raw';
@@ -150,17 +151,11 @@ export const ATMOSPHERE_BACKGROUND_WGSL = buildAtmosphereBackgroundSource(false)
 /** Single-authority physical sky background shader (`atmosphere-background.wgsl`) with 4x MSAA depth guard. */
 export const ATMOSPHERE_BACKGROUND_MSAA_WGSL = buildAtmosphereBackgroundSource(true);
 
-function buildAtmosphereComposeSource(msaaDepth: boolean): string {
-  let compose = preprocessWgsl(atmosphereComposeRaw, STANDARD_DEFINES);
-  compose = compose
-    .replace(
-      'if v.fogHeightOpacity.y==0.0 {return air;}',
-      'if v.fogHeightOpacity.y==0.0 || (depth>0.0 && v.fogSky.y>0.5) {return air;}',
-    )
-    .replace(
-      'if v.fogHeightOpacity.y!=0.0 {',
-      'if v.fogHeightOpacity.y!=0.0 && !(surface.depth>0.0 && v.fogSky.y>0.5) {',
-    );
+function buildAtmosphereComposeSource(msaaDepth: boolean, occlusion = false): string {
+  let compose = preprocessWgsl(atmosphereComposeRaw, {
+    ...STANDARD_DEFINES,
+    LIGHT_SHAFT_OCCLUSION: occlusion,
+  });
   if (msaaDepth) {
     compose = compose.replace(
       'var depth:texture_depth_2d;',
@@ -175,10 +170,15 @@ export const ATMOSPHERE_COMPOSE_WGSL = buildAtmosphereComposeSource(false);
 
 /** Single-authority aerial perspective + height fog compose shader (`atmosphere-compose.wgsl`, 4x MSAA depth). */
 export const ATMOSPHERE_COMPOSE_MSAA_WGSL = buildAtmosphereComposeSource(true);
+export const ATMOSPHERE_COMPOSE_OCCLUSION_WGSL = buildAtmosphereComposeSource(false, true);
+export const ATMOSPHERE_COMPOSE_MSAA_OCCLUSION_WGSL = buildAtmosphereComposeSource(true, true);
 
 /** Single-authority 6-face sky IBL cubemap capture shader (`atmosphere-cubemap.wgsl`). */
 export const ATMOSPHERE_CUBEMAP_WGSL = (() => {
-  const base = preprocessWgsl(atmosphereCubemapRaw, STANDARD_DEFINES);
+  const base = preprocessWgsl(atmosphereCubemapRaw, {
+    ...STANDARD_DEFINES,
+    SKY_IBL_CAPTURE_GAIN: true,
+  });
   const vsMarker = '@vertex\nfn atmosphere_cubemap_vs(';
   const idx = base.indexOf(vsMarker);
   if (idx < 0) {
@@ -198,3 +198,6 @@ fn atmosphere_cubemap_vs(
 }`;
   return [ATMOSPHERE_OPTICS_CORE_WGSL, helperized, entry].join('\n');
 })();
+
+/** Single-authority GGX FIS specular + cosine-hemisphere irradiance cubemap prefilter shader. */
+export const ATMOSPHERE_IBL_PREFILTER_WGSL = atmosphereIblPrefilterRaw;

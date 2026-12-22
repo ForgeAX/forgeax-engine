@@ -69,6 +69,7 @@ export { type MeshBinEncodeError, packMeshBin, prepareMeshData } from './mesh-da
 export * from './mesh-distance-field-product';
 export * from './mesh-draw-description';
 export * from './mesh-material-slots';
+export { validateMeshPayload } from './mesh-payload-validate';
 export type { ReadonlyMeshAttributeWindow } from './mesh-storage';
 export {
   copyMeshAttribute,
@@ -120,4 +121,3 @@ export {
   visitVertexUvAliases,
 } from './vertex-attribute-layout';
 export { type WithVertexColorsOptions, withVertexColor, withVertexColors } from './vertex-color';
-export * from './visibility-distance-field';

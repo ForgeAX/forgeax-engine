@@ -7,9 +7,12 @@ import {
   addClusterLodSelectPass,
   addDebugAndUiOverlayPasses,
   addDepthResolvePass,
+  addGeometryRoutingDebugPass,
   addLensFlarePasses,
+  addLocalExposurePasses,
   addMotionBlurPass,
   addOpaqueScenePass,
+  addPlanarDepthPrefilterPass,
   addPresentBlitPass,
   addSkyboxPass,
   addSsrSceneColorHistoryPass,
@@ -499,10 +502,11 @@ function buildPostGlareOrBloomInputs(
   topology: KernelStandardGraphTopology,
   allocated: StandardGraphTargets,
   postHalf: KernelGraphTextureHandle | undefined,
+  bloomHalf = postHalf,
 ): Result<KernelGraphTextureHandle | undefined, KernelError> {
   let bloomTopMip: KernelGraphTextureHandle | undefined;
   if (topology.bloomEnabled) {
-    const bloomRes = addStandardBloomV2Passes(builder, topology, allocated.targets, postHalf);
+    const bloomRes = addStandardBloomV2Passes(builder, topology, allocated.targets, bloomHalf);
     if (!bloomRes.ok) return bloomRes;
     bloomTopMip = bloomRes.value;
   }
@@ -525,12 +529,24 @@ export function buildDirectPostAndPresentPhase(
     allocated.targets.currentColor.id !== allocated.outputTarget.id &&
     !hasFusedBeforePresentFeature(features, topology)
   ) {
-    const blit = addPresentBlitPass(
-      builder,
-      allocated.targets.currentColor,
-      allocated.outputTarget,
-    );
-    if (!blit.ok) return blit;
+    if (topology.planarDepthPrefilter === true) {
+      const prefilterDepthRes = resolveDebugOverlayDepth(builder, topology, allocated);
+      if (!prefilterDepthRes.ok) return prefilterDepthRes;
+      const prefilter = addPlanarDepthPrefilterPass(
+        builder,
+        allocated.targets.currentColor,
+        prefilterDepthRes.value,
+        allocated.outputTarget,
+      );
+      if (!prefilter.ok) return prefilter;
+    } else {
+      const blit = addPresentBlitPass(
+        builder,
+        allocated.targets.currentColor,
+        allocated.outputTarget,
+      );
+      if (!blit.ok) return blit;
+    }
     allocated.targets.setCurrentColor(allocated.outputTarget);
   }
   if (topology.hasDebugLines) {
@@ -627,7 +643,15 @@ export function buildStandardPostAndPresentPhase(
   const afterMbRes = runFeatureStages(builder, features, allocated.targets, ['after-motion-blur']);
   if (!afterMbRes.ok) return afterMbRes;
 
-  const glareRes = buildPostGlareOrBloomInputs(builder, topology, allocated, postHalf);
+  let gradeSource = allocated.targets.currentColor;
+  let bloomHalf = postHalf;
+  if (topology.localExposure && postHalf !== undefined) {
+    const local = addLocalExposurePasses(builder, topology, allocated.targets, postHalf);
+    if (!local.ok) return local;
+    gradeSource = local.value.scene;
+    bloomHalf = local.value.bloom;
+  }
+  const glareRes = buildPostGlareOrBloomInputs(builder, topology, allocated, postHalf, bloomHalf);
   if (!glareRes.ok) return glareRes;
   const glareOrBloomTex = glareRes.value;
 
@@ -646,7 +670,7 @@ export function buildStandardPostAndPresentPhase(
     topology,
     features,
     allocated,
-    preTonemapHdr,
+    gradeSource,
     glareOrBloomTex,
   );
   if (!tmRes.ok) return tmRes;
@@ -714,7 +738,7 @@ function addClusterLodDebugRasterIfNeeded(
   allocated: StandardGraphTargets,
   isMsaa: boolean,
 ): Result<void, KernelError> {
-  if (topology.clusterLodDebug !== true || isMsaa) return ok(undefined);
+  if (isMsaa || topology.clusterLodDebug !== true) return ok(undefined);
   const clDbg = addClusterLodDebugRasterPass(builder, allocated.mainDepth, topology.renderScale);
   if (!clDbg.ok) return clDbg;
   allocated.targets.setExtra('cluster-lod-vis-id', clDbg.value);
@@ -1057,6 +1081,11 @@ export function addSrpGeometryFinalizePasses(
   allocated: StandardGraphTargets,
   isMsaa: boolean,
 ): Result<void, KernelError> {
+  if (!isMsaa && topology.geometryRoutingDebug === true) {
+    const grDbg = addGeometryRoutingDebugPass(builder, allocated.mainDepth, topology.renderScale);
+    if (!grDbg.ok) return grDbg;
+    allocated.targets.setExtra('geometry-routing-id', grDbg.value);
+  }
   const postSub = addGeometryPostSubpasses(builder, topology, allocated, isMsaa);
   if (!postSub.ok) return postSub;
   if (allocated.ssrHistoryWrite !== undefined) {

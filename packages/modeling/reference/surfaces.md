@@ -123,8 +123,7 @@ smooth shared edge stays as matched.
 
 `validate({ layout })` reports `patch-layout` warnings (`detail.check`): the plan
 (`layout-rows`: a direction with fewer control rows than its matched sides need, level + 1
-per matched side, 2 per feature side, 1 per free side; `layout-net`: a primary over 8 per
-direction, or a built net other than planned; `layout-degree`: matched sides of different
+per matched side, 2 per feature side, 1 per free side; `layout-net`: a built net other than planned; `layout-degree`: matched sides of different
 degree along the edge; `layout-feature-unplaced`: a listed feature line on no side;
 `layout-unbuilt`: the layout, or a patch without geometry, was not built, so nothing was
 measured), and once built: `layout-fit` (a patch fit to points that did not converge or
@@ -146,7 +145,7 @@ A layout from a published surfacing table enters directly.
 isoparms start at the knots and split until every segment stays within `chord` meters
 (default 0.001) of the surface and turns its tangent by at most `angle` degrees
 (default 12), up to `maxSegments` per direction (a warning reports the cap). Patches join
-edge first (`src/surface-seams.ts`): each call keeps a seam table of the side pairs
+edge first: each call keeps a seam table of the side pairs
 that share a part within the larger of `weld` and `snap` (found geometrically, so calls
 without a layout weld too; with `layout`, its declared side pairs as well; a side part pairs
 with its closest partner only, so a thin blend band pairs with both its neighbours, not they
@@ -181,9 +180,10 @@ hold only inside one `surface` call: separate calls never weld, which `validate`
 so a trim passing near a grid node leaves no sliver, and quads
 bending out of plane by more than five times the model tolerance (half the validate limit, so shell walls stay under it) split along their shorter
 diagonal (`nonPlanar: 'keep'` keeps them for later subdivision; an `info` diagnostic
-counts the split). uv0 is the domain in meters (mean isoparm lengths), uv1 the
-normalized domain for decals and text. The journal records a summary of each control
-net.
+counts the split). UV0 uses meters (mean isoparm lengths). Normalized patch
+coordinates stay in a separate corner channel. To use them for decals, call
+`m.uv.fromPatch({ mode: 'intrinsic', channel: 'uv1' })` before assigning the
+decal material. The journal records a summary of each control net.
 
 `region2d` covers 2D outlines with holes for contours, text and panel layouts:
 `union`, `difference`, `intersection`, `xor`, `offset(region, delta, { join, miterLimit,
@@ -212,8 +212,7 @@ is still a `curve-inflection` issue (so an accidental wiggle on a designed S sti
 
 | Surface | Contract |
 |:--|:--|
-| `surfaceField(mesh, surfaces?, { tolerance? })` | Normal, Gaussian and mean curvature of every render vertex. A vertex whose `uv1` (the normalized patch domain `m.surface` writes) maps onto a given patch within `tolerance` (default 2e-5 m) is exact (one Gauss-Newton step removes the float32 rounding; its normal keeps the mesh side). Elsewhere: the exported vertex normal and a quadric `z = ax^2 + bxy + cy^2` fitted over the one-ring (two-ring below five neighbours), vertices welded by position and normal so UV seams do not cut the neighbourhood and sharp edges do. Mesh estimates depend on the tessellation (about 4 % of the mean curvature on a 2 mm chord) and amplify facet noise; mirrored or later-edited vertices fall back to them |
-| `surfaceDeviation(surfaces, target, options?)` | Sampled, bidirectional deviation from NURBS patches to points, a mesh or other surfaces. Defaults: tolerance 1e-4 m and 24 samples per parameter direction. `toSurfaces` measures target samples against the patches; mesh and surface targets also report `toTarget` for patch samples against the target. The directions pass independently: a target covering only part of the patches can fail `toTarget` even when `toSurfaces` passes. The report includes max, mean, RMS, p95, signed normal range, worst sample and shares within each distance band |
+| `surfaceField(mesh, surfaces?, { tolerance?, domain? })` | Normal, Gaussian and mean curvature of every render vertex. Local exports carry their own patch coordinates. When cloning or transferring a mesh, supply `domain: sidecar.vertexDomain`. For a mesh that explicitly encodes patch coordinates as a texture set, name that set with `domain`. A vertex whose patch coordinates map onto a given patch within `tolerance` (default 2e-5 m) is exact (one Gauss-Newton step removes the float32 rounding; its normal keeps the mesh side). Elsewhere: the exported vertex normal and a quadric `z = ax^2 + bxy + cy^2` fitted over the one-ring (two-ring below five neighbours), vertices welded by position and normal so UV seams do not cut the neighbourhood and sharp edges do. Mesh estimates depend on the tessellation (about 4 % of the mean curvature on a 2 mm chord) and amplify facet noise; mirrored or later-edited vertices fall back to them |
 | `zebraStripes(field, surfaces, { eye \| direction, right, up, width?, orientation?, refine? })` | Reflected parallel light tubes: the view ray reflected about the normal, its angle around the stripe axis (`orientation` degrees from screen right, default 0) in stripes of `width` degrees (default 4). Triangles split exactly on the stripe borders of the linearly interpolated angle; a triangle spanning more than two stripes subdivides (up to `refine`, default 3) and re-evaluates exact patch points and normals when its corners share a patch |
 | `highlightLines(surfaces, { field: 'reflection', eye \| direction, right, up, width?, orientation? } \| { field: 'isophote', direction, step } \| { field: 'section', normal, step, origin? }, weld?)` | Highlight lines as curves: `reflection` uses the zebra's own phase (one definition), so the lines are the stripe borders at multiples of `width`; `isophote` the view-independent lines where the angle between the patch normal (dS/du x dS/dv) and `direction` is a multiple of `step` degrees (n · direction = cos(k · step), `step` in (0, 90]); `section` cuts planes `p · normal = origin + k · step`, with positive `step` and `origin` in meters (default 0). Each patch is sampled on a 64 x 64 parameter grid, marching squares find the level crossings, each is bisected onto the exact level, polylines chain across patches where their ends meet within `weld` (default 1e-6 x the scene diagonal), and each chain (8 points and 1 % of the diagonal at least) is fit with a cubic `approximate` (a control point per 3 points, at most 48). Returns `{ lines: { curve, level (degrees, or meters for section), patches (crossed, in order) }[] }`, deterministic |
 | `curvatureShading(field, { kind: 'gaussian' \| 'mean', range? })` | Diverging blue (negative), white, red (positive) per vertex; `range` (1/m^2 or 1/m) maps to the ends, default per scene: the 95th percentile of the absolute value. Colors are linear (display color squared) |
@@ -222,20 +221,26 @@ is still a `curve-inflection` issue (so an accidental wiggle on a designed S sti
 | `checkSurfaceQuality({ surfaces, curves }, options?)` | The report below; `m.validate({ surfaceQuality: true \| options })` runs it on the session's patches and feature lines |
 | `curveFairness(line, fairness?)` | One curve's arc length, curvature, inflections, spikes and curvature rate |
 
-`checkSurfaceQuality` returns `{ pass, thresholds, surfaces, edges, curves, issues }`;
-every issue is an `Issue` (`code`, `severity` `warn`, `detail`); `detail.subject` is the id it
-concerns and the rest its located detail:
+`checkSurfaceQuality` returns `{ pass?, thresholds, surfaces, edges, curves, issues, coverage }`.
+By default it reports factual measurements (`net`, `gap`, `angle`, `curvature`, `rate`, `achieved`,
+`inflections`, `spikes`, `curvatureRate`, `rateRatio`) without imposing aesthetic thresholds:
+`pass` is omitted (`undefined`) on the report, surfaces, edges, and curves whenever no applicable
+constrained subject was evaluated (for example edge-only limits on a single patch with no seams,
+`maxNet` on curves with no patches, or empty/unmatched class limits); only actually evaluated
+constraints or empty-input `nothing-checked` produce `pass: true | false`. Every emitted issue is
+an `Issue` (`code`, `severity` `warn`, `detail`); `detail.subject` is the id it concerns and the
+rest its located detail:
 
-| Code | Check | Default threshold |
+| Code | Check | Opt-in constraint (omitted by default) |
 |:--|:--|:--|
-| `surface-density` | control net per patch, compared as [longer, shorter] direction | `maxNet` [8, 6]; a 10 x 8 net fails |
-| `surface-continuity` | every shared edge (`a:side\|b:side`, sides `u0 u1 v0 v1`): G0 largest gap, G1 largest kink between the cross-edge tangents, G2 largest jump of the cross-edge normal curvature; `achieved` (`none`, `G0`, `G1`, `G2`) below `required` fails | `position` 1e-4 m, `angle` 0.5 degrees, `curvature` per scene (5 % of the larger curvature, at least `curvatureFloor`, default 0.01 1/m) or absolute; `continuity` G1 |
-| `curve-inflection` | the binormal of a feature line turns over between samples whose curvature exceeds 1 % of the line's maximum, away from the outer 1 % at each end | `maxInflections` 0 |
-| `curve-spike` | a curvature peak rising above both neighbouring valleys by `spike` x the median curvature (at least 1 / length) over less than a fifth of the line | `spike` 0.5 |
-| `curve-curvature-rate` | largest \|dk/ds\| and its ratio to max curvature / length | `maxRateRatio` 15 (a fair arc is under 1, a quarter ellipse of axis ratio 3.3 is 8, a densely interpolated noisy trace over 50; near-straight lines with max curvature x length below 0.05 report 0); `maxCurvatureRate` (1/m^2) per scene |
-| `surface-fairness` | interior isoparms of every patch (`isoparms` per direction, default 5 at 1/6 ... 5/6; 0 turns it off) run the curve fairness checks above: a sparse net can still ripple (an 8 x 6 panel with interior points alternating 2 mm, or a 1.5 mm zig-zag loft section, fails); detail `along`, `parameter`, inflections, spikes, rate ratio and the point | the `fairness` thresholds; a patch's own `inflections: { u?, v? }` (declared on the `m.surface` patch, for example `{ v: 1 }` for a wheel-arch flare) sets `maxInflections` for its isoparms in that direction only, so a designed S-shape passes while ripples (extra inflections, spikes, the other direction) still fail |
-| `highlight` | opt-in with `highlights` (the `highlightLines` options, for example `{ field: 'reflection', eye, right, up, width: 3 }`): `curveFairness` on every fitted highlight line, one issue per failing line with `level`, `patches`, `point`, `inflections`, `spikes`, `rateRatio`, `curvatureRate` and `rateAt`. Designed shapes are exempt only by declaration. Inflections: each crossed patch's `inflections` in the direction the line runs on it, plus one per feature-line `inflections` range whose middle lies on that patch, allow that many over the line's part on the patch (summed per patch run, not per line). Tangent breaks: the line is split, each side judged alone, where it crosses a shared edge a feature line declares `G0`/`G1`, or a contact edge of a blend band whose `transition.continuity` is `G1` (`blends` record their `continuity` there; a layout `transition` patch takes its layout blend's, else `G1`) or that realizes a declared crease (a `G0`/`G1` feature line runs inside it; the band's own lines are the crease's rounding and are not judged). Adjacency and measured angles never exempt a joint, so a kink on a G2 joint is reported; a narrow undeclared G2 band still turns lines sharply and may flag | the `fairness` thresholds; the `quality-body` example: the right body 0 findings, the densely interpolated trace 105 of 107 lines, a 0.2 mm bump (sigma 20 mm) on a crowned panel 4 |
-| `nothing-checked` | no patches and no feature lines were recorded, so nothing was checked (a mesh-only session never passes vacuously); with `highlights`, also when no highlight line was extracted (check the view or field) | - |
+| `surface-density` | control net per patch, compared as `[longer, shorter]` direction | `maxNet` (e.g. `[8, 6]`); unset measures `net` without failing |
+| `surface-continuity` | every shared edge (`a:side\|b:side`, sides `u0 u1 v0 v1`): gap, kink angle, cross-edge normal curvature jump, curvature-rate jump, and `achieved` (`none`, `G0`, `G1`, `G2`, `G3`); default classification tolerances for `achieved` are `position` 1e-5 m, `angle` 0.1 deg, `curvature` 5% (floor 0.01 1/m), `rate` 0.1 | `continuity` (`G0`/`G1`/`G2`/`G3`), a feature line or transition's declared `continuity`, or an explicit single-metric limit (`position`, `angle`, `curvature`, `rate`, or `classes.<cls>.*`); explicit single limits check only that metric without inferring another constraint |
+| `curve-inflection` | the binormal of a feature line turns over between samples whose curvature exceeds 1 % of the line's maximum, away from the outer 1 % at each end | `fairness.maxInflections` (unset measures `inflections` without failing) |
+| `curve-spike` | a curvature peak rising above both neighbouring valleys by `spike` x the median curvature (at least 1 / length) over less than a fifth of the line | `fairness.spike` (measured at 0.5 when omitted; fails only when explicitly set) |
+| `curve-curvature-rate` | largest \|dk/ds\| and its ratio to max curvature / length (near-straight lines with max curvature x length below 0.05 report 0) | `fairness.maxCurvatureRate` (1/m^2) or `fairness.maxRateRatio` (dimensionless); unset measures without failing |
+| `surface-fairness` | interior isoparms of every patch (`isoparms` per direction, default 5 at 1/6 ... 5/6; 0 turns it off) evaluated with `curveFairness`; detail `along`, `parameter`, inflections, spikes, rate ratio and point | explicit `fairness` limits (or a patch's declared `inflections: { u?, v? }`) |
+| `highlight` | opt-in with `highlights` (`highlightLines` options): joint jumps on undeclared kinks, plus `curveFairness` on fitted highlight lines when `fairness` limits are given. Designed shapes are exempt by declaration (`inflections`, `G0`/`G1` feature lines, or `G1` blend transitions) | `highlights` (for joint jump checks) + explicit `fairness` limits for curve-fairness issues |
+| `nothing-checked` | no patches and no feature lines were recorded, so nothing was checked (sets `pass: false` so an empty session never passes vacuously); with `highlights`, also when no highlight line was extracted | always checked on empty input |
 
 Sides pair when two samples of one side (`samples` per side, default 16) project within
 `adjacency` (default 1 mm) onto a side of another patch running the same way; a closed
@@ -258,23 +263,12 @@ hard line.
   triangulation), lifted along its faces' normals over the shaded body;
   `projectOverlay(mesh, 'edges', bounds)` keeps only edges with an end inside `bounds`, and
   `model.render --overlays '["edges"]' --frame [...]` uses the frame for a close-up.
-- **`checkEdgeFlow(mesh, featureLines, options?)`** (also `m.validate({ edgeFlow })`):
-  `feature-loop` (warn): a feature line whose on-line edges (both ends within `tolerance`,
-  default 0.5 mm, spanning their own length along it) cover less than `coverage` (default
-  0.98) of it or form more than one chain, with the uncovered ranges and points;
-  `aspect` (warn): faces whose principal in-plane extents differ by more than `maxAspect`
-  (default 4); `size-ratio` (warn): neighbours whose linear sizes differ by more than
-  `maxSizeRatio` (default 2); `triangles` and `poles` (info): counts with located examples
-  (interior valence other than 4, boundary valence above 3). Faces tagged `support` (support
-  strips and blend bands) are thin by design: they skip the shape limits, their triangles
-  are not counted, and nor are poles on them. The cut cells along a blend's seam (tagged
-  `trim`) are their own group with looser limits: `trim-aspect` (warn) above `maxTrimAspect`
-  (default 8) and `trim-size-ratio` (warn) above `maxTrimSizeRatio` (default 4), twice and
-  four times the quad limits since a cut cell is about half a quad (a clean seam measures
-  aspect p95 4.6, max 5.2 and size ratio max 2.9); slivers where an outline grazes a grid
-  line are findings. Their triangles and poles are not counted. The report also has the aspect and size
-  distributions (max, p50, p95, over), the `trim` group's (`faces`, `triangles`, `aspect`,
-  `sizeRatio`) and quad/triangle/n-gon counts.
+- `checkEdgeFlow(mesh, featureLines, options?)` and `m.validate({ edgeFlow })`
+  report line coverage, gaps, aspect and adjacent size ratios. The geometric
+  matching tolerance defaults to 0.5 mm. Supply `coverage`, `maxAspect` or
+  `maxSizeRatio` to check a project limit. Tags such as `support` and `trim`
+  do not grant exemptions. Use `faces` to measure a chosen region.
+
 - **`m.meshQuality(faces?, limits?, { flow? })`** (also `m.validate({ quality: [{ part, limits? }] })`):
   triangle tiling quality for stylized faceting, where the ideal is
   the equilateral tiling rather than quads. Over the triangles of the faces (n-gons are
@@ -283,18 +277,16 @@ hard line.
   interior vertices (off open boundaries, every incident face measured) by valence and the
   share of valence 3 or at least 9 (fans and spikes); the 95th-percentile and largest ratio
   of the mean edge lengths of two faces sharing an edge; triangles per square meter.
-  `failed` names the `limits` exceeded (default `MESH_QUALITY_LIMITS`: aspect p50 2, p90 4,
-  above 6 at most 2 %, smallest-angle p10 at least 20 degrees, bad valence at most 1 %,
-  size ratio p95 at most 2; compared up to 1e-9 rounding). In `validate`, each `part` (a
-  tag, else a label) that fails is a `mesh-quality` warning with `failed` and the report;
-  a part that names no face is one with `reason: 'unknown-part'`.
+  `failed` names only the caller-supplied `limits` exceeded (empty when no limits are passed;
+  compared up to 1e-9 rounding). In `validate`, each `part` (a
+  tag, else a label) that exceeds its caller-supplied `limits` is a `mesh-quality` warning with
+  `failed` and the report; a part that names no face is one with `reason: 'unknown-part'`.
   `m.meshQuality(faces?, limits?, { flow })` also measures how the triangles follow `flow`
   guides (the same `{ faces?, flow }` list as remesh `direction`): the angle between each
   triangle's longest edge and its guide's flow at the centroid (at most 90 degrees), over
   triangles of aspect 1.5 or more; rounder ones are the `skipped` share. `flow: { p50, p75,
-  measured, skipped }`, gated by `flowP75` (20 degrees) and `flowSkipped` (0.4), so a
-  near-isotropic tiling cannot pass by skipping. The one owner of the flow measure: plan
-  gates and remesh reports call it.
+  measured, skipped }`, checked only when the caller passes `flowP75`, `flowSkipped`, or
+  `flowBorderShare` in `limits`.
 - **Isoparm export**: `m.surface({ nonPlanar: 'keep', spacing: 'even' })` keeps the
   isoparm quads and spaces each patch's isoparms evenly in arc length at about the finer
   direction's cell size for the whole call (C0 knot lines stay), refining again where a

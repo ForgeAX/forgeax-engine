@@ -35,15 +35,10 @@ export function validateMeshDistanceField(
   field: MeshDistanceField,
 ): Result<void, { readonly code: 'distance-field-invalid'; readonly message: string }> {
   const policy = field.policy;
-  if (
-    !policy ||
-    (policy.kind !== 'signed-solid' &&
-      policy.kind !== 'two-sided' &&
-      policy.kind !== 'sampled-visibility')
-  ) {
+  if (!policy || (policy.kind !== 'signed-solid' && policy.kind !== 'two-sided')) {
     return err({ code: 'distance-field-invalid', message: 'unknown distance-field policy' });
   }
-  const maxAxis = policy.kind === 'sampled-visibility' ? 128 : 68;
+  const maxAxis = 68;
   const dimsOk =
     field.dimensions.length === 3 &&
     field.dimensions.every((v) => Number.isInteger(v) && v >= 3 && v <= maxAxis);

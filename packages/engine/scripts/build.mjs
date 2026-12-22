@@ -29,10 +29,73 @@ if (check) process.exit(0);
 // Facades are independent forwarding modules. Build their complete inventory
 // before publication; replacing each file atomically keeps concurrent readers
 // from observing a missing directory or a truncated module.
+const CLI_ENTRYPOINT_SOURCE = `#!/usr/bin/env node
+try {
+  await import('@forgeax/engine-devkit/cli');
+} catch (error) {
+  if (error?.code !== 'ERR_MODULE_NOT_FOUND' && error?.code !== 'MODULE_NOT_FOUND') throw error;
+  const match = /Cannot find (?:package|module) '([^']+)'/.exec(String(error?.message ?? ''));
+  const specifier = match?.[1];
+  const missingPackage =
+    specifier === undefined
+      ? undefined
+      : specifier.startsWith('@')
+        ? specifier.split('/').slice(0, 2).join('/')
+        : specifier.split('/')[0];
+  const { readFile } = await import('node:fs/promises');
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
+  } catch {
+    throw error;
+  }
+  const bundled = new Set(
+    Array.isArray(manifest?.bundledDependencies) ? manifest.bundledDependencies : [],
+  );
+  const external = new Set(
+    [
+      ...Object.keys(manifest?.dependencies ?? {}),
+      ...Object.keys(manifest?.optionalDependencies ?? {}),
+    ].filter((name) => !bundled.has(name)),
+  );
+  if (
+    !bundled.has('@forgeax/engine-devkit') ||
+    missingPackage === undefined ||
+    !external.has(missingPackage)
+  ) {
+    throw error;
+  }
+  const version =
+    typeof manifest.version === 'string' && manifest.version.length > 0 ? manifest.version : '';
+  const spec = version ? \`@forgeax/engine@\${version}\` : '@forgeax/engine';
+  const tarball = version ? \`./forgeax-engine-\${version}.tgz\` : './forgeax-engine-<version>.tgz';
+  process.stderr.write(
+    [
+      \`forgeax: missing external runtime dependency '\${missingPackage}' while starting \${spec}.\`,
+      String(error.message),
+      '',
+      'This directory appears to be an unpacked @forgeax/engine tarball whose npm registry',
+      'dependencies have not been installed. Do not run \`npm install\` inside this directory:',
+      'internal @forgeax/* packages are bundled in node_modules/ and are not published separately.',
+      '',
+      'Install @forgeax/engine with a package manager instead:',
+      \`  npm install -g \${spec}\`,
+      \`  npm install -g \${tarball}\`,
+      \`  npx -y \${spec} --help\`,
+      '',
+      'To prepare a self-contained local installation directory from the tarball:',
+      \`  npm install --prefix <target-dir> \${tarball}\`,
+      '',
+    ].join('\\n'),
+  );
+  process.exitCode = 1;
+}
+`;
+
 const outputs = new Map([
   ['index.mjs', "export * from '@forgeax/engine-runtime';\n"],
   ['index.d.ts', "export * from '@forgeax/engine-runtime';\n"],
-  ['bin/forgeax.mjs', "#!/usr/bin/env node\nimport '@forgeax/engine-devkit/cli';\n"],
+  ['bin/forgeax.mjs', CLI_ENTRYPOINT_SOURCE],
 ]);
 for (const { source, subpath, hasDefault } of publicEngineFacades(members)) {
   const defaultExport = hasDefault ? `export { default } from '${source}';\n` : '';

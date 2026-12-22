@@ -111,6 +111,34 @@ const rootPathJson = schema({ ...root, path: string, json: boolean });
 const rootArtifactJson = schema({ ...root, artifact: string, json: boolean });
 
 const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
+  api: schema({
+    ...root,
+    query: described(
+      string,
+      'Exact public symbol, dotted member, or comma-separated batch (e.g. Materials.standard,mat4.lookAt,WaterZoneInput); falls back to WGSL contracts when no TS symbol matches.',
+    ),
+    facade: described(
+      string,
+      'Filter or list one @forgeax/engine/<facade> subpath (e.g. render, water, devkit/plugin-build).',
+    ),
+    search: described(
+      string,
+      'Case-insensitive substring search across public @forgeax/engine exports, interface members, and module augmentations.',
+    ),
+    wgsl: described(
+      string,
+      'Inspect public Engine WGSL struct/function contracts (e.g. SurfaceInput,SurfaceData, SingleLayerWaterSurfaceInput, or list).',
+    ),
+    limit: described(
+      integer,
+      'Maximum symbols returned for list/search/wgsl queries (default 40, max 200).',
+    ),
+    values: described(
+      boolean,
+      'Also inspect runtime values/keys/defaults for exported constants and parameter tables.',
+    ),
+    json: boolean,
+  }),
   'backend.start': schema({ ...root, hostPack: string }),
   'backend.status': rootOnly,
   'backend.stop': rootOnly,
@@ -813,6 +841,15 @@ export function createUnifiedCommandContributions(
     );
 
   return [
+    command(
+      'api',
+      'Inspect Engine API',
+      'Resolves exact TypeScript declarations from installed @forgeax/engine facade .d.ts files without scanning project sources.',
+      async (args) =>
+        (await import('../api-inspect.js')).apiInspectCommand(rootArgs(projectRoot, args) as never),
+      'host',
+      { schema: commandSchemas.api },
+    ),
     ...createOperationHistoryTools(projectRoot),
     ...modelingContributions(projectRoot),
     createModelReplayTool(projectRoot),

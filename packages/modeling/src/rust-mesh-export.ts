@@ -34,6 +34,12 @@ import type { ExportTopology } from './mesh-topology';
 import type { OpDiagnostic } from './ops';
 
 const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
+const EXPORTED_VERTEX_DOMAIN = new WeakMap<MeshAsset, Float32Array>();
+
+/** @internal Retrieve tracked `[patchId, u, v]` per render vertex without polluting MeshAsset.attributes. */
+export function getExportedVertexDomain(mesh: MeshAsset): Float32Array | undefined {
+  return EXPORTED_VERTEX_DOMAIN.get(mesh);
+}
 
 interface RawRustErrorPayload {
   readonly code?: string;
@@ -267,6 +273,9 @@ function buildExportResultFromPacket(
   if (!slotsOk.ok) return slotsOk;
 
   const mesh = buildMeshAssetFromPacket(packet, meta, attributeStorage);
+  if (packet.vertexDomain !== undefined) {
+    EXPORTED_VERTEX_DOMAIN.set(mesh, packet.vertexDomain);
+  }
   const aabb: readonly [number, number, number, number, number, number] =
     packet.aabb.length >= 6
       ? [
@@ -306,6 +315,8 @@ function buildExportResultFromPacket(
     tagNames: [...meta.sidecar.tagNames],
     labelNames: [...meta.sidecar.labelNames],
     roleNames: [...meta.sidecar.roleNames],
+    ...(packet.vertexDomain === undefined ? {} : { vertexDomain: packet.vertexDomain }),
+    ...(packet.cornerDomain === undefined ? {} : { cornerDomain: packet.cornerDomain }),
   };
 
   return ok({ mesh, report, sidecar });

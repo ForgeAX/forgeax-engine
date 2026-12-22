@@ -34,7 +34,7 @@ fn brushedMetal(@builtin(position) position: vec4<f32>) -> PropTargets {
     // B=metallic (1.0). Material roughness scalar multiplies G!
     let ao = 0.94 + brush * 0.06;
     let rough = clamp(0.76 + (1.0 - brush) * 0.24 + (sheenBand - 0.5) * 0.12, 0.65, 1.0);
-    let height = clamp(0.5 + (brush - 0.5) * 0.45 + (sheenBand - 0.5) * 0.12, 0.0, 1.0);
+    let height = saturate(0.5 + (brush - 0.5) * 0.45 + (sheenBand - 0.5) * 0.12);
 
     return PropTargets(
         vec4<f32>(srgb_to_linear(vec3<f32>(tint)), 1.0),
@@ -59,7 +59,7 @@ fn terracottaCeramic(@builtin(position) position: vec4<f32>) -> PropTargets {
     var ceramicSrgb = mix(clayDeep, clayWarm, clayBody * 0.72 + latheWave * 0.18);
     ceramicSrgb = ceramicSrgb * (0.92 + finePores * 0.14);
 
-    let height = clamp(0.55 + (latheWave - 0.5) * 0.22 + (clayBody - 0.5) * 0.12 + (finePores - 0.5) * 0.10, 0.0, 1.0);
+    let height = saturate(0.55 + (latheWave - 0.5) * 0.22 + (clayBody - 0.5) * 0.12 + (finePores - 0.5) * 0.10);
     let ao = clamp(0.92 + latheWave * 0.08, 0.85, 1.0);
     let rough = clamp(0.70 + (1.0 - clayBody) * 0.12 + (1.0 - finePores) * 0.06, 0.64, 0.88);
 
@@ -76,7 +76,7 @@ fn frostedGlassHeight(@builtin(position) position: vec4<f32>) -> @location(0) f3
     let uv = position.xy / params._textureSize;
     let frostMacro = periodic_fbm(uv, vec2<i32>(16, 16), 3u, 751u);
     let frostMicro = periodic_fbm(uv, vec2<i32>(96, 96), 3u, 863u);
-    return clamp(0.5 + (frostMacro - 0.5) * 0.25 + (frostMicro - 0.5) * 0.65, 0.0, 1.0);
+    return saturate(0.5 + (frostMacro - 0.5) * 0.25 + (frostMicro - 0.5) * 0.65);
 }
 
 // 4) Imperial jade / emerald internal structure texture (used by jadeMedium transmission material)
@@ -105,7 +105,7 @@ fn jadeVeins(@builtin(position) position: vec4<f32>) -> JadeTargets {
     var jadeSrgb = mix(jadeDeep, jadeBright, cloud * 0.72 + fibers * 0.28);
     jadeSrgb = mix(jadeSrgb, jadeVein, vein * 0.45);
 
-    let height = clamp(0.6 + (cloud - 0.5) * 0.18 + (fibers - 0.5) * 0.10 - vein * 0.08, 0.0, 1.0);
+    let height = saturate(0.6 + (cloud - 0.5) * 0.18 + (fibers - 0.5) * 0.10 - vein * 0.08);
     return JadeTargets(
         vec4<f32>(srgb_to_linear(jadeSrgb), 1.0),
         height,

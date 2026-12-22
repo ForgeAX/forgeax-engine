@@ -1,4 +1,5 @@
-import { type FaceSelector, type Model, SurfaceQuery, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
 import { BANGS, CAP, fringeOuterEdge, fringeRoot } from './hair.ts';
 
 /**
@@ -6,8 +7,10 @@ import { BANGS, CAP, fringeOuterEdge, fringeRoot } from './hair.ts';
  * front locks, back-mass side depth, clump tips and ahoge size.
  */
 
-function vertices(m: Model, faces: FaceSelector): (readonly number[])[] {
-  return [...new Set(faces.evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f)))].map((v) => m.editMesh.position(v));
+function vertices(m: Model, faces: FaceSelector, mesh = m.readSnapshot()): (readonly number[])[] {
+  return [...new Set(faces.evaluate(mesh).flatMap((f) => mesh.faceVertices(f)))].map((v) =>
+    mesh.position(v),
+  );
 }
 
 const labelled = (m: Model, prefix: string): string[] => m.inspect().labels.map((l) => l.label).filter((l) => l.startsWith(prefix));
@@ -23,8 +26,9 @@ export function bangsFront(m: Model): number {
 
 /** Front locks per side, each with its width and depth across its section at mid-height (y 0.5). */
 export function locks(m: Model, side: 'l' | 'r'): { readonly width: number; readonly depth: number }[] {
+  const mesh = m.readSnapshot();
   return labelled(m, `hair-lock-${side}`).map((l) => {
-    const ps = vertices(m, sel.createdBy(l)).filter((p) => Math.abs((p[1] as number) - 0.5) < 0.02);
+    const ps = vertices(m, sel.createdBy(l), mesh).filter((p) => Math.abs((p[1] as number) - 0.5) < 0.02);
     const ext = (k: number) => Math.max(...ps.map((p) => p[k] as number)) - Math.min(...ps.map((p) => p[k] as number));
     const [a, b] = [ext(0), ext(2)];
     return { width: Math.max(a, b), depth: Math.min(a, b) };
@@ -33,9 +37,10 @@ export function locks(m: Model, side: 'l' | 'r'): { readonly width: number; read
 
 /** Side-view back edge of the hair at height `y`: the most negative z where a hair edge crosses the plane. */
 export function backEdge(m: Model, y: number): number {
+  const mesh = m.readSnapshot();
   let edge = Infinity;
-  for (const f of sel.tag('hair').evaluate(m.editMesh)) {
-    const ps = m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v));
+  for (const f of sel.tag('hair').evaluate(mesh)) {
+    const ps = mesh.faceVertices(f).map((v) => mesh.position(v));
     for (let i = 0; i < ps.length; i++) {
       const [a, b] = [ps[i] as readonly number[], ps[(i + 1) % ps.length] as readonly number[]];
       const [ya, yb] = [a[1] as number, b[1] as number];
@@ -87,10 +92,10 @@ export function bangCoverage(m: Model): number {
 }
 
 /** The x extent where the edges of `faces` cross the plane at height `y`. */
-function sliceX(m: Model, faces: FaceSelector, y: number): [number, number] {
+function sliceX(m: Model, faces: FaceSelector, y: number, mesh = m.readSnapshot()): [number, number] {
   let [lo, hi] = [Infinity, -Infinity];
-  for (const f of faces.evaluate(m.editMesh)) {
-    const ps = m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v));
+  for (const f of faces.evaluate(mesh)) {
+    const ps = mesh.faceVertices(f).map((v) => mesh.position(v));
     for (let i = 0; i < ps.length; i++) {
       const [a, b] = [ps[i] as readonly number[], ps[(i + 1) % ps.length] as readonly number[]];
       const [ya, yb] = [a[1] as number, b[1] as number];
@@ -107,7 +112,8 @@ function sliceX(m: Model, faces: FaceSelector, y: number): [number, number] {
  * outer surface's distance from the head's centre at 72 azimuths, and the grooves between them.
  */
 export function crownRidges(m: Model, center: readonly [number, number, number], polar = 40, prominence = 0.002): number {
-  const q = SurfaceQuery.of(m.editMesh, sel.createdBy('hair-cap', 'layer').evaluate(m.editMesh));
+  const mesh = m.readSnapshot();
+  const q = SurfaceQuery.of(mesh, sel.createdBy('hair-cap', 'layer').evaluate(mesh));
   if (!q.ok) throw q.error;
   const f = (polar * Math.PI) / 180;
   const r = Array.from({ length: 72 }, (_, i) => {
@@ -138,8 +144,9 @@ export function sideMass(m: Model, side: 'l' | 'r'): { readonly mass: boolean; r
 
 /** each clump's width across its tip (y 0.75) and its tip's offset from its span's middle. */
 export function bangTips(m: Model): { readonly width: number; readonly drift: number }[] {
+  const mesh = m.readSnapshot();
   return clumps(m).map((c, i) => {
-    const [a, b] = sliceX(m, sel.tag('hair').and(sel.inBox([c.lo, 0.6, 0.05], [c.hi, 0.8, 1], { by: 'centroid' })), 0.75);
+    const [a, b] = sliceX(m, sel.tag('hair').and(sel.inBox([c.lo, 0.6, 0.05], [c.hi, 0.8, 1], { by: 'centroid' })), 0.75, mesh);
     // Its tip lies within its span widened by its sweep.
     const reach = Math.abs(BANGS.sweep[i] as number) + 0.004;
     const low = c.ps.filter((p) => (p[0] as number) > c.lo - reach && (p[0] as number) < c.hi + reach).reduce((x, p) => ((p[1] as number) < (x[1] as number) ? p : x));
@@ -149,10 +156,11 @@ export function bangTips(m: Model): { readonly width: number; readonly drift: nu
 
 /** the largest gap between the bangs' underside and the forehead skin (y 0.74-0.79). */
 export function bangStandoff(m: Model): number {
-  const skin = SurfaceQuery.of(m.editMesh, sel.createdBy('figure').and(sel.tag('head')).evaluate(m.editMesh));
+  const mesh = m.readSnapshot();
+  const skin = SurfaceQuery.of(mesh, sel.createdBy('figure').and(sel.tag('head')).evaluate(mesh));
   if (!skin.ok) throw skin.error;
   let worst = 0;
-  for (const p of vertices(m, sel.createdBy('hair-cap-wall', 'inner').and(sel.inBox([-0.1, 0.74, 0.05], [0.1, 0.79, 1], { by: 'centroid' })))) {
+  for (const p of vertices(m, sel.createdBy('hair-cap-wall', 'inner').and(sel.inBox([-0.1, 0.74, 0.05], [0.1, 0.79, 1], { by: 'centroid' })), mesh)) {
     const h = skin.value.nearest(p as [number, number, number]);
     if (h !== undefined) worst = Math.max(worst, Math.hypot(h.point[0] - (p[0] as number), h.point[1] - (p[1] as number), h.point[2] - (p[2] as number)));
   }

@@ -78,14 +78,14 @@ function buildSponzaHudHtml(startup) {
   return `<!doctype html><html><head><style>
 ${startupCss}
 html,body{margin:0;width:100%;height:100%;background:transparent;font-family:Preview;font-size:13px;color:#edf3ff;overflow:hidden}
-#sponza-hud-panel{position:fixed;left:22px;top:22px;width:430px;padding:16px;background:rgba(18,32,51,0.92);border:1px solid #405674;border-radius:12px;color:#edf3ff}
+#sponza-hud-panel{position:fixed;left:22px;top:22px;width:470px;padding:16px;background:rgba(18,32,51,0.92);border:1px solid #405674;border-radius:12px;color:#edf3ff}
 #sponza-hud-panel[data-collapsed="true"]{width:auto;padding:0;background:transparent;border:0}
 #sponza-hud-panel[data-collapsed="true"] h1,#sponza-hud-panel[data-collapsed="true"] #sponza-hud-body{display:none}
 #sponza-hud-panel h1{font-size:19px;margin:0}
 #sponza-hud-panel p{margin:7px 0;line-height:1.45;color:#bbcce2;font-size:13px}
 #sponza-hud-panel .hdr{display:flex;align-items:center;justify-content:space-between;gap:10px}
 #sponza-hud-panel .row{display:flex;gap:8px;margin:7px 0;flex-wrap:wrap}
-#sponza-hud-panel button{background:#24384f;color:#edf3ff;border:1px solid #57718f;border-radius:8px;padding:10px 16px;font-family:Preview;font-size:15px}
+#sponza-hud-panel button{background:#24384f;color:#edf3ff;border:1px solid #57718f;border-radius:8px;padding:8px 13px;font-family:Preview;font-size:14px}
 #sponza-hud-panel button[aria-pressed="true"]{background:#23665c;border-color:#85e0cb;color:#ffffff}
 #sp-capture-quick{background:#1f4f47;border-color:#68cdb6;color:#ffffff}
 #sponza-hud-toast{margin-top:8px;padding:6px 12px;border-radius:6px;background:rgba(20,56,48,0.92);border:1px solid #68cdb6;color:#e8fff9;font-size:13px;line-height:18px}
@@ -101,6 +101,10 @@ ${startupCover}
     <h1>Sponza · ForgeAX HWRT</h1>
     <div class="row" style="margin:0">
       <button id="sp-toggle-panel" type="button" aria-expanded="false">Show controls</button>
+      <button id="sp-orbs-quick" type="button">Orbs: OFF (O)</button>
+      <button id="sp-lighting-quick" type="button">Lighting: SC (H)</button>
+      <button id="sp-sun-cycle-quick" type="button">Sun Cycle (U)</button>
+      <button id="sp-sun-preset-quick" type="button">Time: Noon (N)</button>
       <button id="sp-fullscreen-quick" type="button">Fullscreen (F11)</button>
       <button id="sp-capture-quick" type="button">Capture (F9)</button>
     </div>
@@ -114,15 +118,34 @@ ${startupCover}
       <button id="sp-gi-probe" type="button">3 · Screen Probe</button>
     </div>
     <div class="row">
-      <button id="sp-hwrt" type="button">H · Hardware RT ON</button>
       <button id="sp-refl" type="button">L · Reflections ON</button>
       <button id="sp-tsr" type="button">T · TSR 100%</button>
+    </div>
+    <p>UE 5.9.0 HWRT features</p>
+    <div class="row">
+      <button id="sp-lighting-mode" type="button">H · Lighting: Surface Cache</button>
+      <button id="sp-render-path" type="button">G · Path: Deferred</button>
+    </div>
+    <div class="row">
+      <button id="sp-orbs" type="button">O · Orbs: OFF</button>
+      <button id="sp-shadows" type="button">X · Shadows: ON</button>
+      <button id="sp-indirect" type="button">I · Indirect: 1.0x</button>
+    </div>
+    <div class="row">
+      <button id="sp-sc-budget" type="button">B · SC Budget: 300/f</button>
+      <button id="sp-far-field" type="button">K · Far Field: ON</button>
     </div>
     <p id="sponza-hud-traversal">Tracing: preparing…</p>
     <div class="row">
       <button id="sp-exp-auto" type="button">F · Auto EV</button>
       <button id="sp-exp-down" type="button">[ · EV −</button>
       <button id="sp-exp-up" type="button">] · EV +</button>
+    </div>
+    <div class="row">
+      <button id="sp-sun-cycle" type="button">U · Sun Cycle OFF</button>
+      <button id="sp-sun-preset" type="button">N · Time: Noon</button>
+      <button id="sp-sun-prev" type="button">, · Sun −</button>
+      <button id="sp-sun-next" type="button">. · Sun +</button>
     </div>
     <div class="row">
       <button id="sp-debug-view" type="button">V · View: lit</button>
@@ -135,7 +158,7 @@ ${startupCover}
       <button id="sp-capture-case" type="button">P / F9 · Capture case</button>
     </div>
     <p id="sponza-hud-pose">Cam --</p>
-    <p>WASD move · Q/E down/up · Shift faster · Hold RMB + drag or Arrows look · V/0 View · F9 Case · F12 RHI Tape · F11 Fullscreen</p>
+    <p>WASD move · Q/E down/up · Shift faster · RMB/Arrows look · H HitLight · G Deferred/Fwd · O Orbs · X Shadows · I Indirect · B SC Budget · K FarField · U Sun · N Time · V View · F9 Case · F12 RHI</p>
   </div>
 </div>
 <div id="sponza-hud-fps"${loadingAttr}>Render FPS --</div>
@@ -147,12 +170,26 @@ const BUTTON_COMMANDS = [
   ['sp-gi-off', 'off'],
   ['sp-gi-field', 'irradiance-field'],
   ['sp-gi-probe', 'screen-probe'],
-  ['sp-hwrt', 'toggle-hardware'],
   ['sp-refl', 'toggle-reflections'],
   ['sp-tsr', 'cycle-tsr'],
+  ['sp-lighting-quick', 'cycle-lighting-mode'],
+  ['sp-lighting-mode', 'cycle-lighting-mode'],
+  ['sp-render-path', 'toggle-render-path'],
+  ['sp-orbs-quick', 'cycle-orbs'],
+  ['sp-orbs', 'cycle-orbs'],
+  ['sp-shadows', 'toggle-light-shadows'],
+  ['sp-indirect', 'cycle-indirect-intensity'],
+  ['sp-sc-budget', 'toggle-sc-budget'],
+  ['sp-far-field', 'toggle-far-field'],
   ['sp-exp-auto', 'toggle-exposure'],
   ['sp-exp-down', 'exposure-down'],
   ['sp-exp-up', 'exposure-up'],
+  ['sp-sun-cycle-quick', 'toggle-sun-cycle'],
+  ['sp-sun-preset-quick', 'cycle-sun-preset'],
+  ['sp-sun-cycle', 'toggle-sun-cycle'],
+  ['sp-sun-preset', 'cycle-sun-preset'],
+  ['sp-sun-prev', 'sun-step-prev'],
+  ['sp-sun-next', 'sun-step-next'],
   ['sp-debug-view', 'cycle-debug-view'],
   ['sp-rhi-capture', 'capture-rhi-frame'],
   ['sp-reset', 'reset-camera'],
@@ -169,6 +206,64 @@ function setPressed(el, pressed, label) {
   if (label !== undefined && el.textContent !== label) {
     el.textContent = label;
   }
+}
+
+function formatTraversalReadout(state) {
+  const rp = (state.renderPath ?? 'deferred') === 'deferred' ? 'Deferred' : 'Forward';
+  if (state.mode === 'off') {
+    return `Tracing: GI off · ${rp} · Direct CSM`;
+  }
+  const hwrtTag = state.rayQuerySupported ? 'Hardware Ray Query' : 'Off (No HWRT)';
+  const lm = lightingModeShortLabel(state.lightingMode ?? 'surface-cache');
+  const ind = (Number.isFinite(state.indirectIntensity) ? state.indirectIntensity : 1.0).toFixed(1);
+  return `Actual: ${hwrtTag} · ${state.mode} · ${lm} · ${rp} · GI ${ind}x · Exp: ${state.exposureState}`;
+}
+
+function formatGiStatusTag(state) {
+  if (state.mode === 'off') {
+    return state.rayQuerySupported ? 'GI OFF + RT Shadow' : 'GI OFF + CSM';
+  }
+  if (!state.rayQuerySupported) return 'GI OFF (No HWRT) + CSM';
+  return `HWRT (${lightingModeShortLabel(state.lightingMode ?? 'surface-cache')})`;
+}
+
+function formatStatusBarReadout(state) {
+  const giTag = formatGiStatusTag(state);
+  const rpTag = (state.renderPath ?? 'deferred') === 'deferred' ? 'Deferred' : 'Forward';
+  const orbTag = state.orbMode && state.orbMode !== 'off' ? ` · Orbs ${state.orbMode}` : '';
+  const viewTag = state.debugView && state.debugView !== 'lit' ? ` · View ${state.debugView}` : '';
+  const sunElev = Number.isFinite(state.sunElevDeg) ? state.sunElevDeg : 63.8;
+  const sunSign = sunElev >= 0 ? '+' : '';
+  const cycleTag = state.sunCycle ? ' (Cycle ON)' : '';
+  const rhiTag = state.rhiCaptureStatus ? ` · ${state.rhiCaptureStatus}` : '';
+  return `ForgeAX Sponza · ${giTag} · ${rpTag}${orbTag} · Sun ${sunSign}${sunElev.toFixed(1)}°${cycleTag}${viewTag} · ${state.fps.toFixed(1)} FPS (${Math.round(state.maxGapMs)} ms) · ${state.width}×${state.height} (TSR ${state.tsrPercent}%)${rhiTag}`;
+}
+
+function lightingModeShortLabel(mode) {
+  if (mode === 'hit-lighting') return 'Hit Light WLG';
+  if (mode === 'hit-lighting-for-reflections') return 'Hit Light Refl';
+  return 'Surface Cache';
+}
+
+function syncUe59ControlStates(byId, state) {
+  const lm = state.lightingMode ?? 'surface-cache';
+  const lmShort = lightingModeShortLabel(lm);
+  setPressed(byId('sp-lighting-quick'), lm !== 'surface-cache', `Lighting: ${lm === 'hit-lighting' ? 'WLG' : lm === 'hit-lighting-for-reflections' ? 'HL-Refl' : 'SC'} (H)`);
+  setPressed(byId('sp-lighting-mode'), lm !== 'surface-cache', `H · Lighting: ${lmShort}`);
+  const rp = state.renderPath ?? 'deferred';
+  setPressed(byId('sp-render-path'), rp === 'deferred', `G · Path: ${rp === 'deferred' ? 'Deferred' : 'Forward'}`);
+  const orbMode = state.orbMode ?? 'off';
+  const orbLabel = orbMode === 'moving' ? 'Moving' : orbMode === 'paused' ? 'Paused' : 'OFF';
+  setPressed(byId('sp-orbs-quick'), orbMode !== 'off', `Orbs: ${orbLabel} (O)`);
+  setPressed(byId('sp-orbs'), orbMode !== 'off', `O · Orbs: ${orbLabel}`);
+  const shOn = state.lightShadows !== false;
+  setPressed(byId('sp-shadows'), shOn, `X · Shadows: ${shOn ? 'ON' : 'OFF'}`);
+  const ind = Number.isFinite(state.indirectIntensity) ? state.indirectIntensity : 1.0;
+  setPressed(byId('sp-indirect'), Math.abs(ind - 1.0) > 0.01, `I · Indirect: ${ind.toFixed(1)}x`);
+  const scBudget = state.scMaxCaptures ?? 300;
+  setPressed(byId('sp-sc-budget'), scBudget < 100, `B · SC Budget: ${scBudget}/f`);
+  const ffOn = state.farFieldEnabled !== false;
+  setPressed(byId('sp-far-field'), ffOn, `K · Far Field: ${ffOn ? 'ON' : 'OFF'}`);
 }
 
 export async function createNativeSponzaKernelUi(facts, enqueue, onError, startup = false) {
@@ -225,11 +320,6 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
     setPressed(byId('sp-gi-field'), state.mode === 'irradiance-field');
     setPressed(byId('sp-gi-probe'), state.mode === 'screen-probe');
     setPressed(
-      byId('sp-hwrt'),
-      state.hardwareRayTracing,
-      state.hardwareRayTracing ? 'H · Hardware RT ON' : 'H · Hardware RT OFF',
-    );
-    setPressed(
       byId('sp-refl'),
       state.reflections,
       state.reflections ? 'L · Reflections ON' : 'L · Reflections OFF',
@@ -242,6 +332,22 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
       state.automaticExposure,
       `${evMode} (${evSign}${state.exposureEv.toFixed(1)})`,
     );
+    const sunCycle = state.sunCycle === true;
+    const sunElev = Number.isFinite(state.sunElevDeg) ? state.sunElevDeg : 63.8;
+    const sunSign = sunElev >= 0 ? '+' : '';
+    const sunTag = `${state.sunLabel ?? 'Noon'} (${sunSign}${sunElev.toFixed(0)}°)`;
+    setPressed(
+      byId('sp-sun-cycle-quick'),
+      sunCycle,
+      sunCycle ? 'Sun Cycle ON (U)' : 'Sun Cycle (U)',
+    );
+    setPressed(byId('sp-sun-preset-quick'), false, `Time: ${sunTag} (N)`);
+    setPressed(
+      byId('sp-sun-cycle'),
+      sunCycle,
+      sunCycle ? 'U · Sun Cycle ON' : 'U · Sun Cycle OFF',
+    );
+    setPressed(byId('sp-sun-preset'), false, `N · Time: ${sunTag}`);
     const activeView = state.debugView ?? 'lit';
     setPressed(byId('sp-debug-view'), activeView !== 'lit', `V · View: ${activeView}`);
     setPressed(
@@ -260,33 +366,16 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
       state.fullscreen,
       state.fullscreen ? 'F11 · Exit Fullscreen' : 'F11 · Fullscreen',
     );
+    syncUe59ControlStates(byId, state);
   }
 
   function syncTelemetryReadouts(state) {
-    const hwrtActive = state.hardwareRayTracing && state.rayQuerySupported;
-    if (traversalEl) {
-      traversalEl.textContent =
-        state.mode === 'off'
-          ? 'Tracing: GI off · Direct CSM'
-          : `Actual: ${hwrtActive ? 'Hardware Ray Query' : 'Screen-Space Fallback'} · ${state.mode} · Exp: ${state.exposureState}`;
-    }
+    if (traversalEl) traversalEl.textContent = formatTraversalReadout(state);
     if (poseEl) poseEl.textContent = state.poseText;
     if (fpsEl) {
       fpsEl.textContent = `Render FPS ${state.fps.toFixed(1)} ${Math.round(state.maxGapMs)} ms max gap`;
     }
-    if (statusEl) {
-      const giTag =
-        state.mode === 'off'
-          ? hwrtActive
-            ? 'GI OFF + RT Shadow'
-            : 'GI OFF + CSM'
-          : hwrtActive
-            ? 'HWRT + RT Shadow'
-            : 'SSGI + CSM';
-      const viewTag = state.debugView && state.debugView !== 'lit' ? ` · View ${state.debugView}` : '';
-      const rhiTag = state.rhiCaptureStatus ? ` · ${state.rhiCaptureStatus}` : '';
-      statusEl.textContent = `ForgeAX Sponza · ${giTag}${viewTag} · ${state.fps.toFixed(1)} FPS (${Math.round(state.maxGapMs)} ms max gap) · ${state.width}×${state.height} (TSR ${state.tsrPercent}%)${rhiTag} · V View · F12 RHI · F9 Case`;
-    }
+    if (statusEl) statusEl.textContent = formatStatusBarReadout(state);
   }
 
   let toastUntilMs = 0;
@@ -384,7 +473,9 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
         toastUntilMs = 0;
         dirty = true;
       }
-      const controlKey = `${state.mode}|${state.debugView ?? 'lit'}|${state.rhiCaptureBusy === true}|${state.rhiCaptureStatus ?? ''}|${state.hardwareRayTracing}|${state.reflections}|${state.automaticExposure}|${state.exposureEv.toFixed(1)}|${state.fullscreen}|${state.autoOrbit}|${state.tsrPercent}|${state.width}x${state.height}|${expandedState}`;
+      const sunKey = `${state.sunCycle === true}|${state.sunLabel ?? ''}|${Math.round(state.sunElevDeg ?? 0)}`;
+      const ue59Key = `${state.lightingMode ?? 'surface-cache'}|${state.renderPath ?? 'deferred'}|${state.orbMode ?? 'off'}|${state.lightShadows !== false}|${(state.indirectIntensity ?? 1).toFixed(1)}|${state.scMaxCaptures ?? 300}|${state.farFieldEnabled !== false}`;
+      const controlKey = `${state.mode}|${ue59Key}|${state.debugView ?? 'lit'}|${sunKey}|${state.rhiCaptureBusy === true}|${state.rhiCaptureStatus ?? ''}|${state.reflections}|${state.automaticExposure}|${state.exposureEv.toFixed(1)}|${state.fullscreen}|${state.autoOrbit}|${state.tsrPercent}|${state.width}x${state.height}|${expandedState}`;
       const controlChanged = controlKey !== lastControlKey;
       const telemetryKey = `${state.fps.toFixed(1)}|${Math.round(state.maxGapMs)}|${expandedState ? `${state.exposureState}|${state.poseText}` : ''}`;
       const telemetryDue =

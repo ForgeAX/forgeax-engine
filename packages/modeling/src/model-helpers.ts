@@ -7,7 +7,6 @@ import { invalidArgument, type ModelingError, type ModelingSite, modelingError }
 import type { ExportOptions, ExportSidecar, NormalMode } from './finish';
 import { checkSnapshotOperand, decodeSnapshot } from './fxem';
 import type { EditMesh, PartRole } from './mesh';
-import type { KernelPolicy } from './mesh-store-rust';
 import type { ImplicitSmoothOptions, SmoothOptions } from './model-op-types';
 import type { ValidationReport } from './model-validation';
 import { surfaceDomain, surfacePoint } from './nurbs';
@@ -67,7 +66,6 @@ export interface ModelOptions {
   /** Native compute backend injected by the Host (design X6); absent, `native` is unavailable. */
   readonly native?: ComputeBackend;
   /** Deprecated: CPU modeling runs unconditionally on the Rust kernel. */
-  readonly backend?: KernelPolicy;
   /**
    * Snapshot the mesh before every operation so an unexpected kernel throw (`model-internal`)
    * restores the pre-operation state. Defaults to active only under diagnostic capture or

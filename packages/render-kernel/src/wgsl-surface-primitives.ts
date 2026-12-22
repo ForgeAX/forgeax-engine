@@ -182,8 +182,8 @@ const PBR_FS4_STATEMENTS: readonly (readonly [string, string])[] = [
     '  let _tsl_n = _tsl.m0.xyz; n = select(geom_n, _tsl_n * inverseSqrt(max(dot(_tsl_n, _tsl_n), 1e-20)), dot(_tsl_n, _tsl_n) > 1e-12);',
   ],
   ['roughnessNode', '  roughness = clamp(_tsl.m2.x, 0.045, 1.0);'],
-  ['metalnessNode', '  metallic = clamp(_tsl.m2.y, 0.0, 1.0);'],
-  ['aoNode', '  ao = clamp(_tsl.m2.z, 0.0, 1.0);'],
+  ['metalnessNode', '  metallic = saturate(_tsl.m2.y);'],
+  ['aoNode', '  ao = saturate(_tsl.m2.z);'],
   [
     'alphaTestNode',
     '  alpha_cutoff = _tsl.m2.w; if (alpha_cutoff > 0.0 && alpha <= alpha_cutoff) { discard; }',
@@ -700,7 +700,7 @@ function buildHostSurfaceBody(
       : '';
   const maskDiscard = material.maskNode != null ? 'if (_tsl.m4.z <= 0.0) { discard; }' : '';
   const extraZeros = extraVaryings.map((v) => `, ${wgslZeroLiteral(v.type)}`).join('');
-  return `  let _host_id4 = mat4x4<f32>(vec4<f32>(1.0,0.0,0.0,0.0),vec4<f32>(0.0,1.0,0.0,0.0),vec4<f32>(0.0,0.0,1.0,0.0),vec4<f32>(0.0,0.0,0.0,1.0));\n  let _host_b = cross(in_v.world_normal, in_v.world_tangent.xyz) * in_v.world_tangent.w;\n  let _tsl = forgeax_eval_slots(in_v.uv0, in_v.uv1, in_v.vertex_color, in_v.world_normal, in_v.world_normal, in_v.world_normal, in_v.world_tangent.xyz, _host_b, in_v.world_pos, in_v.world_pos, vec4<f32>(in_v.uv0 * vec2<f32>(1280.0, 720.0), 0.5, 1.0), true, _host_id4${extraZeros});\n  var s = default_surface_output(in_v);\n  ${normalAssign} s.base_color = _tsl.m1.rgb; s.alpha = _tsl.m1.a; s.roughness = clamp(_tsl.m2.x, 0.045, 1.0); s.metalness = clamp(_tsl.m2.y, 0.0, 1.0); s.ao = clamp(_tsl.m2.z, 0.0, 1.0); s.alpha_cutoff = _tsl.m2.w;\n  ${maskDiscard} s.emissive = _tsl.m3.rgb; s.unlit = ${standalone ? 1 : 0}u; s.tone_mapped = ${material.toneMapped === false ? 0 : 1}u;\n  return s;`;
+  return `  let _host_id4 = mat4x4<f32>(vec4<f32>(1.0,0.0,0.0,0.0),vec4<f32>(0.0,1.0,0.0,0.0),vec4<f32>(0.0,0.0,1.0,0.0),vec4<f32>(0.0,0.0,0.0,1.0));\n  let _host_b = cross(in_v.world_normal, in_v.world_tangent.xyz) * in_v.world_tangent.w;\n  let _tsl = forgeax_eval_slots(in_v.uv0, in_v.uv1, in_v.vertex_color, in_v.world_normal, in_v.world_normal, in_v.world_normal, in_v.world_tangent.xyz, _host_b, in_v.world_pos, in_v.world_pos, vec4<f32>(in_v.uv0 * vec2<f32>(1280.0, 720.0), 0.5, 1.0), true, _host_id4${extraZeros});\n  var s = default_surface_output(in_v);\n  ${normalAssign} s.base_color = _tsl.m1.rgb; s.alpha = _tsl.m1.a; s.roughness = clamp(_tsl.m2.x, 0.045, 1.0); s.metalness = saturate(_tsl.m2.y); s.ao = saturate(_tsl.m2.z); s.alpha_cutoff = _tsl.m2.w;\n  ${maskDiscard} s.emissive = _tsl.m3.rgb; s.unlit = ${standalone ? 1 : 0}u; s.tone_mapped = ${material.toneMapped === false ? 0 : 1}u;\n  return s;`;
 }
 
 function buildFs4SurfaceBody(
@@ -718,9 +718,7 @@ function buildFs4SurfaceBody(
     lines.push(`  base = _tsl.m1.rgb * in.tint.rgb${useVertexColors ? '' : ' * v_col'};`);
   }
   if (standalone || material.opacityNode != null || material.colorNode != null || useVertexColors) {
-    lines.push(
-      `  alpha = clamp(_tsl.m1.a * in.tint.a${useVertexColors ? '' : ' * v_a'}, 0.0, 1.0);`,
-    );
+    lines.push(`  alpha = saturate(_tsl.m1.a * in.tint.a${useVertexColors ? '' : ' * v_a'});`);
   }
   for (const [key, statement] of PBR_FS4_STATEMENTS) {
     if (material[key] != null && (!standalone || key === 'alphaTestNode' || key === 'maskNode')) {
@@ -1500,7 +1498,7 @@ function buildCustomSurfaceOptionsFromRecipe(
     ...(hasClearcoat
       ? {
           fsSpecularOverrideWgsl:
-            '\n  clearcoat = clamp(_fx_tsl_cc.x, 0.0, 1.0);\n  cc_rough = clamp(_fx_tsl_cc.y, 0.045, 1.0);',
+            '\n  clearcoat = saturate(_fx_tsl_cc.x);\n  cc_rough = clamp(_fx_tsl_cc.y, 0.045, 1.0);',
         }
       : {}),
   };
@@ -3686,7 +3684,7 @@ function buildWgslShaderMaterialProgram(
     skinned,
     extraVec4Count,
     helperWgsl: rawFs.replace(/@fragment\s+fn\s+/, 'fn ').replace(/@location\(\s*0\s*\)\s*/g, ''),
-    fsSurfaceWgsl: `  let _wc = ${fnName}(${callArg});\n  base = _wc.rgb / max(u_view.camera_pos_exposure.w, 1e-4);\n  alpha = clamp(_wc.a, 0.0, 1.0);`,
+    fsSurfaceWgsl: `  let _wc = ${fnName}(${callArg});\n  base = _wc.rgb / max(u_view.camera_pos_exposure.w, 1e-4);\n  alpha = saturate(_wc.a);`,
     unlit: true,
   });
 }

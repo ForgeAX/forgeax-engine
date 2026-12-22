@@ -31,6 +31,8 @@ export const VolumetricFog = defineComponent('VolumetricFog', {
   emission: { type: 'array<f32, 3>' },
   anisotropy: { type: 'f32', default: 0 },
   maxDistance: { type: 'f32', default: 100 },
+  heightFalloff: { type: 'f32', default: 0 },
+  baseHeight: { type: 'f32', default: 0 },
   sampling: { type: 'enum', labels: VolumetricFogSamplingValue, default: 0 },
 });
 
@@ -76,11 +78,19 @@ export function extractVolumetricFogMediaFromWorld(
       (bMax[2] ?? 0) > (bMin[2] ?? 0);
     media.push({
       ...(hb ? { boundsMin: v3(bMin, 0, 0, 0), boundsMax: v3(bMax, 0, 0, 0) } : {}),
+      ...(!hb && vf.sampling === VolumetricFogSamplingValue.uniform
+        ? {
+            globalFogEntity: Number(r.entity),
+            heightFalloff: vf.heightFalloff,
+            baseHeight: vf.baseHeight,
+          }
+        : {}),
       extinction: v3(vf.extinction, ex0, ex0, ex0),
       albedo: v3(vf.albedo, 0.8, 0.8, 0.8),
       emission: v3(vf.emission, 0, 0, 0),
       anisotropy: vf.anisotropy ?? 0,
       maxDistance: vf.maxDistance ?? 64,
+      primaryLightUnits: 'photometric',
       lightKind: 'directional',
       lightDirection,
       lightColor,

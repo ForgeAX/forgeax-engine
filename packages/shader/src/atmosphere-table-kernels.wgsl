@@ -49,7 +49,7 @@ fn atmosphere_multiple_scattering_texel(m: AtmosphereMedium, uv: vec2<f32>, tran
     luminance+=rayLight/64.0;
     feedback+=rayFeedback/64.0;
   }
-  let r=clamp(feedback,vec3<f32>(0.0),vec3<f32>(1.0));
+  let r=saturate(feedback);
   let series=vec3<f32>(1.0)+r+r*r+r*r*r+r*r*r*r;
   return vec4<f32>(luminance*series,1.0);
 }
@@ -119,7 +119,7 @@ fn atmosphere_ue5_sky_texel(v: View, uv: vec2f, size: vec2f,
   let sun = normalize(-v.lightDir);
   let direction = atmosphere_ue5_sky_direction(v.atmosphere, origin, sun, uv, size);
   let interval = atmosphere_interval(v.atmosphere, origin, direction, 1e7);
-  let count = u32(mix(4.0, 32.0, clamp((interval.y - interval.x) / 150.0, 0.0, 1.0)));
+  let count = u32(mix(4.0, 32.0, saturate((interval.y - interval.x) / 150.0)));
   var medium = v.atmosphere;
   medium.geometry.y = 1.0;
   let ray = atmosphere_integrate(medium, origin, direction, 1e7, sun,

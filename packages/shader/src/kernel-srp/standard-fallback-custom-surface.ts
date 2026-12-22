@@ -16,8 +16,15 @@ import {
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
   UNIFORM_PBR_FLAGS_ALL,
 } from './shared-shaders.js';
+import {
+  standardForwardTextureMask,
+  usesDefaultOpaqueInputs,
+} from './standard-material-features.js';
 import { MATERIAL_UBO_FLOATS } from './standard-renderer-helpers.js';
-import { buildUniformPbrBindGroupLayouts } from './standard-renderer-resources.js';
+import {
+  buildUniformPbrBindGroupLayouts,
+  type StandardResources,
+} from './standard-renderer-resources.js';
 import type {
   KernelStandardPipelineFrame,
   KernelUniformFallbackDraw,
@@ -32,6 +39,7 @@ const BASE_SAMPLED_TEXTURES = 11;
 const WEBGL2_MAX_SAMPLED_TEXTURES = 16;
 
 export interface FallbackShaderHostLike {
+  readonly resources: Pick<StandardResources, 'getStandardParent'>;
   readonly hdrFormat: GPUTextureFormat;
   readonly float16Filterable: boolean;
   readonly assets: Pick<KernelAssetApi, 'registerShaderProgram'>;
@@ -186,16 +194,16 @@ export function buildKernelUniformCustomSurfaceWgsl(options: {
   wgsl = injectCustomSurfaceVertex(wgsl, spec);
   wgsl = wgsl
     .replace(
-      '  let alpha = clamp(eff_tex_a * u_draw.albedo.a * v_col.a, 0.0, 1.0);',
-      '  var alpha = clamp(eff_tex_a * u_draw.albedo.a * v_col.a, 0.0, 1.0);\n  var alpha_cutoff = u_draw.pbr_params.z;',
+      '  let alpha = saturate(eff_tex_a * u_draw.albedo.a * v_col.a);',
+      '  var alpha = saturate(eff_tex_a * u_draw.albedo.a * v_col.a);\n  var alpha_cutoff = u_draw.pbr_params.z;',
     )
     .replace(
       '  if ((mat_flags & 2u) != 0u && alpha <= u_draw.pbr_params.z) {\n    discard;\n  }\n  if ((mat_flags & 256u) != 0u && alpha < _fb_ah_t) {\n    discard;\n  }',
       '',
     )
     .replace(
-      '  let metallic = clamp(u_draw.pbr_params.y * mr_tex.b, 0.0, 1.0);',
-      '  var metallic = clamp(u_draw.pbr_params.y * mr_tex.b, 0.0, 1.0);',
+      '  let metallic = saturate(u_draw.pbr_params.y * mr_tex.b);',
+      '  var metallic = saturate(u_draw.pbr_params.y * mr_tex.b);',
     );
 
   const discardTail = PIPELINE_WGSL_ASSETS['core/discard-tail'];
@@ -266,44 +274,10 @@ export function bindFallbackCustomSurfaceResources(
   }
 }
 
-function buildFallbackBiasedOrCustomProgramSpec(
-  spec: KernelUniformFallbackSurfaceSpec | undefined,
-  skinned: boolean,
-  float16Filterable: boolean,
-  flags: number,
-  useRouteB: boolean,
-) {
-  const mode = skinned ? ('skinned' as const) : ('standard' as const);
-  if (spec === undefined) {
-    return {
-      code: buildKernelUniformPbrWgsl({
-        skinned,
-        ltcManualBilinear: !float16Filterable,
-        featureFlags: flags,
-      }),
-      bindGroupLayouts: buildUniformPbrBindGroupLayouts(mode, float16Filterable, flags),
-    };
-  }
-  return {
-    code: buildKernelUniformCustomSurfaceWgsl({
-      spec,
-      skinned,
-      ltcManualBilinear: !float16Filterable,
-      featureFlags: flags,
-      routeB: useRouteB,
-    }),
-    bindGroupLayouts: buildUniformCustomSurfaceBindGroupLayouts(
-      mode,
-      float16Filterable,
-      flags,
-      spec,
-    ),
-  };
-}
-
 function resolveFallbackDepthState(draw: KernelUniformFallbackDraw) {
   return {
-    depthWrite: draw.depthWrite ?? !draw.transparent,
+    format: 'depth32float' as const,
+    depthWriteEnabled: draw.depthWrite ?? !draw.transparent,
     depthCompare:
       draw.depthTest === false
         ? ('always' as const)
@@ -320,41 +294,57 @@ export function getOrRegisterFallbackBiasedOrCustomShader(
   draw: KernelUniformFallbackDraw,
   featureFlags: number = UNIFORM_PBR_FLAGS_ALL,
   routeB = false,
+  filter?: number,
 ): ShaderProgramId {
   const skinned = draw.skinned === true;
   const spec = draw.customSurface;
   const flags = resolveEffectiveCustomSurfaceVariantFlags(spec, featureFlags);
   const depth = resolveFallbackDepthState(draw);
   const useRouteB = routeB && !draw.transparent;
-  const prefix =
-    spec === undefined ? 'fallback-bias' : `fallback-cs:${spec.key}:${Number(useRouteB)}`;
-  const key = `${prefix}:${Number(skinned)}:${flags}:${host.hdrFormat}:${Number(depth.depthWrite)}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
+  if (spec === undefined) {
+    const kind = useRouteB
+      ? skinned
+        ? 'forward-screen-skinned'
+        : 'forward-screen'
+      : skinned
+        ? 'opaque-skinned'
+        : 'opaque';
+    return host.resources
+      .getStandardParent(standardForwardTextureMask(draw))
+      .uniformProgram(
+        kind,
+        flags,
+        depth,
+        filter,
+        draw.uniformStandardOnly,
+        draw.flatShading,
+        draw.uniformStandardOnly === true && usesDefaultOpaqueInputs(draw),
+        draw,
+      );
+  }
+  const key = `fallback-cs:${spec.key}:${Number(useRouteB)}:${Number(skinned)}:${flags}:${host.hdrFormat}:${Number(depth.depthWriteEnabled)}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
   const existing = cache.get(key);
   if (existing !== undefined) return existing;
-
-  const built = buildFallbackBiasedOrCustomProgramSpec(
-    spec,
-    skinned,
-    host.float16Filterable,
-    flags,
-    useRouteB,
-  );
   const res = host.assets.registerShaderProgram({
-    code: built.code,
+    code: buildKernelUniformCustomSurfaceWgsl({
+      spec,
+      skinned,
+      ltcManualBilinear: !host.float16Filterable,
+      featureFlags: flags,
+      routeB: useRouteB,
+    }),
     vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: useRouteB ? 'fs_route_b' : 'fs_opaque',
+    fragmentEntryPoint: useRouteB ? 'fs_forward_screen' : 'fs_opaque',
     layoutFamilyId: 0,
-    bindGroupLayouts: built.bindGroupLayouts,
+    bindGroupLayouts: buildUniformCustomSurfaceBindGroupLayouts(
+      skinned ? 'skinned' : 'standard',
+      host.float16Filterable,
+      flags,
+      spec,
+    ),
     vertexBufferLayouts: skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
     colorFormats: [host.hdrFormat],
-    depthStencil: {
-      format: 'depth32float',
-      depthWriteEnabled: depth.depthWrite,
-      depthCompare: depth.depthCompare,
-      depthBias: depth.depthBias,
-      depthBiasSlopeScale: depth.depthBiasSlopeScale,
-      depthBiasClamp: depth.depthBiasClamp,
-    },
+    depthStencil: depth,
     label: `standard.${key}`,
   });
   if (!res.ok || res.value === undefined) return 0 as ShaderProgramId;

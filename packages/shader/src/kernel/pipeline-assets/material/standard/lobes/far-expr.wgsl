@@ -14,5 +14,5 @@
       }
     }
   }
-  let _dist_t = clamp((length(in.world_pos - _ds_ref) - _ds_near) / max(_ds_far - _ds_near, 1e-5), 0.0, 1.0);
+  let _dist_t = saturate((length(in.world_pos - _ds_ref) - _ds_near) / max(_ds_far - _ds_near, 1e-5));
   return vec4<f32>(vec3<f32>(1.0 - _dist_t), alpha);

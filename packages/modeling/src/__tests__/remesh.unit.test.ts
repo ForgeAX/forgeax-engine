@@ -10,6 +10,7 @@ import { EDGE_SHARP, type EditMesh } from '../mesh';
 import * as rustStoreMod from '../mesh-store-rust';
 import { type Model, model, type OpReport } from '../model';
 import { isClosed } from '../ops';
+import { scaleMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 it('projects onto a collapsed triangle edge when two distinct corners coincide', () => {
@@ -43,7 +44,7 @@ function metrics(report: OpReport): Record<string, number> {
 function sharpBox(): Model {
   const m = model();
   m.box({ size: [1, 1, 1], label: 'crate' });
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   return m;
 }
 
@@ -192,7 +193,7 @@ describe('remesh job: isotropic remeshing', () => {
   it('a partial remesh leaves the other faces untouched and stitched', { timeout: 120000 }, () => {
     const m = model();
     m.box({ size: [1, 1, 1], segments: [4, 4, 4], tag: 'body' });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     const others = m.snapshot();
     const top = sel.facing('+y');
     const untouched = model();
@@ -266,7 +267,7 @@ describe('remesh job: QEM simplification', () => {
     // A loose maxError never stops anything: the sharp-edge constraints do.
     const constrained = model();
     constrained.box({ size: [1, 1, 1], segments: [2, 2, 2] });
-    constrained.markSharp(sel.edges.dihedral('>', 45), true);
+    constrained.attributes(sel.edges.dihedral('>', 45), { sharp: true });
     const loose = warning(constrained.simplify(undefined, { targetFaces: 4, maxError: 100 }));
     expect(loose).toBeDefined();
     expect(loose).not.toContain('maxError');
@@ -380,7 +381,7 @@ describe('remesh job: QEM simplification', () => {
     const run = (adaptive?: { error: number; minEdge: number }) => {
       const m = model();
       m.sphere({ radius: 0.5, widthSegments: 96, heightSegments: 48 });
-      m.scale(sel.all(), [1, 0.15, 1]);
+      m.transform(sel.all(), scaleMatrix([1, 0.15, 1]));
       m.triangulate(sel.all());
       const r = m.remesh(undefined, {
         targetEdgeLength: 0.12,
@@ -415,7 +416,7 @@ describe('remesh job: QEM simplification', () => {
     // A field that cannot go below the target is the uniform remesh, byte for byte.
     const flat = model();
     flat.sphere({ radius: 0.5, widthSegments: 96, heightSegments: 48 });
-    flat.scale(sel.all(), [1, 0.15, 1]);
+    flat.transform(sel.all(), scaleMatrix([1, 0.15, 1]));
     flat.triangulate(sel.all());
     flat.remesh(undefined, {
       targetEdgeLength: 0.12,
@@ -650,10 +651,11 @@ describe('remesh direction', () => {
     const q = quality(guided);
     expect(q.flow?.p75).toBeLessThanOrEqual(20);
     expect(q.failed).toEqual([]);
-    // Falsifier: stretched to 2 the tiling fails the aspect median.
+    // Falsifier: stretched to 2 the tiling fails an explicit aspectP50=2 limit.
     const stretched = tube();
     stretched.remesh(undefined, { ...remesh, direction: { guides: flow, anisotropy: 2 } });
-    expect(quality(stretched).failed).toContain('aspectP50');
+    const stretchedCheck = stretched.meshQuality(sel.all(), { aspectP50: 2 }, { flow });
+    expect(stretchedCheck.ok && stretchedCheck.value.failed).toContain('aspectP50');
   });
 
   it('is the isotropic remesh exactly at anisotropy 1', () => {

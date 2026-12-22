@@ -14,13 +14,13 @@ import {
   type TerrainAsset,
   type TextureAsset,
 } from '@forgeax/engine-types';
-import {
-  buildKernel4BglCustomSurfaceWgsl,
-  type KernelCustomMaterialLayoutEntry,
-  type KernelResourceKey,
-  type KernelSceneSource,
-  type KernelStandardRenderObjectInput,
+import type {
+  KernelCustomMaterialLayoutEntry,
+  KernelResourceKey,
+  KernelSceneSource,
+  KernelStandardRenderObjectInput,
 } from '../../core-index.js';
+import { buildKernel4BglCustomSurfaceProgram } from '../../pipeline/shaders.js';
 import {
   type BakedTerrainLayerArrays,
   KernelTerrainLayerBaker,
@@ -171,7 +171,7 @@ const TERRAIN_LAYER_SAMPLING_WGSL = RENDER_WGSL_ASSETS['ecs/terrain/layer-sampli
  * `@forgeax/engine-shader` `terrain-surface.wgsl` and `terrain-detail-surface.wgsl`.
  * Supports arbitrary >4 layer indices into the baked `rgba16float` `2d-array` textures.
  */
-function buildTerrainBakedWeights4BglShader(forwardExtras = true): string {
+function buildTerrainBakedWeights4BglShader(forwardExtras = true) {
   // Slot mapping:
   //   t_albedo = terrainWeightTexture (RGBA8 splatmap)
   //   t_normal = terrainWeightDetail (optional RGBA8 weight-detail texture)
@@ -268,14 +268,14 @@ function buildTerrainBakedWeights4BglShader(forwardExtras = true): string {
   n = normalize(_trn_t * _trn_nt.x + _trn_b * _trn_nt.y + _trn_geom_n * _trn_nt.z);
 
   base = _trn_col.rgb;
-  alpha = clamp(_trn_col.a, 0.0, 1.0);
-  ao = clamp(_trn_ao, 0.0, 1.0);
+  alpha = saturate(_trn_col.a);
+  ao = saturate(_trn_ao);
   roughness = clamp(_trn_rough, 0.04, 1.0);
-  metallic = clamp(_trn_metal, 0.0, 1.0);
+  metallic = saturate(_trn_metal);
   emissive = _trn_em;
 `;
 
-  return buildKernel4BglCustomSurfaceWgsl({
+  return buildKernel4BglCustomSurfaceProgram({
     skinned: false,
     forwardExtras,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
@@ -290,10 +290,10 @@ function buildTerrainBakedWeights4BglShader(forwardExtras = true): string {
  * `terrain-id-surface.wgsl`: discrete mip-0 `textureLoad`, barycentric cell interpolation across
  * arbitrary layer IDs (>4 layers, up to 32+ active layers per section), and baked `2d-array` sampling.
  */
-function buildTerrainBakedIds4BglShader(forwardExtras = true): string {
+function buildTerrainBakedIds4BglShader(forwardExtras = true) {
   const fsSurfaceWgsl = /* wgsl */ `
   let _trn_size = textureDimensions(t_albedo, 0);
-  let _trn_point = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(_trn_size - vec2<u32>(1u));
+  let _trn_point = saturate(in.uv) * vec2<f32>(_trn_size - vec2<u32>(1u));
   let _trn_cell = min(vec2<u32>(_trn_point), max(_trn_size, vec2<u32>(2u)) - vec2<u32>(2u));
   let _trn_local = _trn_point - vec2<f32>(_trn_cell);
   var _trn_offsets = array<vec2<u32>, 3>(vec2<u32>(0u), vec2<u32>(1u, 0u), vec2<u32>(0u, 1u));
@@ -353,14 +353,14 @@ function buildTerrainBakedIds4BglShader(forwardExtras = true): string {
   n = normalize(_trn_t * _trn_nt.x + _trn_b * _trn_nt.y + _trn_geom_n * _trn_nt.z);
 
   base = _trn_col.rgb;
-  alpha = clamp(_trn_col.a, 0.0, 1.0);
-  ao = clamp(_trn_orm.x, 0.0, 1.0);
+  alpha = saturate(_trn_col.a);
+  ao = saturate(_trn_orm.x);
   roughness = clamp(_trn_orm.y, 0.04, 1.0);
-  metallic = clamp(_trn_orm.z, 0.0, 1.0);
+  metallic = saturate(_trn_orm.z);
   emissive = _trn_em;
 `;
 
-  return buildKernel4BglCustomSurfaceWgsl({
+  return buildKernel4BglCustomSurfaceProgram({
     skinned: false,
     forwardExtras,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,

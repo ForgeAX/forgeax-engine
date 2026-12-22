@@ -16,7 +16,10 @@ struct AnalyticFogView {
   fogHeightOpacity: vec4<f32>,
   _pad_atmo: array<vec4<f32>, 7>,
   fogSky: vec4<f32>,
-  _pad_tail: array<vec4<f32>, 6>,
+  // Dedicated fullscreen fog view tail (float offsets 324..327):
+  // x = Fog.sunScatter, y/z = reserved, w = frame PreExposure.
+  fogScatterExposure: vec4<f32>,
+  _pad_tail: array<vec4<f32>, 5>,
   surfaceMipBias: vec4<f32>,
 };
 
@@ -77,7 +80,7 @@ fn mirror_fog_origin(v: AnalyticFogView, worldPos: vec3<f32>) -> vec3<f32> {
   let plane = vec4<f32>(m[0].w - m[0].z, m[1].w - m[1].z, m[2].w - m[2].z, m[3].w - m[3].z);
   let eye = dot(plane, vec4<f32>(v.cameraPos, 1.0));
   let surface = dot(plane, vec4<f32>(worldPos, 1.0));
-  let t = clamp(eye / min(eye - surface, -1e-20), 0.0, 1.0);
+  let t = saturate(eye / min(eye - surface, -1e-20));
   return mix(v.cameraPos, worldPos, t);
 }
 
@@ -100,6 +103,12 @@ fn height_fog_with_source(v: AnalyticFogView, worldPos: vec3<f32>, source: vec3<
     origin = worldPos - forward * dot(worldPos - v.cameraPos, forward);
   } else if view_fog_starts_at_mirror(v) {
     origin = mirror_fog_origin(v, worldPos);
+  }
+  if v.fogSky.z < 0.0 {
+    let plane = -v.fogSky.z;
+    let depth = select((v.worldViewProj * vec4<f32>(worldPos, 1.0)).w, length(worldPos - origin), v.temporalProjection.z > 0.5);
+    if depth <= plane { return FogSample(vec3<f32>(0.0), 1.0); }
+    origin += (worldPos - origin) * (plane / depth);
   }
   let delta = worldPos - origin;
   let distance = length(delta);
@@ -125,13 +134,23 @@ fn height_fog(v: AnalyticFogView, worldPos: vec3<f32>) -> FogSample {
     return FogSample(vec3<f32>(0.0), 1.0);
   }
   var source = v.fogColorDensity.xyz;
-  let towards = worldPos - v.cameraPos;
-  let ray = towards / max(length(towards), 0.00001);
-  source += v.lightColor * pow(max(dot(ray, normalize(-v.lightDir)), 0.0), 8.0) * max(v.fogSky.y, 0.0);
+  let strength = max(v.fogScatterExposure.x, 0.0);
+  if strength > 0.0 {
+    let towards = worldPos - v.cameraPos;
+    var ray = towards / max(length(towards), 0.00001);
+    if v.temporalProjection.z > 0.5 {
+      ray = -normalize(vec3<f32>(v.worldViewProj[0].z, v.worldViewProj[1].z, v.worldViewProj[2].z));
+    }
+    source += v.lightColor * pow(max(dot(ray, normalize(-v.lightDir)), 0.0), 8.0) * strength;
+  }
   return height_fog_with_source(v, worldPos, source);
 }
 
 @group(0) @binding(0) var<uniform> fog_view: AnalyticFogView;
+#ifdef LIGHT_SHAFT_OCCLUSION
+@group(0) @binding(3) var light_shaft_occlusion: texture_2d<f32>;
+@group(0) @binding(4) var light_shaft_occlusion_sampler: sampler;
+#endif
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> FullscreenOutput {
   return fullscreen_triangle(index);
@@ -146,5 +165,18 @@ fn fog_at_depth(position: vec2<f32>, size: vec2<u32>, depth: f32) -> vec4<f32> {
   let projected = fog_view.inverseViewProj * ndc;
   let inv_w = select(1.0 / projected.w, 0.0, abs(projected.w) < 1e-7);
   let fog = height_fog(fog_view, projected.xyz * inv_w);
-  return vec4<f32>(fog.inscatter, 1.0 - fog.transmittance);
+  let preExposure = select(
+    1.0,
+    fog_view.fogScatterExposure.w,
+    fog_view.fogScatterExposure.w > 0.0,
+  );
+#ifdef LIGHT_SHAFT_OCCLUSION
+  let occDims = max(vec2<f32>(textureDimensions(light_shaft_occlusion)), vec2<f32>(1.0));
+  let occHalf = vec2<f32>(0.5) / occDims;
+  let occUv = clamp(uv, occHalf, vec2<f32>(1.0) - occHalf);
+  let occ = saturate(textureSampleLevel(light_shaft_occlusion, light_shaft_occlusion_sampler, occUv, 0.0).r);
+  return vec4<f32>(fog.inscatter * preExposure * occ, 1.0 - fog.transmittance);
+#else
+  return vec4<f32>(fog.inscatter * preExposure, 1.0 - fog.transmittance);
+#endif
 }

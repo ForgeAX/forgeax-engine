@@ -146,11 +146,10 @@ export function packageInputFiles(root, directory) {
   // under their existing source/provenance and output-inventory checks.
   const excludedPaths = new Set();
   if (existsSync(resolve(directory, 'Cargo.toml'))) excludedPaths.add(resolve(directory, 'target'));
-  const producerFiles = ['physics-rapier2d', 'physics-rapier3d'].some(
-    (name) => resolve(directory) === resolve(root, 'packages', name),
-  )
-    ? [resolve(root, 'scripts/forgeax/build-rapier-native.mjs')].filter(existsSync)
-    : [];
+  const producerFiles =
+    resolve(directory) === resolve(root, 'packages', 'physics-rapier3d')
+      ? [resolve(root, 'scripts/forgeax/build-rapier-native.mjs')].filter(existsSync)
+      : [];
   return [
     ...walkFiles(directory, excludedPaths),
     ...producerFiles,

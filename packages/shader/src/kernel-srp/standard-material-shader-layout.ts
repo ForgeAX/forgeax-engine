@@ -1,5 +1,7 @@
 // Wave E Stream E2: Two-Tier group(1) Material Program Key, Sparse Layout & UBO Packing.
+
 import type { SurfaceV1PreambleSwitches } from '../embedded-wgsl.js';
+import { usesMobileBrdf, usesUniformCoatDielectric } from '../kernel/standard-material-slots.js';
 import type { KernelCustomMaterialLayoutEntry, KernelSamplerDesc } from './kernel-interfaces.js';
 import type { SamplerId, TextureId } from './kernel-primitives.js';
 import {
@@ -24,6 +26,7 @@ import {
   RENDER_STATE_PREMULTIPLIED_BLEND,
   RENDER_STATE_SEEDED_EQUAL,
 } from './kernel-primitives.js';
+import { unitWeight } from './shared-shaders.js';
 import {
   type CanonicalMaterialTextureSlotName,
   canonicalStandardMaterialSlotName,
@@ -41,10 +44,21 @@ import {
   StandardMaterialTextureSlot,
   type StandardMaterialTier,
 } from './standard-material-contract.js';
-import { MATERIAL_UBO_FLOATS, packMaterialParams } from './standard-renderer-helpers.js';
+import {
+  computeShaderFeatureBits,
+  extendedTextureMask,
+  resolveInputSlotTextureKey,
+  standardMaterialLayerBits,
+  supportsStandardGBuffer,
+  usesTransparentOutput,
+} from './standard-material-features.js';
+import {
+  MATERIAL_UBO_FLOATS,
+  packDielectricF0,
+  packMaterialParams,
+} from './standard-renderer-helpers.js';
 import type {
   KernelExtendedTextureSlotInput,
-  KernelResourceKey,
   KernelStandardMaterialCustomBinding,
   KernelStandardMaterialInput,
 } from './types.js';
@@ -86,8 +100,14 @@ export interface ExtendedCustomMaterialLayoutEntry extends KernelCustomMaterialL
 }
 
 export interface StandardMaterialShaderBuildInput {
+  /** Explicit for material-owned raster programs. Omit for shared programs. */
+  readonly specularAa?: boolean | undefined;
+  readonly mobileBrdf?: boolean | undefined;
+  readonly flatShading?: boolean | undefined;
   readonly pass?: StandardMaterialShaderPass | undefined;
   readonly shadingModel?: KernelShadingModel | undefined;
+  /** Omit Deferred companions for a surface explicitly assigned to forward shading. */
+  readonly forwardOnlyInDeferred?: boolean | undefined;
   readonly extendedMapSlots?: readonly (string | number)[] | undefined;
   readonly extendedMaps?:
     | Partial<Record<string, KernelExtendedTextureSlotInput | undefined>>
@@ -110,6 +130,7 @@ export interface StandardMaterialShaderBuildInput {
   readonly alphaHash?: boolean | undefined;
   readonly alphaToCoverage?: boolean | undefined;
   readonly transparent?: boolean | undefined;
+  readonly additive?: boolean | undefined;
   readonly premultipliedAlpha?: boolean | undefined;
   readonly multiplicativeBlend?: boolean | undefined;
   readonly thinTranslucentStage?: 'filter' | 'radiance' | undefined;
@@ -148,38 +169,7 @@ export interface StandardMaterialShaderBuildInput {
   readonly withTemporal?: boolean | undefined;
 }
 
-export const WGSL_SLOT_TEXTURE_IDENT: readonly string[] = [
-  't_albedo',
-  't_normal',
-  't_metallic_roughness',
-  't_emissive',
-  't_occlusion',
-  't_metallic',
-  't_roughness',
-  't_alpha',
-  't_bump',
-  't_displacement',
-  't_light_map',
-  't_clearcoat',
-  't_clearcoat_roughness',
-  't_clearcoat_normal',
-  't_sheen_color',
-  't_sheen_roughness',
-  't_iridescence',
-  't_iridescence_thickness',
-  't_anisotropy',
-  't_specular',
-  't_specular_color',
-  't_transmission',
-  't_thickness',
-  't_diffuse_transmission',
-  't_diffuse_transmission_color',
-  't_scatter_mask',
-  't_gradient_map',
-  't_matcap',
-  't_brdf_lut',
-  't_direct_dfg_lut',
-];
+export { WGSL_SLOT_TEXTURE_IDENT } from '../kernel/standard-material-slots.js';
 
 const TIER0_ELIGIBLE_MODELS: ReadonlySet<KernelShadingModel> = new Set([
   'default-lit',
@@ -199,13 +189,7 @@ function collectRequestedTextureMask(input: StandardMaterialShaderBuildInput): n
       if (idx !== undefined) mask = (mask | (1 << idx)) >>> 0;
     }
   }
-  if (input.extendedMaps !== undefined) {
-    for (const [k, v] of Object.entries(input.extendedMaps)) {
-      if (v === undefined) continue;
-      const idx = resolveStandardMaterialSlotIndex(k);
-      if (idx !== undefined) mask = (mask | (1 << idx)) >>> 0;
-    }
-  }
+  mask |= extendedTextureMask(input.extendedMaps);
   if (input.environmentBrdfApprox === false) {
     mask = (mask | (1 << StandardMaterialTextureSlot.brdfLut)) >>> 0;
   }
@@ -219,92 +203,6 @@ function collectRequestedTextureMask(input: StandardMaterialShaderBuildInput): n
     mask = (mask & ~(1 << StandardMaterialTextureSlot.occlusion)) >>> 0;
   }
   return mask >>> 0;
-}
-
-function computeUpperLayerBits(
-  input: StandardMaterialShaderBuildInput,
-  shadingModel: KernelShadingModel,
-  mask: number,
-): number {
-  let bits = 0;
-  if (
-    shadingModel === 'clear-coat' ||
-    input.clearcoatEnabled === true ||
-    (input.clearcoat ?? 0) > 0 ||
-    (mask & ((1 << 11) | (1 << 12) | (1 << 13))) !== 0
-  ) {
-    bits |= 1;
-  }
-  const sc = input.sheenColor;
-  const hasSheenCol = sc !== undefined && sc[0] + sc[1] + sc[2] > 0;
-  if ((input.sheen ?? 0) > 0 || hasSheenCol || (mask & ((1 << 14) | (1 << 15))) !== 0) bits |= 2;
-  if (shadingModel === 'cloth' || (input.clothWeight ?? 0) > 0) bits |= 4;
-  if (Math.abs(input.anisotropy ?? 0) > 0 || (mask & (1 << 18)) !== 0) bits |= 8;
-  return bits;
-}
-
-const SUBSURFACE_LAYER_MODELS = new Set<KernelShadingModel>([
-  'subsurface',
-  'preintegrated-skin',
-  'subsurface-profile',
-]);
-
-function computeTransmissionAndSubsurfaceBits(
-  input: StandardMaterialShaderBuildInput,
-  shadingModel: KernelShadingModel,
-  mask: number,
-): number {
-  let bits = 0;
-  if (
-    shadingModel === 'iridescence' ||
-    (input.iridescence ?? 0) > 0 ||
-    (mask & ((1 << 16) | (1 << 17))) !== 0
-  ) {
-    bits |= 16;
-  }
-  if ((input.transmission ?? 0) > 0 || (mask & ((1 << 21) | (1 << 22))) !== 0) bits |= 32;
-  if (
-    shadingModel === 'two-sided-foliage' ||
-    input.twoSidedFoliage === true ||
-    (input.diffuseTransmission ?? 0) > 0 ||
-    (mask & ((1 << 23) | (1 << 24))) !== 0
-  ) {
-    bits |= 64;
-  }
-  if (
-    SUBSURFACE_LAYER_MODELS.has(shadingModel) ||
-    (input.subsurfaceScatterMask ?? 0) > 0.1 ||
-    (mask & (1 << 25)) !== 0
-  ) {
-    bits |= 128;
-  }
-  return bits;
-}
-
-function computeShaderFeatureBits(input: StandardMaterialShaderBuildInput, mask: number): number {
-  const hasDispTex = (mask & (1 << 9)) !== 0;
-  let bits = 0;
-  if (input.triplanar) bits |= 1;
-  if (input.parallax || (input.displacementMode === 1 && hasDispTex)) bits |= 2;
-  if (input.normalMapSpace === 'object') bits |= 4;
-  if (input.displacementMode === 0 && hasDispTex) bits |= 8;
-  if ((input.surfaceModuleWgsl?.length ?? 0) > 0) bits |= 16;
-  if (input.msaaCentroid === true) bits |= 32;
-  if (input.thinTranslucentStage === 'filter') bits |= 64;
-  if (input.thinTranslucentStage === 'radiance') bits |= 128;
-  return bits;
-}
-
-function computeLayerAndLobeBits(
-  input: StandardMaterialShaderBuildInput,
-  shadingModel: KernelShadingModel,
-  mask: number,
-): { readonly layerBits: number; readonly featureBits: number } {
-  const layerBits =
-    computeUpperLayerBits(input, shadingModel, mask) |
-    computeTransmissionAndSubsurfaceBits(input, shadingModel, mask);
-  const featureBits = computeShaderFeatureBits(input, mask);
-  return { layerBits, featureBits };
 }
 
 function resolveActiveUvChannelMask(input: StandardMaterialShaderBuildInput): number {
@@ -357,13 +255,42 @@ function hasNonTrivialExtendedUvOrSamplers(input: StandardMaterialShaderBuildInp
   return false;
 }
 
+function usesTierZeroLayout(
+  input: StandardMaterialShaderBuildInput,
+  shadingModel: KernelShadingModel,
+  textureMask: number,
+  layerBits: number,
+  featureBits: number,
+): boolean {
+  return (
+    TIER0_ELIGIBLE_MODELS.has(shadingModel) &&
+    textureMask === STANDARD_MATERIAL_CORE_TIER0_MASK &&
+    layerBits === 0 &&
+    featureBits === 0 &&
+    !hasNonTrivialExtendedUvOrSamplers(input) &&
+    input.tangentFrame32 !== true &&
+    input.vertexColors !== true
+  );
+}
+
+function resolveProgramKeyShadingModel(
+  input: StandardMaterialShaderBuildInput,
+): KernelShadingModel {
+  const raw: KernelShadingModel = input.shadingModel ?? 'default-lit';
+  if (input.twoSidedFoliage === true && (raw === 'default-lit' || raw === 'standard')) {
+    return 'two-sided-foliage';
+  }
+  return raw;
+}
+
 export function deriveStandardMaterialProgramKey(
   input: StandardMaterialShaderBuildInput,
 ): StandardMaterialProgramKey {
   const pass = input.pass ?? 'forward';
-  const shadingModel: KernelShadingModel = input.shadingModel ?? 'default-lit';
+  const shadingModel = resolveProgramKeyShadingModel(input);
   const textureMask = collectRequestedTextureMask(input);
-  const { layerBits, featureBits } = computeLayerAndLobeBits(input, shadingModel, textureMask);
+  const layerBits = standardMaterialLayerBits(input, textureMask);
+  const featureBits = computeShaderFeatureBits(input, textureMask);
   const uvMask = resolveActiveUvChannelMask(input);
   const maxUv = uvMask > 0 ? 31 - Math.clz32(uvMask) : 0;
   const uvPairCount = Math.max(1, Math.min(4, Math.floor(maxUv / 2) + 1)) as 1 | 2 | 3 | 4;
@@ -372,14 +299,7 @@ export function deriveStandardMaterialProgramKey(
     Math.min(6, input.localClipPlaneCount ?? (input.hasLocalClippingPlanes === true ? 1 : 0)),
   ) as 0 | 1 | 2 | 3 | 4 | 5 | 6;
 
-  const isTier0 =
-    TIER0_ELIGIBLE_MODELS.has(shadingModel) &&
-    textureMask === STANDARD_MATERIAL_CORE_TIER0_MASK &&
-    layerBits === 0 &&
-    featureBits === 0 &&
-    !hasNonTrivialExtendedUvOrSamplers(input) &&
-    input.tangentFrame32 !== true &&
-    input.vertexColors !== true;
+  const isTier0 = usesTierZeroLayout(input, shadingModel, textureMask, layerBits, featureBits);
 
   const tier: StandardMaterialTier = isTier0 ? 'tier0' : 'tier1';
   const alphaMode: StandardMaterialProgramKey['alphaMode'] =
@@ -401,7 +321,14 @@ export function deriveStandardMaterialProgramKey(
     layerBits,
     featureBits,
     alphaMode,
+    // Standalone programs with no transparency contract retain uniform selection.
+    ...(pass === 'forward' && input.transparent === false && !usesTransparentOutput(input)
+      ? { opaqueForwardOutput: true as const }
+      : {}),
     skinned: input.skinned === true,
+    ...(input.specularAa === false ? { specularAa: false } : {}),
+    ...(pass === 'forward' && usesMobileBrdf(input, textureMask) ? { mobileBrdf: true } : {}),
+    ...(input.flatShading === undefined ? {} : { flatShading: input.flatShading }),
     hasVertexColor: input.vertexColors === true,
     tangentFrame32: input.tangentFrame32 === true,
     uvPairCount,
@@ -412,6 +339,7 @@ export function deriveStandardMaterialProgramKey(
 }
 
 export interface ResolvedMaterialGroup1Plan {
+  readonly uniformCoatDielectric?: boolean;
   readonly tierIndex: 0 | 1;
   readonly activeSlots: readonly number[];
   readonly customMaterialLayout: readonly ExtendedCustomMaterialLayoutEntry[];
@@ -672,6 +600,7 @@ export function resolveMaterialGroup1Plan(
 
   return {
     tierIndex: 1,
+    uniformCoatDielectric: usesUniformCoatDielectric(key),
     activeSlots,
     customMaterialLayout: layout,
     kernelCustomMaterialLayout: layout.filter((e) => e.binding >= 1),
@@ -694,16 +623,6 @@ export function resolvePassLayoutFamilyId(stage: StandardMaterialShaderPass): nu
     ? LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW
     : LAYOUT_FAMILY_SCENE_4BGL;
 }
-
-const DEFERRED_ELIGIBLE_MODELS = new Set<KernelShadingModel>([
-  'default-lit',
-  'standard',
-  'lambert',
-  'subsurface',
-  'preintegrated-skin',
-  'subsurface-profile',
-  'two-sided-foliage',
-]);
 
 function needsMaskedEarlyCompanion(
   input: StandardMaterialShaderBuildInput,
@@ -735,12 +654,11 @@ export function resolveCompanionPassList(
     (input.vertexStreamMask ?? 0) !== 0 ||
     key.tangentFrame32;
   const companions: StandardMaterialShaderPass[] = ['forward-screen-shadow'];
-  const forwardOnlyLayers = key.layerBits & (1 | 2 | 4 | 8 | 16 | 32);
   if (
     !isBlend &&
     !hasFinishSurface &&
-    DEFERRED_ELIGIBLE_MODELS.has(key.shadingModel) &&
-    forwardOnlyLayers === 0
+    input.forwardOnlyInDeferred !== true &&
+    supportsStandardGBuffer(key.shadingModel, key.layerBits, key.textureMask)
   ) {
     companions.push('deferred-gbuffer-full', 'deferred-gbuffer-compact');
   }
@@ -856,55 +774,6 @@ export function computeMaterialRenderStateBits(
   );
 }
 
-const SLOT_TEXTURE_KEY_PROP: Readonly<Record<number, keyof KernelStandardMaterialInput>> = {
-  0: 'baseColorTextureKey',
-  1: 'normalTextureKey',
-  2: 'metallicRoughnessTextureKey',
-  3: 'emissiveTextureKey',
-  4: 'occlusionTextureKey',
-  5: 'metallicTextureKey',
-  6: 'roughnessTextureKey',
-  7: 'alphaTextureKey',
-  8: 'bumpTextureKey',
-  9: 'displacementTextureKey',
-  10: 'lightMapTextureKey',
-  11: 'clearcoatTextureKey',
-  12: 'clearcoatRoughnessTextureKey',
-  13: 'clearcoatNormalTextureKey',
-  14: 'sheenColorTextureKey',
-  15: 'sheenRoughnessTextureKey',
-  16: 'iridescenceTextureKey',
-  17: 'iridescenceThicknessTextureKey',
-  18: 'anisotropyTextureKey',
-  19: 'specularTextureKey',
-  20: 'specularColorTextureKey',
-  21: 'transmissionTextureKey',
-  22: 'thicknessTextureKey',
-  23: 'diffuseTransmissionTextureKey',
-  24: 'diffuseTransmissionColorTextureKey',
-  25: 'scatterMaskTextureKey',
-  26: 'gradientMapTextureKey',
-  27: 'matcapTextureKey',
-  28: 'brdfLutTextureKey',
-  29: 'directDfgLutTextureKey',
-};
-
-function resolveInputSlotTextureKey(
-  input: KernelStandardMaterialInput,
-  slot: number,
-): KernelResourceKey | undefined {
-  const prop = SLOT_TEXTURE_KEY_PROP[slot];
-  if (prop !== undefined && input[prop] !== undefined) {
-    return input[prop] as KernelResourceKey;
-  }
-  if (slot === StandardMaterialTextureSlot.baseColor)
-    return (input as { readonly albedoTextureKey?: KernelResourceKey }).albedoTextureKey;
-  if (slot === StandardMaterialTextureSlot.gradientMap) {
-    return (input as { readonly gradientMapKey?: KernelResourceKey }).gradientMapKey;
-  }
-  return undefined;
-}
-
 export function collectExtendedMapSlotsFromMaterialInput(
   input: KernelStandardMaterialInput,
 ): readonly CanonicalMaterialTextureSlotName[] {
@@ -925,18 +794,17 @@ export function collectExtendedMapSlotsFromMaterialInput(
   return Array.from(found);
 }
 
-function writeRgb3(
+function writeUnitRgb(
   buf: Float32Array,
   offset: number,
   col: readonly number[] | undefined,
   r: number,
   g: number,
-  bl: number,
+  b: number,
 ): void {
-  const c = col ?? [r, g, bl];
-  buf[offset] = c[0] ?? r;
-  buf[offset + 1] = c[1] ?? g;
-  buf[offset + 2] = c[2] ?? bl;
+  buf[offset] = unitWeight(col?.[0] ?? r);
+  buf[offset + 1] = unitWeight(col?.[1] ?? g);
+  buf[offset + 2] = unitWeight(col?.[2] ?? b);
 }
 
 function packWaveETier1ShadingLobeScalars(
@@ -946,16 +814,21 @@ function packWaveETier1ShadingLobeScalars(
 ): void {
   const isFoliage = input.shadingModel === 'two-sided-foliage' || input.twoSidedFoliage === true;
   buf[b] = input.iridescence ?? (input.shadingModel === 'iridescence' ? 1 : 0);
-  buf[b + 1] = input.iridescenceIor ?? 1.3;
+  buf[b + 1] = Math.max(1, input.iridescenceIor ?? 1.3);
   buf[b + 2] = input.iridescenceThicknessMin ?? 100;
   buf[b + 3] = input.iridescenceThicknessMax ?? 400;
-  writeRgb3(buf, b + 4, input.diffuseTransmissionColor, 1, 1, 1);
+  // This color is bounded after the transmission texture is sampled.
+  buf[b + 4] = input.diffuseTransmissionColor?.[0] ?? 1;
+  buf[b + 5] = input.diffuseTransmissionColor?.[1] ?? 1;
+  buf[b + 6] = input.diffuseTransmissionColor?.[2] ?? 1;
   buf[b + 7] = input.diffuseTransmission ?? (isFoliage ? 0.5 : 0);
-  writeRgb3(buf, b + 8, input.subsurfaceColor, 0.9, 0.25, 0.15);
+  writeUnitRgb(buf, b + 8, input.subsurfaceColor, 0.9, 0.25, 0.15);
   buf[b + 11] = input.subsurfaceOpacity ?? 0.5;
-  writeRgb3(buf, b + 12, input.thinTransmittanceColor, 0.9, 0.9, 0.9);
-  buf[b + 15] = input.thinSurfaceCoverage ?? 1.0;
-  writeRgb3(buf, b + 16, input.eyeIrisRegion, 0.5, 0.5, 0.22);
+  writeUnitRgb(buf, b + 12, input.thinTransmittanceColor, 0.9, 0.9, 0.9);
+  buf[b + 15] = unitWeight(input.thinSurfaceCoverage ?? 1.0);
+  buf[b + 16] = input.eyeIrisRegion?.[0] ?? 0.5;
+  buf[b + 17] = input.eyeIrisRegion?.[1] ?? 0.5;
+  buf[b + 18] = unitWeight(input.eyeIrisRegion?.[2] ?? 0.22);
   buf[b + 19] = input.eyeIrisDepth ?? 0.35;
 }
 
@@ -974,14 +847,14 @@ function packWaveETier1TriplanarParallaxScalars(
       ? dref !== undefined
         ? 1.0
         : 0.0
-      : (input.thinCoatingOpacity ?? 0.0);
+      : unitWeight(input.thinCoatingOpacity ?? 0.0);
   buf[b + 32] = input.distanceNear ?? 0.1;
   buf[b + 33] = input.distanceFar ?? 100.0;
   buf[b + 34] = input.depthPacking === 'rgba' ? 1.0 : 0.0;
   const trip = typeof input.triplanar === 'object' ? input.triplanar : undefined;
   const par = typeof input.parallax === 'object' ? input.parallax : undefined;
-  buf[b + 35] = trip?.scale ?? 1.0;
-  buf[b + 36] = trip?.sharpness ?? 4.0;
+  buf[b + 35] = Math.max(1e-4, trip?.scale ?? 1.0);
+  buf[b + 36] = Math.min(32, Math.max(0.5, trip?.sharpness ?? 4.0));
   buf[b + 37] = par?.scale ?? input.displacementScale ?? 0.05;
   buf[b + 38] = par?.bias ?? dispBias;
   buf[b + 39] = trip?.space === 'object' ? 1.0 : 0.0;
@@ -992,10 +865,10 @@ function packWaveETier1MappingAndDistanceScalars(
   buf: Float32Array,
   b: number,
 ): void {
-  buf[b + 20] = input.hairBacklit ?? 1.0;
-  buf[b + 21] = input.clothWeight ?? (input.shadingModel === 'cloth' ? 1.0 : 0.0);
-  buf[b + 22] = input.phongShininess ?? 30.0;
-  buf[b + 23] = input.lightMapIntensity ?? 1.0;
+  buf[b + 20] = unitWeight(input.hairBacklit ?? 1.0);
+  buf[b + 21] = unitWeight(input.clothWeight ?? (input.shadingModel === 'cloth' ? 1.0 : 0.0));
+  buf[b + 22] = Math.max(1, input.phongShininess ?? 30.0);
+  buf[b + 23] = Math.max(0, input.lightMapIntensity ?? 1.0);
   const dispScale = input.displacementScale ?? 0.0;
   const dispBias = input.displacementBias ?? 0.0;
   buf[b + 24] = dispScale;
@@ -1056,6 +929,7 @@ export function packWaveETier1MaterialParams(
   const b = MATERIAL_UBO_FLOATS;
   packWaveETier1ShadingLobeScalars(input, buf, b);
   packWaveETier1MappingAndDistanceScalars(input, buf, b);
+  if (plan.uniformCoatDielectric) packDielectricF0(buf, b + 28);
   const uvBase = b + WAVE_E_TIER1_SCALAR_FLOATS;
   for (let i = 0; i < plan.activeSlots.length; i++) {
     const slot = plan.activeSlots[i] as number;

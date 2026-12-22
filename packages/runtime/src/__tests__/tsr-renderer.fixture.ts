@@ -86,8 +86,10 @@ const expectedTsrHistoryBytes = (raster: boolean) =>
 function expectedTsrEntries(raster: boolean): readonly string[] {
   const entries = [
     'tsr_measure_opaque',
+    ...(raster ? [] : ['tsr_clear_prev']),
     'tsr_dilate',
     'tsr_analyze',
+    'tsr_compose_translucency',
     'tsr_resurrect_guide',
     'tsr_moire_clamp',
     'tsr_moire_measure',
@@ -721,10 +723,12 @@ async function verifyTsrReplay(input: {
     await openReplay(tape, { device, createShaderModule: backend.createShaderModule })
   ).unwrap();
   try {
-    // Unified 15-pass TSR shading + reconstruction sequence: measure_opaque, dilate, analyze,
-    // resurrect_guide, moire_clamp, moire_measure, moire_update, moire_history, clamp, measure,
-    // resurrect_clamp, resurrect_measure, reject, spatial, reconstruct.
-    const attachments = [1, 2, 4, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, input.raster ? 3 : 2];
+    // Unified TSR shading + reconstruction sequence: measure_opaque, (compute clear_prev), dilate,
+    // analyze, resurrect_guide, moire_clamp, moire_measure, moire_update, moire_history, clamp,
+    // measure, resurrect_clamp, resurrect_measure, reject, spatial, reconstruct.
+    const attachments = input.raster
+      ? [1, 2, 4, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 3]
+      : [1, 1, 4, 5, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 1, 2];
     const inspections = [];
     for (const [index, work] of tsr.entries()) {
       const inspected = (

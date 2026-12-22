@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import base from './golden/boolean-shallow-base-bad.json';
 
@@ -218,8 +219,9 @@ function sweepOne() {
               m.box({ size: [sc, sc, sc] });
               const t = model();
               t.box({ size: [sc, sc, sc] });
-              for (const [axis, d] of steps) t.rotate(sel.all(), axis, d, pivot);
-              const r = m[operation](t, { onPartial: 'error' });
+              for (const [axis, d] of steps)
+                t.transform(sel.all(), rotateMatrix(axis, d, pivot), { pivot: pivot });
+              const r = m.boolean(operation, t, { onPartial: 'error' });
               const key = [sc, tiltName, pivotName, deg, operation].join('|');
               if (r.status === 'ok') {
                 const v = m.validate();
@@ -290,8 +292,8 @@ function sweepTwo() {
                 const t = model();
                 t.box({ size: [sc, sc, sc], center: c });
                 for (const [axis, factor] of rotation)
-                  t.rotate(sel.all(), axis, factor * deg, pivot);
-                const r = m[operation](t, { onPartial: 'error' });
+                  t.transform(sel.all(), rotateMatrix(axis, factor * deg, pivot), { pivot: pivot });
+                const r = m.boolean(operation, t, { onPartial: 'error' });
                 const key = [sc, off.join(','), rotationName, pivotOn, deg, operation].join('|');
                 if (r.status !== 'ok') {
                   failed.push(key);

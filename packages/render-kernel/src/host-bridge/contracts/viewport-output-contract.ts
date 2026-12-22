@@ -40,6 +40,7 @@ export const VIEWPORT_OUTPUT_MODES = [
   'cluster-lod-levels',
   'cluster-lod-error',
   'cluster-lod-overview',
+  'geometry-routing',
 ] as const;
 export type ViewportOutputMode = (typeof VIEWPORT_OUTPUT_MODES)[number];
 type ViewportOutputTopologyBucketU0 = 'surface-only' | 'surface-with-ao';
@@ -124,6 +125,14 @@ export function isClusterLodViewportMode(mode: ViewportOutputMode): boolean {
   );
 }
 
+export function isGeometryRoutingViewportMode(mode: ViewportOutputMode): boolean {
+  return mode === 'geometry-routing';
+}
+
 export function isClusterOrVisibilityViewportMode(mode: ViewportOutputMode): boolean {
-  return isVisibilityViewportMode(mode) || isClusterLodViewportMode(mode);
+  return (
+    isVisibilityViewportMode(mode) ||
+    isClusterLodViewportMode(mode) ||
+    isGeometryRoutingViewportMode(mode)
+  );
 }

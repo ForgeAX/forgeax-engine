@@ -43,6 +43,7 @@ import {
   packDeformableMeshFromAsset,
   renderMaterialContext,
 } from './asset-bridge';
+import { InstanceVelocity } from './instance-velocity';
 import {
   type ExtractedKernelWorldView,
   type ExtractWorldToKernelOptions,
@@ -72,11 +73,13 @@ export type EcsSceneSourceOptions = Partial<
   readonly materialContext?: MaterialCookRasterContext | undefined;
 };
 type SyncBoolKey =
+  | 'deferCommitDelta'
   | 'hasDirectionalShadow'
   | 'forwardPrepassDisabled'
   | 'forceCpuMorph'
   | 'keepMeshLevels'
-  | 'clusterLodEnabled';
+  | 'clusterLodEnabled'
+  | 'virtualShadowMapEnabled';
 type EcsSceneSourceSyncOptions = Partial<
   Record<'elapsedSeconds' | 'deltaSeconds', number | undefined>
 > &
@@ -112,8 +115,11 @@ function readSkinMembership(world: World, skinComp: typeof Skin, entity: EntityH
     joints: Object.freeze(Array.from(skinJoints, Number)),
   };
 }
+
+import { EcsClusterLodStreamingController } from '../kernel/ecs-cluster-lod-streaming';
 export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld> {
   static create = createEcsSceneSource;
+  private instanceVelocity?: InstanceVelocity;
   private readonly rows = new K.KernelBridgeRowState();
   private readonly skinManager = new K.KernelSkinPaletteManager();
   private readonly capsuleTracker = new K.KernelCapsuleShadowTracker();
@@ -122,6 +128,25 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
   private readonly slotDiagnostics = new K.MaterialSlotDiagnosticTracker();
   private readonly customVel = new K.KernelCustomVelocityTracker();
   private materialErrorListener: ((error: unknown) => void) | undefined;
+  private streaming?: EcsClusterLodStreamingController;
+  private streamingDevice?: Parameters<EcsClusterLodStreamingController['bindGpuDevice']>[0];
+  get activeStreaming() {
+    return this.streaming;
+  }
+  get clusterLodStreaming(): EcsClusterLodStreamingController {
+    if (!this.kernelSource) throw Error('Streaming requires a kernel scene source');
+    if (!this.streaming) {
+      const controller = new EcsClusterLodStreamingController(this.kernelSource);
+      controller.setActiveMeshUsePredicate((key) => (this.meshToEntities.get(key)?.size ?? 0) > 0);
+      if (this.streamingDevice) controller.bindGpuDevice(this.streamingDevice);
+      this.streaming = controller;
+    }
+    return this.streaming;
+  }
+  setStreamingDevice(assets: K.KernelAssetApi, onSubmittedWorkDone: () => Promise<void>): void {
+    this.streamingDevice = { assets, onSubmittedWorkDone };
+    this.streaming?.bindGpuDevice(this.streamingDevice);
+  }
   private kernelSource: K.KernelSceneSource | undefined;
   private kernelOptions: EcsSceneSourceOptions | undefined;
   private assetBridge: EcsAssetBridge | undefined;
@@ -140,6 +165,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
   private lastExcl: ReadonlySet<EntityHandle> | undefined;
   private activeWaterFlag = false;
   private clusterLodEnabled = false;
+  private virtualShadowMapEnabled = false;
   private readonly clusterLodBypassed = new Set<number>();
   private lastSourceRecoveryRev = 0;
   private lastPvt: readonly [number, number, number] = [0, 0, 0];
@@ -156,7 +182,16 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     super();
     this.kernelSource = source;
     this.kernelOptions = options;
-    if (source) this.assetBridge = new EcsAssetBridge(source, options?.materialContext);
+    if (source) {
+      this.assetBridge = new EcsAssetBridge(source, options?.materialContext);
+      this.assetBridge.setStreamingBridge({
+        admit: (key, mesh, root, split) =>
+          this.clusterLodStreaming.admitMeshRootPack(key, root, mesh, split)?.syntheticRootAsset,
+        unloadMesh: (key) => this.streaming?.unloadMesh(key) ?? false,
+        resolveActiveMeshKey: (key) => this.streaming?.resolveActiveMeshKey(key),
+        getActiveSubmeshMeta: (key) => this.streaming?.getActiveSubmeshMeta(key),
+      });
+    }
   }
   get namespace() {
     return this.kernelSource?.namespace ?? 'ecs';
@@ -248,6 +283,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
   getActiveMediumSurfaceArtifacts = (): readonly ActiveMediumSurfaceArtifact[] =>
     this.assetBridge?.getActiveMediumSurfaceArtifacts() ?? [];
   notifyFrameReceipt = (s: unknown) => {
+    this.instanceVelocity?.finish(s === 'ready');
     if (s === 'ready') this.assetBridge?.notifyFrameSubmitted();
   };
   setSkinPalette = (k: K.KernelResourceKey, m: Float32Array, c?: number): number =>
@@ -256,6 +292,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     this.rows.setGpuVertexOverride(eNum, k);
   }
   resetVelocityHistory = () => {
+    this.instanceVelocity?.clear();
     this.rows.resetVelocityHistory();
     this.skinManager.resetVelocity();
     this.customVel.resetHistory();
@@ -292,7 +329,9 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     return true;
   }
   scopeMeshKey = (meshKey: number): K.KernelResourceKey =>
-    this.kernelSource ? this.kernelSource.scopeKey(meshKey) : meshKey;
+    this.kernelSource
+      ? this.kernelSource.scopeKey(this.streaming?.resolveActiveMeshKey(meshKey) ?? meshKey)
+      : meshKey;
   hasClusterLodMesh = (meshKey: number): boolean =>
     this.assetBridge?.hasClusterLodMesh(meshKey) ?? false;
   get activeStencilRef(): number | undefined {
@@ -301,10 +340,15 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
   entityNumOfRow(rowId: number): number | undefined {
     return this.rows.entityNumOfRow(rowId);
   }
-  getEntityRenderObjectId(eNum: number): number | undefined {
+  resolveEntityForObjectId(objectId: number): EntityHandle | null {
+    const row = this.kernelSource?.getEntityIdForObjectId(objectId);
+    if (row === undefined) return null;
+    return (this.rows.entityNumOfRow(row) as EntityHandle | undefined) ?? null;
+  }
+  getEntityRenderObjectId(eNum: number, section = 0): number | undefined {
     const subs = this.rows.trackedSubmeshes.get(eNum) ?? 0;
-    if (subs !== 1 || this.rows.isInstancedLodEntity(eNum)) return undefined;
-    const r0 = this.rows.rowIds.get(eNum, 0, 0);
+    if (section < 0 || section >= subs || this.rows.isInstancedLodEntity(eNum)) return undefined;
+    const r0 = this.rows.rowIds.get(eNum, section, 0);
     if (r0 === undefined || this.rows.rowIds.get(eNum, 0, 1) !== undefined) return undefined;
     type RowsMap = ReadonlyMap<number, { readonly objectId: number }>;
     return (
@@ -338,6 +382,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     supportsCompute = true,
     activeClusterLodEnabled = false,
     gpuDriven = false,
+    emitMaterialClassification = false,
   ): K.SceneVelocityDrawItem[] {
     const [src, world, ab, mat] = [
       this.kernelSource,
@@ -347,10 +392,28 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     ];
     if (!src || !world) return [];
     const reg = (world as unknown as { readonly assets?: K.KernelAssetBridgeRegistryLike }).assets;
+    const slabs =
+      src.supportsScene4Bgl && !this.hasActivePvt ? ext.getWorldNativeSlabs(world) : undefined;
+    const readMaterial = (h: number) => ab?.materialCache.read(world, h as AssetHandle)?.asset;
+    const admittedCull = (eNum: number, submesh: number) => {
+      const id = this.rows.resolveMemberEntityId(eNum, submesh);
+      return id === undefined ? undefined : src.getObjectCullMode(id);
+    };
     return this.rows.collectVelocityDraws(
       this.entities,
       (eNum) => {
         if (!world.hasComponent(eNum as EntityHandle, Entity)) return undefined;
+        // A slab-bound draw must use the scene's published world matrix. Rebuilding
+        // it from local poses can make the color pass fail against its own depth.
+        if (slabs) {
+          const slot = slabs.slotOfEntity(eNum);
+          const objectId = slot === undefined ? 0 : (slabs.hierarchy.view(slot)[1] ?? 0);
+          const row = objectId > 0 ? src.getObjectByObjectId(objectId) : undefined;
+          if (row) {
+            for (let i = 0; i < 16; i++) mat[i] = row.world[row.offset + i] as number;
+            return mat;
+          }
+        }
         readJointWorldMatrix(world, eNum, mat);
         if (this.hasActivePvt) {
           mat[12] = (mat[12] ?? 0) + this.lastPvt[0];
@@ -359,7 +422,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
         }
         return mat;
       },
-      (k) => src.scopeKey(k),
+      (k) => (typeof k === 'number' ? this.scopeMeshKey(k) : src.scopeKey(k)),
       getMeshRec,
       assets
         ? {
@@ -387,55 +450,99 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
             ab.hasClusterLodMesh(entry.meshHandle) ? this.getEntityRenderObjectId(eNum) : undefined
         : undefined,
       ab
-        ? {
+        ? K.buildBridgeVelocityEntityExtra({
             writeAllStaticVelocity: gpuDriven,
-            shouldSkipEntity: (_eNum, entry) => {
-              if (ab.isNonSurfaceMeshTopology(entry.meshHandle)) return true;
-              const mh = entry.materialHandles[0] ?? 0;
-              if (!(mh > 0)) return false;
-              const m = ab.materialCache.read(world, mh as AssetHandle)?.asset;
-              return (
-                (m !== undefined && isSingleLayerMediumMaterialAsset(m)) ||
-                K.isNonOpaqueVelocityMaterial(m)
-              );
-            },
-            hasUntrackedDisplacement: (_eNum, entry) =>
-              entry.materialHandles.some(
-                (mh) =>
-                  mh > 0 &&
-                  K.hasMaterialValuesUntrackedDisplacement(
-                    ab.materialCache.read(world, mh as AssetHandle)?.asset.values as
-                      | Readonly<Record<string, unknown>>
-                      | undefined,
-                  ),
+            emitMaterialClassification,
+            isNonSurfaceMesh: (mh) => ab.isNonSurfaceMeshTopology(mh),
+            readMaterial,
+            admittedCull,
+            isSingleLayerMedium: isSingleLayerMediumMaterialAsset,
+            resolveOpaqueSubmeshRanges: (eNum, entry) =>
+              K.resolveOpaqueVelocitySubmeshRanges(
+                ab.getMeshSubmeshMeta(entry.meshHandle),
+                ab.getMeshDefaultMaterials(entry.meshHandle) as
+                  | readonly (number | undefined)[]
+                  | undefined,
+                entry.materialHandles,
+                readMaterial,
+                isSingleLayerMediumMaterialAsset,
+                activeClusterLodEnabled &&
+                  (ab.hasClusterLodMesh(entry.meshHandle) ||
+                    src.hasMeshClusterLod?.(entry.meshHandle))
+                  ? (section) => this.getEntityRenderObjectId(eNum, section)
+                  : undefined,
+                (submesh) => admittedCull(eNum, submesh),
               ),
-            getCullMode: (_eNum, entry) => {
-              const mh = entry.materialHandles[0] ?? 0;
-              if (!(mh > 0)) return undefined;
-              const facts = ab.materialCache.read(world, mh as AssetHandle);
-              const rs = facts?.asset.passes?.[0]?.renderState as
-                | { readonly cullMode?: 'back' | 'front' | 'none' }
-                | undefined;
-              if (rs?.cullMode) return rs.cullMode;
-              const vals = facts?.asset.values as { readonly doubleSided?: boolean } | undefined;
-              return vals?.doubleSided === true ? 'none' : undefined;
-            },
-            resolveGpuDrivenLodChain: (eNum, entry) => {
+            hasUntrackedDisp: K.hasMaterialValuesUntrackedDisplacement,
+            hasFinishHook: (m) => K.customSurfaceDefinesFinishHook(m, reg?.shaderRegistry),
+            resolveLodChain: (eNum, meshHandle) => {
               if (this.clusterLodBypassed.has(eNum)) return undefined;
               const activeMeshKeys = this.rows.lodTracker.getActiveMeshKeys(eNum);
-              if (!activeMeshKeys) return undefined;
-              const chain = ab.resolveMeshLodChain(world, entry.meshHandle);
-              if (!chain) return undefined;
-              const allMeshKeys = [entry.meshHandle];
-              for (const lv of chain.levels) {
+              const chain = activeMeshKeys ? ab.resolveMeshLodChain(world, meshHandle) : undefined;
+              if (!activeMeshKeys || !chain) return undefined;
+              const allMeshKeys = [meshHandle];
+              for (const lv of chain.levels)
                 if (lv.meshKey !== undefined) allMeshKeys.push(lv.meshKey);
-              }
               return { allMeshKeys, activeMeshKeys };
             },
-          }
+          })
         : undefined,
+      (eNum, base) => {
+        const transforms = readRenderArrayView(
+          world,
+          eNum as EntityHandle,
+          Instances,
+          'transforms',
+        );
+        if (!transforms || base.currJointsBuf !== undefined) return undefined;
+        this.instanceVelocity ??= new InstanceVelocity();
+        const entry = activeClusterLodEnabled ? this.entities.get(eNum) : undefined;
+        if (!entry || !this.requiresClusterInstanceRows(entry.meshHandle)) {
+          return this.instanceVelocity.prepare(eNum, base, transforms, assets);
+        }
+        return this.collectClusterMembers(src, eNum, base, Math.floor(transforms.length / 16));
+      },
     );
   }
+  private collectClusterMembers(
+    src: K.KernelSceneSource,
+    eNum: number,
+    base: K.SceneVelocityDrawItem,
+    count: number,
+  ) {
+    const rowAt = (ordinal: number, draw: number) => {
+      const id = this.rows.rowIds.get(eNum, draw, ordinal);
+      const objectId = id === undefined ? undefined : src.getObjectId(id);
+      return objectId === undefined ? undefined : src.getObjectByObjectId(objectId);
+    };
+    // Emitted draw indices may differ from mesh sections (extra passes or missing slots).
+    const sections = new Map<number, number>();
+    const emitted = this.rows.trackedSubmeshes.get(eNum) ?? 0;
+    for (let draw = 0; draw < emitted; draw++) {
+      const row = rowAt(0, draw);
+      if (row && !sections.has(row.submeshStart)) sections.set(row.submeshStart, draw);
+    }
+    const poses = this.instanceVelocity?.prepareRetained(eNum, base, count, (i) => rowAt(i, 0));
+    return {
+      count,
+      resolveDraw: (ordinal: number, section: number) => {
+        const draw = sections.get(section);
+        const pose = poses?.[ordinal];
+        if (draw === undefined || !pose) return undefined;
+        const row = rowAt(ordinal, draw);
+        if (!row) return undefined;
+        return {
+          ...base,
+          objectId: row.objectId,
+          cullMode: src.getObjectCullMode(row.entityId) ?? base.cullMode,
+          currModel: pose.currModel,
+          prevModel: pose.prevModel,
+          writeVelocity: base.writeVelocity || pose.moved,
+        };
+      },
+    };
+  }
+
   private resolveEntityCustomVelocity(
     world: World,
     reg: K.KernelAssetBridgeRegistryLike,
@@ -549,6 +656,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     if (slot !== undefined) {
       slabs.setTopology(slot, slabs.hierarchy.view(slot)[0] ?? ext.ECS_INVALID_SLAB_SLOT, 0);
     }
+    this.instanceVelocity?.remove(eNum);
     this.rows.clearEntity(eNum, removed, (rid) => slabs.removeEntity(-rid));
     this.skinManager.removeEntity(eNum);
   }
@@ -564,16 +672,38 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     }
   }
   extractSubsurfaceProfiles(world: World): readonly K.SubsurfaceProfileEntry[] {
-    const [handles, q] = [new Set<number>(), world.query({ read: [MeshRenderer] })];
+    const handles = new Set<number>();
+    for (const mk of this.materialUse.materials()) if (mk > 0) handles.add(mk);
+    const assets = (world as unknown as { readonly assets?: K.MaterialSnapshotReaderLike }).assets;
+    const q = world.query({ read: [MeshRenderer] });
     if (q.ok)
       q.value.forEach((r) => {
-        for (const m of r.get(MeshRenderer).materials) if (Number(m) > 0) handles.add(Number(m));
+        const mats = r.get(MeshRenderer).materials;
+        for (const m of mats) if (Number(m) > 0) handles.add(Number(m));
+        if (mats.length === 0 && assets !== undefined && world.hasComponent(r.entity, MeshFilter)) {
+          const mf = world.get(r.entity, MeshFilter);
+          if (mf.ok && Number(mf.value.assetHandle) > 0) {
+            const snap = assets.snapshot?.(mf.value.assetHandle);
+            if (snap?.ok) {
+              try {
+                const mesh = snap.value.read<{
+                  readonly kind?: string;
+                  readonly materialSlots?: readonly { readonly defaultMaterial?: number }[];
+                }>(Number(mf.value.assetHandle));
+                if (mesh.ok && mesh.value.kind === 'mesh') {
+                  for (const slot of mesh.value.materialSlots ?? []) {
+                    if (slot.defaultMaterial !== undefined && Number(slot.defaultMaterial) > 0)
+                      handles.add(Number(slot.defaultMaterial));
+                  }
+                }
+              } finally {
+                snap.value.dispose();
+              }
+            }
+          }
+        }
       });
-    return K.collectKernelSubsurfaceProfiles(
-      (world as unknown as { readonly assets?: K.MaterialSnapshotReaderLike }).assets,
-      handles,
-      K.MaterialChainSnapshotCache,
-    );
+    return K.collectKernelSubsurfaceProfiles(assets, handles, K.MaterialChainSnapshotCache);
   }
   private resolveSubmeshMaterials(
     world: World,
@@ -618,20 +748,37 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     const raw =
       this.kernelOptions?.autoSyncAssets !== false &&
       (this.assetBridge?.hasMeshLodChain(meshKey) ?? false);
-    const firstRawMat = rawMatKeys[0] ?? 0;
+
     const bypass =
       raw &&
       this.clusterLodEnabled &&
       !hasInst &&
       !isSkinned &&
-      rawMatKeys.length === 1 &&
-      firstRawMat > 0 &&
-      (this.assetBridge?.isClusterLodEligibleMaterial(firstRawMat) ?? false) &&
+      rawMatKeys.length > 0 &&
+      rawMatKeys.every((key) => key > 0 && this.assetBridge?.isClusterLodEligibleMaterial(key)) &&
       (this.assetBridge?.hasClusterLodMesh(meshKey) ?? false) &&
       K.isRigidUniformPositiveScaleMatrix(worldMatrix);
     if (bypass) this.clusterLodBypassed.add(eNum);
     else this.clusterLodBypassed.delete(eNum);
     return raw && !bypass;
+  }
+  private requiresInstanceRows(
+    meshKey: number,
+    hasInstances: boolean,
+    castShadow: boolean,
+  ): boolean {
+    if (!hasInstances) return false;
+    // Virtual raster reads scene rows directly. Its instance index identifies a
+    // dirty window, so a spatial batch cannot supply the member transforms.
+    if (this.virtualShadowMapEnabled && castShadow) return true;
+    return this.requiresClusterInstanceRows(meshKey);
+  }
+  private requiresClusterInstanceRows(meshKey: number): boolean {
+    // Depth and velocity must follow per-member cluster cuts. VSM alone can keep velocity batched.
+    return (
+      this.clusterLodEnabled &&
+      (this.hasClusterLodMesh(meshKey) || this.kernelSource?.hasMeshClusterLod?.(meshKey) === true)
+    );
   }
   private shouldExcludeStandardEntity(
     world: World,
@@ -646,6 +793,48 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       world.hasComponent(entity, Lines)
     );
   }
+  private extractInstanceEmitFields(
+    ir:
+      | {
+          ok: true;
+          value: {
+            transforms: Float32Array;
+            colors: Float32Array;
+            numCustomDataFloats: number;
+            customData: Float32Array;
+            randomSeed: number;
+          };
+        }
+      | { ok: false },
+  ): {
+    instanceTransforms: Float32Array | undefined;
+    instanceColors: Float32Array | undefined;
+    instanceNumCustomDataFloats: number | undefined;
+    instanceCustomData: Float32Array | undefined;
+    instanceRandomSeed: number | undefined;
+    hasInstancesComponent: boolean;
+  } {
+    if (!ir.ok) {
+      return {
+        instanceTransforms: undefined,
+        instanceColors: undefined,
+        instanceNumCustomDataFloats: undefined,
+        instanceCustomData: undefined,
+        instanceRandomSeed: undefined,
+        hasInstancesComponent: false,
+      };
+    }
+    const v = ir.value;
+    return {
+      instanceTransforms: v.transforms,
+      instanceColors: v.colors.length > 0 ? v.colors : undefined,
+      instanceNumCustomDataFloats: v.numCustomDataFloats,
+      instanceCustomData: v.customData.length > 0 ? v.customData : undefined,
+      instanceRandomSeed: v.randomSeed,
+      hasInstancesComponent: true,
+    };
+  }
+
   private emitUpserts(
     world: World,
     slabs: ext.EcsNativeSlabSet,
@@ -703,26 +892,29 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       rawMatKeys,
       worldMatrix,
     );
+    const castShadow =
+      !nonSurface &&
+      !this.capsuleTracker.isSuppressed(eNum) &&
+      (sp.ok ? sp.value.cast !== false : true);
     this.rows.emitEntity({
       eNum,
       meshKey,
       matKeys,
       worldMatrix,
-      instanceTransforms: ir.ok ? ir.value.transforms : undefined,
-      hasInstancesComponent: ir.ok,
+      ...this.extractInstanceEmitFields(ir),
+      requiresInstanceRows: this.requiresInstanceRows(meshKey, ir.ok, castShadow),
       supportsScene4Bgl: this.kernelSource?.supportsScene4Bgl === true,
       hasLodChain,
       getMeshLocalAabb: (effKey) => this.assetBridge?.getMeshLocalAabb(effKey),
       skin,
-      castShadow:
-        !nonSurface &&
-        !this.capsuleTracker.isSuppressed(eNum) &&
-        (sp.ok ? sp.value.cast !== false : true),
+      castShadow,
       slotCastsShadow: (s) =>
         (rawMatKeys[s] ?? 0) === 0 ||
         (this.assetBridge?.materialHasShadowCasterPass(rawMatKeys[s] ?? 0) ?? true),
       receiveShadow: sp.ok ? sp.value.receive !== false : true,
       frustumCulled: rr.value.frustumCulled !== false,
+      rayTracingFarField: rr.value.rayTracingFarField === true,
+      rayTracingMinLod: Math.max(0, Math.trunc(rr.value.rayTracingMinLod ?? 0)),
       renderLayers: rr.value.renderLayers,
       lightingChannels: rr.value.lightingChannels,
       tint: rr.value.tint,
@@ -931,6 +1123,9 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
           visChanged ||
           (!wasTracked && !isHidden) ||
           (wasTracked && isHidden) ||
+          (wasTracked &&
+            this.rows.hasInstanceRows(eNum) &&
+            !world.hasComponent(row.entity, Instances)) ||
           skinFlipped
         ) {
           emitted.add(eNum);
@@ -984,6 +1179,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     ] = [world, -1, -1, undefined, [0, 0, 0], false];
     for (const n of [...this.rows.trackedSubmeshes.keys()])
       this.rows.clearEntity(n, removed, () => {});
+    this.instanceVelocity?.clear();
     this.rows.clear();
     this.slotDiagnostics.clear();
     this.skinManager.clear();
@@ -1027,8 +1223,9 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     elapsedSeconds?: number,
   ): void {
     if (this.kernelOptions?.autoSyncAssets === false || !this.assetBridge) return;
+    const changed = this.assetBridge.syncTrackedRevisions(world, elapsedSeconds);
     const [rm, rmat] = [
-      this.assetBridge.syncTrackedRevisions(world, elapsedSeconds),
+      this.streaming?.mergeRepublishedMeshKeys(changed) ?? changed,
       this.assetBridge.consumeReplacedMaterialKeys(),
     ];
     if (!rm?.size && !rmat?.size) return;
@@ -1083,11 +1280,18 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     if (this.instChangedQ?.ok && source.supportsScene4Bgl) {
       this.instChangedQ.value.forEach((row) => {
         const eNum = Number(row.entity);
+        const inst = row.get(Instances);
         const reemit = this.rows.handleInstanceUpdate(
           eNum,
           this.entities.get(eNum)?.meshHandle,
-          row.get(Instances).transforms,
+          inst.transforms,
           (effKey) => this.assetBridge?.getMeshLocalAabb(effKey),
+          {
+            colors: inst.colors.length > 0 ? inst.colors : undefined,
+            numCustomDataFloats: inst.numCustomDataFloats,
+            customData: inst.customData.length > 0 ? inst.customData : undefined,
+            randomSeed: inst.randomSeed,
+          },
         );
         if (reemit) {
           this.emitUpserts(
@@ -1117,6 +1321,21 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       onReleaseRow: (rid) => slabs.removeEntity(-rid),
     });
   }
+  private hasSceneDelta(
+    upsertCount: number,
+    removalCount: number,
+    cpuSkinUpdated: boolean,
+  ): boolean {
+    const timeAnim = this.assetBridge?.consumeTimeAnimatedUpdated() === true;
+    return (
+      upsertCount > 0 ||
+      removalCount > 0 ||
+      this.rows.hasPendingInstances ||
+      cpuSkinUpdated ||
+      timeAnim
+    );
+  }
+
   private commitSyncedFrame(
     world: World,
     source: K.KernelSceneSource,
@@ -1153,13 +1372,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       this.bindUpsertTopology(world, source, slabs, upserts);
     }
     let dirtyTransforms = 0;
-    const timeAnim = this.assetBridge?.consumeTimeAnimatedUpdated() === true;
-    const hadDelta =
-      upserts.length > 0 ||
-      removed.length > 0 ||
-      this.rows.hasPendingInstances ||
-      cpuSkinUpdated ||
-      timeAnim;
+    const hadDelta = this.hasSceneDelta(upserts.length, removed.length, cpuSkinUpdated);
     if (canDelta) {
       const recRev = source.recoveryRevision ?? 0;
       if (recRev !== this.lastSourceRecoveryRev) {
@@ -1178,6 +1391,8 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
           deltaSeconds: options?.deltaSeconds,
           sortConfigBits,
           lights: options?.lights,
+          // Keep structural edits synchronous, including retirement and skin data.
+          deferCommit: !hadDelta && options?.deferCommitDelta,
           meta: {
             hasTransparent: source.hasTransparent,
             skinnedObjectCount: source.skinnedObjectCount,
@@ -1209,7 +1424,9 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     const next = enabled === true;
     const changed =
       next !== this.clusterLodEnabled &&
-      ((this.assetBridge?.hasAnyClusterLodMeshes ?? false) || this.clusterLodBypassed.size > 0);
+      ((this.assetBridge?.hasAnyClusterLodMeshes ?? false) ||
+        this.clusterLodBypassed.size > 0 ||
+        this.kernelOptions?.autoSyncAssets === false);
     this.clusterLodEnabled = next;
     return changed;
   }
@@ -1256,13 +1473,19 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     });
     return out;
   }
+  private beginWorldSync(world: World): void {
+    this.assetBridge?.beginMeshSync();
+    if (this.kernelOptions?.autoSyncAssets !== false) this.streaming?.prepareBeforeWorldSync();
+    if (this.kernelOptions?.autoPropagateTransforms !== false) propagateTransforms(world);
+  }
+
   sync(
     world: World,
     options?: EcsSceneSourceSyncOptions,
   ): K.Result<K.KernelSceneSourceSyncMeta, K.KernelError> {
     const source = this.kernelSource;
     if (!source) return K.ok({ hasTransparent: false });
-    if (this.kernelOptions?.autoPropagateTransforms !== false) propagateTransforms(world);
+    this.beginWorldSync(world);
     const [slabs, sortCfg] = [ext.attachWorldNativeSlabs(world), getTransparentSortConfig(world)];
     const sortConfigBits = K.packTransparentSortConfigBits(
       sortCfg.mode as 0 | 1 | 2 | 3,
@@ -1289,10 +1512,12 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     this.lastPvt = [nextPvt[0], nextPvt[1], nextPvt[2]];
     this.hasActivePvt = nextPvt[0] !== 0 || nextPvt[1] !== 0 || nextPvt[2] !== 0;
     const prevRelEpoch = this.lastRelEpoch;
+    const clusterChanged = this.updateClusterLodFlag(options?.clusterLodEnabled);
+    const virtual = options?.virtualShadowMapEnabled === true;
+    const virtualChanged = this.virtualShadowMapEnabled !== virtual;
+    this.virtualShadowMapEnabled = virtual;
     const visChanged =
-      pvtChanged ||
-      this.drainVisibilityChanges() ||
-      this.updateClusterLodFlag(options?.clusterLodEnabled);
+      this.drainVisibilityChanges() || pvtChanged || clusterChanged || virtualChanged;
     this.skinManager.beginFrame();
     const skelRebound = this.skinManager.pollSkeletons(
       (world as { readonly assets?: SnapReader }).assets,
@@ -1455,12 +1680,14 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     if (this.isDisposed) return;
     this.isDisposed = true;
     this.disposeSlabIndex(!this.kernelSource);
+    this.instanceVelocity?.clear();
     this.rows.clear();
     this.slotDiagnostics.clear();
     this.deformation.clear(this.kernelSource);
     this.customVel.dispose();
     this.skinManager.clear(true);
     this.capsuleTracker.clear();
+    this.streaming?.clear();
     this.assetBridge?.clear();
     this.kernelSource?.dispose();
   }

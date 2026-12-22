@@ -42,6 +42,8 @@ export interface ClusterLodBuilderOptions {
   readonly lockHardEdges?: boolean;
   /** Attribute discontinuity weight relative to local mesh extent in QEM edge collapse. Default `0.05`. */
   readonly attributeWeight?: number;
+  /** Allow multi-submesh / multi-material static meshes (S04 default `true`; `false` enforces v1 single-slot gate). */
+  readonly allowMultiMaterial?: boolean;
 }
 
 export interface NormalizedClusterLodBuilderConfig {
@@ -54,6 +56,7 @@ export interface NormalizedClusterLodBuilderConfig {
   readonly lockOpenBoundary: boolean;
   readonly lockHardEdges: boolean;
   readonly attributeWeight: number;
+  readonly allowMultiMaterial: boolean;
 }
 
 export interface ClusterLodLevelBuildStats {
@@ -80,6 +83,8 @@ export interface ClusterLodBuildReport {
   readonly extraProtectedTriangles: number;
   readonly openBoundaryEdgeCount: number;
   readonly hardAttributeEdgeCount: number;
+  readonly materialSlotCount?: number;
+  readonly crossMaterialEdgeCount?: number;
   readonly levels: readonly ClusterLodLevelBuildStats[];
 }
 

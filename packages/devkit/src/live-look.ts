@@ -358,18 +358,14 @@ async function captureView(
   name: string,
   extent: LookViewport,
   deadline: number,
-  hideUi: boolean,
+  settleFrames: number,
   mode: LookViewMode = 'final',
   points: readonly LookSamplePoint[] = [],
 ): Promise<LookView> {
-  const settleFrames =
-    driver.temporalSettleFrames === undefined ? 0 : await driver.temporalSettleFrames();
   await awaitFreshFrames(driver, settleFrames);
   // Loaded on use, like every browser owner the live daemon reaches.
   const { captureBrowserExecutionSurface } = await import('./browser-capture.js');
-  const png = await withUiHidden(driver.execution.realm, hideUi, () =>
-    captureBrowserExecutionSurface(driver.execution, deadline, extent),
-  );
+  const png = await captureBrowserExecutionSurface(driver.execution, deadline, extent);
   const size = pngExtent(png);
   const screenshot = resolve(driver.outputDir, `${name}.png`);
   await writeFile(screenshot, png);
@@ -490,6 +486,8 @@ async function assertLookAdmissible(driver: LookDriver, request: LookRequest): P
     );
 }
 
+const LOOK_PER_VIEW_TIMEOUT_MS = 30_000;
+
 /**
  * Capture the current live frame once per viewport x camera, each after fresh
  * submissions, then restore the page size and return control to the game camera.
@@ -505,32 +503,39 @@ export async function lookAtLive(
   await mkdir(driver.outputDir, { recursive: true });
   await awaitStartupOverlayGone(driver, startupWaitMs);
   const pendingReflectionProbes = await awaitReflectionProbes(driver, reflectionWaitMs);
-  const deadline = Date.now() + timeoutMs;
+  const viewports = request.viewports ?? [undefined];
+  const cameras = request.cameras ?? [undefined];
+  const totalViews = viewports.length * cameras.length;
+  // Multi-camera batches on a persistent server should not starve under a single-view budget.
+  const deadline = Date.now() + Math.max(timeoutMs, totalViews * LOOK_PER_VIEW_TIMEOUT_MS);
   const page = driver.execution.ownerPage;
   // Headed native windows (viewport null) are only captured at their own size.
   const original = page.viewportSize() ?? (await currentViewport(page));
+  const settleFrames =
+    driver.temporalSettleFrames === undefined ? 0 : await driver.temporalSettleFrames();
   const views: LookView[] = [];
   try {
-    for (const viewport of request.viewports ?? [undefined]) {
-      if (viewport !== undefined) await page.setViewportSize(viewport);
-      const cameras = request.cameras ?? [undefined];
-      for (const [cameraIndex, camera] of cameras.entries()) {
-        if (camera !== undefined) await driver.setCamera(camera);
-        const name = viewName(views.length + 1, viewport, camera, cameraIndex);
-        const extent = viewport ?? original;
-        views.push(
-          await captureView(
-            driver,
-            name,
-            extent,
-            deadline,
-            request.hideUi === true,
-            request.view,
-            request.samples,
-          ),
-        );
+    await withUiHidden(driver.execution.realm, request.hideUi === true, async () => {
+      for (const viewport of viewports) {
+        if (viewport !== undefined) await page.setViewportSize(viewport);
+        for (const [cameraIndex, camera] of cameras.entries()) {
+          if (camera !== undefined) await driver.setCamera(camera);
+          const name = viewName(views.length + 1, viewport, camera, cameraIndex);
+          const extent = viewport ?? original;
+          views.push(
+            await captureView(
+              driver,
+              name,
+              extent,
+              deadline,
+              settleFrames,
+              request.view,
+              request.samples,
+            ),
+          );
+        }
       }
-    }
+    });
   } finally {
     if (request.cameras !== undefined) await driver.releaseCamera().catch(() => undefined);
     if (request.viewports !== undefined)

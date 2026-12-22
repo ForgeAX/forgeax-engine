@@ -281,10 +281,10 @@ export function createSubsurfaceScatterKernelFeature(
       'kernel.pcss-contact',
       'baked-field',
       'kernel.baked-field',
+      'lumen-hwrt',
     ],
     before: [
       'kernel.tsr.opaque',
-      'lumen-hwrt',
       'kernel.ssr',
       'kernel.planar-reflection',
       'kernel.opaque-fog',

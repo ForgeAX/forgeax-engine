@@ -3,6 +3,7 @@ import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import { type NurbsCurve, type NurbsSurface, nurbs } from '../nurbs';
 import { sel } from '../selectors';
+import { measureShutLines } from '../shut-lines';
 import { type SplitCut, type SurfacePatch, splitAlong } from '../surface';
 
 const unwrap = <T>(r: { ok: true; value: T } | { ok: false; error: Error }): T => {
@@ -92,7 +93,7 @@ function gauge(patch: SurfacePatch, cut: SplitCut) {
   for (const tag of ['left', 'right'])
     m.shell(sel.tag(tag), { thickness: 0.003, label: `${tag}-wall` });
   expect(m.poisoned).toBeUndefined();
-  const report = unwrap(m.shutLines({ table: [{ id: 'S', parts: ['left', 'right'], zone: 'A' }] }));
+  const report = unwrap(measureShutLines(m, { table: [{ id: 'S', parts: ['left', 'right'] }] }));
   return { split: r, row: report.rows[0] };
 }
 
@@ -108,7 +109,7 @@ describe('splitAlong', () => {
     expect(row?.samples).toBeGreaterThan(40);
     expect(Math.abs(gap.mean - 0.0035)).toBeLessThan(5e-5);
     expect(gap.max - gap.min).toBeLessThanOrEqual(1e-4);
-    expect(row?.failures).toEqual([]);
+    expect(row?.measured).toBe(true);
   });
 
   it('a slanted curve on the surface cuts with a constant gap', () => {
@@ -122,7 +123,7 @@ describe('splitAlong', () => {
     expect(row?.samples).toBeGreaterThan(40);
     expect(Math.abs(gap.mean - 0.0035)).toBeLessThan(5e-5);
     expect(gap.max - gap.min).toBeLessThanOrEqual(1e-4);
-    expect(row?.failures).toEqual([]);
+    expect(row?.measured).toBe(true);
   });
 
   it('falsifier: a curve 1 mm off the surface, or ending inside it, is a precondition', () => {
@@ -235,9 +236,9 @@ describe('splitAlong', () => {
         expect(op.status, op.error?.expected).toBe('ok');
       }
       expect(m.validate().issues.filter((i) => i.severity !== 'info')).toEqual([]);
-      const row = unwrap(m.shutLines({ table: [{ id: 'S', parts: ['left', 'right'], zone: 'A' }] }))
+      const row = unwrap(measureShutLines(m, { table: [{ id: 'S', parts: ['left', 'right'] }] }))
         .rows[0];
-      expect(row?.failures).toEqual([]);
+      expect(row?.measured).toBe(true);
       expect(Math.abs((row?.gap?.median ?? 0) - 0.0035)).toBeLessThan(5e-5);
     }
     const bare = unwrap(
@@ -296,13 +297,11 @@ describe('splitAlong', () => {
           expect(op.status, `${cutName} ${foldName}: ${op.error?.expected}`).toBe('ok');
         }
         expect(m.validate().issues.filter((i) => i.severity !== 'info')).toEqual([]);
-        const row = unwrap(
-          m.shutLines({ table: [{ id: 'S', parts: ['left', 'right'], zone: 'A' }] }),
-        ).rows[0];
+        const row = unwrap(measureShutLines(m, { table: [{ id: 'S', parts: ['left', 'right'] }] }))
+          .rows[0];
         expect(Math.abs((row?.gap?.median ?? 0) - 0.0035)).toBeLessThan(5e-5);
         visual[foldName] = row?.visualGap?.median ?? 0;
-        // A 1 mm inner radius rounds the skin at 2.5 mm, past zone A's edge radius (1.2 mm).
-        expect(row?.failures).toEqual(foldName === 'radius' ? ['visual-gap'] : []);
+        expect(row?.measured).toBe(true);
       }
       expect(visual.round).toBeGreaterThan((visual.square ?? 0) + 0.001);
       expect(visual.radius).toBeGreaterThan((visual.round ?? 0) + 0.001);
@@ -335,7 +334,7 @@ describe('splitAlong', () => {
         expect(op.status, op.error?.expected).toBe('ok');
       }
       expect(m.validate().issues.filter((i) => i.severity !== 'info')).toEqual([]);
-      const row = unwrap(m.shutLines({ table: [{ id: 'S', parts: ['left', 'right'], zone: 'A' }] }))
+      const row = unwrap(measureShutLines(m, { table: [{ id: 'S', parts: ['left', 'right'] }] }))
         .rows[0];
       expect(Math.abs((row?.gap?.median ?? 0) - 0.0035)).toBeLessThan(5e-5);
     }

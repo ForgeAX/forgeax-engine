@@ -15,7 +15,7 @@ it('derives captured surface normals once for point queries, never for occlusion
     expect(query.value.occluded([0, 0, 2], [0, 0, -1], -1)).toBe(true);
     expect(query.value.occluded([2, 0, 2], [0, 0, -1], -1)).toBe(false);
     expect(angles).not.toHaveBeenCalled();
-    source.translate(sel.all(), [10, 0, 0]);
+    source.transform(sel.all(), [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 0]);
     const nearest = query.value.nearest([0, 0, 2]);
     expect(nearest?.point).toEqual([0, 0, 0.5]);
     expect(nearest?.normal).toEqual([0, 0, 1]);

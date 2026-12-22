@@ -77,7 +77,7 @@ fn sample_rc_probe_visibility(
   let variance = clamp(mean_d2 - mean_d * mean_d, min_var, max_var);
   let diff = (dist - chord_bias) - mean_d;
   let cheb = variance / (variance + diff * diff);
-  let vis = occ.z * clamp(cheb * cheb * cheb, 0.0, 1.0);
+  let vis = occ.z * saturate(cheb * cheb * cheb);
   return select(vis, 0.0, vis < 0.05);
 }
 
@@ -173,7 +173,7 @@ fn sample_rc_radiance_parallax_level(
         }
         let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(res - 1));
         let p_idx = rc_lookup_probe_index(lc, clipmap);
-        let p_valid = select(0.0, clamp(rc_meta[p_idx].world_offset_valid.w, 0.0, 1.0), p_idx != RC_INVALID_PROBE_INDEX);
+        let p_valid = select(0.0, saturate(rc_meta[p_idx].world_offset_valid.w), p_idx != RC_INVALID_PROBE_INDEX);
         if (p_valid <= 0.05) {
           continue;
         }
@@ -309,16 +309,21 @@ fn sample_rc_sh_stoch_fast_level(
   let edge_x = min(f.x, max_c - f.x);
   let edge_y = min(f.y, max_c - f.y);
   let edge_z = min(f.z, max_c - f.z);
-  let edge_fade = clamp(min(edge_x, min(edge_y, edge_z)) / 1.5, 0.0, 1.0);
+  let edge_fade = saturate(min(edge_x, min(edge_y, edge_z)) / 1.5);
 
   let sdx = select(0, 1, stoch.x < frac.x);
   let sdy = select(0, 1, stoch.y < frac.y);
   let sdz = select(0, 1, stoch.z < frac.z);
+  let rc_epoch = u_rc.params5.x;
   for (var k = 0; k < 8; k = k + 1) {
     let off = vec3<i32>(sdx ^ (k & 1), sdy ^ ((k >> 1) & 1), sdz ^ ((k >> 2) & 1));
     let lc = clamp(base + off, vec3<i32>(0), vec3<i32>(res - 1));
     let p_idx = rc_lookup_probe_index(lc, clipmap);
-    if (p_idx == RC_INVALID_PROBE_INDEX || rc_meta[p_idx].world_offset_valid.w <= 0.1) {
+    if (
+      p_idx == RC_INVALID_PROBE_INDEX ||
+      rc_meta[p_idx].world_offset_valid.w <= 0.1 ||
+      (rc_epoch != 0u && rc_meta[p_idx].reserved.y != rc_epoch)
+    ) {
       continue;
     }
     let probe_pos = rc_probe_world_pos(origin_cell + lc, spacing, p_idx);
@@ -397,7 +402,7 @@ fn sample_rc_irradiance_field_level(
         }
         let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(res - 1));
         let p_idx = rc_lookup_probe_index(lc, clipmap);
-        let p_valid = select(0.0, clamp(rc_meta[p_idx].world_offset_valid.w, 0.0, 1.0), p_idx != RC_INVALID_PROBE_INDEX);
+        let p_valid = select(0.0, saturate(rc_meta[p_idx].world_offset_valid.w), p_idx != RC_INVALID_PROBE_INDEX);
         if (p_valid <= 0.05) {
           continue;
         }
@@ -422,7 +427,7 @@ fn sample_rc_irradiance_field_level(
   let edge_x = min(f.x, max_c - f.x);
   let edge_y = min(f.y, max_c - f.y);
   let edge_z = min(f.z, max_c - f.z);
-  let edge_fade = clamp(min(edge_x, min(edge_y, edge_z)) / 1.5, 0.0, 1.0);
+  let edge_fade = saturate(min(edge_x, min(edge_y, edge_z)) / 1.5);
   let cascade_cov = smoothstep(0.0, 0.015, w_sum) * edge_fade;
   return vec4<f32>(irr_sum / w_sum, cascade_cov);
 }

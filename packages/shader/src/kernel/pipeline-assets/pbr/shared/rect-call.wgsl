@@ -11,4 +11,4 @@
       if (!any(rect_color > vec3<f32>(0.0))) {
         continue;
       }
-    } else if (kind == 0u) {
+    } else {

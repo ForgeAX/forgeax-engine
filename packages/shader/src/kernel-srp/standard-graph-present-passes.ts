@@ -73,6 +73,52 @@ export function addDepthResolvePass(
   });
 }
 
+export function addPlanarDepthPrefilterPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  srcColor: KernelGraphTextureHandle,
+  srcDepth: KernelGraphTextureHandle,
+  dstOutput: KernelGraphTextureHandle,
+  passName = 'standard-planar-depth-prefilter',
+): Result<void, KernelError> {
+  const depthView = builder.view(srcDepth, { aspect: 'depth-only' });
+  let bg = 0;
+  return builder.addRasterPass(passName, {
+    when: (frame) =>
+      !frame.compositeOnly &&
+      frame.planarDepthPrefilterShader !== undefined &&
+      frame.planarDepthPrefilterShader !== 0 &&
+      frame.planarDepthPrefilterUboBytes !== undefined,
+    reads: [srcColor, depthView],
+    colorAttachments: [
+      {
+        target: dstOutput,
+        arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer,
+        mipLevel: (frame: KernelStandardPipelineFrame) => frame.outputColorMipLevel,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearColor: [0, 0, 0, 0],
+      },
+    ],
+    prepare(frame, res) {
+      const ubo = frame.planarDepthPrefilterUboBytes;
+      if (ubo === undefined) return;
+      const slice = res.writeUniform(ubo);
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, srcColor);
+      res.bindTexture(b, 1, depthView);
+      b.bindSampler(2, frame.postSampler);
+      b.bindUniformSlice(3, slice.offset, slice.length);
+      bg = b.finish();
+    },
+    encode(pass, frame) {
+      const sid = frame.planarDepthPrefilterShader;
+      if (sid !== undefined && sid !== 0) {
+        pass.drawFullscreen(sid, bg as BindingSetId);
+      }
+    },
+  });
+}
+
 export function addPresentBlitPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   srcLdr: KernelGraphTextureHandle,
@@ -107,7 +153,10 @@ export function addPresentBlitPass(
 
 export function addDebugAndUiOverlayPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  topology: { readonly hasDebugLines: boolean; readonly hasUiOverlay: boolean },
+  topology: Pick<
+    import('./standard-graph-passes.js').KernelStandardGraphTopology,
+    'hasDebugLines' | 'hasUiOverlay' | 'nativeUi'
+  >,
   debugColorTarget: KernelGraphTextureHandle,
   debugDepth: KernelGraphTextureHandle,
   finalTarget: KernelGraphTextureHandle,
@@ -145,8 +194,29 @@ export function addDebugAndUiOverlayPasses(
     if (!dbgRes.ok) return dbgRes;
   }
   if (topology.hasUiOverlay) {
+    let nativeOutput: KernelGraphTextureHandle | undefined;
+    if (topology.nativeUi !== undefined) {
+      const target = builder.importTexture(
+        'native-ui-output',
+        { format: 'rgba8unorm' },
+        (frame) => {
+          if (frame.uiOverlayTexId === undefined) throw new Error('Missing native UI target');
+          return frame.uiOverlayTexId;
+        },
+      );
+      if (!target.ok) return target;
+      const native = builder.addNativeUiPass('screen-native-ui', {
+        backdrop: finalTarget,
+        output: target.value,
+      });
+      // Layered Blitz draws directly over the scene. A full-scene Vello recording
+      // instead populates the dynamic texture sampled by the ordinary overlay.
+      if (!native.ok || topology.nativeUi === 'compositor') return native;
+      nativeOutput = target.value;
+    }
     let uiBg = 0;
     const uiRes = builder.addRasterPass('screen-ui-composite', {
+      ...(nativeOutput === undefined ? {} : { reads: [nativeOutput] }),
       colorAttachments: [{ target: finalTarget, loadOp: 'load', storeOp: 'store' }],
       prepare(frame, res) {
         if (!frame.uiOverlayActive || frame.uiOverlayTexId === undefined) {

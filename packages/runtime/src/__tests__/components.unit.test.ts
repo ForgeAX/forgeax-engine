@@ -172,6 +172,8 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         materials: 'array<asset<material>>',
         renderLayers: 'f64',
         frustumCulled: 'bool',
+        rayTracingFarField: 'bool',
+        rayTracingMinLod: 'u32',
         lightingChannels: 'f64',
         tint: 'array<f32, 4>',
         preparePipelines: 'bool',
@@ -232,16 +234,32 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       // feat-20260709 M2: direction/color collapsed from 6 per-axis scalars to
       // two array<f32,3> columns (3 light fields: direction + color + intensity).
       expect(DirectionalLight.name).toBe('DirectionalLight');
-      expect(Object.keys(componentSchema(DirectionalLight)).length).toBe(29);
+      expect(Object.keys(componentSchema(DirectionalLight)).length).toBe(41);
+      expect(componentSchema(DirectionalLight).indirectLightingIntensity).toBe('f32');
+      expect(componentSchema(DirectionalLight)).toMatchObject({
+        lightShaftOcclusion: 'bool',
+        occlusionMaskDarkness: 'f32',
+        occlusionDepthRange: 'f32',
+        lightShaftBloom: 'bool',
+        bloomScale: 'f32',
+        bloomThreshold: 'f32',
+        bloomMaxBrightness: 'f32',
+        bloomTint: 'array<f32, 3>',
+        lightShaftOverrideDirection: 'array<f32, 3>',
+      });
       expect(componentSchema(DirectionalLight).lightingChannels).toBe('f64');
       expect(componentSchema(DirectionalLight).perPixelAtmosphereTransmittance).toBe('bool');
       expect(componentSchema(DirectionalLight).staggerCascades).toBe('bool');
       expect(componentDefinition(DirectionalLight).defaults?.staggerCascades).toBe(false);
       expect(componentDefinition(DirectionalLight).defaults?.staticShadowCache).toBe(false);
       expect(componentSchema(DirectionalLight).contactShadowLength).toBe('f32');
-      // 3 light fields
+      // light fields
       expect(componentSchema(DirectionalLight).direction).toBe('array<f32, 3>');
       expect(componentSchema(DirectionalLight).color).toBe('array<f32, 3>');
+      expect(componentSchema(DirectionalLight).useTemperature).toBe('bool');
+      expect(componentSchema(DirectionalLight).temperature).toBe('f32');
+      expect(componentDefinition(DirectionalLight).defaults?.useTemperature).toBe(false);
+      expect(componentDefinition(DirectionalLight).defaults?.temperature).toBe(6500);
       expect(componentSchema(DirectionalLight).intensity).toBe('f32');
       // shadow gate + merged shadow quality and cadence fields
       expect(componentSchema(DirectionalLight).castShadow).toBe('bool');
@@ -1934,6 +1952,8 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         lightingChannels: 0xffffffff,
         renderLayers: 1,
         frustumCulled: true,
+        rayTracingFarField: false,
+        rayTracingMinLod: 0,
         tint: new Float32Array([1, 1, 1, 1]),
         preparePipelines: false,
       });

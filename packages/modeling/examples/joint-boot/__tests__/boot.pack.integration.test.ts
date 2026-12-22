@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { createMeshJobCooker, MESH_JOB_COOK_KIND } from '@forgeax/engine-modeling';
+import { createMeshJobCooker, MESH_JOB_COOK_KIND } from '@forgeax/engine-modeling/tools';
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import { executePackBuild, type PackCookSource, resolvePackParameterValues } from '@forgeax/engine-pack/source';
 import { loadScriptablePack } from '@forgeax/engine-pack/source-node';

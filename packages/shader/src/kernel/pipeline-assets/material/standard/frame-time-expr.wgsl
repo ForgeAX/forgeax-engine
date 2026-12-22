@@ -5,15 +5,7 @@
   let obj_w = s_objects[in.obj_meta.w].world;
   let obj_to_world = mat3x3<f32>(obj_w[0].xyz, obj_w[1].xyz, obj_w[2].xyz);
   let raw_mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let use_flat = (raw_mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
-  let flat_cross = cross(dpos_dy, dpos_dx);
-  let flat_len2 = dot(flat_cross, flat_cross);
-  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross * inverseSqrt(flat_len2), flat_len2 > 1e-16);
-  let in_n_len2 = dot(in.world_n, in.world_n);
-  let safe_in_n = select(flat_n, in.world_n * inverseSqrt(in_n_len2), in_n_len2 > 1e-12);
-  let raw_n = select(safe_in_n, flat_n, use_flat);
-  let eff_front = is_front != ((raw_mat_flags & 4096u) != 0u);
-  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
+__FX_TPL_3__
   let to_cam_early = __FX_TPL_0__ - in.world_pos;
   let cam_dist_early = length(to_cam_early);
   let v_dir_early = select(vec3<f32>(0.0, 0.0, 1.0), to_cam_early / cam_dist_early, cam_dist_early > 1e-6);

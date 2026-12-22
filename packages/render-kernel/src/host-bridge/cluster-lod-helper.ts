@@ -1,9 +1,13 @@
-import type {
-  ClusterLodAssetTables,
-  ClusterLodFrameOptions,
-  KernelStandardFrameInput,
+import {
+  buildClusterLodRayTracingProxy,
+  type ClusterLodAssetTables,
+  type ClusterLodFrameOptions,
+  type ClusterLodRayTracingProxy,
+  DEFAULT_CLUSTER_LOD_RT_PROXY_MAX_TRIANGLES,
+  type KernelStandardFrameInput,
 } from '@forgeax/engine-shader/kernel-srp';
 import type { MeshAsset, Submesh } from '@forgeax/engine-types';
+import { clusterTriangleIds } from '../pipeline/cluster-triangle-ids.js';
 import {
   isClusterLodViewportMode,
   isClusterOrVisibilityViewportMode,
@@ -17,6 +21,7 @@ const RIGID_ORTHO_EPS = 1e-3;
 export interface ExpandedClusterLodMesh {
   readonly expandedAsset: MeshAsset;
   readonly tables: ClusterLodAssetTables;
+  readonly rayTracingProxy: ClusterLodRayTracingProxy;
 }
 
 export interface DecodedClusterLodBinLike {
@@ -36,9 +41,13 @@ export interface DecodedClusterLodBinLike {
   readonly groupsBytes: Uint8Array;
   readonly levelsBytes: Uint8Array;
   readonly clustersBytes: Uint8Array;
+  /** Optional static FXCL raster metadata indexed by the original cluster ID. */
+  readonly rasterBoundsBytes?: Uint8Array | undefined;
   readonly inputsBytes: Uint8Array;
   readonly indices: Uint32Array;
   readonly fallbackIndices: Uint32Array;
+  readonly fallbackSubmeshes?: ClusterLodAssetTables['fallbackSubmeshes'];
+  readonly clusterMaterialRanges?: ClusterLodAssetTables['clusterMaterialRanges'];
 }
 
 export function isClusterLodOptionEnabled(opt: unknown): boolean {
@@ -100,12 +109,15 @@ export function buildExpandedClusterLodMeshFromDecoded(
     attributeMask: number,
     expectedStrideBytes: number,
   ) => MeshAsset['attributes'] | undefined,
+  maxRayTracingProxyTriangles = DEFAULT_CLUSTER_LOD_RT_PROXY_MAX_TRIANGLES,
 ): ExpandedClusterLodMesh | undefined {
-  if (asset.submeshes.length !== 1) return undefined;
-  const sub0 = asset.submeshes[0] as Submesh | undefined;
-  if (sub0 === undefined || (sub0.topology !== undefined && sub0.topology !== 'triangle-list')) {
+  if (
+    !asset.submeshes.length ||
+    asset.submeshes.some((sub) => sub.topology !== undefined && sub.topology !== 'triangle-list')
+  )
     return undefined;
-  }
+  const parts = decoded.fallbackSubmeshes;
+  if (asset.submeshes.length > 1 && parts?.length !== asset.submeshes.length) return undefined;
   const attributes = deriveAttributes(
     decoded.header.attributeMask,
     decoded.header.vertexStrideBytes,
@@ -125,22 +137,24 @@ export function buildExpandedClusterLodMeshFromDecoded(
     decoded.header.boundsMax[1],
     decoded.header.boundsMax[2],
   );
-  const expandedSubmesh: Submesh = {
-    indexOffset: 0,
-    indexCount: decoded.fallbackIndices.length,
-    vertexCount: decoded.header.vertexCount,
-    materialSlot: sub0.materialSlot ?? 0,
-    topology: 'triangle-list',
-  };
-  const expandedAsset: MeshAsset = {
-    ...asset,
-    attributeStorage: 'interleaved',
-    vertices: alignedCopy,
-    indices: decoded.fallbackIndices,
-    attributes,
-    aabb,
-    submeshes: [expandedSubmesh],
-  };
+  const expandedSubmeshes: Submesh[] =
+    parts && parts.length > 1
+      ? parts.map((section, i) => ({
+          indexOffset: section.firstIndex,
+          indexCount: section.indexCount,
+          vertexCount: decoded.header.vertexCount,
+          materialSlot: asset.submeshes[i]?.materialSlot ?? section.materialSlot,
+          topology: 'triangle-list',
+        }))
+      : [
+          {
+            indexOffset: 0,
+            indexCount: decoded.fallbackIndices.length,
+            vertexCount: decoded.header.vertexCount,
+            materialSlot: asset.submeshes[0]?.materialSlot ?? 0,
+            topology: 'triangle-list',
+          },
+        ];
   const tables: ClusterLodAssetTables = {
     generation,
     groupCount: decoded.header.groupCount,
@@ -151,14 +165,48 @@ export function buildExpandedClusterLodMeshFromDecoded(
     groupsBytes: decoded.groupsBytes,
     levelsBytes: decoded.levelsBytes,
     clustersBytes: decoded.clustersBytes,
+    ...(decoded.rasterBoundsBytes ? { rasterBoundsBytes: decoded.rasterBoundsBytes } : {}),
     inputsBytes: decoded.inputsBytes,
     indices: decoded.indices,
     fallbackIndices: decoded.fallbackIndices,
+    ...(expandedSubmeshes.length > 1
+      ? {
+          materialSlots: expandedSubmeshes.map((sub, index) => sub.materialSlot ?? index),
+          fallbackSubmeshes: expandedSubmeshes.map((sub, index) => ({
+            firstIndex: sub.indexOffset,
+            indexCount: sub.indexCount,
+            materialSlot: sub.materialSlot ?? index,
+          })),
+          clusterMaterialRanges: decoded.clusterMaterialRanges,
+        }
+      : {}),
     boundsMin: decoded.header.boundsMin,
     boundsMax: decoded.header.boundsMax,
     boundsSphere: decoded.header.boundsSphere,
   };
-  return { expandedAsset, tables };
+  // UE 5.9.0 Nanite::ERayTracingMode::Fallback: when a Cluster LOD asset exceeds the RT proxy
+  // triangle cap, populate `expandedAsset` (used for BLAS / scene_rt_triangles / ortho Card
+  // Capture) with a bounded coarse watertight DAG cut while keeping full-detail `tables` intact.
+  const rayTracingProxy = buildClusterLodRayTracingProxy(tables, maxRayTracingProxyTriangles);
+  const rtSubmeshes: Submesh[] = rayTracingProxy.usedCoarseCut
+    ? rayTracingProxy.submeshes.map((section, i) => ({
+        indexOffset: section.firstIndex,
+        indexCount: section.indexCount,
+        vertexCount: decoded.header.vertexCount,
+        materialSlot: asset.submeshes[i]?.materialSlot ?? section.materialSlot,
+        topology: 'triangle-list',
+      }))
+    : expandedSubmeshes;
+  const expandedAsset: MeshAsset = {
+    ...asset,
+    attributeStorage: 'interleaved',
+    vertices: alignedCopy,
+    indices: rayTracingProxy.indices,
+    attributes,
+    aabb,
+    submeshes: rtSubmeshes,
+  };
+  return { expandedAsset, tables, rayTracingProxy };
 }
 
 export interface HostViewportAndClusterPlanInput {
@@ -169,6 +217,8 @@ export interface HostViewportAndClusterPlanInput {
   readonly forwardInlineSsrEnabled?: boolean | undefined;
   readonly requiresGBuffer: boolean;
   readonly clusterLod?: boolean | ClusterLodFrameOptions | undefined;
+  readonly geometryRoutingDebug?: boolean | undefined;
+  readonly geometryRoutingReadbackTicketId?: number | undefined;
   readonly clusterLodDebug?: boolean | undefined;
   readonly virtualShadowMap?:
     | boolean
@@ -237,6 +287,7 @@ function buildViewportExtraCompositeFields(
   wantCompact: boolean,
   effectiveClusterLod: HostViewportAndClusterPlanInput['clusterLod'],
   isClusterVis: boolean,
+  isRoutingVis: boolean,
   legacyVisActive: boolean,
   isVbVis: boolean,
   gbufNorm: 'view' | 'world' | 'view-packed' | undefined,
@@ -246,6 +297,14 @@ function buildViewportExtraCompositeFields(
     ...(wantCompact ? { compactGbuffer: true } : {}),
     ...(effectiveClusterLod !== undefined ? { clusterLod: effectiveClusterLod } : {}),
     ...(options.clusterLodDebug === true || isClusterVis ? { clusterLodDebug: true } : {}),
+    ...(options.geometryRoutingDebug ||
+    isRoutingVis ||
+    options.geometryRoutingReadbackTicketId !== undefined
+      ? {
+          geometryRoutingDebug: true,
+          geometryRoutingReadbackTicketId: options.geometryRoutingReadbackTicketId,
+        }
+      : {}),
     ...(options.virtualShadowMap !== undefined
       ? { virtualShadowMap: options.virtualShadowMap }
       : {}),
@@ -286,10 +345,17 @@ export function resolveHostViewportAndClusterPlan(
     wantCompact,
     effectiveClusterLod,
     isClusterVis,
+    vpMode === 'geometry-routing',
     legacyVisActive,
     isVbVis,
     gbufNorm,
   );
+  if (
+    clusterLodEnabled &&
+    (vpMode === 'visibility-triangles' || vpMode === 'visibility-overview')
+  ) {
+    Object.assign(extraCompositeFields, { [clusterTriangleIds]: true });
+  }
   return {
     legacyVisActive,
     isVbVis,

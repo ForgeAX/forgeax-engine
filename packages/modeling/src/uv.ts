@@ -1,6 +1,5 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import {
-  KERNEL_CORNER_CHANNELS,
   rustMeshEdgeConnectedFaceGroups,
   rustUvCheckerRgba8,
   rustUvFaceOwners,
@@ -40,7 +39,7 @@ import {
   type RustEditMeshStore,
 } from './mesh-store-rust';
 import type { Model } from './model';
-import { liveFaceIds, storeFaceHalves, storeHasTag, storePosition } from './model-rust-jobs';
+import { storeFaceHalves, storePosition } from './model-rust-jobs';
 import type { OpDiagnostic, RoleCounts } from './ops';
 import { type EdgeSelector, localFaceTriangles } from './selectors';
 
@@ -316,10 +315,7 @@ export interface TrimVariation {
 }
 
 export interface TrimUvOptions {
-  /**
-   * A region of a `trimSheet`, or a family (`sheet.families.<id>`): each instance then
-   * takes the scale bucket nearest its size and a variant.
-   */
+  /** One atlas region, or a family of size and appearance variants. */
   readonly region: TrimRegion | readonly TrimRegion[];
   /**
    * World direction that runs along the region's u (projected into each instance's
@@ -343,7 +339,7 @@ export interface TrimUvOptions {
    */
   readonly split?: number;
   readonly variation?: TrimVariation;
-  /** Relative density deviation from the region above which instances are warned about (default 0.1). */
+  /** Warn only when an axis exceeds this relative deviation from its declared density. */
   readonly tolerance?: number;
   readonly channel?: UvChannel;
 }
@@ -420,8 +416,6 @@ export function checkWrittenOnRustStore(
 
 /** Relative extent overshoot a 'metric' axis still accepts (float noise of exact fits). */
 const FIT_SLACK = 1e-6;
-/** Relative difference of measured and planned texel density that reveals a non-planar instance. */
-const PROJECTION_WARN = 0.02;
 
 function checkRegion(region: TrimRegion): Result<TrimRegion, ModelingError> {
   const finite = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
@@ -442,9 +436,9 @@ function checkRegion(region: TrimRegion): Result<TrimRegion, ModelingError> {
     !(Number.isInteger(region.resolution) && region.resolution > 0)
   ) {
     return invalidArgument(
-      'region is a TrimRegion from trimSheet',
+      'region is a TrimRegion',
       { region: typeof region === 'object' && region !== null ? region.id : region },
-      'pass sheet.regions.<id> of a trimSheet result',
+      'provide a pixel rectangle, UV bounds, physical size and density for both axes',
     );
   }
   return ok(region);
@@ -649,7 +643,7 @@ interface ValidatedTrimConfig {
   readonly anchor: 'instance' | 'world';
   readonly split: number;
   readonly inset: number;
-  readonly tolerance: number;
+  readonly tolerance: number | undefined;
   readonly seed: number;
   readonly variant: 'hash' | number;
   readonly rotate: 'hash' | 0 | 90 | 180 | 270;
@@ -664,6 +658,8 @@ interface TrimInstanceReport {
   readonly region: string;
   readonly densityU: number;
   readonly densityV: number;
+  readonly targetDensityU: number;
+  readonly targetDensityV: number;
   readonly deviation: number;
   readonly projectionError: number;
   readonly turn: number;
@@ -775,8 +771,8 @@ function validateTrimOptions(options: TrimUvOptions): Result<ValidatedTrimConfig
   if (!(Number.isFinite(split) && split >= 0 && split <= 180)) {
     return invalidArgument('split is an angle in [0, 180] degrees', { split });
   }
-  const tolerance = options.tolerance ?? 0.1;
-  if (!(Number.isFinite(tolerance) && tolerance >= 0)) {
+  const { tolerance } = options;
+  if (tolerance !== undefined && !(Number.isFinite(tolerance) && tolerance >= 0)) {
     return invalidArgument('tolerance is a fraction >= 0', { tolerance });
   }
   const vari = validateTrimVariation(options, members, head, fitAxis.value.fitU);
@@ -975,7 +971,6 @@ function mapTrimInstanceOnViews(
   }
   const du = ((w - 2 * iu) / lengthU) * mu.value.factor;
   const dv = ((h - 2 * cfg.inset) / lengthV) * mv.value.factor;
-  const nominal = (densityU + densityV) / 2;
   const measured =
     area3d > 0 ? Math.sqrt((areaUv * region.resolution * region.resolution) / area3d) : 0;
   return ok({
@@ -984,7 +979,9 @@ function mapTrimInstanceOnViews(
     region: region.id,
     densityU: du,
     densityV: dv,
-    deviation: Math.max(Math.abs(du / nominal - 1), Math.abs(dv / nominal - 1)),
+    targetDensityU: densityU,
+    targetDensityV: densityV,
+    deviation: Math.max(Math.abs(du / densityU - 1), Math.abs(dv / densityV - 1)),
     projectionError: Math.abs(measured / Math.sqrt(du * dv) - 1),
     turn,
     mirrored,
@@ -1022,21 +1019,16 @@ function emitTrimDiagnostics(
   used: ReadonlySet<string>,
   diagnostics: OpDiagnostic[],
 ): void {
-  const deviating = reports.filter((r) => r.deviation > cfg.tolerance);
-  if (deviating.length > 0) {
-    diagnostics.push({
-      severity: 'warn',
-      message: `uv.trim: ${deviating.length} instance(s) deviate more than ${Math.round(cfg.tolerance * 100)}% from their region's texel density; map them metric, or declare a region (or scale bucket) at their size`,
-      detail: { instances: deviating.slice(0, ISLAND_DETAIL_LIMIT) },
-    });
-  }
-  const bent = reports.filter((r) => r.projectionError > PROJECTION_WARN);
-  if (bent.length > 0) {
-    diagnostics.push({
-      severity: 'warn',
-      message: `uv.trim: ${bent.length} instance(s) are not planar, so the planar projection stretches them; trim each flat face run separately`,
-      detail: { instances: bent.slice(0, ISLAND_DETAIL_LIMIT) },
-    });
+  const { tolerance } = cfg;
+  if (tolerance !== undefined) {
+    const deviating = reports.filter((r) => r.deviation > tolerance);
+    if (deviating.length > 0) {
+      diagnostics.push({
+        severity: 'warn',
+        message: `uv.trim: ${deviating.length} instance(s) exceed the requested density tolerance of ${tolerance}`,
+        detail: { tolerance, instances: deviating.slice(0, ISLAND_DETAIL_LIMIT) },
+      });
+    }
   }
   const densities = reports.flatMap((r) => [r.densityU, r.densityV]);
   diagnostics.push({
@@ -1050,7 +1042,6 @@ function emitTrimDiagnostics(
         instances: reports.length,
         faces: faces.length,
         regionsUsed: used.size,
-        regionDensity: (cfg.head.density[0] + cfg.head.density[1]) / 2,
         densityMin: minOf(densities),
         densityMax: maxOf(densities),
         densityDeviation: Math.max(0, maxOf(reports.map((r) => r.deviation))),
@@ -1159,87 +1150,34 @@ export interface LightmapOptions {
   readonly from?: 'uv0';
   /** Layout of the pack; a lightmap never stacks congruent islands. */
   readonly pack?: Pick<PackOptions, 'method' | 'rotate' | 'snap'>;
-  /**
-   * `copyTo-uv2`: when uv1 still holds the patch domain, copy it to uv2 first and record uv2 as the
-   * domain carrier (`{ mode: 'surface' }` normals read it there).
-   */
-  readonly domain?: 'copyTo-uv2';
-}
-
-/** What the session records about the patch-domain carrier (BK56). */
-export interface Carrier {
-  readonly channel: CornerChannelName;
-  readonly surfaces: readonly { readonly name: string }[];
-}
-
-const RECORDED_SUFFIX = /\.(\d+|mirror)$/;
-
-/** Patch tag IDs on a `RustEditMeshStore` matching `patchTags` in `finish.ts`. */
-export function collectPatchTagIdsOnStore(
-  store: RustEditMeshStore,
-  surfaces: Carrier['surfaces'],
-): number[] {
-  const tags: number[] = [];
-  for (const s of surfaces) {
-    for (let name = s.name, base = ''; ; name = base) {
-      const idx = store.internTag(name, false);
-      if (idx >= 0) tags.push(idx);
-      base = name.replace(RECORDED_SUFFIX, '');
-      if (base === name) break;
-    }
-  }
-  return tags;
-}
-
-function faceHasSetChannel(v: EditMeshSoaViews, ch: CornerChannelView, face: number): boolean {
-  const start = v.fHalf[face] ?? NONE;
-  if (start === NONE) return false;
-  let h = start;
-  do {
-    if ((ch.set[h] ?? 0) !== 0) return true;
-    h = v.hNext[h] ?? NONE;
-  } while (h !== start && h !== NONE);
-  return false;
-}
-
-/** True when `channel` is the recorded carrier and a face of a recorded patch has a value in it. */
-export function holdsDomainOnRustStore(
-  store: RustEditMeshStore,
-  carrier: Carrier,
-  channel: CornerChannelName,
-  faces: readonly number[],
-): boolean {
-  if (channel !== carrier.channel || carrier.surfaces.length === 0) return false;
-  const ch = store.channelViews(channel);
-  if (ch === undefined) return false;
-  const tags = collectPatchTagIdsOnStore(store, carrier.surfaces);
-  if (tags.length === 0) return false;
-  const v = store.views();
-  return faces.some((f) => tags.some((t) => storeHasTag(v, f, t)) && faceHasSetChannel(v, ch, f));
 }
 
 function protectedChannel(op: string, channel: CornerChannelName) {
   return fail(
     'model-precondition',
-    `${op} leaves the patch-domain carrier ${channel} alone`,
+    `${op} leaves the protected channel ${channel} alone`,
     { code: 'channel-protected', channel },
-    'run uv.lightmap with domain copyTo-uv2 to move the patch domain, or pick another channel',
+    channel === 'domain'
+      ? 'domain is an internal surface-parameter tracking channel; operate on uv0..uv7 or color'
+      : 'pick another channel instead of clearing uv0',
   );
 }
 
 const known = (name: unknown): name is CornerChannelName =>
-  typeof name === 'string' && Object.hasOwn(CORNER_CHANNEL_DIMENSIONS, name);
+  typeof name === 'string' && name !== 'domain' && Object.hasOwn(CORNER_CHANNEL_DIMENSIONS, name);
 
 function validateChannelOp(
   options: ChannelOptions,
   hasChannel: (name: CornerChannelName) => boolean,
-  isProtectedDomain: (name: CornerChannelName) => boolean,
 ): Result<void, ModelingError> {
   if (!CHANNEL_OPS.includes(options.op))
     return fail('model-invalid-argument', 'uv.channel op is copy, swap or delete', {
       op: options.op,
     });
   const { op, from, to } = options;
+  if (from === 'domain' || to === 'domain') {
+    return protectedChannel(`uv.channel ${op}`, 'domain');
+  }
   const names = op === 'delete' ? [to] : [from, to];
   if (!names.every(known) || (op !== 'delete' && from === to))
     return fail(
@@ -1251,8 +1189,6 @@ function validateChannelOp(
     );
   if (op === 'delete') {
     if (to === 'uv0') return protectedChannel('uv.channel delete', 'uv0');
-    if (isProtectedDomain(to as CornerChannelName))
-      return protectedChannel('uv.channel delete', to as CornerChannelName);
     return ok(undefined);
   }
   if (
@@ -1264,10 +1200,6 @@ function validateChannelOp(
       from,
       to,
     });
-  const written = op === 'copy' ? [to] : [from, to];
-  for (const name of written)
-    if (isProtectedDomain(name as CornerChannelName))
-      return protectedChannel(`uv.channel ${op}`, name as CornerChannelName);
   if (!hasChannel(from as CornerChannelName))
     return fail('model-precondition', `uv.channel ${op} reads a channel the mesh carries`, {
       code: 'channel-missing',
@@ -1303,13 +1235,8 @@ export function channelOpOnRustStore(
   store: RustEditMeshStore,
   faces: readonly number[],
   options: ChannelOptions,
-  carrier: Carrier,
 ): Result<RoleCounts, ModelingError> {
-  const valid = validateChannelOp(
-    options,
-    (name) => store.channelViews(name) !== undefined,
-    (name) => holdsDomainOnRustStore(store, carrier, name, faces),
-  );
+  const valid = validateChannelOp(options, (name) => store.channelViews(name) !== undefined);
   if (!valid.ok) return valid;
   const { op, from, to } = options;
   const v = store.views();
@@ -1354,10 +1281,6 @@ function validateLightmapOptions(options: LightmapOptions): Result<void, Modelin
     return fail('model-invalid-argument', 'uv.lightmap from is uv0', {
       from: options.from,
     });
-  if (options.domain !== undefined && options.domain !== 'copyTo-uv2')
-    return fail('model-invalid-argument', 'uv.lightmap domain is copyTo-uv2', {
-      domain: options.domain,
-    });
   return ok(undefined);
 }
 
@@ -1385,8 +1308,6 @@ export function lightmapOnRustStore(
   store: RustEditMeshStore,
   faces: readonly number[],
   options: LightmapOptions,
-  carrier: Carrier,
-  moveCarrier: (channel: CornerChannelName) => void,
   packRunner: (packOpts: PackOptions) => Result<RoleCounts, ModelingError>,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
@@ -1404,26 +1325,6 @@ export function lightmapOnRustStore(
       { code: 'no-source-uv', face: missing },
       'project or unwrap these faces into uv0 first',
     );
-  const all = liveFaceIds(store);
-  const holds = holdsDomainOnRustStore(store, carrier, 'uv1', all);
-  if (holds && options.domain === undefined)
-    return fail(
-      'model-precondition',
-      'uv.lightmap leaves a uv1 that holds the patch domain alone',
-      { code: 'patch-domain-carrier', channel: 'uv1' },
-      "pass domain: 'copyTo-uv2' to keep the patch domain in uv2",
-    );
-  if (holds) {
-    const uv2 = store.channelViews('uv2');
-    if (uv2 !== undefined && all.some((f) => faceHasSetChannel(v, uv2, f)))
-      return fail(
-        'model-precondition',
-        'uv2 is free to receive the patch domain',
-        { code: 'channel-occupied', channel: 'uv2' },
-        'clear uv2 with uv.channel delete first',
-      );
-    copyChannelOnStore(store, all, 'uv1', 'uv2');
-  }
   copyChannelOnStore(store, faces, 'uv0', 'uv1');
   const { resolution } = options;
   const padding = options.padding ?? { mips: Math.min(10, defaultProtectMip(resolution)) };
@@ -1438,11 +1339,10 @@ export function lightmapOnRustStore(
     ...(options.pack?.snap === undefined ? {} : { snap: options.pack.snap }),
   });
   if (!packed.ok) return packed;
-  if (holds) moveCarrier('uv2');
   diagnostics.push({
     severity: 'info',
-    message: `uv.lightmap packed uv1 at ${resolution} texels${holds ? ' (patch domain kept in uv2)' : ''}`,
-    detail: { resolution, padding, carrier: holds ? 'uv2' : carrier.channel },
+    message: `uv.lightmap packed uv1 at ${resolution} texels`,
+    detail: { resolution, padding },
   });
   return packed;
 }
@@ -1451,9 +1351,11 @@ export const PATCH_UV_MODES = ['intrinsic', 'conformalScaled'] as const;
 export type PatchUvMode = (typeof PATCH_UV_MODES)[number];
 
 export interface FromPatchOptions {
-  /** `intrinsic`: uv0 is the patch domain. `conformalScaled`: the domain in metres, one period for every group. */
+  /** Texture set to write. Defaults to uv0. Select uv1 to keep tiling coordinates on uv0. */
+  readonly channel?: UvChannel;
+  /** `intrinsic` writes normalized patch coordinates. `conformalScaled` uses metres and a shared period. */
   readonly mode: PatchUvMode;
-  /** Material cell `[i, j]` added to uv0 (the P2-S1 zone rule), integers within +-1024, default `[0, 0]`. */
+  /** Material cell `[i, j]` added to the texture coordinates (the P2-S1 zone rule), integers within +-1024, default `[0, 0]`. */
   readonly zone?: readonly [number, number];
   /** conformalScaled: metres per cell. Default: the largest patch extent, so no group leaves its cell. */
   readonly period?: number;
@@ -1475,6 +1377,11 @@ const MAX_CELL = 1024;
 function validateFromPatchOptions(
   options: FromPatchOptions,
 ): Result<{ readonly zone: readonly [number, number] }, ModelingError> {
+  if (options.channel !== undefined && options.channel !== 'uv0' && options.channel !== 'uv1')
+    return __uv_patch_fail('uv.fromPatch writes uv0 or uv1', {
+      code: 'channel',
+      channel: options.channel,
+    });
   if (!PATCH_UV_MODES.includes(options.mode))
     return __uv_patch_fail('uv.fromPatch mode is intrinsic or conformalScaled', {
       code: 'mode',
@@ -1513,22 +1420,23 @@ function faceMetricOnViews(
   const halves = storeFaceHalves(v, f);
   const p = halves.map((h) => storePosition(v, v.hVert[h] ?? 0));
   const dim = ch.dim;
+  const uOff = dim === 3 ? 1 : 0;
   let area = 0;
   let su = 0;
   let sv = 0;
   const h0 = halves[0] as number;
-  const s0 = ch.values[h0 * dim] as number;
-  const t0 = ch.values[h0 * dim + 1] as number;
+  const s0 = ch.values[h0 * dim + uOff] as number;
+  const t0 = ch.values[h0 * dim + uOff + 1] as number;
   for (let k = 1; k + 1 < halves.length; k++) {
     const e1 = sub(p[k] as Tuple3, p[0] as Tuple3);
     const e2 = sub(p[k + 1] as Tuple3, p[0] as Tuple3);
     const a = length(cross(e1, e2)) / 2;
     const hk = halves[k] as number;
     const hk1 = halves[k + 1] as number;
-    const ds1 = (ch.values[hk * dim] as number) - s0;
-    const dt1 = (ch.values[hk * dim + 1] as number) - t0;
-    const ds2 = (ch.values[hk1 * dim] as number) - s0;
-    const dt2 = (ch.values[hk1 * dim + 1] as number) - t0;
+    const ds1 = (ch.values[hk * dim + uOff] as number) - s0;
+    const dt1 = (ch.values[hk * dim + uOff + 1] as number) - t0;
+    const ds2 = (ch.values[hk1 * dim + uOff] as number) - s0;
+    const dt2 = (ch.values[hk1 * dim + uOff + 1] as number) - t0;
     const det = ds1 * dt2 - dt1 * ds2;
     if (Math.abs(det) < DEGENERATE || a === 0) continue;
     const ps: Tuple3 = [
@@ -1564,14 +1472,15 @@ function measureOnViews(
   let su = 0;
   let sv = 0;
   const dim = ch.dim;
+  const uOff = dim === 3 ? 1 : 0;
   for (const f of faces) {
     const [a, u, vl] = faceMetricOnViews(v, ch, f);
     g.area += a;
     su += u;
     sv += vl;
     for (const h of storeFaceHalves(v, f)) {
-      const s = ch.values[h * dim] as number;
-      const t = ch.values[h * dim + 1] as number;
+      const s = ch.values[h * dim + uOff] as number;
+      const t = ch.values[h * dim + uOff + 1] as number;
       g.min = [Math.min(g.min[0], s), Math.min(g.min[1], t)];
       g.max = [Math.max(g.max[0], s), Math.max(g.max[1], t)];
     }
@@ -1618,11 +1527,12 @@ function collectPatchWrites(
 ): Result<{ readonly h: number; readonly uv: [number, number] }[], ModelingError> {
   const writes: { h: number; uv: [number, number] }[] = [];
   const dim = ch.dim;
+  const uOff = dim === 3 ? 1 : 0;
   for (const g of live) {
     for (const f of g.faces) {
       for (const h of storeFaceHalves(v, f)) {
-        const s = ch.values[h * dim] as number;
-        const t = ch.values[h * dim + 1] as number;
+        const s = ch.values[h * dim + uOff] as number;
+        const t = ch.values[h * dim + uOff + 1] as number;
         const u = mode === 'intrinsic' ? s : ((s - g.min[0]) * g.lu) / period;
         const vv = mode === 'intrinsic' ? t : ((t - g.min[1]) * g.lv) / period;
         const uv: [number, number] = [zone[0] + u, zone[1] + vv];
@@ -1644,7 +1554,8 @@ function collectPatchWrites(
 
 function finishFromPatchDiagnostics(
   v: EditMeshSoaViews,
-  uv0: CornerChannelView | undefined,
+  output: CornerChannelView | undefined,
+  channel: UvChannel,
   live: readonly Group[],
   skipped: number,
   mode: PatchUvMode,
@@ -1652,20 +1563,23 @@ function finishFromPatchDiagnostics(
   diagnostics: OpDiagnostic[],
 ): RoleCounts {
   const density =
-    uv0 === undefined ? [] : live.map((g) => Math.sqrt(uvAreaOnViews(v, uv0, g.faces) / g.area));
+    output === undefined
+      ? []
+      : live.map((g) => Math.sqrt(uvAreaOnViews(v, output, g.faces) / g.area));
   const spread = density.length === 0 ? 1 : maxOf(density) / minOf(density);
   const patched = live.reduce((n, g) => n + g.faces.length, 0);
   if (skipped > 0)
     diagnostics.push({
       severity: 'warn',
-      message: `uv.fromPatch: ${skipped} patch group(s) have a degenerate domain and keep their uv0`,
+      message: `uv.fromPatch: ${skipped} patch group(s) have a degenerate domain and keep their ${channel}`,
       detail: { code: 'degenerate-domain', skipped },
     });
   diagnostics.push({
     severity: 'info',
-    message: `uv.fromPatch (${mode}) wrote uv0 of ${live.length} patch group(s), density spread ${spread.toFixed(3)}`,
+    message: `uv.fromPatch (${mode}) wrote ${channel} of ${live.length} patch group(s), density spread ${spread.toFixed(3)}`,
     detail: {
       mode,
+      channel,
       groups: live.length,
       faces: patched,
       skipped,
@@ -1674,6 +1588,53 @@ function finishFromPatchDiagnostics(
     },
   });
   return { patched };
+}
+
+function sameDomainCorner(ch: CornerChannelView, ha: number, hb: number): boolean {
+  if ((ch.set[ha] ?? 0) === 0 || (ch.set[hb] ?? 0) === 0) return false;
+  const dim = ch.dim;
+  for (let k = 0; k < dim; k++) {
+    if (Math.abs((ch.values[ha * dim + k] ?? 0) - (ch.values[hb * dim + k] ?? 0)) > 1e-6) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildConnectedDomainGroups(
+  v: EditMeshSoaViews,
+  ch: CornerChannelView,
+  faces: readonly number[],
+): number[][] {
+  const faceSet = new Set(faces);
+  const visited = new Set<number>();
+  const faceGroups: number[][] = [];
+  for (const seed of faces) {
+    if (visited.has(seed)) continue;
+    visited.add(seed);
+    const comp: number[] = [seed];
+    for (let q = 0; q < comp.length; q++) {
+      const f = comp[q] as number;
+      for (const h of storeFaceHalves(v, f)) {
+        const t = h ^ 1;
+        const other = v.hFace[t] ?? NONE;
+        if (other === NONE || visited.has(other) || !faceSet.has(other)) continue;
+        const nh = v.hNext[h] ?? NONE;
+        const nt = v.hNext[t] ?? NONE;
+        if (
+          nh !== NONE &&
+          nt !== NONE &&
+          sameDomainCorner(ch, h, nt) &&
+          sameDomainCorner(ch, nh, t)
+        ) {
+          visited.add(other);
+          comp.push(other);
+        }
+      }
+    }
+    faceGroups.push(comp);
+  }
+  return faceGroups;
 }
 
 function groupExtent(g: Group): number {
@@ -1686,8 +1647,8 @@ export function uvFromPatchOnRustStore(
   faces: readonly number[],
   options: FromPatchOptions,
   diagnostics: OpDiagnostic[],
-  channel: CornerChannelName = 'uv1',
 ): Result<RoleCounts, ModelingError> {
+  const channel = 'domain';
   const validated = validateFromPatchOptions(options);
   if (!validated.ok) return validated;
   if (faces.length === 0) return ok({ patched: 0 });
@@ -1706,14 +1667,8 @@ export function uvFromPatchOnRustStore(
         faces: missing.slice(0, 32),
       },
     );
-  const channelId = KERNEL_CORNER_CHANNELS.indexOf(channel);
-  const grouped = rustMeshEdgeConnectedFaceGroups(store.rustMesh, {
-    faces,
-    rule: { kind: 'joined-corner', channelId },
-    order: 'input',
-  });
-  if (!grouped.ok) return err(kernelErrorToModelingError(grouped.error));
-  const groups = grouped.value.map((list) => measureOnViews(v, ch, Array.from(list)));
+  const faceGroups = buildConnectedDomainGroups(v, ch, faces);
+  const groups = faceGroups.map((list) => measureOnViews(v, ch, list));
   const live = groups.filter((g) => g.lu > 0 && g.lv > 0);
   const skipped = groups.length - live.length;
   const period =
@@ -1722,11 +1677,13 @@ export function uvFromPatchOnRustStore(
       : (options.period ?? (live.length === 0 ? 1 : maxOf(live.map(groupExtent))));
   const writes = collectPatchWrites(v, ch, live, options.mode, validated.value.zone, period);
   if (!writes.ok) return writes;
-  for (const { h, uv } of writes.value) store.setCorner('uv0', h, uv);
+  const target = options.channel ?? 'uv0';
+  for (const { h, uv } of writes.value) store.setCorner(target, h, uv);
   return ok(
     finishFromPatchDiagnostics(
       store.views(),
-      store.channelViews('uv0'),
+      store.channelViews(target),
+      target,
       live,
       skipped,
       options.mode,

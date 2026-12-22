@@ -1,4 +1,5 @@
 import type { Point2 } from '../src/primitives';
+import { addSupportLoops, arrayGeometry, growStrands, rotateMatrix } from '../src/recipes/index';
 import { type Model, model } from '../src/model';
 import { nurbs } from '../src/nurbs';
 import { sel } from '../src/selectors';
@@ -103,7 +104,7 @@ export const PERF_CASES: readonly PerfCase[] = [
       m.box({ size: [1, 1, 1] });
       const tool = model();
       tool.cylinder({ radiusTop: 0.3, radiusBottom: 0.3, height: 2, radialSegments: 24 });
-      m.difference(tool);
+      m.boolean('difference', tool);
       return boxUv(m);
     },
   },
@@ -143,7 +144,7 @@ export const PERF_CASES: readonly PerfCase[] = [
       const m = model();
       m.box({ size: [0.1, 0.4, 0.05], center: [0.5, 0, 0], label: 'blade' });
       m.inset(sel.createdBy('blade').and(sel.facing('+z')), { thickness: 0.01, region: 'perFace' });
-      m.array(sel.all(), { radial: { count: 12, axis: 'y' } });
+      arrayGeometry(m, sel.all(), { radial: { count: 12, axis: 'y' } });
       return boxUv(m);
     },
   },
@@ -213,7 +214,7 @@ export const PERF_CASES: readonly PerfCase[] = [
     build: () => {
       const m = model();
       m.sphere({ radius: 0.2, widthSegments: 48, heightSegments: 24, tag: 'body' });
-      m.translate(sel.near([0.15, 0.1, 0.1], 4), [0.02, 0.01, 0], {
+      m.transform(sel.near([0.15, 0.1, 0.1], 4), [1, 0, 0, 0.02, 0, 1, 0, 0.01, 0, 0, 1, 0], {
         falloff: { radius: 0.08, distance: 'connected' },
         symmetry: 'x',
       });
@@ -277,7 +278,7 @@ export const PERF_CASES: readonly PerfCase[] = [
       const m = model();
       m.sphere({ radius: 0.1, widthSegments: 100, heightSegments: 50, tag: 'head' });
       m.delete(sel.tag('head').and(sel.inBox([-1, -1, -1], [1, 0.02, 1], { by: 'any' })));
-      m.strands(sel.tag('head'), {
+      growStrands(m, sel.tag('head'), {
         count: 48,
         path: [
           [0, 0, 0],
@@ -298,7 +299,7 @@ export const PERF_CASES: readonly PerfCase[] = [
     build: () => {
       const m = model();
       m.sphere({ radius: 0.1, widthSegments: 32, heightSegments: 16, tag: 'head' });
-      m.strands(sel.tag('head').and(sel.inBox([-1, 0.04, -1], [1, 1, 1], { by: 'all' })), {
+      growStrands(m, sel.tag('head').and(sel.inBox([-1, 0.04, -1], [1, 1, 1], { by: 'all' })), {
         count: 24,
         path: [
           [0, 0, 0],
@@ -350,7 +351,7 @@ export const PERF_CASES: readonly PerfCase[] = [
       build: () => {
         const m = model();
         m.plane({ width: 1, height: 1, widthSegments: n, heightSegments: n, tag: 'panel' });
-        m.rotate(sel.tag('panel').and(sel.inBox([0, -1, -1], [1, 1, 1], { by: 'all' })), 'y', 30);
+        m.transform(sel.tag('panel').and(sel.inBox([0, -1, -1], [1, 1, 1], { by: 'all' })), rotateMatrix('y', 30));
         m.shell(sel.tag('panel'), {
           thickness: 0.0015,
           flange: { reach: 0.06, depth: 0.006 },
@@ -432,8 +433,8 @@ export const PERF_CASES: readonly PerfCase[] = [
     build: () => {
       const m = model();
       m.plane({ width: 1, height: 1, widthSegments: 16, heightSegments: 16 });
-      m.rotate(sel.inBox([-1, 0.01, -1], [1, 1, 1], { by: 'centroid' }), 'x', 40);
-      m.supportLoops(sel.edges.dihedral('>', 20), { offset: [0.005, 0.012] });
+      m.transform(sel.inBox([-1, 0.01, -1], [1, 1, 1], { by: 'centroid' }), rotateMatrix('x', 40));
+      addSupportLoops(m, sel.edges.dihedral('>', 20), { offset: [0.005, 0.012] });
       m.subdivide(undefined, { levels: 1 });
       return boxUv(m);
     },

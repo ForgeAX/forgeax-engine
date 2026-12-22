@@ -626,7 +626,10 @@ describe('layouts with blends', () => {
     });
     m.surface({ layout: 'layout', chord: 0.001, weld: 5e-5 });
     expect(m.poisoned).toBeUndefined();
-    const report = m.validate({ layout: true, surfaceQuality: true });
+    const report = m.validate({
+      layout: true,
+      surfaceQuality: { fairness: { maxInflections: 0, spike: 0.5, maxRateRatio: 15 } },
+    });
     // The patches keep their built nets and the blends' along-edge nets are exempt from the
     // [8, 6] limit, so the run-out costs no density finding. The across (v) fairness on
     // U1/U2 is the layout's own, the same with constant-radius blends. The G2 blends hold G2

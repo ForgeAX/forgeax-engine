@@ -16,9 +16,9 @@
       nr_packed.y = nr_packed.y | STANDARD_GBUFFER_SUBSURFACE_BIT | select(0u, STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT, _model_code == 3u);
       custom_d = encodeSubsurfaceMaterial(u_mat.subsurface.rgb, u_mat.subsurface.a);
     } else if (u_mat.subsurface.a > 0.1 && any(u_mat.subsurface.rgb > vec3<f32>(0.0))) {
-      custom_d = pack4x8unorm(clamp(u_mat.subsurface, vec4<f32>(0.0), vec4<f32>(1.0)));
+      custom_d = pack4x8unorm(saturate(u_mat.subsurface));
     } else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
-      let _dt_f = clamp(u_mat.clip_control.w, 0.0, 1.0);
+      let _dt_f = saturate(u_mat.clip_control.w);
       let _dt_rgb = select(vec3<f32>(1.0), u_mat.subsurface.rgb, any(u_mat.subsurface.rgb > vec3<f32>(0.0)));
       nr_packed.y = nr_packed.y | (u32(round(_dt_f * 255.0)) << STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_SHIFT);
       custom_d = encodeStandardDiffuseTransmission(vec4<f32>(_dt_rgb, _dt_f), false);

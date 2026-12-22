@@ -2,6 +2,7 @@ import {
   type KernelRenderFeature,
   type KernelStandardPipelineFrame,
   kernelErr,
+  ok,
 } from '@forgeax/engine-render-kernel';
 import {
   createNativeRenderKernel,
@@ -93,6 +94,70 @@ function createSimpleSkinnedQuad(): { readonly mesh: SkinnedMesh; readonly upper
 describe.skipIf(!isNativeRenderKernelAvailable())(
   'Three.js Direct-to-RenderKernel mode (Native GPU)',
   () => {
+    it('uses the executed frame counts when a direct async request falls back to immediate', async () => {
+      const kernel = createNativeRenderKernel().unwrap();
+      const renderer = new WebGPURenderer({
+        forgeax: { mode: 'direct-kernel', kernel, headless: true },
+      });
+      try {
+        await renderer.init();
+        renderer.setSize(32, 32, false);
+        const sr = renderer.getKernelSceneRenderer();
+        if (!sr) throw new Error('Expected the direct kernel renderer');
+        const request = vi.spyOn(sr, 'submitExternalSceneFrameAsync');
+        const submit = vi.spyOn(kernel, 'submitFrame');
+        const stats = vi.spyOn(kernel, 'getThreadStats');
+        const done = vi.fn();
+        sr.registerFeature({
+          name: 'submission-observer',
+          stage: 'before-present',
+          install: () => ok(undefined),
+          onFrameSubmitted: done,
+        }).unwrap();
+        const scene = new Scene();
+        scene.add(new Mesh(new PlaneGeometry(), new MeshBasicMaterial()));
+        const camera = new PerspectiveCamera(50, 1, 0.1, 30);
+        camera.position.z = 3;
+        renderer.render(scene, camera);
+        expect(request).toHaveBeenCalledOnce();
+        expect(submit).toHaveBeenCalledOnce();
+        expect(done).toHaveBeenCalledOnce();
+        expect(stats).not.toHaveBeenCalled();
+        expect(renderer.info.render.triangles).toBe(2);
+      } finally {
+        await renderer.dispose();
+        kernel.dispose();
+      }
+    });
+
+    it('exposes a deferred render-thread failure through the completion barrier', async () => {
+      const kernel = createNativeRenderKernel().unwrap();
+      const renderer = new WebGPURenderer({
+        forgeax: { mode: 'direct-kernel', kernel, headless: true },
+      });
+      try {
+        await renderer.init();
+        renderer.setSize(32, 32, false);
+        const queue = vi.spyOn(kernel, 'submitPipelinedFrameAsync');
+        renderer.render(new Scene(), new PerspectiveCamera());
+        expect(queue).toHaveBeenCalledOnce();
+        const completion = renderer.inspect().receipt;
+        if (!completion) throw new Error('Expected a completion barrier');
+        const failure = kernelErr<void>(
+          'kernel-backend-runtime-error',
+          'flush',
+          'ready',
+          'queue failed',
+        );
+        vi.spyOn(kernel, 'flush').mockReturnValueOnce(failure);
+        expect((await completion.completed).ok).toBe(false);
+        await renderer.waitForGPU();
+      } finally {
+        await renderer.dispose();
+        kernel.dispose();
+      }
+    });
+
     it('publishes fractional morph weights once and retries failed native writes', async () => {
       const kernel = createNativeRenderKernel().unwrap();
       const renderer = new WebGPURenderer({
@@ -183,7 +248,10 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
       }
     });
 
-    it('publishes replaced and removed instance colors and retries rejected transforms before new edits', async () => {
+    it.each([
+      'immediate',
+      'queued',
+    ] as const)('publishes replaced and removed instance colors and retries rejected transforms before new edits (%s)', async (mode) => {
       const kernel = createNativeRenderKernel().unwrap();
       const renderer = new WebGPURenderer({
         forgeax: { mode: 'direct-kernel', kernel, headless: true },
@@ -210,29 +278,46 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         expect(await sample()).toEqual([0, 255, 0, 255]);
         inst.instanceColor = null;
         expect(await sample()).toEqual([255, 255, 255, 255]);
+        const originalMatrix = inst.instanceMatrix;
+        inst.instanceMatrix = new InstancedBufferAttribute(
+          Float32Array.from(new Matrix4().makeTranslation(10, 0, 0).elements),
+          16,
+        );
+        expect(await sample()).not.toEqual([255, 255, 255, 255]);
+        inst.instanceMatrix = originalMatrix;
+        expect(await sample()).toEqual([255, 255, 255, 255]);
 
         const accepted = renderer.inspectDirectKernel().lastSync?.sceneRevision as number;
         const original = kernel.commitSceneDelta.bind(kernel);
         let rejected: Uint8Array | undefined;
-        const spy = vi
-          .spyOn(kernel, 'commitSceneDelta')
-          .mockImplementationOnce((writer) => {
-            rejected = writer.finish().slice();
-            return kernelErr('kernel-budget-exceeded', 'test', 'accepted scene', 'retry');
-          })
-          .mockImplementationOnce((writer) => {
-            expect(writer.finish()).toEqual(rejected);
-            return original(writer);
-          });
+        const spy = vi.spyOn(kernel, 'commitSceneDelta');
+        const reject = (bytes: Uint8Array | undefined) => {
+          if (bytes === undefined) throw new Error('Expected the changed instance packet');
+          rejected = bytes.slice();
+          return kernelErr<number>('kernel-budget-exceeded', 'test', 'accepted scene', 'retry');
+        };
+        if (mode === 'immediate') {
+          spy.mockImplementationOnce((writer) => reject(writer.finish()));
+        } else {
+          vi.spyOn(kernel, 'submitPipelinedFrameAsync').mockImplementationOnce((_rec, payload) =>
+            reject(payload?.delta?.finish()),
+          );
+        }
+        spy.mockImplementationOnce((writer) => {
+          expect(writer.finish()).toEqual(rejected);
+          return original(writer);
+        });
         inst.setMatrixAt(0, new Matrix4().makeTranslation(0.14, 0, 0));
         inst.instanceMatrix.needsUpdate = true;
-        expect(() => renderer.render(scene, camera)).toThrow('kernel-budget-exceeded');
+        if (mode === 'immediate') await expect(sample()).rejects.toThrow('kernel-budget-exceeded');
+        else expect(() => renderer.render(scene, camera)).toThrow('kernel-budget-exceeded');
+        expect(rejected).toBeDefined();
         kernel.beginSceneDelta().reset(5, 555, 0, 1);
         inst.setMatrixAt(0, new Matrix4().makeTranslation(0.18, 0, 0));
         inst.instanceMatrix.needsUpdate = true;
         expect(await sample()).toEqual([255, 255, 255, 255]);
         expect(renderer.inspectDirectKernel().lastSync?.sceneRevision).toBe(accepted + 2);
-        expect(spy).toHaveBeenCalledTimes(3);
+        expect(spy).toHaveBeenCalledTimes(mode === 'immediate' ? 3 : 2);
       } finally {
         geo.dispose();
         mat.dispose();
@@ -418,6 +503,7 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
       });
       try {
         await expect(renderer.init()).rejects.toMatchObject({ code: 'kernel-handle-invalid' });
+        expect(renderer.initialized).toBe(false);
         const admitted = created.mock.results.map((r) => r.value.unwrap());
         expect(admitted.length).toBeGreaterThan(0);
         expect(new Set(destroyed.mock.calls.map(([id]) => id))).toEqual(new Set(admitted));
@@ -499,6 +585,20 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
       const mainRb = await renderer.renderAndReadbackDirect(mainScene, cam);
       const mainCenter = sampleRgba(mainRb.pixels, 64, 32, 32);
       expect(mainCenter[1]).toBeGreaterThan(140);
+
+      // Trimming scene rows must not destroy a borrowed attachment or a live material.
+      const sr = renderer.getKernelSceneRenderer();
+      if (!sr) throw new Error('Missing standard renderer');
+      const inUse = sr.stats();
+      sr.trimPoolTextures().unwrap();
+      const rebuilt = await renderer.renderAndReadbackDirect(mainScene, cam);
+      expect(sampleRgba(rebuilt.pixels, 64, 32, 32)).toEqual(mainCenter);
+      expect(sr.stats().textureCount).toBe(inUse.textureCount);
+      expect(sr.stats().customShaderCount).toBe(inUse.customShaderCount);
+      rt.dispose();
+      expect(sr.stats().textureCount).toBe(inUse.textureCount - 1);
+      rt.dispose();
+      expect(sr.stats().textureCount).toBe(inUse.textureCount - 1);
 
       await renderer.dispose();
       kernel.dispose();

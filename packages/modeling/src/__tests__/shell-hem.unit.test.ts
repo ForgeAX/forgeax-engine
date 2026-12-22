@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { faceCentroid, faceNormal, type Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import { sel } from '../selectors';
+import { measureShutLines } from '../shut-lines';
 import { expectContract } from './contract';
 
 const T = 0.001;
@@ -131,7 +132,7 @@ function pair(flange: { readonly radius?: number; readonly round?: number } = {}
 }
 
 function shutLine(m: Model) {
-  const r = m.shutLines({ table: [{ id: 'D', parts: ['a', 'b'] }], ends: 0.02 });
+  const r = measureShutLines(m, { table: [{ id: 'D', parts: ['a', 'b'] }], ends: 0.02 });
   if (!r.ok) throw r.error;
   return r.value.rows[0];
 }

@@ -24,21 +24,13 @@ import type {
   KernelResourceKey,
   KernelStandardCustomShaderOptions,
   KernelStandardMaterialInput,
+  KernelStandardPipelineFrame,
 } from './types.js';
 
-export interface CustomShadowQueueEntry {
-  readonly queue: number;
-  readonly shaderId: ShaderProgramId;
-  readonly masked?: boolean | undefined;
-  readonly depthPrepassShaderId?: ShaderProgramId | undefined;
-  readonly screenShadowShaderId?: ShaderProgramId | undefined;
-}
-
-export interface CustomScreenShadowQueueEntry {
-  readonly queue: number;
-  readonly screenShadowShaderId?: ShaderProgramId | undefined;
-  readonly skinned?: boolean | undefined;
-}
+export type CustomShadowQueueEntry = KernelStandardPipelineFrame['customShadowQueues'][number];
+export type CustomScreenShadowQueueEntry = NonNullable<
+  KernelStandardPipelineFrame['customScreenShadowQueues']
+>[number];
 
 export interface CustomQueueTableState {
   readonly customShadowQueueByShader: Map<number | string, number>;
@@ -115,11 +107,15 @@ export function buildCustomShadowQueueEntry(
   depthPrepassShaderId: ShaderProgramId | undefined,
   screenShadowKey: KernelResourceKey | undefined,
   masked = false,
+  skinned = false,
+  forwardOnlyInDeferred = false,
 ): CustomShadowQueueEntry {
   return {
     queue,
     shaderId,
     ...(masked ? { masked: true } : {}),
+    ...(skinned ? { skinned: true } : {}),
+    ...(forwardOnlyInDeferred ? { forwardOnlyInDeferred: true } : {}),
     ...(depthPrepassShaderId === undefined ? {} : { depthPrepassShaderId }),
     ...(screenShadowKey === undefined
       ? {}

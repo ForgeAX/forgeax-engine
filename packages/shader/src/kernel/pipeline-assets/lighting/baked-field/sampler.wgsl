@@ -214,7 +214,7 @@ fn sampleIrradianceField(position: vec3<f32>, normal: vec3<f32>, viewDir: vec3<f
     let t = min(edge.x, min(edge.y, edge.z));
     if (!(t > 0.0)) { continue; }
     level = l;
-    alpha = select(1.0, clamp(t / irradianceField.bias.w, 0.0, 1.0), irradianceField.bias.w > 0.0);
+    alpha = select(1.0, saturate(t / irradianceField.bias.w), irradianceField.bias.w > 0.0);
     break;
   }
   let fine = irradianceFieldSupportedCorners(&corners, 0u, level, position, normal, viewDir);

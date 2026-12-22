@@ -1,4 +1,4 @@
-// RenderGraph subphase builder for optional WebGPU near-layer Virtual Shadow Maps (VSM):
+// RenderGraph subphase builder for optional WebGPU multi-level Virtual Shadow Maps (VSM):
 // vsm-prepare-invalidate -> vsm-mark-pages -> vsm-allocate-pages -> vsm-clear-slots
 // -> vsm-cull-casters -> vsm-raster -> vsm-directional-projection (+ optional vsm-debug-viewport).
 // Allocates zero graph nodes, buffers, or temporary textures when `topology.virtualShadowMap !== true`.
@@ -7,15 +7,16 @@ import type {
   KernelGraphBufferHandle,
   KernelGraphTextureHandle,
   KernelGraphTextureRef,
+  KernelPipelineTargets,
   KernelRenderGraphBuilderLike,
 } from '../kernel-interfaces.js';
 import type { BindingSetId, BufferId, MeshId, ShaderProgramId } from '../kernel-primitives.js';
 import { type KernelError, ok, type Result } from '../kernel-primitives.js';
 import { applyPassViewportScissor, type DeferredGBufferTargets } from '../standard-graph-passes.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
-import type { PreparedVirtualShadowMapPlan } from './vsm-controller.js';
+import type { PreparedVirtualShadowMapPlan, VsmRasterMeshLayoutSpec } from './vsm-controller.js';
 import { VSM_RASTER_DRAW_UNIFORM_STRIDE } from './vsm-raster-projection-wgsl.js';
-import { VSM_PAGE_TABLE_COUNT, VSM_WINDOW_TEXELS } from './vsm-types.js';
+import { VSM_TABLE_ENTRIES, VSM_WINDOW_TEXELS } from './vsm-types.js';
 
 interface ImportedVsmBuffers {
   readonly pageTable: KernelGraphBufferHandle;
@@ -103,11 +104,22 @@ function importVsmGraphBuffers(
   });
 }
 
+function receiverTextures(gbuffer: DeferredGBufferTargets | undefined) {
+  if (!gbuffer) return [];
+  return [
+    gbuffer.normalPacked,
+    gbuffer.specular,
+    gbuffer.context ?? gbuffer.albedo,
+    ...(gbuffer.receiver ? [gbuffer.receiver] : []),
+  ];
+}
+
 function addVsmPrepareAndMarkPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   bufs: ImportedVsmBuffers,
   depthView: KernelGraphTextureRef,
-  dgbuf: DeferredGBufferTargets,
+  dgbuf: DeferredGBufferTargets | undefined,
+  targets: KernelPipelineTargets | undefined,
 ): Result<void, KernelError> {
   let prepBg: BindingSetId = 0 as BindingSetId;
   const prepRes = builder.addComputePass('vsm-prepare-invalidate', {
@@ -129,27 +141,25 @@ function addVsmPrepareAndMarkPasses(
     encode(pass, frame) {
       const plan = frame.virtualShadowMapPlan;
       if (!plan || prepBg === 0) return;
-      const pageWgs = Math.ceil(VSM_PAGE_TABLE_COUNT / 64);
-      const slotWgs = Math.max(1, Math.ceil(plan.maxPhysicalPages / 64));
+      const pageWgs = Math.ceil((plan.tableEntries ?? VSM_TABLE_ENTRIES) / 64);
       pass.dispatch(plan.shaders.resetPages, prepBg, 0, 0, pageWgs, 1, 1);
-      if (plan.diagnostics.invalidRectCount > 0) {
-        pass.dispatch(plan.shaders.applyInvalidations, prepBg, 0, 0, pageWgs, 1, 1);
+      if (!plan.uncachedFullReset) {
+        if (plan.diagnostics.invalidRectCount > 0) {
+          pass.dispatch(plan.shaders.applyInvalidations, prepBg, 0, 0, pageWgs, 1, 1);
+        }
+        const slotWgs = Math.max(1, Math.ceil(plan.maxPhysicalPages / 64));
+        pass.dispatch(plan.shaders.shiftSlots, prepBg, 0, 0, slotWgs, 1, 1);
       }
-      pass.dispatch(plan.shaders.shiftSlots, prepBg, 0, 0, slotWgs, 1, 1);
     },
   });
   if (!prepRes.ok) return prepRes;
 
+  let coarseBg = 0 as BindingSetId;
+  let coarseShader: ShaderProgramId | undefined;
   let markBg: BindingSetId = 0 as BindingSetId;
   return builder.addComputePass('vsm-mark-pages', {
     when: isVsmFrameActive,
-    textureReads: [
-      depthView,
-      dgbuf.normalPacked,
-      dgbuf.specular,
-      ...(dgbuf.context !== undefined ? [dgbuf.context] : []),
-      ...(dgbuf.receiver !== undefined ? [dgbuf.receiver] : []),
-    ],
+    textureReads: [depthView, ...receiverTextures(dgbuf)],
     bufferReads: [bufs.pageFlags],
     bufferWrites: [bufs.pageFlags],
     prepare(frame, res) {
@@ -159,19 +169,36 @@ function addVsmPrepareAndMarkPasses(
       b.bindUniformSlice(0, frame.viewUniformOffset, frame.viewUniformLength);
       b.bindBuffer(1, plan.frameUniformBuffer);
       res.bindTexture(b, 2, depthView);
-      res.bindTexture(b, 3, dgbuf.normalPacked);
-      res.bindTexture(b, 4, dgbuf.specular);
-      res.bindTexture(b, 5, dgbuf.context ?? dgbuf.albedo);
-      res.bindTexture(b, 6, dgbuf.receiver ?? dgbuf.normalPacked);
+      if (dgbuf) {
+        res.bindTexture(b, 3, dgbuf.normalPacked);
+        res.bindTexture(b, 4, dgbuf.specular);
+        res.bindTexture(b, 5, dgbuf.context ?? dgbuf.albedo);
+        res.bindTexture(b, 6, dgbuf.receiver ?? dgbuf.normalPacked);
+      }
       b.bindBuffer(7, plan.pageFlagsBuffer);
       markBg = b.finish();
+      // Volume features are installed downstream. Resolve their demand from
+      // this graph on each frame, including light and medium changes.
+      const request = targets?.extraMeta?.['vsm-mark-coarse'] as
+        | (() => ShaderProgramId | undefined)
+        | undefined;
+      coarseShader = request?.();
+      if (coarseShader !== undefined) {
+        const coarse = res.beginBindingSet();
+        coarse.bindBuffer(0, plan.frameUniformBuffer);
+        coarse.bindBuffer(1, plan.pageFlagsBuffer);
+        coarseBg = coarse.finish();
+      }
     },
     encode(pass, frame) {
       const plan = frame.virtualShadowMapPlan;
       if (!plan || markBg === 0) return;
-      const wgX = Math.max(1, Math.ceil(frame.width / 8));
-      const wgY = Math.max(1, Math.ceil(frame.height / 8));
+      const wgX = Math.max(1, Math.ceil(plan.projectedWidth / 8));
+      const wgY = Math.max(1, Math.ceil(plan.projectedHeight / 8));
       pass.dispatch(plan.shaders.markPages, markBg, 0, 0, wgX, wgY, 1);
+      if (coarseShader !== undefined && coarseBg !== 0) {
+        pass.dispatch(coarseShader, coarseBg, 0, 0, 1, 1, 1);
+      }
     },
   });
 }
@@ -210,8 +237,10 @@ function addVsmAllocateAndClearPasses(
     encode(pass, frame) {
       const plan = frame.virtualShadowMapPlan;
       if (!plan || allocBg === 0) return;
-      const slotWgs = Math.max(1, Math.ceil(plan.maxPhysicalPages / 64));
-      pass.dispatch(plan.shaders.classifyResident, allocBg, 0, 0, slotWgs, 1, 1);
+      if (!plan.uncachedFullReset) {
+        const slotWgs = Math.max(1, Math.ceil(plan.maxPhysicalPages / 64));
+        pass.dispatch(plan.shaders.classifyResident, allocBg, 0, 0, slotWgs, 1, 1);
+      }
       pass.dispatch(plan.shaders.pairMissing, allocBg, 0, 0, 1, 1, 1);
       pass.dispatch(plan.shaders.finalizeWindows, allocBg, 0, 0, 1, 1, 1);
     },
@@ -286,7 +315,7 @@ function addVsmCullCastersPass(
         eb.bindBuffer(2, cb.batch.selectParamsBuffer);
         eb.bindBuffer(3, cb.batch.asset.clustersBuffer);
         eb.bindBuffer(4, cb.batch.asset.sourceIndicesBuffer);
-        eb.bindBuffer(5, cb.batch.decisionsBuffer);
+        eb.bindBuffer(5, cb.batch.orthographicErrorsBuffer);
         eb.bindBuffer(6, plan.windowsBuffer);
         eb.bindBuffer(7, plan.pageFlagsBuffer);
         eb.bindBuffer(8, plan.clusterWindowCountersBuffer);
@@ -309,18 +338,6 @@ function addVsmCullCastersPass(
     encode(pass, frame) {
       const plan = frame.virtualShadowMapPlan;
       if (!plan) return;
-      if (plan.regularCasterCount > 0 && regCullBg !== 0) {
-        const wgX = Math.max(1, Math.ceil(plan.regularCasterCount / 64));
-        pass.dispatch(
-          plan.shaders.cullRegularCasters,
-          regCullBg,
-          0,
-          0,
-          wgX,
-          plan.maxRasterWindows,
-          1,
-        );
-      }
       for (let i = 0; i < plan.clusterBatches.length; i++) {
         const cb = plan.clusterBatches[i];
         const emitBg = clusterEmitBgs[i];
@@ -334,36 +351,47 @@ function addVsmCullCastersPass(
         const emitBg = clusterEmitBgs[i];
         if (!cb || !emitBg) continue;
         const clWgs = Math.max(1, Math.ceil(cb.batch.asset.tables.clusterCount / 64));
-        const pairCount = Math.max(1, cb.batch.batchSize * plan.maxRasterWindows);
-        pass.dispatch(plan.shaders.countClustersWindow, emitBg, 0, 0, clWgs, pairCount, 1);
+        const instanceCount = cb.batch.batchSize;
+        pass.dispatch(plan.shaders.countClustersWindow, emitBg, 0, 0, clWgs, instanceCount, 1);
       }
       for (let i = 0; i < plan.clusterBatches.length; i++) {
         const cb = plan.clusterBatches[i];
         const emitBg = clusterEmitBgs[i];
         if (!cb || !emitBg) continue;
-        const pairCount = cb.batch.batchSize * plan.maxRasterWindows;
-        const pairWgs = Math.max(1, Math.ceil(pairCount / 64));
-        pass.dispatch(plan.shaders.reserveClustersWindow, emitBg, 0, 0, pairWgs, 1, 1);
+        const instanceWgs = Math.max(1, Math.ceil(cb.batch.batchSize / 64));
+        pass.dispatch(plan.shaders.reserveClustersWindow, emitBg, 0, 0, instanceWgs, 1, 1);
       }
       for (let i = 0; i < plan.clusterBatches.length; i++) {
         const cb = plan.clusterBatches[i];
         const emitBg = clusterEmitBgs[i];
         if (!cb || !emitBg) continue;
         const clWgs = Math.max(1, Math.ceil(cb.batch.asset.tables.clusterCount / 64));
-        const pairCount = Math.max(1, cb.batch.batchSize * plan.maxRasterWindows);
-        pass.dispatch(plan.shaders.cullClustersWindow, emitBg, 0, 0, clWgs, pairCount, 1);
+        const instanceCount = cb.batch.batchSize;
+        pass.dispatch(plan.shaders.cullClustersWindow, emitBg, 0, 0, clWgs, instanceCount, 1);
       }
       for (let i = 0; i < plan.clusterBatches.length; i++) {
         const cb = plan.clusterBatches[i];
         const finBg = clusterFinishBgs[i];
         if (!cb || !finBg) continue;
-        const pairCount = cb.batch.batchSize * plan.maxRasterWindows;
-        const pairWgs = Math.max(1, Math.ceil(pairCount / 64));
-        pass.dispatch(plan.shaders.finishClustersWindow, finBg, 0, 0, pairWgs, 1, 1);
+        const instanceWgs = Math.max(1, Math.ceil(cb.batch.batchSize / 64));
+        pass.dispatch(plan.shaders.finishClustersWindow, finBg, 0, 0, instanceWgs, 1, 1);
+      }
+      // Regular casters must see only pages that survived cluster rollback.
+      if (plan.regularCasterCount > 0 && regCullBg !== 0) {
+        const wgX = Math.max(1, Math.ceil(plan.regularCasterCount / 64));
+        pass.dispatch(plan.shaders.cullRegularCasters, regCullBg, 0, 0, wgX, 1, 1);
       }
     },
   });
 }
+
+const VSM_CLUSTER_LAYOUT: VsmRasterMeshLayoutSpec = {
+  key: 'cluster',
+  masked: false,
+  cluster: true,
+  vertexLayoutId: 0,
+  layouts: [],
+};
 
 interface PreparedRasterItem {
   readonly shaderId: ShaderProgramId;
@@ -417,49 +445,51 @@ function buildRasterDrawItems(
   };
 
   let drawCursor = 0;
-  for (let w = 0; w < plan.maxRasterWindows; w++) {
-    for (let c = 0; c < plan.regularDraws.length; c++) {
-      const rd = plan.regularDraws[c];
-      if (!rd) continue;
-      const drawIdx = drawCursor++;
-      const shaderId = plan.shaders.resolveRasterShader(rd.rasterLayout);
-      if (shaderId === 0) continue;
-      const group1Bg = rd.masked ? getMaskedBg(rd.baseColorTexId, rd.samplerId) : getOpaqueBg();
+  for (let c = 0; c < plan.regularDraws.length; c++) {
+    const rd = plan.regularDraws[c];
+    if (!rd) continue;
+    const drawIdx = drawCursor++;
+    const shaderId = plan.shaders.resolveRasterShader(rd.rasterLayout);
+    if (shaderId === 0) continue;
+    const group1Bg = rd.masked ? getMaskedBg(rd.baseColorTexId, rd.samplerId) : getOpaqueBg();
+    out.push({
+      shaderId,
+      stateBits: rd.renderStateBits,
+      vertexLayoutId: rd.rasterLayout.vertexLayoutId,
+      group1Bg,
+      drawUniformByteOffset: drawIdx * VSM_RASTER_DRAW_UNIFORM_STRIDE,
+      meshId: rd.meshId,
+      rawIndexBuffer: undefined,
+      isUint32Index: rd.isUint32Index,
+      indirectBuffer: plan.regularIndirectArgsBuffer,
+      indirectByteOffset: rd.casterIndex * 20,
+    });
+  }
+
+  if (plan.clusterBatches.length === 0) return;
+  const shaderId = plan.shaders.resolveRasterShader(VSM_CLUSTER_LAYOUT);
+  if (shaderId === 0) return;
+  for (const cb of plan.clusterBatches) {
+    const b1 = res.beginBindingSet();
+    b1.bindBuffer(0, plan.rasterDrawsBuffer, 0);
+    b1.bindMeshVertexBuffer(1, cb.batch.asset.meshId);
+    const group1Bg = b1.finish();
+    const instanceBase = cb.baseDrawOffsetU32 / plan.maxRasterWindows;
+    for (let inst = 0; inst < cb.instanceDraws.length; inst++) {
+      const id = cb.instanceDraws[inst];
+      if (!id) continue;
       out.push({
         shaderId,
-        stateBits: rd.renderStateBits,
-        vertexLayoutId: rd.rasterLayout.vertexLayoutId,
+        stateBits: id.renderStateBits,
+        vertexLayoutId: 0,
         group1Bg,
-        drawUniformByteOffset: drawIdx * VSM_RASTER_DRAW_UNIFORM_STRIDE,
-        meshId: rd.meshId,
-        rawIndexBuffer: undefined,
-        isUint32Index: rd.isUint32Index,
-        indirectBuffer: plan.regularIndirectArgsBuffer,
-        indirectByteOffset: (w * plan.regularCasterCount + rd.casterIndex) * 20,
+        drawUniformByteOffset: drawCursor++ * VSM_RASTER_DRAW_UNIFORM_STRIDE,
+        meshId: id.meshId,
+        rawIndexBuffer: plan.clusterWindowIndicesBuffer,
+        isUint32Index: true,
+        indirectBuffer: plan.clusterIndirectArgsBuffer,
+        indirectByteOffset: (instanceBase + inst) * 20,
       });
-    }
-
-    for (const cb of plan.clusterBatches) {
-      for (let inst = 0; inst < cb.instanceDraws.length; inst++) {
-        const id = cb.instanceDraws[inst];
-        if (!id) continue;
-        const drawIdx = drawCursor++;
-        const shaderId = plan.shaders.resolveRasterShader(id.rasterLayout);
-        if (shaderId === 0) continue;
-        const slotIdx = cb.baseDrawOffsetU32 + w * cb.batch.batchSize + inst;
-        out.push({
-          shaderId,
-          stateBits: id.renderStateBits,
-          vertexLayoutId: id.rasterLayout.vertexLayoutId,
-          group1Bg: getOpaqueBg(),
-          drawUniformByteOffset: drawIdx * VSM_RASTER_DRAW_UNIFORM_STRIDE,
-          meshId: id.meshId,
-          rawIndexBuffer: plan.clusterWindowIndicesBuffer,
-          isUint32Index: true,
-          indirectBuffer: plan.clusterIndirectArgsBuffer,
-          indirectByteOffset: slotIdx * 20,
-        });
-      }
     }
   }
 }
@@ -512,6 +542,7 @@ function addVsmRasterPass(
       b0.bindBuffer(3, plan.pageTableBuffer);
       b0.bindBuffer(4, plan.pageFlagsBuffer);
       b0.bindBuffer(5, plan.depthPoolBuffer);
+      b0.bindBuffer(6, plan.regularIndirectArgsBuffer);
       sharedGroup0 = b0.finish();
       buildRasterDrawItems(plan, res, maskedBgCache, drawItems);
     },
@@ -548,7 +579,7 @@ function addVsmRasterPass(
         }
         DYN_OFFSET_SCRATCH[0] = it.drawUniformByteOffset >>> 0;
         pass.setBindGroup(1, it.group1Bg, DYN_OFFSET_SCRATCH);
-        if (it.meshId !== curMesh) {
+        if (it.rawIndexBuffer === undefined && it.meshId !== curMesh) {
           curMesh = it.meshId;
           pass.setVertexBuffer(0, it.meshId, 0);
         }
@@ -570,13 +601,14 @@ function addVsmRasterPass(
   });
 }
 
-export function addVirtualShadowMapDeferredPasses(
+export function addVirtualShadowMapPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   virtualShadowMapEnabled: boolean,
   mainDepth: KernelGraphTextureHandle,
-  dgbuf: DeferredGBufferTargets,
+  dgbuf: DeferredGBufferTargets | undefined,
   contactMask: KernelGraphTextureHandle | undefined,
-  renderScale?: number,
+  extent: { readonly width?: number; readonly height?: number; readonly scale?: number },
+  targets?: KernelPipelineTargets,
 ): Result<KernelGraphTextureHandle | undefined, KernelError> {
   if (!virtualShadowMapEnabled) return ok(undefined);
 
@@ -585,7 +617,10 @@ export function addVirtualShadowMapDeferredPasses(
   const bufs = bufsRes.value;
   const depthView = builder.view(mainDepth, { aspect: 'depth-only' });
 
-  const markRes = addVsmPrepareAndMarkPasses(builder, bufs, depthView, dgbuf);
+  targets?.setExtraBuffer?.('vsm-page-table', bufs.pageTable);
+  targets?.setExtraBuffer?.('vsm-page-flags', bufs.pageFlags);
+  targets?.setExtraBuffer?.('vsm-depth-pool', bufs.depthPool);
+  const markRes = addVsmPrepareAndMarkPasses(builder, bufs, depthView, dgbuf, targets);
   if (!markRes.ok) return markRes;
   const allocRes = addVsmAllocateAndClearPasses(builder, bufs);
   if (!allocRes.ok) return allocRes;
@@ -596,7 +631,7 @@ export function addVirtualShadowMapDeferredPasses(
 
   const projTexRes = builder.createTexture('vsm-projected-shadow', {
     format: 'rgba8unorm',
-    ...(renderScale !== undefined && renderScale < 0.999 ? { scale: renderScale } : {}),
+    ...extent,
   });
   if (!projTexRes.ok) return projTexRes;
 
@@ -605,10 +640,7 @@ export function addVirtualShadowMapDeferredPasses(
     when: isVsmFrameActive,
     reads: [
       depthView,
-      dgbuf.normalPacked,
-      dgbuf.specular,
-      ...(dgbuf.context !== undefined ? [dgbuf.context] : []),
-      ...(dgbuf.receiver !== undefined ? [dgbuf.receiver] : []),
+      ...receiverTextures(dgbuf),
       ...(contactMask !== undefined ? [contactMask] : []),
     ],
     bufferReads: [bufs.pageTable, bufs.pageFlags, bufs.depthPool, bufs.counters],
@@ -628,10 +660,12 @@ export function addVirtualShadowMapDeferredPasses(
       b.bindUniformSlice(0, frame.viewUniformOffset, frame.viewUniformLength);
       b.bindBuffer(1, plan.frameUniformBuffer);
       res.bindTexture(b, 2, depthView);
-      res.bindTexture(b, 3, dgbuf.normalPacked);
-      res.bindTexture(b, 4, dgbuf.specular);
-      res.bindTexture(b, 5, dgbuf.context ?? dgbuf.albedo);
-      res.bindTexture(b, 6, dgbuf.receiver ?? dgbuf.normalPacked);
+      if (dgbuf) {
+        res.bindTexture(b, 3, dgbuf.normalPacked);
+        res.bindTexture(b, 4, dgbuf.specular);
+        res.bindTexture(b, 5, dgbuf.context ?? dgbuf.albedo);
+        res.bindTexture(b, 6, dgbuf.receiver ?? dgbuf.normalPacked);
+      }
       if (contactMask !== undefined) {
         res.bindTexture(b, 7, contactMask);
       } else {
@@ -653,6 +687,39 @@ export function addVirtualShadowMapDeferredPasses(
     },
   });
   if (!projPassRes.ok) return projPassRes;
+
+  let copyProjBg: BindingSetId = 0 as BindingSetId;
+  const copyProjRes = builder.addComputePass('vsm-copy-projected-shadow', {
+    when: (frame) =>
+      isVsmFrameActive(frame) &&
+      (frame.virtualShadowMapPlan?.projectedShadowReadbackBuffer ?? 0) !== 0,
+    textureReads: [projTexRes.value],
+    prepare(frame, res) {
+      copyProjBg = 0 as BindingSetId;
+      const plan = frame.virtualShadowMapPlan;
+      if (!plan || plan.projectedShadowReadbackBuffer === 0) return;
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, projTexRes.value);
+      b.bindBuffer(1, plan.projectedShadowReadbackBuffer);
+      copyProjBg = b.finish();
+    },
+    encode(pass, frame) {
+      const plan = frame.virtualShadowMapPlan;
+      if (!plan || copyProjBg === 0 || plan.projectedWidth <= 0 || plan.projectedHeight <= 0) {
+        return;
+      }
+      pass.dispatch(
+        plan.shaders.copyProjectedShadow,
+        copyProjBg,
+        0,
+        0,
+        Math.ceil(plan.projectedWidth / 8),
+        Math.ceil(plan.projectedHeight / 8),
+        1,
+      );
+    },
+  });
+  if (!copyProjRes.ok) return copyProjRes;
   return ok(projTexRes.value);
 }
 

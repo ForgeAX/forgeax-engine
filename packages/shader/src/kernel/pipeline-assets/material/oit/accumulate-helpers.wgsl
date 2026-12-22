@@ -2,7 +2,7 @@
 fn oitLinearizeReverseZDepth(depth : f32, projection : vec4<f32>) -> f32 {
   let near = max(projection.x, 1e-4);
   let far = projection.y;
-  let z = clamp(depth, 0.0, 1.0);
+  let z = saturate(depth);
   if (projection.z > 0.5) {
     let safeFar = max(far, near + 1e-4);
     return max(safeFar - z * (safeFar - near), 0.0);
@@ -47,7 +47,7 @@ fn oitAccumulate(litColor : vec3<f32>, alpha : f32, fragDepth : f32) -> OitOutpu
     discard;
   }
   let a = min(alpha, 1.0);
-  let z = clamp(fragDepth, 0.0, 1.0);
+  let z = saturate(fragDepth);
   let revDepth = (1.0 - z) / max(z, 1e-4);
   return oitAccumulateViewDepth(litColor * a, a, revDepth);
 }

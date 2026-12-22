@@ -4,10 +4,10 @@ import {
   gpuTextureContribution,
   iesProfileContribution,
   subsurfaceProfileContribution,
-  terrainContribution,
   textureGeneratorContribution,
   videoContribution,
 } from '@forgeax/engine-assets-runtime';
+import { terrainContribution } from '@forgeax/engine-assets-runtime/terrain';
 import { audioContribution } from '@forgeax/engine-audio/decoder';
 import { fontContribution } from '@forgeax/engine-font';
 import {

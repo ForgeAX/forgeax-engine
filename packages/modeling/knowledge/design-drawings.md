@@ -1,15 +1,8 @@
 # Design drawings as data
 
-Part of the [`@forgeax/engine/modeling` manual](../README.md).
-
-A design drawing in this kernel is a `Drawing` value: views plus typed items (points,
-curves, dimensions, notes, tables). It holds no pixels. It is the single owner of 2D
-design intent, so the same object drives three things: the hull you build
-(`threeView`, `extrudeContour`), the checks you run (`validate({ drawing })`,
-`silhouetteIoU`) and the sheets you hand to a reader (`drawingSvg`, `drawingDxf`). Use a
-drawing whenever a number or a line is a decision rather than a result. The complete
-contract (every field, option and limit) is in [../reference/drawings.md](../reference/drawings.md);
-this file is about what to draw and why. Method: [design-methodology.md](design-methodology.md).
+Use the same outlines and dimensions to build a hull, locate its parts and measure
+changes. The [drawing API](../reference/drawings.md) describes how to attach the
+drawing, intersect contours and compare a revised mesh to them.
 
 ## Views and frames
 
@@ -39,7 +32,7 @@ The closed `DrawingRole` set decides how an item is checked and drawn.
 | Role | Use it for | Consumed by |
 |:--|:--|:--|
 | `package` | fixed facts: axles, seat points, overall dimensions, clearances | `dimension` check; sheets |
-| `silhouette` | a closed outline of the whole or of a part in an ortho or 3/4 view | `silhouetteIoU` (floor 0.93); `threeView` |
+| `silhouette` | a closed outline of the whole or of a part in an ortho or 3/4 view | `silhouetteIoU`; `intersectThreeView` |
 | `feature` | styling or panel lines (shoulder, waist, sills, windows) | `feature` check against a linked session `featureLine`; `drawingCurve3` |
 | `section` | the cut outline at a station | `section` check (cut both ways) |
 | `break` | a designed break or shut-line path drawn in a view | a shut-line row's `break` check |
@@ -49,7 +42,7 @@ The closed `DrawingRole` set decides how an item is checked and drawn.
 | `visible`, `hidden`, `material` | sheet output of hidden-line removal; a callout naming a material slot | `meshViewLines`; `material` check |
 
 Optional fields turn a line into evidence: `basis` (`public`, `blueprint`, `estimate`,
-`derived`), `tolerance` (meters, default 2 mm), `note`, `continuity` for a curve, and
+`derived`), optional `tolerance` (meters), `note`, `continuity` for a curve, and
 `inset` for an open line whose 3D counterpart stops short at a panel shut.
 
 ## Choosing a curve spec
@@ -63,7 +56,7 @@ A `curve` item takes a `CurveSpec`, open or closed:
 - `fit`: reduces a dense trace to the fewest points within the tolerance of every sample
   (`smooth: true` runs a spline through the kept points). Best for outlines traced from
   an image. Keep the tolerance at a few millimeters; a dense smooth fit makes a
-  sliver-heavy prism for the boolean in `threeView`.
+  sliver-heavy prism for the boolean in `intersectThreeView`.
 - `arc` (center, radius, from/to radians) and `nurbs` (a planar `NurbsCurve`): exact
   geometry.
 
@@ -73,13 +66,14 @@ curve with no area is `model-degenerate`.
 
 ## Blockout from three views
 
-`m.threeView(d, ids, options)` intersects the extrusions of two or three closed curves on
+`intersectThreeView(m, d, ids, options)` intersects the extrusions of two or three closed curves on
 distinct view axes: the quickest honest hull. Contour i grows outward by i x `clearance`
 (default 0.5 mm) so the views share extremes without coplanar faces. Trimmed from
 `examples/body-blockout`, which adds wheel arches, glass assignment and wheels:
 
 ```ts
-import { model, resolveDrawing, type Drawing } from '@forgeax/engine/modeling';
+import { model } from '@forgeax/engine/modeling';
+import { attachDrawing, intersectThreeView, type Drawing } from '@forgeax/engine/modeling/recipes';
 
 const closed = (id: string, view: string, points: [number, number][]) =>
   ({ id, view, role: 'silhouette', kind: 'curve', closed: true,
@@ -100,14 +94,14 @@ export const WEDGE: Drawing = {
 };
 
 const m = model();
-m.drawing(WEDGE);
-m.threeView(WEDGE, ['profile', 'outline', 'section'], { label: 'hull', material: 'paint' });
-const report = m.validate({ drawing: true }); // silhouette IoU and the wheelbase span
+attachDrawing(m, WEDGE);
+intersectThreeView(m, WEDGE, ['profile', 'outline', 'section'], { label: 'hull', material: 'paint' });
+const report = m.validate({ drawing: { minIoU: 0.93 } }); // minimum chosen for this example
 ```
 
 Considerations: the views must agree on shared extremes (here length 2, width 0.9,
 height 0.05 to 0.5), because the prisms are intersected; an outline that is wider in
-one view than another is cut to the smaller. `extrudeContour(d, id, { depth: [near, far] })`
+one view than another is cut to the smaller. `extrudeDrawingContour(m, d, id, { depth: [near, far] })`
 makes one prism when you need an extrusion rather than an intersection.
 
 A three-view hull has flat extrusion walls. It is a mass study, not a surface: use it to
@@ -142,7 +136,8 @@ each curve along the shared axis, joins them and fits a cubic NURBS (4 to 32 con
 points) within the tightest tolerance:
 
 ```ts
-import { drawingCurve3, model, resolveDrawing } from '@forgeax/engine/modeling';
+import { model } from '@forgeax/engine/modeling';
+import { drawingCurve3, resolveDrawing } from '@forgeax/engine/modeling/recipes';
 
 // D has a `feature` item per view, both with link 'shoulder' (side and plan)
 const resolved = resolveDrawing(D);
@@ -161,9 +156,9 @@ fairness and the `feature` drawing check ([../reference/surfaces.md](../referenc
 ## Breaks, shut lines and moving parts
 
 A `break` curve is where a panel is meant to split: the shut line of a door, a hood, a
-cover. A shut-line table row can name it with `break: { drawing, item }`; the measured
-seam centre line seen in that view is compared both ways with the drawn break, at the
-item's tolerance and covering at least 0.98 of it, and a miss is the `break` check
+cover. A seam measurement can name it with `break: { drawing, item }`. Compare the
+projected seam with the drawn break in both directions and inspect the covered span.
+Set the permitted deviation and minimum coverage in the project
 ([vehicle-design.md](vehicle-design.md) covers the table). `pivot` and `linkage` items
 record hinge points and link lengths; build the `rig` joints from the same numbers so
 the drawing and the mechanism cannot disagree.
@@ -178,97 +173,23 @@ silhouette as closed curves and check with `silhouetteIoU`. For topology flow us
 
 ## Checking a drawing against the model
 
-`m.validate({ drawing: true | { reach } })` runs, for every attached drawing:
+`m.validate({ drawing: true })` checks attached drawings for missing targets and material
+mismatches. Set `tolerance` on an item to check its deviation. Pass `minIoU` or `coverage`
+in `attachDrawing` to check those limits. To read the measurements directly, call `silhouetteIoU` or `compareLines`.
 
 | Check | What it compares | Fails when |
 |:--|:--|:--|
 | `section` | cut at the station vs drawn curve, both ways | `max` or `back` above the item tolerance |
-| `silhouette` | projected state vs drawn closed outline | `iou` below 0.93 |
+| `silhouette` | projected state vs drawn closed outline | `iou` below the specified `minIoU` |
 | `feature` | session line projected into the view vs drawn curve, over the shared span | `max`, `back` above tolerance; `coverage` short |
 | `dimension` | the span the refs draw vs `value` | `measured` outside `value` +- tolerance |
 | `material` | the first face under a `depth`-carrying point vs the note text | `expected` differs from `found` |
 
-Each failure is a `drawing` warning whose `detail` is a `DrawingFinding` (`check`,
-`drawing`, `item`, `view`, `tolerance`, and the relevant measures). A finding without
+Each failure is a `attachDrawing` warning whose `detail` is a `DrawingFinding` (`check`,
+`attachDrawing`, `item`, `view`, optional `tolerance`, and the relevant measures). A finding without
 measures means unmeasured (no session line for the link, a station the state does not
 cross, a material point beside the subject): it is never a pass. `silhouetteIoU(model, view,
 reference, cell?)` is the same measure for direct use; it also compares two sessions
 (a low-poly against its high-poly) and accepts a perspective view. It returns
 `{ iou, onlyA, onlyB }` where A is the reference, so `onlyA` is the area the model is
 missing.
-
-## Sheets and export
-
-`drawingSvg(resolved, options)` and `drawingDxf(resolved, options)` return a
-`Result<string>`. Useful options:
-
-- `sheet: { size: 'A0'..'A4', orientation?, title? }`: ISO border, zone marks, title block
-  and scale bar; with `scale` omitted the largest ISO scale that fits is chosen
-  (`model-precondition` with `{ needed, available }` in millimeters otherwise).
-- `projection: 'first' | 'third'` places ortho views as that projection method does;
-  `views` and `columns` place them freely; `grid` draws labelled lines; `layers: true`
-  gives each role group an id and `data-layer` so a reader can toggle it.
-- Section curves are hatched at 45 degrees with `hatchSpacing`; `evenOddHatch` keeps
-  nested outlines as holes.
-- Tables: a `table` item from `drawingTable(id, view, source)` with `{ kind: 'dts', rows,
-  report? }` (zone limits and a status column), `{ kind: 'joints', joints }` or
-  `{ kind: 'bom', parts }`; more than `TABLE_CELL_LIMIT` (4000) cells is
-  `model-work-budget`. A note with `balloon: true` keys a table row.
-- A note with `deviation` prints the signed value under its text, red past `tolerance`.
-- `meshViewLines(mesh, view, { id, creaseAngle?, sharp?, workLimit? })` produces
-  `visible` and `hidden` lines (true hidden-line removal) to draw the built model on the
-  sheet; `meshViewEdges` has no hidden-line removal.
-- `explodeMesh` and `explodeDrawing(mesh, drawing)` produce the exploded view, its part
-  balloons and a `bom` table from the same options, so the sheet and the 3D agree.
-
-### Bitmap from the SVG
-
-The sheet of record is the SVG that `drawingSvg` writes. A bitmap is derived from it, not built
-from a second layout: `drawingRaster` parses that string and paints it, so there is one place where
-view placement, scale and text sizing are decided. The alternative, a typed scene that both
-writers consume, would have changed about twenty per-site number formats and risked the
-byte-identical SVG that existing consumers compare, so it was not taken.
-
-The cost of this choice is that the reader must be strict. It accepts the writer's element and
-attribute set and rejects everything else with a named element or attribute, so a writer change
-that the reader does not know fails loudly instead of drawing a wrong picture. The dialect is
-measured from writer output and held in `drawing-raster.ts`; adding a writer feature means adding
-its dialect entry in the same change.
-
-Two raster decisions follow from that reader. Text never loses a character silently: the subset
-font covers 53 code points, so each character falls back from its font outline to its stroke glyph
-and only then to a structured error that names the code point. A solid full circle is written as
-`<circle>` so a detail view does not show the polygon facets of the writer's chord tolerance; the
-dashed roles keep their polylines because the raster has no trigonometry to dash a circle.
-
-Stroke coverage is computed per pixel from the distance to the centreline, so role weights stay
-proportional at any output size, and fills use the even-odd rule so nested outlines stay holes.
-Supersampling is a box average over `supersample^2` samples. Output is deterministic: the same
-drawing and options give the same bytes.
-
-## Failure codes you will meet
-
-| Code | Typical cause here | Recovery |
-|:--|:--|:--|
-| `model-invalid-argument` | duplicate item id, unknown ref, link twice in one view, unknown field, bad table | fix the data; the message names the item |
-| `model-degenerate` | closed curve with zero area, `up`-parallel 3/4 direction | change the points or direction |
-| `model-precondition` | sheet too small, curve not single-valued for `drawingCurve3` | enlarge the sheet or split the line |
-| `model-work-budget` | too many table cells or hidden-line work past `workLimit` | split the sheet or raise the limit deliberately |
-
-## Sheet-metal parts
-
-A bent sheet part is described by its flat pattern: the cut outline, the holes and a list of
-straight bends. Consider which side the shop or the reader needs. A flat pattern is what a laser
-cutter takes, so it is the primary data and the folded body is derived from it (`sheet`). The
-bend allowance depends on the neutral-axis position (`kFactor`), which depends on material and
-tooling; a different K-factor moves the cut lengths while the folded shape stays the same, so
-state the K-factor next to the thickness. Reliefs at bend ends and corners belong to the outline.
-A pattern whose bends do not span the material, or that has a closed bend loop, cannot fold and
-fails as `not-sheet`; curved or conical bends, hems and unfolding an existing body are outside
-the operation. See [operations](../reference/operations.md#sheet-metal).
-
-## Limits
-
-Drawings are not parametric constraints: a changed dimension does not move the
-geometry. They are evidence the build and the checks agree. Reading a drawing from an
-image, choosing proportions and judging taste remain manual work.

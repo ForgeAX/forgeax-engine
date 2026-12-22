@@ -206,6 +206,7 @@ export function createBrowserProject() {
     ],
     ['packages/app/__tests__/engine-worker-asset-loss.browser.test.ts', []],
     ['packages/app/__tests__/level-runtime-split.browser.test.ts', []],
+    ['packages/app/src/__tests__/execution-mode-equivalence.browser.test.ts', []],
     ['packages/app/src/__tests__/auto-exposure-webgl2.browser.test.ts', []],
     ['packages/app/src/__tests__/webgl2-material-slot-isolation.browser.test.ts', []],
     ['packages/ui-blitz/src/__tests__/browser-extension.browser.test.ts', []],

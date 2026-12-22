@@ -3,7 +3,7 @@ import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { extractWorldViewToKernel } from '../../bridge/view-extract';
 import { Camera } from '../../components/camera';
-import { CameraView, ClippingPlanes, DepthOfField } from '../../components/index';
+import { CameraView, ClippingPlanes, DepthOfField, LocalExposure } from '../../components/index';
 import { setActiveCamera } from '../../systems/active-camera';
 
 describe('extractWorldViewToKernel ActiveCamera { entity, viewEntity } contract', () => {
@@ -74,4 +74,29 @@ describe('extractWorldViewToKernel ActiveCamera { entity, viewEntity } contract'
     expect(restored.camera.historyVersion).toBe(0);
     expect(restored.camera.proj?.[5]).toBeCloseTo(1 / Math.tan(1.0 / 2), 4);
   });
+});
+
+it('keeps local exposure neutral until requested and removes it on post disable', () => {
+  const world = new World();
+  const cameraEntity = world
+    .spawn(
+      { component: Transform, data: {} },
+      { component: Camera, data: { exposure: 0.75 } },
+      { component: LocalExposure, data: {} },
+    )
+    .unwrap();
+  const camera = () =>
+    extractWorldViewToKernel(world, { width: 960, height: 540, cameraEntity }).camera;
+  expect(camera().localExposure).toBeUndefined();
+  world
+    .set(cameraEntity, LocalExposure, { highlightContrastScale: 0.8, shadowContrastScale: 0.8 })
+    .unwrap();
+  const view = camera();
+  expect(view.exposure).toBeCloseTo(0.75);
+  expect(view.localExposure?.highlightContrastScale).toBeCloseTo(0.8);
+  expect(view.localExposure?.blurredLuminanceBlend).toBeCloseTo(0.6);
+  expect(view.localExposure?.blurredLuminanceKernelSizePercent).toBe(50);
+  expect(view.localExposure?.detailStrength).toBe(1);
+  world.set(cameraEntity, Camera, { postProcessing: false }).unwrap();
+  expect(camera().localExposure).toBeUndefined();
 });

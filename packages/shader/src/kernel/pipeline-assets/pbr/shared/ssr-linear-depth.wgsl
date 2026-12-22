@@ -94,7 +94,7 @@ fn kernel_trace_inline_ssr(
   let edge = min(min(prev_uv.x, 1.0 - prev_uv.x), min(prev_uv.y, 1.0 - prev_uv.y));
   let edge_fade = smoothstep(0.0, 0.06, edge);
   let rough_fade = 1.0 - smoothstep(0.0, max_rough, roughness);
-  let weight = clamp(edge_fade * rough_fade, 0.0, 1.0);
+  let weight = saturate(edge_fade * rough_fade);
   let hist_dims = max(vec2<f32>(textureDimensions(t_ssr_history, 0)), vec2<f32>(1.0));
   let clamped_uv = clamp(prev_uv, vec2<f32>(0.5) / hist_dims, vec2<f32>(1.0) - vec2<f32>(0.5) / hist_dims);
   let refl_col = textureSampleLevel(t_ssr_history, __FX_TPL_0__, clamped_uv, 0.0).rgb;

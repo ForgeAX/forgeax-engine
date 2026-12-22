@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
+import { attachDrawing } from '../recipes/index';
 import { Selector, sel } from '../selectors';
 import type { FeatureLine } from '../surface-analysis';
 
@@ -55,7 +56,8 @@ describe('operation boundary', () => {
     );
     expect(m.editMesh.faceCount).toBe(faces);
     expect(m.snapshot()).toEqual(before);
-    expect(m.editMesh).toBe(held);
+    expect(m.editMesh).not.toBe(held);
+    expect(m.editMesh.version).toBe(held.version);
   });
 
   it('lets an InvariantError from a nested operation through try() instead of swallowing it', () => {
@@ -67,7 +69,7 @@ describe('operation boundary', () => {
     });
     expect(() =>
       m.try((inner) => {
-        inner.tag(corrupting, 'x');
+        inner.attributes(corrupting, { tag: 'x' });
       }),
     ).toThrow(/InvariantError/);
   });
@@ -78,7 +80,7 @@ describe('operation boundary', () => {
     const before = m.diagnostics();
     const attempt = m.try((inner) => {
       inner.featureLine(crown);
-      inner.drawing({ name: 'sheet', views: [] } as never);
+      attachDrawing(inner, { name: 'sheet', views: [] } as never);
       inner.inset(sel.all(), { thickness: 5, region: 'merged' });
     });
     expect(attempt.ok).toBe(false);
@@ -97,7 +99,7 @@ describe('operation boundary', () => {
     const before = m.snapshot();
     const attempt = m.try((inner) => {
       inner.featureLine(crown);
-      inner.tag(throwing(), 'x');
+      inner.attributes(throwing(), { tag: 'x' });
     });
     expect(attempt.ok).toBe(false);
     if (!attempt.ok) expect(attempt.error.code).toBe('model-internal');
@@ -130,7 +132,7 @@ describe('operation boundary', () => {
     } as never);
     const attempt = m.try((inner) => {
       inner.surface({ layout: 'l', chord: 0.05 });
-      inner.tag(throwing(), 'x');
+      inner.attributes(throwing(), { tag: 'x' });
     });
     expect(attempt.ok).toBe(false);
     expect(m.diagnostics().surfaces).toHaveLength(0);

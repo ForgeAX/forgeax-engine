@@ -1,6 +1,35 @@
-import { type FaceSelector, type FlowGuide, type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import {
+  type FaceSelector,
+  type FlowGuide,
+  type MeshQualityLimits,
+  type Model,
+  sel,
+  type Tuple3,
+} from '@forgeax/engine-modeling';
 import PLAN from './facet-plan.json' with { type: 'json' };
 import { surfaceArea } from './lowpoly.ts';
+
+/**
+ * The maid-whale project's own mesh-quality tiling limits from `facet-plan.json` (`gate`).
+ * Passed explicitly because `meshQuality()` measures without imposing built-in pass/fail limits.
+ */
+export const PLAN_TILING_LIMITS: Partial<MeshQualityLimits> = {
+  aspectP50: PLAN.gate.aspectP50,
+  aspectP90: PLAN.gate.aspectP90,
+  over6: PLAN.gate.over6,
+  minAngleP10: PLAN.gate.minAngleP10,
+  badValence: PLAN.gate.badValence,
+  sizeRatioP95: PLAN.gate.sizeRatioP95,
+};
+
+/**
+ * The maid-whale project's own flow limits from `facet-plan.json` (`gate.flowP75`:
+ * `p75 <= 20` degrees, `skipped <= 0.4`).
+ */
+export const PLAN_FLOW_LIMITS: Partial<MeshQualityLimits> = {
+  flowP75: 20,
+  flowSkipped: 0.4,
+};
 
 /**
  * C-200 G6 plan units (facet-plan.json `parts[].units[]`) resolved on a model: each unit's `faces`
@@ -92,7 +121,7 @@ export function planDensities(m: Model): UnitDensity[] {
 export interface UnitTiling {
   readonly unit: PlanUnit;
   readonly triangles: number;
-  /** The mesh-quality limits (MESH_QUALITY_LIMITS) the unit exceeds; empty when it passes. */
+  /** The project tiling limits (`PLAN_TILING_LIMITS` plus any per-unit override) the unit exceeds; empty when it passes. */
   readonly failed: readonly string[];
 }
 
@@ -100,7 +129,7 @@ export interface UnitTiling {
 export function planTiling(m: Model, exclude: FaceSelector): UnitTiling[] {
   return PLAN_UNITS.filter((u) => u.pending === undefined && u.smooth === undefined).map((unit) => {
     const selector = (unit.except === undefined ? planFaces(m, unit.faces) : planFaces(m, unit.faces).minus(planFaces(m, unit.except))).minus(exclude);
-    const q = m.meshQuality(selector, unit.limits);
+    const q = m.meshQuality(selector, { ...PLAN_TILING_LIMITS, ...unit.limits });
     return q.ok ? { unit, triangles: q.value.triangles, failed: q.value.failed } : { unit, triangles: 0, failed: [q.error.code] };
   });
 }
@@ -200,7 +229,7 @@ export function planUnitFlow(m: Model, unit: PlanUnit & { readonly flow?: PlanFl
   const scope = planFlowScope(m, unit, curves);
   if (scope === undefined) return undefined;
   const faces = exclude === undefined ? scope.faces : scope.faces.minus(exclude);
-  const q = m.meshQuality(faces, undefined, { flow: scope.guides });
+  const q = m.meshQuality(faces, PLAN_FLOW_LIMITS, { flow: scope.guides });
   if (!q.ok || q.value.flow === undefined) return { unit, p75: Number.NaN, skipped: Number.NaN, excluded: scope.excluded, failed: [q.ok ? 'flow' : q.error.code] };
   return { unit, p75: q.value.flow.p75, skipped: q.value.flow.skipped, excluded: scope.excluded, failed: q.value.failed.filter((f) => f === 'flowP75' || f === 'flowSkipped') };
 }

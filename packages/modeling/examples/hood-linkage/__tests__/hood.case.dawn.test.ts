@@ -71,7 +71,7 @@ function partMesh(snapshot: Uint8Array, highlight: readonly string[] = []): { me
   const legend: string[] = [];
   for (const b of hoodBindings()) {
     const group = b.part.includes('-') ? `${b.part.split('-')[1]}` : b.part;
-    view.assign(b.faces, highlight.includes(b.part) ? 'highlight' : `label:${group}`);
+    view.attributes(b.faces, { material: highlight.includes(b.part) ? 'highlight' : `label:${group}` });
     if (!legend.includes(group)) legend.push(group);
   }
   view.uv.project({ mode: 'box', scale: 0.5 });
@@ -86,7 +86,7 @@ function overlay(r: Rig, us: readonly number[]): { mesh: MeshAsset; legend: stri
   const legend = us.map((u) => `u${u}`);
   for (const [i, u] of us.entries()) {
     view.append(snapshotAt(r, u), { tag: legend[i] as string });
-    view.assign(sel.tag(legend[i] as string), `label:${legend[i]}`);
+    view.attributes(sel.tag(legend[i] as string), { material: `label:${legend[i]}` });
   }
   view.uv.project({ mode: 'box', scale: 0.5 });
   const out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });

@@ -6,7 +6,7 @@
 // usage: node bake.mts <caseDir> <outDir> <set> [resolution=2048] [samples=4] [aoRays=16] [mode=after]
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { bakeMaps } from '@forgeax/engine-modeling';
+import { bakeMaps } from '@forgeax/engine-modeling/bake';
 import { bakeSettings } from '../pipeline.ts';
 
 const [caseDir, outDir, set, resArg, sppArg, raysArg, modeArg] = process.argv.slice(2);

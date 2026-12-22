@@ -1,6 +1,11 @@
 import type { SamplerId, TextureId } from './kernel-primitives.js';
+import {
+  canUseStandardOpaquePbr,
+  needsForwardInDeferred,
+  standardForwardTextureMask,
+  usesDefaultOpaqueInputs,
+} from './standard-material-features.js';
 import { collectExtendedMapSlotsFromMaterialInput } from './standard-material-shader.js';
-import { needsForwardInDeferred } from './standard-renderer-helpers.js';
 import {
   type CachedMaterialRecord,
   customBindingsEqual,
@@ -31,16 +36,27 @@ export function clampExtendedMapsForSplitSupport(
   return Object.fromEntries(entries) as KernelStandardMaterialInput['extendedMaps'];
 }
 
-function needsSplitStreamVertexColorShader(
-  input: KernelStandardMaterialInput,
+export function usesWaveESplitVertexColors(
+  raw: KernelStandardMaterialInput,
   splitStreams: boolean,
 ): boolean {
   return (
     splitStreams &&
-    (input.tangentFrame32 === true ||
-      (input.vertexColors === true &&
-        input.skinned !== true &&
-        input.interleavedVertexColors !== true))
+    raw.vertexColors === true &&
+    raw.interleavedVertexColors !== true &&
+    (raw.skinned !== true || raw.tangentFrame32 === true)
+  );
+}
+
+function needsWaveEVertexShader(
+  input: KernelStandardMaterialInput,
+  splitStreams: boolean,
+): boolean {
+  // The five-slot vertex entry only decodes inline colors and unpacked tangents.
+  // Both layout changes need a matching vertex entry, independently of lighting.
+  return (
+    (splitStreams && input.tangentFrame32 === true) ||
+    usesWaveESplitVertexColors(input, splitStreams)
   );
 }
 
@@ -68,13 +84,10 @@ function canAliasSingleAlphaSlotToLegacyFiveSlot(input: KernelStandardMaterialIn
   if (input.occlusionTextureKey !== undefined) return false;
   const slot = input.extendedMaps?.alphaTexture;
   if (input.unlit === true && slot === undefined) return true;
-  return !needsForwardInDeferred(input) && isDefaultFiveSlotCompatibleBinding(slot);
+  return canUseStandardOpaquePbr(input) && isDefaultFiveSlotCompatibleBinding(slot);
 }
 
-function hasWaveETier1SamplingFlags(
-  input: KernelStandardMaterialInput,
-  splitStreams: boolean,
-): boolean {
+function hasWaveETier1SamplingFlags(input: KernelStandardMaterialInput): boolean {
   return (
     Boolean(input.triplanar) ||
     Boolean(input.parallax) ||
@@ -82,7 +95,6 @@ function hasWaveETier1SamplingFlags(
     input.directMultiscattering === 'lut' ||
     input.directMultiscatteringLut === true ||
     input.environmentBrdfApprox === false ||
-    needsSplitStreamVertexColorShader(input, splitStreams) ||
     (input.clippingPlanes?.length ?? 0) > 0 ||
     (input.iridescence ?? 0) > 0 ||
     (input.diffuseTransmission ?? 0) > 0
@@ -158,7 +170,8 @@ export function shouldSynthesizeWaveETier1(
   ) {
     return true;
   }
-  if (input.unlit !== true && hasWaveETier1SamplingFlags(input, splitStreams)) return true;
+  if (needsWaveEVertexShader(input, splitStreams)) return true;
+  if (input.unlit !== true && hasWaveETier1SamplingFlags(input)) return true;
   const extSlots = collectActiveWaveEExtendedSlots(input);
   if (extSlots.length === 0) return false;
   if (extSlots.length === 1) {
@@ -173,6 +186,7 @@ export function shouldSynthesizeWaveETier1(
 export function aliasLegacyFiveSlotMaterialInput(
   raw: KernelStandardMaterialInput,
 ): KernelStandardMaterialInput {
+  const aliasAlbedo = raw.baseColorTextureKey === undefined && raw.albedoTextureKey !== undefined;
   const bumpKey = raw.bumpTextureKey ?? raw.extendedMaps?.bumpTexture?.textureKey;
   const useBumpOnNormal = raw.normalTextureKey === undefined && bumpKey !== undefined;
   const alphaKey = raw.alphaTextureKey ?? raw.extendedMaps?.alphaTexture?.textureKey;
@@ -181,9 +195,10 @@ export function aliasLegacyFiveSlotMaterialInput(
     raw.occlusionTextureKey !== undefined &&
     raw.hasAlphaTexture === true &&
     raw.occlusionTextureKey !== alphaKey;
-  if (!useBumpOnNormal && !useAlphaOnOcc && !clearStaleAlphaFlag) return raw;
+  if (!aliasAlbedo && !useBumpOnNormal && !useAlphaOnOcc && !clearStaleAlphaFlag) return raw;
   return {
     ...raw,
+    ...(aliasAlbedo ? { baseColorTextureKey: raw.albedoTextureKey } : {}),
     ...(useBumpOnNormal
       ? { bumpTextureKey: bumpKey, normalTextureKey: bumpKey, hasBumpMap: true }
       : {}),
@@ -214,6 +229,21 @@ export function sanitizeWaveEExtendedMaps(
     rawExtMaps = rest;
   }
   return clampExtendedMapsForSplitSupport(rawExtMaps, splitStreams);
+}
+
+// Raster and visibility shading must derive the same texture and sampler
+// positions for a synthesized material. Fixed-layout consumers keep their ABI.
+export function waveEMaterialTextureInputs(
+  raw: KernelStandardMaterialInput,
+  splitStreams: boolean,
+) {
+  return {
+    explicitTextureMaskOnly: true,
+    textureMask: standardForwardTextureMask(raw),
+    extendedMapSlots: collectActiveWaveEExtendedSlots(raw),
+    extendedMaps: sanitizeWaveEExtendedMaps(raw, splitStreams),
+    standardReusesOcclusionFromMR: raw.standardReusesOcclusionFromMR,
+  } as const;
 }
 
 export function resolveWaveEFwdExtraOpts(
@@ -287,13 +317,15 @@ function materialCustomShaderKeysChanged(
 ): boolean {
   return (
     prev.customShaderKey !== next.customShaderKey ||
-    prev.preserveFragmentDiscard !== next.preserveFragmentDiscard ||
+    (prev.preserveFragmentDiscard === true) !== (next.preserveFragmentDiscard === true) ||
     prev.customShadowShaderKey !== next.customShadowShaderKey ||
     prev.shadowAlphaMode !== next.shadowAlphaMode ||
     prev.shadowCullMode !== next.shadowCullMode ||
     prev.customGBufferShaderKey !== next.customGBufferShaderKey ||
     prev.customDeferredGbufferShaderKey !== next.customDeferredGbufferShaderKey ||
-    prev.customCardCaptureShaderKey !== next.customCardCaptureShaderKey
+    prev.customCardCaptureShaderKey !== next.customCardCaptureShaderKey ||
+    prev.customRtHitEvalShaderKey !== next.customRtHitEvalShaderKey ||
+    prev.customRtWpoDeformShaderKey !== next.customRtWpoDeformShaderKey
   );
 }
 
@@ -320,12 +352,24 @@ function materialBlendOrAlphaPipelineChanged(
 function materialShaderOrAlphaChanged(
   prev: KernelStandardMaterialInput,
   next: KernelStandardMaterialInput,
+  specializeOpaquePbr: boolean,
 ): boolean {
   return (
     materialCustomShaderKeysChanged(prev, next) ||
     materialBlendOrAlphaPipelineChanged(prev, next) ||
     (prev.clippingPlanes?.length ?? 0) > 0 !== (next.clippingPlanes?.length ?? 0) > 0 ||
-    needsForwardInDeferred(prev) !== needsForwardInDeferred(next)
+    (prev.skinned === true) !== (next.skinned === true) ||
+    (prev.preserveFragmentDiscard === true) !== (next.preserveFragmentDiscard === true) ||
+    needsForwardInDeferred(prev) !== needsForwardInDeferred(next) ||
+    (prev.customShaderKey === undefined &&
+      ((prev.specularAa === false) !== (next.specularAa === false) ||
+        (prev.mobileBrdf === true) !== (next.mobileBrdf === true) ||
+        (prev.flatShading === true) !== (next.flatShading === true) ||
+        standardForwardTextureMask(prev) !== standardForwardTextureMask(next))) ||
+    (specializeOpaquePbr &&
+      prev.customShaderKey === undefined &&
+      (canUseStandardOpaquePbr(prev) !== canUseStandardOpaquePbr(next) ||
+        usesDefaultOpaqueInputs(prev) !== usesDefaultOpaqueInputs(next)))
   );
 }
 
@@ -366,9 +410,10 @@ export function materialRequiresRebuild(
   existing: CachedMaterialRecord,
   input: KernelStandardMaterialInput,
   params: Float32Array,
+  specializeOpaquePbr = true,
 ): boolean {
   return (
-    materialShaderOrAlphaChanged(existing.input, input) ||
+    materialShaderOrAlphaChanged(existing.input, input, specializeOpaquePbr) ||
     materialQueueOrFogChanged(existing.input, input) ||
     materialDepthOrRasterChanged(existing.input, input) ||
     existing.params.length !== params.length ||

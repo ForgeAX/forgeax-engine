@@ -2,7 +2,8 @@
 import { execSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { measureUv, model, sel } from '@forgeax/engine-modeling';
+import { measureUv } from '@forgeax/engine-modeling/recipes';
+import { model, sel } from '@forgeax/engine-modeling';
 import { SEAM_PLAN, UV_ATLAS, unwrapLow } from '../asset.ts';
 import { check } from '../kit.ts';
 const [outDir = '/tmp/c4-turret-asset/out', resArg = String(UV_ATLAS.resolution), padArg = String(UV_ATLAS.padding)] = process.argv.slice(2);

@@ -312,7 +312,7 @@
     }
     const requestedBackend =
       params.get('forgeax-render-backend') ||
-      configSnap?.effective?.settings?.rendering?.renderBackend ||
+      configSnap?.applied?.settings?.rendering?.renderBackend ||
       'auto';
     return {
       requestedBackend,
@@ -422,9 +422,13 @@
         mode: offscreenTransferred || workers.length > 0 ? 'split-worker' : 'main-thread',
       },
       quality: {
-        profileId: configSnap?.profileId ?? configSnap?.startup?.profileId ?? null,
-        selection: configSnap?.selection ?? null,
-        standardProfile: configSnap?.effective?.standardProfile ?? configSnap?.startup?.settings?.rendering?.profile ?? 'device-default',
+        profileId: configSnap?.applied?.profileId ?? null,
+        selection: configSnap?.applied?.selection ?? null,
+        standardProfile: configSnap?.applied?.preset ?? 'unknown',
+        effectiveGroups: configSnap?.applied?.effectiveGroups ?? null,
+        budgets: configSnap?.applied?.rendering?.profile?.quality ?? null,
+        appliedRevision: configSnap?.applied?.revision ?? null,
+        completedRevision: configSnap?.rendering?.completedRevision ?? null,
       },
       display: {
         innerWidth: window.innerWidth,

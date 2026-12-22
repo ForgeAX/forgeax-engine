@@ -19,11 +19,11 @@ fn waterRoughnessWithSlopeVariance(roughness: f32, slopeVariance: f32) -> f32 {
 fn waterInfoHeightDepth(worldXZ: vec2<f32>) -> vec3<f32> {
   if (waterInfoDescriptor.centerAndExtent.z <= 0.0) { return vec3<f32>(0.0); }
   let dims = max(vec2<i32>(waterInfoDescriptor.sliceAndSize.yz), vec2<i32>(1));
-  let uv = clamp((worldXZ - waterInfoDescriptor.centerAndExtent.xy) / max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(1e-6)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv = saturate((worldXZ - waterInfoDescriptor.centerAndExtent.xy) / max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(1e-6)) + vec2<f32>(0.5));
   let p = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
   let info = textureLoad(waterInfoTexture, p, 0);
-  let groundY = mix(waterInfoDescriptor.heightRange.z, waterInfoDescriptor.heightRange.y, clamp(info.w, 0.0, 1.0));
-  let waterY = mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, clamp(info.z, 0.0, 1.0));
+  let groundY = mix(waterInfoDescriptor.heightRange.z, waterInfoDescriptor.heightRange.y, saturate(info.w));
+  let waterY = mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, saturate(info.z));
   return vec3<f32>(waterY, max(waterY - groundY, 0.0), select(0.0, 1.0, info.z > 0.0 || info.w > 0.0));
 }
 fn waterBodyHeightDepth(_b: u32, worldXZ: vec2<f32>, _fb: vec3<f32>) -> vec3<f32> {
@@ -34,7 +34,7 @@ fn waterBodyHeightDepth(_b: u32, worldXZ: vec2<f32>, _fb: vec3<f32>) -> vec3<f32
 fn waterBodyVelocity(_b: u32, worldXZ: vec2<f32>, fallback: vec2<f32>) -> vec2<f32> {
   if (waterInfoDescriptor.centerAndExtent.z <= 0.0) { return fallback; }
   let dims = max(vec2<i32>(waterInfoDescriptor.sliceAndSize.yz), vec2<i32>(1));
-  let uv = clamp((worldXZ - waterInfoDescriptor.centerAndExtent.xy) / max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(1e-6)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv = saturate((worldXZ - waterInfoDescriptor.centerAndExtent.xy) / max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(1e-6)) + vec2<f32>(0.5));
   let p = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
   return textureLoad(waterInfoTexture, p, 0).xy * 20.48 - vec2<f32>(10.24);
 }

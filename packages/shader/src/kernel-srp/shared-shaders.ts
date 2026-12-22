@@ -1,4 +1,6 @@
+import { computeAtmosphereHeightFogContribution } from './atmosphere-height-fog.js';
 import type {
+  KernelStandardAtmosphereAerialInput,
   KernelStandardCameraInput,
   KernelStandardFogInput,
   KernelStandardLightInput,
@@ -39,6 +41,8 @@ export {
   KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_FLAG_IS_ORTHO,
   KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT,
+  KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
@@ -75,6 +79,7 @@ export {
   skinnedVertexLayout,
   standardVertexLayout,
   UNIFORM_PBR_FLAG_INLINE_SSR,
+  UNIFORM_PBR_FLAG_NO_LOCAL,
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
   UNIFORM_PBR_FLAGS_ALL,
@@ -99,6 +104,66 @@ export function fogModeToCode(mode: KernelStandardFogInput['mode'] | undefined):
   if (mode === 'exp') return 1;
   if (mode === 'exp2') return 2;
   return mode === 'linear' ? 3 : 0;
+}
+
+// Keep shared and compact UBO layouts on the same input domains. Texture
+// products, transformed normals and other per-pixel quantities stay in WGSL.
+export function materialIor(value: number | undefined): number {
+  return Math.max(1, value ?? 1.5);
+}
+
+/** The default dielectric is 4% at normal incidence. Preserve the f32 IOR contract. */
+export function dielectricReflectance(ior: number): number {
+  const ratio =
+    ior === 1.5 ? Math.fround(0.2) : Math.fround(Math.fround(ior - 1) / Math.fround(ior + 1));
+  return Math.fround(ratio * ratio);
+}
+
+export function unitWeight(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+export function environmentScale(value: number | undefined): number {
+  return Math.max(0, value ?? 1);
+}
+
+export function materialMipBias(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) ? Math.min(15.99, Math.max(-16, value)) : 0;
+}
+
+export function writeFogUniform(
+  out: Float32Array,
+  offset: number,
+  fog?: KernelStandardFogInput,
+  translation?: readonly [number, number, number],
+  aerial?: KernelStandardAtmosphereAerialInput,
+): void {
+  out[offset] = fog?.color[0] ?? 0;
+  out[offset + 1] = fog?.color[1] ?? 0;
+  out[offset + 2] = fog?.color[2] ?? 0;
+  // UE 5.9 HeightFogCommon.ush (`ComputeInscatteringColor` + directional ground solar):
+  // when physical Atmosphere affects height fog, add sky+solar inscattering across all active
+  // fog modes (`exp`, `exp2`, `linear`) to match `atmosphere-compose.wgsl` on opaque & sky pixels.
+  if (fog !== undefined && fog.mode !== 'none' && aerial !== undefined) {
+    const skyFog = computeAtmosphereHeightFogContribution(aerial);
+    out[offset] = (fog.color[0] ?? 0) + skyFog[0];
+    out[offset + 1] = (fog.color[1] ?? 0) + skyFog[1];
+    out[offset + 2] = (fog.color[2] ?? 0) + skyFog[2];
+  }
+  out[offset + 3] = fogModeToCode(fog?.mode);
+  const falloff = Math.max(0, fog?.heightFalloff ?? 0);
+  const shift =
+    translation !== undefined && fog?.mode === 'exp' && falloff !== 0
+      ? Math.exp(Math.max(-60, Math.min(60, falloff * translation[1])))
+      : 1;
+  out[offset + 4] = Math.max(0, fog?.density ?? 0.02) * shift;
+  out[offset + 5] = falloff;
+  const near = Math.fround(fog?.near ?? 10);
+  out[offset + 6] = near;
+  // A fixed epsilon rounds back to the same f32 at long view distances.
+  const step = Math.max(Math.fround(0.001), Math.abs(near) * 2 ** -23);
+  out[offset + 7] = Math.max(fog?.far ?? 100, near + step);
+  out[offset + 8] = unitWeight(fog?.maxOpacity ?? 1);
 }
 
 /** CPU writer for the shared prefix of both ViewUniform shader layouts. */
@@ -169,7 +234,7 @@ export class KernelViewUniform {
     f[119] = w;
   }
 
-  atlasGrid(cols: number, rows: number, invW: number, invH: number): void {
+  atlasGrid(cols: number, rows: number, invW: number, invH: number, typedCascades = 0): void {
     const f = this.f32;
     const cSafe = Math.max(1, cols);
     const rSafe = Math.max(1, rows);
@@ -177,6 +242,20 @@ export class KernelViewUniform {
     const hScale = 1 / rSafe;
     for (let c = 0; c < 4; c++) {
       const base = 84 + c * 4;
+      // A depth-array layer needs no atlas rectangle. Encode its three row lengths
+      // and negative depth span here. Read the admitted VP, including cached maps.
+      if (c < typedCascades) {
+        const m = 16 + c * 16;
+        for (let row = 0; row < 3; ++row) {
+          const i = m + row;
+          const x = f[i] ?? 0;
+          const y = f[i + 4] ?? 0;
+          const z = f[i + 8] ?? 0;
+          f[base + row] = Math.max(1e-6, Math.sqrt(x * x + y * y + z * z));
+        }
+        f[base + 3] = -1 / (f[base + 2] ?? 1);
+        continue;
+      }
       f[base] = (c % cSafe) * wScale;
       f[base + 1] = Math.floor(c / cSafe) * hScale;
       f[base + 2] = wScale;
@@ -199,14 +278,16 @@ export class KernelViewUniform {
     f[104] = sky[0];
     f[105] = sky[1];
     f[106] = sky[2];
-    f[107] = intensity;
+    f[107] = Math.max(0, intensity);
     f[108] = ground[0];
     f[109] = ground[1];
     f[110] = ground[2];
     f[111] = bias;
-    f[129] = direction[0];
-    f[130] = direction[1];
-    f[131] = direction[2];
+    const len = Math.hypot(direction[0], direction[1], direction[2]);
+    const valid = len > 1e-4 && Number.isFinite(len);
+    f[129] = valid ? direction[0] / len : 0;
+    f[130] = valid ? direction[1] / len : 1;
+    f[131] = valid ? direction[2] / len : 0;
   }
 
   lights(count: number, shadow: boolean, shadowIndex: number, cascadeCount: number): void {
@@ -216,17 +297,12 @@ export class KernelViewUniform {
     this.u32[115] = cascadeCount;
   }
 
-  fog(fog?: KernelStandardFogInput): void {
-    const f = this.f32;
-    f[120] = fog?.color[0] ?? 0;
-    f[121] = fog?.color[1] ?? 0;
-    f[122] = fog?.color[2] ?? 0;
-    f[123] = fogModeToCode(fog?.mode);
-    f[124] = fog?.density ?? 0.02;
-    f[125] = fog?.heightFalloff ?? 0;
-    f[126] = fog?.near ?? 10;
-    f[127] = fog?.far ?? 100;
-    f[128] = fog?.maxOpacity ?? 1;
+  fog(
+    fog?: KernelStandardFogInput,
+    translation?: readonly [number, number, number],
+    aerial?: KernelStandardAtmosphereAerialInput,
+  ): void {
+    writeFogUniform(this.f32, 120, fog, translation, aerial);
   }
 }
 
@@ -240,8 +316,10 @@ function packIridescence24Bit(input: KernelSurfaceMaterialInput): number {
   return (iorByte | (maxByte << 8) | (minByte << 16)) >>> 0;
 }
 
-function resolveDefaultSheen(input: KernelSurfaceMaterialInput): number {
-  if (input.sheen !== undefined) return input.sheen;
+export function resolveDefaultSheen(
+  input: Pick<KernelSurfaceMaterialInput, 'sheen' | 'sheenColor'>,
+): number {
+  if (input.sheen !== undefined) return unitWeight(input.sheen);
   const sc = input.sheenColor;
   return sc !== undefined && (sc[0] > 0 || sc[1] > 0 || sc[2] > 0) ? 1 : 0;
 }
@@ -253,7 +331,7 @@ function writeKernelPhysicalLobesUniform(
   out[24] = input.clearcoat ?? 0;
   out[25] = input.clearcoatRoughness ?? 0;
   out[26] = input.sheenRoughness ?? 1;
-  out[27] = input.ior ?? 1.5;
+  out[27] = materialIor(input.ior);
   const sc = input.sheenColor;
   out[28] = sc ? sc[0] : 0;
   out[29] = sc ? sc[1] : 0;
@@ -263,9 +341,9 @@ function writeKernelPhysicalLobesUniform(
 
 function writeKernelSpecularUniform(out: Float32Array, input: KernelSurfaceMaterialInput): void {
   const spc = input.specularColor;
-  out[36] = spc ? spc[0] : 1;
-  out[37] = spc ? spc[1] : 1;
-  out[38] = spc ? spc[2] : 1;
+  out[36] = Math.max(0, spc?.[0] ?? 1);
+  out[37] = Math.max(0, spc?.[1] ?? 1);
+  out[38] = Math.max(0, spc?.[2] ?? 1);
   out[39] = input.iridescence ?? (input.shadingModel === 'iridescence' ? 1 : 0);
 }
 
@@ -276,7 +354,7 @@ function writeKernelPhysicalUniform(out: Float32Array, input: KernelSurfaceMater
   if (out.length < 36) return;
   out[32] = input.anisotropy ?? input.anisotropyStrength ?? 0;
   out[33] = input.anisotropyRotation ?? 0;
-  out[34] = input.specularIntensity ?? 1;
+  out[34] = Math.max(0, input.specularIntensity ?? 1);
   out[35] = input.bumpScale ?? 0;
   if (out.length < 40) return;
   writeKernelSpecularUniform(out, input);
@@ -320,8 +398,9 @@ export function writeKernelMaterialUniform(
   out[8] = input.emissive?.[0] ?? 0;
   out[9] = input.emissive?.[1] ?? 0;
   out[10] = input.emissive?.[2] ?? 0;
-  out[11] = input.occlusionStrength ?? 1;
+  out[11] = unitWeight(input.occlusionStrength ?? 1);
   out[12] = input.normalScale ?? 1;
-  out[13] = out[14] = 0;
+  out[13] = input.normalScaleY ?? input.normalScale ?? 1;
+  out[14] = environmentScale(input.envMapIntensity);
   writeKernelPhysicalUniform(out, input);
 }

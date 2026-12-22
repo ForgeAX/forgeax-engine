@@ -36,7 +36,6 @@ __FX_TPL_1__
 @group(0) @binding(23) var t_rc_final_rad: texture_2d<f32>;
 @group(0) @binding(24) var t_rc_occ: texture_2d<f32>;
 @group(0) @binding(25) var s_lin: sampler;
-@group(0) @binding(26) var t_sky_env: texture_cube<f32>;
 
 __FX_TPL_2__
 
@@ -125,7 +124,7 @@ fn cs_main(
             let prev_jit = vec2<f32>(lumen_screen_tile_jitter((frame_u - 1u) & 7u));
             let prev_pf = (prev_uv * vec2<f32>(d_dims) - (prev_jit + vec2<f32>(0.5))) / 16.0;
             let pbase = clamp(vec2<i32>(floor(prev_pf)), vec2<i32>(0), max(vec2<i32>(grid_w - 2, grid_h - 2), vec2<i32>(0)));
-            let pfrac = clamp(prev_pf - vec2<f32>(pbase), vec2<f32>(0.0), vec2<f32>(1.0));
+            let pfrac = saturate(prev_pf - vec2<f32>(pbase));
             var pw_sum = 0.0;
             var s_i = 0;
             for (var py = 0; py <= 1; py = py + 1) {
@@ -317,10 +316,8 @@ fn cs_main(
     let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
     let rc_cutoff = wg_rc_cutoff.x;
     let origin = wp + wn * 0.012;
-    let hwrt_on = u_lumen.probe_grid.z > 0.5;
-    let ss_dist = select(min(max_dist, 24.0), min(rc_cutoff, 6.5), hwrt_on);
-    let ss_steps = select(32, 24, hwrt_on);
-    let ss = trace_screen_space_hzb(origin, rd, ss_dist, jit.x, ss_steps, u_lumen, t_depth, t_hzb);
+    let ss_dist = min(rc_cutoff, 6.5);
+    let ss = trace_screen_space_hzb(origin, rd, ss_dist, jit.x, 24, u_lumen, t_depth, t_hzb);
 
     var resolved = false;
     var rad = vec3<f32>(0.0);
@@ -351,7 +348,10 @@ fn cs_main(
 
         var hit_gi = vec3<f32>(0.0);
         var used_prev_gi = false;
-        if (u_lumen.refl_params.w > 0.5) {
+        let hit_in_local_dirty =
+          u_lumen.local_dirty_sphere.w > 0.0 &&
+          length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
+        if (u_lumen.refl_params.w > 0.5 && u_lumen.pre_exposure.w < 0.5 && !hit_in_local_dirty) {
           let prev_hclip = u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0);
           if (prev_hclip.w > 1e-4) {
             let prev_hndc = prev_hclip.xyz / prev_hclip.w;
@@ -382,7 +382,7 @@ fn cs_main(
     if (resolved) {
       let clamped = lumen_clamp_ray_intensity(rad, 10.0);
       sp_trace_rad[ray_slot] = vec4<f32>(clamped, select(hit_t, -hit_t, ray_moving));
-    } else if (hwrt_on) {
+    } else {
       let cleared = select(0.0, ss.cleared_dist, dot(rd, wn) > 0.02);
       let tmin = clamp(cleared - 0.12, 0.008, max(rc_cutoff - 0.05, 0.008));
       let local_idx = atomicAdd(&wg_hwrt_local_cnt, 1u);
@@ -390,18 +390,8 @@ fn cs_main(
       wg_pending_ray[local_idx] = SpHwrtRay(
         vec4<f32>(origin, tmin),
         vec4<f32>(rd, rc_cutoff),
-        vec4<u32>(probe_idx, flat, bitcast<u32>(wg_probe_speed), pack2x16unorm(clamp(jit, vec2<f32>(0.0), vec2<f32>(1.0)))),
+        vec4<u32>(probe_idx, flat, bitcast<u32>(wg_probe_speed), pack2x16unorm(saturate(jit))),
       );
-    } else {
-      // Screen-space-only mode (HWRT disabled): Sparse RC is inactive, so never inject
-      // unoccluded outdoor sky through roofs/walls on screen-space misses. Sample sky only
-      // when the unobstructed screen-space ray genuinely lands on visible open sky.
-      let sky = select(
-        vec3<f32>(0.0),
-        lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * pre_exp,
-        ss.hit_sky,
-      );
-      sp_trace_rad[ray_slot] = vec4<f32>(lumen_clamp_ray_intensity(sky, 10.0), max_dist);
     }
   }
   workgroupBarrier();

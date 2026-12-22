@@ -10,7 +10,7 @@ const template = `#define_import_path forgeax_material::standard
 #import forgeax_material::parameters::{material}
 @fragment
 fn fs_main() -> @location(0) vec4<f32> {
-  let input = SurfaceInput(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec4<f32>(1.0), vec3<f32>(0.0, 0.0, 1.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec4<f32>(1.0), true, vec4<f32>(0.0), vec4<f32>(0.0), mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0)), 0.0, 0.0);
+  let input = SurfaceInput(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), vec4<f32>(1.0), vec3<f32>(0.0, 0.0, 1.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec4<f32>(1.0), true, vec4<f32>(0.0), vec4<f32>(0.0), mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0)), 0.0, 0.0, 0.0, vec3<f32>(1.0), 0u, 0u);
   let surface = evaluate_surface(input);
   return vec4<f32>(surface.baseColor, surface.opacity);
 }`;
@@ -58,6 +58,7 @@ struct SurfaceInput {
   tangentWS: vec4<f32>, viewDirectionWS: vec3<f32>, uv0: vec2<f32>, uv1: vec2<f32>,
   uv2: vec2<f32>, uv3: vec2<f32>, uv4: vec2<f32>, uv5: vec2<f32>, uv6: vec2<f32>, uv7: vec2<f32>,
   vertexColor: vec4<f32>, frontFacing: bool, uvFootprint0: vec4<f32>, uvFootprint1: vec4<f32>, objectToWorld: mat3x3<f32>, frameTime: f32, materialTextureMipBias: f32,
+  instanceRandom: f32, instanceColor: vec3<f32>, instanceCustomDataCount: u32, instanceCustomDataOffset: u32,
 }
 struct SurfaceData {
   baseColor: vec3<f32>, normalWS: vec3<f32>, metallic: f32, roughness: f32,

@@ -195,8 +195,11 @@ function createMobileLabObserver({ enabled, touchScript, captureFrames, spi, pro
       platform: deviceFacts.platform,
       arch: spi.arch,
       hardwareConcurrency: spi.hardwareConcurrency,
+      deviceFacts,
       profileId: plan.profileId,
-      quality: plan.settings.quality ?? null,
+      quality: plan.preset,
+      effectiveGroups: plan.effectiveGroups,
+      qualityBudgets: plan.rendering.profile.quality,
       inputSource: touchScript ? 'host-bridge-injected' : 'os-touch',
       nowMs: Number((now - bootAtMs).toFixed(2)),
       firstSceneFrameMs,
@@ -552,10 +555,20 @@ function validatePlayerStartup(plan) {
 }
 ${releaseNativePlayerSource}${gameProjectionSource}${mobileLabHelperSource}
 try {
+  const kernel = value(createNativeRenderKernel({ window: ${windowOptions}, queueDisplaySubmission: deviceFacts.platform === 'android' }));
+  releases.push(() => kernel.dispose());
+  initialStats = value(kernel.getThreadStats());
+  const isTouchDevice = deviceFacts.platform === 'android' || deviceFacts.platform === 'ios';
+  if (isTouchDevice) {
+    const gpu = initialStats;
+    if (gpu?.adapterName) deviceFacts.gpuFamily = gpu.adapterName;
+    const backend = { Gl: 'gles', Vulkan: 'vulkan', Metal: 'metal' }[gpu?.backendName];
+    if (backend) deviceFacts.graphicsBackend = backend;
+    if (Number.isSafeInteger(spi.observedLogicalCores) && spi.observedLogicalCores > 0) deviceFacts.logicalCores = spi.observedLogicalCores;
+    if (Number.isFinite(spi.memoryGiB) && spi.memoryGiB > 0) deviceFacts.memoryGiB = spi.memoryGiB;
+  }
   const plan = value(validatePlayerStartup(value(await prepareEngineStartup(definition, { readDeviceFacts: () => deviceFacts, store }))));
   const configured = projectEngineStartup(plan);
-  const kernel = value(createNativeRenderKernel({ window: ${windowOptions} }));
-  releases.push(() => kernel.dispose());
   const windowFacts = () => {
     const facts = value(kernel.getWindowFacts());
     return {
@@ -570,7 +583,11 @@ try {
       ...(typeof facts.safeAreaLeft === 'number' ? { safeAreaLeft: facts.safeAreaLeft } : {}),
     };
   };
-  const pump = createNativeFramePump({ poll: () => value(kernel.pollWindowEvents()), requestRedraw: () => value(kernel.requestRedraw()), now: () => spi.nowMs(), fail });
+  const pump = createNativeFramePump({
+    poll: () => value(kernel.pollWindowEvents()),
+    ...(isTouchDevice ? {} : { requestRedraw: () => value(kernel.requestRedraw()) }),
+    now: () => spi.nowMs(), fail,
+  });
   const platform = createNativePlatform({ spi, initialDisplay: nativeWindowDisplay(windowFacts()), requestHostFrame: pump.requestHostFrame });
   releases.push(() => platform.dispose());
   const canFullscreen = windowFacts().fullscreen !== undefined;
@@ -578,7 +595,6 @@ try {
   releases.push(pump.start(router));
   const display = value(platform.display());
   const canvas = { width: display.drawingWidth, height: display.drawingHeight };
-  initialStats = value(kernel.getThreadStats());
   const useNativeUi = typeof WebAssembly === 'undefined' || !spi.assetExists('wasm/ui.wasm') || initialStats.adapterName !== 'mock';
   const ui = await createBlitzUi({ ...(useNativeUi ? { native: value(loadNativeUiDocumentBinding()), nativeCanvas: value(loadNativeCanvas2DBinding()) } : { wasm: wasm('ui') }), html: ${JSON.stringify(nativeStartupDocument(facts.name, undefined, versions))}, font: spi.readAsset('ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2'), fontFamily: 'Noto Sans SC Variable', width: display.drawingWidth, height: display.drawingHeight, pixelRatio: display.pixelRatio, resources: { baseUrl: nativePackageUrl, read: async (url, signal) => { const response = await fetcher(url, { signal }); if (!response.ok) throw new Error('Cannot read UI resource: ' + url); return new Uint8Array(await response.arrayBuffer()); } } });
   if (lifetime.signal.aborted) { ui.dispose(); throw lifetime.signal.reason; }
@@ -595,7 +611,6 @@ try {
   const host = { document: ui.document, events: ui.document, surface: () => canvas, now: () => platform.now().unwrap(), visible: () => platform.visible(), reducedMotion: false, reload: () => void close().catch(fail), environment: readNativeEnvironment };
   startup = ${hostStartupScript(true, 'host', undefined, undefined, undefined, versions)};
   releases.push(() => startup.destroy());
-  const isTouchDevice = deviceFacts.platform === 'android' || deviceFacts.platform === 'ios';
   input = createNativeInput(ui.input, locked => value(kernel.setPointerLock(locked)), { setImeArea: area => value(kernel.setImeArea(area)), touchCapable: isTouchDevice });
   startup.bindInput(enabled => input.setInputAllowed(enabled));
   releases.push(() => input.detach());
@@ -652,7 +667,9 @@ try {
             adapter: deviceInfo?.adapterInfo ?? (stats.adapterName ? { description: stats.adapterName } : null),
             surfaceFormat: stats.surfaceFormat ?? outputFormat,
             drawingBuffer: { width: curDisplay.drawingWidth, height: curDisplay.drawingHeight, pixelRatio: curDisplay.pixelRatio, safeArea: curDisplay.safeArea },
-            quality: plan.settings.quality ?? null,
+            quality: plan.preset,
+            effectiveGroups: plan.effectiveGroups,
+            qualityBudgets: plan.rendering.profile.quality,
             gameManifestSha256: null,
           });
         }

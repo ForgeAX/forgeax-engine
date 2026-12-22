@@ -72,7 +72,7 @@ describe('boolean locality guard', () => {
       for (const op of ops) {
         const o = operands(seed);
         const target = o.a();
-        const report = target[op](o.b());
+        const report = target.boolean(op, o.b());
         expect(report.error?.detail?.guard, o.describe()).toBeUndefined();
       }
     }
@@ -99,7 +99,7 @@ describe('boolean locality guard', () => {
     const tool = model();
     tool.box({ size: [0.5, 0.5, 2], center: [0.1, 0, 0] });
     const before = m.snapshot();
-    const report = m.difference(tool);
+    const report = m.boolean('difference', tool);
     expect(report.error?.code).toBe('model-internal');
     expect(report.error?.detail?.guard).toBe('locality');
     expect(m.snapshot()).toEqual(before);

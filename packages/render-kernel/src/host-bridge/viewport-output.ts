@@ -474,6 +474,7 @@ function resolveExtras(
 ) {
   const ex = targets.extras;
   const aoH = ex?.lumenHzb ?? ex?.deferredAoWritten ?? ex?.['ssgi-ao'];
+  const isReflActive = targets.extraMeta?.lumenReflectionsActive as (() => boolean) | undefined;
   let dummyF16: KernelGraphTextureHandle | undefined;
   const impDummy = (tag: string, format: GPUTextureFormat, id: TextureId) =>
     builder.importTexture(
@@ -481,6 +482,13 @@ function resolveExtras(
       { format, width: 1, height: 1 },
       () => id as never,
     );
+  const ensureDummyF16 = () => {
+    if (dummyF16 !== undefined) return ok(dummyF16);
+    const imp = impDummy('dummy-f16', 'rgba16float', owned.dummyF16);
+    if (!imp.ok) return imp;
+    dummyF16 = imp.value;
+    return ok(dummyF16);
+  };
   const f16: KernelGraphTextureHandle[] = [];
   for (const h of [
     ex?.lumenGiHistory,
@@ -497,12 +505,13 @@ function resolveExtras(
       f16.push(h);
       continue;
     }
-    if (dummyF16 === undefined) {
-      const imp = impDummy('dummy-f16', 'rgba16float', owned.dummyF16);
-      if (!imp.ok) return imp;
-      dummyF16 = imp.value;
-    }
-    f16.push(dummyF16);
+    const dRes = ensureDummyF16();
+    if (!dRes.ok) return dRes;
+    f16.push(dRes.value);
+  }
+  if (isReflActive !== undefined) {
+    const dRes = ensureDummyF16();
+    if (!dRes.ok) return dRes;
   }
   const rawVel = ex?.sceneVelocity;
   const velRes =
@@ -530,6 +539,8 @@ function resolveExtras(
   return ok({
     f16: f16_,
     visTex,
+    dummyF16,
+    isReflActive,
     aoCh: ex?.lumenHzb !== undefined ? 2 : 0,
     hasRealAo: aoH !== undefined,
     ...bufs.value,
@@ -1008,8 +1019,14 @@ export class KernelViewportOutputController {
             const sl = res.writeUniform(this.uboBytes);
             const b = res.beginBindingSet();
             b.bindUniformSlice(0, sl.offset, sl.length);
-            for (let i = 0; i < ex.visTex.length; i++)
-              res.bindTexture(b, i + 1, ex.visTex[i] as KernelGraphTextureRef);
+            const reflActive = ex.isReflActive === undefined || ex.isReflActive();
+            for (let i = 0; i < ex.visTex.length; i++) {
+              const texRef =
+                i === 6 && !reflActive && ex.dummyF16 !== undefined
+                  ? ex.dummyF16
+                  : (ex.visTex[i] as KernelGraphTextureRef);
+              res.bindTexture(b, i + 1, texRef);
+            }
             b.bindBuffer(14, ex.resolveAe(), 0);
             for (let i = 0; i < 3; i++)
               b.bindBuffer(15 + i, (ex.resolveRc[i] as () => BufferId)(), 0);

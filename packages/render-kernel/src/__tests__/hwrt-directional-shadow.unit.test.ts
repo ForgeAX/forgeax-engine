@@ -115,11 +115,18 @@ describe('HWRT directional light shadow (Track 2)', () => {
     expect(WGSL_HWRT_DIR_SHADOW_TRACE).toContain('hwsh_sample_solar_cone');
     expect(WGSL_HWRT_DIR_SHADOW_TRACE).toContain('hwsh_eval_alpha_candidate');
     expect(WGSL_HWRT_DIR_SHADOW_FILTER).toContain('penumbra_px');
-    expect(PIPELINE_WGSL_ASSETS['material/standard/no-spec']).toContain(
+    const forward = PIPELINE_WGSL_ASSETS['material/standard/forward-directional'];
+    expect(forward).toContain(
+      'is_primary && !is_transparent_mat && u_view.shadow_pcss_params.z > 0.5',
+    );
+    expect(forward).toMatch(
+      /shadow_pcss_params\.z > 0\.5\) \{[^}]*textureLoad\(t_scene_backdrop,[^}]*contact_applied = true;[^}]*\} else \{[^}]*eval_dir_shadow_unified/,
+    );
+    expect(PIPELINE_WGSL_ASSETS['lighting/deferred/directional-csm']).toContain(
       'u_view.shadow_pcss_params.z > 0.5',
     );
-    expect(PIPELINE_WGSL_ASSETS['lighting/deferred/point-shadow-binding']).toContain(
-      'u_view.shadow_pcss_params.z > 0.5',
+    expect(PIPELINE_WGSL_ASSETS['lighting/deferred/directional-vsm']).not.toContain(
+      'shadow_pcss_params.z',
     );
   });
 
@@ -178,6 +185,14 @@ describe('HWRT directional light shadow (Track 2)', () => {
     expect(on.topology.hasContactShadow).toBe(true);
     expect(on.topology.prepassMode).toBe('single-sample');
     expect(on.topoKey).not.toBe(off.topoKey);
+    const atlas = buildStandardTopologyKey(
+      makeFrameInput(),
+      makeKeyBase({ hwrtDirectionalShadow: true, forwardScreenRoute: 'route-b' }),
+      [],
+    );
+    expect(atlas.topology.hwrtDirectionalShadow).toBe(true);
+    expect(atlas.topology.forwardScreenRoute).toBe('route-b');
+    expect(atlas.topoKey).not.toBe(on.topoKey);
 
     const noShadow = buildStandardTopologyKey(
       makeFrameInput(),
@@ -258,5 +273,191 @@ describe('HWRT directional light shadow (Track 2)', () => {
       expect(names).toContain('standard-contact-mask');
       expect(names).not.toContain('standard-hwrt-dir-shadow-trace');
     }
+  });
+
+  it('projects forward VSM from scaled prepass depth before opaque without a directional atlas', () => {
+    const base = buildStandardTopologyKey(
+      makeFrameInput({
+        deferredPath: false,
+        forwardPrepass: 'auto',
+        renderScale: 0.5,
+        virtualShadowMap: true,
+      }),
+      makeKeyBase({ hasShadowLight: false, forwardPositionOnlyDepth: false }),
+      [],
+    );
+    const graph = compileKernelRenderPipeline(
+      createKernelStandardPipeline({ ...base.topology, virtualShadowMap: true }, []),
+      [],
+      { surfaceSize: { width: 512, height: 288 } },
+    )
+      .unwrap()
+      .inspect();
+    expect(base.topology.prepassMode).toBe('single-sample');
+    const names = graph.passes.map((pass) => pass.name);
+    const order = [
+      'standard-scene-surface-data',
+      'vsm-mark-pages',
+      'vsm-allocate-pages',
+      'vsm-cull-casters',
+      'vsm-raster',
+      'vsm-directional-projection',
+      'standard-forward-opaque',
+    ];
+    expect(names.filter((name) => order.includes(name))).toEqual(order);
+    expect(names.some((name) => name.startsWith('standard-shadow-csm'))).toBe(false);
+    expect(names).not.toContain('standard-contact-mask');
+    expect(graph.resources.find((r) => r.name === 'vsm-projected-shadow')).toMatchObject({
+      width: 256,
+      height: 144,
+    });
+  });
+
+  it('switches cleanly between HWRT-only and simultaneous VSM+HWRT when ray-query capability is satisfied (R1-02)', () => {
+    const vsmPlanStub = {
+      active: true,
+      debugMode: undefined,
+    } as unknown as Parameters<
+      typeof import('@forgeax/engine-shader/kernel-srp').resolveVirtualShadowMapTopologyOverlay
+    >[1];
+
+    // 1. Ray-query capable + HWRT-only (deferred)
+    const hwrtOnlyBase = buildStandardTopologyKey(
+      makeFrameInput({ deferredPath: true, hwrtDirectionalShadow: true }),
+      makeKeyBase({ hwrtDirectionalShadow: true, hasContactShadow: false }),
+      [],
+    );
+    expect(hwrtOnlyBase.topology.hwrtDirectionalShadow).toBe(true);
+    expect(hwrtOnlyBase.topology.hasContactShadow).toBe(true);
+
+    // 2. Ray-query capable + VSM + HWRT (contactShadows off) -> VSM wins, HWRT disabled, contact mask not forced
+    const vsmPlusHwrtNoContactBase = buildStandardTopologyKey(
+      makeFrameInput({
+        deferredPath: true,
+        hwrtDirectionalShadow: true,
+        virtualShadowMap: { enabled: true },
+      }),
+      makeKeyBase({ hwrtDirectionalShadow: true, hasContactShadow: false }),
+      [],
+    );
+    expect(vsmPlusHwrtNoContactBase.topology.hwrtDirectionalShadow).toBeUndefined();
+    expect(vsmPlusHwrtNoContactBase.topology.hasContactShadow).toBe(false);
+    expect(vsmPlusHwrtNoContactBase.topoKey).not.toBe(hwrtOnlyBase.topoKey);
+
+    // 3. Ray-query capable + VSM + HWRT (contactShadows on) -> VSM + standard-contact-mask, no HWRT passes
+    const vsmPlusHwrtContactBase = buildStandardTopologyKey(
+      makeFrameInput({
+        deferredPath: true,
+        hwrtDirectionalShadow: true,
+        virtualShadowMap: { enabled: true },
+      }),
+      makeKeyBase({ hwrtDirectionalShadow: true, hasContactShadow: true }),
+      [],
+    );
+    expect(vsmPlusHwrtContactBase.topology.hwrtDirectionalShadow).toBeUndefined();
+    expect(vsmPlusHwrtContactBase.topology.hasContactShadow).toBe(true);
+    expect(vsmPlusHwrtContactBase.topoKey).not.toBe(hwrtOnlyBase.topoKey);
+    expect(vsmPlusHwrtContactBase.topoKey).not.toBe(vsmPlusHwrtNoContactBase.topoKey);
+
+    // Compile all three graphs and verify exact pass isolation + round-trip back to HWRT-only
+    const gHwrt1 = compileKernelRenderPipeline(
+      createKernelStandardPipeline(hwrtOnlyBase.topology, []),
+      [],
+      { surfaceSize: { width: 512, height: 288 } },
+    );
+    const gVsmNoContact = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        { ...vsmPlusHwrtNoContactBase.topology, virtualShadowMap: true },
+        [],
+      ),
+      [],
+      { surfaceSize: { width: 512, height: 288 } },
+    );
+    const gVsmContact = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        { ...vsmPlusHwrtContactBase.topology, virtualShadowMap: true },
+        [],
+      ),
+      [],
+      { surfaceSize: { width: 512, height: 288 } },
+    );
+    const hwrtRoundTrip = buildStandardTopologyKey(
+      makeFrameInput({ deferredPath: true, hwrtDirectionalShadow: true }),
+      makeKeyBase({ hwrtDirectionalShadow: true, hasContactShadow: false }),
+      [],
+    );
+    expect(hwrtRoundTrip.topoKey).toBe(hwrtOnlyBase.topoKey);
+    expect(vsmPlanStub.active).toBe(true);
+
+    expect(gHwrt1.ok && gVsmNoContact.ok && gVsmContact.ok).toBe(true);
+    if (gHwrt1.ok && gVsmNoContact.ok && gVsmContact.ok) {
+      const pHwrt = gHwrt1.value.inspect().passes.map((x) => x.name);
+      const pVsmNoC = gVsmNoContact.value.inspect().passes.map((x) => x.name);
+      const pVsmC = gVsmContact.value.inspect().passes.map((x) => x.name);
+
+      expect(pHwrt).toContain('standard-hwrt-dir-shadow-trace');
+      expect(pHwrt).toContain('standard-hwrt-dir-shadow-filter');
+      expect(pHwrt.some((n) => n.startsWith('vsm-'))).toBe(false);
+
+      expect(pVsmNoC).toContain('vsm-directional-projection');
+      expect(pVsmNoC).not.toContain('standard-hwrt-dir-shadow-trace');
+      expect(pVsmNoC).not.toContain('standard-contact-mask');
+      expect(pVsmNoC.some((n) => n.startsWith('standard-shadow-csm-'))).toBe(false);
+
+      expect(pVsmC).toContain('vsm-directional-projection');
+      expect(pVsmC).toContain('standard-contact-mask');
+      expect(pVsmC).not.toContain('standard-hwrt-dir-shadow-trace');
+      expect(pVsmC.some((n) => n.startsWith('standard-shadow-csm-'))).toBe(false);
+    }
+
+    // View UBO shadow_pcss_params.z reflects active topology (1.0 for HWRT-only, 0.0 for VSM+HWRT)
+    const uboHwrt = new Float32Array(512);
+    const uboVsmHwrt = new Float32Array(512);
+    packStandardViewTailUniforms(
+      uboHwrt,
+      makeFrameInput({ deferredPath: true, hwrtDirectionalShadow: true }),
+      undefined,
+      0.01,
+      makeFrameInput().lights[0],
+      true,
+      false,
+      undefined,
+      undefined,
+      1,
+      1,
+      false,
+      0,
+      0,
+      false,
+      undefined,
+      { hwrtDirectionalShadowActive: hwrtOnlyBase.topology.hwrtDirectionalShadow === true },
+    );
+    packStandardViewTailUniforms(
+      uboVsmHwrt,
+      makeFrameInput({
+        deferredPath: true,
+        hwrtDirectionalShadow: true,
+        virtualShadowMap: { enabled: true },
+      }),
+      undefined,
+      0.01,
+      makeFrameInput().lights[0],
+      true,
+      false,
+      undefined,
+      undefined,
+      1,
+      1,
+      false,
+      0,
+      0,
+      false,
+      undefined,
+      {
+        hwrtDirectionalShadowActive: vsmPlusHwrtContactBase.topology.hwrtDirectionalShadow === true,
+      },
+    );
+    expect(uboHwrt[476 + 2]).toBe(1.0);
+    expect(uboVsmHwrt[476 + 2]).toBe(0.0);
   });
 });

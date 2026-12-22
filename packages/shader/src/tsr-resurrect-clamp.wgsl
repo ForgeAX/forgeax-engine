@@ -101,7 +101,7 @@ fn tsr_clamp(
   workgroupBarrier();
   if (lane == 0u) { rrcDoWork = atomicLoad(&rrcAnyNeed); }
   workgroupBarrier();
-  if (workgroupUniformLoad(&rrcDoWork) != 3u) { return; }
+  if ((params.resurrection.w & 8u) == 0u && workgroupUniformLoad(&rrcDoWork) != 3u) { return; }
 
   let tileOrigin = groupOrigin - vec2<i32>(2);
   let minL = max(vec2<i32>(0), -tileOrigin);

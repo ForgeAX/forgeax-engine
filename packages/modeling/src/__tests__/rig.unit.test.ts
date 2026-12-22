@@ -382,7 +382,7 @@ describe('rig: interference at a pose', () => {
     m.box({ size: [0.08, 0.02, 0.08], label: 'plate' });
     const drill = model();
     drill.cylinder({ radiusTop: 0.01, radiusBottom: 0.01, height: 0.04, radialSegments: 24 });
-    m.difference(drill);
+    m.boolean('difference', drill);
     m.cylinder({
       radiusTop: 0.01,
       radiusBottom: 0.01,

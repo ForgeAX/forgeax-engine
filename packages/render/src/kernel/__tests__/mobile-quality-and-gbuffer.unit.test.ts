@@ -9,13 +9,19 @@ import {
   type KernelStandardSceneRenderer,
   ok,
   type RenderKernelExecutionTarget,
+  renderProfileForQuality,
+  renderProfileForRequirements,
   resolveRenderQualityBudgets,
   type SamplerId,
   type ShaderProgramId,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
-import { buildStandardTopologyKey } from '@forgeax/engine-shader/kernel-srp';
+import {
+  buildStandardTopologyKey,
+  normalizeSceneScale,
+  resolveRenderScaledExtent,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
 import { Camera, DirectionalLight, perspective } from '../../index';
 import { KernelRenderHost } from '../kernel-render-host';
@@ -153,6 +159,40 @@ function createTestWorldWithSun() {
 }
 
 describe('KernelRenderHost quality budget propagation & active GBuffer gating', () => {
+  it.each([
+    'low',
+    'medium',
+    'high',
+  ] as const)('uses the same mobile fast aerial volume at %s, preserving author overrides', (tier) => {
+    const groups = {
+      resolution: tier,
+      shadows: tier,
+      ambientOcclusion: tier,
+      reflections: tier,
+      globalIllumination: tier,
+      volumetrics: tier,
+      textures: tier,
+      shading: tier,
+    };
+    const mobile = renderProfileForQuality(undefined, groups, undefined, undefined, true);
+    expect(mobile.atmosphere).toMatchObject({
+      aerialPerspectiveQuality: 'fast',
+      sampleCountMaxPerSlice: 1,
+    });
+    expect(mobile.quality?.fastAerialDepth).toBe(4);
+    const authored = renderProfileForRequirements({
+      atmosphere: { aerialPerspectiveQuality: 'rgb', sampleCountMaxPerSlice: 7 },
+    });
+    expect(
+      renderProfileForQuality(authored, groups, undefined, undefined, true).atmosphere,
+    ).toEqual(authored.atmosphere);
+    expect(renderProfileForQuality(undefined, groups).atmosphere).toBeUndefined();
+    const desktop = renderProfileForRequirements({ atmosphereLutModel: 'ue5-desktop' });
+    expect(renderProfileForQuality(desktop, groups, undefined, undefined, true).atmosphere).toEqual(
+      desktop.atmosphere,
+    );
+  });
+
   it('propagates low / medium / high quality budgets to renderScale, shadowMapSize, cascadeCount, and shadow refresh', () => {
     const { host, compositeCalls, defaultShadowSizes } = createMockHostEnvironment();
     const world = createTestWorldWithSun();
@@ -230,6 +270,28 @@ describe('KernelRenderHost quality budget propagation & active GBuffer gating', 
     expect(highCall?.lights?.[0]?.shadowMapSize).toBe(2048);
     expect(highCall?.lights?.[0]?.cascadeCount).toBe(4);
     expect(defaultShadowSizes).toContain(2048);
+
+    // 4. High quality honors an explicitly authored 4096 shadow map while keeping default at 2048
+    const world4k = new World();
+    world4k
+      .spawn(
+        { component: Transform, data: { pos: [0, 3, 6] } },
+        { component: Camera, data: perspective({ fov: Math.PI / 3, near: 0.1, far: 100 }) },
+      )
+      .unwrap();
+    world4k
+      .spawn(
+        { component: Transform, data: { pos: [0, 10, 0] } },
+        {
+          component: DirectionalLight,
+          data: { intensity: 3, castShadow: true, mapSize: 4096, cascadeCount: 4 },
+        },
+      )
+      .unwrap();
+    expect(host.renderWorld(world4k, { width: 720, height: 1358, renderPath: 'forward' }).ok).toBe(
+      true,
+    );
+    expect(compositeCalls.at(-1)?.lights?.[0]?.shadowMapSize).toBe(4096);
   });
 
   it('omits dead standard-gbuffer pass in Forward mode when registered GBuffer features are disabled, and restores it when active', () => {
@@ -326,5 +388,24 @@ describe('KernelRenderHost quality budget propagation & active GBuffer gating', 
       true,
     );
     expect(compositeCalls.at(-1)?.mrtGBuffer).toBe(true);
+  });
+});
+
+describe('fixed mobile scene extent', () => {
+  it.each([
+    [2253, 1080, 540],
+    [1080, 2253, 720],
+    [1440, 3200, 540],
+    [720, 1438, 540],
+    [480, 960, 720],
+  ])('keeps the requested short side of %i x %i at %i without upscaling', (w, h, cap) => {
+    const scale = normalizeSceneScale(Math.min(1, cap / Math.min(w, h)), true);
+    const size = resolveRenderScaledExtent(w, h, scale, true);
+    expect(Math.min(size.width, size.height)).toBe(Math.min(w, h, cap));
+    expect(Math.abs(size.width - w * scale)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(size.height - h * scale)).toBeLessThanOrEqual(0.5);
+  });
+  it('keeps the adaptive lattice independent of fixed pixel budgets', () => {
+    expect(resolveRenderScaledExtent(2253, 1080, 0.5)).toEqual({ width: 1120, height: 536 });
   });
 });

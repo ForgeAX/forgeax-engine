@@ -49,7 +49,7 @@ function drilledPlate(): Model {
       center: [-0.15 + i * 0.1, 0, 0.06],
     });
   }
-  m.difference(drills, { label: 'drill' });
+  m.boolean('difference', drills, { label: 'drill' });
   return m;
 }
 

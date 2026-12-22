@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
-  buildVisibilityDistanceField,
+  buildMeshDistanceField,
   copyMeshAttribute,
   createBoxGeometry,
   encodeMeshDistanceField,
-  MESH_VISIBILITY_DISTANCE_FIELD_CODEC,
+  MESH_GEOMETRIC_DISTANCE_FIELD_CODEC,
   meshAssetContribution,
   packMeshBin,
 } from '@forgeax/engine-geometry';
@@ -1776,9 +1776,9 @@ it('retains a prepared mesh distance field through native publication, JSON tran
   if (!(positions instanceof Float32Array) || !mesh.indices)
     throw new Error('expected indexed box');
   const field = (
-    await buildVisibilityDistanceField(positions, mesh.indices, {
-      voxelSize: 0.5,
-      triangleSidedness: new Uint8Array(mesh.indices.length / 3),
+    await buildMeshDistanceField(positions, mesh.indices, {
+      resolution: 8,
+      twoSided: false,
     })
   ).unwrap();
   const prepared: MeshAsset = {
@@ -1791,7 +1791,7 @@ it('retains a prepared mesh distance field through native publication, JSON tran
       algorithm: 'sha256',
       digest: `sha256:${createHash('sha256').update(encoded).digest('hex')}`,
     },
-    assetCodec: MESH_VISIBILITY_DISTANCE_FIELD_CODEC,
+    assetCodec: MESH_GEOMETRIC_DISTANCE_FIELD_CODEC,
   };
   const content = (await prepareRuntimePackContent(id, { box: prepared })).unwrap();
   const legacy = new AssetRegistry({ scopeId: 'test-runtime', shaderRegistry: {} as never });

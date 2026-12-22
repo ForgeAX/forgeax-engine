@@ -18,7 +18,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> SmaaVsOut {
 
 #ifdef SMAA_ENCODE_SRGB
 fn encode_srgb_ch(c: f32) -> f32 {
-  let v = clamp(c, 0.0, 1.0);
+  let v = saturate(c);
   return select(1.055 * pow(v, 1.0 / 2.4) - 0.055, v * 12.92, v <= 0.0031308);
 }
 
@@ -26,7 +26,7 @@ fn encode_srgb_ch(c: f32) -> f32 {
 fn fs_smaa_encode(in: SmaaVsOut) -> @location(0) vec4<f32> {
   let c = smaaBlend(smaa_source, blendTexture, vec2<i32>(in.position.xy));
   let srgb = vec3<f32>(encode_srgb_ch(c.r), encode_srgb_ch(c.g), encode_srgb_ch(c.b));
-  return vec4<f32>(srgb, clamp(c.a, 0.0, 1.0));
+  return vec4<f32>(srgb, saturate(c.a));
 }
 #else
 @fragment

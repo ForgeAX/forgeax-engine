@@ -1,8 +1,6 @@
 __FX_TPL_0__
 
-fn lightingChannelsMatch(light_mask: u32, receiver_mask: u32) -> bool {
-  return (light_mask & receiver_mask) != 0u;
-}
+__FX_CHANNELS_MATCH__
 
 const SHADOW_VOGEL_OFFSETS = array<vec2<f32>, 5>(
   vec2<f32>(0.3162277660, 0.0000000000),
@@ -63,7 +61,7 @@ fn decode_light_shadow_params(extra: vec4<f32>) -> vec3<f32> {
     let nbias = f32(packed >> 9u) * 0.0001;
     return vec3<f32>(sh_int, extra.w, nbias);
   }
-  return vec3<f32>(clamp(extra.z, 0.0, 1.0), u_view.ground_color_bias.w, u_view.clip_meta.y);
+  return vec3<f32>(saturate(extra.z), u_view.ground_color_bias.w, u_view.clip_meta.y);
 }
 
 fn sample_cascade_pcf(
@@ -93,7 +91,7 @@ fn sample_cascade_pcf(
   let atlas_uv = clamp(rect.xy + tile_uv * rect.zw, min_uv, max_uv);
   let cmp_depth = shadow_ndc.z + depth_bias;
   if (!is_directional) {
-    let base_d = clamp(cmp_depth, 0.0, 1.0);
+    let base_d = saturate(cmp_depth);
     let c_off_x = vec2<f32>(texel.x, 0.0);
     let c_off_y = vec2<f32>(0.0, texel.y);
     var s_sum = __FX_TPL_3__(t_shadow, s_shadow, atlas_uv, base_d);
@@ -132,7 +130,7 @@ fn sample_cascade_pcf(
     abs_nz_sh > 1e-4 && effective_normal_bias > 0.0,
   );
   let bias_overlap = select(0.0, min(caster_bias, normal_sep), use_plane_grad);
-  let base_depth = clamp(cmp_depth - bias_overlap, 0.0, 1.0);
+  let base_depth = saturate(cmp_depth - bias_overlap);
   let tile_min_uv = (tile_lo_px + vec2<f32>(0.5)) / atlas_dims;
   let tile_max_uv = (tile_hi_px + vec2<f32>(0.5)) / atlas_dims;
 __FX_TPL_8__
@@ -211,7 +209,7 @@ fn sample_spot_shadow_pcf(
   let normal_sep = select(0.0, normal_bias * nz_scale, normal_bias > 0.0);
   let cmp_depth = shadow_ndc.z + depth_bias;
   let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);
-  let base_depth = clamp(cmp_depth + receiver_slope_bias, 0.0, 1.0);
+  let base_depth = saturate(cmp_depth + receiver_slope_bias);
   let c_off_x = vec2<f32>(texel.x, 0.0);
   let c_off_y = vec2<f32>(0.0, texel.y);
   let u0 = atlas_uv;
@@ -220,10 +218,10 @@ fn sample_spot_shadow_pcf(
   let u3 = clamp(atlas_uv + c_off_y, min_uv, max_uv);
   let u4 = clamp(atlas_uv - c_off_y, min_uv, max_uv);
   var sum = __FX_TPL_9__(t_shadow, s_shadow, u0, base_depth);
-  sum = sum + __FX_TPL_10__(t_shadow, s_shadow, u1, clamp(base_depth + max(0.0, dot(grad, (u1 - atlas_uv) * inv_rect)), 0.0, 1.0));
-  sum = sum + __FX_TPL_11__(t_shadow, s_shadow, u2, clamp(base_depth + max(0.0, dot(grad, (u2 - atlas_uv) * inv_rect)), 0.0, 1.0));
-  sum = sum + __FX_TPL_12__(t_shadow, s_shadow, u3, clamp(base_depth + max(0.0, dot(grad, (u3 - atlas_uv) * inv_rect)), 0.0, 1.0));
-  sum = sum + __FX_TPL_13__(t_shadow, s_shadow, u4, clamp(base_depth + max(0.0, dot(grad, (u4 - atlas_uv) * inv_rect)), 0.0, 1.0));
+  sum = sum + __FX_TPL_10__(t_shadow, s_shadow, u1, saturate(base_depth + max(0.0, dot(grad, (u1 - atlas_uv) * inv_rect))));
+  sum = sum + __FX_TPL_11__(t_shadow, s_shadow, u2, saturate(base_depth + max(0.0, dot(grad, (u2 - atlas_uv) * inv_rect))));
+  sum = sum + __FX_TPL_12__(t_shadow, s_shadow, u3, saturate(base_depth + max(0.0, dot(grad, (u3 - atlas_uv) * inv_rect))));
+  sum = sum + __FX_TPL_13__(t_shadow, s_shadow, u4, saturate(base_depth + max(0.0, dot(grad, (u4 - atlas_uv) * inv_rect))));
   return vec2<f32>(sum * 0.2, select(0.0, 1.0, in_bounds));
 }
 
@@ -286,7 +284,7 @@ fn sample_point_shadow_pcf(
     }
   }
   let in_range = z_eye > near_z && z_eye < far_z;
-  let tile_uv = clamp(vec2<f32>(ndc_xy.x * 0.5 + 0.5, 0.5 - ndc_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let tile_uv = saturate(vec2<f32>(ndc_xy.x * 0.5 + 0.5, 0.5 - ndc_xy.y * 0.5));
   let slot = base_slot + face;
   let cols_u = max(u32(u_view.shadow_atlas_meta.z + 0.5), 1u);
   let cols = f32(cols_u);
@@ -301,7 +299,7 @@ fn sample_point_shadow_pcf(
   let atlas_uv = clamp(rect_xy + tile_uv * rect_zw, min_uv, max_uv);
   let safe_z = max(z_eye, near_z);
   let ndc_z = (near_z * (far_z - safe_z)) / max(safe_z * (far_z - near_z), 1e-5);
-  let cmp_depth = select(clamp(ndc_z + depth_bias, 0.0, 1.0), clamp(ndc_z + 0.0005, 0.0, 1.0), ecs_bias_mode);
+  let cmp_depth = select(saturate(ndc_z + depth_bias), saturate(ndc_z + 0.0005), ecs_bias_mode);
   var sum = __FX_TPL_14__(t_shadow, s_shadow, atlas_uv, cmp_depth);
   sum = sum + __FX_TPL_15__(t_shadow, s_shadow, clamp(atlas_uv + vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
   sum = sum + __FX_TPL_16__(t_shadow, s_shadow, clamp(atlas_uv - vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
@@ -346,7 +344,7 @@ fn eval_dir_shadow_unified(
         chosen = 2u;
       }
     }
-    let blend_frac = clamp(u_view.cascade_splits.w, 0.0, 0.5);
+    let blend_frac = u_view.cascade_splits.w;
     var prev_dist = 0.0;
     split_dist = u_view.cascade_splits.x;
     if (chosen == 1u) {

@@ -51,6 +51,7 @@ import lightingAttenuationSource from './lighting-attenuation.wgsl?raw';
 import iesProfile from './lighting-ies-profile.wgsl?raw';
 import lightFunctionProjection from './lighting-light-function.wgsl?raw';
 import spotModifiers from './lighting-spot-modifiers.wgsl?raw';
+import localExposureSource from './local-exposure.wgsl?raw';
 import physicalAnisotropySource from './material/physical/anisotropy.wgsl?raw';
 import physicalClearcoatSource from './material/physical/clearcoat.wgsl?raw';
 import physicalIridescenceSource from './material/physical/iridescence.wgsl?raw';
@@ -108,6 +109,7 @@ export const SURFACE_GEOMETRY_NORMAL_WGSL = (() => {
 })();
 export const POST_SCENE_COLOR_HALF_WGSL = halfSceneColor;
 export const AUTO_EXPOSURE_COMMON_WGSL = exposure;
+export const LOCAL_EXPOSURE_WGSL = localExposureSource;
 export const AUTO_EXPOSURE_METER_WGSL = `${exposure}\n${exposureCompute}`;
 export const AUTO_EXPOSURE_FRAGMENT_WGSL = `${exposure}\n${exposureFragment}`;
 export const DEPTH_OF_FIELD_TILES_WGSL = [tileHelpers.replace(/^#.*$/gm, ''), tileCompute].join(
@@ -191,13 +193,11 @@ if (envMultiScatterMatch === null) {
   throw new Error('ibl-sampling.wgsl missing environmentMultiScattering');
 }
 export const ENVIRONMENT_MULTI_SCATTERING_WGSL = envMultiScatterMatch[0];
-const approximateDirectDfgMatch = brdfSource.match(
-  /fn approximateDirectDfg\([^{}]*\)\s*->\s*vec2<f32>\s*\{[^{}]*\}/,
+export const APPROXIMATE_DIRECT_DFG_WGSL = shaderSection(
+  brdfSource,
+  'struct DirectDfgTerms {',
+  'fn sampleDirectDfg(',
 );
-if (approximateDirectDfgMatch === null) {
-  throw new Error('brdf.wgsl missing approximateDirectDfg');
-}
-export const APPROXIMATE_DIRECT_DFG_WGSL = approximateDirectDfgMatch[0];
 const gtaoSliceMatch = hdrpSsaoSource.match(
   /fn gtaoSliceIntegral\([^{}]*\)\s*->\s*f32\s*\{[^{}]*\}/,
 );
@@ -350,13 +350,11 @@ fn barrel_distortion_display_to_scene_uv(
   );
   let t = dot(p, p) / max(params.radiusSquared, 1e-6);
   let scale = (1.0 - params.strength) / (1.0 - params.strength * t);
-  return clamp(
+  return saturate(
     vec2<f32>(
       params.centerX + (inputUv.x - params.centerX) * scale,
       params.centerY + (inputUv.y - params.centerY) * scale,
     ),
-    vec2<f32>(0.0),
-    vec2<f32>(1.0),
   );
 }
 `;
@@ -494,7 +492,7 @@ export function stripShaderDirectives(source: string, defines: ReadonlySet<strin
   return out.join('\n');
 }
 
-function preprocessWgslDefines(source: string, defines: ReadonlySet<string>): string {
+export function preprocessWgslDefines(source: string, defines: ReadonlySet<string>): string {
   return stripShaderDirectives(source, defines);
 }
 
@@ -554,6 +552,18 @@ export const VOLUME_INJECT_KERNEL_WGSL = [
   preprocessWgslDefines(volumeInjectSource, new Set(['VOLUME_KERNEL_PIPELINE'])),
 ].join('\n');
 
+export function volumeVirtualShadowInjectWgsl(virtualSampling: string): string {
+  return [
+    VOLUME_DIRECT_LIGHT_SLOT_WGSL,
+    VOLUME_LIGHTING_ATTENUATION_WGSL,
+    virtualSampling,
+    preprocessWgslDefines(
+      volumeInjectSource,
+      new Set(['VOLUME_KERNEL_PIPELINE', 'VOLUME_VIRTUAL_SHADOW']),
+    ),
+  ].join('\n');
+}
+
 function buildVolumeIntegrateKernelWgsl(msaaDepth: boolean): string {
   const defines = new Set(['VOLUME_KERNEL_PIPELINE']);
   if (msaaDepth) defines.add('VOLUME_MSAA_DEPTH');
@@ -573,8 +583,13 @@ export const VOLUME_INTEGRATE_KERNEL_WGSL = buildVolumeIntegrateKernelWgsl(false
 export const VOLUME_INTEGRATE_KERNEL_MSAA_WGSL = buildVolumeIntegrateKernelWgsl(true);
 export const VOLUME_TEMPORAL_KERNEL_WGSL = withoutImportPath(volumeTemporalSource);
 
-function buildVolumeCompositeKernelWgsl(neighbors: 2 | 4 | 8, msaaDepth: boolean): string {
+function buildVolumeCompositeKernelWgsl(
+  neighbors: 2 | 4 | 8,
+  msaaDepth: boolean,
+  occlusion = false,
+): string {
   const defines = new Set([`VOLUME_COMPOSITE_NEIGHBORS_${neighbors}`]);
+  if (occlusion) defines.add('LIGHT_SHAFT_OCCLUSION');
   if (msaaDepth) defines.add('VOLUME_MSAA_DEPTH');
   return preprocessWgslDefines(volumeCompositeSource, defines);
 }
@@ -585,6 +600,36 @@ export const VOLUME_COMPOSITE_KERNEL_8_WGSL = buildVolumeCompositeKernelWgsl(8, 
 export const VOLUME_COMPOSITE_KERNEL_2_MSAA_WGSL = buildVolumeCompositeKernelWgsl(2, true);
 export const VOLUME_COMPOSITE_KERNEL_4_MSAA_WGSL = buildVolumeCompositeKernelWgsl(4, true);
 export const VOLUME_COMPOSITE_KERNEL_8_MSAA_WGSL = buildVolumeCompositeKernelWgsl(8, true);
+export const VOLUME_COMPOSITE_KERNEL_2_OCCLUSION_WGSL = buildVolumeCompositeKernelWgsl(
+  2,
+  false,
+  true,
+);
+export const VOLUME_COMPOSITE_KERNEL_2_MSAA_OCCLUSION_WGSL = buildVolumeCompositeKernelWgsl(
+  2,
+  true,
+  true,
+);
+export const VOLUME_COMPOSITE_KERNEL_4_OCCLUSION_WGSL = buildVolumeCompositeKernelWgsl(
+  4,
+  false,
+  true,
+);
+export const VOLUME_COMPOSITE_KERNEL_4_MSAA_OCCLUSION_WGSL = buildVolumeCompositeKernelWgsl(
+  4,
+  true,
+  true,
+);
+export const VOLUME_COMPOSITE_KERNEL_8_OCCLUSION_WGSL = buildVolumeCompositeKernelWgsl(
+  8,
+  false,
+  true,
+);
+export const VOLUME_COMPOSITE_KERNEL_8_MSAA_OCCLUSION_WGSL = buildVolumeCompositeKernelWgsl(
+  8,
+  true,
+  true,
+);
 
 /** Single-authority CubeUV PMREM array sampling helpers from `ibl-pmrem.wgsl`. */
 export const PMREM_ARRAY_SAMPLING_WGSL = withoutImportPath(iblPmremSource);
@@ -639,23 +684,54 @@ export const OIT_ACCUM_KERNEL_WGSL = [OIT_COMMON_WGSL, oitKernelSource].join('\n
 /** Authoritative RenderKernel WBOIT in-place composite WGSL (`vs_oit_composite`, `fs_oit_composite`). */
 export const OIT_COMPOSITE_KERNEL_WGSL = [OIT_COMMON_WGSL, oitCompositeSource].join('\n');
 
-/** Authoritative 4-pass screen-space directional-light Light Shafts WGSL (`light-shafts.wgsl`). */
-export const LIGHT_SHAFTS_MASK_WGSL = preprocessWgslDefines(
-  lightShaftsSource,
-  new Set(['LIGHT_SHAFTS_STAGE_MASK']),
+type LightShaftStage =
+  | 'OCCLUSION_DOWNSAMPLE'
+  | 'BLOOM_DOWNSAMPLE'
+  | 'BLUR_OCCLUSION'
+  | 'BLUR_OCCLUSION_FINISH'
+  | 'BLUR_BLOOM'
+  | 'OCCLUSION_FINISH'
+  | 'BLOOM_APPLY';
+
+function buildLightShafts(stage: LightShaftStage, msaa = false, fixed12 = false): string {
+  const defines = new Set([`LIGHT_SHAFTS_STAGE_${stage}`]);
+  if (stage.endsWith('_DOWNSAMPLE')) defines.add('LIGHT_SHAFTS_DOWNSAMPLE');
+  if (stage.startsWith('BLOOM_')) defines.add('LIGHT_SHAFTS_EXPOSURE');
+  if (stage.startsWith('BLUR_')) defines.add('LIGHT_SHAFTS_BLUR');
+  if (stage === 'OCCLUSION_FINISH' || stage === 'BLUR_OCCLUSION_FINISH') {
+    defines.add('LIGHT_SHAFTS_FINISH');
+  }
+  if (stage === 'BLUR_OCCLUSION' || stage === 'BLUR_OCCLUSION_FINISH') {
+    defines.add('LIGHT_SHAFTS_BLUR_SCALAR');
+  }
+  if (msaa) defines.add('LIGHT_SHAFTS_MSAA_DEPTH');
+  if (fixed12) defines.add('LIGHT_SHAFTS_FIXED_12_SAMPLES');
+  return preprocessWgslDefines(lightShaftsSource, defines);
+}
+
+export const LIGHT_SHAFTS_OCCLUSION_DOWNSAMPLE_WGSL = buildLightShafts('OCCLUSION_DOWNSAMPLE');
+export const LIGHT_SHAFTS_OCCLUSION_DOWNSAMPLE_MSAA_WGSL = buildLightShafts(
+  'OCCLUSION_DOWNSAMPLE',
+  true,
 );
-export const LIGHT_SHAFTS_MASK_MSAA_WGSL = preprocessWgslDefines(
-  lightShaftsSource,
-  new Set(['LIGHT_SHAFTS_STAGE_MASK', 'LIGHT_SHAFTS_MSAA_DEPTH']),
+export const LIGHT_SHAFTS_BLOOM_DOWNSAMPLE_WGSL = buildLightShafts('BLOOM_DOWNSAMPLE');
+export const LIGHT_SHAFTS_BLOOM_DOWNSAMPLE_MSAA_WGSL = buildLightShafts('BLOOM_DOWNSAMPLE', true);
+export const LIGHT_SHAFTS_BLUR_OCCLUSION_WGSL = buildLightShafts('BLUR_OCCLUSION');
+export const LIGHT_SHAFTS_BLUR_OCCLUSION_FIXED_12_WGSL = buildLightShafts(
+  'BLUR_OCCLUSION',
+  false,
+  true,
 );
-export const LIGHT_SHAFTS_BLUR_WGSL = preprocessWgslDefines(
-  lightShaftsSource,
-  new Set(['LIGHT_SHAFTS_STAGE_BLUR']),
+export const LIGHT_SHAFTS_BLUR_OCCLUSION_FINISH_WGSL = buildLightShafts('BLUR_OCCLUSION_FINISH');
+export const LIGHT_SHAFTS_BLUR_OCCLUSION_FINISH_FIXED_12_WGSL = buildLightShafts(
+  'BLUR_OCCLUSION_FINISH',
+  false,
+  true,
 );
-export const LIGHT_SHAFTS_COMPOSITE_WGSL = preprocessWgslDefines(
-  lightShaftsSource,
-  new Set(['LIGHT_SHAFTS_STAGE_COMPOSITE']),
-);
+export const LIGHT_SHAFTS_BLUR_BLOOM_WGSL = buildLightShafts('BLUR_BLOOM');
+export const LIGHT_SHAFTS_BLUR_BLOOM_FIXED_12_WGSL = buildLightShafts('BLUR_BLOOM', false, true);
+export const LIGHT_SHAFTS_OCCLUSION_FINISH_WGSL = buildLightShafts('OCCLUSION_FINISH');
+export const LIGHT_SHAFTS_BLOOM_APPLY_WGSL = buildLightShafts('BLOOM_APPLY');
 
 /** Authoritative GPU compute morph-target vertex deformation kernel (`morphPositions`). */
 export const MORPH_GEOMETRY_COMPUTE_WGSL = morphGeometryComputeSource;
@@ -910,6 +986,8 @@ export interface SurfaceV1PreambleSwitches {
   readonly hair?: boolean | undefined;
   readonly thinTranslucent?: boolean | undefined;
   readonly subsurface?: boolean | undefined;
+  readonly instancePayload?: boolean | undefined;
+  readonly fragmentDerivatives?: boolean | undefined;
 }
 
 /** Single-authority 32-bit packed tangent frame decoder (`TangentFrame32`, `decodeTangentFrame32`). */
@@ -1016,7 +1094,7 @@ const BRDF_DIRECT_LOBES_WGSL = shaderSection(
 const BRDF_FRESNEL_SCHLICK_WGSL = shaderSection(
   brdfSource,
   'fn specularF90(',
-  'fn approximateDirectDfg(',
+  'struct DirectDfgTerms {',
 );
 
 /** Single-authority UE Marschner R/TT/TRT hair fiber scattering from `brdf.wgsl`. */
@@ -1073,6 +1151,8 @@ export function buildSurfaceV1PreambleWgsl(switches: SurfaceV1PreambleSwitches =
   if (switches.hair) defines.add('HAIR_SHADING_MODEL');
   if (switches.thinTranslucent) defines.add('THIN_TRANSLUCENT');
   if (switches.subsurface) defines.add('SUBSURFACE_SHADING_MODEL');
+  if (switches.instancePayload) defines.add('KERNEL_INSTANCE_PAYLOAD_AVAILABLE');
+  if (switches.fragmentDerivatives) defines.add('KERNEL_FRAGMENT_DERIVATIVES_AVAILABLE');
   return preprocessWgslDefines(withoutImportPath(surfaceV1Source), defines);
 }
 

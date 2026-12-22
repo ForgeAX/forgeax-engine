@@ -28,6 +28,6 @@ fn volumeValue(position: vec3<u32>, extent: vec3<u32>) -> f32 {
              + volumeNoiseLayer(uv, 32u, 16344u) * 0.5
              + volumeNoiseLayer(uv, 64u, 17357u) * 0.25) / 1.75;
   // Apply the previous 128-cubed field's moments after its first UNORM8 quantization.
-  let encoded = floor(clamp(field, 0.0, 1.0) * 255.0 + 0.5);
+  let encoded = floor(saturate(field) * 255.0 + 0.5);
   return (226.41 + (encoded - 126.89311075210571) * (11.63 / 33.00256372655223)) / 255.0;
 }

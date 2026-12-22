@@ -159,7 +159,7 @@ fn cs_main(
   let state_slot = page.temporal.x;
   var hist_count = 1u;
   if (state_slot < arrayLength(&s_page_state)) {
-    hist_count = max(s_page_state[state_slot].z, 1u);
+    hist_count = max(s_page_state[state_slot].z & 0xffffu, 1u);
   }
   let alpha = 1.0 / min(f32(hist_count), 5.0);
 

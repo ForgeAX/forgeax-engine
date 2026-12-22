@@ -1,9 +1,9 @@
-      if (i == shadow_idx && light.flags_meta.y != 0u) {
+      if (i == shadow_idx && (light.flags_meta.y & 1u) != 0u) {
         let dir_sh_int = decode_light_shadow_params(light.extra).x;
         atten = mix(1.0, dir_shadow, dir_sh_int);
       } else if (
         in.obj_meta.x != 0u &&
-        light.flags_meta.y != 0u &&
+        (light.flags_meta.y & 1u) != 0u &&
         light.flags_meta.z > 0u &&
         u_view.light_meta.y != 0u
       ) {

@@ -23,9 +23,8 @@ import {
   RENDER_STATE_DEPTH_EQUAL,
   RENDER_STATE_DEPTH_GREATER_EQUAL,
   RENDER_STATE_DEPTH_WRITE,
-  RENDER_STATE_HAS_STENCIL_REF,
+  RENDER_STATE_PLANNER_METADATA_MASK,
   RENDER_STATE_SEEDED_EQUAL,
-  RENDER_STATE_STENCIL_REF_MASK,
 } from './kernel-primitives.js';
 import { OBJ_FLAG_FRUSTUM_CULLED, OBJ_FLAG_VISIBLE } from './scene-delta.js';
 import { extractFrustumPlanes } from './shadow-cache.js';
@@ -39,8 +38,6 @@ const INDIRECT_STRIDE_BYTES = INDIRECT_STRIDE_WORDS * 4;
 const INITIAL_INDIRECT_CAPACITY = 1024;
 
 const INDIRECT_DEPTH_COMPARE_MASK = (0x3 << 1) | RENDER_STATE_DEPTH_COMPARE_HI;
-const INDIRECT_PLANNER_METADATA_MASK =
-  RENDER_STATE_SEEDED_EQUAL | RENDER_STATE_HAS_STENCIL_REF | RENDER_STATE_STENCIL_REF_MASK;
 
 function resolveIndirectRenderStateBits(renderStateBits: number, seededDepth: boolean): number {
   let bits = renderStateBits;
@@ -53,7 +50,7 @@ function resolveIndirectRenderStateBits(renderStateBits: number, seededDepth: bo
           RENDER_STATE_DEPTH_EQUAL;
       } else {
         const wasLegacyWriteOnly =
-          (bits & ~INDIRECT_PLANNER_METADATA_MASK) === RENDER_STATE_DEPTH_WRITE;
+          (bits & ~RENDER_STATE_PLANNER_METADATA_MASK) === RENDER_STATE_DEPTH_WRITE;
         bits &= ~RENDER_STATE_DEPTH_WRITE;
         if (wasLegacyWriteOnly) {
           bits |= RENDER_STATE_DEPTH_GREATER_EQUAL;
@@ -61,7 +58,7 @@ function resolveIndirectRenderStateBits(renderStateBits: number, seededDepth: bo
       }
     }
   }
-  return (bits & ~INDIRECT_PLANNER_METADATA_MASK) >>> 0;
+  return (bits & ~RENDER_STATE_PLANNER_METADATA_MASK) >>> 0;
 }
 
 export interface DirectRowIndirectDrawOptions {
@@ -75,6 +72,7 @@ export interface DirectRowIndirectDrawOptions {
   readonly passAttachmentId: number;
   readonly viewProj: Float32Array;
   readonly seededDepth?: boolean | undefined;
+  readonly recordMainPassDraws?: boolean | undefined;
 }
 
 export interface DirectRowIndirectObjectInfo {
@@ -82,6 +80,7 @@ export interface DirectRowIndirectObjectInfo {
   readonly materialId: MaterialId;
   readonly submeshStart: number;
   readonly queue: number;
+  readonly baseQueue?: number | undefined;
   readonly layerMask: number;
   readonly objFlags: number;
   readonly world: Float32Array;
@@ -94,6 +93,17 @@ export interface DirectRowIndirectObjectInfo {
 export interface DirectRowIndirectMaterialMeta {
   readonly shaderProgramId: ShaderProgramId;
   readonly renderStateBits: number;
+}
+
+export interface DirectRowEncodedDrawSnapshot {
+  readonly sceneRow: number;
+  readonly meshId: MeshId;
+  readonly materialId: MaterialId;
+  readonly indexCount: number;
+  readonly instanceCount: number;
+  readonly firstIndex: number;
+  readonly baseVertex: number;
+  readonly byteOffset: number;
 }
 
 interface PreparedIndirectDraw {
@@ -161,6 +171,7 @@ export class DirectRowIndirectDrawPool {
   private readonly shaderDescs = new Map<ShaderProgramId, KernelShaderProgramDesc>();
   private readonly directRowShaders = new Map<ShaderProgramId, ShaderProgramId>();
   private readonly slotByDrawKey = new Map<string, number>();
+  private readonly lastMainDrawsByRow = new Map<number, DirectRowEncodedDrawSnapshot>();
   private readonly retiredBuffers: BufferId[] = [];
   private readonly frustumScratch = new Float32Array(24);
   private readonly viewDynScratch = new Uint32Array(2);
@@ -228,6 +239,7 @@ export class DirectRowIndirectDrawPool {
   }
 
   beginView(): void {
+    this.lastMainDrawsByRow.clear();
     this.slotByDrawKey.clear();
     if (!this.inBatch) {
       this.destroyRetiredBuffers();
@@ -409,6 +421,23 @@ export class DirectRowIndirectDrawPool {
       pass.drawIndexedIndirect(buf, d.byteOffset);
     }
 
+    // Record actual main-view opaque GBuffer/forward draws for R1 inventory accounting.
+    if (opts.recordMainPassDraws === true) {
+      for (let i = 0; i < this.preparedCount; i++) {
+        const d = this.prepared[i] as PreparedIndirectDraw;
+        this.lastMainDrawsByRow.set(d.sceneRow, {
+          sceneRow: d.sceneRow,
+          meshId: d.meshId,
+          materialId: d.materialId,
+          indexCount: d.indexCount,
+          instanceCount: 1,
+          firstIndex: d.firstIndex,
+          baseVertex: d.baseVertex,
+          byteOffset: d.byteOffset,
+        });
+      }
+    }
+
     return true;
   }
 
@@ -510,7 +539,16 @@ export class DirectRowIndirectDrawPool {
     this.retiredBuffers.length = 0;
   }
 
+  beginFrame(): void {
+    this.lastMainDrawsByRow.clear();
+  }
+
+  getLastMainDrawsBySceneRow(): ReadonlyMap<number, DirectRowEncodedDrawSnapshot> {
+    return this.lastMainDrawsByRow;
+  }
+
   resetForRecovery(): void {
+    this.lastMainDrawsByRow.clear();
     this.shaderDescs.clear();
     this.directRowShaders.clear();
     this.slotByDrawKey.clear();

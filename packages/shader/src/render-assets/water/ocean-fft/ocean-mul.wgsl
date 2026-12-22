@@ -39,7 +39,7 @@ fn ocean_evolved(p: vec2<i32>) -> vec4<f32> {
 fn ocean_absorb(p: vec2<i32>) -> f32 {
   let at = vec2<f32>(p) + vec2<f32>(0.5);
   let edge = min(min(at.x, u.a.x - at.x), min(at.y, u.a.x - at.y));
-  let depth = clamp(1.0 - edge / max(u.c.y, 1e-6), 0.0, 1.0);
+  let depth = saturate(1.0 - edge / max(u.c.y, 1e-6));
   return exp(-u.c.z * depth * depth);
 }
 

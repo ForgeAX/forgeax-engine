@@ -9,12 +9,12 @@
 
 ## 快速参考（按需查阅）
 
-按当前任务需要查阅即可，写代码前无需通读文档或先写规划文件：
+先看**特性树**快速建立引擎能力地图，再按当前任务打开所需的 1–3 篇单特性文档即可，写代码前无需通读文档或先写规划文件：
 
+- **特性树与单特性文档（首选入口）**：[特性目录](skills/forgeax-engine-authoring/references/feature-catalog.md)（按层级列出全部引擎特性，并直链 `skills/forgeax-engine-authoring/references/features/` 下的独立特性契约）
 - **引擎能力与默认行为**：[引擎概览](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
-- **导入路径与签名**：[API 索引](skills/forgeax-engine-authoring/references/api-index.md)
+- **导入路径与签名**：`pnpm exec forgeax api "SymA,SymB" [--values]`（支持点分成员、逗号批量查询、`--search`、`--wgsl`）或 [API 索引](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI 命令与参数**：`pnpm exec forgeax help --tree --json` 或 `pnpm exec forgeax help <command> --json`
-- **专题技能**（按需打开）：`forgeax-engine-app`（循环/输入）、`forgeax-engine-ecs`、`forgeax-engine-render-pipeline`（相机/光照/天空/后处理）、`forgeax-engine-material` / `forgeax-engine-shader`、`forgeax-engine-modeling`、`forgeax-engine-physics`、`forgeax-engine-ui`、`forgeax-engine-vfx`、`forgeax-engine-water`、`forgeax-engine-audio`、`forgeax-engine-assets`、`forgeax-engine-cli`。
 
 ## 引擎契约
 
@@ -35,6 +35,7 @@
 常用命令：
 
 ```bash
+pnpm exec forgeax api "Materials.standard,Atmosphere" --values  # 实时查询公共 API/WGSL 契约（优先于翻找 node_modules）
 pnpm exec forgeax project check --json                          # 工程与依赖检查
 pnpm exec forgeax dev start --headless true                     # 预热开发服务（可选）
 pnpm exec forgeax dev look --hide-ui true --json                # 视觉改动后快速抓取场景 PNG

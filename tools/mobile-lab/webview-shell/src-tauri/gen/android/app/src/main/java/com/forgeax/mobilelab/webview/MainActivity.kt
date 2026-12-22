@@ -8,7 +8,9 @@ import android.util.Log
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -28,6 +30,14 @@ class MainActivity : TauriActivity() {
     enableEdgeToEdge()
     captureLaunchIntent(intent, isInitialCreate = true)
     super.onCreate(savedInstanceState)
+    window.attributes = window.attributes.apply {
+      layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+      } else {
+        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    }
+    enterImmersiveMode()
     emitHostEvent(
       "android_activity_created",
       JSONObject()
@@ -51,7 +61,8 @@ class MainActivity : TauriActivity() {
 
     ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
       val bars = insets.getInsets(
-        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
+          WindowInsetsCompat.Type.mandatorySystemGestures()
       )
       val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
       val safePx = JSONObject()
@@ -131,8 +142,16 @@ class MainActivity : TauriActivity() {
     super.onStop()
   }
 
+  private fun enterImmersiveMode() {
+    WindowCompat.getInsetsController(window, window.decorView).apply {
+      systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      hide(WindowInsetsCompat.Type.systemBars())
+    }
+  }
+
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) enterImmersiveMode()
     emitHostEvent("android_window_focus", JSONObject().put("hasFocus", hasFocus))
   }
 

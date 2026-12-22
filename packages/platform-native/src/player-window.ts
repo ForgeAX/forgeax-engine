@@ -124,7 +124,8 @@ export function createNativeWindowRouter(options: NativeWindowRouterOptions): Na
 
 export interface NativeFramePumpOptions {
   readonly poll: () => readonly NativeWindowInputEvent[];
-  readonly requestRedraw: () => void;
+  /** Omit on hosts that already deliver redraws on every visible poll. */
+  readonly requestRedraw?: () => void;
   readonly now: () => number;
   readonly fail: (error: unknown) => void;
 }
@@ -144,21 +145,28 @@ export function createNativeFramePump(options: NativeFramePumpOptions): NativeFr
   let router: NativeWindowRouter | undefined;
   let pending: (() => void) | undefined;
   let retryRedrawAt = 0;
-  let immediate: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let immediate = false;
   let inPump = false;
   let stopped = false;
-  const scheduleImmediate = () => {
-    if (immediate !== undefined || stopped) return;
-    immediate = setTimeout(() => {
-      immediate = undefined;
-      pumpOnce();
-    }, 0);
+  // A delayed poll and an immediate redraw must not both enter the next
+  // host turn. One timer owns input, visibility and pending-frame progress.
+  const schedule = (now: boolean) => {
+    if (stopped || (timer !== undefined && (!now || immediate))) return;
+    if (timer !== undefined) clearTimeout(timer);
+    immediate = now;
+    timer = setTimeout(pumpOnce, now ? 0 : 4);
   };
-  const requestRedraw = (now: number) => {
+  const requestRedraw = () => {
+    if (!options.requestRedraw) return true;
+    const now = options.now();
+    if (now < retryRedrawAt) return false;
     options.requestRedraw();
     retryRedrawAt = now + 32;
+    return true;
   };
   const pumpOnce = () => {
+    timer = undefined;
     if (stopped || inPump || router === undefined) return;
     inPump = true;
     try {
@@ -172,11 +180,7 @@ export function createNativeFramePump(options: NativeFramePumpOptions): NativeFr
         frame();
       }
       // A compositor can coalesce a request without delivering another redraw event.
-      const now = options.now();
-      if (visible && pending !== undefined && now >= retryRedrawAt) {
-        requestRedraw(now);
-        if (redraw) scheduleImmediate();
-      }
+      schedule(visible && pending !== undefined && requestRedraw() && redraw);
     } catch (error) {
       stopped = true;
       options.fail(error);
@@ -190,9 +194,8 @@ export function createNativeFramePump(options: NativeFramePumpOptions): NativeFr
       pending = callback;
       if (!inPump && router?.visible()) {
         try {
-          const now = options.now();
-          if (now >= retryRedrawAt) requestRedraw(now);
-          scheduleImmediate();
+          requestRedraw();
+          schedule(true);
         } catch (error) {
           stopped = true;
           options.fail(error);
@@ -204,12 +207,11 @@ export function createNativeFramePump(options: NativeFramePumpOptions): NativeFr
     },
     start(target) {
       router = target;
-      const interval = setInterval(pumpOnce, 4);
+      schedule(false);
       return () => {
         stopped = true;
-        clearInterval(interval);
-        if (immediate !== undefined) clearTimeout(immediate);
-        immediate = undefined;
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
         pending = undefined;
       };
     },

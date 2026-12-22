@@ -26,7 +26,10 @@ describe('Volumetric optics shader ownership', () => {
     expect(temporalWgsl).toContain('textureLoad(accepted');
     expect(temporalWgsl).toContain('0.875');
     expect(temporalWgsl).not.toContain('temporal_jitter');
-    expect(temporalWgsl).toContain('let prior = bilinear(previous_uv, size);');
+    expect(temporalWgsl).toContain('bilinear(prior_uv, size, expected, support, center)');
+    expect(temporalWgsl).toContain('textureLoad(previous_endpoint, coord, 0)');
+    expect(temporalWgsl).toContain('textureLoad(current_endpoint');
+    expect(integrateWgsl).toContain('textureStore(endpoint_distance');
   });
 
   it('weights equal-alpha neighborhood samples by relative radiance', () => {

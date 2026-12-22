@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { add, cross, dot, length, normalize, scale, sub, type Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import { buildPipeNetwork } from '../recipes/index';
 import { regen } from '../regen';
 import { sel } from '../selectors';
 import { faceSizes } from './contract';
@@ -76,7 +77,7 @@ const Y: Net = {
 
 function build(net: Net, extra: object = {}): { m: Model; ok: boolean } {
   const m = model();
-  const report = m.pipeNetwork({ nodes: net.nodes, edges: net.edges, radius: R, ...extra });
+  const report = buildPipeNetwork(m, { nodes: net.nodes, edges: net.edges, radius: R, ...extra });
   return { m, ok: report.status === 'ok' };
 }
 
@@ -179,7 +180,7 @@ describe('pipeNetwork', () => {
 
   it('refuses branches closer than 15 degrees with a structured error', () => {
     const m = model();
-    const report = m.pipeNetwork({
+    const report = buildPipeNetwork(m, {
       nodes: [
         [0, 0, 0],
         [0.5, 0, 0],
@@ -289,23 +290,26 @@ describe('pipeNetwork', () => {
     ];
     for (const [reason, net, code] of cases) {
       const m = model();
-      const report = m.pipeNetwork({ nodes: net.nodes, edges: net.edges, radius: R });
+      const report = buildPipeNetwork(m, { nodes: net.nodes, edges: net.edges, radius: R });
       expect(report.status, reason).toBe('failed');
       expect(report.error?.code, reason).toBe(code);
       if (code === 'model-precondition') expect(report.error?.detail?.reason, reason).toBe(reason);
       expect(m.editMesh.faceCount, reason).toBe(0);
     }
     const m = model();
-    expect(m.pipeNetwork({ nodes: TEE.nodes, edges: TEE.edges, radius: 0 }).status).toBe('failed');
+    expect(buildPipeNetwork(m, { nodes: TEE.nodes, edges: TEE.edges, radius: 0 }).status).toBe(
+      'failed',
+    );
     const n = model();
     expect(
-      n.pipeNetwork({ nodes: TEE.nodes, edges: TEE.edges, radius: R, ringSegments: 5 }).status,
+      buildPipeNetwork(n, { nodes: TEE.nodes, edges: TEE.edges, radius: R, ringSegments: 5 })
+        .status,
     ).toBe('failed');
   });
 
   it('reports the measured section deviation as a diagnostic', () => {
     const m = model();
-    const report = m.pipeNetwork({ nodes: TEE.nodes, edges: TEE.edges, radius: R });
+    const report = buildPipeNetwork(m, { nodes: TEE.nodes, edges: TEE.edges, radius: R });
     const info = report.diagnostics?.find((d) => d.message.includes('section radius'));
     expect(info).toBeDefined();
     expect(Number(info?.detail?.maxDeviation)).toBeLessThanOrEqual(0.03);
@@ -406,7 +410,7 @@ describe('pipeNetwork unequal radii', () => {
   it('keeps labels, roles and per-label face counts when the radii change (regen)', () => {
     const job = (scaleBy: number) => {
       const m = model();
-      m.pipeNetwork({
+      buildPipeNetwork(m, {
         nodes: Y.nodes.map((p) => scale(p, scaleBy)),
         edges: Y.edges,
         radius: R * scaleBy,
@@ -471,7 +475,12 @@ describe('pipeNetwork unequal radii', () => {
     ];
     for (const extra of bad) {
       const m = model();
-      const report = m.pipeNetwork({ nodes: TEE.nodes, edges: TEE.edges, radius: R, ...extra });
+      const report = buildPipeNetwork(m, {
+        nodes: TEE.nodes,
+        edges: TEE.edges,
+        radius: R,
+        ...extra,
+      });
       expect(report.status, JSON.stringify(extra)).toBe('failed');
       expect(report.error?.code, JSON.stringify(extra)).toBe('model-invalid-argument');
       expect(m.editMesh.faceCount).toBe(0);
@@ -493,7 +502,7 @@ describe('pipeNetwork unequal radii', () => {
     };
     expect(build(net, { edgeRadius: [R / 2, R / 2] }).ok).toBe(true);
     const m = model();
-    const report = m.pipeNetwork({ ...net, radius: R, edgeRadius: [R, 2 * R] });
+    const report = buildPipeNetwork(m, { ...net, radius: R, edgeRadius: [R, 2 * R] });
     expect(report.status).toBe('failed');
     expect(report.error?.detail?.reason).toBe('strut-collision');
     expect(m.editMesh.faceCount).toBe(0);
@@ -501,7 +510,7 @@ describe('pipeNetwork unequal radii', () => {
 
   it('keeps the 15 degree branch rule with unequal radii', () => {
     const m = model();
-    const report = m.pipeNetwork({
+    const report = buildPipeNetwork(m, {
       nodes: [
         [0, 0, 0],
         [0.5, 0, 0],

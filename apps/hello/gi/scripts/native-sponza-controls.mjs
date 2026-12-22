@@ -1,13 +1,6 @@
 /** @typedef {import('../src/scenes.ts').GiCamera} GiCamera */
 /** @typedef {import('../src/scenes.ts').Vec3} Vec3 */
 
-/** The initial CLI request and the H control share one hardware-RT state. */
-export function initialHardwareRayTracing(value = 'on') {
-  if (value === 'on') return true;
-  if (value === 'off') return false;
-  throw new TypeError('--hardware-ray-tracing must be on or off');
-}
-
 /** The initial CLI request and the L control share one HWRT reflection state. */
 export function initialReflections(value = 'on') {
   if (value === 'on') return true;
@@ -203,7 +196,7 @@ export function commandForKey(code, modifiers = undefined) {
   if (code === 'F12') return 'capture-rhi-frame';
   return ({ Digit1: 'off', Digit2: 'irradiance-field', Digit3: 'screen-probe',
     KeyF: 'toggle-exposure', BracketLeft: 'exposure-down', BracketRight: 'exposure-up',
-    KeyR: 'reset-camera', KeyH: 'toggle-hardware', KeyL: 'toggle-reflections' })[code];
+    KeyR: 'reset-camera', KeyL: 'toggle-reflections' })[code];
 }
 
 /** Exposure is Camera-owned; this only constructs its public authoring value.

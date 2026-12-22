@@ -25,7 +25,7 @@ fn load_raw_oct_bilinear(probe_idx: u32, dir: vec3<f32>, oct_res: i32) -> vec4<f
   let pool_base = rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w) * oct_res;
   let oct_f = rc_equi_area_encode(dir) * f32(oct_res) - vec2<f32>(0.5);
   let obase = vec2<i32>(floor(oct_f));
-  let ofrac = clamp(fract(oct_f), vec2<f32>(0.0), vec2<f32>(1.0));
+  let ofrac = saturate(fract(oct_f));
   var rad_sum = vec3<f32>(0.0);
   var d_sum = 0.0;
   var w_sum = 0.0;
@@ -105,6 +105,8 @@ fn cs_main(
     vec3<i32>(0, 0, 1),
   );
 
+  let rc_epoch = u_rc.params5.x;
+  let frame_num = u_rc.params1.x;
   for (var k = 0; k < 6; k = k + 1) {
     let off = offsets[k];
     let nlc = lc + off;
@@ -112,7 +114,11 @@ fn cs_main(
       continue;
     }
     let n_idx = rc_indir[rc_indir_index(nlc, clipmap, u_rc.params0.x)];
-    if (n_idx >= max_probes || rc_meta[n_idx].frames.y == RC_FRAME_NEVER_TRACED) {
+    if (
+      n_idx >= max_probes ||
+      rc_meta[n_idx].frames.y == RC_FRAME_NEVER_TRACED ||
+      ((rc_epoch != 0u) && (rc_meta[n_idx].reserved.y != rc_epoch) && (rc_meta[n_idx].frames.y != frame_num))
+    ) {
       continue;
     }
     let nwc = origin_cell + nlc;
@@ -159,7 +165,7 @@ fn cs_main(
       if (ns.a < n_to_hit_len * 0.85 || abs(ns.a - n_to_hit_len) > max(spacing * 1.25, n_to_hit_len * 0.30)) {
         continue;
       }
-      let ang_w = clamp((cos_ang - 0.9063) / (1.0 - 0.9063), 0.0, 1.0);
+      let ang_w = saturate((cos_ang - 0.9063) / (1.0 - 0.9063));
       let w = 0.5 * ang_w;
       rad_sum += ns.rgb * w;
       w_sum += w;
@@ -169,7 +175,8 @@ fn cs_main(
   var final_rad = rad_sum / w_sum;
   var final_hit_t = c_hit_t;
   // UE 5.9.0 LumenRadianceCache.usf:1026-1035: Sparse Radiance Cache temporal accumulation (MaxFramesAccumulated = 4).
-  let accum_cnt = rc_meta[probe_idx].reserved.x;
+  let stale_epoch = (rc_epoch != 0u) && (rc_meta[probe_idx].reserved.y != rc_epoch);
+  let accum_cnt = select(rc_meta[probe_idx].reserved.x, 0u, stale_epoch);
   if (accum_cnt > 0u) {
     let final_oct_res = i32(round(u_rc.params3.y)); // 18 (16 + 2 border)
     let prev_base = rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w) * final_oct_res;

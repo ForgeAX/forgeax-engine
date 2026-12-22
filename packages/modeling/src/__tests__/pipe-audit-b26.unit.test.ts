@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import { buildPipeNetwork } from '../recipes/index';
 import { regen } from '../regen';
 
 const R = 0.1;
@@ -20,7 +21,7 @@ const TEE = {
 
 function run(net: object, weld: unknown, radius = R) {
   const m = model();
-  const report = m.pipeNetwork({ radius, ...net, weld } as never) as {
+  const report = buildPipeNetwork(m, { radius, ...net, weld } as never) as {
     status: string;
     error?: { code: string; detail?: Record<string, unknown>; hint?: string };
   };
@@ -91,7 +92,7 @@ describe('pipeNetwork', () => {
     const r = regen(
       (rb: number) => {
         const m = model();
-        m.pipeNetwork({
+        buildPipeNetwork(m, {
           ...TEE,
           radius: R,
           edgeRadius: [R, R, rb],

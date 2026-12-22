@@ -19,6 +19,7 @@ import {
   TEXTURE_COORDINATES_WGSL,
   THIN_TRANSLUCENT_WGSL,
 } from '../index.js';
+import { analyzeCustomWgslForVisibilityShading } from '../kernel-srp/visibility-buffer/material-eligibility.js';
 
 describe('Wave E 18 authoritative WGSL exports', () => {
   const staticModules: readonly (readonly [string, string])[] = [
@@ -73,6 +74,34 @@ describe('Wave E 18 authoritative WGSL exports', () => {
       expect(wgsl.length).toBeGreaterThan(200);
       expect(wgsl).not.toMatch(/^\s*#(?:import|define_import_path|ifdef|ifndef|if|else|endif)\b/m);
       expect(wgsl).toContain('struct Surface');
+      expect(wgsl).toContain('fn surfaceTriplanarWeights(');
+      expect(wgsl).toContain('fn surfacePerturbNormal(');
+      expect(wgsl).not.toMatch(/\bdpdx\s*\(/);
     }
+    const withDeriv = buildSurfaceV1PreambleWgsl({ fragmentDerivatives: true });
+    expect(withDeriv).toContain('fn surfacePerturbNormal(');
+    expect(withDeriv).toContain('dpdx(positionWS)');
+    expect(withDeriv).toContain('dpdy(height)');
+  });
+
+  it('routes surfacePerturbNormal away from compute visibility shading while allowing surfaceTriplanarWeights', () => {
+    const triplanarRes = analyzeCustomWgslForVisibilityShading(`
+      fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+        let w = surfaceTriplanarWeights(input.vertexNormalWS, 4.0);
+        var s = default_surface_data(input);
+        s.baseColor = w;
+        return s;
+      }
+    `);
+    expect(triplanarRes.eligible).toBe(true);
+
+    const perturbRes = analyzeCustomWgslForVisibilityShading(`
+      fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+        var s = default_surface_data(input);
+        s.normalWS = surfacePerturbNormal(input.vertexNormalWS, input.positionWS, input.positionWS.x, 0.5);
+        return s;
+      }
+    `);
+    expect(perturbRes.eligible).toBe(false);
   });
 });

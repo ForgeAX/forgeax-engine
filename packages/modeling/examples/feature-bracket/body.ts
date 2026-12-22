@@ -90,10 +90,7 @@ export function buildFeatureBracket(
     segments: Math.max(2, p.segments / 2),
     label: 'boss-fillet',
   });
-  b.assign(
-    sel.createdBy('pocket-cut').or(sel.createdBy('boss')).or(sel.createdBy('hole-cut')),
-    'machined',
-  );
+  b.attributes(sel.createdBy('pocket-cut').or(sel.createdBy('boss')).or(sel.createdBy('hole-cut')), { material: 'machined' });
   b.uv.project({ mode: 'box', scale: 0.1 });
   return b;
 }

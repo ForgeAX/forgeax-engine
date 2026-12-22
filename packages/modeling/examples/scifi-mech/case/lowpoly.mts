@@ -1,11 +1,9 @@
-// C-410 U83 demo: the automatic low (m.lowpoly over the HIGH group) against the hand low (the
-// LOW form level) at no more of its triangles, for the torso and the shin. Reports triangles,
-// Hausdorff to the HIGH, silhouette IoU at six gameplay views and a normal bake onto each low.
-// usage: node lowpoly.mts <outDir> [groups=torso,shin] [resolution=512] [source=low|high]
-// source: the parts lowpoly unions (default low: the form level, as a hand low starts from).
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { buildLowpoly } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
-import { bakeMaps, diffMeshes, type Model, model, type PerspectiveView, sel, silhouetteIoU } from '@forgeax/engine-modeling';
+import { bakeMaps } from '@forgeax/engine-modeling/bake';
+import { diffMeshes, type PerspectiveView, silhouetteIoU } from '@forgeax/engine-modeling/recipes';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
 import { check, HIGH, LOW } from '../kit.ts';
 import { GROUPS, type Group } from '../mech.ts';
 import { buildGroup, exportDump, HIGH_NORMALS, LOW_NORMALS, tris } from '../pipeline.ts';
@@ -58,7 +56,13 @@ function measure(name: string, low: Model, high: Uint8Array, views: readonly Per
     hausdorff: hd(diff.value),
     iou: iou.map(r4),
     iouMin: Math.min(...iou),
-    bake: { ms: Math.round(performance.now() - t0), pass: b.value.pass, rayHits: samples ? hits / samples : 0, clipped: g.reduce((n, x) => n + (x.clipped ?? 0), 0), issues: b.value.issues.map((i) => ({ code: i.code, severity: i.severity })) },
+    bake: {
+      ms: Math.round(performance.now() - t0),
+      samples,
+      rayHits: hits,
+      clipped: g.reduce((n, x) => n + (x.clipped ?? 0), 0),
+      issues: b.value.issues.map((i) => ({ code: i.code, severity: i.severity })),
+    },
   };
 }
 
@@ -71,7 +75,7 @@ for (const name of NAMES) {
   const views = gameplayViews(c, r);
 
   const hand = buildGroup(g, LOW);
-  check(hand, hand.markSharp(sel.edges.dihedral('>', 45)));
+  check(hand, hand.attributes(sel.edges.dihedral('>', 45), { sharp: true }));
   check(hand, hand.uv.auto({ resolution: RES, padding: 4 }), 'hand uv');
   const handM = measure(`${name}-hand`, hand, highSnap, views);
 
@@ -79,11 +83,11 @@ for (const name of NAMES) {
   const auto = model({ budget: { work: 4e9 } });
   check(auto, auto.append(SOURCE === HIGH ? highSnap : buildGroup(g, LOW).snapshot()), 'append source');
   const t0 = performance.now();
-  const rep = check(auto, auto.lowpoly(undefined, { targetFaces: handM.tris, silhouette: { views }, uv: { resolution: RES, padding: 4 }, tags: { groupPrefix: 'bake:auto' } }), 'lowpoly');
+  const rep = check(auto, buildLowpoly(auto, undefined, { targetFaces: handM.tris, silhouette: { views }, uv: { resolution: RES, padding: 4 }, tags: { groupPrefix: 'bake:auto' } }), 'lowpoly');
   const lowpolyMs = Math.round(performance.now() - t0);
   const info = rep.diagnostics?.find((d) => d.message.startsWith('lowpoly'))?.detail as Record<string, unknown> | undefined;
   const autoM = measure(`${name}-auto`, auto, highSnap, views);
-  results[name] = { radius: r, source: SOURCE === HIGH ? 'high' : 'low', hand: handM, auto: { ...autoM, lowpolyMs, report: { pass: info?.pass, issues: info?.issues, union: info?.union, fallback: info?.fallback, parts: info?.parts, quadAreaRatio: info?.quadAreaRatio, hausdorffToUnion: info?.hausdorff, simplify: info?.simplify } } };
+  results[name] = { radius: r, source: SOURCE === HIGH ? 'high' : 'low', hand: handM, auto: { ...autoM, lowpolyMs, report: { issues: info?.issues, union: info?.union, fallback: info?.fallback, parts: info?.parts, quadAreaRatio: info?.quadAreaRatio, hausdorffToUnion: info?.hausdorff, iou: info?.iou, simplify: info?.simplify } } };
   writeFileSync(join(OUT, `${name}.hand.fxem`), hand.snapshot());
   writeFileSync(join(OUT, `${name}.auto.fxem`), auto.snapshot());
   writeFileSync(join(OUT, `${name}.high.fxem`), highSnap);

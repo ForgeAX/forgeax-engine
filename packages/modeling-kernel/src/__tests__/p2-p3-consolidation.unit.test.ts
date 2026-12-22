@@ -7,7 +7,6 @@ import {
   modelingKernelWasmUrl,
   type RustBakeFullParams,
   type RustBakeSurfaceInput,
-  type RustBrepShape,
   type RustDrawingSegment2,
   type RustEditMesh,
   type RustNurbsSurface,
@@ -22,27 +21,10 @@ import {
   rustBakePrepareFull,
   rustBakePrepareMeshes,
   rustBakeRowsFull,
-  rustBrepBooleanSolids,
-  rustBrepBuildBox,
-  rustBrepBuildCylinder,
-  rustBrepFieldQuads,
-  rustBrepFieldQuadsToMesh,
-  rustBrepLiveCount,
-  rustBrepQuadrangulate,
-  rustBrepQuadrangulateToMesh,
-  rustBrepReleaseShape,
-  rustBrepSelectFaces,
-  rustBrepTessellateSampledFxem,
-  rustBrepTessellateToMesh,
   rustDrawingChainSegments,
   rustDrawingEvenOddFill,
   rustDrawingEvenOddHatch,
   rustFfAppendSurface,
-  rustFontGlyphId,
-  rustFontGlyphInfo,
-  rustFontGlyphRings,
-  rustFontParse,
-  rustFontRegion,
   rustFreeformAppendSurfaceMesh,
   rustFxemBooleanJob,
   rustFxemCavityFault,
@@ -61,7 +43,6 @@ import {
   rustMeshHandleFaceContacts,
   rustMeshRemeshJob,
   rustMeshVoxelJob,
-  rustMeshWatertight,
   rustNurbsInterpolateGrid,
   rustSweepOverlapCheck,
   rustTexBoxBlur,
@@ -122,77 +103,6 @@ function makeSurfaceFromFn(
   return expectDomainOk(
     rustNurbsInterpolateGrid(rows, { degreeU: 3, degreeV: 3, parametrization: 'uniform' }).unwrap(),
   );
-}
-
-function requireIndex<T>(items: readonly T[], index: number, label: string): T {
-  const item = items[index];
-  if (item === undefined) throw new Error(`Missing ${label} at index ${index}`);
-  return item;
-}
-
-function isolateBrepFace(shape: RustBrepShape, faceIndex: number): RustBrepShape {
-  const face = requireIndex(shape.faces, faceIndex, 'face');
-  const usedLoops = new Map<number, number>();
-  const usedCoedges = new Map<number, number>();
-  const usedEdges = new Map<number, number>();
-  const usedVertices = new Map<number, number>();
-  const loops: RustBrepShape['loops'][number][] = [];
-  const coedges: RustBrepShape['coedges'][number][] = [];
-  const edges: RustBrepShape['edges'][number][] = [];
-  const vertices: RustBrepShape['vertices'][number][] = [];
-  const remapVertex = (v: number): number => {
-    const existing = usedVertices.get(v);
-    if (existing !== undefined) return existing;
-    const id = vertices.length;
-    usedVertices.set(v, id);
-    vertices.push(requireIndex(shape.vertices, v, 'vertex'));
-    return id;
-  };
-  const remapEdge = (e: number): number => {
-    const existing = usedEdges.get(e);
-    if (existing !== undefined) return existing;
-    const id = edges.length;
-    usedEdges.set(e, id);
-    const src = requireIndex(shape.edges, e, 'edge');
-    edges.push({ ...src, v0: remapVertex(src.v0), v1: remapVertex(src.v1) });
-    return id;
-  };
-  const remapCoedge = (c: number): number => {
-    const existing = usedCoedges.get(c);
-    if (existing !== undefined) return existing;
-    const id = coedges.length;
-    usedCoedges.set(c, id);
-    const src = requireIndex(shape.coedges, c, 'coedge');
-    coedges.push({ ...src, edge: remapEdge(src.edge) });
-    return id;
-  };
-  const faceLoops = face.loops.map((l) => {
-    const id = loops.length;
-    usedLoops.set(l, id);
-    const src = requireIndex(shape.loops, l, 'loop');
-    loops.push({ ...src, coedges: src.coedges.map(remapCoedge) });
-    return id;
-  });
-  return {
-    ...shape,
-    vertices,
-    edges,
-    coedges,
-    loops,
-    faces: [{ ...face, loops: faceLoops }],
-    shells: [{ faces: [0], closed: false }],
-  };
-}
-
-function makeHoledPlateBrep(): RustBrepShape {
-  const plate = expectDomainOk(rustBrepBuildBox({ size: [4, 4, 1], label: 'plate' }).unwrap());
-  const hole = expectDomainOk(rustBrepBuildCylinder({ radius: 0.6, height: 2 }).unwrap());
-  try {
-    return expectDomainOk(rustBrepBooleanSolids(plate, hole, 'difference').unwrap());
-  } finally {
-    rustBrepReleaseShape(plate);
-    rustBrepReleaseShape(hole);
-  }
 }
 
 function makePlanarXzNurbsPatch(y: number): RustNurbsSurface {
@@ -401,16 +311,6 @@ function totalTriangleArea2d(tris: readonly (readonly [number, number])[]): numb
   return area;
 }
 
-function ringArea2d(ring: readonly (readonly [number, number])[]): number {
-  let sum = 0;
-  for (let i = 0; i < ring.length; i++) {
-    const a = ring[i] as readonly [number, number];
-    const b = ring[(i + 1) % ring.length] as readonly [number, number];
-    sum += a[0] * b[1] - b[0] * a[1];
-  }
-  return sum / 2;
-}
-
 function makeSquareRing3d(cx: number, cy: number, z: number, half: number): RustSweepVec3[] {
   return [
     [cx - half, cy - half, z],
@@ -418,145 +318,6 @@ function makeSquareRing3d(cx: number, cy: number, z: number, half: number): Rust
     [cx + half, cy + half, z],
     [cx - half, cy + half, z],
   ];
-}
-
-// ---- Minimal Synthetic TrueType SFNT Builder --------------------------------
-
-function pad4(n: number): number {
-  return (n + 3) & ~3;
-}
-
-function writeBytes(size: number, write: (view: DataView) => void): Uint8Array {
-  const out = new Uint8Array(size);
-  write(new DataView(out.buffer));
-  return out;
-}
-
-function buildSfnt(tables: Readonly<Record<string, Uint8Array>>): Uint8Array {
-  const tags = Object.keys(tables).sort();
-  const headerSize = 12 + tags.length * 16;
-  let total = headerSize;
-  for (const tag of tags) total += pad4((tables[tag] as Uint8Array).length);
-  const out = new Uint8Array(total);
-  const view = new DataView(out.buffer);
-  view.setUint32(0, 0x00010000);
-  view.setUint16(4, tags.length);
-  let offset = headerSize;
-  for (let i = 0; i < tags.length; i++) {
-    const tag = tags[i] as string;
-    const body = tables[tag] as Uint8Array;
-    const base = 12 + i * 16;
-    for (let k = 0; k < 4; k++) out[base + k] = tag.charCodeAt(k);
-    view.setUint32(base + 8, offset);
-    view.setUint32(base + 12, body.length);
-    out.set(body, offset);
-    offset += pad4(body.length);
-  }
-  return out;
-}
-
-function makeSyntheticGlyphs(pointMatch: boolean): Uint8Array[] {
-  const square = writeBytes(34, (v) => {
-    v.setInt16(0, 1);
-    v.setInt16(2, 0);
-    v.setInt16(4, 0);
-    v.setInt16(6, 1000);
-    v.setInt16(8, 1000);
-    v.setUint16(10, 3);
-    v.setUint16(12, 0);
-    for (let i = 0; i < 4; i++) v.setUint8(14 + i, 1);
-    // Clockwise square (0,0) -> (0,1000) -> (1000,1000) -> (1000,0): TrueType exterior fill contour.
-    const dx = [0, 0, 1000, 0];
-    const dy = [0, 1000, 0, -1000];
-    for (let i = 0; i < 4; i++) {
-      v.setInt16(18 + i * 2, dx[i] as number);
-      v.setInt16(26 + i * 2, dy[i] as number);
-    }
-  });
-  const composite = writeBytes(20, (v) => {
-    v.setInt16(0, -1);
-    v.setInt16(2, 100);
-    v.setInt16(4, 200);
-    v.setInt16(6, 600);
-    v.setInt16(8, 700);
-    v.setUint16(10, pointMatch ? 0x0001 | 0x8 : 0x0001 | 0x2 | 0x8);
-    v.setUint16(12, 1);
-    v.setInt16(14, 100);
-    v.setInt16(16, 200);
-    v.setInt16(18, 8192);
-  });
-  const selfRef = writeBytes(18, (v) => {
-    v.setInt16(0, -1);
-    v.setUint16(10, 0x0001 | 0x2);
-    v.setUint16(12, 3);
-  });
-  return [new Uint8Array(0), square, composite, selfRef];
-}
-
-function makeSyntheticFont(
-  options: { variable?: boolean; pointMatch?: boolean; vmtx?: boolean } = {},
-): Uint8Array {
-  const glyphs = makeSyntheticGlyphs(options.pointMatch === true);
-  const glyfParts: number[] = [];
-  const offsets: number[] = [];
-  for (const g of glyphs) {
-    offsets.push(glyfParts.length);
-    for (const b of g) glyfParts.push(b);
-    if (glyfParts.length % 2 !== 0) glyfParts.push(0);
-  }
-  offsets.push(glyfParts.length);
-
-  const glyf = Uint8Array.from(glyfParts);
-  const loca = writeBytes(offsets.length * 2, (v) => {
-    for (let i = 0; i < offsets.length; i++) v.setUint16(i * 2, (offsets[i] as number) / 2);
-  });
-  const head = writeBytes(54, (v) => {
-    v.setUint32(12, 0x5f0f3cf5);
-    v.setUint16(18, 1000);
-    v.setInt16(50, 0);
-  });
-  const maxp = writeBytes(6, (v) => {
-    v.setUint32(0, 0x00005000);
-    v.setUint16(4, glyphs.length);
-  });
-  const hhea = writeBytes(36, (v) => {
-    v.setInt16(4, 800);
-    v.setInt16(6, -200);
-    v.setUint16(34, glyphs.length);
-  });
-  const hmtx = writeBytes(glyphs.length * 4, (v) => {
-    for (let i = 0; i < glyphs.length; i++) v.setUint16(i * 4, 1000);
-  });
-  const cmap = writeBytes(44, (v) => {
-    v.setUint16(2, 1);
-    v.setUint16(4, 3);
-    v.setUint16(6, 1);
-    v.setUint32(8, 12);
-    v.setUint16(12, 4);
-    v.setUint16(14, 32);
-    v.setUint16(18, 4);
-    v.setUint16(26, 0x42);
-    v.setUint16(28, 0xffff);
-    v.setUint16(32, 0x41);
-    v.setUint16(34, 0xffff);
-    v.setUint16(36, (1 - 0x41) & 0xffff);
-    v.setUint16(38, 1);
-  });
-
-  const tables: Record<string, Uint8Array> = { head, maxp, hhea, hmtx, loca, glyf, cmap };
-  if (options.vmtx) {
-    tables.vhea = writeBytes(36, (v) => {
-      v.setUint16(34, glyphs.length);
-    });
-    tables.vmtx = writeBytes(glyphs.length * 4, (v) => {
-      for (let i = 0; i < glyphs.length; i++) {
-        v.setUint16(i * 4, 1000);
-        v.setInt16(i * 4 + 2, 100);
-      }
-    });
-  }
-  if (options.variable) tables.fvar = new Uint8Array(16);
-  return buildSfnt(tables);
 }
 
 // =============================================================================
@@ -609,134 +370,6 @@ describe('P2 Freeform Direct-to-Mesh Tessellation', () => {
       expect(disposedRes.error.code).toBe('kernel-invalid-handle');
     }
     expect(liveRustMeshCount()).toBe(before);
-  });
-});
-
-// =============================================================================
-// 2. P2 B-Rep Direct-to-Mesh Tessellation & Quadrangulation (`brep-ops.ts`, `brep-quad.ts`)
-// =============================================================================
-
-describe('P2 B-Rep Direct-to-Mesh Tessellation & Quadrangulation', () => {
-  it('tessellates a boolean B-Rep directly to a watertight RustEditMesh via rustBrepTessellateToMesh', () => {
-    const beforeMeshes = liveRustMeshCount();
-    const beforeBrep = rustBrepLiveCount().unwrap();
-    const holed = makeHoledPlateBrep();
-    try {
-      const fxemSampled = expectDomainOk(
-        rustBrepTessellateSampledFxem(holed, { angle: 0.25 }).unwrap(),
-      );
-      const direct = expectDomainOk(rustBrepTessellateToMesh(holed, { angle: 0.25 }).unwrap());
-      const refMesh = createRustEditMesh().unwrap();
-      try {
-        expect(rustMeshDecodeFxem(refMesh, fxemSampled.fxem).unwrap().ok).toBe(true);
-        expect(direct.mesh.counts().faceCount).toBe(refMesh.counts().faceCount);
-        expect(direct.mesh.counts().vertexCount).toBe(refMesh.counts().vertexCount);
-        expect(direct.owner.length).toBe(direct.mesh.counts().faceCount);
-        expect(direct.samples.size).toBe(fxemSampled.samples.size);
-        expect(direct.names.labels.length).toBeGreaterThanOrEqual(0);
-
-        const wt = expectDomainOk(rustMeshWatertight(direct.mesh).unwrap());
-        expect(wt.report.chains.length).toBe(0);
-        expect(wt.issues.length).toBe(0);
-      } finally {
-        refMesh.dispose();
-        direct.mesh.dispose();
-      }
-    } finally {
-      rustBrepReleaseShape(holed);
-    }
-    expect(liveRustMeshCount()).toBe(beforeMeshes);
-    expect(rustBrepLiveCount().unwrap()).toBe(beforeBrep);
-  });
-
-  it('quadrangulates a box and holed plate directly to RustEditMesh via rustBrepQuadrangulateToMesh', () => {
-    const beforeMeshes = liveRustMeshCount();
-    const beforeBrep = rustBrepLiveCount().unwrap();
-    const box = expectDomainOk(rustBrepBuildBox({ size: [2, 2, 2], label: 'qbox' }).unwrap());
-    const holed = makeHoledPlateBrep();
-    try {
-      const fxemBox = expectDomainOk(rustBrepQuadrangulate(box, { size: 0.5 }).unwrap());
-      const directBox = expectDomainOk(rustBrepQuadrangulateToMesh(box, { size: 0.5 }).unwrap());
-      try {
-        expect(directBox.report).toEqual(fxemBox.report);
-        expect(directBox.faceRanges).toEqual(fxemBox.faceRanges);
-        expect(directBox.faceQuality).toEqual(fxemBox.faceQuality);
-        expect(directBox.report.quads).toBeGreaterThanOrEqual(24);
-        expect(directBox.report.triangles).toBe(0);
-        expect(directBox.report.openEdges).toBe(0);
-        expect(directBox.report.scaledJacobian.min).toBeGreaterThan(0.95);
-        expect(directBox.mesh.counts().faceCount).toBe(directBox.report.quads);
-      } finally {
-        directBox.mesh.dispose();
-      }
-
-      const directHoled = expectDomainOk(
-        rustBrepQuadrangulateToMesh(holed, { size: 0.4, isoQuadric: true }).unwrap(),
-      );
-      try {
-        expect(directHoled.report.quads).toBeGreaterThan(0);
-        expect(directHoled.faceQuality.length).toBeGreaterThan(0);
-        expect(directHoled.report.openEdges).toBe(0);
-        expect(directHoled.report.nonManifoldEdges).toBe(0);
-        expect(directHoled.mesh.counts().faceCount).toBe(
-          directHoled.report.quads + directHoled.report.triangles,
-        );
-      } finally {
-        directHoled.mesh.dispose();
-      }
-    } finally {
-      rustBrepReleaseShape(box);
-      rustBrepReleaseShape(holed);
-    }
-    expect(liveRustMeshCount()).toBe(beforeMeshes);
-    expect(rustBrepLiveCount().unwrap()).toBe(beforeBrep);
-  });
-
-  it('builds field-aligned trimmed face quads directly to RustEditMesh via rustBrepFieldQuadsToMesh', () => {
-    const beforeMeshes = liveRustMeshCount();
-    const beforeBrep = rustBrepLiveCount().unwrap();
-    const holed = makeHoledPlateBrep();
-    try {
-      const topFaces = expectDomainOk(
-        rustBrepSelectFaces(holed, { normal: { dir: [0, 0, 1], angle: 0.01 } }).unwrap(),
-      );
-      const topFace = topFaces[0] as number;
-      const isolated = isolateBrepFace(holed, topFace);
-      try {
-        const fxemFq = expectDomainOk(
-          rustBrepFieldQuads(isolated, 0, { spacing: 0.4, fallback: 'triangles' }).unwrap(),
-        );
-        const directFq = expectDomainOk(
-          rustBrepFieldQuadsToMesh(isolated, 0, {
-            spacing: 0.4,
-            fallback: 'triangles',
-          }).unwrap(),
-        );
-        try {
-          expect(directFq.report.quads).toBe(fxemFq.report.quads);
-          expect(directFq.report.triangles).toBe(fxemFq.report.triangles);
-          expect(directFq.report.minSj).toBeGreaterThan(0);
-          expect(directFq.rowQuadCount).toBe(fxemFq.rowQuadCount);
-          expect(directFq.field.field.site).toBe('face');
-          expect(directFq.mesh.counts().faceCount).toBe(
-            directFq.report.quads + directFq.report.triangles,
-          );
-        } finally {
-          directFq.mesh.dispose();
-        }
-
-        const badFace = rustBrepFieldQuadsToMesh(isolated, -1).unwrap();
-        expect(badFace.ok).toBe(false);
-        const badRows = rustBrepFieldQuadsToMesh(isolated, 0, { rows: 0 }).unwrap();
-        expect(badRows.ok).toBe(false);
-      } finally {
-        rustBrepReleaseShape(isolated);
-      }
-    } finally {
-      rustBrepReleaseShape(holed);
-    }
-    expect(liveRustMeshCount()).toBe(beforeMeshes);
-    expect(rustBrepLiveCount().unwrap()).toBe(beforeBrep);
   });
 });
 
@@ -1592,164 +1225,38 @@ describe('P3 Sweep & Drawing 2D Ops', () => {
 });
 
 // =============================================================================
-// 9. P3 Font Ops (`font-ops.ts`)
-// =============================================================================
-
-describe('P3 TrueType Font Ops', () => {
-  it('parses metadata and rejects invalid/collection/CFF SFNT payloads via rustFontParse', () => {
-    const basic = makeSyntheticFont();
-    const meta = expectDomainOk(rustFontParse(basic).unwrap());
-    expect(meta.unitsPerEm).toBe(1000);
-    expect(meta.glyphCount).toBe(4);
-    expect(meta.variable).toBe(false);
-    expect(meta.hasVerticalMetrics).toBe(false);
-    expect(meta.ascender).toBe(800);
-    expect(meta.descender).toBe(-200);
-
-    const withVmtx = expectDomainOk(rustFontParse(makeSyntheticFont({ vmtx: true })).unwrap());
-    expect(withVmtx.hasVerticalMetrics).toBe(true);
-
-    const varMeta = expectDomainOk(rustFontParse(makeSyntheticFont({ variable: true })).unwrap());
-    expect(varMeta.variable).toBe(true);
-
-    const notSfnt = rustFontParse(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])).unwrap();
-    expect(notSfnt.ok).toBe(false);
-    if (!notSfnt.ok) expect(notSfnt.error.reason).toBe('not-sfnt');
-
-    const ttc = new Uint8Array(16);
-    ttc.set([0x74, 0x74, 0x63, 0x66]); // 'ttcf'
-    const collRes = rustFontParse(ttc).unwrap();
-    expect(collRes.ok).toBe(false);
-    if (!collRes.ok) expect(collRes.error.reason).toBe('collection');
-
-    const otto = new Uint8Array(16);
-    otto.set([0x4f, 0x54, 0x54, 0x4f]); // 'OTTO'
-    const cffRes = rustFontParse(otto).unwrap();
-    expect(cffRes.ok).toBe(false);
-    if (!cffRes.ok) expect(cffRes.error.reason).toBe('cff-outlines');
-
-    const shortHeader = rustFontParse(new Uint8Array([0, 1, 0, 0])).unwrap();
-    expect(shortHeader.ok).toBe(false);
-    if (!shortHeader.ok) expect(shortHeader.error.reason).toBe('malformed-table');
-
-    const truncRes = rustFontParse(basic.slice(0, basic.length - 10)).unwrap();
-    expect(truncRes.ok).toBe(false);
-    if (!truncRes.ok) expect(truncRes.error.reason).toBe('truncated');
-  });
-
-  it('resolves glyph IDs, metrics, and flattened contour rings via rustFontGlyphId, rustFontGlyphInfo, and rustFontGlyphRings', () => {
-    const font = makeSyntheticFont({ vmtx: true });
-
-    expect(expectDomainOk(rustFontGlyphId(font, 0x41).unwrap())).toBe(1);
-    expect(expectDomainOk(rustFontGlyphId(font, 0x42).unwrap())).toBe(2);
-    expect(expectDomainOk(rustFontGlyphId(font, 0x5a).unwrap())).toBe(0);
-
-    const infoA = expectDomainOk(rustFontGlyphInfo(font, 1).unwrap());
-    expect(infoA.advance).toBe(1000);
-    expect(infoA.verticalAdvance).toBe(1000);
-    expect(infoA.bounds).toEqual([0, 0, 1000, 1000]);
-
-    const infoEmpty = expectDomainOk(rustFontGlyphInfo(font, 0).unwrap());
-    expect(infoEmpty.bounds).toBeUndefined();
-
-    const outOfRange = rustFontGlyphInfo(font, 99).unwrap();
-    expect(outOfRange.ok).toBe(false);
-    if (!outOfRange.ok) expect(outOfRange.error.reason).toBe('glyph-out-of-range');
-
-    const ringsA = expectDomainOk(rustFontGlyphRings(font, 1, 0.5).unwrap());
-    expect(ringsA.length).toBe(1);
-    expect(Math.abs(ringArea2d(ringsA[0] as readonly [number, number][]))).toBeCloseTo(1e6, 3);
-
-    // Composite glyph 2 is glyph 1 scaled by 0.5 and offset by (100, 200) -> area 250,000.
-    const ringsB = expectDomainOk(rustFontGlyphRings(font, 2, 0.5).unwrap());
-    expect(ringsB.length).toBe(1);
-    expect(Math.abs(ringArea2d(ringsB[0] as readonly [number, number][]))).toBeCloseTo(250_000, 3);
-
-    const ringsEmpty = expectDomainOk(rustFontGlyphRings(font, 0, 0.5).unwrap());
-    expect(ringsEmpty.length).toBe(0);
-
-    const recErr = rustFontGlyphRings(font, 3, 0.5).unwrap();
-    expect(recErr.ok).toBe(false);
-    if (!recErr.ok) expect(recErr.error.reason).toBe('recursion-limit');
-
-    const pmFont = makeSyntheticFont({ pointMatch: true });
-    const pmErr = rustFontGlyphRings(pmFont, 2, 0.5).unwrap();
-    expect(pmErr.ok).toBe(false);
-    if (!pmErr.ok) expect(pmErr.error.reason).toBe('point-matching-composite');
-  });
-
-  it('lays out horizontal, centered multiline, vertical, and error cases via rustFontRegion', () => {
-    const basic = makeSyntheticFont();
-    const withVmtx = makeSyntheticFont({ vmtx: true });
-    const varFont = makeSyntheticFont({ variable: true });
-
-    const horiz = expectDomainOk(
-      rustFontRegion(basic, 'AB', {
-        size: 1,
-        direction: 'horizontal',
-        tracking: 0.1,
-        align: 'start',
-        tolerance: 0.01,
-      }).unwrap(),
-    );
-    expect(horiz.shapeCount).toBe(2);
-    expect(horiz.missing).toEqual([]);
-    expect(horiz.regionBytes.byteLength).toBeGreaterThan(0);
-    expect(horiz.bounds).toBeDefined();
-
-    const centered = expectDomainOk(
-      rustFontRegion(basic, 'A\nB', {
-        size: 1,
-        align: 'center',
-        lineSpacing: 1.2,
-      }).unwrap(),
-    );
-    expect(centered.shapeCount).toBe(2);
-    expect(centered.bounds).toBeDefined();
-
-    const partial = expectDomainOk(rustFontRegion(basic, 'AZ', { size: 1 }).unwrap());
-    expect(partial.shapeCount).toBe(1);
-    expect(partial.missing).toEqual(['Z']);
-
-    const noVert = rustFontRegion(basic, 'AB', { direction: 'vertical' }).unwrap();
-    expect(noVert.ok).toBe(false);
-    if (!noVert.ok) expect(noVert.error.reason).toBe('missing-vertical-metrics');
-
-    const vertOk = expectDomainOk(
-      rustFontRegion(withVmtx, 'AB', { direction: 'vertical', size: 1 }).unwrap(),
-    );
-    expect(vertOk.shapeCount).toBe(2);
-    expect(vertOk.missing).toEqual([]);
-
-    const varErr = rustFontRegion(varFont, 'A', { size: 1 }).unwrap();
-    expect(varErr.ok).toBe(false);
-    if (!varErr.ok) expect(varErr.error.reason).toBe('variable-font');
-  });
-});
-
-// =============================================================================
 // 9. Finalizers across kernel re-initialization
 // =============================================================================
 
 describe('Bake session finalizer across kernel re-initialization', () => {
-  it('leaves the same-numbered session of the replacing instance alive', async () => {
+  it('blocks unsafe re-init while a bake session is live and isolates stale finalizers after clean re-init', async () => {
     const bytes = readFileSync(modelingKernelWasmUrl());
     const prepare = (): bigint => {
       const base = makeTaggedAnalyticQuadMesh(0.0, 'panel');
       const detail = makeTaggedAnalyticQuadMesh(0.1, 'panel');
-      return expectDomainOk(
-        rustBakePrepareMeshes(base, detail, {
-          baseSurface: exportBakeSurfaceInput(base),
-          detailSurface: exportBakeSurfaceInput(detail),
-          params: makeAnalyticBakeParams(16, 16),
-          budgetLimit: 1_000_000,
-        }).unwrap(),
-      ).handle;
+      try {
+        return expectDomainOk(
+          rustBakePrepareMeshes(base, detail, {
+            baseSurface: exportBakeSurfaceInput(base),
+            detailSurface: exportBakeSurfaceInput(detail),
+            params: makeAnalyticBakeParams(16, 16),
+            budgetLimit: 1_000_000,
+          }).unwrap(),
+        ).handle;
+      } finally {
+        base.dispose();
+        detail.dispose();
+      }
     };
     initModelingKernelWasmSync(bytes);
     const stale = prepare();
-    // The owner of `stale` is dropped without dispose(), as a forgotten Baker would be.
+    // Unsafe re-init while the bake session is still live must fail closed.
+    expect(() => initModelingKernelWasmSync(bytes)).toThrow(/kernel-precondition|remain allocated/);
+
+    // Register a forgotten finalizer token bound to the old instance, then cleanly dispose and re-init.
     (() => registerBakeSessionFinalizer({}, stale))();
+    rustBakeDisposeFull(stale);
+
     initModelingKernelWasmSync(bytes);
     const live = prepare();
     expect(live).toBe(stale);

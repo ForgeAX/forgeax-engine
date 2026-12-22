@@ -340,6 +340,7 @@ export interface RuntimeEvidenceSource {
 }
 
 export class AssetRegistry implements AssetReferenceOwner {
+  static readonly #snapshotRead = AssetRegistry.prototype.snapshot;
   static readonly #sourceRead = AssetRegistry.prototype.sourceOf;
   static readonly #catalogRead = AssetRegistry.prototype.catalogEntry;
   private ingestionQueue: Promise<void> = Promise.resolve();
@@ -741,7 +742,12 @@ export class AssetRegistry implements AssetReferenceOwner {
               this.materialPayloadProjections.get(previous),
             ));
       if (previous === undefined)
-        assertMaterialCookedParameters((options.input as MaterialAsset).parameters, projection);
+        assertMaterialCookedParameters(
+          (options.input as MaterialAsset).parameters,
+          projection,
+          '<runtime-material>',
+          options.input as MaterialAsset,
+        );
     } catch (cause) {
       return materialAdmissionFailure(cause);
     }
@@ -931,7 +937,12 @@ export class AssetRegistry implements AssetReferenceOwner {
         '<runtime-material>',
         material,
       );
-      assertMaterialCookedParameters(material.parameters, projection);
+      assertMaterialCookedParameters(
+        material.parameters,
+        projection,
+        '<runtime-material>',
+        material,
+      );
       return ok(undefined);
     } catch (cause) {
       return materialAdmissionFailure(cause);
@@ -3405,6 +3416,7 @@ export class AssetRegistry implements AssetReferenceOwner {
       decoders: this.#decoders,
       materialDeclaration: (payload) => this.materialValueContracts.get(payload),
       source: () => this.#source,
+      ownsSnapshot: () => this.snapshot === AssetRegistry.#snapshotRead,
       ownsPublicationReads: () =>
         this.sourceOf === AssetRegistry.#sourceRead &&
         this.catalogEntry === AssetRegistry.#catalogRead,

@@ -38,6 +38,38 @@ pub struct LightGpuTable {
     leaves: Vec<Leaf>,
 }
 
+/// Packs a non-negative `f32` into IEEE-754 binary16 bits (round-to-nearest-even), matching
+/// UE 5.9 `FFloat16` encoding of `FForwardLightData::IndirectLightingScale`.
+#[inline]
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let clamped = val.min(65504.0);
+    let bits = clamped.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = bits & 0x007F_FFFF;
+    if exp <= 0 {
+        if exp < -10 {
+            return 0;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - exp) as u32;
+        let half_lsb = 1u32 << (shift - 1);
+        let rounded = m + half_lsb + ((m >> shift) & 1);
+        return (rounded >> shift) as u16;
+    }
+    if exp >= 31 {
+        return 0x7BFF;
+    }
+    let rounded = mant + 0x0000_0FFF + ((mant >> 13) & 1);
+    if (rounded & 0x0080_0000) != 0 {
+        let next_exp = (exp + 1).min(30) as u16;
+        return next_exp << 10;
+    }
+    ((exp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
 #[inline]
 fn translate_light_position(l: &LightRecord, pre_view_translation: [f64; 3]) -> [f32; 3] {
     if pre_view_translation == [0.0, 0.0, 0.0] {
@@ -61,6 +93,58 @@ fn local_bounds(l: &LightRecord) -> Option<([f32; 3], [f32; 3])> {
 }
 
 #[inline]
+fn get_spot_light_bounds(
+    center: [f32; 3],
+    dir_raw: [f32; 3],
+    radius: f32,
+    cos_outer: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let len_sq = dir_raw[0] * dir_raw[0] + dir_raw[1] * dir_raw[1] + dir_raw[2] * dir_raw[2];
+    if !(len_sq > 1e-10) || !(cos_outer > 0.0 && cos_outer <= 1.0) {
+        return (
+            [center[0] - radius, center[1] - radius, center[2] - radius],
+            [center[0] + radius, center[1] + radius, center[2] + radius],
+        );
+    }
+    let inv_len = len_sq.sqrt().recip();
+    let n = [dir_raw[0] * inv_len, dir_raw[1] * inv_len, dir_raw[2] * inv_len];
+    // Exact port of UE 5.9.0 `GetSpotLightBounds` (`RayTracingLighting.cpp:28-56`).
+    let tip = [
+        center[0] + n[0] * radius,
+        center[1] + n[1] * radius,
+        center[2] + n[2] * radius,
+    ];
+    let mut lo = [
+        center[0].min(tip[0]),
+        center[1].min(tip[1]),
+        center[2].min(tip[2]),
+    ];
+    let mut hi = [
+        center[0].max(tip[0]),
+        center[1].max(tip[1]),
+        center[2].max(tip[2]),
+    ];
+    let sin_outer = (1.0 - cos_outer * cos_outer).max(0.0).sqrt();
+    let disc = [
+        (1.0 - n[0] * n[0]).clamp(0.0, 1.0).sqrt(),
+        (1.0 - n[1] * n[1]).clamp(0.0, 1.0).sqrt(),
+        (1.0 - n[2] * n[2]).clamp(0.0, 1.0).sqrt(),
+    ];
+    for a in 0..3 {
+        let base_lo = center[a] + radius * (n[a] * cos_outer - disc[a] * sin_outer);
+        let base_hi = center[a] + radius * (n[a] * cos_outer + disc[a] * sin_outer);
+        lo[a] = lo[a].min(base_lo);
+        hi[a] = hi[a].max(base_hi);
+        if n[a].abs() > cos_outer {
+            let e = center[a] + radius.copysign(n[a]);
+            lo[a] = lo[a].min(e);
+            hi[a] = hi[a].max(e);
+        }
+    }
+    (lo, hi)
+}
+
+#[inline]
 fn local_bounds_at(l: &LightRecord, p: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
     if l.kind != LIGHT_KIND_POINT && l.kind != LIGHT_KIND_SPOT {
         return None;
@@ -71,6 +155,9 @@ fn local_bounds_at(l: &LightRecord, p: [f32; 3]) -> Option<([f32; 3], [f32; 3])>
     }
     if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
         return None;
+    }
+    if l.kind == LIGHT_KIND_SPOT {
+        return Some(get_spot_light_bounds(p, l.direction, r, l.outer_cone_cos));
     }
     Some(([p[0] - r, p[1] - r, p[2] - r], [p[0] + r, p[1] + r, p[2] + r]))
 }
@@ -173,9 +260,10 @@ impl LightGpuTable {
             for v in floats {
                 self.rows.extend_from_slice(&v.to_le_bytes());
             }
+            let indirect_f16 = f32_to_f16_bits(l.indirect_lighting_intensity);
             let meta = [
                 l.kind as u32,
-                u32::from(l.cast_shadow),
+                u32::from(l.cast_shadow) | 2u32 | (u32::from(indirect_f16) << 16),
                 l.cascade_count as u32,
                 l.layer_mask,
             ];
@@ -419,5 +507,63 @@ mod tests {
         assert_eq!(hits, vec![0]);
         let (misses, _) = walk(table.nodes(), [65_536.0, -32_768.0, 16_384.0]);
         assert!(misses.is_empty());
+    }
+
+    #[test]
+    fn flags_meta_packs_cast_shadow_and_f16_indirect_intensity() {
+        let lights = vec![
+            LightRecord {
+                cast_shadow: true,
+                indirect_lighting_intensity: 1.0,
+                ..point(1, [0.0; 3], 5.0)
+            },
+            LightRecord {
+                cast_shadow: false,
+                indirect_lighting_intensity: 0.0,
+                ..point(2, [1.0; 3], 5.0)
+            },
+            LightRecord {
+                cast_shadow: false,
+                indirect_lighting_intensity: 2.5,
+                ..point(3, [2.0; 3], 5.0)
+            },
+        ];
+        let mut table = LightGpuTable::new();
+        table.rebuild(&lights);
+        let rows = table.rows();
+        let meta_y = |idx: usize| -> u32 {
+            let off = idx * LIGHT_GPU_BYTES + 52;
+            u32::from_le_bytes(rows[off..off + 4].try_into().unwrap())
+        };
+        // Row 0: cast_shadow=1, has_indirect=1, f16(1.0)=0x3c00
+        assert_eq!(meta_y(0) & 3, 3);
+        assert_eq!(meta_y(0) >> 16, 0x3c00);
+        // Row 1: cast_shadow=0, has_indirect=1, f16(0.0)=0x0000
+        assert_eq!(meta_y(1) & 3, 2);
+        assert_eq!(meta_y(1) >> 16, 0x0000);
+        // Row 2: cast_shadow=0, has_indirect=1, f16(2.5)=0x4100
+        assert_eq!(meta_y(2) & 3, 2);
+        assert_eq!(meta_y(2) >> 16, 0x4100);
+    }
+
+    #[test]
+    fn spot_light_bounds_match_ue59_cone_and_exclude_back_hemisphere() {
+        let mut l = point(1, [0.0, 10.0, 0.0], 8.0);
+        l.kind = LIGHT_KIND_SPOT;
+        l.direction = [0.0, -1.0, 0.0];
+        l.outer_cone_cos = 0.8660254; // 30 deg half-angle, sin = 0.5
+        let (lo, hi) = local_bounds(&l).expect("spot bounds");
+        // Cone points strictly downward from y=10 to y=2; nothing above y=10 is included.
+        assert!((hi[1] - 10.0).abs() < 1e-4);
+        assert!((lo[1] - 2.0).abs() < 1e-4);
+        // Horizontal radius is 8 * sin(30°) = 4.0 (half of full 8m sphere).
+        assert!((lo[0] - -4.0).abs() < 1e-4);
+        assert!((hi[0] - 4.0).abs() < 1e-4);
+        assert!((lo[2] - -4.0).abs() < 1e-4);
+        assert!((hi[2] - 4.0).abs() < 1e-4);
+        let mut table = LightGpuTable::new();
+        table.rebuild(&[l]);
+        assert!(walk(table.nodes(), [0.0, 12.0, 0.0]).0.is_empty());
+        assert_eq!(walk(table.nodes(), [0.0, 6.0, 0.0]).0, vec![0]);
     }
 }

@@ -1,4 +1,4 @@
-import { type Drawing, type DrawingItem, resolveDrawing } from '@forgeax/engine-modeling';
+import { type Drawing, type DrawingItem, resolveDrawing } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { REF, SHEET_VIEWS } from '../reference.ts';
 import { checkTurnaround, headUnits, RUFFLE_TOOTH_WIDTH, TURNAROUND, viewDisagreements } from '../turnaround.ts';

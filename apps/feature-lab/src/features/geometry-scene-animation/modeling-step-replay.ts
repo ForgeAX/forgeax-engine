@@ -1,12 +1,8 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { defineSystem, Update } from '@forgeax/engine/ecs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
-import {
-  captureModels,
-  decodeSnapshot,
-  loadModelingKernelPoly,
-  model,
-} from '@forgeax/engine/modeling/poly';
+import { loadModelingKernelPoly, model } from '@forgeax/engine/modeling';
+import { captureModels, decodeSnapshot } from '@forgeax/engine/modeling/recipes';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine/types';
 // Case C-105 (Modeling Studio) is the acceptance asset; the player replays its build.

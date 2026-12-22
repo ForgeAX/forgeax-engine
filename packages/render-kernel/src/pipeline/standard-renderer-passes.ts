@@ -1,3 +1,5 @@
+import { clusterTriangleIds } from './cluster-triangle-ids.js';
+import { activeForwardDecals, resolveDecalRoute } from './forward-decal-route.js';
 import type { StandardRendererPassHost } from './standard-renderer-pass-host.js';
 import {
   buildStandardTopologyMemoInput,
@@ -51,10 +53,14 @@ import {
   type ForwardScreenDataShaders,
   type ForwardScreenShadowConfig,
   formatClusterLodShadowCacheKey,
+  forwardShadowFilter,
   getOrRegisterFallbackBiasedOrCustomShader,
   HWRT_DIR_SHADOW_UBO_FLOATS,
   hasRenderableDebugLines,
   isCameraReflected,
+  isDirectionalShadowCaster,
+  isSimpleMobileView,
+  isVirtualShadowMapOptionEnabled,
   type KernelDeferredSsrShaders,
   type KernelDepthPyramidShaders,
   KernelShadowCacheController,
@@ -66,11 +72,12 @@ import {
   kernelMat4OrthoReverseZ,
   type LensPostFrameHandles,
   LensPostResources,
+  LocalExposureResources,
   MAX_CSM_ARRAY_LAYERS,
   type MotionBlurFrameHandles,
   MotionBlurResources,
-  mergeClusterLodPlansWithVsm,
   needsForwardInDeferred,
+  normalizeSceneScale,
   type OpaqueFogShaderCache,
   overlayFrameShaders,
   packBackgroundCubeUniform,
@@ -90,6 +97,7 @@ import {
   resolveBloomQualityLevel,
   resolveClusterLodTopologyOverlay,
   resolveContactShadowLight,
+  resolveForwardVisibility,
   resolveRenderScaledExtent,
   resolveSceneFormatShaderOverrides,
   resolveStandardOutputV2Route,
@@ -107,14 +115,7 @@ import {
   WGSL_KERNEL_DEFERRED_GBUFFER_VISIBLE_SURFACE_UNTEXTURED_SKINNED,
 } from '@forgeax/engine-shader/kernel-srp';
 import type { FrameRecorder } from '../command-stream.js';
-import {
-  gpuTextureFormatToCode,
-  TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8,
-  TEXTURE_FORMAT_DEPTH32_FLOAT,
-  TEXTURE_FORMAT_DEPTH32_FLOAT_STENCIL8,
-  TEXTURE_FORMAT_RGBA32_UINT,
-  type TextureFormatCode,
-} from '../dynamic-texture.js';
+import { gpuTextureFormatToCode, TEXTURE_FORMAT_RGBA32_UINT } from '../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../errors.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type {
@@ -132,11 +133,13 @@ import {
   VIEW_UNIFORM_SLOT_STRIDE,
 } from '../pso-key.js';
 import { compileOrReuseSrpKernelGraph } from '../srp/index.js';
+import { resolveStandardDepthFormat } from '../srp/stages/targets.js';
 import type {
   KernelClusterFallbackTextureMeta,
   KernelClusterLightingStats,
 } from './cluster-lighting.js';
 import { createKernelHdrpAoShaders, type KernelHdrpAoShaders } from './features/gtao-feature.js';
+import { packPlanarDepthPrefilterUbo } from './features/planar-reflection-feature.js';
 import { packForwardScreenShadowUniformBuffer } from './forward-shadow-uniform-pack.js';
 import {
   createStandardOutputV2ParamsBuffer,
@@ -155,27 +158,20 @@ import {
   KERNEL_VERTEX_LAYOUT_DEBUG_LINES,
   KERNEL_VERTEX_LAYOUT_SKINNED,
   KERNEL_VERTEX_LAYOUT_STANDARD,
-  WGSL_KERNEL_4BGL_DEPTH,
-  WGSL_KERNEL_4BGL_NORMAL,
-  WGSL_KERNEL_DEBUG_LINES,
-  WGSL_KERNEL_ENV_BACKGROUND,
-  WGSL_KERNEL_ENV_BACKGROUND_CUBE,
-  WGSL_KERNEL_FXAA,
-  WGSL_KERNEL_PRESENT_BLIT,
-  WGSL_KERNEL_SKYBOX,
-  WGSL_KERNEL_TONEMAP_LINEAR_LDR_LUT,
-  WGSL_KERNEL_TONEMAP_OUTPUT_LUT,
-  WGSL_KERNEL_UI_OVERLAY,
-  WGSL_KERNEL_UI_OVERLAY_STRAIGHT,
 } from './shaders.js';
 import {
+  KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT,
+  KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KernelViewUniform,
 } from './shared-shaders.js';
+import {
+  resolveStandardFormatShaderSource,
+  type StandardFormatShaderKind,
+} from './standard-format-shaders.js';
 import type { KernelStandardGraphTopology } from './standard-graph.js';
 import {
-  buildStandardPipelinedCulls,
   disposeStandardPassShaderCaches,
   StandardClusterLightingController,
   selectStandardFallbackDraws,
@@ -229,10 +225,10 @@ export class StandardRendererPasses {
   private cachedMatFlagsRev = -1;
   private cachedHasTexturedMat = false;
   private cachedHasCustomMaskedMat = false;
-  private cachedHasCustomOpaqueMat = false;
   private cachedHasForwardOnlyDeferredMat = false;
   private cachedHasDeferredGbufferMat = false;
   private cachedHasUncoveredForwardScreenShadowMat = false;
+  private cachedSupportsSceneSunReceiver = false;
   private cachedHasFullDeferredContextYMat = false;
   private readonly topologyMemo = new StandardTopologyMemoizer();
   private readonly savedViewProjScratch = new Float32Array(16);
@@ -255,6 +251,7 @@ export class StandardRendererPasses {
     draw: KernelUniformFallbackDraw,
     flags: number,
     routeB = false,
+    filter?: number,
   ): ShaderProgramId =>
     getOrRegisterFallbackBiasedOrCustomShader(
       this.formatMatchedShaders,
@@ -262,6 +259,7 @@ export class StandardRendererPasses {
       draw,
       flags,
       routeB,
+      filter,
     );
   private readonly forwardShadowPunctualShaders = new Map<string, ShaderProgramId>();
   private deferredVisibleSurfaceShaders: DeferredVisibleSurfaceShaderSet | undefined;
@@ -313,6 +311,10 @@ export class StandardRendererPasses {
   private readonly prevPlanarShadowSplits = new Float32Array(4);
   private readonly planarSkyboxUboF32 = new Float32Array(28);
   private readonly planarSkyboxUboBytes: Uint8Array;
+  private readonly planarDepthPrefilterUboF32 = new Float32Array(28);
+  private readonly planarDepthPrefilterUboBytes = new Uint8Array(
+    this.planarDepthPrefilterUboF32.buffer,
+  );
   private readonly planarBackgroundCubeUboF32 = new Float32Array(BACKGROUND_CUBE_UBO_FLOATS);
   private readonly planarBackgroundCubeUboBytes: Uint8Array;
   readonly cascadeVps: readonly Float32Array[] = Array.from(
@@ -378,6 +380,10 @@ export class StandardRendererPasses {
   private readonly fxaaUboBytes: Uint8Array;
   private readonly lensPost: LensPostResources;
   private activeLensPost: LensPostFrameHandles = EMPTY_LENS_POST_HANDLES;
+  private localResources: LocalExposureResources | undefined;
+  get localExposureStatus() {
+    return this.localResources?.status ?? 'off';
+  }
   private readonly motionBlur: MotionBlurResources;
   private activeMotionBlur: MotionBlurFrameHandles = EMPTY_MOTION_BLUR_HANDLES;
   private readonly fallbackSceneUboF32 = new Float32Array(FALLBACK_SCENE_UBO_FLOATS);
@@ -528,9 +534,10 @@ export class StandardRendererPasses {
 
   private computeCascadeShadowMatrices(
     camera: KernelStandardCameraInput,
-    light: KernelStandardLightInput,
+    light: KernelStandardLightInput | undefined,
     tileDim: number,
   ): number {
+    if (!light) return 0;
     const cascadeCount = Math.max(1, Math.min(4, light.cascadeCount ?? 1));
     const rawDir = light.direction ?? [-0.5, -1.0, -0.3];
     const len = Math.hypot(rawDir[0], rawDir[1], rawDir[2]);
@@ -715,15 +722,17 @@ export class StandardRendererPasses {
     lights: readonly KernelStandardLightInput[],
     startSlot: number,
     dirIdx: number,
+    virtual: boolean,
   ): {
     readonly dirSlotCount: number;
     readonly nextSlot: number;
     readonly spotShadows: readonly KernelStandardSpotShadowState[];
-    readonly spotShadowSlots: readonly { readonly lightIndex: number; readonly slot: number }[];
+    readonly spotShadowSlots: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>;
   } {
     let nonPointSlots = startSlot;
-    const spotShadowSlots: { readonly lightIndex: number; readonly slot: number }[] = [];
-    for (let i = 0; i < lights.length && nonPointSlots < 4; i++) {
+    const spotShadowSlots: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>[number][] =
+      [];
+    for (let i = 0; !virtual && i < lights.length && nonPointSlots < 4; i++) {
       const l = lights[i] as KernelStandardLightInput;
       if (l.kind !== 'directional' || i === dirIdx || l.castShadow !== true || l.intensity <= 0) {
         continue;
@@ -754,7 +763,11 @@ export class StandardRendererPasses {
       const atlasSlot = nonPointSlots;
       this.computeSpotOrPointShadowMatrix(atlasSlot, camera, l);
       spotShadows.push({ lightIndex: i, localSlot, atlasSlot });
-      spotShadowSlots.push({ lightIndex: i, slot: atlasSlot });
+      spotShadowSlots.push({
+        lightIndex: i,
+        slot: atlasSlot,
+        volumetricShadowEntity: l.volumetricShadowEntity,
+      });
       nonPointSlots += 1;
     }
     return { dirSlotCount, nextSlot: nonPointSlots, spotShadows, spotShadowSlots };
@@ -785,6 +798,7 @@ export class StandardRendererPasses {
     camera: KernelStandardCameraInput,
     lights: readonly KernelStandardLightInput[],
     elapsedSeconds?: number | undefined,
+    virtualShadowMap?: KernelStandardFrameInput['virtualShadowMap'],
   ): {
     readonly dirIdx: number;
     readonly dirCascadeCount: number;
@@ -793,23 +807,27 @@ export class StandardRendererPasses {
     readonly atlas: ShadowAtlasLayout;
     readonly spotShadows: readonly KernelStandardSpotShadowState[];
     readonly pointShadows: readonly KernelStandardPointShadowState[];
-    readonly spotShadowSlots: readonly { readonly lightIndex: number; readonly slot: number }[];
+    readonly spotShadowSlots: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>;
   } {
-    const dirIdx = lights.findIndex(
-      (l) => l.kind === 'directional' && l.castShadow === true && l.intensity > 0,
+    // VSM needs a directional light ID, but no cascade slots. Local lights keep their own arrays.
+    const virtual = isVirtualShadowMapOptionEnabled(virtualShadowMap);
+    const dirIdx = lights.findIndex(isDirectionalShadowCaster);
+    const hasAnyPointShadow =
+      this.host.supportsScene4Bgl &&
+      lights.some((l) => l.kind === 'point' && l.castShadow === true && l.intensity > 0);
+    const effectiveTileDim = resolveEffectiveShadowTileDim(
+      lights,
+      this.host.shadowMapSize,
+      hasAnyPointShadow,
+      this.host.supportsScene4Bgl,
     );
+    const dirCascadeCount = this.computeCascadeShadowMatrices(
+      camera,
+      virtual ? undefined : lights[dirIdx],
+      hasAnyPointShadow ? Math.min(effectiveTileDim, 512) : effectiveTileDim,
+    );
+    const spotRes = this.computeSpotShadowSlots(camera, lights, dirCascadeCount, dirIdx, virtual);
     if (!this.host.supportsScene4Bgl) {
-      const effectiveTileDim = resolveEffectiveShadowTileDim(
-        lights,
-        this.host.shadowMapSize,
-        false,
-      );
-      let dirCascadeCount = 0;
-      if (dirIdx >= 0) {
-        const dirLight = lights[dirIdx] as KernelStandardLightInput;
-        dirCascadeCount = this.computeCascadeShadowMatrices(camera, dirLight, effectiveTileDim);
-      }
-      const spotRes = this.computeSpotShadowSlots(camera, lights, dirCascadeCount, dirIdx);
       const totalSlots = Math.min(4, spotRes.nextSlot);
       const spotShadowSlots = spotRes.spotShadowSlots.filter((entry) => entry.slot < 4);
       const spotShadows = spotRes.spotShadows.filter((entry) => entry.atlasSlot < 4);
@@ -824,23 +842,6 @@ export class StandardRendererPasses {
         spotShadowSlots,
       };
     }
-    const hasAnyPointShadow = lights.some(
-      (l) => l.kind === 'point' && l.castShadow === true && l.intensity > 0,
-    );
-    const effectiveTileDim = resolveEffectiveShadowTileDim(
-      lights,
-      this.host.shadowMapSize,
-      hasAnyPointShadow,
-    );
-    let dirCascadeCount = 0;
-    let nonPointSlots = 0;
-    if (dirIdx >= 0) {
-      const dirLight = lights[dirIdx] as KernelStandardLightInput;
-      const dirTileDim = hasAnyPointShadow ? Math.min(effectiveTileDim, 512) : effectiveTileDim;
-      nonPointSlots = this.computeCascadeShadowMatrices(camera, dirLight, dirTileDim);
-      dirCascadeCount = nonPointSlots;
-    }
-    const spotRes = this.computeSpotShadowSlots(camera, lights, nonPointSlots, dirIdx);
     const { totalSlots, pointShadows } = this.computePointShadowSlots(
       camera,
       lights,
@@ -863,7 +864,7 @@ export class StandardRendererPasses {
       this.lastShadowClippingSig = clipSig;
       this.shadowCache.invalidate();
     }
-    const slotCount = Math.max(1, Math.min(MAX_SHADOW_SLOTS, totalSlots));
+    const slotCount = Math.min(MAX_SHADOW_SLOTS, totalSlots);
     const shadowElapsed = Number.isFinite(elapsedSeconds) ? (elapsedSeconds as number) : 0;
     for (let s = 0; s < slotCount; s++) {
       const cUbo = this.cascadeViewUboF32[s];
@@ -934,6 +935,7 @@ export class StandardRendererPasses {
     if (
       !isMainView ||
       directTargetOutput ||
+      input.compositeOnly === true ||
       !this.host.supportsScene4Bgl ||
       !this.host.supportsForwardExtras
     ) {
@@ -943,12 +945,15 @@ export class StandardRendererPasses {
       input.deferredPath === true ||
       (input.mrtGBuffer === true && input.forwardInlineSsr?.enabled !== true);
     if (!hasGbuffer) return 0;
-    const hasLumen = this.host.features.some(
+    const lumenEntry = this.host.features.find(
       (entry) => entry.enabled !== false && entry.name.includes('lumen'),
     );
-    return hasLumen
-      ? KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT | KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT
-      : 0;
+    if (lumenEntry === undefined) return 0;
+    let flags = KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT | KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT;
+    const ownership = lumenEntry.getOpaqueIndirectOwnership?.();
+    if (ownership?.diffuse) flags |= KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT;
+    if (ownership?.specular) flags |= KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT;
+    return flags;
   }
 
   private resolvePrevElapsedSeconds(
@@ -1018,11 +1023,11 @@ export class StandardRendererPasses {
     directTargetOutput: boolean,
     isMainView: boolean,
     externalOpaqueFog: boolean,
-    vsmDirectionalActive: boolean,
     hwrtDirectionalShadowActive = false,
   ) {
     return {
       externalOpaqueFog,
+      solarTransmittance: input.atmosphereAerial !== undefined,
       surfaceMipBias: input.surfaceMipBias ?? input.camera.surfaceMipBias ?? 0,
       outputDither: input.outputDither ?? input.camera.outputDither,
       premultipliedAlpha: input.premultipliedAlpha ?? input.camera.premultipliedAlpha,
@@ -1032,7 +1037,6 @@ export class StandardRendererPasses {
         isMainView,
       ),
       prevElapsedSeconds: this.resolvePrevElapsedSeconds(input, isMainView),
-      vsmDirectionalActive: isMainView && vsmDirectionalActive,
       hwrtDirectionalShadowActive: isMainView && hwrtDirectionalShadowActive,
     };
   }
@@ -1055,7 +1059,6 @@ export class StandardRendererPasses {
     directModePlusOne = 0,
     directEncodeSrgb = false,
     externalOpaqueFog = false,
-    vsmDirectionalActive?: boolean,
     hwrtDirectionalShadowActive?: boolean,
   ): void {
     const f = view.f32;
@@ -1081,7 +1084,13 @@ export class StandardRendererPasses {
       this.lastShadowCascadeSplits,
       cachedSplitsOverride,
     );
-    view.atlasGrid(atlas.cols, atlas.rows, 1 / atlas.width, 1 / atlas.height);
+    view.atlasGrid(
+      atlas.cols,
+      atlas.rows,
+      1 / atlas.width,
+      1 / atlas.height,
+      this.host.supportsScene4Bgl && hasShadowLight ? dirCascadeCount : 0,
+    );
     const sky = input.skylight;
     const ambient = input.ambientColor ?? this.host.defaultAmbientColor;
     const { shadowBias, shadowNormalBias } = resolveStandardShadowBiases(
@@ -1101,7 +1110,7 @@ export class StandardRendererPasses {
       shadowLightIdx >= 0 ? shadowLightIdx : 0xffff_ffff,
       shadowLightIdx >= 0 ? dirCascadeCount : 0,
     );
-    view.fog(input.fog);
+    view.fog(input.fog, input.camera.preViewTranslation, input.atmosphereAerial);
     packStandardViewTailUniforms(
       f,
       input,
@@ -1127,7 +1136,6 @@ export class StandardRendererPasses {
         directTargetOutput,
         view === this.viewUniform,
         externalOpaqueFog,
-        Boolean(vsmDirectionalActive),
         Boolean(hwrtDirectionalShadowActive),
       ),
     );
@@ -1192,6 +1200,7 @@ export class StandardRendererPasses {
   }
 
   private packViewUniforms(
+    topology: KernelStandardGraphTopology,
     input: Omit<KernelStandardFrameInput, 'objects'>,
     hasShadowLight: boolean,
     shadowLightIdx: number,
@@ -1205,14 +1214,14 @@ export class StandardRendererPasses {
     isMsaa = false,
     directModePlusOne = 0,
     directEncodeSrgb = false,
-    externalOpaqueFog = false,
-    vsmDirectionalActive?: boolean,
-    hwrtDirectionalShadowActive?: boolean,
+    screenDirectionalShadowActive = false,
   ): void {
+    // The primary sun is shadowed even when no atlas layer is allocated.
+    const forwardVsm = topology.virtualShadowMap === true && !topology.deferredPath;
     this.packViewUniformsInto(
       this.viewUniform,
       input,
-      hasShadowLight,
+      hasShadowLight || forwardVsm,
       shadowLightIdx,
       dirCascadeCount,
       atlas,
@@ -1226,9 +1235,8 @@ export class StandardRendererPasses {
       isMsaa,
       directModePlusOne,
       directEncodeSrgb,
-      externalOpaqueFog,
-      vsmDirectionalActive,
-      hwrtDirectionalShadowActive,
+      this.isExternalOpaqueFogActive(topology),
+      screenDirectionalShadowActive || forwardVsm,
     );
   }
 
@@ -1353,76 +1361,14 @@ export class StandardRendererPasses {
     return undefined;
   }
 
-  private resolveFormatShaderSource(
-    kind:
-      | 'normal'
-      | 'depth'
-      | 'envBg'
-      | 'envBgDepth'
-      | 'envBgCube'
-      | 'envBgCubeDepth'
-      | 'skybox'
-      | 'skyboxDepth'
-      | 'fxaa'
-      | 'presentBlit'
-      | 'uiOverlay'
-      | 'debugLines'
-      | 'tonemapLut'
-      | 'tonemapLinearLut',
-  ): string {
-    switch (kind) {
-      case 'normal':
-        return WGSL_KERNEL_4BGL_NORMAL;
-      case 'depth':
-        return WGSL_KERNEL_4BGL_DEPTH;
-      case 'envBg':
-      case 'envBgDepth':
-        return WGSL_KERNEL_ENV_BACKGROUND;
-      case 'envBgCube':
-      case 'envBgCubeDepth':
-        return WGSL_KERNEL_ENV_BACKGROUND_CUBE;
-      case 'skybox':
-      case 'skyboxDepth':
-        return WGSL_KERNEL_SKYBOX;
-      case 'fxaa':
-        return WGSL_KERNEL_FXAA;
-      case 'presentBlit':
-        return WGSL_KERNEL_PRESENT_BLIT;
-      case 'tonemapLut':
-        return WGSL_KERNEL_TONEMAP_OUTPUT_LUT;
-      case 'tonemapLinearLut':
-        return WGSL_KERNEL_TONEMAP_LINEAR_LDR_LUT;
-      case 'uiOverlay':
-        return this.host.uiOverlayStraight
-          ? WGSL_KERNEL_UI_OVERLAY_STRAIGHT
-          : WGSL_KERNEL_UI_OVERLAY;
-      case 'debugLines':
-        return WGSL_KERNEL_DEBUG_LINES;
-    }
-  }
-
   private getOrRegisterFormatShader(
-    kind:
-      | 'normal'
-      | 'depth'
-      | 'envBg'
-      | 'envBgDepth'
-      | 'envBgCube'
-      | 'envBgCubeDepth'
-      | 'skybox'
-      | 'skyboxDepth'
-      | 'fxaa'
-      | 'presentBlit'
-      | 'uiOverlay'
-      | 'debugLines'
-      | 'tonemapLut'
-      | 'tonemapLinearLut',
+    kind: StandardFormatShaderKind,
     colorFormats: readonly GPUTextureFormat[],
   ): ShaderProgramId {
     const key = `${kind}:${colorFormats.join('+')}`;
     const existing = this.formatMatchedShaders.get(key);
     if (existing !== undefined) return existing;
-    const code = this.resolveFormatShaderSource(kind);
+    const code = resolveStandardFormatShaderSource(kind, this.host.uiOverlayStraight);
     if (kind === 'debugLines') {
       const targetFmt = colorFormats[0] ?? this.host.outputFormat;
       const res = this.host.assets.registerShaderProgram({
@@ -1518,6 +1464,7 @@ export class StandardRendererPasses {
       input.camera.ao?.enabled === true ||
       input.camera.sampleCount === 4 ||
       input.camera.bloom?.enabled === true ||
+      input.camera.localExposure !== undefined ||
       input.camera.fxaa === true ||
       input.camera.outputEffects !== undefined ||
       input.skybox !== undefined
@@ -1588,10 +1535,12 @@ export class StandardRendererPasses {
   prepareShadowAtlas(
     camera: KernelStandardCameraInput,
     lights: readonly KernelStandardLightInput[],
+    virtualShadowMap?: KernelStandardFrameInput['virtualShadowMap'],
   ): KernelStandardShadowAtlasState | undefined {
     if (!this.host.supportsScene4Bgl) return undefined;
-    const plan = this.computeShadowSlots(camera, lights);
-    if (plan.totalSlots === 0) return undefined;
+    const plan = this.computeShadowSlots(camera, lights, undefined, virtualShadowMap);
+    if (plan.csmSlotCount === 0) this.typedShadowPool.destroyStaticCsm(this.host.assets);
+    if (plan.totalSlots === 0 && !this.typedShadowPool.csmTextureId) return undefined;
     const ensureRes = this.typedShadowPool.ensure(
       this.host.assets,
       this.typedShadowCache,
@@ -1655,7 +1604,7 @@ export class StandardRendererPasses {
       readonly atlas: ShadowAtlasLayout;
       readonly spotShadows: readonly KernelStandardSpotShadowState[];
       readonly pointShadows: readonly KernelStandardPointShadowState[];
-      readonly spotShadowSlots: readonly { readonly lightIndex: number; readonly slot: number }[];
+      readonly spotShadowSlots: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>;
       readonly cachedShadowTextureId: TextureId | undefined;
       readonly csmShadowTextureId: TextureId | undefined;
       readonly spotShadowTextureId: TextureId | undefined;
@@ -1729,7 +1678,12 @@ export class StandardRendererPasses {
         shadowClearFullStaticAtlas: false,
       });
     }
-    const plan = this.computeShadowSlots(input.camera, input.lights ?? [], input.elapsedSeconds);
+    const plan = this.computeShadowSlots(
+      input.camera,
+      input.lights ?? [],
+      input.elapsedSeconds,
+      input.virtualShadowMap,
+    );
     const hasShadowLight = plan.totalSlots > 0;
     const cascadeCount = Math.max(1, plan.totalSlots);
     const csmTileDim = plan.atlas.tileDim;
@@ -1806,7 +1760,7 @@ export class StandardRendererPasses {
       csmShadowTextureId: ensured.csmTextureId,
       spotShadowTextureId: ensured.spotTextureId,
       pointShadowTextureId: ensured.pointTextureId,
-      csmArrayLayers: ensured.shapes.csmArrayLayers,
+      csmArrayLayers: plan.csmSlotCount > 0 ? ensured.shapes.csmArrayLayers : 0,
       spotArrayLayers: ensured.shapes.spotArrayLayers,
       pointCubeArrayLayers: ensured.shapes.pointCubeArrayLayers,
       csmTileDim,
@@ -2106,7 +2060,7 @@ export class StandardRendererPasses {
       readonly dirCascadeCount: number;
       readonly shadowLightIdx: number;
       readonly pointShadows: readonly { readonly lightIndex: number; readonly baseSlot: number }[];
-      readonly spotShadowSlots: readonly { readonly lightIndex: number; readonly slot: number }[];
+      readonly spotShadowSlots: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>;
     },
     width: number,
     height: number,
@@ -2155,10 +2109,6 @@ export class StandardRendererPasses {
         (f as { readonly isZeroPassBridge?: boolean }).isZeroPassBridge !== true &&
         (f.name.includes('gtao') || f.name.includes('ssr')),
     );
-    if (hasEnabledForwardGbufferFeature || this.hasUncoveredForwardScreenShadowMaterial()) {
-      this.lastForwardScreenShadowFallbackReason = 'coverage';
-      return undefined;
-    }
     const targetFormat = this.resolveForwardScreenShadowTargetFormat(
       directional,
       plan.lights.length,
@@ -2170,6 +2120,20 @@ export class StandardRendererPasses {
       this.lastForwardScreenShadowFallbackReason = 'no-shadow-lights';
       return undefined;
     }
+    this.ensureMaterialFlagCache();
+    // The dedicated receiver owns the explicit 2D PMREM and packed punctual/AO channels.
+    // Never replace either contract with a single red-channel sample.
+    const sceneReceiver =
+      targetFormat.format === 'r8unorm' &&
+      !input.envPrefilter2dTextureId &&
+      this.cachedSupportsSceneSunReceiver;
+    if (
+      hasEnabledForwardGbufferFeature ||
+      (!sceneReceiver && this.cachedHasUncoveredForwardScreenShadowMat)
+    ) {
+      this.lastForwardScreenShadowFallbackReason = 'coverage';
+      return undefined;
+    }
     const spotMode: false | 'uniform' | 'compact' = !plan.spot
       ? false
       : pointShadowsPublished
@@ -2178,6 +2142,7 @@ export class StandardRendererPasses {
     const cfg: ForwardScreenShadowConfig = {
       enabled: true,
       format: targetFormat.format,
+      sceneReceiver,
       directional,
       contact: hasContactShadow,
       ambientOcclusion,
@@ -2201,7 +2166,7 @@ export class StandardRendererPasses {
     input: Omit<KernelStandardFrameInput, 'objects'>,
     sh: {
       readonly shadowLightIdx: number;
-      readonly spotShadowSlots: readonly { readonly lightIndex: number; readonly slot: number }[];
+      readonly spotShadowSlots: NonNullable<KernelStandardPipelineFrame['spotShadowSlots']>;
     },
     cfg: ForwardScreenShadowConfig,
     width: number,
@@ -2300,9 +2265,10 @@ export class StandardRendererPasses {
       topology.forwardInlineSsr === true ||
       topology.forwardFullDepthSsao === true ||
       topology.forwardScreenRoute === 'route-a' ||
-      topology.forwardScreenRoute === 'route-b';
+      (topology.forwardScreenRoute === 'route-b' && topology.aoEnabled === true);
     const needAo =
       topology.deferredAo === true ||
+      topology.forwardSsaoScale !== undefined ||
       topology.aoEnabled === true ||
       topology.forwardFullDepthSsao === true;
     const needSsr = topology.deferredSsr === true;
@@ -2350,7 +2316,10 @@ export class StandardRendererPasses {
       (f) => f.enabled !== false && f.name.includes('auto-exposure'),
     );
     const needsPostSceneColorHalf =
-      topology.bloomEnabled || topology.hasLensFlare === true || hasAutoExposure;
+      topology.bloomEnabled ||
+      topology.hasLensFlare === true ||
+      topology.localExposure !== undefined ||
+      hasAutoExposure;
     this.activeLensPost = this.lensPost.prepareFrame(
       input.camera,
       effectiveOutputFormat,
@@ -2428,17 +2397,32 @@ export class StandardRendererPasses {
     };
   }
 
-  private resolveGpuDrivenTopologyOverlays(
+  private prepareOverlays(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     baseBuilt: { readonly topology: KernelStandardGraphTopology; readonly topoKey: string },
-    sh: Parameters<StandardRendererPassHost['prepareClusterLodForTopology']>[1] &
-      Parameters<StandardRendererPassHost['prepareVirtualShadowMapForTopology']>[4],
+    sh: Parameters<StandardRendererPassHost['prepareClusterLodForTopology']>[1] & {
+      readonly shadowLightIdx: number;
+    },
     activeFeatures: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
     width: number,
     height: number,
   ) {
+    if (input.camera.localExposure)
+      this.localResources ??= new LocalExposureResources(this.host.assets);
+    const postBuilt =
+      this.localResources?.prepareGraph(
+        baseBuilt,
+        this.host,
+        input,
+        activeFeatures,
+        baseBuilt.topology.hdrFormat,
+      ) ?? baseBuilt;
+    // Triangle visualization needs emission metadata, but must not schedule the
+    // depth-biased cluster debug raster. The VB hit already names the winning primitive.
     const clusterLodBundle = this.host.prepareClusterLodForTopology(
-      input,
+      clusterTriangleIds in input && input[clusterTriangleIds] === true
+        ? { ...input, clusterLodDebug: true }
+        : input,
       sh,
       this.cascadeVps,
       this.cascadeCullVps,
@@ -2449,7 +2433,7 @@ export class StandardRendererPasses {
     );
     const clusterBuilt = resolveClusterLodTopologyOverlay(
       input.clusterLodDebug,
-      baseBuilt,
+      postBuilt,
       clusterLodBundle,
     );
     const visBuilt = this.resolveVisibilityTopologyOverlay(
@@ -2460,22 +2444,54 @@ export class StandardRendererPasses {
       height,
       clusterLodBundle.mainPlan,
     );
-    const virtualShadowMapPlan = this.host.prepareVirtualShadowMapForTopology(
+    const preparedVsm = this.host.prepareVirtualShadowMapForTopology(
       input,
       visBuilt.topology,
       width,
       height,
-      sh,
+      sh.shadowLightIdx,
       visBuilt.topology.hasContactShadow === true,
     );
+    if (preparedVsm && !preparedVsm.ok) return preparedVsm;
+    const virtualShadowMapPlan = preparedVsm?.value;
     const vsmBuilt = resolveVirtualShadowMapTopologyOverlay(visBuilt, virtualShadowMapPlan);
+    const lighting = this.ensureOptionalDeferredShaders(vsmBuilt.topology);
+    if (!lighting.ok) return lighting;
+    const geometryRoutingPlan = this.host.prepareGeometryRoutingForTopology(
+      input,
+      vsmBuilt.topology.sampleCount ?? 1,
+      visBuilt.visibilityPlan?.active === true,
+      clusterLodBundle.mainPlan,
+    );
+    const wantRouting = geometryRoutingPlan?.active === true;
     return {
-      topology: vsmBuilt.topology,
-      topoKey: vsmBuilt.topoKey,
+      topology: wantRouting
+        ? { ...vsmBuilt.topology, geometryRoutingDebug: true }
+        : vsmBuilt.topology,
+      topoKey: wantRouting ? `${vsmBuilt.topoKey}:grdbg` : vsmBuilt.topoKey,
       clusterLodBundle,
       visibilityPlan: visBuilt.visibilityPlan,
       virtualShadowMapPlan,
+      geometryRoutingPlan,
     };
+  }
+
+  private canUseGeneralOcclusion(
+    input: Omit<KernelStandardFrameInput, 'objects'>,
+    directTargetOutput: boolean,
+    sampleCount: number,
+    hasScreenShadow: boolean,
+  ): boolean {
+    return (
+      input.visibleSurface === undefined &&
+      input.occlusionCulling === true &&
+      input.geometryLane !== 'direct' &&
+      !directTargetOutput &&
+      input.outputDepthTextureId === undefined &&
+      sampleCount === 1 &&
+      !hasScreenShadow &&
+      this.host.supportsHzbOcclusion()
+    );
   }
 
   prepareFrameGraph(
@@ -2561,9 +2577,14 @@ export class StandardRendererPasses {
 
     const forwardShadowScale =
       !directCfg.directTargetOutput && input.renderScale !== undefined && input.renderScale < 0.999
-        ? Math.max(0.5, Math.min(1, Math.round(input.renderScale * 100) / 100))
+        ? normalizeSceneScale(input.renderScale, input.fixedSceneScale)
         : undefined;
-    const forwardShadowExtent = resolveRenderScaledExtent(width, height, forwardShadowScale);
+    const forwardShadowExtent = resolveRenderScaledExtent(
+      width,
+      height,
+      forwardShadowScale,
+      input.fixedSceneScale,
+    );
     const forwardScreenShadow = this.resolveForwardScreenShadowConfig(
       input,
       sh,
@@ -2585,15 +2606,12 @@ export class StandardRendererPasses {
           )
         : undefined;
 
-    const generalOcclusionActive =
-      input.visibleSurface === undefined &&
-      input.occlusionCulling === true &&
-      input.geometryLane !== 'direct' &&
-      !directCfg.directTargetOutput &&
-      input.outputDepthTextureId === undefined &&
-      sampleCount === 1 &&
-      forwardScreenShadow === undefined &&
-      this.host.supportsHzbOcclusion();
+    const generalOcclusionActive = this.canUseGeneralOcclusion(
+      input,
+      directCfg.directTargetOutput,
+      sampleCount,
+      forwardScreenShadow !== undefined,
+    );
     this.host.syncOcclusionCullingFrame(input, generalOcclusionActive, width, height);
     const effectiveShaders =
       deferredVsShaders === undefined
@@ -2616,12 +2634,24 @@ export class StandardRendererPasses {
       effectiveHeadless,
       forwardScreenShadow === undefined
         ? undefined
-        : { format: forwardScreenShadow.format, neutral: forwardScreenShadow.neutral },
+        : {
+            format: forwardScreenShadow.format,
+            neutral: forwardScreenShadow.neutral,
+            sceneReceiver: forwardScreenShadow.sceneReceiver === true,
+          },
       activeFeatures,
       effectiveHdrFormat,
     );
-    const { topology, topoKey, clusterLodBundle, visibilityPlan, virtualShadowMapPlan } =
-      this.resolveGpuDrivenTopologyOverlays(input, baseBuilt, sh, activeFeatures, width, height);
+    const overlays = this.prepareOverlays(input, baseBuilt, sh, activeFeatures, width, height);
+    if ('ok' in overlays) return overlays;
+    const {
+      topology,
+      topoKey,
+      clusterLodBundle,
+      visibilityPlan,
+      virtualShadowMapPlan,
+      geometryRoutingPlan,
+    } = overlays;
     const debugLinesTargetFormat: GPUTextureFormat | undefined = !topology.hasDebugLines
       ? undefined
       : topology.directTargetOutput === true
@@ -2636,8 +2666,6 @@ export class StandardRendererPasses {
           })
         : effectiveShaders;
 
-    const optionalShadersRes = this.ensureOptionalDeferredShaders(topology);
-    if (!optionalShadersRes.ok) return optionalShadersRes;
     if (width > 0 && height > 0) {
       syncHostVisibleAndTemporalFrame(
         this.host,
@@ -2665,6 +2693,7 @@ export class StandardRendererPasses {
       hasContactShadow,
     );
     this.packViewUniforms(
+      topology,
       input,
       sh.hasShadowLight,
       sh.shadowLightIdx,
@@ -2678,9 +2707,7 @@ export class StandardRendererPasses {
       sampleCount > 1,
       directEnc.modePlusOne,
       directEnc.encodeSrgb,
-      this.isExternalOpaqueFogActive(topology),
-      topology.virtualShadowMap === true,
-      hwrtShadowState.hwrtActive,
+      hwrtShadowState.hwrtActive || topology.forwardScreenShadow?.sceneReceiver === true,
     );
     const v2Route =
       input.directOutput === true && input.deferredPath !== true
@@ -2710,6 +2737,7 @@ export class StandardRendererPasses {
         hdrpAoShaders: this.hdrpAoShaders,
         forwardRouteAShaders: this.forwardRouteAShaders,
         forwardRouteBShaders: this.forwardRouteBShaders,
+        projectedDecalHandle: activeForwardDecals(activeFeatures, topology),
         opaqueFogShaders: this.opaqueFogShaders,
         defaultShadowSampler: this.host.resources.defaultShadowSampler,
         onGtaoHistoryAdvance: (frames) => {
@@ -2743,6 +2771,7 @@ export class StandardRendererPasses {
       clusterLodBundle,
       visibilityBufferPlan: visibilityPlan,
       virtualShadowMapPlan,
+      geometryRoutingPlan,
       graph: graphRes.value,
     });
   }
@@ -2776,7 +2805,7 @@ export class StandardRendererPasses {
     }
     const scale =
       input.renderScale !== undefined && input.renderScale < 0.999
-        ? Math.max(0.5, Math.min(1, Math.round(input.renderScale * 100) / 100))
+        ? normalizeSceneScale(input.renderScale, input.fixedSceneScale)
         : 1;
     const histW = Math.max(1, Math.round(width * scale));
     const histH = Math.max(1, Math.round(height * scale));
@@ -2834,9 +2863,7 @@ export class StandardRendererPasses {
     hasContactShadow: boolean,
     effectiveOutputFormat: GPUTextureFormat,
     effectiveHeadless: boolean,
-    forwardScreenShadow?:
-      | { readonly format: 'r8unorm' | 'rgba8unorm'; readonly neutral: boolean }
-      | undefined,
+    forwardScreenShadow?: KernelStandardGraphTopology['forwardScreenShadow'],
     featuresOverride?: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
     hdrFormatOverride?: GPUTextureFormat,
   ) {
@@ -2888,6 +2915,7 @@ export class StandardRendererPasses {
       {
         hasDebugLines,
         hasUiOverlay,
+        nativeUi: hasUiOverlay ? this.host.nativeUi : undefined,
         hasOpaqueDepthSnapshot,
         hasOpaqueColorSnapshot,
         hasPlanarReflectionInline,
@@ -2920,6 +2948,7 @@ export class StandardRendererPasses {
           hasTransparent: effectiveHasTransparent,
           hasDebugLines,
           hasUiOverlay,
+          nativeUi: hasUiOverlay ? this.host.nativeUi : undefined,
           directTargetOutput: directCfg.directTargetOutput,
           ...(input.directNeedsPresentBlit === true ? { directNeedsPresentBlit: true } : {}),
           outputColorFormats: directCfg.outputColorFormats,
@@ -2946,7 +2975,14 @@ export class StandardRendererPasses {
           waterUnderwater: input.waterUnderwater === true,
           ...(forwardScreenShadow === undefined ? {} : { forwardScreenShadow }),
           forwardPositionOnlyDepth: this.host.forwardPositionOnlyDepth,
-          forwardScreenRoute: forwardScreenRouteInput,
+          forwardScreenRoute: resolveDecalRoute(
+            this.host,
+            input,
+            features,
+            forwardScreenRouteInput,
+            directCfg.directTargetOutput,
+            forwardScreenShadow !== undefined,
+          ),
           hasTypedShadowArrays: sh.hasShadowLight,
           csmArrayLayers,
           spotArrayLayers: sh.spotArrayLayers,
@@ -3039,61 +3075,53 @@ export class StandardRendererPasses {
       barrelDistortionTextureId?: TextureId | undefined;
     },
   ): void {
-    let deferredSceneDataTextureId: TextureId | undefined;
-    if (
+    const needsSceneData =
       topology.hasDeferredSceneData === true ||
       topology.deferredSsr === true ||
-      topology.deferredVisibleSurface === true
-    ) {
-      const sdExt = resolveRenderScaledExtent(width, height, topology.renderScale);
+      topology.deferredVisibleSurface === true;
+    const extent =
+      needsSceneData || topology.hasLabeledSceneDepth
+        ? resolveRenderScaledExtent(width, height, topology.renderScale, topology.fixedSceneScale)
+        : undefined;
+    out.deferredSceneDataTextureId = undefined;
+    if (extent && needsSceneData) {
       const sdSlot = this.host.historyPool.acquire('deferred.scene-data.temporal', {
-        width: sdExt.width,
-        height: sdExt.height,
+        width: extent.width,
+        height: extent.height,
         format: gpuTextureFormatToCode(
           topology.rgba16floatRenderable === false ? 'rgba8unorm' : 'rgba16float',
         ),
         exactLabel: 'standard-scene-temporal',
       });
-      if (sdSlot.ok) deferredSceneDataTextureId = sdSlot.value.write;
+      if (sdSlot.ok) out.deferredSceneDataTextureId = sdSlot.value.write;
     }
-    out.deferredSceneDataTextureId = deferredSceneDataTextureId;
-    let cachedSceneDepthTextureId: TextureId | undefined;
-    if (topology.hasLabeledSceneDepth === true) {
-      const depthExt = resolveRenderScaledExtent(width, height, topology.renderScale);
-      const depthFormatCode: TextureFormatCode =
-        topology.supportsScene4Bgl && topology.supportsDepth32FloatStencil8 === true
-          ? TEXTURE_FORMAT_DEPTH32_FLOAT_STENCIL8
-          : topology.hasStencil === true
-            ? TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8
-            : TEXTURE_FORMAT_DEPTH32_FLOAT;
+    out.cachedSceneDepthTextureId = undefined;
+    if (extent && topology.hasLabeledSceneDepth === true) {
       const sd = this.labeledSceneDepth.ensure(
         this.host.assets,
-        depthExt.width,
-        depthExt.height,
+        extent.width,
+        extent.height,
         'standard-scene-depth',
-        depthFormatCode,
+        gpuTextureFormatToCode(resolveStandardDepthFormat(topology)),
         0x01 | 0x04 | 0x10,
       );
-      if (sd.ok) cachedSceneDepthTextureId = sd.value;
+      if (sd.ok) out.cachedSceneDepthTextureId = sd.value;
     }
-    out.cachedSceneDepthTextureId = cachedSceneDepthTextureId;
-    let deferredVisibleSurfaceTextureId: TextureId | undefined;
-    if (topology.deferredVisibleSurface === true) {
-      const vsExt = resolveRenderScaledExtent(width, height, topology.renderScale);
+    out.deferredVisibleSurfaceTextureId = undefined;
+    if (extent && topology.deferredVisibleSurface === true) {
       const vs = this.labeledVisibleSurface.ensure(
         this.host.assets,
-        vsExt.width,
-        vsExt.height,
+        extent.width,
+        extent.height,
         'visible-surface',
         TEXTURE_FORMAT_RGBA32_UINT,
         0x01 | 0x04 | 0x10,
       );
-      if (vs.ok) deferredVisibleSurfaceTextureId = vs.value;
+      if (vs.ok) out.deferredVisibleSurfaceTextureId = vs.value;
     } else {
       this.labeledVisibleSurface.destroy(this.host.assets);
     }
-    out.deferredVisibleSurfaceTextureId = deferredVisibleSurfaceTextureId;
-    let barrelDistortionTextureId: TextureId | undefined;
+    out.barrelDistortionTextureId = undefined;
     if (topology.hasBarrelDistortion === true) {
       const bd = this.labeledBarrelDistortion.ensure(
         this.host.assets,
@@ -3103,28 +3131,10 @@ export class StandardRendererPasses {
         gpuTextureFormatToCode(topology.hdrFormat),
         0x01 | 0x04 | 0x10,
       );
-      if (bd.ok) barrelDistortionTextureId = bd.value;
+      if (bd.ok) out.barrelDistortionTextureId = bd.value;
     } else {
       this.labeledBarrelDistortion.destroy(this.host.assets);
     }
-    out.barrelDistortionTextureId = barrelDistortionTextureId;
-  }
-
-  private isForwardTwoPhaseHzbActive(
-    prepared: PreparedStandardFrameGraph,
-    isSingleSample: boolean,
-    hasOcclusionRetest: boolean,
-    hasPreOpaqueDepthConsumer: boolean,
-  ): boolean {
-    return (
-      !hasOcclusionRetest &&
-      !hasPreOpaqueDepthConsumer &&
-      prepared.topology.opaqueHzbTwoPhase === true &&
-      isSingleSample &&
-      this.host.supportsScene4Bgl &&
-      prepared.topology.directTargetOutput !== true &&
-      prepared.topology.hasExternalDepthTarget !== true
-    );
   }
 
   private resolveSeededDepthState(prepared: PreparedStandardFrameGraph): {
@@ -3132,21 +3142,10 @@ export class StandardRendererPasses {
     readonly seededMaskedPrepass: boolean;
   } {
     const prepassMode = prepared.topology.prepassMode ?? 'none';
-    const isSingleSample = (prepared.topology.sampleCount ?? 1) === 1;
-    const hasPreOpaqueDepthConsumer =
-      prepared.forwardScreenShadow !== undefined ||
-      prepared.topology.hasContactShadow === true ||
-      prepared.topology.forwardInlineSsr === true ||
-      prepared.topology.forwardFullDepthSsao === true;
-    const hasOcclusionRetest =
-      isSingleSample &&
-      !hasPreOpaqueDepthConsumer &&
-      this.host.features.some((f) => f.enabled !== false && f.stage === 'after-opaque-visible');
-    const forwardTwoPhaseHzb = this.isForwardTwoPhaseHzbActive(
-      prepared,
-      isSingleSample,
-      hasOcclusionRetest,
-      hasPreOpaqueDepthConsumer,
+    const { hasOcclusionRetest, forwardTwoPhaseHzb } = resolveForwardVisibility(
+      prepared.topology,
+      this.host.features,
+      prepassMode,
     );
     const velocityPrimesMainDepth =
       prepared.topology.hasVelocityFeature === true &&
@@ -3162,29 +3161,6 @@ export class StandardRendererPasses {
       seededDepth,
       seededMaskedPrepass: seededDepth && !this.hasAnyCustomMaskedMaterial(),
     };
-  }
-
-  private isForwardSunShadowActive(
-    input: Omit<KernelStandardFrameInput, 'objects'>,
-    prepared: PreparedStandardFrameGraph,
-    skinnedObjectCount: number,
-  ): boolean {
-    return (
-      this.host.supportsScene4Bgl &&
-      prepared.topology.forwardScreenRoute === 'route-a' &&
-      !prepared.directCfg.directTargetOutput &&
-      input.deferredPath !== true &&
-      prepared.overrideShaderId === 0 &&
-      (prepared.topology.sampleCount ?? 1) === 1 &&
-      skinnedObjectCount === 0 &&
-      input.camera.clippingPlane === undefined &&
-      input.camera.clippingPlane1 === undefined &&
-      (input.camera.clippingPlanes?.length ?? 0) === 0 &&
-      (input.lights ?? []).some(
-        (light) => light.kind === 'directional' && light.castShadow === true,
-      ) &&
-      !this.hasAnyCustomOpaqueMaterial()
-    );
   }
 
   private gatherTypedShadowFrameSlices(
@@ -3273,11 +3249,31 @@ export class StandardRendererPasses {
     out.defaultSpotShadowTextureId = this.host.resources.defaultSpotShadowTexture;
     out.ltcLambertTextureId = this.host.resources.ltcLambertTexture;
     out.ltcGgxTextureId = this.host.resources.ltcGgxTexture;
+    out.hasSceneReflectionBindings = this.host.kernel.hasSceneReflectionBindings;
     out.planarReflectionTextureId = this.planarReflectionTexId;
     out.planarReflectionUniformBufferId = this.planarReflectionBufId;
     out.defaultPlanarReflectionTextureId = this.host.resources.defaultPlanarReflectionTexture;
     out.defaultPlanarReflectionUniformBufferId =
       this.host.resources.defaultPlanarReflectionUniformBuffer;
+    const planarPre = input.camera.planarPrefilter;
+    if (prepared.topology.planarDepthPrefilter === true && planarPre !== undefined) {
+      const outFmt = prepared.topology.outputColorFormats?.[0] ?? prepared.topology.outputFormat;
+      out.planarDepthPrefilterShader = this.getOrRegisterFormatShader('planarDepthPrefilter', [
+        outFmt,
+      ]);
+      packPlanarDepthPrefilterUbo(
+        this.planarDepthPrefilterUboF32,
+        input.camera.viewProj,
+        input.camera.position,
+        input.width,
+        input.height,
+        planarPre,
+      );
+      out.planarDepthPrefilterUboBytes = this.planarDepthPrefilterUboBytes;
+    } else {
+      out.planarDepthPrefilterShader = 0;
+      out.planarDepthPrefilterUboBytes = undefined;
+    }
     out.neutralAutoExposureCandidateBuf = this.host.resources.neutralAutoExposureCandidateBuf;
     out.r16floatRenderable = this.host.r16floatRenderable;
     out.rg16floatRenderable = this.host.rg16floatRenderable;
@@ -3285,7 +3281,11 @@ export class StandardRendererPasses {
     out.float16Filterable = this.host.float16Filterable;
     out.supportsCubeArrayDepth = this.host.supportsCubeArrayDepth;
     out.supportsStorageTexture = this.host.supportsStorageTexture;
-    out.forwardScreenRoute = prepared.topology.forwardScreenRoute ?? 'none';
+    // The graph still projects Route A. Only the dedicated receiver overrides
+    // material PSOs. A scene receiver uses its existing shadow-mask binding.
+    out.forwardScreenRoute = prepared.topology.forwardScreenShadow?.sceneReceiver
+      ? 'none'
+      : (prepared.topology.forwardScreenRoute ?? 'none');
     out.externalOpaqueFog = this.isExternalOpaqueFogActive(prepared.topology);
     out.unfoggedOpaque =
       prepared.topology.unfoggedOpaque === true || this.host.unfoggedOpaqueMaterials.size > 0;
@@ -3298,6 +3298,17 @@ export class StandardRendererPasses {
     out.standardOutputV2EncodeUboBytes = this.v2EncodeScratch.bytes;
     out.standardOutputV2FinalUboBytes = this.v2FinalScratch.bytes;
     out.hasRectAreaLights = this.hasAnyRectAreaLight(input.lights);
+    out.forwardLightCounts = this.clusterController.getStats();
+    // Only the scene lighting owner can publish light functions, IES and
+    // cookies. Unknown or extensible bindings keep the full shader.
+    out.simpleMobileView =
+      this.host.kernel.prefersSpecializedOpaquePbr === true &&
+      this.host.assets.sceneLighting === undefined &&
+      isSimpleMobileView(this.viewUniform.f32, this.viewUniform.u32);
+    out.forwardShadowFilter = forwardShadowFilter(
+      sh.shadowLightIdx >= 0 ? input.lights?.[sh.shadowLightIdx] : undefined,
+      this.host.supportsScene4Bgl,
+    );
     out.getStandardOutputV2Shader = this.host.resources.getStandardOutputV2Shader;
     out.getBloomDownsampleComputeShader = this.host.resources.getBloomDownsampleComputeShader;
     out.getUniformPbrShader = this.host.resources.getUniformPbrShader;
@@ -3320,7 +3331,14 @@ export class StandardRendererPasses {
     if (!this.host.supportsScene4Bgl) {
       this.prepareFallbackSceneUniforms(input, prepared, directEnc, fallbackDraws);
     }
-    if (input.camera.viewProj.length >= 16) {
+    if (
+      input.camera.viewProj.length >= 16 &&
+      input.camera.fogStartsAtMirror !== true &&
+      input.camera.skipTemporal !== true &&
+      (this.forwardSsrActiveThisFrame ||
+        input.deferredSsr?.enabled === true ||
+        !this.forwardSsrWasEnabled)
+    ) {
       recordPreviousUnjitteredViewProj(this.forwardSsrPrevViewProj, input.camera);
     }
     const baseClearColor = input.camera.clearColor ?? this.host.defaultClearColor;
@@ -3459,6 +3477,9 @@ export class StandardRendererPasses {
       backgroundCubeTextureId: input.backgroundCubeTextureId,
       backgroundCubeUboBytes: this.backgroundCubeUboBytes,
       envCubeTextureId: input.envCubeTextureId,
+      envCubeSource: input.envCubeSource,
+      envCubeTint: input.envCubeTint,
+      envCubeGroundColor: input.envCubeGroundColor,
       envCubeIntensity: input.envCubeIntensity,
       envCubeMipCount: input.envCubeMipCount,
       envCubePrefiltered: input.envCubePrefiltered,
@@ -3466,6 +3487,7 @@ export class StandardRendererPasses {
       envCubeRotation: input.envCubeRotation,
       envPrefilter2dTextureId: input.envPrefilter2dTextureId,
       envSkySh: input.envSkySh,
+      atmosphereAerial: input.atmosphereAerial,
       skipScene4BglDraw: input.skipScene4BglDraw === true,
       hasTexturedMaterial: false,
       deferredAoConfig: input.deferredAo,
@@ -3481,7 +3503,6 @@ export class StandardRendererPasses {
       hasTransparent: prepared.effectiveHasTransparent,
       skinnedObjectCount,
       supportsScene4Bgl: this.host.supportsScene4Bgl,
-      forwardSunShadowActive: false,
       postSampler: this.host.resources.postSampler,
       defaultMaterialSampler: this.host.resources.defaultMaterialSampler,
       defaultShadowSampler: this.host.resources.defaultShadowSampler,
@@ -3499,6 +3520,7 @@ export class StandardRendererPasses {
       customScreenShadowQueues: this.host.customScreenShadowQueueList,
       customGBufferQueues: this.host.customGBufferQueueList,
       customCardCaptureQueues: this.host.customCardCaptureQueueList,
+      customHitEvalMaterials: this.host.customHitEvalMaterials,
       shaders: prepared.shaders,
       defaultWhiteTexture: this.host.resources.defaultWhiteTexture,
       defaultFlatNormalTexture: this.host.resources.defaultFlatNormalTexture,
@@ -3528,15 +3550,14 @@ export class StandardRendererPasses {
       hdrReadbackTicketId: input.hdrReadbackTicketId,
       ldrReadbackTicketId: input.ldrReadbackTicketId,
       visibleSurfaceReadbackTicketId: input.visibleSurfaceReadbackTicketId,
-      clusterLodPlans: mergeClusterLodPlansWithVsm(
-        prepared.clusterLodBundle.allPlans,
-        prepared.virtualShadowMapPlan,
-      ),
+      clusterLodPlans: prepared.clusterLodBundle.allPlans,
       clusterLodMainPlan: prepared.clusterLodBundle.mainPlan,
       clusterLodShadowPlans: prepared.clusterLodBundle.shadowPlans,
       clusterLodDebugActive: Boolean(
         prepared.topology.clusterLodDebug && prepared.clusterLodBundle.mainPlan?.active,
       ),
+      geometryRoutingPlan: prepared.geometryRoutingPlan,
+      geometryRoutingReadbackTicketId: input.geometryRoutingReadbackTicketId,
       visibilityBufferPlan: prepared.visibilityBufferPlan,
       virtualShadowMapPlan: prepared.virtualShadowMapPlan,
       visibilityHitReadbackTicketId: input.visibilityHitReadbackTicketId,
@@ -3567,12 +3588,14 @@ export class StandardRendererPasses {
       tonemapUboBytes: this.tonemapUboBytes,
       fxaaUboBytes: this.fxaaUboBytes,
       lensPost: this.activeLensPost,
+      localExposure: this.localResources?.active,
       motionBlur: this.activeMotionBlur,
       shadowBindSet: 0,
       lights: input.lights,
       skylight: input.skylight,
       gbufferNormalMode: input.gbufferNormalMode,
       renderScale: prepared.topology.renderScale,
+      fixedSceneScale: prepared.topology.fixedSceneScale,
       deltaSeconds: input.deltaSeconds,
       elapsedSeconds: input.elapsedSeconds,
       userData: input.userData,
@@ -3685,6 +3708,9 @@ export class StandardRendererPasses {
     out.backgroundTextureId = input.backgroundTextureId;
     out.backgroundCubeTextureId = input.backgroundCubeTextureId;
     out.envCubeTextureId = input.envCubeTextureId;
+    out.envCubeSource = input.envCubeSource;
+    out.envCubeTint = input.envCubeTint;
+    out.envCubeGroundColor = input.envCubeGroundColor;
     out.envCubeIntensity = input.envCubeIntensity;
     out.envCubeMipCount = input.envCubeMipCount;
     out.envCubePrefiltered = input.envCubePrefiltered;
@@ -3692,6 +3718,7 @@ export class StandardRendererPasses {
     out.envCubeRotation = input.envCubeRotation;
     out.envPrefilter2dTextureId = input.envPrefilter2dTextureId;
     out.envSkySh = input.envSkySh;
+    out.atmosphereAerial = input.atmosphereAerial;
     out.skipScene4BglDraw = input.skipScene4BglDraw === true;
     out.hasTexturedMaterial = this.hasAnyTexturedMaterial();
     out.deferredAoConfig = input.deferredAo;
@@ -3705,7 +3732,6 @@ export class StandardRendererPasses {
     out.hasTransparent = prepared.effectiveHasTransparent;
     out.skinnedObjectCount = skinnedObjectCount;
     out.supportsScene4Bgl = this.host.supportsScene4Bgl;
-    out.forwardSunShadowActive = this.isForwardSunShadowActive(input, prepared, skinnedObjectCount);
     out.overrideShaderId = prepared.overrideShaderId;
     out.customOpaqueDraws = prepared.customOpaqueDraws;
     out.customTransparentDraws = prepared.customTransparentDraws;
@@ -3717,6 +3743,7 @@ export class StandardRendererPasses {
     out.customScreenShadowQueues = this.host.customScreenShadowQueueList;
     out.customGBufferQueues = this.host.customGBufferQueueList;
     out.customCardCaptureQueues = this.host.customCardCaptureQueueList;
+    out.customHitEvalMaterials = this.host.customHitEvalMaterials;
     out.shaders = prepared.shaders;
     out.hasContactShadow = prepared.hasContactShadow;
     out.hasShadowClipping = this.hasShadowClippingActive(input.camera);
@@ -3741,6 +3768,8 @@ export class StandardRendererPasses {
     out.hdrReadbackTicketId = input.hdrReadbackTicketId;
     out.ldrReadbackTicketId = input.ldrReadbackTicketId;
     out.visibleSurfaceReadbackTicketId = input.visibleSurfaceReadbackTicketId;
+    out.geometryRoutingPlan = prepared.geometryRoutingPlan;
+    out.geometryRoutingReadbackTicketId = input.geometryRoutingReadbackTicketId;
     out.snapshotCopies = input.snapshotCopies;
     out.extraReadbacks = input.extraReadbacks;
     out.outputTextureId = prepared.directCfg.outputTextureIds[0];
@@ -3751,11 +3780,13 @@ export class StandardRendererPasses {
     out.fallbackDraws = fallbackDraws;
     out.bloomFormat = this.host.bloomFormat;
     out.lensPost = this.activeLensPost;
+    out.localExposure = this.localResources?.active;
     out.motionBlur = this.activeMotionBlur;
     out.lights = input.lights;
     out.skylight = input.skylight;
     out.gbufferNormalMode = input.gbufferNormalMode;
     out.renderScale = prepared.topology.renderScale;
+    out.fixedSceneScale = prepared.topology.fixedSceneScale;
     const preExpState = this.preExposureController.getCurrent();
     out.deltaSeconds = input.deltaSeconds;
     out.elapsedSeconds = input.elapsedSeconds;
@@ -3776,21 +3807,11 @@ export class StandardRendererPasses {
     const flags = scanStandardMaterialFlags(this.host.materials);
     this.cachedHasTexturedMat = flags.hasTextured;
     this.cachedHasCustomMaskedMat = flags.hasCustomMasked;
-    this.cachedHasCustomOpaqueMat = flags.hasCustomOpaque;
     this.cachedHasForwardOnlyDeferredMat = flags.hasForwardOnlyDeferred;
     this.cachedHasDeferredGbufferMat = flags.hasDeferredGbuffer;
     this.cachedHasUncoveredForwardScreenShadowMat = flags.hasUncoveredForwardScreenShadow;
+    this.cachedSupportsSceneSunReceiver = flags.supportsSceneSunReceiver;
     this.cachedHasFullDeferredContextYMat = flags.hasFullDeferredContextY;
-  }
-
-  private hasUncoveredForwardScreenShadowMaterial(): boolean {
-    this.ensureMaterialFlagCache();
-    return this.cachedHasUncoveredForwardScreenShadowMat;
-  }
-
-  private hasAnyCustomOpaqueMaterial(): boolean {
-    this.ensureMaterialFlagCache();
-    return this.cachedHasCustomOpaqueMat;
   }
 
   private hasAnyCustomMaskedMaterial(): boolean {
@@ -3827,9 +3848,8 @@ export class StandardRendererPasses {
     input: Omit<KernelStandardFrameInput, 'objects'>,
     width: number,
     height: number,
-    stagedWriter?: import('../scene-delta.js').SceneDeltaWriter,
-  ): (() => void) | undefined {
-    return this.clusterController.updateForFrame(input, width, height, stagedWriter);
+  ): Uint32Array | undefined {
+    return this.clusterController.updateForFrame(input, width, height);
   }
 
   snapshotPrevShadowStateForPlanar(
@@ -3965,26 +3985,6 @@ export class StandardRendererPasses {
     }
   }
 
-  buildPipelinedCulls(
-    renderShadowPass: boolean,
-    cascadeCount: number,
-    camera: KernelStandardCameraInput,
-    skip4Bgl: boolean,
-    planarCaptures?: readonly KernelStandardPlanarCaptureInput[],
-  ): ReturnType<typeof buildStandardPipelinedCulls> {
-    return buildStandardPipelinedCulls({
-      supportsScene4Bgl: this.host.supportsScene4Bgl,
-      renderShadowPass,
-      cascadeCount,
-      cascadeCullVps: this.cascadeCullVps,
-      cascadeCamPositions: this.cascadeCamPositions,
-      cascadeLayerMasks: this.cascadeLayerMasks,
-      camera,
-      skip4Bgl,
-      planarCaptures,
-    });
-  }
-
   private clearTransientHandles(): void {
     this.hdrpAoShaders = undefined;
     this.depthPyramidShaders = undefined;
@@ -4003,6 +4003,7 @@ export class StandardRendererPasses {
     this.preExposureController.reset();
     this.formatMatchedShaders.clear();
     this.lensPost.resetForRecovery();
+    this.localResources = undefined;
     this.motionBlur.resetForRecovery();
     this.typedShadowPool.reset();
     this.clearTransientHandles();
@@ -4018,6 +4019,7 @@ export class StandardRendererPasses {
   }
 
   releaseTransientResources(): void {
+    this.localResources?.dispose();
     this.motionBlur.trim();
     this.typedShadowPool.destroy(this.host.assets);
     this.typedShadowCache.invalidateAll();
@@ -4045,6 +4047,7 @@ export class StandardRendererPasses {
     this.deferredVisibleSurfaceShaders = undefined;
     this.deferredVisibleSurfaceSssShaders = undefined;
     this.lensPost.dispose();
+    this.localResources?.dispose();
     this.motionBlur.dispose();
     this.lastGtaoHistoryFrames = 0;
     this.typedShadowPool.destroy(assets);

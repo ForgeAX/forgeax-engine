@@ -3,6 +3,19 @@
 #[allow(unused_imports)]
 use super::*;
 
+fn texture_usage(desc: &NativeTextureDesc, samples: u32) -> wgpu::TextureUsages {
+    let mut usage = wgpu::TextureUsages::from_bits_truncate(desc.usage)
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_DST;
+    if samples <= 1 {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
+    if desc.format_code == crate::types::TEXTURE_FORMAT_R64_UINT {
+        usage |= wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::STORAGE_ATOMIC;
+    }
+    usage
+}
+
 impl WgpuKernelExecutor {
     fn write_texture_mips(
         &mut self,
@@ -92,10 +105,7 @@ impl WgpuKernelExecutor {
         let mips = desc.mip_level_count.max(1);
         let is_3d = desc.dimension.as_deref() == Some("3d");
         let sample_count = if is_3d { 1 } else { desc.sample_count.max(1) };
-        let usage = wgpu::TextureUsages::from_bits_truncate(desc.usage)
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC;
+        let usage = texture_usage(desc, sample_count);
 
         let reusable = self.textures.get(&tex_id).and_then(|existing| {
             let dimensions_match = (existing.width == raw_w && existing.height == raw_h)
@@ -448,12 +458,7 @@ impl WgpuKernelExecutor {
             None
         };
         let sample_count = if is_3d { 1 } else { samples };
-        let mut usage = wgpu::TextureUsages::from_bits_truncate(desc.usage)
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST;
-        if sample_count <= 1 {
-            usage |= wgpu::TextureUsages::COPY_SRC;
-        }
+        let usage = texture_usage(desc, sample_count);
         let raw_upload: Option<&[u8]> = prefiltered_owned.as_deref().or(initial_bytes);
         let capped_owned: Option<std::borrow::Cow<'_, [u8]>> = if cfg!(target_os = "ios")
             && !is_3d

@@ -1,4 +1,6 @@
-import { bakeMaps, type Model, model, path, sel } from '@forgeax/engine-modeling';
+import { type Model, model, path, sel } from '@forgeax/engine-modeling';
+import { bakeMaps } from '@forgeax/engine-modeling/bake';
+import { arrayGeometry } from '@forgeax/engine-modeling/recipes';
 import type { ByteCache, MeshAsset } from '@forgeax/engine-types';
 import {
   type FrozenStates,
@@ -12,8 +14,8 @@ function kernelSample(): Model {
   const part = model();
   part.cylinder({ radiusTop: 0.3, radiusBottom: 0.4, height: 1, radialSegments: 7, tag: 'body' });
   part.loopCut(sel.facing('+y').toEdges('touching'), { cuts: 2 });
-  part.bisect({ point: [0, 0.1, 0], normal: [0.2, 1, 0.1] });
-  part.planeCut({
+  part.cutPlane({ point: [0, 0.1, 0], normal: [0.2, 1, 0.1], keep: 'both' });
+  part.cutPlane({
     point: [0, -0.3, 0],
     normal: [0, 1, 0],
     keep: 'positive',
@@ -28,10 +30,10 @@ function kernelSample(): Model {
   if (!lifted.ok) throw lifted.error;
   const m = model();
   m.lift(lifted.value.mesh, { label: 'lifted', tag: 'sample' });
-  m.translate(sel.all(), [0.6, 0, 0]);
+  m.transform(sel.all(), [1, 0, 0, 0.6, 0, 1, 0, 0, 0, 0, 1, 0]);
   m.mirror({ axis: 'x' });
-  m.markSharp(sel.edges.dihedral('>', 40));
-  m.assign(sel.mirrored(), 'mirror');
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
+  m.attributes(sel.mirrored(), { material: 'mirror' });
   return m;
 }
 
@@ -84,7 +86,10 @@ function sweepSample(): Model {
     segments: 2,
     label: 'boot',
   });
-  m.array(sel.createdBy('spring'), { linear: { count: 2, offset: [0, 0, 0.3] }, label: 'pair' });
+  arrayGeometry(m, sel.createdBy('spring'), {
+    linear: { count: 2, offset: [0, 0, 0.3] },
+    label: 'pair',
+  });
   m.cylinder({
     radiusTop: 0.01,
     radiusBottom: 0.01,
@@ -93,7 +98,7 @@ function sweepSample(): Model {
     center: [0.15, -0.3, 0],
     tag: 'stud',
   });
-  m.array(sel.tag('stud'), { radial: { count: 5, axis: 'y' } });
+  arrayGeometry(m, sel.tag('stud'), { radial: { count: 5, axis: 'y' } });
   m.uv.project({ mode: 'box', scale: 0.1, faces: sel.tag('stud') });
   return m;
 }
@@ -107,8 +112,8 @@ function voxelRemeshSample(): Model {
   m.torus({ radius: 0.4, tube: 0.12, radialSegments: 12, tubularSegments: 32, tag: 'ring' });
   m.box({ size: [0.3, 1, 0.3], tag: 'post' });
   m.voxel.union(undefined, { voxelSize: 0.04, radius: 0.08, smooth: 1, label: 'knot' });
-  m.bisect({ point: [0, 0.2, 0], normal: [0, 1, 0] });
-  m.markSharp(sel.side([0, 0.2, 0], [0, 1, 0], { by: 'centroid' }).boundary());
+  m.cutPlane({ point: [0, 0.2, 0], normal: [0, 1, 0], keep: 'both' });
+  m.attributes(sel.side([0, 0.2, 0], [0, 1, 0], { by: 'centroid' }).boundary(), { sharp: true });
   m.remesh(undefined, { targetEdgeLength: 0.07, iterations: 3 });
   m.uv.project({ mode: 'box', scale: 0.5 });
   m.simplify(undefined, { targetFaces: 700, preserve: { uvSeams: false } });
@@ -124,7 +129,7 @@ function voxelRemeshSample(): Model {
 function deformSample(): Model {
   const m = model();
   m.box({ size: [0.2, 1, 0.2], center: [0, 0.5, 0], segments: [2, 6, 2], tag: 'bar' });
-  m.markSharp(sel.edges.parallel('y'));
+  m.attributes(sel.edges.parallel('y'), { sharp: true });
   m.subdivide(undefined, { levels: 1 });
   m.twist(sel.all(), { axis: 'y', angle: 70 });
   m.taper(sel.all(), { axis: 'y', factor: 0.6, axes: ['x'] });

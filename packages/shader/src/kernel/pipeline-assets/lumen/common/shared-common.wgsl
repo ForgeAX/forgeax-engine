@@ -8,7 +8,7 @@ const RC_SQRT3: f32 = 1.73205081;
 const SCENE_VELOCITY_BIAS: f32 = 32767.0 / 65535.0;
 const SCENE_VELOCITY_SCALE: f32 = 0.2495;
 const SCENE_VELOCITY_INVALID_MOTION: u32 = 0xffffffffu;
-const SCENE_RT_TEX_TABLE_SIZE: u32 = 1024u;
+const SCENE_RT_TEX_TABLE_SIZE: u32 = 4096u;
 const RT_MAT_FLAG_DOUBLE_SIDED: u32 = 1u << 0u;
 const RT_MAT_FLAG_ALPHA_MASKED: u32 = 1u << 1u;
 const RT_MAT_FLAG_HAS_NORMAL_MAP: u32 = 1u << 2u;
@@ -16,6 +16,13 @@ const RT_MAT_FLAG_UNLIT: u32 = 1u << 3u;
 const RT_MAT_FLAG_FLIP_Y_BASE: u32 = 1u << 4u;
 const RT_MAT_FLAG_TWO_SIDED_FOLIAGE: u32 = 1u << 5u;
 const RT_MAT_FLAG_HAS_ALPHA_TEX: u32 = 1u << 6u;
+const RT_MAT_FLAG_CUSTOM_SURFACE: u32 = 1u << 7u;
+const RT_MAT_FLAG_USE_VERTEX_COLOR: u32 = 1u << 20u;
+// UE 5.9 RayTracingDefinitions.h aligned TLAS visibility masks:
+//   0x01 = OPAQUE, 0x02 = MASKED, 0x04 = TRANSPARENT, 0x08 = OPAQUE_SHADOW (castShadow != false).
+const RT_MASK_OPAQUE_GI: u32 = 0x03u;
+const RT_MASK_OPAQUE_REFLECTION: u32 = 0x03u;
+const RT_MASK_OPAQUE_SHADOW: u32 = 0x08u;
 
 struct SceneRtInstance {
   world: mat4x4<f32>,
@@ -80,13 +87,17 @@ struct LumenUniforms {
   gi_params: vec4<f32>,            // 336..352: x = giIntensity, y = raysPerProbe, z = modeCode (0=off,1=field,2=probe), w = temporalAlpha
   refl_params: vec4<f32>,          // 352..368: x = reflIntensity, y = maxRoughness, z = reflEnabled, w = historyValid
   probe_grid: vec4<f32>,           // 368..384: x = probeGridW, y = probeGridH, z = hwrtEnabled, w = aoRadius
-  rc_origin0: vec4<f32>,           // 384..400: xyz = level0 origin cell (f32), w = level0 cellSpacing
+  rc_origin0: vec4<f32>,           // 384..400: x=probeAtlasH, y=maxAdaptiveProbes, z=maxSpHwrtRays, w=localFastUpdateAmount
   rc_origin1: vec4<f32>,           // 400..416: xyz = level1 origin cell (f32), w = level1 cellSpacing
   rc_prev_origin0: vec4<f32>,      // 416..432: env_rotation quaternion (x, y, z, w)
   rc_prev_origin1: vec4<f32>,      // 432..448: x = envIntensity, y = envSpecMaxMip, z = envFlags, w = aoIntensity
   prev_cam_pos: vec4<f32>,         // 448..464: xyz = previous frame camera position, w = lightingMode
   clip_to_prev_clip: mat4x4<f32>,  // 464..528: unjittered prevUnjitVP * inv(currUnjitVP) (UE View.ClipToPrevClip)
-  pre_exposure: vec4<f32>,         // 528..544: x = preExposure, y = oneOverPreExposure, z = prevPreExposureCorrection, w = 0
+  pre_exposure: vec4<f32>,         // 528..544: x = preExposure, y = oneOverPreExposure, z = prevPreExposureCorrection, w = globalLightingJustChanged (0/1)
+  solar_transmittance: vec4<f32>,  // 544..560: rgb = ground solar transmittance, w = atmosphere sun light index (-1 if none)
+  local_dirty_sphere: vec4<f32>,   // 560..576: xyz = active local-light dirty sphere center, w = radius (<= 0 when inactive)
+  far_field0: vec4<f32>,           // 576..592: x = farFieldEnabled, y = occlusionOnly, z = maxTraceDistance (10000m), w = bias (5m)
+  far_field1: vec4<f32>,           // 592..608: x = nearFieldSceneRadius (300m), y = ditherScale (2m), z = activeLightCount, w = 0
 };
 
 fn lumen_pre_exposure(u: LumenUniforms) -> f32 {
@@ -119,8 +130,10 @@ struct RcUniforms {
   params3: vec4<f32>,
   // x=poolH(64), y=tempPoolW(32), z=tempPoolShift(5), w=0
   params4: vec4<u32>,
-  // padding to 256 bytes
+  // x = rcLightingEpoch, y = localChangeRcFrame, zw = 0
   params5: vec4<u32>,
+  // xyz = affected local-light dirty world sphere center, w = radius (<= 0 when none)
+  local_dirty_sphere: vec4<f32>,
 };
 
 // 64-byte per-probe physical pool metadata.
@@ -291,7 +304,7 @@ fn lumen_reproject_pixel(
 
 fn lumen_pack_gi_frames_fast(num_frames: f32, fast_update: f32) -> f32 {
   let nf_q = floor(clamp(num_frames, 0.0, 15.0) * 4.0 + 0.5);
-  let fu_q = floor(clamp(fast_update, 0.0, 1.0) * 31.0 + 0.5);
+  let fu_q = floor(saturate(fast_update) * 31.0 + 0.5);
   return nf_q * 32.0 + fu_q;
 }
 
@@ -301,7 +314,7 @@ fn lumen_unpack_gi_frames(packed: f32) -> f32 {
 
 fn lumen_unpack_gi_fast(packed: f32) -> f32 {
   let p = max(packed, 0.0);
-  return clamp((p - floor(p / 32.0) * 32.0) / 31.0, 0.0, 1.0);
+  return saturate((p - floor(p / 32.0) * 32.0) / 31.0);
 }
 
 fn lumen_decode_normal(raw_n: vec3<f32>, n_mode: u32, inv_view: mat4x4<f32>) -> vec3<f32> {
@@ -390,7 +403,7 @@ fn rc_equi_area_encode(dir_in: vec3<f32>) -> vec2<f32> {
   }
   uv.x *= select(1.0, -1.0, dir.x < 0.0);
   uv.y *= select(1.0, -1.0, dir.y < 0.0);
-  return clamp(uv * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  return saturate(uv * 0.5 + vec2<f32>(0.5));
 }
 
 // Exact octahedral border wrap for any grid resolution N and border width <= N.
@@ -456,7 +469,7 @@ fn lumen_sky_radiance(dir: vec3<f32>, sky_col: vec3<f32>, sky_int: f32, sun_dir:
   let _unused_sun = dot(dir, sun_dir) * sun_col.r * 0.0;
   sky += vec3<f32>(_unused_sun);
   if (dir.y < 0.0) {
-    let ground_t = clamp(-dir.y * 4.0, 0.0, 1.0);
+    let ground_t = saturate(-dir.y * 4.0);
     sky = mix(sky, sky_col * vec3<f32>(0.18, 0.16, 0.13) * sky_int, ground_t);
   }
   return max(sky, vec3<f32>(0.0));

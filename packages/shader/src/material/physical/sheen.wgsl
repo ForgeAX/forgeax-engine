@@ -17,9 +17,9 @@ struct SheenLighting {
 // UE 5.8.1 ShadingEnergyConservation.ush:126-131 analytical Cloth directional albedo fit.
 fn clothDirectionalAlbedo(roughness : f32, nDotV : f32) -> f32 {
   let r = clamp(roughness, 0.08, 1.0);
-  let c = clamp(nDotV, 0.0, 1.0);
+  let c = saturate(nDotV);
   let denom = (-0.227114 + r) * (-0.968835 + r) * ((5.38869 - 20.2835 * c) * r) - (-1.18761 - ((2.58744 - c) * c));
-  return clamp(0.526422 / denom + 0.0615456, 0.0, 1.0);
+  return saturate(0.526422 / denom + 0.0615456);
 }
 #else
 // Directional albedo fit used by Three.js MeshPhysicalMaterial for its Charlie lobe.

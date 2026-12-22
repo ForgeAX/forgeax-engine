@@ -40,7 +40,7 @@ it('roughness Fresnel retains the fifth-power reference across its domain', asyn
         let roughness = f32(id.x / 33u) / 32.0;
         let f0 = vec3<f32>(0.0, 0.04, 0.95);
         let reference = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0)
-          * pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
+          * pow(saturate(1.0 - cosine), 5.0);
         let actual = fresnelSchlickRoughness(cosine, f0, roughness);
         result[id.x] = vec4<f32>(actual - reference, 1.0);
       }`,

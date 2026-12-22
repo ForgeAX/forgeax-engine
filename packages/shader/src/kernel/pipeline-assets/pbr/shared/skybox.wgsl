@@ -28,9 +28,9 @@ fn skybox_fs(in: VsOut) -> @location(0) vec4<f32> {
   let y = dir.y;
   var col = u_sky.horizon_pad.rgb;
   if (y >= 0.0) {
-    col = mix(u_sky.horizon_pad.rgb, u_sky.zenith_intensity.rgb, pow(clamp(y, 0.0, 1.0), 0.65));
+    col = mix(u_sky.horizon_pad.rgb, u_sky.zenith_intensity.rgb, pow(saturate(y), 0.65));
   } else {
-    col = mix(u_sky.horizon_pad.rgb, u_sky.ground_pad.rgb, pow(clamp(-y, 0.0, 1.0), 0.5));
+    col = mix(u_sky.horizon_pad.rgb, u_sky.ground_pad.rgb, pow(saturate(-y), 0.5));
   }
   let exp_scale = select(1.0, u_sky.direct_params.z, u_sky.direct_params.z > 0.0);
   let hdr = col * u_sky.zenith_intensity.w * exp_scale;

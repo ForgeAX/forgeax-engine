@@ -1,7 +1,8 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Model, measureUv, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { measureUv } from '@forgeax/engine-modeling/recipes';
 import { createModelingTools } from '@forgeax/engine-modeling/tools';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';

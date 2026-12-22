@@ -240,6 +240,11 @@ export function applyReceivedAssetPatch(
   if (value.kind === 'material' && materialProjection !== undefined) {
     assets.materialPayloadProjections.set(value, materialProjection);
   }
-  assets.replace(handle, value as never);
+  const replaced = assets.replace(handle, value as never);
+  if (!replaced.ok) {
+    return pkg0.err(
+      new RenderPublicationError({ reason: 'shape', subject: replaced.error.message }),
+    );
+  }
   return pkg0.ok(undefined);
 }

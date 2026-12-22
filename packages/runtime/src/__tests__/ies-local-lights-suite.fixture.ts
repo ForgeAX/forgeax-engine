@@ -46,8 +46,10 @@ export function registerLocalIesBrowserCases(owner: 'ordinary' | 'publication'):
   // Keep all four light/path combinations. The publication cases also exercise
   // the complete profile assertions; neither carrier repeats their plain variants.
   for (const [path, kind, combined] of [
-    ['forward', 'point', false],
+    // Both ordinary cases share one renderer. Compile deferred lighting on
+    // its first frame, then exercise the switch to the forward path.
     ['deferred', 'rect', false],
+    ['forward', 'point', false],
     ['deferred', 'point', true],
     ['forward', 'rect', true],
   ] as const) {

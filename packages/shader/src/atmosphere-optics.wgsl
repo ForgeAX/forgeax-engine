@@ -82,7 +82,7 @@ fn atmosphere_segment(extinction: vec3<f32>, distance: f32) -> vec3<f32> {
   return select(regular, distance * (vec3<f32>(1.0) - x * 0.5 + x*x / 6.0), x < vec3<f32>(0.001));
 }
 fn atmosphere_sub_uv(uv: vec2<f32>, size: vec2<u32>) -> vec2<f32> {
-  return (vec2<f32>(0.5) + clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * (vec2<f32>(size) - 1.0)) / vec2<f32>(size);
+  return (vec2<f32>(0.5) + saturate(uv) * (vec2<f32>(size) - 1.0)) / vec2<f32>(size);
 }
 // Distance-to-top mapping concentrates transmittance samples around the horizon.
 fn atmosphere_transmittance_uv(m: AtmosphereMedium, p: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {

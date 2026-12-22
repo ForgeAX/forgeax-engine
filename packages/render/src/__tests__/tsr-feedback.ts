@@ -1,5 +1,6 @@
 import type { BindGroup, RhiDevice, Texture, TextureView } from './test-rhi-types.fixture';
 import {
+  createTsrClearPrevProgram,
   createTsrProgram,
   createTsrRasterProgram,
   flickerTerms,
@@ -7,6 +8,7 @@ import {
   TSR_ANALYSIS_FORMATS,
   TSR_PARAMS_BYTES,
   type TsrStage,
+  tsrStageStorageBindings,
   tsrStageWorkgroupSize,
 } from './tsr-program.fixture';
 
@@ -67,6 +69,7 @@ interface DrawOptions {
   readonly temporalPixels?: readonly number[];
   /** A resurrection source: the column-major current clip to snapshot clip matrix. */
   readonly clipToResurrectionClip?: readonly number[];
+  readonly reprojectionField?: boolean;
 }
 
 function encodeOpaqueFlickerLuma(pixels: readonly number[], exposure: number): number[] {
@@ -83,6 +86,32 @@ function encodeOpaqueFlickerLuma(pixels: readonly number[], exposure: number): n
   return out;
 }
 
+export interface TsrFeedbackBindingStats {
+  readonly stageCount: number;
+  readonly bindGroupCount: number;
+  readonly sampledTextureBindings: number;
+  readonly samplerBindings: number;
+  readonly uniformBufferBindings: number;
+  readonly storageTextureBindings: number;
+  readonly storageBufferBindings: number;
+  readonly colorAttachmentOutputs: number;
+}
+
+export interface TsrFeedbackTelemetry {
+  readonly executionChannel: 'compute' | 'raster';
+  readonly inputWidth: number;
+  readonly outputWidth: number;
+  readonly completedFrames: number;
+  readonly drawSubmissions: number;
+  readonly failedDrawSubmissions: number;
+  readonly readbackSubmissions: number;
+  readonly completedReadbacks: number;
+  readonly createdEntryPoints: readonly string[];
+  readonly observedEntryPoints: readonly string[];
+  readonly bindingStats: TsrFeedbackBindingStats;
+  readonly bindingSummary: string;
+}
+
 /** Production programs, actual storage textures, ordered GPU feedback; no CPU reconstruction. */
 export function tsrFeedback(
   device: RhiDevice,
@@ -94,6 +123,7 @@ export function tsrFeedback(
   precision: 'compact' | 'fp16' = 'compact',
   execution: 'compute' | 'raster' = 'compute',
   secondaryFormat: 'rgba8unorm' | 'r32float' = 'rgba8unorm',
+  entryPointOverrides?: Partial<Record<TsrStage, string>>,
 ) {
   const activeStages = ACTIVE_STAGES;
   // Reference experiment changes formats only. Every dispatch still executes
@@ -157,9 +187,12 @@ export function tsrFeedback(
       immediateShaderModuleFactory: { createShaderModule: compile },
     },
   } as unknown as RenderPipelineFrame;
+  const clearPrevProg = execution === 'compute' ? createTsrClearPrevProgram(frame) : undefined;
   const native =
     execution === 'compute'
-      ? activeStages.map((stage) => createTsrProgram(frame, stage))
+      ? activeStages.map((stage) =>
+          createTsrProgram(frame, stage, false, false, false, entryPointOverrides?.[stage]),
+        )
       : undefined;
   const raster =
     execution === 'raster'
@@ -167,6 +200,32 @@ export function tsrFeedback(
       : undefined;
   const programs = native ?? raster ?? [];
   if (programs.length === 0) throw new Error('missing feedback execution');
+  const createdEntryPointSet = new Set<string>();
+  if (clearPrevProg) createdEntryPointSet.add(clearPrevProg.entryPoint);
+  if (native) {
+    for (const p of native) createdEntryPointSet.add(p.entryPoint);
+  }
+  if (raster) {
+    for (const p of raster) {
+      createdEntryPointSet.add(p.vertexEntryPoint);
+      createdEntryPointSet.add(p.fragmentEntryPoint);
+    }
+  }
+  const observedEntryPointSet = new Set<string>();
+  let drawSubmissions = 0;
+  let failedDrawSubmissions = 0;
+  let readbackSubmissions = 0;
+  let completedReadbacks = 0;
+  let lastFrameBindingStats: TsrFeedbackBindingStats = {
+    stageCount: 0,
+    bindGroupCount: 0,
+    sampledTextureBindings: 0,
+    samplerBindings: 0,
+    uniformBufferBindings: 0,
+    storageTextureBindings: 0,
+    storageBufferBindings: 0,
+    colorAttachmentOutputs: 0,
+  };
   const surfaces: Surface[] = [];
   function surface(label: string, width: number, format: Surface['format']): Surface {
     if (precision === 'fp16') format = 'rgba16float';
@@ -243,6 +302,21 @@ export function tsrFeedback(
   const params = device
     .createBuffer({ label: 'tsr-fixture-params', size: TSR_PARAMS_BYTES, usage: 64 | 8 })
     .unwrap();
+  const prevAtomicsWords = Math.ceil(inputSize / 8) * 1 * 64 * 2;
+  const prevAtomicsBuf = device
+    .createBuffer({
+      label: 'tsr-fixture-prev-atomics',
+      size: Math.max(8, prevAtomicsWords * 4),
+      usage: 128 | 8 | 4,
+    })
+    .unwrap();
+  const reprojFieldBuf = device
+    .createBuffer({
+      label: 'tsr-fixture-reprojection-field',
+      size: Math.max(16, inputSize * 16),
+      usage: 128 | 8 | 4,
+    })
+    .unwrap();
   let readIndex = 0,
     index = 0,
     prevExposure = 1;
@@ -265,6 +339,7 @@ export function tsrFeedback(
       .unwrap();
   }
   function group(
+    stageName: TsrStage,
     program: (typeof programs)[number],
     reads: Surface[],
     writes: Surface[],
@@ -285,6 +360,9 @@ export function tsrFeedback(
             binding: n + 2 + i,
             resource: { kind: 'textureView' as const, value: s.view },
           })),
+          ...(execution === 'compute'
+            ? tsrStageStorageBindings(stageName, prevAtomicsBuf, reprojFieldBuf)
+            : []),
         ],
       })
       .unwrap();
@@ -345,6 +423,7 @@ export function tsrFeedback(
     for (const base of [24, 40]) for (let i = 0; i < 4; i++) f[base + i * 5] = 1;
     f.set([0, 0.1, -1, 0], 56);
     for (let i = 0; i < 4; i++) f[60 + i * 5] = 1;
+    u[78] = execution === 'compute' && options.reprojectionField === true ? 2 : 0;
     if (options.clipToResurrectionClip !== undefined) {
       f.set(options.clipToResurrectionClip, 60);
       u[76] = 1;
@@ -422,6 +501,36 @@ export function tsrFeedback(
       [next.color, next.temporal, next.metadata],
     ];
     const encoder = device.createCommandEncoder().unwrap();
+    const frameEntryPoints = new Set<string>();
+    let bindGroupCount = 0;
+    let sampledTextureBindings = 0;
+    let samplerBindings = 0;
+    let uniformBufferBindings = 0;
+    let storageTextureBindings = 0;
+    let storageBufferBindings = 0;
+    let colorAttachmentOutputs = 0;
+    if (clearPrevProg) {
+      const clearPass = encoder.beginComputePass({ label: 'tsr-clear-prev-textures' });
+      clearPass.setPipeline(clearPrevProg.pipeline);
+      frameEntryPoints.add(clearPrevProg.entryPoint);
+      bindGroupCount += 1;
+      uniformBufferBindings += 1;
+      storageBufferBindings += 1;
+      clearPass.setBindGroup(
+        0,
+        device
+          .createBindGroup({
+            layout: clearPrevProg.layout,
+            entries: [
+              { binding: 0, resource: { kind: 'buffer', value: { buffer: params } } },
+              { binding: 1, resource: { kind: 'buffer', value: { buffer: prevAtomicsBuf } } },
+            ],
+          })
+          .unwrap(),
+      );
+      clearPass.dispatchWorkgroups(Math.ceil(inputSize / 8), 1, 1);
+      clearPass.end();
+    }
     for (let i = 0; i < activeStages.length; i++) {
       const stageName = activeStages[i];
       const program = programs[i],
@@ -430,13 +539,24 @@ export function tsrFeedback(
       if (!stageName || !program || !reads || !writes) throw new Error('missing feedback stage');
       const nativeProgram = native?.[i],
         rasterProgram = raster?.[i];
+      bindGroupCount += 1;
+      sampledTextureBindings += reads.length;
+      samplerBindings += 1;
+      uniformBufferBindings += 1;
       if (nativeProgram) {
         const wgSize = tsrStageWorkgroupSize(stageName);
         const pass = encoder.beginComputePass({
           label: `tsr-${stageName}`,
         });
         pass.setPipeline(nativeProgram.pipeline);
-        pass.setBindGroup(0, group(nativeProgram, reads, writes));
+        frameEntryPoints.add(nativeProgram.entryPoint);
+        storageTextureBindings += writes.length;
+        storageBufferBindings += tsrStageStorageBindings(
+          stageName,
+          prevAtomicsBuf,
+          reprojFieldBuf,
+        ).length;
+        pass.setBindGroup(0, group(stageName, nativeProgram, reads, writes));
         pass.dispatchWorkgroups(
           Math.ceil((i < activeStages.length - 1 ? inputSize : outputSize) / wgSize),
           1,
@@ -453,12 +573,31 @@ export function tsrFeedback(
           })),
         });
         pass.setPipeline(rasterProgram.pipeline);
-        pass.setBindGroup(0, group(rasterProgram, reads, writes));
+        frameEntryPoints.add(rasterProgram.vertexEntryPoint);
+        frameEntryPoints.add(rasterProgram.fragmentEntryPoint);
+        colorAttachmentOutputs += writes.length;
+        pass.setBindGroup(0, group(stageName, rasterProgram, reads, writes));
         pass.draw(3);
         pass.end();
       }
     }
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    const submitted = device.queue.submit([encoder.finish().unwrap()]);
+    if (!submitted.ok) {
+      failedDrawSubmissions += 1;
+      throw submitted.error;
+    }
+    drawSubmissions += 1;
+    for (const ep of frameEntryPoints) observedEntryPointSet.add(ep);
+    lastFrameBindingStats = {
+      stageCount: activeStages.length + (clearPrevProg ? 1 : 0),
+      bindGroupCount,
+      sampledTextureBindings,
+      samplerBindings,
+      uniformBufferBindings,
+      storageTextureBindings,
+      storageBufferBindings,
+      colorAttachmentOutputs,
+    };
     readIndex = 1 - readIndex;
     index++;
     return next;
@@ -473,12 +612,14 @@ export function tsrFeedback(
         { width: target.width, height: 1 },
       );
       device.queue.submit([encoder.finish().unwrap()]).unwrap();
+      readbackSubmissions += 1;
       const mapped = (await buffer.mapAsync(1)).unwrap();
       const copied = mapped
         .getMappedRange()
         .unwrap()
         .slice(0, target.width * 4 * bytes);
       mapped.unmap();
+      completedReadbacks += 1;
       return bytes === 2
         ? Array.from(new Uint16Array(copied), unhalf)
         : Array.from(new Uint8Array(copied), (v) => v / 255);
@@ -486,9 +627,31 @@ export function tsrFeedback(
       device.destroyBuffer(buffer).unwrap();
     }
   }
+  function telemetry(): TsrFeedbackTelemetry {
+    const b = lastFrameBindingStats;
+    const bindingSummary =
+      b.bindGroupCount === 0
+        ? `${execution}:unexecuted(0-bind-groups)`
+        : `${execution}:stages=${b.stageCount},bg=${b.bindGroupCount},tex=${b.sampledTextureBindings},smp=${b.samplerBindings},ubo=${b.uniformBufferBindings},stex=${b.storageTextureBindings},sbuf=${b.storageBufferBindings},mrt=${b.colorAttachmentOutputs}`;
+    return {
+      executionChannel: execution,
+      inputWidth: inputSize,
+      outputWidth: outputSize,
+      completedFrames: index,
+      drawSubmissions,
+      failedDrawSubmissions,
+      readbackSubmissions,
+      completedReadbacks,
+      createdEntryPoints: [...createdEntryPointSet],
+      observedEntryPoints: [...observedEntryPointSet],
+      bindingStats: b,
+      bindingSummary,
+    };
+  }
   return {
     draw,
     read,
+    telemetry,
     /** Upload the persistent snapshot guide a resurrection reads. */
     uploadResurrectionGuide: (pixels: readonly number[]) => upload(resurrectionGuide, pixels),
     /** Upload the persistent snapshot color and stability metadata a resurrection reads. */
@@ -515,6 +678,8 @@ export function tsrFeedback(
     dispose() {
       for (const s of surfaces) device.destroyTexture(s.texture).unwrap();
       device.destroyBuffer(params).unwrap();
+      device.destroyBuffer(prevAtomicsBuf).unwrap();
+      device.destroyBuffer(reprojFieldBuf).unwrap();
     },
   };
 }

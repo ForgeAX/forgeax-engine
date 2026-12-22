@@ -1,4 +1,6 @@
+import { availableParallelism, freemem } from 'node:os';
 import { resolve } from 'node:path';
+import { getHeapStatistics } from 'node:v8';
 import type {
   ImporterRegistry,
   ImportRunnerFs,
@@ -8,6 +10,7 @@ import {
   createDeclaredPackAssetSnapshotSource,
   materializePreparedScriptablePack,
   type PreparedScriptablePack,
+  packBuildConcurrency,
   planScriptablePackInputs,
   prepareDirectPackTransport,
   produceScriptablePackProducts,
@@ -384,9 +387,20 @@ export async function publishAuthoredDevPacks(
   raw: readonly PackIndexEntry[],
   context: AuthoredPackPublicationContext,
 ): Promise<PackIndexEntry[]> {
-  const executors = createScriptablePackModuleExecutorPool({ maxWorkers: 1, maxTasksPerWorker: 1 });
+  const maxConcurrency = packBuildConcurrency(
+    {
+      parallelism: availableParallelism(),
+      freeBytes: process.availableMemory?.() ?? freemem(),
+      heapHeadroomBytes: getHeapStatistics().heap_size_limit - process.memoryUsage().heapUsed,
+    },
+    process.env.FORGEAX_BUILD_CONCURRENCY,
+  );
+  const executors = createScriptablePackModuleExecutorPool({
+    maxWorkers: maxConcurrency,
+    maxTasksPerWorker: 1,
+  });
   try {
-    return await publishWithExecutors(raw, context, executors);
+    return await publishWithExecutors(raw, context, executors, maxConcurrency);
   } finally {
     await executors.dispose();
   }
@@ -396,6 +410,7 @@ async function publishWithExecutors(
   raw: readonly PackIndexEntry[],
   context: AuthoredPackPublicationContext,
   executors: ScriptablePackModuleExecutorPool,
+  maxConcurrency: number,
 ): Promise<PackIndexEntry[]> {
   assertPublicationOpen(context.signal);
   const { draft } = context;
@@ -533,6 +548,7 @@ async function publishWithExecutors(
             ? {}
             : { cacheIdentityRoot: context.opts.ddc.identityRoot }),
           ...(cookers === undefined ? {} : { cookers }),
+          maxConcurrency,
           assetSource,
           availableGuids,
           onProgress: (event) => {

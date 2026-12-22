@@ -254,13 +254,13 @@ fn evaluate_surface(input : SingleLayerMediumSurfaceInput) -> SingleLayerMediumS
     let event = read_waterEvents(input.eventRangeStart + eventOffset);
     let age = input.frameTime - event.time;
     let lifetime = select(0.0, 1.0 - age / 4.0, age >= 0.0 && age <= 4.0);
-    eventFoam += lifetime * clamp(1.0 - distance(input.positionWS, event.position), 0.0, 1.0)${strength};
+    eventFoam += lifetime * saturate(1.0 - distance(input.positionWS, event.position))${strength};
   }
   return SingleLayerMediumSurfaceData(
     input.geometricNormalWS,
     material.roughness,
     material.coverage,
-    material.foamBase + clamp(eventFoam, 0.0, 1.0) * material.foamScale,
+    material.foamBase + saturate(eventFoam) * material.foamScale,
     material.absorption,
     material.scattering,
     material.ior,

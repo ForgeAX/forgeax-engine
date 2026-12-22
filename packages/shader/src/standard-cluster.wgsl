@@ -112,7 +112,7 @@ fn sampleStandardAmbientOcclusion(
   if (cluster_uniform.direct_ao.y > 0.0) {
     return sampleStandardScreenData(worldPosition, worldViewProjection, 0u, aoTexture).a;
   }
-  return clamp(textureSampleLevel(aoTexture, aoSampler, uv, 0.0).r, 0.0, 1.0);
+  return saturate(textureSampleLevel(aoTexture, aoSampler, uv, 0.0).r);
 }
 fn view_z_to_z_slice(
   view_z : f32,

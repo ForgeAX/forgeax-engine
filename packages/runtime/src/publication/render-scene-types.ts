@@ -281,6 +281,10 @@ export type InstancesSnapshotBase = Readonly<
   readonly transforms: Float32Array;
 };
 export interface InstancesSnapshot extends InstancesSnapshotBase {
+  readonly colors?: Float32Array;
+  readonly numCustomDataFloats?: number;
+  readonly customData?: Float32Array;
+  readonly randomSeed?: number;
   readonly collectionId?: InstanceCollectionId;
   readonly cacheIdentity?: string;
   readonly generations?: Uint32Array;

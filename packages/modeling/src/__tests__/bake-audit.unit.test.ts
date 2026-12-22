@@ -29,46 +29,48 @@ function heightfield(
   extra: number[][][] = [],
 ): Model {
   const m = model();
-  const mesh = m.editMesh;
-  const ids: number[] = [];
-  for (let j = 0; j <= n; j++) {
-    for (let i = 0; i <= n; i++) {
-      const x = -0.5 + i / n;
-      const y = -0.5 + j / n;
-      ids.push(mesh.addVertex(x, y, f(x, y)));
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const ids: number[] = [];
+    for (let j = 0; j <= n; j++) {
+      for (let i = 0; i <= n; i++) {
+        const x = -0.5 + i / n;
+        const y = -0.5 + j / n;
+        ids.push(mesh.addVertex(x, y, f(x, y)));
+      }
     }
-  }
-  for (let j = 0; j < n; j++) {
-    for (let i = 0; i < n; i++) {
-      const a = ids[j * (n + 1) + i] as number;
-      const b = ids[j * (n + 1) + i + 1] as number;
-      const c = ids[(j + 1) * (n + 1) + i + 1] as number;
-      const d = ids[(j + 1) * (n + 1) + i] as number;
-      mesh.addFace([a, b, c]);
-      mesh.addFace([a, c, d]);
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const a = ids[j * (n + 1) + i] as number;
+        const b = ids[j * (n + 1) + i + 1] as number;
+        const c = ids[(j + 1) * (n + 1) + i + 1] as number;
+        const d = ids[(j + 1) * (n + 1) + i] as number;
+        mesh.addFace([a, b, c]);
+        mesh.addFace([a, c, d]);
+      }
     }
-  }
-  for (const quad of extra) {
-    mesh.addFace(quad.map((p) => mesh.addVertex(p[0] as number, p[1] as number, p[2] as number)));
-  }
+    for (const quad of extra) {
+      mesh.addFace(quad.map((p) => mesh.addVertex(p[0] as number, p[1] as number, p[2] as number)));
+    }
+  });
   return m;
 }
 
 /** The flat 1 m plate z = 0 with uv0 over [0, 1]. */
 function plate(): Model {
   const m = model();
-  const mesh = m.editMesh;
-  const f = mesh.addFace([
-    mesh.addVertex(-0.5, -0.5, 0),
-    mesh.addVertex(0.5, -0.5, 0),
-    mesh.addVertex(0.5, 0.5, 0),
-    mesh.addVertex(-0.5, 0.5, 0),
-  ]);
-  if (!f.ok) throw f.error;
-  for (const h of mesh.faceHalves(f.value)) {
-    const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
-    mesh.setCorner('uv0', h, [x + 0.5, y + 0.5]);
-  }
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const f = mesh.addFace([
+      mesh.addVertex(-0.5, -0.5, 0),
+      mesh.addVertex(0.5, -0.5, 0),
+      mesh.addVertex(0.5, 0.5, 0),
+      mesh.addVertex(-0.5, 0.5, 0),
+    ]);
+    if (!f.ok) throw f.error;
+    for (const h of mesh.faceHalves(f.value)) {
+      const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
+      mesh.setCorner('uv0', h, [x + 0.5, y + 0.5]);
+    }
+  });
   return m;
 }
 
@@ -94,7 +96,7 @@ describe('cage-clip: facing detail outside the cage span (audit A1)', () => {
   }, () => {
     const detail = heightfield(FEATURES.smallstamp, 128);
     const clipped = bake(detail, { cage: { offset: 0.01, maxRay: 0.1 } });
-    expect(clipped.pass).toBe(false);
+    expect('pass' in clipped).toBe(false);
     const issue = clipped.issues.find((i) => i.code === 'cage-clip');
     expect(issue?.detail).toMatchObject({ subject: '', offset: 0.01, maxRay: 0.1 });
     // The stamp top (0.06 m square of a 1 m plate) is under 1 % of the samples: V2 stays quiet.
@@ -177,14 +179,15 @@ describe('stray-detail: a part hovering off the base (audit A3)', () => {
   }, () => {
     const stray = bake(heightfield(FEATURES.flat, 64, hovering(0.1)));
     const issue = stray.issues.find((i) => i.code === 'stray-detail');
-    expect(stray.pass).toBe(false);
+    expect(issue).toBeDefined();
     expect(issue?.detail).toMatchObject({ subject: '', parts: 1 });
     expect(issue?.detail.gap).toBeCloseTo(0.05, 3);
     expect(issue?.detail.samples as number).toBeGreaterThan(0);
     const tagged = heightfield(FEATURES.flat, 64, hovering(0.1));
-    const mesh = tagged.editMesh;
-    const last = [...mesh.faces()].at(-1) as number;
-    mesh.addTag(last, mesh.tagIndex('float', true));
+    tagged.editSnapshot(tagged.readSnapshot(), (mesh) => {
+      const last = [...mesh.faces()].at(-1) as number;
+      mesh.addTag(last, mesh.tagIndex('float', true));
+    });
     const floater = bake(tagged, { tags: { floater: 'float' } });
     expect(codes(floater)).not.toContain('stray-detail');
     // A bump attached to the plate is relief, not a stray part (falsifier).
@@ -200,22 +203,23 @@ describe('stack-conflict on height and a severe floor (audit A6)', () => {
     for (const cx of [-P, P]) {
       const one = model();
       one.plane({ width: P, height: P, widthSegments: 4, heightSegments: 4 });
-      one.translate(sel.all(), [cx, 0, 0]);
+      one.transform(sel.all(), [1, 0, 0, cx, 0, 1, 0, 0, 0, 0, 1, 0]);
       m.append(one);
     }
-    const mesh = m.editMesh;
-    for (const f of mesh.faces()) {
-      for (const h of mesh.faceHalves(f)) {
-        const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
-        mesh.setCorner('uv0', h, [(x - (x > 0 ? P : -P)) / P + 0.5, y / P + 0.5]);
+    m.editSnapshot(m.readSnapshot(), (mesh) => {
+      for (const f of mesh.faces()) {
+        for (const h of mesh.faceHalves(f)) {
+          const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
+          mesh.setCorner('uv0', h, [(x - (x > 0 ? P : -P)) / P + 0.5, y / P + 0.5]);
+        }
       }
-    }
+    });
     return m;
   }
   const flat = (cx: number, z: number) => {
     const m = model();
     m.plane({ width: 1.2 * P, height: 1.2 * P, widthSegments: 2, heightSegments: 2 });
-    m.translate(sel.all(), [cx, 0, z]);
+    m.transform(sel.all(), [1, 0, 0, cx, 0, 1, 0, 0, 0, 0, 1, z]);
     return m;
   };
   const stacked = (detail: Model, maps: BakeOptions['maps']) => {
@@ -269,7 +273,7 @@ describe('tangent-seam: a mixed-handedness base triangle (audit A4 check)', () =
   function mirrored(): Model {
     const m = model();
     m.plane({ width: 0.5, height: 1, widthSegments: 8, heightSegments: 16 });
-    m.translate(sel.all(), [-0.25, 0, 0]);
+    m.transform(sel.all(), [1, 0, 0, -0.25, 0, 1, 0, 0, 0, 0, 1, 0]);
     m.uv.auto({ resolution: 128, padding: 4 });
     m.mirror({ axis: 'x', weldDistance: 1e-6 });
     return m;

@@ -159,11 +159,11 @@ fn screen_px_range(uv : vec2<f32>) -> f32 {
 fn fs_main_hdr(in : VsOut) -> @location(0) vec4<f32> {
   let msd = sampleMaterialTexture(baseColorTexture, baseColorSampler, in.uv, material.baseColorTextureCoordinatesMetadata.zw).rgb;
   let sd = median(msd.r, msd.g, msd.b);
-  // wiki section 3.3: opacity = clamp((sd - 0.5) * screenPxRange + 0.5, 0, 1)
+  // wiki section 3.3: opacity = saturate((sd - 0.5) * screenPxRange + 0.5)
   // (linear ramp; equivalent to smoothstep(0.5 - delta, 0.5 + delta, sd) at
   // sub-pixel error -- wiki section 3.2 form-equivalence callout).
   let dist = (sd - 0.5) * screen_px_range(in.uv);
-  let alpha = clamp(dist + 0.5, 0.0, 1.0) * material.tintColor.a;
+  let alpha = saturate(dist + 0.5) * material.tintColor.a;
   // Premultiplied output: rgb already multiplied by alpha for srcFactor=ONE /
   // dstFactor=ONE_MINUS_SRC_ALPHA (wiki section 6 SSOT).
   return vec4<f32>(forward_fog(view, in.worldPos.xyz, in.worldPos.w, material.tintColor.rgb * alpha, alpha), alpha);
@@ -173,7 +173,7 @@ fn fs_main_hdr(in : VsOut) -> @location(0) vec4<f32> {
 // bgra8unorm swap-chain target (not hardware-sRGB-encoded). Alpha is NOT
 // encoded -- the blend equation operates on raw alpha.
 fn linear_to_srgb(linear : f32) -> f32 {
-  let c = clamp(linear, 0.0, 1.0);
+  let c = saturate(linear);
   return select(c * 12.92, pow(c, 1.0 / 2.4) * 1.055 - 0.055, c > 0.0031308);
 }
 
@@ -185,7 +185,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
   let msd = sampleMaterialTexture(baseColorTexture, baseColorSampler, in.uv, material.baseColorTextureCoordinatesMetadata.zw).rgb;
   let sd = median(msd.r, msd.g, msd.b);
   let dist = (sd - 0.5) * screen_px_range(in.uv);
-  let alpha = clamp(dist + 0.5, 0.0, 1.0) * material.tintColor.a;
+  let alpha = saturate(dist + 0.5) * material.tintColor.a;
   let premult = forward_fog(view, in.worldPos.xyz, in.worldPos.w, material.tintColor.rgb * alpha, alpha);
   return vec4<f32>(
     linear_to_srgb(premult.r),

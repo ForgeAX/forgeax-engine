@@ -24,9 +24,8 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "!dist/**/*.map",
     "content",
-    "src/content",
-    "!src/content/**/__tests__/**",
     "examples",
     "README.md",
     "RELEASING.md",

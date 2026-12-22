@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import type { KernelAssetApi, RenderKernelExecutionTarget } from '../../kernel-interfaces.js';
 import type { BufferId, MaterialId, MeshId, ShaderProgramId } from '../../kernel-primitives.js';
 import { ok } from '../../kernel-primitives.js';
-import { OBJ_FLAG_VISIBLE } from '../../scene-delta.js';
+import { OBJ_FLAG_FRUSTUM_CULLED, OBJ_FLAG_VISIBLE } from '../../scene-delta.js';
 import { ClusterLodController } from '../cluster-lod-controller.js';
 import {
   CLUSTER_LOD_COUNTERS_STRIDE_BYTES,
+  CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES,
   CLUSTER_LOD_DRAW_PAIR_BYTES,
   CLUSTER_LOD_OPAQUE_QUEUE,
+  CLUSTER_LOD_TIER_LARGE_MAX_INDICES,
   type ClusterLodAssetTables,
 } from '../cluster-lod-types.js';
 
@@ -116,6 +118,237 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
     expect(createdBuffers.size).toBe(0);
   });
 
+  function batchFixture() {
+    const { kernel, assets, createdBuffers, destroyedBuffers } = createFakeKernelAndAssets();
+    const ctrl = new ClusterLodController(kernel, assets, () => true);
+    const meshId = 1 as MeshId;
+    const matId = 2 as MaterialId;
+    ctrl.registerAsset(meshId, makeMinimalTables());
+    const world = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const prepare = (count: number, cap: number, emitDebugMeta: boolean) => {
+      ctrl.beginFrame(true);
+      const plan = ctrl.prepareView(
+        {
+          enabled: true,
+          emitDebugMeta,
+          // Exercise the full tier without uploading a large source mesh.
+          tierSafetyMultiplier: CLUSTER_LOD_TIER_LARGE_MAX_INDICES,
+          outputCapacityOverride: cap,
+          view: {
+            viewKey: 'main',
+            isShadow: false,
+            viewProjMatrix: world.slice(),
+            camWorldOrigin: [0, 0, 5],
+            camWorldForward: [0, 0, -1],
+            projYScale: 1,
+            viewportWidth: 1024,
+            viewportHeight: 1024,
+            near: 0.1,
+            isOrthographic: false,
+          },
+          layerMask: 1,
+          rowToObjectId: Array.from({ length: count }, (_, i) => i + 1),
+          resolveObject: (objectId) => ({
+            objectId,
+            meshId,
+            materialId: matId,
+            queue: CLUSTER_LOD_OPAQUE_QUEUE,
+            objFlags: OBJ_FLAG_VISIBLE,
+            layerMask: 1,
+            skinned: false,
+            submeshStart: 0,
+            world,
+            offset: 0,
+            localBoundsMin: [-1, -1, -1],
+            localBoundsMax: [1, 1, 1],
+          }),
+          meshesById: new Map([
+            [meshId, { meshId, vertexCount: 3, submeshes: [{}], skinned: false }],
+          ]) as never,
+          materialsById: new Map([
+            [
+              matId,
+              {
+                materialId: matId,
+                transparent: false,
+                masked: false,
+                canDiscard: false,
+                input: {},
+              },
+            ],
+          ]) as never,
+          materialMetaById: new Map([
+            [matId, { shaderProgramId: 5 as ShaderProgramId, renderStateBits: 0 }],
+          ]) as never,
+        },
+        true,
+      );
+      ctrl.endFrame();
+      const batch = plan.dispatches[0];
+      if (!batch) throw Error('Missing dispatch');
+      expect(batch.batchSize).toBe(count);
+      return batch;
+    };
+    return { ctrl, prepare, createdBuffers, destroyedBuffers };
+  }
+
+  it.each([
+    false,
+    true,
+  ])('bounds replacement buffers when capacity grows and stride shrinks (debug %s)', (debug) => {
+    const { ctrl, prepare, createdBuffers, destroyedBuffers } = batchFixture();
+    ctrl.beginBatch();
+    const first = prepare(2, 5_995_242, debug);
+    const grown = prepare(4, 1_791_696, debug);
+    const restored = prepare(2, 5_995_242, debug);
+    ctrl.endBatch(true);
+    for (const [batch, stride] of [
+      [first, 5_995_392],
+      [grown, 1_791_744],
+      [restored, 5_995_392],
+    ] as const) {
+      expect(createdBuffers.get(batch.outputIndexBuffer)?.size).toBe(batch.batchSize * stride * 4);
+      expect(batch.outputStrideU32).toBe(stride);
+      expect(destroyedBuffers).not.toContain(batch.outputIndexBuffer);
+    }
+    for (const b of createdBuffers.values()) expect(b.size).toBeLessThanOrEqual(64 * 1024 * 1024);
+    ctrl.beginFrame(true);
+    for (const batch of [first, grown]) {
+      expect(destroyedBuffers.filter((id) => id === batch.outputIndexBuffer)).toHaveLength(1);
+    }
+    expect(destroyedBuffers).not.toContain(restored.outputIndexBuffer);
+    ctrl.endFrame();
+    ctrl.dispose();
+  });
+
+  it('bounds lazy debug allocation when metadata reduces the allowed batch capacity', () => {
+    const { ctrl, prepare, createdBuffers } = batchFixture();
+    prepare(4, 3_375_000, false);
+    const batch = prepare(3, 3_375_000, true);
+    expect(createdBuffers.get(batch.debugBufferForEmit)?.size).toBe(
+      3 * batch.debugTriStride * CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES,
+    );
+    ctrl.dispose();
+  });
+
+  it('reuses only submitted orthographic cuts and resets on any selection input or asset change', () => {
+    const { kernel, assets } = createFakeKernelAndAssets();
+    const ctrl = new ClusterLodController(kernel, assets, () => true);
+    const meshId = 1 as MeshId;
+    const matId = 2 as MaterialId;
+    ctrl.registerAsset(meshId, makeMinimalTables());
+    const world = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const prepare = (
+      cap = 4,
+      ortho = true,
+      optIn = true,
+      mode: 'direct' | 'batch' | 'window' = 'direct',
+    ) => {
+      if (mode === 'batch') ctrl.beginBatch();
+      ctrl.beginFrame(true);
+      const plan = ctrl.prepareView(
+        {
+          enabled: true,
+          emitDebugMeta: false,
+          reuseShadowCuts: optIn,
+          outputCapacityOverride: cap,
+          view: {
+            viewKey: 'csm-0',
+            isShadow: true,
+            viewProjMatrix: world.slice(),
+            camWorldOrigin: [0, 0, 5],
+            camWorldForward: [0, 0, -1],
+            projYScale: 1,
+            viewportWidth: 1024,
+            viewportHeight: 1024,
+            near: 0.1,
+            isOrthographic: ortho,
+            orthographicCutOnly: mode === 'window',
+          },
+          layerMask: 1,
+          rowToObjectId: [42],
+          resolveObject: (objectId) => ({
+            objectId,
+            meshId,
+            materialId: matId,
+            queue: CLUSTER_LOD_OPAQUE_QUEUE,
+            objFlags: OBJ_FLAG_VISIBLE,
+            layerMask: 1,
+            skinned: false,
+            submeshStart: 0,
+            world,
+            offset: 0,
+            localBoundsMin: [-1, -1, -1],
+            localBoundsMax: [1, 1, 1],
+          }),
+          meshesById: new Map([
+            [meshId, { meshId, vertexCount: 3, submeshes: [{}], skinned: false }],
+          ]) as never,
+          materialsById: new Map([
+            [
+              matId,
+              {
+                materialId: matId,
+                transparent: false,
+                masked: false,
+                canDiscard: false,
+                input: {},
+              },
+            ],
+          ]) as never,
+          materialMetaById: new Map([
+            [matId, { shaderProgramId: 5 as ShaderProgramId, renderStateBits: 0 }],
+          ]) as never,
+        },
+        true,
+      );
+      ctrl.endFrame();
+      const batch = plan.dispatches[0];
+      if (!batch) throw Error('Missing shadow dispatch');
+      if (mode === 'window') {
+        expect(batch.orthographicErrorsBuffer).toBeGreaterThan(0);
+        expect(batch.drawPairsBuffer).toBe(0);
+        expect(ctrl.activePlans).toHaveLength(0);
+      } else {
+        expect(plan.diagnostics.indexCopyBytes).toBe(batch.reuseSelection ? 0 : 12);
+      }
+      return batch;
+    };
+    const encode = (batch: ReturnType<typeof prepare>) => {
+      expect(batch.reuseSelection).toBe(false);
+      if (!batch.shadowCut) throw Error('Missing cache entry');
+      batch.shadowCut.status = 'encoded';
+    };
+    encode(prepare());
+    // A failed submission must not publish the prepared key.
+    encode(prepare());
+    ctrl.commitSubmittedShadowCuts();
+    world[12] = 3;
+    expect(prepare().reuseSelection).toBe(true);
+    world[0] = world[5] = world[10] = 2;
+    encode(prepare());
+    ctrl.commitSubmittedShadowCuts();
+    encode(prepare(6, true, true, 'batch'));
+    ctrl.commitSubmittedShadowCuts();
+    ctrl.endBatch(false);
+    encode(prepare(6, true, true, 'batch'));
+    ctrl.commitSubmittedShadowCuts();
+    ctrl.endBatch(true);
+    expect(prepare(6).reuseSelection).toBe(true);
+    // Window consumers own emission and need fresh per-view inputs even on a matching cut.
+    const windowBatch = prepare(6, true, true, 'window');
+    expect(windowBatch.shadowCut).toBeUndefined();
+    expect(windowBatch.reuseSelection).toBe(false);
+    encode(prepare(6));
+    expect(prepare(6, false).shadowCut).toBeUndefined();
+    expect(prepare(6, true, false).shadowCut).toBeUndefined();
+    encode(prepare(6));
+    ctrl.commitSubmittedShadowCuts();
+    ctrl.registerAsset(meshId, { ...makeMinimalTables(), generation: 2 });
+    encode(prepare(6));
+    ctrl.dispose();
+  });
+
   it('separates staticAssetBufferBytes, dynamic buffers, counterSource, and gpuTimingAvailable', async () => {
     const countersByBuffer = new Map<number, Uint8Array>();
     const { kernel, assets } = createFakeKernelAndAssets({
@@ -160,21 +393,22 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
           isOrthographic: false,
         },
         layerMask: 0xffff_ffff,
-        rowToObjectId: [42],
+        rowToObjectId: [42, 43, 44],
         resolveObject: (id) =>
-          id === 42
+          id === 42 || id === 43 || id === 44
             ? {
-                objectId: 42,
+                objectId: id,
                 meshId,
                 materialId: matId,
                 queue: CLUSTER_LOD_OPAQUE_QUEUE,
-                objFlags: OBJ_FLAG_VISIBLE,
-                layerMask: 1,
+                objFlags: OBJ_FLAG_VISIBLE | (id === 43 ? OBJ_FLAG_FRUSTUM_CULLED : 0),
+                layerMask: id === 44 ? 0 : 1,
                 skinned: false,
+                submeshStart: 0,
                 world,
                 offset: 0,
-                localBoundsMin: [-1, -1, -1],
-                localBoundsMax: [1, 1, 1],
+                localBoundsMin: [99, -1, -5],
+                localBoundsMax: [101, 1, -4],
               }
             : undefined,
         meshesById: meshesById as never,
@@ -192,6 +426,10 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
     expect(diag?.gpuSelectMs).toBe(0);
     expect(diag?.staticAssetBufferBytes).toBeGreaterThan(0);
     expect(diag?.activeDynamicBufferBytes).toBeGreaterThan(0);
+    // Only the eligible row rejected by this view's frustum can be skipped in velocity.
+    // A layer rejection and a row with frustum culling disabled have different ownership.
+    expect(plan.frustumCulledObjectIds).toEqual([43]);
+    expect(plan.draws.map((d) => d.objectId)).toEqual([42]);
     expect(plan.dispatches).toHaveLength(1);
 
     // Seed synthetic GPU counters & draw pairs for opt-in readback decoding test
@@ -208,7 +446,8 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
     const pairRaw = new Uint8Array(CLUSTER_LOD_DRAW_PAIR_BYTES);
     const pairDv = new DataView(pairRaw.buffer);
     pairDv.setUint32(0, 3, true); // selected indexCount = 3
-    pairDv.setUint32(20, 0, true); // fallback indexCount = 0
+    pairDv.setUint32(4, 1, true); // selected instanceCount = 1
+    pairDv.setUint32(20, 3, true); // inactive fallback has a range but zero instances
     countersByBuffer.set(dispatch.drawPairsBuffer, pairRaw);
 
     const gpuSnap = await ctrl.readGpuCounters();
@@ -226,6 +465,26 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
     expect(gpuSnap?.fallbackInstances).toBe(0);
     expect(gpuSnap?.queuePeak).toBe(3);
     expect(gpuSnap?.selectedIndexBytes).toBe(12);
+    // A GPU command can be ready even when no raster consumer encoded it.
+    expect(gpuSnap?.views[0]?.batches[0]?.instances?.[0]?.mainDraw).toEqual({
+      objectId: 42,
+      sceneRow: 0,
+      submeshIndex: 0,
+      fallbackRangeIndexCount: 3,
+      hzbEligible: false,
+      outputCapacity: plan.draws[0]?.outputCapacity,
+      selectedPasses: [],
+      fallbackPasses: [],
+    });
+
+    pairDv.setUint32(4, 0, true);
+    pairDv.setUint32(24, 2, true);
+    const fallback = await ctrl.readGpuCounters();
+    expect(fallback?.submittedIndices).toBe(0);
+    expect(fallback?.fallbackIndices).toBe(6);
+    expect(fallback?.views[0]?.batches[0]?.instances?.[0]?.fallbackTriangles).toBe(2);
+    pairDv.setUint32(4, 1, true);
+    pairDv.setUint32(24, 0, true);
 
     // Verify readGpuCounters initiates ALL batch readBuffer calls synchronously before the first
     // await across TWO batches, so a subsequent frame overwriting batch 1's reused buffer cannot
@@ -279,6 +538,7 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
                 objFlags: OBJ_FLAG_VISIBLE,
                 layerMask: 1,
                 skinned: false,
+                submeshStart: 0,
                 world,
                 offset: 0,
                 localBoundsMin: [-1, -1, -1],
@@ -316,10 +576,61 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
     expect(resolvedSnap?.frameCounter).toBe(1);
     expect(resolvedSnap?.selectedClusters).toBe(2);
     expect(resolvedSnap?.emittedTriangles).toBe(2);
+    expect(
+      resolvedSnap?.views[0]?.batches.map((b) => b.instances?.[0]?.mainDraw?.objectId),
+    ).toEqual(planDef.draws.map((d) => d.objectId));
+
+    // Native kernels expose tickets only. Capture both ranges before the caller can advance.
+    const tickets = new Map<number, Uint8Array>();
+    let ready = false;
+    let ticketId = 0;
+    let peak = 0;
+    const direct = assets.readBuffer;
+    Object.assign(assets, {
+      readBuffer: undefined,
+      beginReadBuffer(id: BufferId, size: number) {
+        const data = countersByBuffer.get(id);
+        if (!data) return undefined;
+        tickets.set(++ticketId, data.slice(0, size));
+        peak = Math.max(peak, tickets.size);
+        return ticketId;
+      },
+      pollReadBuffer(ticket: number) {
+        if (!ready) return undefined;
+        const bytes = tickets.get(ticket);
+        tickets.delete(ticket);
+        return bytes;
+      },
+    });
+    const native = ctrl.readGpuCounters();
+    expect(tickets.size).toBe(2);
+    expect(await ctrl.readGpuCounters()).toBeUndefined();
+    ready = true;
+    expect(await native).toEqual(gpuSnap);
+    expect(tickets.size).toBe(0);
+    // A large view exceeds the native completion table when copied all at once.
+    const original = plan.dispatches;
+    Object.assign(plan, { dispatches: Array.from({ length: 40 }, () => dispatch) });
+    expect((await ctrl.readGpuCounters())?.emittedTriangles).toBe(40);
+    expect(peak).toBeLessThan(64);
+    expect(tickets.size).toBe(0);
+    Object.assign(plan, { dispatches: original });
+    const begin = assets.beginReadBuffer;
+    Object.assign(assets, { beginReadBuffer: () => undefined });
+    expect(await ctrl.readGpuCounters()).toBeUndefined();
+    Object.assign(assets, { readBuffer: direct });
 
     // Truncated or missing batch readback must fail (return undefined), never fake success.
     countersByBuffer.set(dispatch.countersBuffer, cntRaw.subarray(0, 8));
     expect(await ctrl.readGpuCounters()).toBeUndefined();
+    countersByBuffer.set(dispatch.countersBuffer, cntRaw);
+    Object.assign(assets, { readBuffer: undefined, beginReadBuffer: begin });
+    Object.assign(plan, { dispatches: Array.from({ length: 40 }, () => dispatch) });
+    const advancing = ctrl.readGpuCounters();
+    ctrl.beginFrame(true);
+    expect(await advancing).toBeUndefined();
+    expect(tickets.size).toBe(0);
+    Object.assign(assets, { readBuffer: direct });
     countersByBuffer.delete(dispatch.countersBuffer);
     const missingAssets = {
       ...assets,
@@ -356,6 +667,7 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
                 objFlags: OBJ_FLAG_VISIBLE,
                 layerMask: 1,
                 skinned: false,
+                submeshStart: 0,
                 world,
                 offset: 0,
                 localBoundsMin: [-1, -1, -1],

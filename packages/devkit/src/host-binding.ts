@@ -232,6 +232,10 @@ export async function notifyAuthoringSourceChange(
   return notify.call(host, resolvedPath);
 }
 
+export type LiveProjectRefreshResult =
+  | { readonly kind: 'refreshed'; readonly inputPaths: readonly string[] }
+  | { readonly kind: 'restart-required'; readonly reason: string };
+
 export function preparedProjectSession(config: {
   readonly plugins?: readonly PluginOption[] | undefined;
 }) {
@@ -243,7 +247,13 @@ export function preparedProjectSession(config: {
         typeof plugin === 'object' &&
         'name' in plugin &&
         plugin.name === 'forgeax:project-session',
-    ) as { inputPaths(): readonly string[]; disposeUnadopted(): Promise<void> } | undefined;
+    ) as
+    | {
+        inputPaths(): readonly string[];
+        disposeUnadopted(): Promise<void>;
+        refreshInPlace?(): Promise<LiveProjectRefreshResult>;
+      }
+    | undefined;
 }
 
 export async function adoptProjectConfig<T>(

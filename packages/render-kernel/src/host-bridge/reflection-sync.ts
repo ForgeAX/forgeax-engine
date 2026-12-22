@@ -90,6 +90,8 @@ interface ReflPlanarRow {
   readonly updateIntervalFrames: number;
   readonly requestVersion: number;
   readonly distortion: number;
+  readonly prefilterRoughness?: number | undefined;
+  readonly prefilterRoughnessDistance?: number | undefined;
   readonly distanceFadeStartM: number;
   readonly distanceFadeEndM: number;
   readonly angleFadeStartDegrees: number;
@@ -244,6 +246,8 @@ export interface ReflectionCaptureFrameContext {
   readonly height: number;
   readonly camera: KernelStandardCameraInput;
   readonly cameraEntity?: number | undefined;
+  readonly activeCameraEntity?: number | undefined;
+  readonly activeViewEntity?: number | undefined;
   readonly lights: readonly KernelStandardLightInput[];
   readonly skylight?: KernelStandardSkylightInput | undefined;
   readonly fog?: KernelStandardFogInput | undefined;
@@ -295,6 +299,13 @@ export interface ReflectionHostAdapter {
     readonly outputTextureFormats?: readonly GPUTextureFormat[] | undefined;
     readonly outputColorLayer?: number | undefined;
     readonly postMipGenTextureIds?: readonly TextureId[] | undefined;
+    readonly postPrefilterMipGens?:
+      | readonly {
+          readonly textureId: TextureId;
+          readonly mipLevelCount: number;
+          readonly format?: GPUTextureFormat | undefined;
+        }[]
+      | undefined;
     readonly shadowCastersRevision?: number | undefined;
     readonly readbackTicketId?: number | undefined;
     readonly deltaSeconds?: number | undefined;
@@ -406,57 +417,14 @@ function reflectVec3(
   return [vx - 2 * dot * nx, vy - 2 * dot * ny, vz - 2 * dot * nz];
 }
 
-function applyForwardZObliqueClip(
-  projection: Float32Array,
-  reflWorld: Float32Array,
-  nx: number,
-  ny: number,
-  nz: number,
-  biasedD: number,
-): boolean {
-  const isReverseZ = (projection[14] ?? 0) > 0;
-  const invProj = kernelMat4Invert(projection, new Float32Array(16));
-  const clip = new Float64Array(4);
-  for (let col = 0; col < 4; col++) {
-    const o = col * 4;
-    clip[col] =
-      nx * Number(reflWorld[o]) +
-      ny * Number(reflWorld[o + 1]) +
-      nz * Number(reflWorld[o + 2]) +
-      biasedD * Number(reflWorld[o + 3]);
-  }
-  const c0 = clip[0] as number;
-  const c1 = clip[1] as number;
-  const cx = Math.sign(c0) || 1;
-  const cy = Math.sign(c1) || 1;
-  // Far-plane corner in clip space: z_ndc = 0 for Reverse-Z, z_ndc = 1 for Forward-Z.
-  const farNdcZ = isReverseZ ? 0 : 1;
-  let denom = 0;
-  for (let row = 0; row < 4; row++) {
-    const qRow =
-      cx * Number(invProj[row]) +
-      cy * Number(invProj[4 + row]) +
-      farNdcZ * Number(invProj[8 + row]) +
-      Number(invProj[12 + row]);
-    denom += (clip[row] as number) * qRow;
-  }
-  if (!Number.isFinite(denom) || denom <= 1e-8) return false;
-  const invDenom = 1 / denom;
-  if (isReverseZ) {
-    for (let col = 0; col < 4; col++) {
-      projection[col * 4 + 2] = Number(projection[col * 4 + 3]) - (clip[col] as number) * invDenom;
-    }
-  } else {
-    for (let col = 0; col < 4; col++) {
-      projection[col * 4 + 2] = (clip[col] as number) * invDenom;
-    }
-  }
-  return true;
-}
-
 /**
- * Computes a Forward-Z / Reverse-Z [0, 1] reflected camera view and Lengyel oblique near-plane
+ * Computes a Forward-Z / Reverse-Z [0, 1] reflected camera view with standard perspective
  * projection matching `KernelStandardSceneRenderer`'s right-handed WebGPU [0, 1] NDC convention.
+ *
+ * Aligns with UE 5.9 `PlanarReflectionRendering.cpp:506-581`: reflection geometry below the mirror
+ * plane is clipped via `captureCam.clippingPlane` (`View->GlobalClippingPlane`), keeping the
+ * projection matrix free of oblique near-plane distortion so `inverseViewProj` ray reconstruction
+ * in `SkyAtmosphere` and `VolumetricCloudLayer` remains physically exact.
  */
 export function buildForwardZPlanarReflectionView(
   input: ForwardZPlanarViewInput,
@@ -468,7 +436,6 @@ export function buildForwardZPlanarReflectionView(
   const ny = py / nLen;
   const nz = pz / nLen;
   const d = pd / nLen;
-  const clipBias = Number.isFinite(input.clipBias) && input.clipBias >= 0 ? input.clipBias : 0.001;
 
   const w = input.world;
   const eyeX = Number(w[12]);
@@ -491,11 +458,7 @@ export function buildForwardZPlanarReflectionView(
     rUp,
     new Float32Array(16),
   );
-  const reflWorld = kernelMat4Invert(view, new Float32Array(16));
   const projection = widenPerspectiveProjection(input.projection, input.extraFovDegrees ?? 0);
-  if (!applyForwardZObliqueClip(projection, reflWorld, nx, ny, nz, d - clipBias)) {
-    return undefined;
-  }
   const viewProj = kernelMat4Multiply(projection, view, new Float32Array(16));
   return {
     position: reflPos,
@@ -641,6 +604,8 @@ function resolveCubeCaptureEnvironment(
 function buildActivePlanarBinding(
   pr: {
     readonly distortion: number;
+    readonly prefilterRoughness?: number | undefined;
+    readonly prefilterRoughnessDistance?: number | undefined;
     readonly distanceFadeStartM: number;
     readonly distanceFadeEndM: number;
     readonly angleFadeStartDegrees: number;
@@ -692,6 +657,8 @@ interface ExplicitPlanarTargetState {
   lastCaptureFrame: number;
   lastRequestVersion: number;
   lastClipSig: string;
+  lastViewHistoryKey: string | undefined;
+  lastHistoryVersion: number | undefined;
   wasVisible: boolean;
 }
 
@@ -702,6 +669,8 @@ interface PlanarTargetState {
   mipLevelCount: number;
   lastCaptureFrame: number;
   lastRequestVersion: number;
+  lastViewHistoryKey: string | undefined;
+  lastHistoryVersion: number | undefined;
   captureCount: number;
   active: boolean;
 }
@@ -815,6 +784,8 @@ export class EcsReflectionSync {
     mipLevelCount: 1,
     lastCaptureFrame: -1,
     lastRequestVersion: -1,
+    lastViewHistoryKey: undefined,
+    lastHistoryVersion: undefined,
     captureCount: 0,
     active: false,
   };
@@ -979,12 +950,33 @@ export class EcsReflectionSync {
     }
   }
 
+  private buildPlanarDepthPrefilter(
+    pr: {
+      readonly prefilterRoughness?: number | undefined;
+      readonly prefilterRoughnessDistance?: number | undefined;
+    },
+    reflView: ForwardZPlanarView,
+  ): KernelStandardCameraInput['planarPrefilter'] {
+    const roughness = pr.prefilterRoughness ?? 0.01;
+    if (!Number.isFinite(roughness) || roughness <= 0) return undefined;
+    const rawDist = pr.prefilterRoughnessDistance ?? 100;
+    const prefilterRoughnessDistance = Number.isFinite(rawDist) && rawDist > 0 ? rawDist : 100;
+    return {
+      planeNormal: reflView.planeNormal,
+      planeDistance: reflView.planeDistance,
+      prefilterRoughness: roughness,
+      prefilterRoughnessDistance,
+    };
+  }
+
   private executePlanarCaptureIfDue(
     pr: {
       readonly updateIntervalFrames: number;
       readonly requestVersion: number;
       readonly captureCullMask: number;
       readonly clipBias: number;
+      readonly prefilterRoughness?: number | undefined;
+      readonly prefilterRoughnessDistance?: number | undefined;
     },
     reflView: ForwardZPlanarView,
     texId: TextureId,
@@ -994,9 +986,13 @@ export class EcsReflectionSync {
     ctx: ReflectionCaptureFrameContext,
   ): void {
     const interval = Math.max(1, pr.updateIntervalFrames | 0);
+    const viewChanged =
+      this.planar.lastViewHistoryKey !== ctx.camera.viewHistoryKey ||
+      this.planar.lastHistoryVersion !== ctx.camera.historyVersion;
     const due =
       this.planar.lastCaptureFrame < 0 ||
       this.planar.lastRequestVersion !== pr.requestVersion ||
+      viewChanged ||
       ctx.frameNumber - this.planar.lastCaptureFrame >= interval;
     if (!due) return;
 
@@ -1008,12 +1004,13 @@ export class EcsReflectionSync {
     const displayMask = ctx.camera.cullMask ?? 0xffff_ffff;
     const captureMask = (displayMask & pr.captureCullMask) >>> 0 || displayMask;
     const clipOffset = Number.isFinite(pr.clipBias) && pr.clipBias > 0 ? pr.clipBias : 1e-4;
+    const planarPrefilter = this.buildPlanarDepthPrefilter(pr, reflView);
     const captureCam: KernelStandardCameraInput = {
       viewProj: reflView.viewProj,
       view: reflView.view,
       proj: reflView.projection,
       position: reflView.position,
-      clearColor: ctx.camera.clearColor,
+      clearColor: [0, 0, 0, 0],
       exposure: ctx.camera.exposure ?? 1,
       tonemap: 'none',
       cullMask: captureMask,
@@ -1028,6 +1025,10 @@ export class EcsReflectionSync {
         : { preViewTranslation: ctx.camera.preViewTranslation }),
       fogStartsAtMirror: true,
       fxaa: false,
+      skipAmbientOcclusion: true,
+      skipTemporal: true,
+      viewHistoryKey: 'ecs.planar-capture:screen',
+      ...(planarPrefilter === undefined ? {} : { planarPrefilter }),
     };
     const capRes = host.renderCaptureView({
       width: capW,
@@ -1040,7 +1041,17 @@ export class EcsReflectionSync {
       envBinding: ctx.envBinding,
       outputTextureId: texId,
       outputTextureFormats: [host.hdrFormat],
-      ...(this.planar.mipLevelCount > 1 ? { postMipGenTextureIds: [texId] } : {}),
+      ...(this.planar.mipLevelCount > 1
+        ? {
+            postPrefilterMipGens: [
+              {
+                textureId: texId,
+                mipLevelCount: this.planar.mipLevelCount,
+                format: host.hdrFormat,
+              },
+            ],
+          }
+        : {}),
       ...(ctx.shadowCastersRevision === undefined
         ? {}
         : { shadowCastersRevision: ctx.shadowCastersRevision }),
@@ -1050,6 +1061,8 @@ export class EcsReflectionSync {
     if (capRes.ok) {
       this.planar.lastCaptureFrame = ctx.frameNumber;
       this.planar.lastRequestVersion = pr.requestVersion;
+      this.planar.lastViewHistoryKey = ctx.camera.viewHistoryKey;
+      this.planar.lastHistoryVersion = ctx.camera.historyVersion;
       this.planar.captureCount += 1;
       this.planarCapturedFacesThisFrame += 1;
     }
@@ -1061,6 +1074,8 @@ export class EcsReflectionSync {
       readonly requestVersion: number;
       readonly captureCullMask: number;
       readonly clipBias: number;
+      readonly prefilterRoughness?: number | undefined;
+      readonly prefilterRoughnessDistance?: number | undefined;
     },
     reflView: ForwardZPlanarView,
     explicitTarget: ResolvedReflectionRenderTarget,
@@ -1081,7 +1096,7 @@ export class EcsReflectionSync {
       view: reflView.view,
       proj: reflView.projection,
       position: reflView.position,
-      clearColor: ctx.camera.clearColor,
+      clearColor: [0, 0, 0, 0],
       exposure: explicitTarget.format === 'rgba16float' ? 1 : (ctx.camera.exposure ?? 1),
       tonemap: 'none',
       cullMask: (displayMask & pr.captureCullMask) >>> 0 || displayMask,
@@ -1130,6 +1145,8 @@ export class EcsReflectionSync {
         lastCaptureFrame: ctx.frameNumber,
         lastRequestVersion: pr.requestVersion,
         lastClipSig: clipSig,
+        lastViewHistoryKey: ctx.camera.viewHistoryKey,
+        lastHistoryVersion: ctx.camera.historyVersion,
         wasVisible: true,
       });
       this.planar.captureCount += 1;
@@ -1140,6 +1157,8 @@ export class EcsReflectionSync {
   private bindPlanarFeature(
     pr: {
       readonly distortion: number;
+      readonly prefilterRoughness?: number | undefined;
+      readonly prefilterRoughnessDistance?: number | undefined;
       readonly distanceFadeStartM: number;
       readonly distanceFadeEndM: number;
       readonly angleFadeStartDegrees: number;
@@ -1179,6 +1198,29 @@ export class EcsReflectionSync {
     this.planar.active = true;
   }
 
+  private writePlanarCameraWorld(
+    ctx: ReflectionCaptureFrameContext,
+    rowGlobal: { readonly world?: ArrayLike<number> | Float32Array } | undefined,
+    rowLocal:
+      | {
+          readonly pos: ArrayLike<number>;
+          readonly quat: ArrayLike<number>;
+          readonly scale: ArrayLike<number>;
+        }
+      | undefined,
+    useActiveCameraView: boolean,
+  ): void {
+    // Active/observed views already carry the exact pre-view-translated world-to-view
+    // matrix on `ctx.camera.view` (UE PlanarReflectionRendering.cpp reflects from the
+    // rendered view, never a stale owner Transform).
+    if (useActiveCameraView && ctx.camera.view !== undefined && ctx.camera.view.length >= 16) {
+      kernelMat4Invert(ctx.camera.view, this.camWorldScratch);
+      return;
+    }
+    writePoseMatrixAt(rowGlobal, rowLocal, this.camWorldScratch, 0);
+    applyPreViewToWorldMatrix(this.camWorldScratch, ctx.camera.preViewTranslation);
+  }
+
   private syncPlanarReflection(
     world: World,
     assets: KernelAssetApi & KernelOwnedAssetApi,
@@ -1204,6 +1246,24 @@ export class EcsReflectionSync {
     let foundScreen = false;
     const seenExplicit = new Set<number>();
     const targetCameraEntity = ctx.cameraEntity;
+    const activeCameraEntity =
+      targetCameraEntity === undefined ? ctx.activeCameraEntity : undefined;
+    const activeViewEntity = targetCameraEntity === undefined ? ctx.activeViewEntity : undefined;
+    type ScreenCandidate = {
+      readonly entity: number;
+      readonly pr: ReflPlanarRow;
+      readonly global: { readonly world?: ArrayLike<number> | Float32Array } | undefined;
+      readonly local:
+        | {
+            readonly pos: ArrayLike<number>;
+            readonly quat: ArrayLike<number>;
+            readonly scale: ArrayLike<number>;
+          }
+        | undefined;
+    };
+    let screenExact: ScreenCandidate | undefined;
+    let screenFallback: ScreenCandidate | undefined;
+
     q.value.forEach((row) => {
       if (targetCameraEntity !== undefined && row.entity !== targetCameraEntity) {
         return;
@@ -1219,10 +1279,25 @@ export class EcsReflectionSync {
       const explicitTarget =
         pr.target > 0 ? host.resolveRenderTarget?.(world, pr.target) : undefined;
       const pvt = ctx.camera.preViewTranslation;
+      const isActiveViewRow =
+        targetCameraEntity !== undefined
+          ? row.entity === targetCameraEntity
+          : activeCameraEntity === undefined ||
+            row.entity === activeCameraEntity ||
+            row.entity === activeViewEntity;
       if (explicitTarget !== undefined) {
         seenExplicit.add(row.entity);
-        writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.camWorldScratch, 0);
-        applyPreViewToWorldMatrix(this.camWorldScratch, pvt);
+        const isObservedViewOwner =
+          activeViewEntity !== undefined &&
+          row.entity === activeViewEntity &&
+          activeCameraEntity !== undefined &&
+          activeCameraEntity !== row.entity;
+        this.writePlanarCameraWorld(
+          ctx,
+          row.get(GlobalTransform),
+          row.get(Transform),
+          isActiveViewRow,
+        );
         foundScreen = this.syncExplicitPlanarTargetRow(
           row.entity,
           pr,
@@ -1232,91 +1307,46 @@ export class EcsReflectionSync {
           clipSig,
           pvt,
           foundScreen,
+          isActiveViewRow,
+          isObservedViewOwner,
           assets,
           host,
           ctx,
         );
         return;
       }
-      if (foundScreen) return;
-      foundScreen = true;
-      writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.camWorldScratch, 0);
-      applyPreViewToWorldMatrix(this.camWorldScratch, pvt);
-      const proj = ctx.camera.proj;
-      if (proj === undefined || proj.length < 16) {
-        this.disablePlanar(assets, host);
+      if (activeCameraEntity !== undefined) {
+        if (row.entity === activeCameraEntity) {
+          screenExact = {
+            entity: row.entity,
+            pr,
+            global: row.get(GlobalTransform),
+            local: row.get(Transform),
+          };
+        } else if (row.entity === activeViewEntity && screenFallback === undefined) {
+          screenFallback = {
+            entity: row.entity,
+            pr,
+            global: row.get(GlobalTransform),
+            local: row.get(Transform),
+          };
+        }
         return;
       }
-      const reflView = buildForwardZPlanarReflectionView({
-        world: this.camWorldScratch,
-        projection: proj,
-        plane: translateReflectionPlane(
-          [Number(pr.normal[0]), Number(pr.normal[1]), Number(pr.normal[2]), pr.distance],
-          pvt,
-        ),
-        clipBias: pr.clipBias,
-        extraFovDegrees: pr.captureExtraFovDegrees,
-      });
-      if (reflView === undefined) {
-        this.disablePlanar(assets, host);
-        return;
+      if (screenFallback === undefined) {
+        screenFallback = {
+          entity: row.entity,
+          pr,
+          global: row.get(GlobalTransform),
+          local: row.get(Transform),
+        };
       }
-      if (
-        !isPlaneVisibleInCameraFrustum(
-          this.camWorldScratch,
-          proj,
-          reflView.planeNormal[0],
-          reflView.planeNormal[1],
-          reflView.planeNormal[2],
-          reflView.planeDistance,
-        )
-      ) {
-        this.disablePlanar(assets, host);
-        return;
-      }
-
-      const scale =
-        Number.isFinite(pr.resolutionScale) && pr.resolutionScale > 0
-          ? Math.min(1, pr.resolutionScale)
-          : 1;
-      const capW = Math.max(1, Math.round(ctx.width * scale));
-      const capH = Math.max(1, Math.round(ctx.height * scale));
-      const texId = this.ensurePlanarTexture(
-        assets,
-        host,
-        capW,
-        capH,
-        host.hdrFormat,
-        pr.generateMipmaps === true,
-      );
-      if (texId === undefined) {
-        this.disablePlanar(assets, host);
-        return;
-      }
-
-      this.ensurePlanarFeatureInstalled(host);
-      this.executePlanarCaptureIfDue(pr, reflView, texId, capW, capH, host, ctx);
-      const uniformBufId = this.ensurePlanarUniformBuffer(assets);
-      const binding = buildActivePlanarBinding(
-        pr,
-        reflView,
-        texId,
-        this.planar.mipLevelCount,
-        uniformBufId,
-      );
-      this.activePlanarBinding = binding;
-      this.planarBindingsByCamera.set(row.entity, binding);
-      this.bindPlanarFeature(
-        pr,
-        reflView,
-        texId,
-        this.planar.mipLevelCount,
-        assets,
-        host,
-        ctx,
-        binding,
-      );
     });
+
+    const chosenScreen = screenExact ?? screenFallback;
+    if (!foundScreen && chosenScreen !== undefined) {
+      foundScreen = this.syncScreenPlanarRow(chosenScreen, assets, host, ctx);
+    }
 
     if (targetCameraEntity === undefined) {
       for (const entity of this.explicitPlanarStates.keys()) {
@@ -1329,13 +1359,100 @@ export class EcsReflectionSync {
     }
   }
 
+  private syncScreenPlanarRow(
+    row: {
+      readonly entity: number;
+      readonly pr: ReflPlanarRow;
+      readonly global: { readonly world?: ArrayLike<number> | Float32Array } | undefined;
+      readonly local:
+        | {
+            readonly pos: ArrayLike<number>;
+            readonly quat: ArrayLike<number>;
+            readonly scale: ArrayLike<number>;
+          }
+        | undefined;
+    },
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: ReflectionHostAdapter,
+    ctx: ReflectionCaptureFrameContext,
+  ): boolean {
+    const { pr } = row;
+    const pvt = ctx.camera.preViewTranslation;
+    this.writePlanarCameraWorld(ctx, row.global, row.local, true);
+    const proj = ctx.camera.proj;
+    if (proj === undefined || proj.length < 16) return false;
+    const reflView = buildForwardZPlanarReflectionView({
+      world: this.camWorldScratch,
+      projection: proj,
+      plane: translateReflectionPlane(
+        [Number(pr.normal[0]), Number(pr.normal[1]), Number(pr.normal[2]), pr.distance],
+        pvt,
+      ),
+      clipBias: pr.clipBias,
+      extraFovDegrees: pr.captureExtraFovDegrees,
+    });
+    if (reflView === undefined) return false;
+    if (
+      !isPlaneVisibleInCameraFrustum(
+        this.camWorldScratch,
+        proj,
+        reflView.planeNormal[0],
+        reflView.planeNormal[1],
+        reflView.planeNormal[2],
+        reflView.planeDistance,
+      )
+    ) {
+      return false;
+    }
+
+    const scale =
+      Number.isFinite(pr.resolutionScale) && pr.resolutionScale > 0
+        ? Math.min(1, pr.resolutionScale)
+        : 1;
+    const capW = Math.max(1, Math.round(ctx.width * scale));
+    const capH = Math.max(1, Math.round(ctx.height * scale));
+    const texId = this.ensurePlanarTexture(
+      assets,
+      host,
+      capW,
+      capH,
+      host.hdrFormat,
+      pr.generateMipmaps === true,
+    );
+    if (texId === undefined) return false;
+
+    this.ensurePlanarFeatureInstalled(host);
+    this.executePlanarCaptureIfDue(pr, reflView, texId, capW, capH, host, ctx);
+    const uniformBufId = this.ensurePlanarUniformBuffer(assets);
+    const binding = buildActivePlanarBinding(
+      pr,
+      reflView,
+      texId,
+      this.planar.mipLevelCount,
+      uniformBufId,
+    );
+    this.activePlanarBinding = binding;
+    this.planarBindingsByCamera.set(row.entity, binding);
+    this.bindPlanarFeature(
+      pr,
+      reflView,
+      texId,
+      this.planar.mipLevelCount,
+      assets,
+      host,
+      ctx,
+      binding,
+    );
+    return true;
+  }
+
   private isExplicitPlanarCaptureDue(
     prev: ExplicitPlanarTargetState | undefined,
     planeVisible: boolean,
     explicitTarget: ResolvedReflectionRenderTarget,
     pr: { readonly updateIntervalFrames: number; readonly requestVersion: number },
     clipSig: string,
-    frameNumber: number,
+    ctx: ReflectionCaptureFrameContext,
   ): boolean {
     if (!planeVisible) return false;
     if (prev === undefined || !prev.wasVisible) return true;
@@ -1346,8 +1463,47 @@ export class EcsReflectionSync {
       prev.height !== explicitTarget.height ||
       prev.lastRequestVersion !== pr.requestVersion ||
       prev.lastClipSig !== clipSig ||
-      frameNumber - prev.lastCaptureFrame >= interval
+      prev.lastViewHistoryKey !== ctx.camera.viewHistoryKey ||
+      prev.lastHistoryVersion !== ctx.camera.historyVersion ||
+      ctx.frameNumber - prev.lastCaptureFrame >= interval
     );
+  }
+
+  private buildExplicitPlanarProjection(
+    cam: {
+      readonly aspect: number;
+      readonly fov: number;
+      readonly near: number;
+      readonly far: number;
+    },
+    explicitTarget: ResolvedReflectionRenderTarget,
+    ctx: ReflectionCaptureFrameContext,
+    useObservedLens: boolean,
+  ): Float32Array {
+    const aspect =
+      cam.aspect > 0 ? cam.aspect : explicitTarget.width / Math.max(1, explicitTarget.height);
+    const obsP5 = useObservedLens ? Number(ctx.camera.proj?.[5]) : 0;
+    const fov =
+      obsP5 > 1e-6 && Number.isFinite(obsP5)
+        ? 2 * Math.atan(1 / obsP5)
+        : cam.fov > 0
+          ? cam.fov
+          : Math.PI / 3;
+    const obsNear = useObservedLens ? ctx.camera.near : undefined;
+    const obsFar = useObservedLens ? ctx.camera.far : undefined;
+    const near =
+      obsNear !== undefined && Number.isFinite(obsNear) && obsNear > 0
+        ? obsNear
+        : cam.near > 0
+          ? cam.near
+          : 0.1;
+    const far =
+      obsFar !== undefined && Number.isFinite(obsFar) && obsFar > near
+        ? obsFar
+        : cam.far > near
+          ? cam.far
+          : near + 100;
+    return kernelMat4Perspective(fov, aspect, near, far, new Float32Array(16));
   }
 
   private syncExplicitPlanarTargetRow(
@@ -1372,16 +1528,13 @@ export class EcsReflectionSync {
     clipSig: string,
     pvt: readonly [number, number, number] | undefined,
     foundScreen: boolean,
+    bindsToActiveView: boolean,
+    useObservedLens: boolean,
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: ReflectionHostAdapter,
     ctx: ReflectionCaptureFrameContext,
   ): boolean {
-    const aspect =
-      cam.aspect > 0 ? cam.aspect : explicitTarget.width / Math.max(1, explicitTarget.height);
-    const fov = cam.fov > 0 ? cam.fov : Math.PI / 3;
-    const near = cam.near > 0 ? cam.near : 0.1;
-    const far = cam.far > near ? cam.far : near + 100;
-    const proj = kernelMat4Perspective(fov, aspect, near, far, new Float32Array(16));
+    const proj = this.buildExplicitPlanarProjection(cam, explicitTarget, ctx, useObservedLens);
     const reflView = buildForwardZPlanarReflectionView({
       world: this.camWorldScratch,
       projection: proj,
@@ -1406,16 +1559,7 @@ export class EcsReflectionSync {
       reflView.planeDistance,
     );
     if (!planeVisible && prev !== undefined) prev.wasVisible = false;
-    if (
-      this.isExplicitPlanarCaptureDue(
-        prev,
-        planeVisible,
-        explicitTarget,
-        pr,
-        clipSig,
-        ctx.frameNumber,
-      )
-    ) {
+    if (this.isExplicitPlanarCaptureDue(prev, planeVisible, explicitTarget, pr, clipSig, ctx)) {
       this.captureExplicitPlanarTarget(
         entity,
         pr,
@@ -1435,7 +1579,7 @@ export class EcsReflectionSync {
       this.ensurePlanarUniformBuffer(assets),
     );
     this.planarBindingsByCamera.set(entity, binding);
-    if (!foundScreen) {
+    if (!foundScreen && bindsToActiveView) {
       this.activePlanarBinding = binding;
       this.bindPlanarFeature(pr, reflView, explicitTarget.textureId, 1, assets, host, ctx, binding);
       return true;
@@ -1826,23 +1970,32 @@ export class EcsReflectionSync {
       ) {
         continue;
       }
-      const step = this.probeOwner.stepFilterProbeFromRawCube(
-        entry.entity,
-        entry.rawCubeTextureId,
-        faceSize,
-        probeRows.length,
-        entry.completedGeneration + 1,
-      );
-      if (step.status === 'busy') continue;
-      budget -= 1;
-      if (step.status === 'complete') {
-        entry.pmremArrayLayer = step.layer.baseArrayLayer;
-        entry.cubemapTextureId = entry.rawCubeTextureId;
-        entry.completedGeneration += 1;
-        entry.needsPmremFilter = false;
-      } else if (step.status === 'failed') {
-        entry.needsPmremFilter = false;
+      const coldStart = entry.completedGeneration === 0;
+      const maxSteps = coldStart ? 64 : 1;
+      let progressed = false;
+      for (let i = 0; i < maxSteps; i++) {
+        const step = this.probeOwner.stepFilterProbeFromRawCube(
+          entry.entity,
+          entry.rawCubeTextureId,
+          faceSize,
+          probeRows.length,
+          entry.completedGeneration + 1,
+        );
+        if (step.status === 'busy') break;
+        progressed = true;
+        if (step.status === 'complete') {
+          entry.pmremArrayLayer = step.layer.baseArrayLayer;
+          entry.cubemapTextureId = entry.rawCubeTextureId;
+          entry.completedGeneration += 1;
+          entry.needsPmremFilter = false;
+          break;
+        }
+        if (step.status === 'failed') {
+          entry.needsPmremFilter = false;
+          break;
+        }
       }
+      if (progressed) budget -= 1;
     }
     return budget;
   }

@@ -53,7 +53,7 @@ describe('managed GPU event artifact', () => {
 
   it('keeps generic event-child mesh transforms bounded', () => {
     expect(PARTICLE_EVENT_MANAGED_RUNTIME).toContain(
-      'vec3<f32>(0.06 + clamp(input.strength, 0.0, 1.0) * 0.04)',
+      'vec3<f32>(0.06 + saturate(input.strength) * 0.04)',
     );
     expect(PARTICLE_EVENT_MANAGED_RUNTIME).not.toContain(
       'vec3<f32>(1.0),\n      0.0,\n      input.sequence',

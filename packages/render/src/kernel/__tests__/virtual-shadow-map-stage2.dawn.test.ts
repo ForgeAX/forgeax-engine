@@ -5,7 +5,7 @@
 // - Unrequested resident dirty-bit retention, entity removal, material alphaCutoff invalidation,
 //   and >64 AABB bounds-history overflow full-layer fallback
 // - Mode D Cluster LOD Page-Window Culling vs Mode C regular casters
-// - Tiny-pool & cluster-window-worklist overflow rollback to covering CSM (0 bidirectional errors,
+// - Tiny-pool & cluster-window-worklist overflow inside VSM (0 bidirectional errors,
 //   0 false cache hits on recovery), pool resize replacementPeakBytes, recover() device-loss reset,
 //   and all 4 VSM viewport debug overlays (vsm-pages, vsm-slots, vsm-invalidation, vsm-fallback)
 
@@ -32,7 +32,7 @@ import {
   ShadowParticipation,
 } from '../../components/index';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
-import { Materials } from '../../index';
+import { Materials, ProjectedDecal, VolumetricFog, VolumetricFogSamplingValue } from '../../index';
 import { KernelRenderHost } from '../kernel-render-host';
 import {
   createOwnedHeadlessKernel,
@@ -364,6 +364,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       // 1. Disabled baseline (Mode A): 0 VSM diagnostics & 0 VSM passes
       const refCsm = await render(undefined, 0);
       expect(refCsm.diag).toBeUndefined();
+      expect(refCsm.passes.some((p) => p.startsWith('standard-shadow-csm-'))).toBe(true);
       expect(refCsm.passes.some((p) => p.startsWith('vsm-'))).toBe(false);
       savePngIfRequested('stage2-csm-ref.png', width, height, refCsm.pixels);
 
@@ -390,6 +391,9 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       savePngIfRequested('stage2-vsm-cold.png', width, height, cold.pixels);
 
       expect(cold.diag?.active).toBe(true);
+      expect(cold.passes.some((p) => p.includes('shadow-csm'))).toBe(false);
+      expect(cold.diag?.csmFallbackBytes).toBe(0);
+      expect(host.renderer.getPrimaryDirShadowTexture()).toBeUndefined();
       expect(cold.passes).toContain('vsm-prepare-invalidate');
       expect(cold.passes).toContain('vsm-mark-pages');
       expect(cold.passes).toContain('vsm-allocate-pages');
@@ -405,7 +409,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       expect(cold.telemetry?.hitPages).toBe(0);
       expect(cold.telemetry?.bidirectionalConsistencyErrors).toBe(0);
       expect(cold.telemetry?.vsmSampledPixels).toBeGreaterThan(1000);
-      expect(cold.telemetry?.fallbackPixelsMissingPage).toBe(0);
+      expect(cold.telemetry?.unmappedPixels).toBe(0);
 
       // Matched shadow ROI parity against CSM reference (beam shadow + lit pavement + leaf cutout)
       const fullDiff = computeRoiDiff(refCsm.pixels, cold.pixels, width, 16, 144, 30, 112);
@@ -548,6 +552,20 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       // 9. Disable VSM -> deterministic retirement & 0 leaked VSM passes
       const disabledAgain = await render(false, 0.16);
       expect(disabledAgain.diag).toBeUndefined();
+      expect(disabledAgain.passes.some((p) => p.startsWith('standard-shadow-csm-'))).toBe(true);
+      // An unsupported request must stop before submission, never draw CSM.
+      const rejected = host.renderWorld(world, {
+        width,
+        height,
+        renderPath: 'forward',
+        forwardPrepass: false,
+        virtualShadowMap: vsmCfg,
+      });
+      expect(rejected.ok).toBe(false);
+      expect(host.getVirtualShadowMapDiagnostics()?.fallbackReason).toBe('non-deferred-path');
+      const retry = await render(vsmCfg, 0.17);
+      expect(retry.diag?.active).toBe(true);
+      expect(retry.passes.some((p) => p.includes('shadow-csm'))).toBe(false);
       expect(disabledAgain.passes.some((p) => p.startsWith('vsm-'))).toBe(false);
     } finally {
       recorder?.dispose();
@@ -557,7 +575,241 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
     }
   });
 
-  it('verifies Mode D Cluster Page-Window Culling, tiny-pool & worklist overflow rollback to CSM, pool resize, debug modes, and recover()', async () => {
+  it('lights a Forward receiver through cached virtual pages with and without the decal atlas', async () => {
+    const width = 224;
+    const height = 160;
+    const kernel = await createOwnedHeadlessKernel();
+    const host = KernelRenderHost.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+      shadowMapSize: 1024,
+    }).unwrap();
+    try {
+      const assets = new AssetRegistry();
+      const world = new World({ assets });
+      const floor = assets.create(createBoxGeometry(12, 0.2, 12).unwrap()).unwrap();
+      const source = createSphereGeometry(1, 32, 24).unwrap();
+      const ball = assets
+        .create({
+          ...source,
+          clusterLod: buildClusterLod(source, {
+            targetClusterTriangles: 32,
+            maxClusterTriangles: 64,
+          }).unwrap().bytes,
+        })
+        .unwrap();
+      const stone = assets
+        .create(
+          Materials.standard({
+            baseColor: [0.68, 0.64, 0.55, 1],
+            roughness: 0.8,
+          }),
+        )
+        .unwrap();
+      const eye = [0, 6, 7] as const;
+      world
+        .spawn(
+          { component: Transform, data: { pos: eye, quat: lookAtQuat(eye, [0, 0, 0]) } },
+          {
+            component: Camera,
+            data: perspective({ fov: 1, near: 0.1, far: 80, aspect: width / height }),
+          },
+        )
+        .unwrap();
+      const sun = world
+        .spawn({
+          component: DirectionalLight,
+          data: {
+            direction: [-0.8, -1, -0.25],
+            intensity: 4,
+            castShadow: true,
+            mapSize: 1024,
+            cascadeCount: 3,
+            shadowDistance: 47,
+          },
+        })
+        .unwrap();
+      const receiver = world
+        .spawn(
+          { component: Transform, data: { pos: [0, -0.1, 0] } },
+          { component: MeshFilter, data: { assetHandle: floor } },
+          { component: MeshRenderer, data: { materials: [stone] } },
+          { component: ShadowParticipation, data: { cast: false, receive: true } },
+          { component: Visibility, data: { state: VisibilityStateValue.visible } },
+        )
+        .unwrap();
+      const caster = world
+        .spawn(
+          { component: Transform, data: { pos: [1, 2, 0] } },
+          { component: MeshFilter, data: { assetHandle: ball } },
+          { component: MeshRenderer, data: { materials: [stone] } },
+          { component: ShadowParticipation, data: { cast: true, receive: false } },
+          { component: Visibility, data: { state: VisibilityStateValue.visible } },
+        )
+        .unwrap();
+      const options = {
+        enabled: true,
+        clipmapLevels: 3,
+        maxPhysicalPages: 2048,
+        firstLevelExtent: 32,
+        maxRasterWindows: 128,
+        attributionStats: true,
+        captureProjectedShadow: true,
+      } as const;
+      let ticket = 0;
+      const draw = async (virtual: boolean) => {
+        world.update(1 / 60).unwrap();
+        propagateTransforms(world).unwrap();
+        host
+          .renderWorld(world, {
+            width,
+            height,
+            renderPath: 'forward',
+            mrtGBuffer: true,
+            contactShadows: false,
+            hwrtDirectionalShadow: false,
+            clusterLod: { enabled: true, targetPixelsPerEdge: 1, shadowTargetPixelsPerEdge: 3 },
+            virtualShadowMap: virtual ? options : false,
+            elapsedSeconds: ticket / 60,
+            deltaSeconds: 1 / 60,
+            readbackTicketId: ++ticket,
+          })
+          .unwrap();
+        const rb = (await host.readbackTicket(ticket)).unwrap();
+        return {
+          pixels: new Uint8Array(rb.pixels),
+          passes: [...host.getExecutedPassNames()],
+          stats: await host.readVirtualShadowMapTelemetry(),
+        };
+      };
+      for (const atlas of [false, true]) {
+        if (atlas) {
+          const ink = assets.create(Materials.decal({ baseColor: [0.75, 0.12, 0.1, 1] })).unwrap();
+          world
+            .spawn(
+              { component: Transform, data: { pos: [3, 0, 1], scale: [1, 1, 1] } },
+              {
+                component: ProjectedDecal,
+                data: { material: ink, opacity: 1, normalOpacity: 0, roughnessOpacity: 0 },
+              },
+            )
+            .unwrap();
+        }
+        const label = atlas ? 'atlas' : 'direct';
+        const csm = await draw(false);
+        const cold = await draw(true);
+        const projection = (await host.readVirtualShadowMapAttribution())?.projectedShadow;
+        savePngIfRequested(`${label}-csm.png`, width, height, csm.pixels);
+        savePngIfRequested(`${label}-vsm.png`, width, height, cold.pixels);
+        if (VERIFY_DIR && projection) {
+          savePngIfRequested(`${label}-projection.png`, width, height, projection.rgba);
+          const visibility = projection.rgba.slice();
+          for (let px = 0; px < visibility.length; px += 4) {
+            visibility[px + 1] = visibility[px + 2] = visibility[px] ?? 0;
+            visibility[px + 3] = 255;
+          }
+          savePngIfRequested(`${label}-visibility.png`, width, height, visibility);
+        }
+        expect(csm.passes.filter((p) => p.startsWith('standard-shadow-csm-'))).toHaveLength(3);
+        expect(cold.passes.some((p) => p.includes('shadow-csm'))).toBe(false);
+        expect(cold.passes.includes('forward-screen-compose')).toBe(atlas);
+        expect(cold.passes).toContain('vsm-directional-projection');
+        expect(cold.stats?.clusterOutputCount).toBeGreaterThan(0);
+        expect(cold.stats?.unmappedPixels).toBe(0);
+        expect(cold.stats?.clusterWindowOverflowCount).toBe(0);
+        expect(cold.stats?.windowOverflowCount).toBe(0);
+        expect(cold.stats?.vsmSampledPixels).toBe(cold.stats?.receiverPixels);
+        expect(projection?.width).toBe(width);
+        const hit = await draw(true);
+        expect(hit.stats?.hitPages).toBeGreaterThan(0);
+        expect(hit.stats?.dirtySlotsCleared).toBe(0);
+        expect(hit.stats?.clusterOutputCount).toBe(0);
+        world.set(caster, Transform, { pos: [-1, 2, 0] }).unwrap();
+        const moved = await draw(true);
+        expect(moved.stats?.invalidatedRedrawPages).toBeGreaterThan(0);
+        expect(moved.stats?.bidirectionalConsistencyErrors).toBe(0);
+        world.set(caster, Transform, { pos: [1, 2, 0] }).unwrap();
+        world.set(caster, ShadowParticipation, { cast: false }).unwrap();
+        const unshadowed = await draw(true);
+        // Only casting changed. Compare the same floor pixels with and without occlusion.
+        let dark = 0,
+          matched = 0;
+        for (let i = 0; i < cold.pixels.length; i += 4) {
+          if ((unshadowed.pixels[i] ?? 0) - (cold.pixels[i] ?? 0) > 32) {
+            dark++;
+            if ((unshadowed.pixels[i] ?? 0) - (csm.pixels[i] ?? 0) > 32) matched++;
+          }
+        }
+        if (VERIFY_DIR) {
+          writeFileSync(
+            join(VERIFY_DIR, `${label}-stats.json`),
+            JSON.stringify(
+              {
+                width,
+                height,
+                dark,
+                matched,
+                csm: csm.passes,
+                vsm: cold.passes,
+                cold: cold.stats,
+                hit: hit.stats,
+                moved: moved.stats,
+                disabledCaster: unshadowed.stats,
+              },
+              null,
+              2,
+            ),
+          );
+          savePngIfRequested(`${label}-moved.png`, width, height, moved.pixels);
+          savePngIfRequested(`${label}-disabled-caster.png`, width, height, unshadowed.pixels);
+        }
+        expect(dark).toBeGreaterThan(150);
+        expect(matched / dark).toBeGreaterThan(0.8);
+        world.set(caster, ShadowParticipation, { cast: true }).unwrap();
+      }
+
+      // With both surface receivers disabled, only the froxel illumination
+      // can respond to the caster. Let temporal history settle on each side.
+      world.set(receiver, ShadowParticipation, { cast: false, receive: false }).unwrap();
+      world
+        .spawn({
+          component: VolumetricFog,
+          data: {
+            light: sun,
+            sampling: VolumetricFogSamplingValue.uniform,
+            boundsMin: [-5, 0, -5],
+            boundsMax: [5, 4, 5],
+            extinction: [0.24, 0.24, 0.24],
+            albedo: [0.95, 0.82, 0.64],
+            anisotropy: 0.2,
+            maxDistance: 40,
+          },
+        })
+        .unwrap();
+      const fog = async (cast: boolean) => {
+        world.set(caster, ShadowParticipation, { cast, receive: false }).unwrap();
+        for (let i = 0; i < 4; ++i) await draw(true);
+        const f = await draw(true);
+        expect(f.passes).toContain('volume-inject');
+        expect(f.passes).toContain('vsm-directional-projection');
+        expect(f.stats?.unmappedPixels).toBe(0);
+        savePngIfRequested(cast ? 'fog-shadow.png' : 'fog-lit.png', width, height, f.pixels);
+        return f.pixels;
+      };
+      const shadowed = await fog(true);
+      const lit = await fog(false);
+      let occluded = 0;
+      for (let px = 0; px < lit.length; px += 4) {
+        if ((lit[px] ?? 0) - (shadowed[px] ?? 0) > 3) ++occluded;
+      }
+      expect(occluded).toBeGreaterThan(50);
+    } finally {
+      host.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('verifies Mode D Cluster Page-Window Culling, tiny-pool & worklist overflow inside VSM, pool resize, debug modes, and recover()', async () => {
     const width = 160;
     const height = 120;
     const kernel = await createOwnedHeadlessKernel();
@@ -631,7 +883,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       const rawSun = [-0.14, -0.9, -0.41] as const;
       const sunLen = Math.hypot(rawSun[0], rawSun[1], rawSun[2]);
       const sunDir = [rawSun[0] / sunLen, rawSun[1] / sunLen, rawSun[2] / sunLen] as const;
-      world
+      const sun = world
         .spawn({
           component: DirectionalLight,
           data: {
@@ -759,20 +1011,23 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
         localized.vsmDiag?.clusterInputCandidateCount,
       );
 
-      // Tiny physical page pool (2 pages) -> overflow rollback to CSM, 0 bidirectional errors, 0 black holes
+      // Tiny physical page pool (2 pages) -> overflow inside VSM, 0 bidirectional errors, 0 black holes
       const tinyPool = await runMode(
         true,
         { enabled: true, firstLevelExtent: 24, maxPhysicalPages: 2, maxRasterWindows: 4 },
         0.064,
       );
       expect(tinyPool.tel?.missingPages).toBeGreaterThan(0);
-      expect(tinyPool.tel?.fallbackPixelsMissingPage).toBeGreaterThan(0);
+      expect(tinyPool.tel?.coarseSampledPixels).toBeGreaterThan(0);
+      expect(tinyPool.tel?.unmappedPixels).toBe(0);
+      expect(tinyPool.tel?.outsideClipmapPixels).toBe(0);
+      expect(tinyPool.tel?.vsmSampledPixels).toBe(tinyPool.tel?.receiverPixels);
       expect(tinyPool.tel?.bidirectionalConsistencyErrors).toBe(0);
       expect(tinyPool.vsmDiag?.replacementPeakBytes).toBeGreaterThan(tinyPool.vsmDiag?.poolBytes);
       const tinyPoolDiff = computeRoiDiff(modeD.pixels, tinyPool.pixels, width, 10, 150, 24, 114);
       expect(tinyPoolDiff.meanAbsDiff).toBeLessThan(0.035);
 
-      // Tiny cluster window work-list capacity (192 indices = 64 tris) -> clusterOverflowWindows > 0 + rollback to CSM
+      // Tiny cluster window work-list capacity (96 indices = 32 tris).
       const tinyWorklist = await runMode(
         true,
         {
@@ -791,7 +1046,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       const recoveredPool = await runMode(true, baseVsm, 0.096);
       expect(recoveredPool.tel?.missingPages).toBe(0);
       expect(recoveredPool.tel?.clusterWindowOverflowCount).toBe(0);
-      expect(recoveredPool.tel?.fallbackPixelsMissingPage).toBe(0);
+      expect(recoveredPool.tel?.unmappedPixels).toBe(0);
       const recDiff = computeRoiDiff(
         localized.pixels,
         recoveredPool.pixels,
@@ -826,6 +1081,71 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
         ).meanAbsDiff,
       ).toBeGreaterThan(0.02);
 
+      // Fog requests the entire outer level, including pages beyond the surface receivers.
+      await runMode(false, false, 0.144);
+      world
+        .spawn({
+          component: VolumetricFog,
+          data: {
+            light: sun,
+            sampling: VolumetricFogSamplingValue.uniform,
+            boundsMin: [-5, 0, -5],
+            boundsMax: [5, 4, 5],
+            extinction: [0.24, 0.24, 0.24],
+            albedo: [0.95, 0.82, 0.64],
+            anisotropy: 0.2,
+            maxDistance: 40,
+          },
+        })
+        .unwrap();
+      // A separate clustered caster fits the budget in the same outer window.
+      const box = createBoxGeometry(1, 1, 1).unwrap();
+      const boxHandle = assets
+        .create({
+          ...box,
+          clusterLod: buildClusterLod(box).unwrap().bytes,
+        } satisfies MeshAsset)
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: Float32Array.of(12, 2, -8) } },
+          { component: MeshFilter, data: { assetHandle: boxHandle } },
+          { component: MeshRenderer, data: { materials: [stoneMat] } },
+          { component: ShadowParticipation, data: { cast: true, receive: false } },
+          { component: Visibility, data: { state: VisibilityStateValue.visible } },
+        )
+        .unwrap();
+      const pressure = { ...baseVsm, maxWindowClusterIndices: 96, attributionStats: true };
+      const cold = await runMode(true, pressure, 0.16);
+      const stats = await host.readVirtualShadowMapAttribution();
+      if (VERIFY_DIR) {
+        writeFileSync(
+          join(VERIFY_DIR, 'stage2-mixed-overflow.json'),
+          JSON.stringify(stats, null, 2),
+        );
+      }
+      const partial = stats?.windows.find(
+        (w) => w.level === 'outer' && w.rolledBackByOverflow && w.clusterInstancesEmitted > 0,
+      );
+      expect(partial?.copiedIndices).toBe(box.indices?.length);
+      expect(partial?.clusterPairFailures?.indexLimit).toBeGreaterThan(0);
+      expect(partial?.writablePageCount).toBeGreaterThan(0);
+      expect(stats?.outer.indexOverflowRollbackPages).toBeGreaterThan(0);
+      expect(stats?.outer.servedPages).toBeGreaterThan(0);
+      expect(cold.tel?.bidirectionalConsistencyErrors).toBe(0);
+
+      // Only complete pages can hit. Retry every missing page, including after pressure lifts.
+      const retry = await runMode(true, pressure, 0.176);
+      expect(retry.tel?.outerHitPages).toBe(stats?.outer.servedPages);
+      expect(retry.tel?.outerIndexOverflowRollbackPages).toBe(
+        stats?.outer.indexOverflowRollbackPages,
+      );
+      const restored = await runMode(true, { ...baseVsm, attributionStats: true }, 0.192);
+      expect(restored.tel?.outerHitPages).toBe(stats?.outer.servedPages);
+      expect(restored.tel?.missingPages).toBe(0);
+      expect(restored.tel?.unmappedPixels).toBe(0);
+      expect(restored.tel?.bidirectionalConsistencyErrors).toBe(0);
+
       // Device-loss recovery (`host.renderer.recover()`) drops stale handles & cold-starts cleanly
       const origRecover = kernel.recoverDevice;
       (kernel as { recoverDevice?: () => { ok: true; value: number } }).recoverDevice = () =>
@@ -834,10 +1154,10 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
           : { ok: true, value: 2 };
       const recGen = host.renderer.recover();
       expect(recGen.ok).toBe(true);
-      const postRecover = await runMode(true, baseVsm, 0.128);
+      const postRecover = await runMode(true, baseVsm, 0.208);
       expect(postRecover.vsmDiag?.lifecycle.deviceRecoveryResets).toBe(1);
       expect(postRecover.tel?.bidirectionalConsistencyErrors).toBe(0);
-      expect(postRecover.tel?.fallbackPixelsMissingPage).toBe(0);
+      expect(postRecover.tel?.unmappedPixels).toBe(0);
     } finally {
       host.dispose();
       kernel.dispose();
@@ -977,7 +1297,11 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
           .unwrap();
 
         let nextTicket = 1;
-        const step = async (vsm: boolean | Record<string, unknown> | undefined, t: number) => {
+        const step = async (
+          vsm: boolean | Record<string, unknown> | undefined,
+          t: number,
+          maxShadowInstances = 64,
+        ) => {
           propagateTransforms(world);
           const ticket = nextTicket++;
           host
@@ -985,7 +1309,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
               width,
               height,
               renderPath: 'deferred',
-              clusterLod: { enabled: true, maxShadowInstances: 64 },
+              clusterLod: { enabled: true, maxShadowInstances },
               virtualShadowMap: vsm as never,
               readbackTicketId: ticket,
               elapsedSeconds: t,
@@ -1013,7 +1337,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
           0.032,
         );
         expect(f32.tel?.bidirectionalConsistencyErrors).toBe(0);
-        expect(f32.tel?.fallbackPixelsMissingPage).toBe(0);
+        expect(f32.tel?.unmappedPixels).toBe(0);
 
         // P1-1: Pure PBR roughness/albedo edit via ensureMaterial/registerMaterial does NOT dirty CSM or VSM pages
         host
@@ -1122,8 +1446,22 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
           0.128,
         );
         expect(recovered.tel?.clusterWindowOverflowCount).toBe(0);
-        expect(recovered.tel?.fallbackPixelsMissingPage).toBe(0);
+        expect(recovered.tel?.unmappedPixels).toBe(0);
         expect(recovered.tel?.bidirectionalConsistencyErrors).toBe(0);
+
+        // One over-budget instance should not force every admitted mesh back to full geometry.
+        const mixed = await step(
+          { enabled: true, firstLevelExtent: 48, maxPhysicalPages: 1024, maxRasterWindows: 32 },
+          0.144,
+          19,
+        );
+        expect(mixed.diag?.clusterInstanceCandidateCount).toBe(19);
+        expect(mixed.diag?.regularCasterCandidateCount).toBe(
+          (recovered.diag?.regularCasterCandidateCount ?? 0) + 1,
+        );
+        expect(mixed.tel?.clusterOutputCount).toBeGreaterThan(0);
+        expect(mixed.tel?.unmappedPixels).toBe(0);
+        expect(mixed.tel?.bidirectionalConsistencyErrors).toBe(0);
       } finally {
         host.dispose();
         kernel.dispose();

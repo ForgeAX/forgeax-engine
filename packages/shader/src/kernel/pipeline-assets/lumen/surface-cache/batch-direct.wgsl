@@ -17,11 +17,11 @@ __FX_TPL_0__
 @group(0) @binding(7) var<storage, read> s_shadow_mask_tiles: array<u32>;
 @group(0) @binding(8) var t_sc_depth: texture_2d<f32>;
 @group(0) @binding(9) var t_sc_normal: texture_2d<f32>;
-@group(0) @binding(10) var<storage, read_write> s_tile_shadow_ds: array<vec2<u32>>;
+@group(0) @binding(10) var<storage, read_write> s_tile_shadow_ds: array<u32>;
 @group(0) @binding(11) var out_sc_direct: texture_storage_2d<rgba16float, write>;
 
-var<workgroup> wg_min_sh: array<atomic<u32>, 8>;
-var<workgroup> wg_max_sh: array<atomic<u32>, 8>;
+var<workgroup> wg_min_sh: array<atomic<u32>, 32>;
+var<workgroup> wg_max_sh: array<atomic<u32>, 32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(
@@ -39,7 +39,7 @@ fn cs_main(
   let phys_coord = vec2<i32>(i32((ptx << 3u) + lid.x), i32((pty << 3u) + lid.y));
   let dims = textureDimensions(t_sc_depth, 0);
 
-  if (lidx < 8u) {
+  if (lidx < SC_MAX_LIGHTS_PER_TILE_CAP) {
     atomicStore(&wg_min_sh[lidx], 127u);
     atomicStore(&wg_max_sh[lidx], 0u);
   }
@@ -71,8 +71,9 @@ fn cs_main(
     }
   }
 
-  let light_count = min(s_tile_light_counts[tid], SC_MAX_LIGHTS_PER_TILE);
-  let ref_base = tid * SC_MAX_LIGHTS_PER_TILE;
+  let max_lpt = sc_max_lights_per_tile(u_sc_dir);
+  let light_count = min(s_tile_light_counts[tid], max_lpt);
+  let ref_base = tid * max_lpt;
   let mask_len = arrayLength(&s_shadow_mask_tiles);
   var direct_e = vec3<f32>(0.0);
 
@@ -84,7 +85,15 @@ fn cs_main(
     let light_idx = lref.x;
     let lt_idx = lref.y;
     if (valid && light_idx < arrayLength(&s_lights)) {
-      let ev = sc_eval_light_irradiance(s_lights[light_idx], wp, wn, u_sc_dir.pre_view_translation.xyz);
+      let ev = sc_eval_light_irradiance(
+        s_lights[light_idx],
+        light_idx,
+        wp,
+        wn,
+        u_sc_dir.pre_view_translation.xyz,
+        u_sc_dir.solar_meta.x,
+        u_sc_dir.solar_transmittance.rgb,
+      );
       let mask_slot = lt_idx * 64u + lid.y * 8u + lid.x;
       let sh_u = select(127u, s_shadow_mask_tiles[mask_slot] & 0x7fu, mask_slot < mask_len);
       atomicMin(&wg_min_sh[k], sh_u);
@@ -95,32 +104,30 @@ fn cs_main(
   }
   workgroupBarrier();
 
-  // Update persistent 64-light shadow-uniformity bitmask for UE 2x2 adaptive downsampling.
+  // UE 5.9.0 LumenCardTileShadowDownsampleFactor.ush: 8 DWORDs = 256-light shadow-uniformity bitmask.
   if (lidx == 0u) {
     let atlas_tiles = max(u_sc_dir.params1.z, 1u);
     let phys_tile_id = pty * atlas_tiles + ptx;
-    if (phys_tile_id < arrayLength(&s_tile_shadow_ds)) {
-      var ds_words = vec2<u32>(0u, 0u);
+    let ds_base = phys_tile_id * SC_SHADOW_DS_WORDS_PER_TILE;
+    if (ds_base + SC_SHADOW_DS_WORDS_PER_TILE <= arrayLength(&s_tile_shadow_ds)) {
+      var ds_words = array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
       for (var k = 0u; k < light_count; k = k + 1u) {
         if (ref_base + k >= arrayLength(&s_tile_light_refs)) {
           break;
         }
         let light_idx = s_tile_light_refs[ref_base + k].x;
-        if (light_idx < 64u) {
-          let sh_min = atomicLoad(&wg_min_sh[k]);
-          let sh_max = atomicLoad(&wg_max_sh[k]);
-          // Uniformly lit (127..127) or uniformly shadowed (0..0) enables 2x2 downsampling next update.
-          if (sh_min == sh_max) {
-            let bit = 1u << (light_idx & 31u);
-            if (light_idx < 32u) {
-              ds_words.x = ds_words.x | bit;
-            } else {
-              ds_words.y = ds_words.y | bit;
-            }
-          }
+        let sh_min = atomicLoad(&wg_min_sh[k]);
+        let sh_max = atomicLoad(&wg_max_sh[k]);
+        // Uniformly lit (127..127) or uniformly shadowed (0..0) enables 2x2 downsampling next update.
+        if (sh_min == sh_max) {
+          let w_idx = (light_idx & 255u) >> 5u;
+          let bit = 1u << (light_idx & 31u);
+          ds_words[w_idx] = ds_words[w_idx] | bit;
         }
       }
-      s_tile_shadow_ds[phys_tile_id] = ds_words;
+      for (var w = 0u; w < SC_SHADOW_DS_WORDS_PER_TILE; w = w + 1u) {
+        s_tile_shadow_ds[ds_base + w] = ds_words[w];
+      }
     }
   }
 

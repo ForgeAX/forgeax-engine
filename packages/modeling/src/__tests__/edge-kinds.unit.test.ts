@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { EDGE_KIND, edgeKinds, type NormalMode, shadingHard, uvContinuous } from '../finish';
+import {
+  EDGE_KIND,
+  edgeKinds,
+  type NormalMode,
+  shadingHard,
+  smoothAcross,
+  uvContinuous,
+} from '../finish';
 import { decodeSnapshot } from '../fxem';
 import { NONE } from '../mesh';
 import { type Model, model } from '../model';
@@ -42,7 +49,7 @@ const bakeFindings = (m: Model, normals: NormalMode) =>
 describe('edge kinds (BK49)', () => {
   it('classifies boundary, seam, hard, crease and smooth edges from one table', () => {
     const m = plannedBox();
-    m.markCrease(sel.facing('-y').boundary(), 2);
+    m.attributes(sel.facing('-y').boundary(), { crease: 2 });
     const kinds = compactKinds(m, HARD_45);
     const edges = m.inspect().edges;
     expect(count(kinds, EDGE_KIND.boundary)).toBe(12);
@@ -72,6 +79,22 @@ describe('edge kinds (BK49)', () => {
       // Hard edges on a seam stay hard: the split only removes the ones inside islands.
       expect(count(bounded, EDGE_KIND.hard)).toBe(count(plain, EDGE_KIND.hard | EDGE_KIND.seam));
       expect(bakeFindings(m, SEAM_BOUNDED)).toBe(0);
+    }
+  });
+
+  it('preserves a hard edge when box projection separates its two UV charts', () => {
+    const m = model();
+    try {
+      m.box({ size: [1, 1, 1] });
+      expect(m.uv.project({ mode: 'box', scale: 1 }).status).toBe('ok');
+      const mesh = m.readSnapshot();
+      const seams = mesh
+        .edges()
+        .filter((e) => shadingHard(mesh, e, HARD_45) && !uvContinuous(mesh, e));
+      expect(seams.length).toBeGreaterThan(0);
+      for (const e of seams) expect(smoothAcross(mesh, e, SEAM_BOUNDED)).toBe(false);
+    } finally {
+      m.dispose();
     }
   });
 
@@ -140,12 +163,12 @@ describe('edge kinds (BK49)', () => {
 
   it('an infinite sharp edge is hard, not a crease; seams split softens it inside an island', () => {
     const m = planarBox();
-    m.markSharp(sel.facing('+z').boundary());
+    m.attributes(sel.facing('+z').boundary(), { sharp: true });
     const sharp = compactKinds(m, HARD_45);
     const level = compactKinds(planarBox(), HARD_45);
     expect(count(sharp, EDGE_KIND.crease)).toBe(0);
     expect(count(sharp, EDGE_KIND.hard)).toBe(count(level, EDGE_KIND.hard));
-    m.markCrease(sel.facing('-z').boundary(), 2);
+    m.attributes(sel.facing('-z').boundary(), { crease: 2 });
     expect(count(compactKinds(m, HARD_45), EDGE_KIND.crease)).toBe(12);
     // Documented: UV continuity decides under split 'seams', so an author sharp edge inside an
     // island exports smooth (plain smooth shading hardens it).

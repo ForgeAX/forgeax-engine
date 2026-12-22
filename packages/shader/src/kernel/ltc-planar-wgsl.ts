@@ -1,3 +1,9 @@
+import {
+  FORWARD_PASS_FILTER_WGSL,
+  FORWARD_PASS_SKIP_CAPTURES_WGSL,
+  MOBILE_PCF3,
+  mobilePcf3Shader,
+} from './forward-pass-variant.js';
 import { PIPELINE_WGSL_ASSETS } from './shader-deps.js';
 // Shared WGSL building blocks for Waves B, C, and D core shaders:
 // - Reverse-Z 3-typed-array shadows (CSM 2d-array, Spot 2d-array, gated Point cube-array)
@@ -12,7 +18,7 @@ import { DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL, PLANAR_REFLECTION_WGSL } from './s
 /** Bit 13 of `ViewUniform.view_flags.x`: external `addOpaqueFogPasses` owns opaque fog (zero double-fogging). */
 export const KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG = 8192;
 
-/** Bit 14 of `ViewUniform.view_flags.x`: apply per-pixel solar transmittance on primary directional sun. */
+/** Bit 14 of `ViewUniform.view_flags.x`: apply solar transmittance on the selected directional sun. */
 export const KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE = 16384;
 
 /** Bit 0 of `ViewUniform.subsurface_profile_meta.w`: Lumen RC translucency GI volume bound at `t_ssao_mask`. */
@@ -20,6 +26,12 @@ export const KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT = 1;
 
 /** Bit 1 of `ViewUniform.subsurface_profile_meta.w`: Lumen HZB + post-Lumen color bound for transparent inline SSR. */
 export const KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT = 2;
+
+/** Bit 2 of `ViewUniform.subsurface_profile_meta.w`: Lumen HWRT owns opaque diffuse indirect (suppress unoccluded BasePass/Deferred diffuse sky/env IBL). */
+export const KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT = 4;
+
+/** Bit 3 of `ViewUniform.subsurface_profile_meta.w`: Lumen HWRT owns opaque specular indirect (suppress unoccluded BasePass/Deferred specular sky IBL). */
+export const KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT = 8;
 
 /** Float index of `ViewUniform.view_flags.z` carrying optional `surfaceMipBias` (0.0 when unset). */
 export const KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET = 182;
@@ -32,9 +44,10 @@ export const KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL: string =
 export const KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL: string =
   PIPELINE_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-gi-disabled'];
 
-const PLANAR_STRUCT_END = PLANAR_REFLECTION_WGSL.indexOf('const PLANAR_GLOSSY_MAX_TAPS');
-if (PLANAR_STRUCT_END < 0) {
-  throw new Error('PLANAR_REFLECTION_WGSL missing PLANAR_GLOSSY_MAX_TAPS anchor');
+const PLANAR_STRUCT_END = PLANAR_REFLECTION_WGSL.indexOf('fn skip_scene_captures(');
+const PLANAR_IMPLEMENTATION = PLANAR_REFLECTION_WGSL.indexOf('const PLANAR_GLOSSY_MAX_TAPS');
+if (PLANAR_STRUCT_END < 0 || PLANAR_IMPLEMENTATION <= PLANAR_STRUCT_END) {
+  throw new Error('Expected the capture policy between the planar uniform and sampling functions');
 }
 
 /** Canonical 112-byte `PlanarReflectionUniform` WGSL struct from `packages/shader/src/planar-reflection.wgsl`. */
@@ -49,6 +62,12 @@ export const KERNEL_PLANAR_REFLECTION_STRUCT_WGSL = PLANAR_REFLECTION_WGSL.slice
  */
 export const KERNEL_PLANAR_REFLECTION_FUNCS_WGSL =
   PLANAR_REFLECTION_WGSL.slice(PLANAR_STRUCT_END).trim();
+
+// A single pass decision gates both planar and probe lookups. The standalone
+// implementation remains available to deferred, OIT and uniform receivers.
+export const FORWARD_CAPTURE_FUNCS_WGSL =
+  `fn skip_scene_captures() -> bool { return ${FORWARD_PASS_SKIP_CAPTURES_WGSL}; }\n` +
+  PLANAR_REFLECTION_WGSL.slice(PLANAR_IMPLEMENTATION).trim();
 
 /** Infinite Reverse-Z safe depth linearizer (`DTL-P0-6`): `near / max(d + (1 - d) * (near / far), 1e-7)`. */
 export const KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL =
@@ -95,7 +114,7 @@ export function kernelLtcRectAreaWgsl(options: KernelLtcRectAreaOptions): string
 }
 
 /**
- * Generates per-pixel atmospheric solar transmittance (`kernel_eval_solar_transmittance`)
+ * Generates ground or per-pixel atmospheric solar transmittance (`kernel_eval_solar_transmittance`)
  * evaluated on the primary directional sun light even when opaque fog is owned externally.
  */
 export function kernelSolarTransmittanceWgsl(
@@ -135,6 +154,8 @@ export const KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL =
   PIPELINE_WGSL_ASSETS['lighting/ltc-planar/shadow-manual-compare-2-d-array'];
 
 export interface KernelReverseZTypedShadowOptions {
+  readonly passShadowFilter?: boolean | undefined;
+  readonly directionalShadow?: 'virtual' | 'cascaded' | undefined;
   readonly compare: 'textureSampleCompareLevel' | 'textureSampleCompare';
   readonly pointShadow: boolean;
   readonly manualCompare2dArray?: boolean | undefined;
@@ -168,7 +189,31 @@ export function kernelReverseZTypedShadowWgsl(options: KernelReverseZTypedShadow
         ]
       : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/dir-sample-compare'];
 
+  // A zero default preserves unmodified draws, custom passes and older executors.
+  const profile = 'select(raw_profile, 6u, raw_profile == 0u)';
+  const [csmPre = '', csmMid = '', csmPost = ''] =
+    options.directionalShadow === 'virtual'
+      ? ['', '', '']
+      : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/cascaded-directional'].split(
+          '// __FX_CSM_SPLIT__\n',
+        );
   return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/dir-sample-body-lighting-channels-match']
+    .replaceAll('__FX_CHANNELS_MATCH__', PIPELINE_WGSL_ASSETS['pbr/shared/lighting-channels-match'])
+    .replaceAll('__FX_TPL_6__', csmPre)
+    .replaceAll('__FX_TPL_7__', csmMid)
+    .replaceAll('__FX_TPL_8__', csmPost)
+    .replaceAll(
+      '__FX_MOBILE_PCF3__',
+      options.passShadowFilter
+        ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3']
+        : mobilePcf3Shader(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], false),
+    )
+    .replaceAll(
+      '__FX_CSM_FILTER__',
+      options.passShadowFilter
+        ? `select(${profile}, ${FORWARD_PASS_FILTER_WGSL}, ${FORWARD_PASS_FILTER_WGSL} != 0u)`
+        : profile,
+    )
     .replaceAll('__FX_TPL_0__', String(DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL))
     .replaceAll(
       '__FX_TPL_1__',
@@ -187,9 +232,27 @@ export function kernelReverseZTypedShadowWgsl(options: KernelReverseZTypedShadow
  * - Selects CSM cascades by signed view-space Z (`-viewZ`, `DTL-P0-6`)
  * - Positive Reverse-Z receiver bias + Reverse-Z PCSS blocker search.
  */
-export function kernelUniformFallbackReverseZShadowWgsl(): string {
-  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-calc-receiver-plane-gradient'].replaceAll(
-    '__FX_TPL_0__',
-    String(KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL),
-  );
+export function kernelUniformFallbackReverseZShadowWgsl(filter = 0): string {
+  const specialized =
+    filter === 1 || filter === 4 || filter === 5 || filter === 6 || filter === MOBILE_PCF3;
+  const includeMobile = !specialized || filter === MOBILE_PCF3;
+  const profile = specialized ? `${filter}u` : 'filter_flags & 0xfu';
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-calc-receiver-plane-gradient']
+    .replaceAll(
+      '__FX_TPL_2__',
+      includeMobile
+        ? mobilePcf3Shader(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], false)
+        : '',
+    )
+    .replaceAll(
+      '__FX_TPL_3__',
+      includeMobile
+        ? `  if (filter_profile == ${MOBILE_PCF3}u) {
+    let mobile_ref = saturate(sh_ndc.z + max(u_scene.shadow_meta.z, 0.0));
+    return vec2<f32>(mobile_csm_pcf3(suv * dims_px, dims_px, layer, mobile_ref, u_scene.shadow_pcss_params.x, grad * texel), 1.0);
+  }`
+        : '',
+    )
+    .replaceAll('__FX_TPL_1__', profile)
+    .replaceAll('__FX_TPL_0__', String(KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL));
 }

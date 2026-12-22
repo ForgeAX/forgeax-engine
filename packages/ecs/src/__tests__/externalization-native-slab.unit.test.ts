@@ -96,6 +96,44 @@ describe('ECS 4-table universal 128 KiB NativeSlab externalization', () => {
     });
   });
 
+  it('mirrors the native scene transform bit for bit across a rotated hierarchy', () => {
+    const slabs = new EcsNativeSlabSet();
+    const root = slabs.ensureEntitySlot(1, 10);
+    const child = slabs.ensureEntitySlot(2, 20, root);
+    slabs.writeLocalTrs(
+      root,
+      [-5, 122.10454, 13.359535],
+      [0, Math.sin(2.35), 0, Math.cos(2.35)],
+      [1.825, 1.825, 1.825],
+    );
+    slabs.writeLocalTrs(child, [2.874, -1.563, 9.41], [0.2, 0.4, 0.4, 0.8], [0.8, 1.3, 1.2]);
+    const published = new Map<number, Float32Array>();
+    slabs.flushToKernel(
+      {
+        slabUpsertNodes() {},
+        slabFreeSlots() {},
+        slabSetLocalTrs() {},
+        slabComputeSkinJoints() {},
+      },
+      (id, matrix) => published.set(id, matrix.slice()),
+    );
+
+    // Round-trip f32 outputs of kernel-core/src/slab.rs compose_trs_mat4 and mul_mat4.
+    // A tolerance here hides depth disagreements between draws of the same surface.
+    expect(published.get(10)).toEqual(
+      new Float32Array([
+        -0.022609172, 0, 1.82486, 0, 0, 1.825, 0, 0, -1.82486, 0, -0.022609172, 0, -5, 122.10454,
+        13.359535, 1,
+      ]),
+    );
+    expect(published.get(20)).toEqual(
+      new Float32Array([
+        0.69423485, 1.1680001, 0.53424156, 0, -1.5041753, 1.4234998, -1.1575235, 0, -1.335604, 0,
+        1.7355871, 0, -22.236912, 119.25206, 18.39143, 1,
+      ]),
+    );
+  });
+
   it('unregisters dropped skin joint indices and keeps mirrored slab free lists at zero under churn', () => {
     const slabs = new EcsNativeSlabSet();
     const idMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);

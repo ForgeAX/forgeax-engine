@@ -8,6 +8,7 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { AUTO_EXPOSURE_FRAGMENT_WGSL, AUTO_EXPOSURE_METER_WGSL } from '../embedded-wgsl.js';
+import { buildScaledForwardSsaoResolveWgsl } from '../kernel/ao-ssr-wgsl.js';
 import {
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
   KERNEL_STANDARD_MATERIAL_UNIFORM,
@@ -18,12 +19,17 @@ import {
   TSR_ANALYZE_WGSL,
   TSR_CLAMP_FRAGMENT_WGSL,
   TSR_CLAMP_WGSL,
+  TSR_CLEAR_PREV_WGSL,
+  TSR_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
+  TSR_COMPOSE_TRANSLUCENCY_WGSL,
+  TSR_DETECT_THIN_GEOMETRY_WGSL,
   TSR_DILATE_FRAGMENT_VELOCITY_WGSL,
   TSR_DILATE_FRAGMENT_WGSL,
   TSR_DILATE_VELOCITY_WGSL,
   TSR_DILATE_WGSL,
   TSR_FLICKER_LUMA_FRAGMENT_WGSL,
   TSR_FLICKER_LUMA_WGSL,
+  TSR_MEASURE_COVERAGE_WGSL,
   TSR_MEASURE_FRAGMENT_WGSL,
   TSR_MEASURE_WGSL,
   TSR_MOIRE_CLAMP_FRAGMENT_WGSL,
@@ -31,6 +37,7 @@ import {
   TSR_MOIRE_HISTORY_FRAGMENT_WGSL,
   TSR_MOIRE_HISTORY_WGSL,
   TSR_MOIRE_MEASURE_FRAGMENT_WGSL,
+  TSR_MOIRE_MEASURE_THIN_WGSL,
   TSR_MOIRE_MEASURE_WGSL,
   TSR_MOIRE_UPDATE_FRAGMENT_WGSL,
   TSR_MOIRE_UPDATE_WGSL,
@@ -56,6 +63,7 @@ import {
   TSR_RESURRECT_MEASURE_WGSL,
   TSR_SPATIAL_FRAGMENT_WGSL,
   TSR_SPATIAL_WGSL,
+  TSR_WEIGHT_RELAXATION_WGSL,
 } from '../tsr-source.js';
 
 interface Layout {
@@ -194,20 +202,30 @@ function createLayouter(source: string, modules: ReadonlyMap<string, string>) {
 }
 
 const composedStages: Readonly<Record<string, readonly string[]>> = {
+  'kernel/pipeline-assets/ao/hdrp/fs-ssao-upsample.wgsl': [buildScaledForwardSsaoResolveWgsl()],
   'auto-exposure-fragment.wgsl': [AUTO_EXPOSURE_FRAGMENT_WGSL],
   'auto-exposure-meter.wgsl': [AUTO_EXPOSURE_METER_WGSL],
+  'tsr-clear-prev.wgsl': [TSR_CLEAR_PREV_WGSL],
+  'tsr-compose-translucency.wgsl': [
+    TSR_COMPOSE_TRANSLUCENCY_WGSL,
+    TSR_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
+  ],
   'tsr-analyze.wgsl': [TSR_ANALYZE_WGSL],
   'tsr-analyze-fragment.wgsl': [TSR_ANALYZE_FRAGMENT_WGSL],
   'tsr-dilate.wgsl': [TSR_DILATE_WGSL, TSR_DILATE_VELOCITY_WGSL],
   'tsr-dilate-fragment.wgsl': [TSR_DILATE_FRAGMENT_WGSL, TSR_DILATE_FRAGMENT_VELOCITY_WGSL],
   'tsr-clamp.wgsl': [TSR_CLAMP_WGSL],
   'tsr-clamp-fragment.wgsl': [TSR_CLAMP_FRAGMENT_WGSL],
+  'tsr-measure-coverage.wgsl': [TSR_MEASURE_COVERAGE_WGSL],
+  'tsr-detect-thin-geometry.wgsl': [TSR_DETECT_THIN_GEOMETRY_WGSL],
+  'tsr-weight-relaxation.wgsl': [TSR_WEIGHT_RELAXATION_WGSL],
   'tsr-measure.wgsl': [TSR_MEASURE_WGSL],
   'tsr-measure-fragment.wgsl': [TSR_MEASURE_FRAGMENT_WGSL],
   'tsr-moire.wgsl': [TSR_MOIRE_WGSL],
   'tsr-moire-clamp.wgsl': [TSR_MOIRE_CLAMP_WGSL],
   'tsr-moire-clamp-fragment.wgsl': [TSR_MOIRE_CLAMP_FRAGMENT_WGSL],
   'tsr-moire-measure.wgsl': [TSR_MOIRE_MEASURE_WGSL],
+  'tsr-moire-measure-thin.wgsl': [TSR_MOIRE_MEASURE_THIN_WGSL],
   'tsr-moire-measure-fragment.wgsl': [TSR_MOIRE_MEASURE_FRAGMENT_WGSL],
   'tsr-moire-update.wgsl': [TSR_MOIRE_UPDATE_WGSL],
   'tsr-moire-update-fragment.wgsl': [TSR_MOIRE_UPDATE_FRAGMENT_WGSL],

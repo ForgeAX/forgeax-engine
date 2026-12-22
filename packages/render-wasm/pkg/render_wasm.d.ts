@@ -30,7 +30,8 @@ export class WasmWgpuRenderKernel {
      */
     abandon_frame(): void;
     /**
-     * Aborts any open frame batch without submitting its recorded GPU commands.
+     * Aborts any open frame batch without submitting its recorded GPU commands, and invalidates
+     * incremental scene/material GPU upload caches so the retry frame re-uploads authoritative state.
      */
     abort_frame_batch(): void;
     /**
@@ -128,6 +129,11 @@ export class WasmWgpuRenderKernel {
      * allocates `id` outside the kernel's own range and keeps the texture alive while bound.
      */
     import_gpu_texture(id: number, texture: any): void;
+    /**
+     * The browser `GPUBuffer` owned by kernel buffer handle `id`, or `undefined` if `id` is not
+     * live or the kernel is not running on WebGPU.
+     */
+    native_buffer(id: number): any;
     /**
      * The browser `GPUDevice` an owning kernel renders with, or `undefined` on WebGL2. A
      * caller creates textures on it and hands them back through `import_gpu_texture`.
@@ -465,6 +471,7 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_hzb_prev_info: (a: number) => [number, number];
     readonly wasmwgpurenderkernel_hzb_pyramid_memory_bytes: (a: number) => number;
     readonly wasmwgpurenderkernel_import_gpu_texture: (a: number, b: number, c: any) => [number, number];
+    readonly wasmwgpurenderkernel_native_buffer: (a: number, b: number) => any;
     readonly wasmwgpurenderkernel_native_device: (a: number) => any;
     readonly wasmwgpurenderkernel_object_count: (a: number) => number;
     readonly wasmwgpurenderkernel_peak_mesh_retiring_bytes: (a: number) => number;
@@ -545,12 +552,12 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_write_texture_layer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly wasmwgpurenderkernel_write_texture_region: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h2fb05c60e7fc9293: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h2fb05c60e7fc9293_139: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h2fb05c60e7fc9293_140: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h4bffadade77c80c6: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h4bffadade77c80c6_140: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h4bffadade77c80c6_141: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h249207050f694105: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h249207050f694105_138: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h22c87099631b47e6: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h22c87099631b47e6_139: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

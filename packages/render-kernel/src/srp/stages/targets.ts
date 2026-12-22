@@ -15,6 +15,7 @@ import {
   FORWARD_DIRECTIONAL_SHADOW_PASS,
   importTypedShadowArrayTargets,
   resolveRenderScaledExtent,
+  resolveStandardPrepassPlan,
 } from '@forgeax/engine-shader/kernel-srp';
 import { COLOR_DOMAIN_DISPLAY_ENCODED, COLOR_DOMAIN_LINEAR_HDR } from '../../command-stream.js';
 import { type KernelError, kernelErr, ok, type Result } from '../../errors.js';
@@ -172,6 +173,7 @@ function resolveInternalSceneExtent(
     topology.surfaceWidth,
     topology.surfaceHeight,
     topology.renderScale,
+    topology.fixedSceneScale,
   );
 }
 
@@ -187,7 +189,11 @@ export function resolveInternalSceneSizeDesc(topology: KernelStandardGraphTopolo
     topology.renderScale !== undefined &&
     topology.renderScale < 0.999
   ) {
-    return { scale: Math.max(0.5, Math.min(1, topology.renderScale)) };
+    return {
+      scale: topology.fixedSceneScale
+        ? topology.renderScale
+        : Math.max(0.5, Math.min(1, topology.renderScale)),
+    };
   }
   return {};
 }
@@ -266,7 +272,9 @@ function allocateDirectMsaaTargets(
   return ok(handles);
 }
 
-function resolveStandardDepthFormat(topology: KernelStandardGraphTopology): GPUTextureFormat {
+export function resolveStandardDepthFormat(
+  topology: KernelStandardGraphTopology,
+): GPUTextureFormat {
   if (topology.supportsScene4Bgl && topology.supportsDepth32FloatStencil8 === true) {
     return 'depth32float-stencil8';
   }
@@ -878,91 +886,6 @@ function allocateOptionalStandardTargets(
   });
 }
 
-function requiresScreenDepthPrepass(
-  topology: KernelStandardGraphTopology,
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-  sampleCount: 1 | 4,
-  hasVelocityFeature: boolean,
-): boolean {
-  const hasScreenDepthFeature = features.some(
-    (f) =>
-      f.enabled !== false &&
-      (f.name.includes('decal') ||
-        f.name.includes('gtao') ||
-        f.name.includes('dof') ||
-        f.name.includes('ssr') ||
-        f.name.includes('volumetric') ||
-        f.name.includes('fog') ||
-        f.name.includes('atmosphere') ||
-        f.name.includes('cloud') ||
-        f.name.includes('water') ||
-        f.name.includes('planar')),
-  );
-  return (
-    topology.aoEnabled === true ||
-    topology.forwardFullDepthSsao === true ||
-    topology.hasContactShadow === true ||
-    topology.forwardScreenShadow !== undefined ||
-    topology.hasOpaqueDepthSnapshot === true ||
-    topology.hasMotionBlur === true ||
-    hasScreenDepthFeature ||
-    (sampleCount === 4 && topology.hasDebugLines === true) ||
-    (hasVelocityFeature && topology.msaaTemporal !== true)
-  );
-}
-
-function canUseForwardPrepass(topology: KernelStandardGraphTopology): boolean {
-  return (
-    topology.compositeOnly !== true &&
-    topology.directTargetOutput !== true &&
-    topology.deferredPath !== true &&
-    topology.forwardPrepass !== false &&
-    topology.hasExternalDepthTarget !== true
-  );
-}
-
-function resolveSingleSamplePrepassMode(
-  topology: KernelStandardGraphTopology,
-  hasVelocityFeature: boolean,
-): KernelStandardPrepassMode {
-  if (
-    topology.forwardScreenShadow !== undefined ||
-    topology.hasContactShadow === true ||
-    topology.forwardFullDepthSsao === true ||
-    topology.forwardInlineSsr === true ||
-    hasVelocityFeature ||
-    topology.opaqueHzbTwoPhase === true ||
-    (topology.supportsScene4Bgl && topology.forwardPositionOnlyDepth !== false)
-  ) {
-    return 'single-sample';
-  }
-  return 'none';
-}
-
-function resolveMsaaPrepassMode(
-  topology: KernelStandardGraphTopology,
-  screenDepthRequired: boolean,
-  hasVelocityFeature: boolean,
-): KernelStandardPrepassMode {
-  if (
-    !topology.supportsScene4Bgl &&
-    topology.msaaTemporal !== true &&
-    (screenDepthRequired || topology.forwardInlineSsr === true || hasVelocityFeature)
-  ) {
-    return 'msaa-center-only';
-  }
-  if (
-    topology.supportsScene4Bgl &&
-    (topology.msaaTemporal === true ||
-      screenDepthRequired ||
-      topology.forwardInlineSsr === true ||
-      topology.forwardPositionOnlyDepth !== false)
-  ) {
-    return 'msaa-native';
-  }
-  return 'none';
-}
-
 export function resolveGraphPrepassPlan(
   topology: KernelStandardGraphTopology,
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
@@ -973,30 +896,7 @@ export function resolveGraphPrepassPlan(
       needsMsaaDepthResolve: topology.needsMsaaDepthResolve === true,
     };
   }
-  const sampleCount = topology.sampleCount ?? 1;
-  const supportsCompute = topology.supportsCompute ?? topology.supportsScene4Bgl;
-  const hasVelocityFeature =
-    topology.hasVelocityFeature === true ||
-    features.some((f) => f.enabled !== false && f.name === 'kernel.scene-velocity');
-  const screenDepthRequired = requiresScreenDepthPrepass(
-    topology,
-    features,
-    sampleCount,
-    hasVelocityFeature,
-  );
-  const prepassMode: KernelStandardPrepassMode = !canUseForwardPrepass(topology)
-    ? 'none'
-    : sampleCount === 1
-      ? resolveSingleSamplePrepassMode(topology, hasVelocityFeature)
-      : resolveMsaaPrepassMode(topology, screenDepthRequired, hasVelocityFeature);
-  const needsMsaaDepthResolve =
-    topology.needsMsaaDepthResolve !== undefined
-      ? topology.needsMsaaDepthResolve
-      : prepassMode === 'msaa-native' &&
-        (screenDepthRequired ||
-          topology.msaaTemporal === true ||
-          (!supportsCompute && topology.forwardInlineSsr === true));
-  return { prepassMode, needsMsaaDepthResolve };
+  return resolveStandardPrepassPlan(topology, features);
 }
 
 function allocateDirectSceneColorTargets(
@@ -1030,7 +930,10 @@ function allocateDirectSceneColorTargets(
   const scaleDesc = scaledDirect ? resolveInternalSceneSizeDesc(topology) : undefined;
   if (
     directRes.value.length === 1 &&
-    (hasSceneStageFeatures || topology.directNeedsPresentBlit === true || scaledDirect)
+    (hasSceneStageFeatures ||
+      topology.directNeedsPresentBlit === true ||
+      topology.planarDepthPrefilter === true ||
+      scaledDirect)
   ) {
     const transientFmt = topology.outputColorFormats?.[0] ?? topology.hdrFormat;
     const transientRes = builder.createTexture('standard-direct-scene-color', {
@@ -1191,6 +1094,38 @@ function buildStandardPipelineTargetExtras(
     ...buildTypedShadowTargetExtras(topology, csmShadowDepth, spotShadowDepth, pointShadowDepth),
   };
 }
+function buildOptionalStandardTargetDimensions(
+  topology: KernelStandardGraphTopology,
+  directOutput: boolean,
+  sceneExtent: { readonly width: number; readonly height: number } | undefined,
+) {
+  const hasScaledScene =
+    (!directOutput || isScaledDirectSceneOutput(topology)) &&
+    topology.renderScale !== undefined &&
+    topology.renderScale < 0.999;
+  const scale = topology.renderScale ?? 1;
+  const hasSurfaceExtent =
+    topology.surfaceWidth !== undefined &&
+    topology.surfaceHeight !== undefined &&
+    topology.surfaceWidth > 0 &&
+    topology.surfaceHeight > 0;
+  return {
+    ...(hasScaledScene
+      ? { sceneScale: topology.fixedSceneScale ? scale : Math.max(0.5, Math.min(1, scale)) }
+      : {}),
+    ...(sceneExtent === undefined ? {} : { sceneExtent }),
+    ...(hasSurfaceExtent
+      ? {
+          surfaceExtent: {
+            width: Math.max(1, (topology.surfaceWidth ?? 1) | 0),
+            height: Math.max(1, (topology.surfaceHeight ?? 1) | 0),
+          },
+        }
+      : {}),
+    ...(topology.hasTransparent ? { hasTransparent: true as const } : {}),
+  };
+}
+
 export function allocateStandardTargets(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -1281,13 +1216,7 @@ export function allocateStandardTargets(
           shadowMapArrayLayers: Math.max(1, topology.csmArrayLayers ?? 1),
         }),
     ...(ldrColor === undefined ? {} : { ldrColor }),
-    ...((directOutput && !isScaledDirectSceneOutput(topology)) ||
-    topology.renderScale === undefined ||
-    topology.renderScale >= 0.999
-      ? {}
-      : { sceneScale: Math.max(0.5, Math.min(1, topology.renderScale)) }),
-    ...(sceneExtent === undefined ? {} : { sceneExtent }),
-    ...(topology.hasTransparent ? { hasTransparent: true } : {}),
+    ...buildOptionalStandardTargetDimensions(topology, directOutput, sceneExtent),
     extras: buildStandardPipelineTargetExtras(
       topology,
       prepassMode,

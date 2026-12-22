@@ -1,4 +1,6 @@
 export {
+  type TemporalHistoryBatchFilter,
+  type TemporalHistoryCommitContext,
   type TemporalHistoryDesc,
   TemporalHistoryPool,
   type TemporalHistorySlot,

@@ -31,6 +31,7 @@ import {
   VISIBILITY_SHADE_BINDING_BIN_META,
   VISIBILITY_SHADE_BINDING_DRAW_ROWS,
   VISIBILITY_SHADE_BINDING_HIT_TEXTURE,
+  VISIBILITY_SHADE_BINDING_MATERIAL_BASE,
   VISIBILITY_SHADE_BINDING_OUT_GBUFFER_A,
   VISIBILITY_SHADE_BINDING_OUT_GBUFFER_B,
   VISIBILITY_SHADE_BINDING_OUT_GBUFFER_C,
@@ -521,6 +522,20 @@ describe.skipIf(SKIP_DAWN)(
             (w) => w.passIndex === shadePass?.passIndex && w.kind === 'dispatchWorkgroupsIndirect',
           );
           expect(shadeWorks.length).toBe(2);
+          // The fixed layout binds five textures and a sampler. The synthesized
+          // triplanar material only needs its albedo and one sampler.
+          expect(
+            shadeWorks
+              .map(
+                (work) =>
+                  work.bindings.filter(
+                    (binding) =>
+                      binding.groupIndex === 0 &&
+                      binding.binding >= VISIBILITY_SHADE_BINDING_MATERIAL_BASE,
+                  ).length,
+              )
+              .sort((a, b) => a - b),
+          ).toEqual([2, 6]);
           const lastShadeWork = shadeWorks[shadeWorks.length - 1];
           if (lastShadeWork === undefined) throw new Error('Missing shade-compact-gbuffer work');
 

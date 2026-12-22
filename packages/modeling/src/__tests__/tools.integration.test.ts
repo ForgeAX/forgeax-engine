@@ -28,7 +28,7 @@ export default definePack({
     m.box({ size: [1, values.height, 1], tag: 'shell' });
     m.checkpoint('box');
     m.inset(sel.facing('+y'), { thickness: 0.1, region: 'merged', label: 'panel' });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     m.uv.project({ mode: 'box', scale: 1 });
     return m.finish({ key: 'crate' });
   },
@@ -121,6 +121,7 @@ let drawn = '';
 // A unit box with a front outline drawn 30 percent too large: only the opt-in drawing check sees it.
 const DRAWN = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { model } from '@forgeax/engine-modeling';
+import { attachDrawing } from '@forgeax/engine-modeling/recipes';
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0e8'),
@@ -128,7 +129,7 @@ export default definePack({
     const m = model();
     m.box({ size: [1, 1, 1] });
     m.uv.project({ mode: 'box', scale: 1 });
-    m.drawing({
+    attachDrawing(m, {
       name: 'sheet',
       views: [{ id: 'front', ortho: 'front' }],
       items: [
@@ -277,10 +278,6 @@ describe('model.* tools', () => {
       'model bake',
       'model reference',
       'model compare',
-      'model microscope',
-      'model turntable',
-      'model converge',
-      'model accept',
     ]);
   });
 
@@ -290,16 +287,47 @@ describe('model.* tools', () => {
     const result = await tools()('model.inspect', { source, values: { height: 2 } });
     expect(result.ok).toBe(true);
     const value = result.value as {
-      build: { ok: boolean; outputs: string[] };
+      build: {
+        ok: boolean;
+        outputs: string[];
+        meshOutputs?: {
+          key: string;
+          vertices: number;
+          triangles: number;
+          rawBytes: number;
+          indexed: boolean;
+          attributes: string[];
+          bounds?: number[];
+          materialSlots: string[];
+          usedSlots: string[];
+          submeshes: { slotName?: string; triangles: number }[];
+        }[];
+      };
       sessions: {
         faces: number;
+        vertices: number;
         tags: string[];
         checkpoints: { name: string; opIndex: number; faces: number; source?: unknown }[];
         labels: unknown[];
         operations: number;
       }[];
     };
-    expect(value.build).toEqual({ ok: true, outputs: ['mesh/crate'] });
+    expect(value.build.ok).toBe(true);
+    expect(value.build.outputs).toEqual(['mesh/crate']);
+    expect(value.build.meshOutputs).toHaveLength(1);
+    expect(value.build.meshOutputs?.[0]).toMatchObject({
+      key: 'mesh/crate',
+      indexed: true,
+      materialSlots: ['Default'],
+      usedSlots: ['Default'],
+    });
+    expect(value.build.meshOutputs?.[0]?.triangles).toBeGreaterThan(0);
+    expect(value.build.meshOutputs?.[0]?.vertices).toBeGreaterThan(
+      value.sessions[0]?.vertices ?? 0,
+    );
+    expect(value.build.meshOutputs?.[0]?.rawBytes).toBeGreaterThan(0);
+    const b = value.build.meshOutputs?.[0]?.bounds;
+    expect((b?.[4] ?? 0) - (b?.[1] ?? 0)).toBeCloseTo(2, 5);
     expect(value.sessions).toHaveLength(1);
     expect(value.sessions[0]?.faces).toBe(10);
     expect(value.sessions[0]?.tags).toEqual(['shell']);
@@ -402,7 +430,8 @@ describe('model.* tools', () => {
       return new Set(report.sessions[0]?.issues.map((issue) => issue.code));
     };
     expect((await codes({})).has('drawing')).toBe(false);
-    expect((await codes({ drawing: true })).has('drawing')).toBe(true);
+    expect((await codes({ drawing: true })).has('drawing')).toBe(false);
+    expect((await codes({ drawing: { minIoU: 0.93 } })).has('drawing')).toBe(true);
   });
 
   it('validate counts crossings between appended parts only when asked', {
@@ -479,7 +508,7 @@ describe('model.* tools', () => {
     expect(steps.map((step) => [step.op, step.source?.line])).toEqual([
       ['box', 9],
       ['inset', 11],
-      ['markSharp', 12],
+      ['attributes', 12],
       ['uv.project', 13],
     ]);
     expect(steps[1]).toMatchObject({
@@ -515,14 +544,14 @@ describe('model.* tools', () => {
     });
     if (!atBox.ok) throw new Error(atBox.error.code);
     expect(atBox.value.render).toMatchObject({ checkpoint: 'box', faces: 6, uvProjected: true });
-    // A checkpoint between UV writes: uv0 complete, uv1 on the top face only.
+    // A checkpoint between UV writes: uv0 complete, uv1 on the top face only (exports directly without fallback uv1 projection).
     const decal = await runCapture({
       sourcePath: join(directory, 'decal.pack.ts'),
       render: true,
       checkpoint: 'decal',
     });
     if (!decal.ok) throw new Error(decal.error.code);
-    expect(decal.value.render).toMatchObject({ checkpoint: 'decal', faces: 6, uvProjected: true });
+    expect(decal.value.render).toMatchObject({ checkpoint: 'decal', faces: 6, uvProjected: false });
   });
 
   it('overlay returns preview geometry with a legend', { timeout: 60000 }, async () => {

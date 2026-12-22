@@ -4,19 +4,24 @@ import W_ao_gtao_final_return from './pipeline-assets/ao/gtao/final-return.wgsl?
 import W_ao_gtao_fullscreen_vs from './pipeline-assets/ao/gtao/fullscreen-vs.wgsl?raw';
 import W_ao_gtao_history_binding_decl from './pipeline-assets/ao/gtao/history-binding-decl.wgsl?raw';
 import W_ao_hdrp_fs_ssao_full_depth from './pipeline-assets/ao/hdrp/fs-ssao-full-depth.wgsl?raw';
+import W_ao_hdrp_fs_ssao_scaled_depth from './pipeline-assets/ao/hdrp/fs-ssao-scaled-depth.wgsl?raw';
+import W_ao_hdrp_fs_ssao_upsample from './pipeline-assets/ao/hdrp/fs-ssao-upsample.wgsl?raw';
 import W_atmosphere_analytic_fog_1_x from './pipeline-assets/atmosphere/analytic-fog/1-x.wgsl?raw';
 import W_atmosphere_analytic_fog_msaa from './pipeline-assets/atmosphere/analytic-fog/msaa.wgsl?raw';
 import W_atmosphere_analytic_fog_reverse_z_linear_depth from './pipeline-assets/atmosphere/analytic-fog/reverse-z-linear-depth.wgsl?raw';
 import W_atmosphere_analytic_fog_view_and_math from './pipeline-assets/atmosphere/analytic-fog/view-and-math.wgsl?raw';
 import W_atmosphere_sky_impl from './pipeline-assets/atmosphere/sky/impl.wgsl?raw';
 import W_core_aerial from './pipeline-assets/core/aerial.wgsl?raw';
-import W_core_build_standard_pbr_indirect_env from './pipeline-assets/core/build-standard-pbr-indirect-env.wgsl?raw';
 import W_core_clearcoat from './pipeline-assets/core/clearcoat.wgsl?raw';
 import W_core_contact_vis_build_uniform_pbr_forward_screen_setup from './pipeline-assets/core/contact-vis-build-uniform-pbr-forward-screen-setup.wgsl?raw';
 import W_core_contact_vis_world_pos from './pipeline-assets/core/contact-vis-world-pos.wgsl?raw';
 import W_core_discard_tail from './pipeline-assets/core/discard-tail.wgsl?raw';
+import W_core_forward_face_normal from './pipeline-assets/core/forward-face-normal.wgsl?raw';
+import W_core_forward_material_output from './pipeline-assets/core/forward-material-output.wgsl?raw';
 import W_core_forward_screen_mode_build_standard_pbr_forward_scree from './pipeline-assets/core/forward-screen-mode-build-standard-pbr-forward-scree.wgsl?raw';
 import W_core_forward_screen_mode_world_pos from './pipeline-assets/core/forward-screen-mode-world-pos.wgsl?raw';
+import W_core_forward_smooth_normal from './pipeline-assets/core/forward-smooth-normal.wgsl?raw';
+import W_core_forward_surface_normal from './pipeline-assets/core/forward-surface-normal.wgsl?raw';
 import W_core_is_no_blending from './pipeline-assets/core/is-no-blending.wgsl?raw';
 import W_core_lit_pack_subsurface from './pipeline-assets/core/lit-pack-subsurface.wgsl?raw';
 import W_core_lit_pack_transmission from './pipeline-assets/core/lit-pack-transmission.wgsl?raw';
@@ -37,6 +42,7 @@ import W_core_passes_bloom_blur_v from './pipeline-assets/core/passes/bloom-blur
 import W_core_passes_bloom_extract_h from './pipeline-assets/core/passes/bloom-extract-h.wgsl?raw';
 import W_core_passes_build_standard_vertex from './pipeline-assets/core/passes/build-standard-vertex.wgsl?raw';
 import W_core_passes_bump_n from './pipeline-assets/core/passes/bump-n.wgsl?raw';
+import W_core_passes_deferred_surface_inputs from './pipeline-assets/core/passes/deferred-surface-inputs.wgsl?raw';
 import W_core_passes_depth_copy from './pipeline-assets/core/passes/depth-copy.wgsl?raw';
 import W_core_passes_depth_resolve_msaa from './pipeline-assets/core/passes/depth-resolve-msaa.wgsl?raw';
 import W_core_passes_depth_resolve_msaa_surface from './pipeline-assets/core/passes/depth-resolve-msaa-surface.wgsl?raw';
@@ -72,13 +78,20 @@ import W_core_passes_temporal_group3_structs from './pipeline-assets/core/passes
 import W_core_passes_ui_layer_overlay from './pipeline-assets/core/passes/ui-layer-overlay.wgsl?raw';
 import W_core_passes_ui_overlay from './pipeline-assets/core/passes/ui-overlay.wgsl?raw';
 import W_core_passes_ui_overlay_straight from './pipeline-assets/core/passes/ui-overlay-straight.wgsl?raw';
+import W_core_passes_uniform_direct from './pipeline-assets/core/passes/uniform-direct.wgsl?raw';
+import W_core_passes_uniform_directional from './pipeline-assets/core/passes/uniform-directional.wgsl?raw';
+import W_core_passes_uniform_local from './pipeline-assets/core/passes/uniform-local.wgsl?raw';
+import W_core_passes_uniform_physical_indirect from './pipeline-assets/core/passes/uniform-physical-indirect.wgsl?raw';
+import W_core_passes_uniform_physical_iridescence from './pipeline-assets/core/passes/uniform-physical-iridescence.wgsl?raw';
+import W_core_passes_uniform_physical_normal from './pipeline-assets/core/passes/uniform-physical-normal.wgsl?raw';
+import W_core_passes_uniform_physical_parameters from './pipeline-assets/core/passes/uniform-physical-parameters.wgsl?raw';
 import W_core_planar_eval from './pipeline-assets/core/planar-eval.wgsl?raw';
-import W_core_planar_refl_build_standard_pbr_indirect_solid from './pipeline-assets/core/planar-refl-build-standard-pbr-indirect-solid.wgsl?raw';
 import W_core_planar_refl_world_pos from './pipeline-assets/core/planar-refl-world-pos.wgsl?raw';
 import W_core_pre_brdf_decal from './pipeline-assets/core/pre-brdf-decal.wgsl?raw';
 import W_core_screen_ao_build_uniform_pbr_forward_screen_setup from './pipeline-assets/core/screen-ao-build-uniform-pbr-forward-screen-setup.wgsl?raw';
 import W_core_screen_ao_stmt_forward_extras from './pipeline-assets/core/screen-ao-stmt-forward-extras.wgsl?raw';
 import W_core_screen_ao_stmt_subsurface from './pipeline-assets/core/screen-ao-stmt-subsurface.wgsl?raw';
+import W_core_screen_ao_stmt_trace from './pipeline-assets/core/screen-ao-stmt-trace.wgsl?raw';
 import W_core_screen_ao_world_pos from './pipeline-assets/core/screen-ao-world-pos.wgsl?raw';
 import W_core_skin_transform from './pipeline-assets/core/skin-transform.wgsl?raw';
 import W_core_ssr_eval from './pipeline-assets/core/ssr-eval.wgsl?raw';
@@ -86,6 +99,8 @@ import W_core_standard_pbr_fragment_alpha from './pipeline-assets/core/standard-
 import W_core_std_normal from './pipeline-assets/core/std-normal.wgsl?raw';
 import W_core_temporal_rigid_vs_extra from './pipeline-assets/core/temporal-rigid-vs-extra.wgsl?raw';
 import W_core_texture_sampling_block from './pipeline-assets/core/texture-sampling-block.wgsl?raw';
+import W_core_uniform_material_base from './pipeline-assets/core/uniform-material-base.wgsl?raw';
+import W_core_uniform_material_output from './pipeline-assets/core/uniform-material-output.wgsl?raw';
 import W_core_unlit_out from './pipeline-assets/core/unlit-out.wgsl?raw';
 import W_core_vs_replacement from './pipeline-assets/core/vs-replacement.wgsl?raw';
 import W_core_vs_target from './pipeline-assets/core/vs-target.wgsl?raw';
@@ -111,6 +126,8 @@ import W_lighting_baked_field_gbuf_bindings_packed from './pipeline-assets/light
 import W_lighting_baked_field_sampler from './pipeline-assets/lighting/baked-field/sampler.wgsl?raw';
 import W_lighting_deferred_capsule_shadow_call from './pipeline-assets/lighting/deferred/capsule-shadow-call.wgsl?raw';
 import W_lighting_deferred_direct_dfg from './pipeline-assets/lighting/deferred/direct-dfg.wgsl?raw';
+import W_lighting_deferred_directional_csm from './pipeline-assets/lighting/deferred/directional-csm.wgsl?raw';
+import W_lighting_deferred_directional_vsm from './pipeline-assets/lighting/deferred/directional-vsm.wgsl?raw';
 import W_lighting_deferred_final_return_build_deferred_output_signature from './pipeline-assets/lighting/deferred/final-return-build-deferred-output-signature.wgsl?raw';
 import W_lighting_deferred_final_return_deferred_lighting from './pipeline-assets/lighting/deferred/final-return-deferred-lighting.wgsl?raw';
 import W_lighting_deferred_final_return_subsurface from './pipeline-assets/lighting/deferred/final-return-subsurface.wgsl?raw';
@@ -121,6 +138,7 @@ import W_lighting_deferred_out_struct_deferred_lighting_sss_out from './pipeline
 import W_lighting_deferred_point_shadow_binding from './pipeline-assets/lighting/deferred/point-shadow-binding.wgsl?raw';
 import W_lighting_deferred_visible_surface_expr from './pipeline-assets/lighting/deferred/visible-surface-expr.wgsl?raw';
 import W_lighting_deferred_world_pos from './pipeline-assets/lighting/deferred/world-pos.wgsl?raw';
+import W_lighting_ltc_planar_cascaded_directional from './pipeline-assets/lighting/ltc-planar/cascaded-directional.wgsl?raw';
 import W_lighting_ltc_planar_dir_sample_body_compare_texture_sample_compare_level from './pipeline-assets/lighting/ltc-planar/dir-sample-body-compare-texture-sample-compare-level.wgsl?raw';
 import W_lighting_ltc_planar_dir_sample_body_lighting_channels_match from './pipeline-assets/lighting/ltc-planar/dir-sample-body-lighting-channels-match.wgsl?raw';
 import W_lighting_ltc_planar_dir_sample_compare from './pipeline-assets/lighting/ltc-planar/dir-sample-compare.wgsl?raw';
@@ -128,6 +146,7 @@ import W_lighting_ltc_planar_fb_calc_receiver_plane_gradient from './pipeline-as
 import W_lighting_ltc_planar_ltc_core from './pipeline-assets/lighting/ltc-planar/ltc-core.wgsl?raw';
 import W_lighting_ltc_planar_lumen_translucency_gi from './pipeline-assets/lighting/ltc-planar/lumen-translucency-gi.wgsl?raw';
 import W_lighting_ltc_planar_lumen_translucency_gi_disabled from './pipeline-assets/lighting/ltc-planar/lumen-translucency-gi-disabled.wgsl?raw';
+import W_lighting_ltc_planar_mobile_pcf3 from './pipeline-assets/lighting/ltc-planar/mobile-pcf3.wgsl?raw';
 import W_lighting_ltc_planar_point_shadow_sample_point_shadow_pcf from './pipeline-assets/lighting/ltc-planar/point-shadow-sample-point-shadow-pcf.wgsl?raw';
 import W_lighting_ltc_planar_point_shadow_sample_shadow_cube_vogel from './pipeline-assets/lighting/ltc-planar/point-shadow-sample-shadow-cube-vogel.wgsl?raw';
 import W_lighting_ltc_planar_pvt_expr from './pipeline-assets/lighting/ltc-planar/pvt-expr.wgsl?raw';
@@ -142,6 +161,7 @@ import W_lumen_common_fullscreen_vs from './pipeline-assets/lumen/common/fullscr
 import W_lumen_common_rc_sampling from './pipeline-assets/lumen/common/rc-sampling.wgsl?raw';
 import W_lumen_common_rt_helpers from './pipeline-assets/lumen/common/rt-helpers.wgsl?raw';
 import W_lumen_common_shared_common from './pipeline-assets/lumen/common/shared-common.wgsl?raw';
+import W_lumen_common_world_light_grid_inject from './pipeline-assets/lumen/common/world-light-grid-inject.wgsl?raw';
 import W_lumen_radiance_cache_alloc_hist from './pipeline-assets/lumen/radiance-cache/alloc-hist.wgsl?raw';
 import W_lumen_radiance_cache_clear from './pipeline-assets/lumen/radiance-cache/clear.wgsl?raw';
 import W_lumen_radiance_cache_enqueue_traces from './pipeline-assets/lumen/radiance-cache/enqueue-traces.wgsl?raw';
@@ -156,6 +176,7 @@ import W_lumen_radiance_cache_update_used from './pipeline-assets/lumen/radiance
 import W_lumen_screen_probe_adaptive_spawn from './pipeline-assets/lumen/screen-probe/adaptive-spawn.wgsl?raw';
 import W_lumen_screen_probe_composite_oct from './pipeline-assets/lumen/screen-probe/composite-oct.wgsl?raw';
 import W_lumen_screen_probe_composite_v2 from './pipeline-assets/lumen/screen-probe/composite-v2.wgsl?raw';
+import W_lumen_screen_probe_deferred_gbuf_unpack from './pipeline-assets/lumen/screen-probe/deferred-gbuf-unpack.wgsl?raw';
 import W_lumen_screen_probe_filter_oct from './pipeline-assets/lumen/screen-probe/filter-oct.wgsl?raw';
 import W_lumen_screen_probe_gather from './pipeline-assets/lumen/screen-probe/gather.wgsl?raw';
 import W_lumen_screen_probe_ggx_vndf from './pipeline-assets/lumen/screen-probe/ggx-vndf.wgsl?raw';
@@ -184,6 +205,7 @@ import W_lumen_surface_cache_combine from './pipeline-assets/lumen/surface-cache
 import W_lumen_surface_cache_common from './pipeline-assets/lumen/surface-cache/common.wgsl?raw';
 import W_lumen_surface_cache_direct_common from './pipeline-assets/lumen/surface-cache/direct-common.wgsl?raw';
 import W_lumen_surface_cache_direct_hwrt from './pipeline-assets/lumen/surface-cache/direct-hwrt.wgsl?raw';
+import W_lumen_surface_cache_feedback_compact from './pipeline-assets/lumen/surface-cache/feedback-compact.wgsl?raw';
 import W_lumen_surface_cache_final_sampling from './pipeline-assets/lumen/surface-cache/final-sampling.wgsl?raw';
 import W_lumen_surface_cache_radiosity_filter from './pipeline-assets/lumen/surface-cache/radiosity-filter.wgsl?raw';
 import W_lumen_surface_cache_radiosity_integrate from './pipeline-assets/lumen/surface-cache/radiosity-integrate.wgsl?raw';
@@ -221,6 +243,9 @@ import W_material_standard_extra_uv_struct_standard_material from './pipeline-as
 import W_material_standard_extra_uvs_build_compact_vs_out_struct from './pipeline-assets/material/standard/extra-uvs-build-compact-vs-out-struct.wgsl?raw';
 import W_material_standard_extra_uvs_velocity from './pipeline-assets/material/standard/extra-uvs-velocity.wgsl?raw';
 import W_material_standard_finish_hook from './pipeline-assets/material/standard/finish-hook.wgsl?raw';
+import W_material_standard_forward_directional from './pipeline-assets/material/standard/forward-directional.wgsl?raw';
+import W_material_standard_forward_local from './pipeline-assets/material/standard/forward-local.wgsl?raw';
+import W_material_standard_forward_radiance from './pipeline-assets/material/standard/forward-radiance.wgsl?raw';
 import W_material_standard_frame_time_expr from './pipeline-assets/material/standard/frame-time-expr.wgsl?raw';
 import W_material_standard_fx_tpl_10 from './pipeline-assets/material/standard/fx-tpl-10.wgsl?raw';
 import W_material_standard_fx_tpl_11 from './pipeline-assets/material/standard/fx-tpl-11.wgsl?raw';
@@ -272,7 +297,6 @@ import W_material_standard_lobes_triplanar_sample_triplanar_biased from './pipel
 import W_material_standard_lobes_uniform from './pipeline-assets/material/standard/lobes/uniform.wgsl?raw';
 import W_material_standard_loc_build_compact_vs_out_struct from './pipeline-assets/material/standard/loc-build-compact-vs-out-struct.wgsl?raw';
 import W_material_standard_loc_world_pos from './pipeline-assets/material/standard/loc-world-pos.wgsl?raw';
-import W_material_standard_no_spec from './pipeline-assets/material/standard/no-spec.wgsl?raw';
 import W_material_standard_normal_tangent_inputs_build_vertex_frame_decode_and from './pipeline-assets/material/standard/normal-tangent-inputs-build-vertex-frame-decode-and.wgsl?raw';
 import W_material_standard_normal_tangent_inputs_float from './pipeline-assets/material/standard/normal-tangent-inputs-float.wgsl?raw';
 import W_material_standard_normal_tangent_inputs_key_tangent_frame32 from './pipeline-assets/material/standard/normal-tangent-inputs-key-tangent-frame32.wgsl?raw';
@@ -308,8 +332,11 @@ import W_pbr_shared_decay_block from './pipeline-assets/pbr/shared/decay-block.w
 import W_pbr_shared_deform_block from './pipeline-assets/pbr/shared/deform-block.wgsl?raw';
 import W_pbr_shared_dir_shadow_setup from './pipeline-assets/pbr/shared/dir-shadow-setup.wgsl?raw';
 import W_pbr_shared_direct_output_encode from './pipeline-assets/pbr/shared/direct-output-encode.wgsl?raw';
+import W_pbr_shared_direct_radiance from './pipeline-assets/pbr/shared/direct-radiance.wgsl?raw';
 import W_pbr_shared_dist from './pipeline-assets/pbr/shared/dist.wgsl?raw';
 import W_pbr_shared_eval_view_light_probes from './pipeline-assets/pbr/shared/eval-view-light-probes.wgsl?raw';
+import W_pbr_shared_forward_directional from './pipeline-assets/pbr/shared/forward-directional.wgsl?raw';
+import W_pbr_shared_forward_local from './pipeline-assets/pbr/shared/forward-local.wgsl?raw';
 import W_pbr_shared_forward_sun_shadow_eval from './pipeline-assets/pbr/shared/forward-sun-shadow-eval.wgsl?raw';
 import W_pbr_shared_fullscreen_output from './pipeline-assets/pbr/shared/fullscreen-output.wgsl?raw';
 import W_pbr_shared_fullscreen_vertex from './pipeline-assets/pbr/shared/fullscreen-vertex.wgsl?raw';
@@ -323,13 +350,14 @@ import W_pbr_shared_legacy_contact_world_pos from './pipeline-assets/pbr/shared/
 import W_pbr_shared_light_function_fallback from './pipeline-assets/pbr/shared/light-function-fallback.wgsl?raw';
 import W_pbr_shared_light_walk_open from './pipeline-assets/pbr/shared/light-walk-open.wgsl?raw';
 import W_pbr_shared_lighting from './pipeline-assets/pbr/shared/lighting.wgsl?raw';
+import W_pbr_shared_lighting_channels_match from './pipeline-assets/pbr/shared/lighting-channels-match.wgsl?raw';
 import W_pbr_shared_lighting_compare_sampler from './pipeline-assets/pbr/shared/lighting-compare-sampler.wgsl?raw';
 import W_pbr_shared_mat_struct from './pipeline-assets/pbr/shared/mat-struct.wgsl?raw';
 import W_pbr_shared_material_clip_helper from './pipeline-assets/pbr/shared/material-clip-helper.wgsl?raw';
 import W_pbr_shared_mirror_origin_block from './pipeline-assets/pbr/shared/mirror-origin-block.wgsl?raw';
 import W_pbr_shared_perturb_normal_arb from './pipeline-assets/pbr/shared/perturb-normal-arb.wgsl?raw';
 import W_pbr_shared_physical_setup_clearcoat from './pipeline-assets/pbr/shared/physical-setup-clearcoat.wgsl?raw';
-import W_pbr_shared_physical_setup_transmission from './pipeline-assets/pbr/shared/physical-setup-transmission.wgsl?raw';
+import W_pbr_shared_physical_setup_standard from './pipeline-assets/pbr/shared/physical-setup-standard.wgsl?raw';
 import W_pbr_shared_point_shadow_binding from './pipeline-assets/pbr/shared/point-shadow-binding.wgsl?raw';
 import W_pbr_shared_precomp_physical from './pipeline-assets/pbr/shared/precomp-physical.wgsl?raw';
 import W_pbr_shared_primary_check from './pipeline-assets/pbr/shared/primary-check.wgsl?raw';
@@ -413,6 +441,7 @@ import W_reflections_hzb_ssr_ssr_trace_fragment from './pipeline-assets/reflecti
 import W_reflections_hzb_ssr_ssr_trace_fragment_compact from './pipeline-assets/reflections/hzb-ssr/ssr-trace-fragment-compact.wgsl?raw';
 import W_reflections_hzb_ssr_with_compact_build_ssr_trace_compact_compute from './pipeline-assets/reflections/hzb-ssr/with-compact-build-ssr-trace-compact-compute.wgsl?raw';
 import W_reflections_hzb_ssr_with_compact_ssr_trace_compact from './pipeline-assets/reflections/hzb-ssr/with-compact-ssr-trace-compact.wgsl?raw';
+import W_reflections_planar_depth_prefilter from './pipeline-assets/reflections/planar/depth-prefilter.wgsl?raw';
 import W_reflections_planar_mip_downsample from './pipeline-assets/reflections/planar/mip-downsample.wgsl?raw';
 import W_reflections_ssgi_depth_dims from './pipeline-assets/reflections/ssgi/depth-dims.wgsl?raw';
 import W_reflections_ssgi_fullscreen_vs from './pipeline-assets/reflections/ssgi/fullscreen-vs.wgsl?raw';
@@ -451,6 +480,17 @@ import W_vfx_billboard_vb from './pipeline-assets/vfx/billboard-vb.wgsl?raw';
 import W_vfx_simulate from './pipeline-assets/vfx/simulate.wgsl?raw';
 
 /** Authoritative externalized WGSL assets for `@forgeax/engine-shader` kernel pipelines. */
+// The raw WGSL loader removes comments before template instantiation. Supply
+// the valid standalone default only at composition time. A specialized pass
+// replaces this exact token, never a user-authored expression.
+function forwardViewTemplate(source: string): string {
+  return source.replaceAll('__FX_SIMPLE_VIEW__', '/*__FX_SIMPLE_VIEW__*/false');
+}
+
+function forwardBrdfTemplate(source: string): string {
+  return source.replaceAll('__FX_MOBILE_BRDF__', '/*__FX_MOBILE_BRDF__*/false');
+}
+
 export const PIPELINE_WGSL_ASSETS = {
   'ao/gtao/depth-dims-gtao-multi-bounce': W_ao_gtao_depth_dims_gtao_multi_bounce,
   'ao/gtao/depth-dims-load-depth-px': W_ao_gtao_depth_dims_load_depth_px,
@@ -458,6 +498,8 @@ export const PIPELINE_WGSL_ASSETS = {
   'ao/gtao/fullscreen-vs': W_ao_gtao_fullscreen_vs,
   'ao/gtao/history-binding-decl': W_ao_gtao_history_binding_decl,
   'ao/hdrp/fs-ssao-full-depth': W_ao_hdrp_fs_ssao_full_depth,
+  'ao/hdrp/fs-ssao-scaled-depth': W_ao_hdrp_fs_ssao_scaled_depth,
+  'ao/hdrp/fs-ssao-upsample': W_ao_hdrp_fs_ssao_upsample,
   'atmosphere/analytic-fog/1-x': W_atmosphere_analytic_fog_1_x,
   'atmosphere/analytic-fog/msaa': W_atmosphere_analytic_fog_msaa,
   'atmosphere/analytic-fog/reverse-z-linear-depth':
@@ -465,22 +507,27 @@ export const PIPELINE_WGSL_ASSETS = {
   'atmosphere/analytic-fog/view-and-math': W_atmosphere_analytic_fog_view_and_math,
   'atmosphere/sky/impl': W_atmosphere_sky_impl,
   'core/aerial': W_core_aerial,
-  'core/build-standard-pbr-indirect-env': W_core_build_standard_pbr_indirect_env,
   'core/clearcoat': W_core_clearcoat,
   'core/contact-vis-build-uniform-pbr-forward-screen-setup':
     W_core_contact_vis_build_uniform_pbr_forward_screen_setup,
   'core/contact-vis-world-pos': W_core_contact_vis_world_pos,
   'core/discard-tail': W_core_discard_tail,
+  'core/forward-material-output': W_core_forward_material_output,
+  'core/uniform-material-base': W_core_uniform_material_base,
+  'core/uniform-material-output': W_core_uniform_material_output,
+  'core/forward-face-normal': W_core_forward_face_normal,
   'core/forward-screen-mode-build-standard-pbr-forward-scree':
     W_core_forward_screen_mode_build_standard_pbr_forward_scree,
   'core/forward-screen-mode-world-pos': W_core_forward_screen_mode_world_pos,
+  'core/forward-smooth-normal': W_core_forward_smooth_normal,
+  'core/forward-surface-normal': W_core_forward_surface_normal,
   'core/is-no-blending': W_core_is_no_blending,
   'core/lit-pack-subsurface': W_core_lit_pack_subsurface,
   'core/lit-pack-transmission': W_core_lit_pack_transmission,
   'core/ltc-eval': W_core_ltc_eval,
   'core/normal-perturb-block': W_core_normal_perturb_block,
   'core/occ-sample': W_core_occ_sample,
-  'core/opaque-fog-expr': W_core_opaque_fog_expr,
+  'core/opaque-fog-expr': forwardViewTemplate(W_core_opaque_fog_expr),
   'core/pack': W_core_pack,
   'core/passes/4-bgl-depth': W_core_passes_4_bgl_depth,
   'core/passes/4-bgl-normal': W_core_passes_4_bgl_normal,
@@ -495,11 +542,19 @@ export const PIPELINE_WGSL_ASSETS = {
   'core/passes/bloom-extract-h': W_core_passes_bloom_extract_h,
   'core/passes/build-standard-vertex': W_core_passes_build_standard_vertex,
   'core/passes/bump-n': W_core_passes_bump_n,
+  'core/passes/deferred-surface-inputs': W_core_passes_deferred_surface_inputs,
   'core/passes/depth-copy': W_core_passes_depth_copy,
   'core/passes/depth-resolve-msaa': W_core_passes_depth_resolve_msaa,
   'core/passes/depth-resolve-msaa-surface': W_core_passes_depth_resolve_msaa_surface,
   'core/passes/env-background': W_core_passes_env_background,
   'core/passes/env-background-cube': W_core_passes_env_background_cube,
+  'core/passes/uniform-physical-iridescence': W_core_passes_uniform_physical_iridescence,
+  'core/passes/uniform-physical-parameters': W_core_passes_uniform_physical_parameters,
+  'core/passes/uniform-physical-normal': W_core_passes_uniform_physical_normal,
+  'core/passes/uniform-physical-indirect': W_core_passes_uniform_physical_indirect,
+  'core/passes/uniform-direct': W_core_passes_uniform_direct,
+  'core/passes/uniform-directional': W_core_passes_uniform_directional,
+  'core/passes/uniform-local': W_core_passes_uniform_local,
   'core/passes/ext-opaque-fog-expr': W_core_passes_ext_opaque_fog_expr,
   'core/passes/forward-extras-bindings': W_core_passes_forward_extras_bindings,
   'core/passes/fs-block-build-kernel4-bgl-custom-shadow':
@@ -534,14 +589,13 @@ export const PIPELINE_WGSL_ASSETS = {
   'core/passes/ui-overlay': W_core_passes_ui_overlay,
   'core/passes/ui-overlay-straight': W_core_passes_ui_overlay_straight,
   'core/planar-eval': W_core_planar_eval,
-  'core/planar-refl-build-standard-pbr-indirect-solid':
-    W_core_planar_refl_build_standard_pbr_indirect_solid,
-  'core/planar-refl-world-pos': W_core_planar_refl_world_pos,
+  'core/planar-refl-world-pos': forwardViewTemplate(W_core_planar_refl_world_pos),
   'core/pre-brdf-decal': W_core_pre_brdf_decal,
   'core/screen-ao-build-uniform-pbr-forward-screen-setup':
     W_core_screen_ao_build_uniform_pbr_forward_screen_setup,
-  'core/screen-ao-stmt-forward-extras': W_core_screen_ao_stmt_forward_extras,
+  'core/screen-ao-stmt-forward-extras': forwardViewTemplate(W_core_screen_ao_stmt_forward_extras),
   'core/screen-ao-stmt-subsurface': W_core_screen_ao_stmt_subsurface,
+  'core/screen-ao-stmt-trace': W_core_screen_ao_stmt_trace,
   'core/screen-ao-world-pos': W_core_screen_ao_world_pos,
   'core/skin-transform': W_core_skin_transform,
   'core/ssr-eval': W_core_ssr_eval,
@@ -587,6 +641,9 @@ export const PIPELINE_WGSL_ASSETS = {
     W_lighting_deferred_out_struct_deferred_lighting_refl_sss_out,
   'lighting/deferred/out-struct-deferred-lighting-sss-out':
     W_lighting_deferred_out_struct_deferred_lighting_sss_out,
+  'lighting/deferred/directional-csm': W_lighting_deferred_directional_csm,
+  'lighting/deferred/directional-vsm': W_lighting_deferred_directional_vsm,
+  'lighting/ltc-planar/cascaded-directional': W_lighting_ltc_planar_cascaded_directional,
   'lighting/deferred/point-shadow-binding': W_lighting_deferred_point_shadow_binding,
   'lighting/deferred/visible-surface-expr': W_lighting_deferred_visible_surface_expr,
   'lighting/deferred/world-pos': W_lighting_deferred_world_pos,
@@ -601,11 +658,12 @@ export const PIPELINE_WGSL_ASSETS = {
   'lighting/ltc-planar/lumen-translucency-gi': W_lighting_ltc_planar_lumen_translucency_gi,
   'lighting/ltc-planar/lumen-translucency-gi-disabled':
     W_lighting_ltc_planar_lumen_translucency_gi_disabled,
+  'lighting/ltc-planar/mobile-pcf3': W_lighting_ltc_planar_mobile_pcf3,
   'lighting/ltc-planar/point-shadow-sample-point-shadow-pcf':
     W_lighting_ltc_planar_point_shadow_sample_point_shadow_pcf,
   'lighting/ltc-planar/point-shadow-sample-shadow-cube-vogel':
     W_lighting_ltc_planar_point_shadow_sample_shadow_cube_vogel,
-  'lighting/ltc-planar/pvt-expr': W_lighting_ltc_planar_pvt_expr,
+  'lighting/ltc-planar/pvt-expr': forwardViewTemplate(W_lighting_ltc_planar_pvt_expr),
   'lighting/ltc-planar/raw-csm-helpers': W_lighting_ltc_planar_raw_csm_helpers,
   'lighting/ltc-planar/reverse-z-linear-depth': W_lighting_ltc_planar_reverse_z_linear_depth,
   'lighting/ltc-planar/sample-helper-eval-rect-area-ltc-diffuse':
@@ -634,6 +692,7 @@ export const PIPELINE_WGSL_ASSETS = {
   'lumen/screen-probe/adaptive-spawn': W_lumen_screen_probe_adaptive_spawn,
   'lumen/screen-probe/composite-oct': W_lumen_screen_probe_composite_oct,
   'lumen/screen-probe/composite-v2': W_lumen_screen_probe_composite_v2,
+  'lumen/screen-probe/deferred-gbuf-unpack': W_lumen_screen_probe_deferred_gbuf_unpack,
   'lumen/screen-probe/filter-oct': W_lumen_screen_probe_filter_oct,
   'lumen/screen-probe/gather': W_lumen_screen_probe_gather,
   'lumen/screen-probe/ggx-vndf': W_lumen_screen_probe_ggx_vndf,
@@ -662,6 +721,8 @@ export const PIPELINE_WGSL_ASSETS = {
   'lumen/surface-cache/common': W_lumen_surface_cache_common,
   'lumen/surface-cache/direct-common': W_lumen_surface_cache_direct_common,
   'lumen/surface-cache/direct-hwrt': W_lumen_surface_cache_direct_hwrt,
+  'lumen/surface-cache/feedback-compact': W_lumen_surface_cache_feedback_compact,
+  'lumen/common/world-light-grid-inject': W_lumen_common_world_light_grid_inject,
   'lumen/surface-cache/final-sampling': W_lumen_surface_cache_final_sampling,
   'lumen/surface-cache/radiosity-filter': W_lumen_surface_cache_radiosity_filter,
   'lumen/surface-cache/radiosity-integrate': W_lumen_surface_cache_radiosity_integrate,
@@ -690,7 +751,9 @@ export const PIPELINE_WGSL_ASSETS = {
   'material/standard/build-vs-out-and-uv-unpack': W_material_standard_build_vs_out_and_uv_unpack,
   'material/standard/clearcoat': W_material_standard_clearcoat,
   'material/standard/env-lookup-clearcoat': W_material_standard_env_lookup_clearcoat,
-  'material/standard/env-lookup-planar-refl': W_material_standard_env_lookup_planar_refl,
+  'material/standard/env-lookup-planar-refl': forwardViewTemplate(
+    W_material_standard_env_lookup_planar_refl,
+  ),
   'material/standard/eval-compressed-skin-matrix': W_material_standard_eval_compressed_skin_matrix,
   'material/standard/expected': W_material_standard_expected,
   'material/standard/extra-uv-input-block': W_material_standard_extra_uv_input_block,
@@ -750,7 +813,9 @@ export const PIPELINE_WGSL_ASSETS = {
   'material/standard/lobes/plan': W_material_standard_lobes_plan,
   'material/standard/lobes/rgba-mode': W_material_standard_lobes_rgba_mode,
   'material/standard/lobes/sample-expr': W_material_standard_lobes_sample_expr,
-  'material/standard/lobes/shadow-lit-alpha-clip': W_material_standard_lobes_shadow_lit_alpha_clip,
+  'material/standard/lobes/shadow-lit-alpha-clip': forwardViewTemplate(
+    W_material_standard_lobes_shadow_lit_alpha_clip,
+  ),
   'material/standard/lobes/shadow-lit-world-pos': W_material_standard_lobes_shadow_lit_world_pos,
   'material/standard/lobes/sheen': W_material_standard_lobes_sheen,
   'material/standard/lobes/smp-ident-build-group1-declarations':
@@ -772,13 +837,17 @@ export const PIPELINE_WGSL_ASSETS = {
   'material/standard/loc-build-compact-vs-out-struct':
     W_material_standard_loc_build_compact_vs_out_struct,
   'material/standard/loc-world-pos': W_material_standard_loc_world_pos,
-  'material/standard/no-spec': W_material_standard_no_spec,
+  'material/standard/forward-directional': forwardViewTemplate(
+    W_material_standard_forward_directional,
+  ),
+  'material/standard/forward-local': W_material_standard_forward_local,
+  'material/standard/forward-radiance': W_material_standard_forward_radiance,
   'material/standard/normal-tangent-inputs-build-vertex-frame-decode-and':
     W_material_standard_normal_tangent_inputs_build_vertex_frame_decode_and,
   'material/standard/normal-tangent-inputs-float': W_material_standard_normal_tangent_inputs_float,
   'material/standard/normal-tangent-inputs-key-tangent-frame32':
     W_material_standard_normal_tangent_inputs_key_tangent_frame32,
-  'material/standard/opaque-fog-expr': W_material_standard_opaque_fog_expr,
+  'material/standard/opaque-fog-expr': forwardViewTemplate(W_material_standard_opaque_fog_expr),
   'material/standard/per-light': W_material_standard_per_light,
   'material/standard/reconstruct-world-bitangent': W_material_standard_reconstruct_world_bitangent,
   'material/standard/shadow-caster-project': W_material_standard_shadow_caster_project,
@@ -786,7 +855,7 @@ export const PIPELINE_WGSL_ASSETS = {
   'material/standard/shadow-clip-and-alpha': W_material_standard_shadow_clip_and_alpha,
   'material/standard/skin-inputs-u32': W_material_standard_skin_inputs_u32,
   'material/standard/skin-matrix-u32': W_material_standard_skin_matrix_u32,
-  'material/standard/ssao-ssr-block': W_material_standard_ssao_ssr_block,
+  'material/standard/ssao-ssr-block': forwardViewTemplate(W_material_standard_ssao_ssr_block),
   'material/standard/ssr-helper': W_material_standard_ssr_helper,
   'material/standard/tangent-build-vertex-frame-decode-and-uv-init':
     W_material_standard_tangent_build_vertex_frame_decode_and_uv_init,
@@ -800,7 +869,7 @@ export const PIPELINE_WGSL_ASSETS = {
   'pbr/shared/bindings-body': W_pbr_shared_bindings_body,
   'pbr/shared/build-kernel-unbiased-shadow-cull': W_pbr_shared_build_kernel_unbiased_shadow_cull,
   'pbr/shared/channel-filter': W_pbr_shared_channel_filter,
-  'pbr/shared/cloud-shadow': W_pbr_shared_cloud_shadow,
+  'pbr/shared/cloud-shadow': forwardViewTemplate(W_pbr_shared_cloud_shadow),
   'pbr/shared/cluster-lookup': W_pbr_shared_cluster_lookup,
   'pbr/shared/contact-block': W_pbr_shared_contact_block,
   'pbr/shared/contact-shadow-mask': W_pbr_shared_contact_shadow_mask,
@@ -809,31 +878,33 @@ export const PIPELINE_WGSL_ASSETS = {
   'pbr/shared/debug-view-uniform': W_pbr_shared_debug_view_uniform,
   'pbr/shared/decay-block': W_pbr_shared_decay_block,
   'pbr/shared/deform-block': W_pbr_shared_deform_block,
-  'pbr/shared/dir-shadow-setup': W_pbr_shared_dir_shadow_setup,
-  'pbr/shared/direct-output-encode': W_pbr_shared_direct_output_encode,
+  'pbr/shared/dir-shadow-setup': forwardViewTemplate(W_pbr_shared_dir_shadow_setup),
+  'pbr/shared/direct-output-encode': forwardViewTemplate(W_pbr_shared_direct_output_encode),
   'pbr/shared/dist': W_pbr_shared_dist,
   'pbr/shared/eval-view-light-probes': W_pbr_shared_eval_view_light_probes,
   'pbr/shared/forward-sun-shadow-eval': W_pbr_shared_forward_sun_shadow_eval,
   'pbr/shared/fullscreen-output': W_pbr_shared_fullscreen_output,
   'pbr/shared/fullscreen-vertex': W_pbr_shared_fullscreen_vertex,
   'pbr/shared/fx-tpl-0': W_pbr_shared_fx_tpl_0,
-  'pbr/shared/hdr-guard-d-ggx': W_pbr_shared_hdr_guard_d_ggx,
+  'pbr/shared/hdr-guard-d-ggx': forwardBrdfTemplate(W_pbr_shared_hdr_guard_d_ggx),
   'pbr/shared/hdr-guard-sanitize-hdr': W_pbr_shared_hdr_guard_sanitize_hdr,
-  'pbr/shared/ibl-energy-comp': W_pbr_shared_ibl_energy_comp,
+  'pbr/shared/ibl-energy-comp': forwardBrdfTemplate(W_pbr_shared_ibl_energy_comp),
   'pbr/shared/is-shadow': W_pbr_shared_is_shadow,
-  'pbr/shared/legacy-contact-build-kernel-dir-shadow-branch':
+  'pbr/shared/legacy-contact-build-kernel-dir-shadow-branch': forwardViewTemplate(
     W_pbr_shared_legacy_contact_build_kernel_dir_shadow_branch,
+  ),
   'pbr/shared/legacy-contact-world-pos': W_pbr_shared_legacy_contact_world_pos,
   'pbr/shared/light-function-fallback': W_pbr_shared_light_function_fallback,
   'pbr/shared/light-walk-open': W_pbr_shared_light_walk_open,
   'pbr/shared/lighting': W_pbr_shared_lighting,
+  'pbr/shared/lighting-channels-match': W_pbr_shared_lighting_channels_match,
   'pbr/shared/lighting-compare-sampler': W_pbr_shared_lighting_compare_sampler,
   'pbr/shared/mat-struct': W_pbr_shared_mat_struct,
   'pbr/shared/material-clip-helper': W_pbr_shared_material_clip_helper,
   'pbr/shared/mirror-origin-block': W_pbr_shared_mirror_origin_block,
   'pbr/shared/perturb-normal-arb': W_pbr_shared_perturb_normal_arb,
   'pbr/shared/physical-setup-clearcoat': W_pbr_shared_physical_setup_clearcoat,
-  'pbr/shared/physical-setup-transmission': W_pbr_shared_physical_setup_transmission,
+  'pbr/shared/physical-setup-standard': W_pbr_shared_physical_setup_standard,
   'pbr/shared/point-shadow-binding': W_pbr_shared_point_shadow_binding,
   'pbr/shared/precomp-physical': W_pbr_shared_precomp_physical,
   'pbr/shared/primary-check': W_pbr_shared_primary_check,
@@ -872,6 +943,9 @@ export const PIPELINE_WGSL_ASSETS = {
   'pbr/shared/vs-shadow-fs-shadow': W_pbr_shared_vs_shadow_fs_shadow,
   'pbr/shared/vs-shadow-fs-shadow-masked': W_pbr_shared_vs_shadow_fs_shadow_masked,
   'pbr/shared/vs-shadow-shadow-view-uniform': W_pbr_shared_vs_shadow_shadow_view_uniform,
+  'pbr/shared/direct-radiance': W_pbr_shared_direct_radiance,
+  'pbr/shared/forward-directional': W_pbr_shared_forward_directional,
+  'pbr/shared/forward-local': W_pbr_shared_forward_local,
   'pbr/shared/world-pos': W_pbr_shared_world_pos,
   'post/bloom/prefilter': W_post_bloom_prefilter,
   'post/lens/chromatic-aberration': W_post_lens_chromatic_aberration,
@@ -924,6 +998,7 @@ export const PIPELINE_WGSL_ASSETS = {
     W_reflections_hzb_ssr_with_compact_build_ssr_trace_compact_compute,
   'reflections/hzb-ssr/with-compact-ssr-trace-compact':
     W_reflections_hzb_ssr_with_compact_ssr_trace_compact,
+  'reflections/planar/depth-prefilter': W_reflections_planar_depth_prefilter,
   'reflections/planar/mip-downsample': W_reflections_planar_mip_downsample,
   'reflections/ssgi/depth-dims': W_reflections_ssgi_depth_dims,
   'reflections/ssgi/fullscreen-vs': W_reflections_ssgi_fullscreen_vs,

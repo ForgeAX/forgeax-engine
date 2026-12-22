@@ -88,7 +88,7 @@ fn fs_tone_glare(in: FullscreenOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_premultiplied(in : FullscreenOutput) -> @location(0) vec4<f32> {
   let source = sampleOutputSource(in.position.xy);
-  let alpha = clamp(source.a, 0.0, 1.0);
+  let alpha = saturate(source.a);
   if (alpha == 0.0) {
     return vec4<f32>(0.0);
   }
@@ -139,7 +139,7 @@ fn srgbToLinearEotf(color : vec3<f32>) -> vec3<f32> {
 // The result returns to linear as at PostProcessCombineLUTs.usf:224.
 fn sampleOutputLut(linearColor : vec3<f32>) -> vec3<f32> {
   let size = f32(textureDimensions(outputLut).x);
-  let encoded = linearToSrgbOetf(clamp(linearColor, vec3<f32>(0.0), vec3<f32>(1.0)));
+  let encoded = linearToSrgbOetf(saturate(linearColor));
   let uvw = encoded * ((size - 1.0) / size) + vec3<f32>(0.5 / size);
   return srgbToLinearEotf(textureSampleLevel(outputLut, outputLutSampler, uvw, 0.0).rgb);
 }

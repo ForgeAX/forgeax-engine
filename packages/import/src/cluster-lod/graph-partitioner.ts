@@ -3,6 +3,9 @@
 // triangles, <= 256 vertices, shared-edge weight 260 + spatial locality 1) and
 // Section 01 cluster grouping ([8, 32] clusters, sharedEdgeCount * (siblings ? 12 : 16) + 4).
 
+import { linkScanIslands } from './scan-locality.js';
+import type { AnalyzedTopologyDomain } from './topology-domain.js';
+
 export const TRIANGLE_SHARED_EDGE_WEIGHT = 260;
 export const SPATIAL_LOCALITY_WEAK_WEIGHT = 1;
 
@@ -77,12 +80,26 @@ function addUndirectedWeight(adj: Map<number, number>[], u: number, v: number, w
   mapV.set(u, (mapV.get(u) ?? 0) + w);
 }
 
-function buildAdjacencyWithSpatialLinks(graph: WeightedGraphInput): AdjEntry[][] {
+type ScanOrder = () => { order: readonly number[]; centers: Float64Array };
+
+function buildAdjacencyWithSpatialLinks(
+  graph: WeightedGraphInput,
+  scanOrder?: ScanOrder,
+): AdjEntry[][] {
   const n = graph.nodeCount;
   const maps: Map<number, number>[] = Array.from({ length: n }, () => new Map<number, number>());
   for (const e of graph.edges) {
     addUndirectedWeight(maps, e.u, e.v, e.weight);
   }
+  if (scanOrder) linkScanIslands(maps, scanOrder, SPATIAL_LOCALITY_WEAK_WEIGHT);
+  else linkSpatialNeighbors(graph, maps);
+  return maps.map((m) =>
+    [...m.entries()].sort((a, b) => a[0] - b[0]).map(([to, weight]) => ({ to, weight })),
+  );
+}
+
+function linkSpatialNeighbors(graph: WeightedGraphInput, maps: Map<number, number>[]): void {
+  const n = graph.nodeCount;
   const allIds = Array.from({ length: n }, (_, i) => i);
   const morton = computeMortonOrder(graph.centroids, allIds);
   for (let i = 0; i + 1 < morton.length; i++) {
@@ -101,9 +118,6 @@ function buildAdjacencyWithSpatialLinks(graph: WeightedGraphInput): AdjEntry[][]
       );
     }
   }
-  return maps.map((m) =>
-    [...m.entries()].sort((a, b) => a[0] - b[0]).map(([to, weight]) => ({ to, weight })),
-  );
 }
 
 function buildSubgraph(globalAdj: readonly AdjEntry[][], subset: readonly number[]): AdjEntry[][] {
@@ -376,11 +390,21 @@ export function partitionWeightedGraph(
   minPartSize: number,
   maxPartSize: number,
 ): number[][] {
+  return partitionGraph(graph, minPartSize, maxPartSize);
+}
+
+function partitionGraph(
+  graph: WeightedGraphInput,
+  minPartSize: number,
+  maxPartSize: number,
+  scanOrder?: ScanOrder,
+): number[][] {
   if (graph.nodeCount === 0) return [];
   if (graph.nodeCount <= maxPartSize) {
     return [Array.from({ length: graph.nodeCount }, (_, i) => i)];
   }
-  const globalAdj = buildAdjacencyWithSpatialLinks(graph);
+  const globalAdj = buildAdjacencyWithSpatialLinks(graph, scanOrder);
+  const splitCount = scanOrder ? scanSplitLeftCount : computeSplitLeftCount;
   const out: number[][] = [];
   const stack: number[][] = [Array.from({ length: graph.nodeCount }, (_, i) => i)];
 
@@ -390,7 +414,7 @@ export function partitionWeightedGraph(
       out.push(subset);
       continue;
     }
-    const leftCount = computeSplitLeftCount(subset.length, minPartSize, maxPartSize);
+    const leftCount = splitCount(subset.length, minPartSize, maxPartSize);
     const [left, right] = bisectSubset(globalAdj, graph.centroids, subset, leftCount);
     stack.push(right, left);
   }
@@ -505,6 +529,65 @@ export function groupActiveClusters(
     return [Array.from({ length: active.length }, (_, i) => i)];
   }
 
+  return partitionWeightedGraph(
+    buildClusterGraph(active, posOfVertex),
+    minGroupClusters,
+    maxGroupClusters,
+  );
+}
+
+// Allocate whole parts to either side, with the odd part going right.
+function scanSplitLeftCount(size: number, min: number, max: number): number {
+  const parts = Math.max(2, Math.round(size / Math.floor((min + max) / 2)));
+  return Math.round((size * Math.floor(parts / 2)) / parts);
+}
+
+function scanSpatialOrder(
+  active: readonly ActiveClusterGroupingItem[],
+  domain: AnalyzedTopologyDomain,
+) {
+  const { boundsMin, boundsMax, pool } = domain;
+  const span = Math.max(...boundsMax.map((v, i) => v - (boundsMin[i] as number)));
+  const centers = new Float64Array(active.length * 3);
+  const keyed = active.map(({ indices }, id) => {
+    let code = 0;
+    for (let axis = 0; axis < 3; axis++) {
+      let low = Infinity,
+        high = -Infinity;
+      for (const vertex of indices) {
+        const v = pool.positions[3 * vertex + axis] as number;
+        low = Math.min(low, v);
+        high = Math.max(high, v);
+      }
+      const center = Math.fround((low + high) * 0.5);
+      centers[3 * id + axis] = center;
+      const cell = (center - (boundsMin[axis] as number)) / span;
+      code |= expandBits10(Math.trunc(cell * 1023)) << axis;
+    }
+    return { id, code };
+  });
+  return { centers, order: keyed.sort((a, b) => a.code - b.code).map((p) => p.id) };
+}
+
+export function groupScanClusters(
+  active: readonly ActiveClusterGroupingItem[],
+  domain: AnalyzedTopologyDomain,
+  minGroupClusters: number,
+  maxGroupClusters: number,
+): number[][] {
+  if (active.length <= maxGroupClusters) return [active.map((_, i) => i)];
+  return partitionGraph(
+    buildClusterGraph(active, domain.pool.posOfVertex),
+    minGroupClusters,
+    maxGroupClusters,
+    () => scanSpatialOrder(active, domain),
+  );
+}
+
+function buildClusterGraph(
+  active: readonly ActiveClusterGroupingItem[],
+  posOfVertex: readonly number[],
+): WeightedGraphInput {
   const centroids = new Float64Array(active.length * 3);
   const halfEdgeOwner = new Map<string, number>();
   const sharedCounts = new Map<string, number>();
@@ -525,6 +608,9 @@ export function groupActiveClusters(
         const u = ps[e] as number;
         const v = ps[(e + 1) % 3] as number;
         const other = halfEdgeOwner.get(`${v}:${u}`);
+        // A validated manifold has at most one reverse. Retire even the
+        // intra-cluster pairs immediately instead of retaining the full scan.
+        if (other !== undefined) halfEdgeOwner.delete(`${v}:${u}`);
         if (other !== undefined && other !== ci) {
           const lo = Math.min(other, ci);
           const hi = Math.max(other, ci);
@@ -549,9 +635,5 @@ export function groupActiveClusters(
     edges.push({ u: aIdx, v: bIdx, weight });
   }
 
-  return partitionWeightedGraph(
-    { nodeCount: active.length, centroids, edges },
-    minGroupClusters,
-    maxGroupClusters,
-  );
+  return { nodeCount: active.length, centroids, edges };
 }

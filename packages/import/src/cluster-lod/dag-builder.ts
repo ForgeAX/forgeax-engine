@@ -9,6 +9,7 @@ import {
   type ClusterLodClusterRecord,
   type ClusterLodGroupRecord,
   type ClusterLodLevelRecord,
+  type ClusterLodMaterialRange,
   clusterLodBeyondRootSentinel,
   decodeClusterLodBin,
   encodeClusterLodBin,
@@ -20,13 +21,15 @@ import { computeVertexBoundingSphere, encloseBoundingSpheres } from './bounding-
 import {
   type ActiveClusterGroupingItem,
   groupActiveClusters,
+  groupScanClusters,
   partitionTrianglesIntoClusters,
 } from './graph-partitioner.js';
 import { simplifyGroupMesh } from './qem-simplifier.js';
 import {
   type AnalyzedTopologyDomain,
-  analyzeTopologyDomain,
+  analyzeDomain,
   type HierarchyVertexPool,
+  type ScanBoundary,
 } from './topology-domain.js';
 import {
   type BoundingSphere,
@@ -43,6 +46,8 @@ interface WorkingCluster {
   readonly producer: number;
   consumer: number;
   readonly indices: Uint32Array;
+  readonly triMaterials: Uint16Array;
+  readonly materialRanges: readonly ClusterLodMaterialRange[];
   readonly visibilitySphere: BoundingSphere;
   readonly lodSphere: BoundingSphere;
   readonly lodError: number;
@@ -50,6 +55,7 @@ interface WorkingCluster {
 
 interface ReducedGroupOutcome {
   readonly parentIndicesList: readonly Uint32Array[];
+  readonly parentMaterialsList: readonly Uint16Array[];
   readonly groupSphere: BoundingSphere;
   readonly groupError: number;
   readonly extraProtectedTriangles: number;
@@ -83,6 +89,7 @@ function normalizeBuilderOptions(
     lockOpenBoundary: options.lockOpenBoundary !== false,
     lockHardEdges: options.lockHardEdges === true,
     attributeWeight: options.attributeWeight ?? 0.05,
+    allowMultiMaterial: options.allowMultiMaterial !== false,
   };
 
   if (!isValidBuilderConfigRange(cfg)) {
@@ -97,9 +104,13 @@ function normalizeBuilderOptions(
   return ok(cfg);
 }
 
-function computeBuilderConfigDigest(cfg: NormalizedClusterLodBuilderConfig): string {
+function computeBuilderConfigDigest(
+  cfg: NormalizedClusterLodBuilderConfig,
+  scan: number | undefined,
+): string {
   const canonical = JSON.stringify({
     v: 1,
+    scan,
     maxT: cfg.maxClusterTriangles,
     minT: cfg.minClusterTriangles,
     maxV: cfg.maxClusterVertices,
@@ -126,21 +137,83 @@ function collectOpenSilhouetteEdges(domain: AnalyzedTopologyDomain): Set<string>
   return set;
 }
 
+function orderClusterTrianglesAndBuildMaterialRanges(
+  rawIndices: Uint32Array,
+  rawMaterials: Uint16Array,
+  sectionCount: number,
+): {
+  readonly indices: Uint32Array;
+  readonly triMaterials: Uint16Array;
+  readonly materialRanges: readonly ClusterLodMaterialRange[];
+} {
+  const triCount = rawIndices.length / 3;
+  if (sectionCount <= 1) {
+    return {
+      indices: rawIndices,
+      triMaterials: rawMaterials,
+      materialRanges: [{ materialIndex: 0, firstTriangle: 0, triangleCount: triCount }],
+    };
+  }
+  const order = Array.from({ length: triCount }, (_, t) => t);
+  order.sort((a, b) => (rawMaterials[a] ?? 0) - (rawMaterials[b] ?? 0) || a - b);
+  const indices = new Uint32Array(rawIndices.length);
+  const triMaterials = new Uint16Array(triCount);
+  const materialRanges: ClusterLodMaterialRange[] = [];
+  let runMat = -1;
+  let runFirst = 0;
+  let runLen = 0;
+  for (let i = 0; i < triCount; i++) {
+    const srcT = order[i] as number;
+    const mat = rawMaterials[srcT] ?? 0;
+    indices[i * 3] = rawIndices[srcT * 3] as number;
+    indices[i * 3 + 1] = rawIndices[srcT * 3 + 1] as number;
+    indices[i * 3 + 2] = rawIndices[srcT * 3 + 2] as number;
+    triMaterials[i] = mat;
+    if (mat === runMat) {
+      runLen += 1;
+    } else {
+      if (runLen > 0) {
+        materialRanges.push({
+          materialIndex: runMat,
+          firstTriangle: runFirst,
+          triangleCount: runLen,
+        });
+      }
+      runMat = mat;
+      runFirst = i;
+      runLen = 1;
+    }
+  }
+  if (runLen > 0) {
+    materialRanges.push({ materialIndex: runMat, firstTriangle: runFirst, triangleCount: runLen });
+  }
+  return { indices, triMaterials, materialRanges };
+}
+
 function createWorkingCluster(
   clusterId: number,
   producer: number,
-  indices: Uint32Array,
+  rawIndices: Uint32Array,
+  rawMaterials: Uint16Array,
+  sectionCount: number,
   pool: HierarchyVertexPool,
   lodSphereOverride?: BoundingSphere,
   lodError = 0,
 ): WorkingCluster {
-  const positions = Float32Array.from(pool.positions);
-  const visSphere = computeVertexBoundingSphere(positions, indices);
+  const ordered = orderClusterTrianglesAndBuildMaterialRanges(
+    rawIndices,
+    rawMaterials,
+    sectionCount,
+  );
+  const positions = pool.positions;
+  const visSphere = computeVertexBoundingSphere(positions, ordered.indices);
   return {
     clusterId,
     producer,
     consumer: 0,
-    indices,
+    indices: ordered.indices,
+    triMaterials: ordered.triMaterials,
+    materialRanges: ordered.materialRanges,
     visibilitySphere: visSphere,
     lodSphere: lodSphereOverride ?? visSphere,
     lodError,
@@ -161,42 +234,62 @@ function buildFinestClusters(
   );
 
   const clusters: WorkingCluster[] = [];
+  const sectionCount = domain.materialSlots.length;
   for (const triList of parts) {
     const slice = new Uint32Array(triList.length * 3);
+    const mats = new Uint16Array(triList.length);
     for (let i = 0; i < triList.length; i++) {
       const t = triList[i] as number;
       slice[i * 3] = domain.sourceIndices[t * 3] as number;
       slice[i * 3 + 1] = domain.sourceIndices[t * 3 + 1] as number;
       slice[i * 3 + 2] = domain.sourceIndices[t * 3 + 2] as number;
+      mats[i] = domain.sourceTriMaterials[t] ?? 0;
     }
     clusters.push(
-      createWorkingCluster(clusters.length, CLUSTER_LOD_FINEST_SENTINEL, slice, domain.pool),
+      createWorkingCluster(
+        clusters.length,
+        CLUSTER_LOD_FINEST_SENTINEL,
+        slice,
+        mats,
+        sectionCount,
+        domain.pool,
+      ),
     );
   }
   return clusters;
 }
 
-function concatenateClusterIndices(children: readonly WorkingCluster[]): Uint32Array {
+function concatenateClusterGeometry(children: readonly WorkingCluster[]): {
+  readonly mergedIndices: Uint32Array;
+  readonly mergedMaterials: Uint16Array;
+} {
   let total = 0;
   for (const c of children) total += c.indices.length;
-  const merged = new Uint32Array(total);
+  const mergedIndices = new Uint32Array(total);
+  const mergedMaterials = new Uint16Array(total / 3);
   let cursor = 0;
+  let triCursor = 0;
   for (const c of children) {
-    merged.set(c.indices, cursor);
+    mergedIndices.set(c.indices, cursor);
+    mergedMaterials.set(c.triMaterials, triCursor);
     cursor += c.indices.length;
+    triCursor += c.triMaterials.length;
   }
-  return merged;
+  return { mergedIndices, mergedMaterials };
 }
 
-function splitSimplifiedIndices(
+function splitSimplifiedGeometry(
   simplifiedIndices: Uint32Array,
+  simplifiedMaterials: Uint16Array,
   pool: HierarchyVertexPool,
   cfg: NormalizedClusterLodBuilderConfig,
-): Uint32Array[] {
+): { readonly indicesList: Uint32Array[]; readonly materialsList: Uint16Array[] } {
   const triCount = simplifiedIndices.length / 3;
   if (triCount <= cfg.maxClusterTriangles) {
     const distinct = new Set<number>(simplifiedIndices);
-    if (distinct.size <= cfg.maxClusterVertices) return [simplifiedIndices];
+    if (distinct.size <= cfg.maxClusterVertices) {
+      return { indicesList: [simplifiedIndices], materialsList: [simplifiedMaterials] };
+    }
   }
   const parts = partitionTrianglesIntoClusters(
     simplifiedIndices,
@@ -206,16 +299,22 @@ function splitSimplifiedIndices(
     cfg.maxClusterTriangles,
     cfg.maxClusterVertices,
   );
-  return parts.map((triList) => {
-    const out = new Uint32Array(triList.length * 3);
+  const indicesList: Uint32Array[] = [];
+  const materialsList: Uint16Array[] = [];
+  for (const triList of parts) {
+    const outIdx = new Uint32Array(triList.length * 3);
+    const outMat = new Uint16Array(triList.length);
     for (let i = 0; i < triList.length; i++) {
       const t = triList[i] as number;
-      out[i * 3] = simplifiedIndices[t * 3] as number;
-      out[i * 3 + 1] = simplifiedIndices[t * 3 + 1] as number;
-      out[i * 3 + 2] = simplifiedIndices[t * 3 + 2] as number;
+      outIdx[i * 3] = simplifiedIndices[t * 3] as number;
+      outIdx[i * 3 + 1] = simplifiedIndices[t * 3 + 1] as number;
+      outIdx[i * 3 + 2] = simplifiedIndices[t * 3 + 2] as number;
+      outMat[i] = simplifiedMaterials[t] ?? 0;
     }
-    return out;
-  });
+    indicesList.push(outIdx);
+    materialsList.push(outMat);
+  }
+  return { indicesList, materialsList };
 }
 
 function reduceClusterGroup(
@@ -225,7 +324,7 @@ function reduceClusterGroup(
   cfg: NormalizedClusterLodBuilderConfig,
 ): ReducedGroupOutcome | undefined {
   const limit = cfg.maxClusterTriangles;
-  const merged = concatenateClusterIndices(children);
+  const { mergedIndices: merged, mergedMaterials } = concatenateClusterGeometry(children);
   const childTriangles = merged.length / 3;
   const maxParents = Math.max(1, Math.ceil(childTriangles / (2 * limit)));
   const step = Math.max(1, Math.min(2, Math.floor(limit / 8)));
@@ -243,6 +342,7 @@ function reduceClusterGroup(
     const simplified = simplifyGroupMesh({
       pool: domain.pool,
       mergedIndices: merged,
+      mergedMaterials,
       targetTriangles,
       openSilhouetteGlobalEdges: openSilhouetteEdges,
       lockOpenBoundary: cfg.lockOpenBoundary,
@@ -256,7 +356,12 @@ function reduceClusterGroup(
       continue;
     }
 
-    const parentSlices = splitSimplifiedIndices(simplified.indices, domain.pool, cfg);
+    const { indicesList: parentSlices, materialsList: parentMatSlices } = splitSimplifiedGeometry(
+      simplified.indices,
+      simplified.triMaterials,
+      domain.pool,
+      cfg,
+    );
     if (parentSlices.length > maxParents) {
       domain.pool.restore(cp);
       continue;
@@ -265,8 +370,10 @@ function reduceClusterGroup(
     const positionsSnapshot = Float32Array.from(domain.pool.positions);
     const verified = verifyDecodedGroupReplacement({
       childIndices: merged,
+      childMaterials: mergedMaterials,
       childClusterCount: children.length,
       parentClusters: parentSlices,
+      parentClusterMaterials: parentMatSlices,
       positions: positionsSnapshot,
       ...(cfg.lockOpenBoundary
         ? {}
@@ -286,6 +393,7 @@ function reduceClusterGroup(
 
     return {
       parentIndicesList: parentSlices,
+      parentMaterialsList: parentMatSlices,
       groupSphere,
       groupError,
       extraProtectedTriangles: simplified.extraProtectedTriangles,
@@ -293,6 +401,31 @@ function reduceClusterGroup(
   }
 
   return undefined;
+}
+
+export interface ScanPartition {
+  readonly leaves: readonly Uint32Array[];
+  readonly reducibleCount: number;
+  reduce(
+    merged: Uint32Array,
+    childCount: number,
+  ): { slices: Uint32Array[]; error: number; protectedCount: number } | undefined;
+}
+
+function reduceScanGroup(
+  children: readonly WorkingCluster[],
+  scan: ScanPartition,
+): ReducedGroupOutcome | undefined {
+  const { mergedIndices } = concatenateClusterGeometry(children);
+  const result = scan.reduce(mergedIndices, children.length);
+  if (!result) return undefined;
+  return {
+    parentIndicesList: result.slices,
+    parentMaterialsList: result.slices.map((x) => new Uint16Array(x.length / 3)),
+    groupSphere: encloseBoundingSpheres(children.map((c) => c.lodSphere)),
+    groupError: Math.max(result.error, ...children.map((c) => c.lodError)),
+    extraProtectedTriangles: result.protectedCount,
+  };
 }
 
 interface HierarchyAccumulator {
@@ -309,6 +442,7 @@ function runReductionLevels(
   domain: AnalyzedTopologyDomain,
   openSilhouetteEdges: ReadonlySet<string>,
   cfg: NormalizedClusterLodBuilderConfig,
+  scan?: ScanPartition,
 ): Result<HierarchyAccumulator, ClusterLodBuildRefusal> {
   const acc: HierarchyAccumulator = {
     allClusters: [...initialActive],
@@ -319,7 +453,8 @@ function runReductionLevels(
     extraProtectedTriangles: 0,
   };
 
-  let active = initialActive;
+  // Fixed leaves participate in every cut, outside the manifold reducer.
+  let active = scan ? initialActive.slice(0, scan.reducibleCount) : initialActive;
   let levelIndex = 0;
   const maxLevels = 32;
 
@@ -341,12 +476,14 @@ function runReductionLevels(
       center: [c.visibilitySphere[0], c.visibilitySphere[1], c.visibilitySphere[2]],
     }));
 
-    const batches = groupActiveClusters(
-      groupingItems,
-      domain.pool.posOfVertex,
-      cfg.minGroupClusters,
-      cfg.maxGroupClusters,
-    );
+    const batches = scan
+      ? groupScanClusters(groupingItems, domain, cfg.minGroupClusters, cfg.maxGroupClusters)
+      : groupActiveClusters(
+          groupingItems,
+          domain.pool.posOfVertex,
+          cfg.minGroupClusters,
+          cfg.maxGroupClusters,
+        );
     if (batches.length === 0) break;
 
     const firstGroup = acc.groups.length;
@@ -364,10 +501,11 @@ function runReductionLevels(
         continue;
       }
       const children = batch.map((idx) => active[idx] as WorkingCluster);
-      const outcome = reduceClusterGroup(children, domain, openSilhouetteEdges, cfg);
+      const outcome = scan
+        ? reduceScanGroup(children, scan)
+        : reduceClusterGroup(children, domain, openSilhouetteEdges, cfg);
       if (outcome === undefined) {
-        // Boundary-saturated cluster batch: no interior edges remain unlocked, so these
-        // clusters graduate cleanly as coarsest root clusters (Section 02: reduce or stop).
+        // A failed scan batch may have different neighbours after other groups reduce.
         for (const ch of children) graduatedRoots.push(ch);
         continue;
       }
@@ -389,11 +527,15 @@ function runReductionLevels(
         flags: packClusterLodGroupFlags(levelIndex, 0),
       });
 
-      for (const pSlice of outcome.parentIndicesList) {
+      for (let pi = 0; pi < outcome.parentIndicesList.length; pi++) {
+        const pSlice = outcome.parentIndicesList[pi] as Uint32Array;
+        const pMats = outcome.parentMaterialsList[pi] as Uint16Array;
         const parentCluster = createWorkingCluster(
           acc.allClusters.length,
           groupSlot,
           pSlice,
+          pMats,
+          domain.materialSlots.length,
           domain.pool,
           outcome.groupSphere,
           outcome.groupError,
@@ -433,7 +575,9 @@ function runReductionLevels(
       maxGroupError: levelMaxError,
     });
 
-    active = nextActive;
+    // Carry intact scan children into the smaller frontier. Only successful
+    // replacements advance the level or publish errors.
+    active = scan ? nextActive.concat(graduatedRoots) : nextActive;
     levelIndex += 1;
   }
 
@@ -460,17 +604,47 @@ export function buildClusterLod(
   mesh: MeshAsset,
   options: ClusterLodBuilderOptions = {},
 ): Result<ClusterLodBuildProduct, ClusterLodBuildRefusal> {
+  return buildHierarchy(mesh, options);
+}
+
+export function buildHierarchy(
+  mesh: MeshAsset,
+  options: ClusterLodBuilderOptions,
+  partition?: (
+    domain: AnalyzedTopologyDomain,
+    locks: Uint8Array,
+    cfg: NormalizedClusterLodBuilderConfig,
+  ) => ScanPartition,
+  boundary: ScanBoundary = 'closed',
+): Result<ClusterLodBuildProduct, ClusterLodBuildRefusal> {
   const cfgRes = normalizeBuilderOptions(options);
   if (!cfgRes.ok) return cfgRes;
   const cfg = cfgRes.value;
 
-  const domainRes = analyzeTopologyDomain(mesh, cfg.sourceKey);
+  const domainRes = analyzeDomain(
+    mesh,
+    cfg.sourceKey,
+    cfg.allowMultiMaterial,
+    partition ? boundary : undefined,
+  );
   if (!domainRes.ok) return domainRes;
   const domain = domainRes.value;
 
   const openSilhouetteEdges = collectOpenSilhouetteEdges(domain);
-  const finestClusters = buildFinestClusters(domain, cfg);
-  const redRes = runReductionLevels(finestClusters, domain, openSilhouetteEdges, cfg);
+  const scan = partition && domain.scanLocks ? partition(domain, domain.scanLocks, cfg) : undefined;
+  const finestClusters = scan
+    ? scan.leaves.map((indices, i) =>
+        createWorkingCluster(
+          i,
+          CLUSTER_LOD_FINEST_SENTINEL,
+          indices,
+          new Uint16Array(indices.length / 3),
+          1,
+          domain.pool,
+        ),
+      )
+    : buildFinestClusters(domain, cfg);
+  const redRes = runReductionLevels(finestClusters, domain, openSilhouetteEdges, cfg, scan);
   if (!redRes.ok) return redRes;
   const acc = redRes.value;
 
@@ -496,7 +670,10 @@ export function buildClusterLod(
   }
 
   const snap = domain.pool.snapshot();
-  const builderConfigDigest = computeBuilderConfigDigest(cfg);
+  const builderConfigDigest = computeBuilderConfigDigest(
+    cfg,
+    domain.isolated ? 17 : domain.junctions ? 16 : scan ? 15 : undefined,
+  );
   const encodedRes = encodeClusterLodBin({
     flags: buildHeaderFlags(cfg),
     attributeMask: snap.attributeMask,
@@ -514,6 +691,9 @@ export function buildClusterLod(
     vertexBytes: snap.vertexBytes,
     indices: packedIndices,
     fallbackIndices: domain.sourceIndices,
+    materialSlots: domain.materialSlots,
+    fallbackSubmeshes: domain.fallbackSubmeshes,
+    clusterMaterialRanges: acc.allClusters.map((c) => c.materialRanges),
   });
 
   if (!encodedRes.ok) {
@@ -556,6 +736,8 @@ export function buildClusterLod(
       extraProtectedTriangles: acc.extraProtectedTriangles,
       openBoundaryEdgeCount: domain.openBoundaryEdgeCount,
       hardAttributeEdgeCount: domain.hardAttributeEdgeCount,
+      materialSlotCount: domain.materialSlots.length,
+      crossMaterialEdgeCount: domain.crossMaterialEdgeCount,
       levels: acc.levelStats,
     },
   });

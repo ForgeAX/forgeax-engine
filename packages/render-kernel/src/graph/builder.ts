@@ -77,6 +77,7 @@ export function createPipelineTargets(init: {
   readonly ldrColor?: KernelGraphTextureHandle;
   readonly sceneScale?: number;
   readonly sceneExtent?: { readonly width: number; readonly height: number };
+  readonly surfaceExtent?: { readonly width: number; readonly height: number } | undefined;
   readonly hasTransparent?: boolean | undefined;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
 }): MutableKernelPipelineTargets {
@@ -96,6 +97,7 @@ export function createPipelineTargets(init: {
     ...(init.ldrColor === undefined ? {} : { ldrColor: init.ldrColor }),
     ...(init.sceneScale === undefined ? {} : { sceneScale: init.sceneScale }),
     ...(init.sceneExtent === undefined ? {} : { sceneExtent: init.sceneExtent }),
+    ...(init.surfaceExtent === undefined ? {} : { surfaceExtent: init.surfaceExtent }),
     ...(init.hasTransparent === true ? { hasTransparent: true } : {}),
     currentColor: init.sceneColor,
     outputTarget: init.outputTarget,
@@ -1426,6 +1428,9 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
                 last: batch.last,
                 name: batch.name,
                 names: batch.names,
+                ...(batch.tailWhen === undefined
+                  ? {}
+                  : { nameWithoutTail: batch.names.slice(0, -1).join(' + ') }),
                 colorAttachments: batchColorInfos,
                 ...(batchDepthInfo === undefined ? {} : { depthAttachment: batchDepthInfo }),
               }),

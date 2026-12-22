@@ -568,6 +568,29 @@ describe.skipIf(SKIP_DAWN)(
         expect(trace.center.finalBlend.finalOutputColor.workIndex).not.toBeNull();
         expect(trace.center.finalBlend.finalOutputColor.resourceId).not.toBeNull();
 
+        // Stage 23.6 Block C: Verify full stage231..stage235 structured fields & per-stage audit (deviation, resources, workIndex, downstreamConsumers)
+        expect(trace.center.stage231).toBeDefined();
+        expect(trace.center.stage231?.rawFeatureFlagsMask).toBeGreaterThanOrEqual(0);
+        expect(trace.center.stage232).toBeDefined();
+        expect(trace.center.stage233).toBeDefined();
+        expect(trace.center.stage234).toBeDefined();
+        expect(trace.center.stage234?.sampleQuotaN).toBeGreaterThan(0);
+        expect(trace.center.stage235).toBeDefined();
+        const audit = mustDef(trace.center.stageAudit);
+        expect(audit.map((a) => a.stage)).toEqual([
+          'stage231',
+          'stage232',
+          'stage233',
+          'stage234',
+          'stage235',
+          'final-blend',
+        ]);
+        expect(audit.some((a) => a.isFirstDeviation)).toBe(true);
+        expect(
+          audit.some((a) => a.workIndex !== null && a.resources.some((r) => r.resourceId !== null)),
+        ).toBe(true);
+        expect(audit.some((a) => a.downstreamConsumers.length > 0)).toBe(true);
+
         // Also trace a moving upper-bar pixel on frame 7 (derived from replayed tape without diagnostic atlas)
         const movingBarTraceRes = await runCliTsrCommand(rootDir, {
           run: manifestPath,
@@ -612,6 +635,7 @@ describe.skipIf(SKIP_DAWN)(
           wCurr,
           5,
         );
+        expect(visJson.inspectedPixel.stageAudit?.length).toBe(6);
         const visHtml = await readFile(trace.visualization.htmlPath, 'utf8');
         expect(visHtml).toContain(`Submitted Frame: <code>${trace.submittedFrame}</code>`);
         expect(visHtml).toContain(trace.viewLink.replaceAll('&', '&amp;'));
@@ -715,6 +739,15 @@ describe.skipIf(SKIP_DAWN)(
           provenance: 'missing',
           value: null,
         });
+        // Stage 23.6 Block C stripped-history audit: stops honestly at stage234/final-blend with missing + reason, zero fabrication
+        const strippedAudit = mustDef(trace.center.stageAudit);
+        const s234Step = mustDef(strippedAudit.find((a) => a.stage === 'stage234'));
+        const finalStep = mustDef(strippedAudit.find((a) => a.stage === 'final-blend'));
+        expect(s234Step.provenance).toBe('missing');
+        expect(s234Step.missingReason).toBe('unseeded-or-stripped-history-bootstrap');
+        expect(s234Step.isFirstDeviation).toBe(true);
+        expect(finalStep.provenance).toBe('missing');
+        expect(finalStep.missingReason).toBe('unseeded-or-stripped-history-bootstrap');
         // Live degraded output error is still preserved and reported
         expect(trace.center.finalBlend.finalOutputColor.provenance).toBe('measured');
         expect(trace.center.finalBlend.outputErrorL1).toBeGreaterThan(0.1);

@@ -1,10 +1,7 @@
 // Modular bridge between KernelStandardSceneRenderer / StandardRendererPasses and VirtualShadowMapController.
 // Keeps `standard-renderer.ts` and `standard-renderer-passes.ts` well below the 4,096-line limit.
 
-import type {
-  ClusterLodController,
-  ClusterLodPreparedViewPlan,
-} from '../cluster-lod/cluster-lod-controller.js';
+import type { ClusterLodController } from '../cluster-lod/cluster-lod-controller.js';
 import {
   buildMaterialsByIdMap,
   resolveClusterLodConfig,
@@ -14,7 +11,17 @@ import type {
   DirectRowIndirectObjectInfo,
 } from '../direct-row-indirect.js';
 import type { KernelAssetApi, RenderKernelExecutionTarget } from '../kernel-interfaces.js';
-import type { MaterialId, MeshId, SamplerId, TextureId } from '../kernel-primitives.js';
+import {
+  type KernelError,
+  kernelErr,
+  type MaterialId,
+  type MeshId,
+  ok,
+  type Result,
+  type SamplerId,
+  type TextureId,
+} from '../kernel-primitives.js';
+import { resolveRenderScaledExtent } from '../math.js';
 import type { KernelSceneObjects } from '../scene-objects.js';
 import type { KernelSceneSource } from '../scene-source.js';
 import type { ChangedShadowBoundsTracker } from '../shadow-cache.js';
@@ -25,11 +32,14 @@ import type {
   KernelStandardFrameInput,
   KernelStandardMaterialInput,
 } from '../types.js';
+import type { VirtualShadowMapAttributionSnapshot } from './vsm-attribution.js';
 import { type PreparedVirtualShadowMapPlan, VirtualShadowMapController } from './vsm-controller.js';
 import {
   isVirtualShadowMapOptionEnabled,
+  type VirtualShadowMapDirtyTarget,
   type VirtualShadowMapFrameDiagnostics,
   type VirtualShadowMapGpuTelemetry,
+  type VirtualShadowMapOwnershipSnapshot,
 } from './vsm-types.js';
 
 function tupleEquals(a: readonly number[] | undefined, b: readonly number[] | undefined): boolean {
@@ -140,6 +150,7 @@ export class RendererVirtualShadowMapState {
 
   private readonly handleSceneObjectsCleared = (objects: KernelSceneObjects): void => {
     if (!this.controller.hasRetainedState()) return;
+    this.controller.notifyCameraCut();
     objects.collectAllShadowCasterWorldBounds(this.emitWorldBounds);
   };
 
@@ -176,36 +187,42 @@ export class RendererVirtualShadowMapState {
     topology: KernelStandardGraphTopology,
     width: number,
     height: number,
-    sh: {
-      readonly shadowLightIdx: number;
-      readonly csmArrayLayers: number;
-      readonly csmTileDim: number;
-      readonly shadowUseStaticLayer: boolean;
-    },
+    shadowLightIdx: number,
     hasContactShadow: boolean,
-  ): PreparedVirtualShadowMapPlan | undefined => {
+  ): Result<PreparedVirtualShadowMapPlan, KernelError> | undefined => {
     const h = this.host;
-    if (h === undefined) return undefined;
-    return this.prepareForTopology({
-      input,
-      topology,
-      width,
-      height,
-      shadowLightIdx: sh.shadowLightIdx,
-      csmArrayLayers: sh.csmArrayLayers,
-      csmTileDim: sh.csmTileDim,
-      shadowUseStaticLayer: sh.shadowUseStaticLayer,
-      hasContactShadow,
-      supportsCompute: h.supportsGpu(),
-      defaultWhiteTexture: h.defaultWhiteTexture,
-      defaultMaterialSampler: h.defaultMaterialSampler,
-      rowToObjectId: h.getRowToObjectId(),
-      resolveObject: h.resolveObject,
-      meshesById: h.meshesById,
-      materials: h.materials,
-      materialMetaById: h.materialMetaById,
-      clusterController: h.clusterController,
-    });
+    const plan =
+      h &&
+      this.prepareForTopology({
+        input,
+        topology,
+        width,
+        height,
+        shadowLightIdx,
+        hasContactShadow,
+        supportsCompute: h.supportsGpu(),
+        defaultWhiteTexture: h.defaultWhiteTexture,
+        defaultMaterialSampler: h.defaultMaterialSampler,
+        rowToObjectId: h.getRowToObjectId(),
+        resolveObject: h.resolveObject,
+        meshesById: h.meshesById,
+        materials: h.materials,
+        materialMetaById: h.materialMetaById,
+        clusterController: h.clusterController,
+      });
+    if (plan?.active) return ok(plan);
+    if (
+      !isVirtualShadowMapOptionEnabled(input.virtualShadowMap) ||
+      topology.compositeOnly ||
+      shadowLightIdx < 0
+    )
+      return undefined;
+    return kernelErr(
+      'kernel-capability-unsupported',
+      'VirtualShadowMap',
+      'a supported directional VSM configuration',
+      this.diagnostics?.fallbackReason ?? 'VSM could not be prepared',
+    );
   };
 
   onMaterialUpdated(
@@ -280,6 +297,18 @@ export class RendererVirtualShadowMapState {
     }
   }
 
+  beginFrameBatch(): void {
+    this.controller.beginFrameBatch();
+  }
+
+  endFrameBatch(): void {
+    this.controller.endFrameBatch();
+  }
+
+  abortFrameBatch(): void {
+    this.controller.abortFrameBatch();
+  }
+
   commitPreparedFrame(): void {
     this.controller.commitPreparedFrame();
   }
@@ -296,12 +325,24 @@ export class RendererVirtualShadowMapState {
     return this.controller.hasRetainedState();
   }
 
-  invalidate(): void {
-    this.controller.invalidate();
+  invalidate(target: VirtualShadowMapDirtyTarget = 'all'): void {
+    this.controller.invalidate(target);
+  }
+
+  notifyCameraCut(): void {
+    this.controller.notifyCameraCut();
   }
 
   readGpuTelemetry(): Promise<VirtualShadowMapGpuTelemetry | undefined> {
     return this.controller.readGpuTelemetry();
+  }
+
+  readGpuOwnership(): Promise<VirtualShadowMapOwnershipSnapshot | undefined> {
+    return this.controller.readGpuOwnership();
+  }
+
+  readGpuAttribution(): Promise<VirtualShadowMapAttributionSnapshot | undefined> {
+    return this.controller.readGpuAttribution();
   }
 
   recover(): void {
@@ -358,9 +399,6 @@ export class RendererVirtualShadowMapState {
     readonly width: number;
     readonly height: number;
     readonly shadowLightIdx: number;
-    readonly csmArrayLayers: number;
-    readonly csmTileDim: number;
-    readonly shadowUseStaticLayer: boolean;
     readonly hasContactShadow: boolean;
     readonly supportsCompute: boolean;
     readonly defaultWhiteTexture: TextureId;
@@ -377,20 +415,25 @@ export class RendererVirtualShadowMapState {
       return undefined;
     }
     if (args.topology.compositeOnly === true) return undefined;
-    const scale =
-      args.topology.renderScale !== undefined && args.topology.renderScale < 0.999
-        ? Math.max(0.5, Math.min(1, Math.round(args.topology.renderScale * 100) / 100))
-        : 1;
-    const viewW = Math.max(1, Math.round(args.width * scale));
-    const viewH = Math.max(1, Math.round(args.height * scale));
-    const csmLayerBytes = args.csmArrayLayers * args.csmTileDim * args.csmTileDim * 4;
-    const csmFallbackBytes = csmLayerBytes * (args.shadowUseStaticLayer ? 2 : 1);
+    const { width: viewW, height: viewH } = resolveRenderScaledExtent(
+      args.width,
+      args.height,
+      args.topology.renderScale,
+      args.topology.fixedSceneScale,
+    );
     buildMaterialsByIdMap(args.materials, this.materialsById);
     return this.controller.prepareFrame({
       options: opt,
       externalShadowCastersRevision: args.input.shadowCastersRevision,
       supportsCompute: args.supportsCompute,
       deferredPath: args.topology.deferredPath === true,
+      forwardDepthReceiver:
+        args.topology.supportsScene4Bgl &&
+        args.topology.prepassMode === 'single-sample' &&
+        !args.topology.directTargetOutput &&
+        !args.topology.hasExternalDepthTarget &&
+        !args.topology.forwardScreenShadow &&
+        !args.hasContactShadow,
       isMsaa: (args.topology.sampleCount ?? 1) > 1,
       hdrFormat: args.topology.hdrFormat,
       viewWidth: viewW,
@@ -399,7 +442,6 @@ export class RendererVirtualShadowMapState {
       lights: args.input.lights,
       shadowLightIdx: args.shadowLightIdx,
       hasContactShadow: args.hasContactShadow,
-      csmFallbackBytes,
       defaultWhiteTexture: args.defaultWhiteTexture,
       defaultMaterialSampler: args.defaultMaterialSampler,
       rowToObjectId: args.rowToObjectId,
@@ -422,24 +464,12 @@ export function resolveVirtualShadowMapTopologyOverlay(
     return baseBuilt;
   }
   const wantDbg = vsmPlan.debugMode !== undefined;
-  const needClusterSelect =
-    vsmPlan.clusterViewPlan?.active === true && baseBuilt.topology.clusterLod !== true;
   return {
     topology: {
       ...baseBuilt.topology,
       virtualShadowMap: true,
       ...(wantDbg ? { virtualShadowMapDebug: true } : {}),
-      ...(needClusterSelect ? { clusterLod: true } : {}),
     },
-    topoKey: `${baseBuilt.topoKey}:vsm1${wantDbg ? ':vsmdbg' : ''}${needClusterSelect ? ':cl1' : ''}`,
+    topoKey: `${baseBuilt.topoKey}:vsm1${wantDbg ? ':vsmdbg' : ''}`,
   };
-}
-
-export function mergeClusterLodPlansWithVsm(
-  basePlans: readonly ClusterLodPreparedViewPlan[],
-  vsmPlan: PreparedVirtualShadowMapPlan | undefined,
-): readonly ClusterLodPreparedViewPlan[] {
-  const clPlan = vsmPlan?.clusterViewPlan;
-  if (clPlan?.active !== true) return basePlans;
-  return [...basePlans, clPlan];
 }

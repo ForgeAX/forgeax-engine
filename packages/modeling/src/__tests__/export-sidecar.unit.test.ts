@@ -11,11 +11,11 @@ import { sel } from '../selectors';
 function tagged() {
   const m = model();
   m.box({ size: [1, 1, 1], label: 'crate' });
-  m.tag(sel.facing('+y'), 'lid');
-  m.tag(sel.facing('-y'), 'floor');
-  m.markSharp(sel.facing('+y').boundary());
-  m.markSeam(sel.facing('+x').boundary());
-  m.markCrease(sel.facing('-y').boundary(), 2);
+  m.attributes(sel.facing('+y'), { tag: 'lid' });
+  m.attributes(sel.facing('-y'), { tag: 'floor' });
+  m.attributes(sel.facing('+y').boundary(), { sharp: true });
+  m.attributes(sel.facing('+x').boundary(), { seam: true });
+  m.attributes(sel.facing('-y').boundary(), { crease: 2 });
   m.uv.project({ mode: 'box', scale: 1 });
   return m;
 }
@@ -105,8 +105,8 @@ describe('export sidecar (BK47)', () => {
 
   it('carries the face flag byte with the part role, and the tables are owned copies', () => {
     const m = tagged();
-    expect(m.markRole(sel.facing('+y'), 'detail').status).toBe('ok');
-    expect(m.markRole(sel.facing('-y'), 'tool').status).toBe('ok');
+    expect(m.attributes(sel.facing('+y'), { role: 'detail' }).status).toBe('ok');
+    expect(m.attributes(sel.facing('-y'), { role: 'tool' }).status).toBe('ok');
     const out = m.toMesh({ normals: { mode: 'smooth' } });
     if (!out.ok) throw out.error;
     const s = out.value.sidecar;
@@ -150,7 +150,7 @@ describe('export sidecar (BK47)', () => {
         ],
         depth: 0.5,
       });
-      m.translate(sel.all(), [at, at, 0]);
+      m.transform(sel.all(), [1, 0, 0, at, 0, 1, 0, at, 0, 0, 1, 0]);
       m.uv.project({ mode: 'box', scale: 1 });
       const out = m.toMesh({ normals: { mode: 'flat' } });
       if (!out.ok) throw out.error;

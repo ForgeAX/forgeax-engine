@@ -8,6 +8,7 @@ import {
   packFiveStreamStatic24B,
   packKernelMeshChannels,
   packKernelMeshVertices,
+  packStandardViewTailUniforms,
   packVisibilityDrawRows,
   packVisibilityMeshSlices,
   packVisibilityShadeUniform,
@@ -554,6 +555,7 @@ interface PreparedGpuParityMaterial {
   readonly plan: ReturnType<typeof resolveMaterialGroup1Plan>;
   readonly matUbo: GPUBuffer;
   readonly rasterPso: GPURenderPipeline;
+  readonly hasInstancePayload: boolean;
   readonly computeProgram: VisibilityCompactShadeProgram;
   readonly computePso: GPUComputePipeline;
 }
@@ -744,6 +746,7 @@ function prepareSingleGpuParityMaterial(
     plan,
     matUbo,
     rasterPso,
+    hasInstancePayload: rasterBuilt.wgsl.includes('_fx_instance_meta('),
     computeProgram: computeRes.program,
     computePso,
   };
@@ -815,6 +818,8 @@ function encodeReferenceRasterPass(
   });
   pass.setViewport(vpX, vpY, vpW, vpH, 0, 1);
 
+  const instancePayloadBuf = uploadBuffer(device, new Uint32Array(4), GPUBufferUsage.STORAGE, 16);
+
   for (let drawIdx = 0; drawIdx < cfg.draws.length; drawIdx++) {
     const d = cfg.draws[drawIdx];
     const pm = d !== undefined ? preparedMats[d.materialIndex] : undefined;
@@ -847,7 +852,12 @@ function encodeReferenceRasterPass(
       2,
       device.createBindGroup({
         layout: pm.rasterPso.getBindGroupLayout(2),
-        entries: [{ binding: 0, resource: { buffer: objectsBuf } }],
+        entries: pm.hasInstancePayload
+          ? [
+              { binding: 0, resource: { buffer: objectsBuf } },
+              { binding: 29, resource: { buffer: instancePayloadBuf } },
+            ]
+          : [{ binding: 0, resource: { buffer: objectsBuf } }],
       }),
     );
     pass.setBindGroup(
@@ -1593,6 +1603,86 @@ describe('Visibility Buffer real Dawn GPU analytic derivatives & 5-target Compac
     expect(summary.gbufferCUnormInteriorMae).toBeLessThan(2.0);
     expect(summary.gbufferCUnormInteriorMaxStepDiff).toBeLessThanOrEqual(22);
     expect(summary.gbufferDUnormMaxStepDiff).toBe(0);
+  });
+
+  it('applies the packed view bias once alongside the local surface sample bias', async () => {
+    const device = await requestStorageCapableDevice();
+    const size = 16;
+    const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const vertices = packKernelMeshVertices(
+      [-1, -1, 0.5, 1, -1, 0.5, 1, 1, 0.5, -1, 1, 0.5],
+      [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
+      [0, 0, 1, 0, 1, 1, 0, 1],
+    );
+    const texture = createMipTextureView(device, {
+      width: 64,
+      height: 64,
+      mips: buildDistinctColorMipChain(64),
+    });
+    const sample = async (bias?: number, local?: number) => {
+      const viewUniform = new KernelViewUniform();
+      const camera = { viewProj: identity, position: [0, 0, 2] as const, exposure: 1 };
+      viewUniform.begin(camera);
+      packStandardViewTailUniforms(
+        viewUniform.f32,
+        {
+          camera,
+          width: size,
+          height: size,
+          compactGbuffer: true,
+          ...(bias === undefined ? {} : { surfaceMipBias: bias }),
+        },
+        undefined,
+        0,
+        undefined,
+        false,
+      );
+      const call =
+        local === undefined
+          ? 'textureSample(t_albedo, s_mat_0, input.uv0)'
+          : `textureSampleBias(t_albedo, s_mat_0, input.uv0, ${local})`;
+      const surfaceModuleWgsl = `
+        fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+          var d = default_surface_data(input);
+          d.baseColor = ${call}.rgb;
+          return d;
+        }`;
+      const { candidate } = await runCompactGbufferParityOnGpu(device, {
+        width: size,
+        height: size,
+        viewUniform,
+        objects: [{ world: identity }],
+        meshes: [
+          {
+            rawVertexBytes: new Uint8Array(vertices.buffer),
+            vertexLayoutId: VERTEX_LAYOUT_ID_LEGACY_STATIC_48,
+            vertexStride: 48,
+            vertexCount: 4,
+            indexArray: new Uint16Array([0, 1, 2, 0, 2, 3]),
+          },
+        ],
+        materials: [
+          {
+            shaderInput: { shadingModel: 'standard', surfaceModuleWgsl },
+            paramInput: {
+              key: 'mat:mip-bias',
+              baseColor: [1, 1, 1, 1],
+              roughness: 0.4,
+              metallic: 0,
+            },
+            slotTextures: { [StandardMaterialTextureSlot.baseColor]: texture },
+          },
+        ],
+        draws: [{ bin: 0, materialIndex: 0, meshIndex: 0, objectIndex: 0 }],
+      });
+      return candidate.gbufferC;
+    };
+    const neutral = await sample();
+    const localOnly = await sample(0, -0.5);
+    expect(localOnly).not.toEqual(neutral);
+    expect(await sample(0)).toEqual(neutral);
+    expect(await sample(-0.5)).toEqual(localOnly);
+    expect(await sample(-0.5, 0.5)).toEqual(neutral);
   });
 
   it('matches hardware near-plane clipping when triangle straddles w <= 0 without NaNs, bogus normals, or mip-0 fallback', async () => {

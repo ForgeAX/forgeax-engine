@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { cross, dot, newell, sub, type Tuple3, triangulateLoop } from '../geom';
 import { model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { Selector, sel } from '../selectors';
 import { expectContract, faceSizes } from './contract';
 
@@ -113,8 +114,9 @@ describe('triangulate and export agree', () => {
         expect(dot(cross(sub(b, a), sub(c, a)), n)).toBeGreaterThan(0);
       }
       const m = model();
-      const mesh = m.editMesh;
+      const mesh = m.readSnapshot().clone();
       const added = mesh.addFace(points.map((p) => mesh.addVertex(...p)));
+      m.importMesh(mesh).unwrap();
       expect(added.ok).toBe(true);
       m.uv.project({ mode: 'box', scale: 1 });
       expect(m.toMesh({ normals: { mode: 'autoSmooth', angle: 40 } }).ok).toBe(true);
@@ -373,8 +375,8 @@ describe('bridge between loops of different sizes (B11c G1)', () => {
       label: 'arm',
       tag: 'arm',
     });
-    m.rotate(sel.tag('arm'), 'z', -90);
-    m.translate(sel.tag('arm'), [0.32, 0, 0]);
+    m.transform(sel.tag('arm'), rotateMatrix('z', -90));
+    m.transform(sel.tag('arm'), [1, 0, 0, 0.32, 0, 1, 0, 0, 0, 0, 1, 0]);
     m.delete(sel.createdBy('arm', 'bottom'));
     const outline = Array.from({ length: 24 }, (_, k): Tuple3 => {
       const a = (2 * Math.PI * k) / 24;

@@ -7,8 +7,55 @@ import {
   detectModelingKernelWasmTier,
   getLoadedModelingKernelTier,
   liveModelingKernelArenaHandles,
+  probeModelingKernelProtocolInfo,
   wasmSingletonState,
 } from './wasm-state';
+
+const REQUIRED_CORE_EXPORTS = [
+  'mk_scratch_ensure',
+  'mk_last_blob_ptr',
+  'mk_last_blob_len',
+  'mk_last_error_field_ptr',
+  'mk_last_error_field_len',
+  'mk_last_error_reason_ptr',
+  'mk_last_error_reason_len',
+  'mk_last_i32s_ptr',
+  'mk_last_i32s_len',
+  'mk_live_meshes',
+  'mk_live_builders',
+  'mk_live_images',
+  'mk_live_surfaces',
+  'mk_protocol_invoke',
+] as const;
+
+/** Validate that a WebAssembly module implements the modeling-kernel core ABI and FXM1 protocol. */
+export function validateKernelWasmExports(raw: WebAssembly.Exports): void {
+  const record = raw as Record<string, unknown>;
+  const missing: string[] = [];
+  if (!(record.memory instanceof WebAssembly.Memory)) {
+    missing.push('memory');
+  }
+  for (const name of REQUIRED_CORE_EXPORTS) {
+    if (typeof record[name] !== 'function') {
+      missing.push(name);
+    }
+  }
+  if (missing.length > 0) {
+    throw new KernelError(
+      'kernel-invalid-value',
+      'wasm',
+      `WebAssembly module is missing required modeling-kernel ABI export(s): ${missing.join(', ')}.`,
+    );
+  }
+  const info = probeModelingKernelProtocolInfo(raw as Partial<ModelingKernelWasmExports>);
+  if (info === undefined || info.protocol !== 'FXM1') {
+    throw new KernelError(
+      'kernel-invalid-value',
+      'wasm',
+      'WebAssembly module failed the modeling-kernel FXM1 protocol info probe.',
+    );
+  }
+}
 
 /**
  * WebAssembly 32-bit `u32` pointer/length returns arrive in JS as signed `i32`, becoming negative
@@ -32,34 +79,46 @@ export function normalizeUnsignedPointerExports(
   };
 }
 
-/** Verify that upgrading an active `poly` instance to `full` will not orphan live arena handles. */
+/** Verify that replacing the currently active WASM instance will not orphan live arena handles. */
+export function assertCanReplaceWasmExports(operation: 'upgrade' | 'replace' = 'replace'): void {
+  const state = wasmSingletonState();
+  if (state.cachedExports === undefined) return;
+  const live = liveModelingKernelArenaHandles(state.cachedExports);
+  if (live > 0) {
+    const currentTier = getLoadedModelingKernelTier() ?? 'poly';
+    const field = operation === 'upgrade' ? 'tier' : 'handles';
+    const detail =
+      operation === 'upgrade'
+        ? `Cannot upgrade modeling-kernel WASM from '${currentTier}' to 'full' while ${live} arena handle(s) remain allocated; dispose active handles first or load the full modeling-kernel WASM tier upfront.`
+        : `Cannot replace modeling-kernel WASM while ${live} arena handle(s) remain allocated; dispose active handles first.`;
+    throw new KernelError('kernel-precondition', field, detail);
+  }
+}
+
+/** Verify that upgrading a non-`full` (`poly` or `partial`) instance to `full` will not orphan live arena handles. */
 export function assertCanUpgradePolyToFull(): void {
   const state = wasmSingletonState();
   if (state.cachedExports === undefined) return;
-  if (getLoadedModelingKernelTier() !== 'poly') return;
-  const live = liveModelingKernelArenaHandles(state.cachedExports);
-  if (live > 0) {
-    throw new KernelError(
-      'kernel-precondition',
-      'tier',
-      `Cannot upgrade modeling-kernel WASM from 'poly' to 'full' while ${live} arena handle(s) remain allocated; dispose active handles first or load the full modeling-kernel WASM tier upfront.`,
-    );
-  }
+  if (getLoadedModelingKernelTier() === 'full') return;
+  assertCanReplaceWasmExports('upgrade');
 }
 
 export function installWasmExports(
   raw: WebAssembly.Exports,
   explicit: boolean,
 ): ModelingKernelWasmExports {
+  validateKernelWasmExports(raw);
   const state = wasmSingletonState();
   const exports = normalizeUnsignedPointerExports(raw);
   const nextTier: ModelingKernelWasmTier = detectModelingKernelWasmTier(exports);
-  if (
-    state.cachedExports !== undefined &&
-    getLoadedModelingKernelTier() === 'poly' &&
-    nextTier === 'full'
-  ) {
-    assertCanUpgradePolyToFull();
+  if (state.cachedExports !== undefined) {
+    const currentTier = getLoadedModelingKernelTier();
+    if (!explicit && currentTier === 'full' && nextTier !== 'full') {
+      return state.cachedExports;
+    }
+    assertCanReplaceWasmExports(
+      currentTier !== 'full' && nextTier === 'full' ? 'upgrade' : 'replace',
+    );
   }
   state.cachedExports = exports;
   state.cachedTier = nextTier;

@@ -1,16 +1,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { encodePng } from '@forgeax/engine-image/png';
-import {
-  BAKE_MAP_KINDS,
-  type BakeSettings,
-  bakeMaps,
-  type ValidationCode,
-} from '@forgeax/engine-modeling';
 import type { JsonValue, ToolContribution } from '@forgeax/engine-tool-runtime';
+import { type BakeSettings, bakeMaps } from '../bake';
 import { checkBake } from '../bake-checks';
+import { BAKE_MAP_KINDS } from '../compute/bake-ts';
 import type { BakeMapKind } from '../compute/job';
 import { decodeSnapshot } from '../fxem';
+import type { ValidationCode } from '../model-validation';
 import type { Issue } from '../report';
 import { confineToRoot } from './confine';
 import {
@@ -32,7 +29,7 @@ import {
 } from './report';
 
 /** Version tag of the `model.bake` report. */
-export const MODEL_BAKE_REPORT = 'forgeax.model.bake/1';
+export const MODEL_BAKE_REPORT = 'forgeax.model.bake/2';
 
 /** One baked side: the captured session and the output it exported. */
 export interface BakeSide {
@@ -72,8 +69,6 @@ export interface BakeCompareView {
 export interface ModelBakeReport {
   readonly schema: typeof MODEL_BAKE_REPORT;
   readonly environment: ToolEnvironment;
-  /** No warning or error issue. */
-  readonly pass: boolean;
   readonly base: BakeSide;
   readonly detail: BakeSide;
   readonly settings: Readonly<Record<string, unknown>>;
@@ -211,7 +206,7 @@ export function modelBakeTool(
       id: 'model.bake',
       title: 'Modeling bake',
       summary:
-        'Re-runs a modeling Pack build, bakes --detail onto --base (session indices) with bakeMaps and returns the forgeax.model.bake/1 report: ray hit ratio and coverage, per-map statistics, bake findings (validate({ bake }) on the base, the bake checks of the result) and pass; --out writes <map>.png, --compare adds model.render argument pairs over front, three-quarter, top and grazing views.',
+        'Re-runs a modeling Pack build, bakes --detail onto --base (session indices) with bakeMaps and returns the forgeax.model.bake/2 report: ray hit ratio and coverage, per-map statistics, and bake findings (validate({ bake }) on the base and localized bake issues) without pass/fail verdicts; --out writes <map>.png, --compare adds model.render argument pairs over front, three-quarter, top and grazing views.',
       argsSchema,
       errors: [
         'tool-invalid-args',
@@ -332,7 +327,6 @@ export function modelBakeTool(
       const report: ModelBakeReport = {
         schema: MODEL_BAKE_REPORT,
         environment: environmentOf(),
-        pass: issues.every((i) => i.severity === 'info'),
         base: base.side,
         detail: detail.side,
         settings: settings as unknown as Record<string, unknown>,

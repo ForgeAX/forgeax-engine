@@ -1,4 +1,5 @@
 import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -26,7 +27,7 @@ export function buildLimitCage(
   b.subdivide(undefined, { levels: 1, scheme: 'simple' });
   b.checkpoint('cage');
 
-  b.scale(sel.facing('+y'), [p.taper, 1, p.taper]);
+  b.transform(sel.facing('+y'), scaleMatrix([p.taper, 1, p.taper]));
   b.checkpoint('taper');
 
   b.subdivide(undefined, { levels: 1 });

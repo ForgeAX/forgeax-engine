@@ -1,0 +1,141 @@
+<main id="hud" hidden>
+  <nav aria-label="光轴效果展示">
+    <div class="scenes">
+      <button data-ui-action="alpine">场景 A · 雪山针叶岭</button>
+      <button data-ui-action="atrium">场景 B · 玻璃中庭</button>
+    </div>
+    <div class="presets">
+      <button data-ui-action="1" title="预设 1 · 纯光轴遮蔽 (雪山针叶岭)">1</button>
+      <button data-ui-action="2" title="预设 2 · 雪山岭完整效果 (遮蔽 + 泛光)">2</button>
+      <button data-ui-action="3" title="预设 3 · 玻璃中庭 (泛光 + 自动曝光)">3</button>
+      <button data-ui-action="4" title="预设 4 · 覆盖光轴方向 (阴影固定)">4</button>
+      <button data-ui-action="5" title="预设 5 · 山谷三消费者 (大气/高度雾/体积雾)">5</button>
+    </div>
+    <div class="tools">
+      <button data-ui-action="path" title="切换前向 / 延迟渲染 (F)">延迟</button>
+      <button data-ui-action="mode" title="切换自动曝光 / 手动曝光 (E)">手动曝光</button>
+      <button data-ui-action="breathing" title="镜头微幅呼吸动画 (B)">镜头呼吸</button>
+      <button data-ui-action="compare" title="按住空格临时隐藏光轴">A/B 对比 (按住空格)</button>
+      <button data-ui-action="hide" title="隐藏界面 (H)">隐藏界面 (H)</button>
+    </div>
+  </nav>
+
+  <details class="panel controls" open>
+    <summary>细节 <span>方向光</span></summary>
+    <details open>
+      <summary>光轴遮蔽</summary>
+      <label>启用<input type="checkbox" data-ui-setting="params.lightShaftOcclusion"></label>
+      <label class="slider">遮蔽暗度<output></output>
+        <input type="range" data-ui-setting="params.occlusionMaskDarkness" min="0" max="1" step="0.01">
+      </label>
+      <div class="marks"><span>0.05 默认</span><span>1.0 中性</span></div>
+      <label class="slider">遮蔽深度范围 (m)<output></output>
+        <input type="range" data-ui-setting="params.occlusionDepthRange" min="0.1" max="5000" step="0.1">
+      </label>
+    </details>
+    <details open>
+      <summary>光轴泛光</summary>
+      <label>启用<input type="checkbox" data-ui-setting="params.lightShaftBloom"></label>
+      <label class="slider">泛光缩放<output></output>
+        <input type="range" data-ui-setting="params.bloomScale" min="0" max="10" step="0.01">
+      </label>
+      <label class="slider">泛光阈值<output></output>
+        <input type="range" data-ui-setting="params.bloomThreshold" min="0" max="4" step="0.01">
+      </label>
+      <label class="slider">泛光最大亮度<output></output>
+        <input type="range" data-ui-setting="params.bloomMaxBrightness" min="0" max="100" step="0.5">
+      </label>
+      <details class="picker">
+        <summary>泛光色调 <span id="preview"></span></summary>
+        <label class="slider">红<output></output>
+          <input type="range" data-ui-setting="tint.0" min="0" max="1" step="0.01">
+        </label>
+        <label class="slider">绿<output></output>
+          <input type="range" data-ui-setting="tint.1" min="0" max="1" step="0.01">
+        </label>
+        <label class="slider">蓝<output></output>
+          <input type="range" data-ui-setting="tint.2" min="0" max="1" step="0.01">
+        </label>
+      </details>
+    </details>
+    <details>
+      <summary>高级与控制台画质</summary>
+      <div class="vec-header">
+        <span>覆盖光轴方向 (X / Y / Z)</span>
+        <button type="button" class="mini" data-ui-action="resetOverride" title="归零 (0, 0, 0) 即关闭覆盖">归零</button>
+      </div>
+      <div class="vec3">
+        <label><span>X</span><input type="number" data-ui-setting="override.0" min="-1" max="1" step="0.01"></label>
+        <label><span>Y</span><input type="number" data-ui-setting="override.1" min="-1" max="1" step="0.01"></label>
+        <label><span>Z</span><input type="number" data-ui-setting="override.2" min="-1" max="1" step="0.01"></label>
+      </div>
+      <div class="caption">控制台画质 (r.LightShaft*)</div>
+      <label>光轴总开关<input type="checkbox" data-ui-setting="profile.enabled"></label>
+      <label class="slider">降采样倍率<output></output>
+        <input type="range" data-ui-setting="profile.downSampleFactor" min="1" max="8" step="1">
+      </label>
+      <label class="slider">径向模糊遍数<output></output>
+        <input type="range" data-ui-setting="profile.blurPasses" min="0" max="6" step="1">
+      </label>
+      <label class="slider">每遍采样数<output></output>
+        <input type="range" data-ui-setting="profile.numSamples" min="4" max="32" step="1">
+      </label>
+      <label class="slider">首遍模糊距离<output></output>
+        <input type="range" data-ui-setting="profile.firstPassDistance" min="0.01" max="1" step="0.01">
+      </label>
+    </details>
+    <details class="scene-debug">
+      <summary>场景调试 <span>抗锯齿 / 渲染缩放 / 曝光</span></summary>
+      <label>主相机 TAA<input type="checkbox" data-ui-setting="cameraTaaEnabled"></label>
+      <div class="colors">
+        <button type="button" class="mini" data-ui-action="aa:taa">TAA</button>
+        <button type="button" class="mini" data-ui-action="aa:tsr">TSR</button>
+        <button type="button" class="mini" data-ui-action="aa:fxaa">FXAA</button>
+        <button type="button" class="mini" data-ui-action="aa:none">无AA</button>
+      </div>
+      <label class="slider">渲染缩放<output></output>
+        <input type="range" data-ui-setting="renderScale" min="0.5" max="1" step="0.05">
+      </label>
+      <div class="colors">
+        <button type="button" class="mini" data-ui-action="scenario:taa-100">TAA 1.0x</button>
+        <button type="button" class="mini" data-ui-action="scenario:tsr-75">TSR 0.75x</button>
+        <button type="button" class="mini" data-ui-action="scenario:fxaa-75">FXAA 0.75x</button>
+        <button type="button" class="mini" data-ui-action="scenario:none-75">None 0.75x</button>
+      </div>
+      <div class="caption">散射消费者</div>
+      <label>大气散射<input type="checkbox" data-ui-setting="consumers.atmosphere"></label>
+      <label>高度雾<input type="checkbox" data-ui-setting="consumers.fog"></label>
+      <label>体积雾<input type="checkbox" data-ui-setting="consumers.volumetricFog"></label>
+      <div class="caption">太阳轨道与曝光</div>
+      <label class="slider">太阳方位角 (°)<output></output>
+        <input type="range" data-ui-setting="sun.azimuthDeg" min="-180" max="180" step="0.1">
+      </label>
+      <label class="slider">太阳仰角 (°)<output></output>
+        <input type="range" data-ui-setting="sun.elevationDeg" min="-10" max="85" step="0.1">
+      </label>
+      <label class="slider">光照强度 (lux)<output></output>
+        <input type="range" data-ui-setting="sun.intensity" min="0" max="100" step="0.5">
+      </label>
+      <label class="slider">手动曝光值<output></output>
+        <input type="range" data-ui-setting="manualExposure" min="0.01" max="8" step="0.01">
+      </label>
+    </details>
+  </details>
+
+  <details class="panel stats" open>
+    <summary>GPU 遥测 <span id="fps"></span></summary>
+    <div id="scene"></div>
+    <div id="device"></div>
+    <div id="error" hidden></div>
+    <section><strong>光轴遮蔽</strong><b id="occStatus"></b><div id="occ"></div></section>
+    <section><strong>光轴泛光</strong><b id="bloomStatus"></b><div id="bloom"></div></section>
+    <section>
+      <strong>光轴耗时</strong><b id="total"></b>
+      <div id="frame"></div><div id="memory"></div>
+    </section>
+    <details class="passes" open>
+      <summary>GPU Pass 耗时 <span>ms</span></summary>
+      <div id="passList"></div>
+    </details>
+  </details>
+</main>

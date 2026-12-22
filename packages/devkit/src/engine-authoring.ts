@@ -70,9 +70,43 @@ export async function readEngineBuildCache(projectRoot: string): Promise<string 
     const seed: unknown = JSON.parse(
       await readFile(resolve(projectRoot, PROJECT_BUILD_CACHE_REFERENCE), 'utf8'),
     );
-    return typeof seed === 'string' && isAbsolute(seed) && (await readable(seed))
-      ? seed
-      : undefined;
+    if (typeof seed === 'string' && isAbsolute(seed) && (await readable(seed))) return seed;
+  } catch {
+    // Missing or unreadable project reference; fall back to bundled authoring build-cache.
+  }
+  return discoverBundledEngineBuildCache(projectRoot);
+}
+
+async function readValidatedAuthoringBuildCache(engineRoot: string): Promise<string | undefined> {
+  const authoringRoot = resolve(engineRoot, 'authoring');
+  const manifestPath = resolve(authoringRoot, 'engine-authoring.json');
+  if (!(await readable(manifestPath))) return undefined;
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as EngineAuthoringManifest;
+  const installed = JSON.parse(await readFile(resolve(engineRoot, 'package.json'), 'utf8')) as {
+    readonly name: string;
+    readonly version: string;
+  };
+  if (installed.name !== '@forgeax/engine' || installed.version !== manifest.engineVersion)
+    return undefined;
+  const seed = resolve(authoringRoot, ENGINE_BUILD_CACHE_SEED);
+  return (await readable(seed)) ? await realpath(seed) : undefined;
+}
+
+async function discoverBundledEngineBuildCache(projectRoot: string): Promise<string | undefined> {
+  try {
+    const context = await findEngineAuthoringContext();
+    if (context !== undefined) {
+      const seed = resolve(context.root, ENGINE_BUILD_CACHE_SEED);
+      if (await readable(seed)) return await realpath(seed);
+    }
+  } catch {
+    // Version mismatch or unreadable authoring context leaves seed unset.
+  }
+  if (process.env.FORGEAX_ENGINE_AUTHORING_ROOT !== undefined) return undefined;
+  try {
+    return await readValidatedAuthoringBuildCache(
+      resolve(projectRoot, 'node_modules', '@forgeax', 'engine'),
+    );
   } catch {
     return undefined;
   }

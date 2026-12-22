@@ -21,7 +21,7 @@ function panel(amp: number, net = 16, lambda = 0.1): NurbsSurface {
 function check(surface: NurbsSurface, net: number) {
   const r = checkSurfaceQuality(
     { surfaces: [{ name: 'P', surface }] },
-    { maxNet: [net + 1, net + 1] },
+    { maxNet: [net + 1, net + 1], fairness: { spike: 0.5 } },
   );
   if (!r.ok) throw r.error;
   return r.value;
@@ -43,7 +43,10 @@ describe('surface quality: ripples of any wavelength (S-R5, B12-1)', () => {
   });
 
   it('reports the peaks as spikes of the isoparm, with the ripple count', () => {
-    const line = curveFairness({ name: 'iso', curve: isoparm(panel(0.0003), 'u', 0.5) });
+    const line = curveFairness(
+      { name: 'iso', curve: isoparm(panel(0.0003), 'u', 0.5) },
+      { spike: 0.5 },
+    );
     if (!line.ok) throw line.error;
     expect(line.value.pass).toBe(false);
     expect(line.value.spikes.length).toBeGreaterThanOrEqual(3);

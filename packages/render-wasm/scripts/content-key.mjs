@@ -109,6 +109,7 @@ export async function computeContentSha256() {
     join(kernelCoreRoot, 'Cargo.toml'),
     ...(await collectRustSources(join(kernelCoreRoot, 'src'))),
     join(kernelWgpuRoot, 'Cargo.toml'),
+    join(PKG_ROOT, '../shader/src/instance-frustum.wgsl'),
     ...(await collectRustSources(join(kernelWgpuRoot, 'src'))),
   ];
   const hash = createHash('sha256');

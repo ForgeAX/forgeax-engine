@@ -9,6 +9,7 @@ import R_cloud_kernel_cloud_shadow_filter from './render-assets/cloud/kernel/clo
 import R_cloud_kernel_depth_minmax_quarter from './render-assets/cloud/kernel/depth-minmax-quarter.wgsl?raw';
 import R_cloud_kernel_depth_size from './render-assets/cloud/kernel/depth-size.wgsl?raw';
 import R_cloud_kernel_frame from './render-assets/cloud/kernel/frame.wgsl?raw';
+import R_cloud_kernel_ibl_cube from './render-assets/cloud/kernel/ibl-cube.wgsl?raw';
 import R_cloud_kernel_kernel_real_atmosphere from './render-assets/cloud/kernel/kernel-real-atmosphere.wgsl?raw';
 import R_cloud_kernel_medium from './render-assets/cloud/kernel/medium.wgsl?raw';
 import R_cloud_kernel_medium_bindings from './render-assets/cloud/kernel/medium-bindings.wgsl?raw';
@@ -62,9 +63,7 @@ import R_ecs_water_slw_water_mesh_tile_vertex from './render-assets/ecs/water-sl
 import R_raytracing_global_sdf_compose from './render-assets/raytracing/global-sdf/compose.wgsl?raw';
 import R_raytracing_sdf_instance_instance_accessors from './render-assets/raytracing/sdf-instance/instance-accessors.wgsl?raw';
 import R_raytracing_sdf_instance_sdf_instance from './render-assets/raytracing/sdf-instance/sdf-instance.wgsl?raw';
-import R_raytracing_sdf_query_sdf_query from './render-assets/raytracing/sdf-query/sdf-query.wgsl?raw';
 import R_raytracing_sdf_query_sdf_sample from './render-assets/raytracing/sdf-query/sdf-sample.wgsl?raw';
-import R_raytracing_sdf_query_sdf_trace from './render-assets/raytracing/sdf-query/sdf-trace.wgsl?raw';
 import R_raytracing_world_bounds_pool from './render-assets/raytracing/world-bounds/pool.wgsl?raw';
 import R_viewport_output_rc_probe_spheres from './render-assets/viewport-output/rc-probe-spheres.wgsl?raw';
 import R_viewport_output_sc_atlas_vis from './render-assets/viewport-output/sc-atlas-vis.wgsl?raw';
@@ -111,6 +110,7 @@ export const RENDER_WGSL_ASSETS = {
   'cloud/kernel/depth-minmax-quarter': R_cloud_kernel_depth_minmax_quarter,
   'cloud/kernel/depth-size': R_cloud_kernel_depth_size,
   'cloud/kernel/frame': R_cloud_kernel_frame,
+  'cloud/kernel/ibl-cube': R_cloud_kernel_ibl_cube,
   'cloud/kernel/kernel-real-atmosphere': R_cloud_kernel_kernel_real_atmosphere,
   'cloud/kernel/medium': R_cloud_kernel_medium,
   'cloud/kernel/medium-bindings': R_cloud_kernel_medium_bindings,
@@ -172,9 +172,7 @@ export const RENDER_WGSL_ASSETS = {
   'raytracing/global-sdf/compose': R_raytracing_global_sdf_compose,
   'raytracing/sdf-instance/instance-accessors': R_raytracing_sdf_instance_instance_accessors,
   'raytracing/sdf-instance/sdf-instance': R_raytracing_sdf_instance_sdf_instance,
-  'raytracing/sdf-query/sdf-query': R_raytracing_sdf_query_sdf_query,
   'raytracing/sdf-query/sdf-sample': R_raytracing_sdf_query_sdf_sample,
-  'raytracing/sdf-query/sdf-trace': R_raytracing_sdf_query_sdf_trace,
   'raytracing/world-bounds/pool': R_raytracing_world_bounds_pool,
   'viewport-output/rc-probe-spheres': R_viewport_output_rc_probe_spheres,
   'viewport-output/sc-atlas-vis': R_viewport_output_sc_atlas_vis,

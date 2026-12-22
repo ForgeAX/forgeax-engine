@@ -43,177 +43,50 @@ const CROSS_SCAN: usize = 256;
 const VALUE_TOLERANCE: f32 = 1e-5;
 const OVERLAP_POINTS: usize = 16;
 
-// ---- Thread catalogue (`threads.ts`) ------------------------------------------------------
+// ---- Numeric thread dimensions ------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadFamily {
-    Metric,
-    Unc,
-    Unf,
-    G,
-    Rp,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ThreadSpec {
-    pub family: ThreadFamily,
-    pub designation: String,
     /// Major diameter in meters.
     pub major: f64,
     /// Pitch in meters.
     pub pitch: f64,
     /// Tap drill diameter in meters.
     pub tap_drill: f64,
-    /// Flank angle in degrees (60 for metric/unified, 55 for G/Rp).
+    /// Flank angle in degrees (typically 60 for metric/unified, 55 for pipe).
     pub flank_angle: f64,
 }
 
-const METRIC_COARSE: &[(&str, f64, f64, f64)] = &[
-    ("M1.6", 1.6, 0.35, 1.25),
-    ("M2", 2.0, 0.4, 1.6),
-    ("M2.5", 2.5, 0.45, 2.05),
-    ("M3", 3.0, 0.5, 2.5),
-    ("M3.5", 3.5, 0.6, 2.9),
-    ("M4", 4.0, 0.7, 3.3),
-    ("M5", 5.0, 0.8, 4.2),
-    ("M6", 6.0, 1.0, 5.0),
-    ("M8", 8.0, 1.25, 6.75),
-    ("M10", 10.0, 1.5, 8.5),
-    ("M12", 12.0, 1.75, 10.25),
-    ("M14", 14.0, 2.0, 12.0),
-    ("M16", 16.0, 2.0, 14.0),
-    ("M18", 18.0, 2.5, 15.5),
-    ("M20", 20.0, 2.5, 17.5),
-    ("M22", 22.0, 2.5, 19.5),
-    ("M24", 24.0, 3.0, 21.0),
-    ("M27", 27.0, 3.0, 24.0),
-    ("M30", 30.0, 3.5, 26.5),
-    ("M33", 33.0, 3.5, 29.5),
-    ("M36", 36.0, 4.0, 32.0),
-    ("M39", 39.0, 4.0, 35.0),
-    ("M42", 42.0, 4.5, 37.5),
-    ("M45", 45.0, 4.5, 40.5),
-    ("M48", 48.0, 5.0, 43.0),
-    ("M52", 52.0, 5.0, 47.0),
-    ("M56", 56.0, 5.5, 50.5),
-    ("M60", 60.0, 5.5, 54.5),
-    ("M64", 64.0, 6.0, 58.0),
-];
-
-const UNC_ROWS: &[(&str, f64, f64, f64)] = &[
-    ("#2-56", 2.1844, 0.453571, 1.742),
-    ("#3-48", 2.5146, 0.529167, 1.999),
-    ("#4-40", 2.8448, 0.635, 2.226),
-    ("#5-40", 3.175, 0.635, 2.556),
-    ("#6-32", 3.5052, 0.79375, 2.732),
-    ("#8-32", 4.1656, 0.79375, 3.392),
-    ("#10-24", 4.826, 1.058333, 3.795),
-    ("#12-24", 5.4864, 1.058333, 4.455),
-    ("1/4-20", 6.35, 1.27, 5.113),
-    ("5/16-18", 7.9375, 1.411111, 6.563),
-    ("3/8-16", 9.525, 1.5875, 7.978),
-    ("7/16-14", 11.1125, 1.814286, 9.345),
-    ("1/2-13", 12.7, 1.953846, 10.796),
-    ("9/16-12", 14.2875, 2.116667, 12.225),
-    ("5/8-11", 15.875, 2.309091, 13.625),
-    ("3/4-10", 19.05, 2.54, 16.575),
-    ("7/8-9", 22.225, 2.822222, 19.475),
-    ("1-8", 25.4, 3.175, 22.307),
-    ("1-1/8-7", 28.575, 3.628571, 25.04),
-    ("1-1/4-7", 31.75, 3.628571, 28.215),
-    ("1-3/8-6", 34.925, 4.233333, 30.8),
-    ("1-1/2-6", 38.1, 4.233333, 33.975),
-];
-
-const UNF_ROWS: &[(&str, f64, f64, f64)] = &[
-    ("#2-64", 2.1844, 0.396875, 1.798),
-    ("#3-56", 2.5146, 0.453571, 2.073),
-    ("#4-48", 2.8448, 0.529167, 2.329),
-    ("#5-44", 3.175, 0.577273, 2.613),
-    ("#6-40", 3.5052, 0.635, 2.887),
-    ("#8-36", 4.1656, 0.705556, 3.478),
-    ("#10-32", 4.826, 0.79375, 4.053),
-    ("#12-28", 5.4864, 0.907143, 4.603),
-    ("1/4-28", 6.35, 0.907143, 5.466),
-    ("5/16-24", 7.9375, 1.058333, 6.906),
-    ("3/8-24", 9.525, 1.058333, 8.494),
-    ("7/16-20", 11.1125, 1.27, 9.875),
-    ("1/2-20", 12.7, 1.27, 11.463),
-    ("9/16-18", 14.2875, 1.411111, 12.913),
-    ("5/8-18", 15.875, 1.411111, 14.5),
-    ("3/4-16", 19.05, 1.5875, 17.503),
-    ("7/8-14", 22.225, 1.814286, 20.457),
-    ("1-12", 25.4, 2.116667, 23.338),
-    ("1-1/8-12", 28.575, 2.116667, 26.513),
-    ("1-1/4-12", 31.75, 2.116667, 29.688),
-    ("1-3/8-12", 34.925, 2.116667, 32.863),
-    ("1-1/2-12", 38.1, 2.116667, 36.038),
-];
-
-const PIPE_ROWS: &[(&str, f64, f64, f64)] = &[
-    ("1/16", 7.723, 0.907143, 6.561),
-    ("1/8", 9.728, 0.907143, 8.566),
-    ("1/4", 13.157, 1.336842, 11.445),
-    ("3/8", 16.662, 1.336842, 14.95),
-    ("1/2", 20.955, 1.814286, 18.632),
-    ("5/8", 22.911, 1.814286, 20.588),
-    ("3/4", 26.441, 1.814286, 24.118),
-    ("7/8", 30.201, 1.814286, 27.878),
-    ("1", 33.249, 2.309091, 30.292),
-    ("1-1/8", 37.897, 2.309091, 34.94),
-    ("1-1/4", 41.91, 2.309091, 38.953),
-    ("1-3/8", 44.323, 2.309091, 41.366),
-    ("1-1/2", 47.803, 2.309091, 44.846),
-    ("1-3/4", 53.746, 2.309091, 50.789),
-    ("2", 59.614, 2.309091, 56.657),
-    ("2-1/4", 65.71, 2.309091, 62.753),
-    ("2-1/2", 75.184, 2.309091, 72.227),
-    ("2-3/4", 81.534, 2.309091, 78.577),
-    ("3", 87.884, 2.309091, 84.927),
-    ("3-1/2", 100.33, 2.309091, 97.373),
-    ("4", 113.03, 2.309091, 110.073),
-];
-
-fn make_spec(family: ThreadFamily, designation: &str, row: (f64, f64, f64)) -> ThreadSpec {
-    let flank_angle = match family {
-        ThreadFamily::G | ThreadFamily::Rp => 55.0,
-        _ => 60.0,
-    };
-    ThreadSpec {
-        family,
-        designation: designation.to_string(),
-        major: row.0 / 1000.0,
-        pitch: row.1 / 1000.0,
-        tap_drill: row.2 / 1000.0,
-        flank_angle,
+pub fn validate_thread_spec(spec: ThreadSpec) -> Result<ThreadSpec, OpError> {
+    if !spec.major.is_finite() || spec.major <= 0.0 {
+        return Err(invalid_opt(
+            "thread.majorDiameter",
+            &json_f64(spec.major),
+            "a finite diameter in meters > 0",
+        ));
     }
-}
-
-pub fn lookup_thread(designation: &str) -> Result<ThreadSpec, OpError> {
-    if let Some(&(_, maj, pit, tap)) = METRIC_COARSE.iter().find(|&&(k, _, _, _)| k == designation) {
-        return Ok(make_spec(ThreadFamily::Metric, designation, (maj, pit, tap)));
+    if !spec.pitch.is_finite() || spec.pitch <= 0.0 {
+        return Err(invalid_opt(
+            "thread.pitch",
+            &json_f64(spec.pitch),
+            "a finite pitch in meters > 0",
+        ));
     }
-    if let Some(&(_, maj, pit, tap)) = UNC_ROWS.iter().find(|&&(k, _, _, _)| k == designation) {
-        return Ok(make_spec(ThreadFamily::Unc, designation, (maj, pit, tap)));
+    if !spec.tap_drill.is_finite() || spec.tap_drill <= 0.0 || spec.tap_drill >= spec.major {
+        return Err(invalid_opt(
+            "thread.tapDrill",
+            &json_f64(spec.tap_drill),
+            "a finite tap drill diameter > 0 and < majorDiameter",
+        ));
     }
-    if let Some(&(_, maj, pit, tap)) = UNF_ROWS.iter().find(|&&(k, _, _, _)| k == designation) {
-        return Ok(make_spec(ThreadFamily::Unf, designation, (maj, pit, tap)));
+    if !spec.flank_angle.is_finite() || !(10.0..=120.0).contains(&spec.flank_angle) {
+        return Err(invalid_opt(
+            "thread.flankAngle",
+            &json_f64(spec.flank_angle),
+            "a finite flank angle in degrees within [10, 120]",
+        ));
     }
-    for (prefix, family) in [("Rp", ThreadFamily::Rp), ("G", ThreadFamily::G)] {
-        if let Some(rest) = designation.strip_prefix(prefix) {
-            if let Some(&(_, maj, pit, tap)) = PIPE_ROWS.iter().find(|&&(k, _, _, _)| k == rest) {
-                return Ok(make_spec(family, designation, (maj, pit, tap)));
-            }
-        }
-    }
-    Err(
-        OpError::invalid_argument("thread is a catalogue designation")
-            .with_detail(format!(
-                "{{\"option\":\"thread\",\"value\":{},\"expected\":\"a ThreadDesignation, see threads.all()\"}}",
-                json_escape(designation)
-            ))
-            .with_hint("use threads.all() to list the designations"),
-    )
+    Ok(spec)
 }
 
 // ---- Error & geometry helpers -------------------------------------------------------------
@@ -3068,7 +2941,7 @@ pub enum HoleShape {
         cs_angle: Option<f64>,
     },
     Tapped {
-        thread: String,
+        spec: ThreadSpec,
         modeled: bool,
     },
 }
@@ -3311,10 +3184,10 @@ pub fn hole_op(
     }
 
     let (bore, thread_spec, modeled) = match &shape {
-        HoleShape::Tapped { thread, modeled } => {
-            let spec = lookup_thread(thread)?;
-            let tap = spec.tap_drill;
-            (tap, Some(spec), *modeled)
+        HoleShape::Tapped { spec, modeled } => {
+            let valid = validate_thread_spec(*spec)?;
+            let tap = valid.tap_drill;
+            (tap, Some(valid), *modeled)
         }
         HoleShape::Simple { diameter }
         | HoleShape::Counterbore { diameter, .. }
@@ -3400,9 +3273,9 @@ pub fn hole_op(
                         "the face leaves material around the thread major diameter",
                     )
                     .with_detail(format!(
-                        "{{\"reason\":\"tap-wall\",\"designation\":{},\"major\":{}}}",
-                        json_escape(&t.designation),
-                        json_f64(t.major)
+                        "{{\"reason\":\"tap-wall\",\"major\":{},\"tapDrill\":{}}}",
+                        json_f64(t.major),
+                        json_f64(t.tap_drill)
                     ))
                     .with_hint("move the center inward or pick a smaller thread"));
                 }
@@ -3415,8 +3288,8 @@ pub fn hole_op(
             return Err(
                 OpError::precondition("the hole is at least one thread pitch long")
                     .with_detail(format!(
-                        "{{\"reason\":\"thread-length\",\"designation\":{},\"depth\":{},\"pitch\":{}}}",
-                        json_escape(&t.designation),
+                        "{{\"reason\":\"thread-length\",\"major\":{},\"depth\":{},\"pitch\":{}}}",
+                        json_f64(t.major),
                         json_f64(depth),
                         json_f64(t.pitch)
                     ))
@@ -3548,7 +3421,10 @@ pub fn exec_hole_packet(mesh: &mut EditMesh, reader: &mut BinReader<'_>) -> OpPa
     let cb_depth = reader.f64()?;
     let cs_diameter = reader.f64()?;
     let cs_angle = reader.opt_f64()?;
-    let thread = reader.string()?;
+    let thread_major = reader.f64()?;
+    let thread_pitch = reader.f64()?;
+    let thread_tap_drill = reader.f64()?;
+    let thread_flank_angle = reader.opt_f64()?.unwrap_or(60.0);
     let thread_geometry = reader.u8()?;
     let depth_is_through = reader.bool()?;
     let depth_value = reader.f64()?;
@@ -3582,7 +3458,12 @@ pub fn exec_hole_packet(mesh: &mut EditMesh, reader: &mut BinReader<'_>) -> OpPa
                 ));
             }
             HoleShape::Tapped {
-                thread,
+                spec: ThreadSpec {
+                    major: thread_major,
+                    pitch: thread_pitch,
+                    tap_drill: thread_tap_drill,
+                    flank_angle: thread_flank_angle,
+                },
                 modeled: thread_geometry == 1,
             }
         }
@@ -3775,14 +3656,19 @@ mod tests {
         assert_eq!(roles2.get("hole-wall"), Some(&24));
         assert_eq!(roles2.get("hole-floor"), Some(&1));
 
-        // Tapped cosmetic M8
+        // Tapped cosmetic numeric spec (M8 dimensions: 8 mm major, 1.25 mm pitch, 6.75 mm tap drill)
         let (mut m3, top3) = make_plate(size);
-        let m8 = lookup_thread("M8").unwrap();
+        let m8 = ThreadSpec {
+            major: 0.008,
+            pitch: 0.00125,
+            tap_drill: 0.00675,
+            flank_angle: 60.0,
+        };
         let r3 = hole_op(
             &mut m3,
             &[top3],
             HoleShape::Tapped {
-                thread: "M8".into(),
+                spec: m8,
                 modeled: false,
             },
             false,
@@ -3805,12 +3691,17 @@ mod tests {
     fn error_codes_and_uv_preservation() {
         let size = [0.1, 0.02, 0.1];
         let (mut m, top) = make_plate(size);
-        // Unknown thread
+        // Invalid numeric thread spec (tap_drill >= major)
         let e1 = hole_op(
             &mut m,
             &[top],
             HoleShape::Tapped {
-                thread: "M7".into(),
+                spec: ThreadSpec {
+                    major: 0.007,
+                    pitch: 0.001,
+                    tap_drill: 0.0075,
+                    flank_angle: 60.0,
+                },
                 modeled: false,
             },
             false,
@@ -3851,7 +3742,12 @@ mod tests {
             &mut m,
             &[top],
             HoleShape::Tapped {
-                thread: "M8".into(),
+                spec: ThreadSpec {
+                    major: 0.008,
+                    pitch: 0.00125,
+                    tap_drill: 0.00675,
+                    flank_angle: 60.0,
+                },
                 modeled: false,
             },
             false,

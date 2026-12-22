@@ -1,4 +1,5 @@
 import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -47,21 +48,21 @@ export function buildLamp(
   // Base: a revolved weighted disc; the rim band's two edge loops are made crisp.
   const base = session('base');
   base.revolve({ points: [[0, 0], [0.1, 0], [0.105, 0.006], [0.105, 0.024], [0.094, 0.031], [0.03, baseTop], [0, baseTop]], segments: 32, label: 'base', tag: 'base' });
-  base.markSharp(sel.near([0.105, 0.015, 0], 1).toEdges('touching').and(sel.edges.perpendicular('y')).loop());
+  base.attributes(sel.near([0.105, 0.015, 0], 1).toEdges('touching').and(sel.edges.perpendicular('y')).loop(), { sharp: true });
 
   // Switch: a chamfered tab outline extruded and laid on the base slope.
   const tab = session('switch');
   tab.extrudePolygon({ points: [[-0.012, -0.005], [0.012, -0.005], [0.015, -0.002], [0.015, 0.002], [0.012, 0.005], [-0.012, 0.005], [-0.015, 0.002], [-0.015, -0.002]], depth: 0.006, label: 'switch', tag: 'switch' });
-  tab.rotate(sel.all(), 'x', -90);
-  tab.translate(sel.all(), [0, baseTop, 0.019]);
+  tab.transform(sel.all(), rotateMatrix('x', -90));
+  tab.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, baseTop, 0, 0, 1, 0.019]);
 
   // Cable clip: a rectangular ring ripped open along its front meridian, capped, sprung open.
   const clip = session('clip');
   clip.revolve({ points: [[0.0105, 0], [0.013, 0], [0.013, 0.01], [0.0105, 0.01], [0.0105, 0]], segments: 16, label: 'clip', tag: 'clip' });
   clip.split(sel.inBox([-1e-6, -1, 0], [1, 1, 1]).toEdges('touching').and(sel.inBox([-1, -1, 0], [1e-6, 1, 1]).toEdges('touching')));
   clip.fillHoles(sel.edges.meshBoundary(), { label: 'clip-end' });
-  clip.rotate(sel.inBox([0, -1, -1], [1, 1, 1]), 'y', 12);
-  clip.translate(sel.all(), [0, baseTop + p.height * 0.35, 0]);
+  clip.transform(sel.inBox([0, -1, -1], [1, 1, 1]), rotateMatrix('y', 12));
+  clip.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, baseTop + p.height * 0.35, 0, 0, 1, 0]);
 
   // Bulb: the pole faces nearest the top become the neck, extruded into a disconnected socket.
   const bulb = session('bulb');
@@ -70,12 +71,12 @@ export function buildLamp(
   bulb.fillHoles(sel.edges.meshBoundary(), { label: 'neck' });
   bulb.extrude(sel.createdBy('neck', 'cap'), { distance: 0.018, region: 'merged', label: 'socket' });
   bulb.disconnect(sel.createdBy('socket'));
-  bulb.translate(sel.all(), [0, capY - 0.0424, 0]);
+  bulb.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, capY - 0.0424, 0, 0, 1, 0]);
 
   // Shade: a faceted cone cut below the apex and capped, lined, then vents pressed into the cap.
   const shade = session('shade');
   shade.cone({ radius: p.shadeRadius, height: shadeHeight, radialSegments: 8, heightSegments: 3, label: 'shade', tag: 'shade' });
-  shade.bisect({ point: [0, capY, 0], normal: [0, 1, 0] });
+  shade.cutPlane({ point: [0, capY, 0], normal: [0, 1, 0], keep: 'both' });
   shade.delete(sel.side([0, capY, 0], [0, 1, 0]));
   shade.fillHoles(sel.edges.meshBoundary(), { label: 'shade-top' });
   shade.delete(sel.createdBy('shade', 'bottom'));
@@ -87,8 +88,8 @@ export function buildLamp(
   shade.inset(sel.createdBy('shade-top', 'cap'), { thickness: p.shadeRadius / 30, region: 'perFace', label: 'vent' });
   shade.extrude(sel.createdBy('vent', 'inner'), { distance: -0.0012, region: 'perFace', label: 'vent-depth' });
   shade.append(bulb);
-  shade.rotate(sel.all(), 'x', -tilt);
-  shade.translate(sel.all(), mount);
+  shade.transform(sel.all(), rotateMatrix('x', -tilt));
+  shade.transform(sel.all(), translateMatrix(mount));
 
   // Stand: lower arm with ring-seeded grip cuts, a pin-and-cheek joint duplicated to the tip.
   const m = session('lamp');
@@ -98,25 +99,25 @@ export function buildLamp(
   m.cylinder({ radiusTop: 0.004, radiusBottom: 0.004, height: 0.018, radialSegments: 12, label: 'pin', tag: 'joint' });
   m.cylinder({ radiusTop: 0.012, radiusBottom: 0.012, height: 0.004, radialSegments: 16, center: [0, 0.011, 0], label: 'cheek', tag: 'joint' });
   m.duplicate(sel.createdBy('cheek'), { label: 'cheek-far' });
-  m.translate(sel.createdBy('cheek-far'), [0, -0.022, 0]);
-  m.rotate(sel.tag('joint'), 'z', 90);
-  m.translate(sel.tag('joint'), [0, elbow, 0]);
+  m.transform(sel.createdBy('cheek-far'), [1, 0, 0, 0, 0, 1, 0, -0.022, 0, 0, 1, 0]);
+  m.transform(sel.tag('joint'), rotateMatrix('z', 90));
+  m.transform(sel.tag('joint'), [1, 0, 0, 0, 0, 1, 0, elbow, 0, 0, 1, 0]);
   m.duplicate(sel.tag('joint'), { label: 'joint-tip' });
-  m.translate(sel.createdBy('joint-tip'), [tip[0], tip[1] - elbow, tip[2]]);
+  m.transform(sel.createdBy('joint-tip'), [1, 0, 0, tip[0], 0, 1, 0, tip[1] - elbow, 0, 0, 1, tip[2]]);
   m.cylinder({ radiusTop: 0.007, radiusBottom: 0.007, height: upper - 2 * gap, radialSegments: 12, label: 'arm', tag: 'arm' });
-  m.rotate(sel.createdBy('arm'), 'x', p.reach);
-  m.translate(sel.createdBy('arm'), [0, elbow + (upper / 2) * Math.cos(lean), (upper / 2) * Math.sin(lean)]);
+  m.transform(sel.createdBy('arm'), rotateMatrix('x', p.reach));
+  m.transform(sel.createdBy('arm'), [1, 0, 0, 0, 0, 1, 0, elbow + (upper / 2) * Math.cos(lean), 0, 0, 1, (upper / 2) * Math.sin(lean)]);
   m.append(base);
   m.append(tab);
   m.append(clip);
   m.append(shade);
-  m.markSharp(sel.edges.dihedral('>', 40));
-  m.assign(sel.tag('base').or(sel.tag('joint')), 'metal');
-  m.assign(sel.tag('switch'), 'rubber');
-  m.assign(sel.tag('shade'), 'enamel');
-  m.assign(sel.thin(0.003).and(sel.createdBy('liner', 'top')), 'reflector');
-  m.assign(sel.tag('bulb'), 'glass');
-  m.assign(sel.createdBy('socket'), 'brass');
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
+  m.attributes(sel.tag('base').or(sel.tag('joint')), { material: 'metal' });
+  m.attributes(sel.tag('switch'), { material: 'rubber' });
+  m.attributes(sel.tag('shade'), { material: 'enamel' });
+  m.attributes(sel.thin(0.003).and(sel.createdBy('liner', 'top')), { material: 'reflector' });
+  m.attributes(sel.tag('bulb'), { material: 'glass' });
+  m.attributes(sel.createdBy('socket'), { material: 'brass' });
   m.uv.project({ mode: 'box', scale: 0.25 });
   return m;
 }

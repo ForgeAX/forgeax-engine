@@ -67,6 +67,7 @@ import {
   WGSL_KERNEL_4BGL_PBR,
   withAtmosphereCloudShadowVisibility,
 } from '@forgeax/engine-shader';
+import { buildStandardMaterialCompanionPrograms } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { prepareNagaCompiler } from '../naga/index.js';
 
@@ -98,6 +99,53 @@ describe('Cutover #2A: Rust naga static validation of all externalized kernel pi
         programs.push([key, val]);
       }
     }
+
+    // The surface_v1 adapter writes coverage, emissive and occlusion before packing.
+    const customGbuffer = {
+      skinned: false,
+      extraVec4Count: 0,
+      fsSurfaceWgsl: `
+  base = vec3<f32>(0.8);
+  metallic = 0.2;
+  roughness = 0.5;
+  emissive = vec3<f32>(0.7, 0.6, 0.5);
+  ao = 0.4;
+  alpha = 0.25;
+  alpha_cutoff = 0.5;`,
+    };
+    for (const compact of [false, true]) {
+      for (const temporal of [false, true]) {
+        const code = buildKernel4BglCustomDeferredGbufferWgsl(customGbuffer, compact, temporal);
+        const write = code.indexOf('alpha_cutoff = 0.5;');
+        expect(write).toBeGreaterThan(0);
+        expect(code.indexOf('alpha <= alpha_cutoff')).toBeGreaterThan(write);
+        expect(code.indexOf('alpha < alpha_hash_t')).toBeGreaterThan(write);
+        expect(code.indexOf('var emissive_out = emissive;')).toBeGreaterThan(write);
+        programs.push([`custom-surface/gbuffer-${compact ? 'compact' : 'full'}-${temporal}`, code]);
+      }
+    }
+    // A mapped material also has its own screen-shadow receiver, separate from the stock receiver.
+    const companions = buildStandardMaterialCompanionPrograms({
+      extendedMapSlots: ['roughnessTexture'],
+      alphaMode: 'mask',
+    });
+    expect(companions.has('forward-screen-shadow')).toBe(true);
+    for (const [pass, program] of companions) {
+      programs.push([`standard-mapped/${pass}`, program.wgsl]);
+    }
+    // Single-layer water needs the light kind in both spans even when the surface is backlit.
+    const scattering = buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      extraVec4Count: 0,
+      fsSurfaceWgsl: 'base = vec3<f32>(0.8);',
+      allowBacklitDirectLighting: true,
+      fsDirectLightingPreLoopWgsl: '  let macro_up = n;',
+      fsDirectLightingDeltaWgsl:
+        '      direct += radiance * select(1.0, saturate(dot(macro_up, l)), kind == 0u);',
+    });
+    expect(scattering.match(/let macro_up = n;/g)).toHaveLength(1);
+    expect(scattering.match(/saturate\(dot\(macro_up, l\)\)/g)).toHaveLength(2);
+    programs.push(['custom-surface/scattering', scattering]);
 
     // 2. Concrete macro / variant permutations across all externalized kernel shader builders
     programs.push(
@@ -179,20 +227,6 @@ describe('Cutover #2A: Rust naga static validation of all externalized kernel pi
           unlit: true,
           fsSurfaceWgsl: 'base = vec3<f32>(0.8);',
         }),
-      ],
-      [
-        'custom-surface/gbuffer-full',
-        buildKernel4BglCustomDeferredGbufferWgsl(
-          { skinned: false, extraVec4Count: 0, fsSurfaceWgsl: 'base = vec3<f32>(0.8);' },
-          false,
-        ),
-      ],
-      [
-        'custom-surface/gbuffer-compact',
-        buildKernel4BglCustomDeferredGbufferWgsl(
-          { skinned: false, extraVec4Count: 0, fsSurfaceWgsl: 'base = vec3<f32>(0.8);' },
-          true,
-        ),
       ],
       [
         'custom-surface/shadow',

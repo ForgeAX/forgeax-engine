@@ -1,6 +1,64 @@
 import { expect, it, vi } from 'vitest';
-import { readbackTexturePixelsBatch } from '../readback';
+import { readbackTexturePixels, readbackTexturePixelsBatch } from '../readback';
 import { computeTextureLayout } from '../texel-layout';
+import { createStubGpuDevice, type StubGpuBuffer } from './helpers/stub-gpu-device';
+
+it.each([
+  ['r8uint', 33, 3, 33, 3, 256],
+  ['r32uint', 33, 3, 132, 3, 256],
+  ['rg32uint', 31, 3, 248, 3, 256],
+  ['rg32uint', 32, 3, 256, 3, 256],
+  ['rg32uint', 33, 3, 264, 3, 512],
+  ['rgba16float', 33, 3, 264, 3, 512],
+  ['rgba32uint', 33, 3, 528, 3, 768],
+  ['bc3-rgba-unorm', 68, 12, 272, 3, 512],
+] as const)('reads %s at %i x %i without a caller-supplied stride', async (format, width, height, rowBytes, rows, pitch) => {
+  const device = createStubGpuDevice();
+  const texture = device.createTexture({ size: [width, height], format, usage: 1 });
+  const expected = Uint8Array.from(
+    { length: rowBytes * rows },
+    (_, i) => (i * 13 + (i >> 8)) & 255,
+  );
+  const encoder = device.createCommandEncoder();
+  vi.spyOn(device, 'createCommandEncoder').mockReturnValue(encoder);
+  const copy = vi.spyOn(encoder, 'copyTextureToBuffer').mockImplementation((_, dst) => {
+    const staging = new Uint8Array((dst.buffer as StubGpuBuffer)._backing).fill(0xcd);
+    if (!dst.bytesPerRow || dst.bytesPerRow < rowBytes) throw new Error('short texture row');
+    for (let y = 0; y < rows; y++) {
+      staging.set(expected.subarray(y * rowBytes, (y + 1) * rowBytes), y * dst.bytesPerRow);
+    }
+  });
+  const bytes = await readbackTexturePixels(device, texture, width, height);
+  expect(copy).toHaveBeenCalledWith(
+    expect.objectContaining({ texture }),
+    expect.objectContaining({ bytesPerRow: pitch, rowsPerImage: rows, offset: 0 }),
+    { width, height, depthOrArrayLayers: 1 },
+  );
+  expect(bytes.byteLength).toBe(expected.byteLength);
+  expect(bytes).toEqual(expected);
+});
+
+it('does not estimate a four-byte stride for an unrecognized texture', async () => {
+  const device = createStubGpuDevice();
+  const texture = { format: 'unknown' } as unknown as GPUTexture;
+  const create = vi.spyOn(device, 'createBuffer');
+  await expect(readbackTexturePixels(device, texture, 33, 2)).rejects.toThrow('unknown');
+  expect(create).not.toHaveBeenCalled();
+});
+
+it('preserves the explicit texel size for a single stencil plane', async () => {
+  const device = createStubGpuDevice();
+  const texture = device.createTexture({
+    size: [33, 2],
+    format: 'depth32float-stencil8',
+    usage: 1,
+  });
+  const bytes = await readbackTexturePixels(device, texture, 33, 2, {
+    aspect: 'stencil-only',
+    bytesPerTexel: 1,
+  });
+  expect(bytes.byteLength).toBe(66);
+});
 
 it.each([
   { format: 'rgba16float', maxBufferSize: 256 * 1024 * 1024, allocations: 1 },

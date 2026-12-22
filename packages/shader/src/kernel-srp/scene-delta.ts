@@ -8,6 +8,8 @@ import type {
   RenderObjectId,
   TextureId,
 } from './kernel-primitives.js';
+import { kernelErr } from './kernel-primitives.js';
+import { isDirectionalShadowCaster } from './math.js';
 import type { KernelStandardLightInput } from './pipeline-types.js';
 
 export const SCENE_DELTA_MAGIC = 0x4658_4b31; // "FXK1"
@@ -33,6 +35,7 @@ export const OP_SLAB_UPSERT_NODES = 0x0c;
 export const OP_SLAB_FREE_SLOTS = 0x0d;
 export const OP_SLAB_SET_LOCAL_TRS = 0x0e;
 export const OP_SLAB_COMPUTE_SKIN_JOINTS = 0x0f;
+export const OP_SET_INSTANCE_PAYLOAD = 0x10;
 
 export interface SlabSkinJointBindingInput {
   readonly boneTransformSlot: number;
@@ -41,9 +44,12 @@ export interface SlabSkinJointBindingInput {
   readonly invBindMatrix: ArrayLike<number>;
 }
 
+const INSTANCES_FLAG_MEMBER_BOUNDS = 1 << 3;
 export const INSTANCES_FLAG_HAS_COLORS = 1 << 0;
 export const INSTANCES_FLAG_WRITE_INSTANCE_INDEX = 1 << 1;
 export const INSTANCES_FLAG_MATRICES_ARE_WORLD_SPACE = 1 << 2;
+export const INSTANCES_FLAG_HAS_CUSTOM_DATA = 1 << 4;
+export const INSTANCES_FLAG_HAS_RANDOMS = 1 << 5;
 
 export const OBJ_FLAG_VISIBLE = 1 << 0;
 export const OBJ_FLAG_CAST_SHADOW = 1 << 1;
@@ -53,6 +59,11 @@ export const OBJ_FLAG_TRANSPARENT = 1 << 4;
 export const OBJ_FLAG_MASKED = 1 << 5;
 export const OBJ_FLAG_GPU_DRIVEN = 1 << 6;
 export const OBJ_FLAG_STATIC = 1 << 7;
+export const OBJ_FLAG_RAY_TRACING_FAR_FIELD = 1 << 8;
+/** Raster-only scene row excluded from TLAS/BLAS/Surface Cache (e.g. raster LOD slots). */
+export const OBJ_FLAG_SKIP_RT = 1 << 9;
+/** RT & Surface-Cache-only proxy row (`OBJ_FLAG_VISIBLE == 0`, skipped by raster/cull passes). */
+export const OBJ_FLAG_RT_ONLY = 1 << 10;
 
 export const LIGHT_KIND_DIRECTIONAL = 0;
 export const LIGHT_KIND_POINT = 1;
@@ -101,11 +112,26 @@ export interface SceneInstanceParams {
 export interface SceneInstancedBatchInput {
   readonly objectId: RenderObjectId;
   readonly instanceCount: number;
+  /** Mesh-local min.xyz and max.xyz, before applying any member transform. */
+  readonly memberBounds?: ArrayLike<number> | undefined;
   readonly paramY?: number | undefined;
   readonly paramZ?: number | undefined;
   readonly flags?: number | undefined;
   readonly matrices?: ArrayLike<number> | undefined;
   readonly colors?: ArrayLike<number> | undefined;
+  /** UE 5.9 `NumCustomDataFloats` per instance (0 when unused). */
+  readonly numCustomDataFloats?: number | undefined;
+  /** Contiguous `numCustomDataFloats * instanceCount` floats. */
+  readonly customData?: ArrayLike<number> | undefined;
+  /** Per-instance UE 5.9 `PerInstanceRandom` values in `[0, 1)` (`instanceCount` floats). */
+  readonly randoms?: ArrayLike<number> | undefined;
+}
+
+/** Single-object UE 5.9 `FInstanceSceneData` payload row (`OP_SET_INSTANCE_PAYLOAD = 0x10`). */
+export interface SceneObjectInstancePayloadInput {
+  readonly objectId: RenderObjectId;
+  readonly randomId: number;
+  readonly customData?: ArrayLike<number> | undefined;
 }
 
 export interface LightInput {
@@ -120,6 +146,8 @@ export interface LightInput {
   readonly direction: readonly [number, number, number];
   readonly outerConeCos?: number;
   readonly color: readonly [number, number, number];
+  /** UE 5.9 `IndirectLightingIntensity` multiplier for Lumen GI/reflections (defaults to `1.0`). */
+  readonly indirectLightingIntensity?: number;
 }
 
 const ORIGIN = [0, 0, 0] as const;
@@ -578,6 +606,14 @@ export class SceneDeltaWriter {
     l: SceneLight,
     direction: readonly [number, number, number],
   ): void {
+    if (l.kind === 'directional' || l.kind === LIGHT_KIND_DIRECTIONAL) {
+      const len = Math.hypot(direction[0], direction[1], direction[2]);
+      const valid = len > 1e-6 && Number.isFinite(len);
+      this.dv.setFloat32(p + 32, valid ? direction[0] / len : 0, true);
+      this.dv.setFloat32(p + 36, valid ? direction[1] / len : -1, true);
+      this.dv.setFloat32(p + 40, valid ? direction[2] / len : 0, true);
+      return;
+    }
     const biasLight =
       l.kind === 'point'
         ? (l as SceneLight & {
@@ -694,10 +730,17 @@ export class SceneDeltaWriter {
       isPrimaryDir,
       nonPointSlots,
     );
+    const hasIndirectIntensity = l.indirectLightingIntensity !== undefined;
+    const indirectIntensity = hasIndirectIntensity
+      ? Math.max(0, Number.isFinite(l.indirectLightingIntensity) ? l.indirectLightingIntensity : 1)
+      : 1;
     this.dv.setUint32(p, (raw ? l.lightId : l.id) >>> 0, true);
     this.dv.setUint32(
       p + 4,
-      ((lightKind(l.kind) & 0xff) | ((l.castShadow ? 1 : 0) << 8) | ((slotMeta & 0xff) << 16)) >>>
+      ((lightKind(l.kind) & 0xff) |
+        ((l.castShadow ? 1 : 0) << 8) |
+        ((slotMeta & 0xff) << 16) |
+        (hasIndirectIntensity ? 1 << 24 : 0)) >>>
         0,
       true,
     );
@@ -716,7 +759,7 @@ export class SceneDeltaWriter {
     this.dv.setFloat32(p + 48, l.color[0], true);
     this.dv.setFloat32(p + 52, l.color[1], true);
     this.dv.setFloat32(p + 56, l.color[2], true);
-    this.dv.setUint32(p + 60, 0, true);
+    this.dv.setFloat32(p + 60, hasIndirectIntensity ? indirectIntensity : 0, true);
     this.writeLightShape(p, l);
     return nextNonPointSlots;
   }
@@ -733,7 +776,7 @@ export class SceneDeltaWriter {
     let nonPointSlots = 0;
     for (let i = 0; i < count; i++) {
       const l = lights[i] as SceneLight;
-      if (l.kind === 'directional' && l.castShadow === true && l.intensity > 0) {
+      if (!('lightId' in l) && isDirectionalShadowCaster(l)) {
         primaryDirIdx = i;
         nonPointSlots = Math.max(1, Math.min(4, Math.round(l.cascadeCount ?? 1)));
         break;
@@ -815,18 +858,75 @@ export class SceneDeltaWriter {
     return this;
   }
 
+  private instanceMemberBounds(
+    input: SceneInstancedBatchInput,
+    count: number,
+  ): ArrayLike<number> | undefined {
+    return count > 0 && input.memberBounds?.length === 6 ? input.memberBounds : undefined;
+  }
+
+  private writeFloat32Slice(
+    cursor: number,
+    src: ArrayLike<number>,
+    count: number,
+    fallback: number,
+  ): number {
+    if (src instanceof Float32Array && src.length >= count) {
+      this.u8.set(new Uint8Array(src.buffer, src.byteOffset, count * 4), cursor);
+    } else {
+      for (let i = 0; i < count; i++) {
+        this.dv.setFloat32(cursor + i * 4, src[i] ?? fallback, true);
+      }
+    }
+    return cursor + count * 4;
+  }
+
+  private resolveInstancesLayout(input: SceneInstancedBatchInput): {
+    count: number;
+    flags: number;
+    hasColors: boolean;
+    bounds: ArrayLike<number> | undefined;
+    numCustomFloats: number;
+    hasRandoms: boolean;
+    payloadBytes: number;
+  } {
+    const count = Math.max(0, input.instanceCount | 0);
+    const rawFlags = (input.flags ?? 0) & 0xffff;
+    const hasColors =
+      count > 0 && input.colors !== undefined && (rawFlags & INSTANCES_FLAG_HAS_COLORS) !== 0;
+    const bounds = this.instanceMemberBounds(input, count);
+    const numCustomFloats =
+      count > 0 && input.customData !== undefined
+        ? Math.max(0, Math.trunc(input.numCustomDataFloats ?? 0))
+        : 0;
+    const hasRandoms = count > 0 && input.randoms !== undefined && input.randoms.length >= count;
+    const flags =
+      (rawFlags &
+        ~(
+          INSTANCES_FLAG_HAS_COLORS |
+          INSTANCES_FLAG_MEMBER_BOUNDS |
+          INSTANCES_FLAG_HAS_CUSTOM_DATA |
+          INSTANCES_FLAG_HAS_RANDOMS
+        )) |
+      (hasColors ? INSTANCES_FLAG_HAS_COLORS : 0) |
+      (bounds ? INSTANCES_FLAG_MEMBER_BOUNDS : 0) |
+      (numCustomFloats > 0 ? INSTANCES_FLAG_HAS_CUSTOM_DATA : 0) |
+      (hasRandoms ? INSTANCES_FLAG_HAS_RANDOMS : 0);
+    const customBytes = numCustomFloats > 0 ? 4 + count * numCustomFloats * 4 : 0;
+    const randomBytes = hasRandoms ? count * 4 : 0;
+    const payloadBytes =
+      16 + count * (hasColors ? 76 : 64) + (bounds ? 24 : 0) + customBytes + randomBytes;
+    return { count, flags, hasColors, bounds, numCustomFloats, hasRandoms, payloadBytes };
+  }
+
   /**
    * Attaches (or clears when `instanceCount === 0`) a contiguous instance batch to an existing
    * `objectId` (`OP_SET_INSTANCES = 0x0A`), avoiding N individual `SceneObject` rows during
    * frustum culling and draw planning.
    */
   setInstances(input: SceneInstancedBatchInput): this {
-    const count = Math.max(0, input.instanceCount | 0);
-    let flags = (input.flags ?? 0) & 0xffff;
-    const hasColors =
-      count > 0 && input.colors !== undefined && (flags & INSTANCES_FLAG_HAS_COLORS) !== 0;
-    if (!hasColors) flags &= ~INSTANCES_FLAG_HAS_COLORS;
-    const payloadBytes = 16 + count * (hasColors ? 76 : 64);
+    const { count, flags, hasColors, bounds, numCustomFloats, hasRandoms, payloadBytes } =
+      this.resolveInstancesLayout(input);
     this.ensureCapacity(this.byteCursor + 8 + payloadBytes);
     const p = this.byteCursor;
     this.dv.setUint32(p, (OP_SET_INSTANCES | (flags << 16)) >>> 0, true);
@@ -837,26 +937,51 @@ export class SceneDeltaWriter {
     this.dv.setFloat32(p + 20, input.paramZ ?? 0, true);
     let cursor = p + 24;
     if (count > 0 && input.matrices !== undefined) {
-      const matFloats = count * 16;
-      const mats = input.matrices;
-      if (mats instanceof Float32Array && mats.length >= matFloats) {
-        this.u8.set(new Uint8Array(mats.buffer, mats.byteOffset, matFloats * 4), cursor);
-      } else {
-        for (let i = 0; i < matFloats; i++) {
-          this.dv.setFloat32(cursor + i * 4, mats[i] ?? 0, true);
-        }
-      }
-      cursor += matFloats * 4;
+      cursor = this.writeFloat32Slice(cursor, input.matrices, count * 16, 0);
     }
     if (hasColors && input.colors !== undefined) {
-      const colFloats = count * 3;
-      const cols = input.colors;
-      if (cols instanceof Float32Array && cols.length >= colFloats) {
-        this.u8.set(new Uint8Array(cols.buffer, cols.byteOffset, colFloats * 4), cursor);
-      } else {
-        for (let i = 0; i < colFloats; i++) {
-          this.dv.setFloat32(cursor + i * 4, cols[i] ?? 1, true);
-        }
+      cursor = this.writeFloat32Slice(cursor, input.colors, count * 3, 1);
+    }
+    if (bounds) {
+      cursor = this.writeFloat32Slice(cursor, bounds, 6, 0);
+    }
+    if (numCustomFloats > 0 && input.customData !== undefined) {
+      this.dv.setUint32(cursor, numCustomFloats >>> 0, true);
+      cursor = this.writeFloat32Slice(cursor + 4, input.customData, count * numCustomFloats, 0);
+    }
+    if (hasRandoms && input.randoms !== undefined) {
+      this.writeFloat32Slice(cursor, input.randoms, count, 0);
+    }
+    this.byteCursor = p + 8 + payloadBytes;
+    this.opCount += 1;
+    return this;
+  }
+
+  /**
+   * Sets UE 5.9-style per-object `RandomID` and `PerInstanceCustomData` payloads for individual
+   * or CPU-expanded scene object rows (`OP_SET_INSTANCE_PAYLOAD = 0x10`).
+   */
+  setInstancePayloads(entries: readonly SceneObjectInstancePayloadInput[]): this {
+    if (entries.length === 0) return this;
+    let payloadBytes = 4;
+    for (const entry of entries) {
+      payloadBytes += 12 + (entry.customData?.length ?? 0) * 4;
+    }
+    this.ensureCapacity(this.byteCursor + 8 + payloadBytes);
+    const p = this.byteCursor;
+    this.dv.setUint32(p, OP_SET_INSTANCE_PAYLOAD >>> 0, true);
+    this.dv.setUint32(p + 4, payloadBytes >>> 0, true);
+    this.dv.setUint32(p + 8, entries.length >>> 0, true);
+    let cursor = p + 12;
+    for (const entry of entries) {
+      const data = entry.customData;
+      const dataLen = data?.length ?? 0;
+      this.dv.setUint32(cursor, entry.objectId >>> 0, true);
+      this.dv.setFloat32(cursor + 4, entry.randomId, true);
+      this.dv.setUint32(cursor + 8, dataLen >>> 0, true);
+      cursor += 12;
+      if (dataLen > 0 && data !== undefined) {
+        cursor = this.writeFloat32Slice(cursor, data, dataLen, 0);
       }
     }
     this.byteCursor = p + 8 + payloadBytes;
@@ -887,16 +1012,29 @@ export class SceneDeltaWriter {
   }
 }
 
-/** A receiver's last accepted FXK1 revision, quantized light table, and sticky transparent sort config. */
+/** Accepted scene state. Shadow changes travel with the exact rejected bytes through retry. */
 export class KernelScenePublication {
   private acceptedRevision = 0;
   get revision(): number {
     return this.acceptedRevision;
   }
-  private pending: SceneDeltaWriter | undefined;
+  private pending:
+    | { readonly writer: SceneDeltaWriter; readonly shadowChanged: boolean }
+    | undefined;
+  private shadowCastersRevision = 0;
+  get shadowRevision(): number {
+    return this.shadowCastersRevision;
+  }
+  invalidateShadowCasters(): void {
+    this.shadowCastersRevision++;
+  }
   private previousLights: Uint8Array | undefined;
   private lightOffset = 0;
   private lightLength = 0;
+  private previousClusters = new Uint32Array(0);
+  private clusterOffset = 0;
+  private clusterLength = 0;
+  private previousClusterLength = 0;
   private lastCommittedSortConfigBits = 0;
 
   get sortConfigBits(): number {
@@ -927,7 +1065,7 @@ export class KernelScenePublication {
       elapsedSeconds,
       effectiveSortBits,
     );
-    this.lightLength = 0;
+    this.lightLength = this.clusterLength = 0;
   }
 
   lights(writer: SceneDeltaWriter, lights: readonly SceneLight[]): void {
@@ -935,18 +1073,33 @@ export class KernelScenePublication {
     this.lightLength = writer.setChangedLights(lights, this.previousLights)?.byteLength ?? 0;
   }
 
-  reject(writer: SceneDeltaWriter): void {
-    this.pending = writer.snapshot();
+  hasClusterChange(words: Uint32Array): boolean {
+    if (this.previousClusterLength !== words.length) return true;
+    for (let i = 0; i < words.length; i++) {
+      if (this.previousClusters[i] !== words[i]) return true;
+    }
+    return false;
   }
 
-  retry(receiver: RenderKernelExecutionTarget) {
-    if (!this.pending || !receiver.commitSceneDelta) return undefined;
-    const result = receiver.commitSceneDelta(this.pending);
-    if (result.ok) this.accept(this.pending);
-    return result;
+  /** Keep the offset, since the builder reuses its scratch even after a rejected submission. */
+  clusters(writer: SceneDeltaWriter, words: Uint32Array): void {
+    writer.setClusterData(words);
+    this.clusterOffset = writer.byteLength - words.byteLength;
+    this.clusterLength = words.length;
   }
 
-  accept(writer: SceneDeltaWriter): void {
+  reject(writer: SceneDeltaWriter, shadowChanged = false): void {
+    if (this.pending?.writer !== writer)
+      this.pending = { writer: writer.snapshot(), shadowChanged };
+  }
+
+  retry(receiver: Pick<RenderKernelExecutionTarget, 'commitSceneDelta'>) {
+    const pending = this.pending;
+    return pending && commitScenePublication(this, receiver, pending.writer, pending.shadowChanged);
+  }
+
+  accept(writer: SceneDeltaWriter, shadowChanged = false): void {
+    if (shadowChanged) this.invalidateShadowCasters();
     const finished = writer.finish();
     if (finished.byteLength >= SCENE_DELTA_HEADER_BYTES) {
       const dv = new DataView(finished.buffer, finished.byteOffset, finished.byteLength);
@@ -957,14 +1110,46 @@ export class KernelScenePublication {
       if (this.previousLights?.length === bytes.length) this.previousLights.set(bytes);
       else this.previousLights = bytes.slice();
     }
+    if (this.clusterLength > 0) {
+      const words = new Uint32Array(
+        finished.buffer,
+        finished.byteOffset + this.clusterOffset,
+        this.clusterLength,
+      );
+      if (this.previousClusters.length < words.length)
+        this.previousClusters = new Uint32Array(words.length);
+      this.previousClusters.set(words);
+      this.previousClusterLength = words.length;
+    }
     this.acceptedRevision++;
     this.pending = undefined;
   }
 
   clear(): void {
     this.previousLights = undefined;
+    this.previousClusters = new Uint32Array(0);
+    this.previousClusterLength = this.clusterLength = 0;
     this.pending = undefined;
-    this.acceptedRevision = this.lightLength = 0;
+    this.acceptedRevision = this.lightLength = this.shadowCastersRevision = 0;
     this.lastCommittedSortConfigBits = 0;
   }
+}
+
+export function commitScenePublication(
+  publication: Pick<KernelScenePublication, 'accept' | 'reject'>,
+  receiver: Pick<RenderKernelExecutionTarget, 'commitSceneDelta'>,
+  writer: SceneDeltaWriter,
+  shadowChanged = false,
+) {
+  if (!receiver.commitSceneDelta)
+    return kernelErr<number>(
+      'kernel-capability-unsupported',
+      'commitScenePublication',
+      'a scene delta receiver',
+      'The kernel cannot commit a scene delta.',
+    );
+  const result = receiver.commitSceneDelta(writer);
+  if (result.ok) publication.accept(writer, shadowChanged);
+  else publication.reject(writer, shadowChanged);
+  return result;
 }

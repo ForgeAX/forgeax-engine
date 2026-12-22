@@ -379,19 +379,11 @@ export async function verifyChannelReplay(
   let replaced = 0;
   const bypass = <T extends RhiCallEvent | Record<string, unknown>>(event: T): T => {
     if (event.kind !== 'createShaderModule' || typeof event.wgslCode !== 'string') return event;
-    let code = event.wgslCode.replace(
+    const code = event.wgslCode.replace(
       /fn\s+\w*lightingChannelsMatch\w*\([\s\S]*?\)\s*->\s*bool\s*\{[^}]*\}/gu,
       (source) => {
         replaced++;
         return `${source.slice(0, source.indexOf('{') + 1)} return true; }`;
-      },
-    );
-    // Forward kernel shaders also emit an inline bitwise channel predicate in the light loop.
-    code = code.replace(
-      /if\s*\(\s*\(in\.obj_meta\.y\s*&\s*light\.flags_meta\.w\)\s*==\s*0u\s*\)/gu,
-      () => {
-        replaced++;
-        return 'if (false)';
       },
     );
     return { ...event, wgslCode: code };

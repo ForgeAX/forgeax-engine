@@ -22,7 +22,6 @@
 
 export type { ManifestEntry, ParamSchemaEntry } from '@forgeax/engine-types';
 export * from './atmosphere-source.js';
-export * from './canonical-receiver-reconstruction-wgsl.js';
 export { DIRECT_DFG_LUT_SIZE, directDfgLutBytes } from './direct-dfg-lut-data.js';
 export * from './embedded-wgsl.js';
 export * from './hzb-ssr-ssao-wgsl.js';
@@ -35,8 +34,6 @@ export {
   shaderSourceDigestInput,
 } from './manifest-publication.js';
 export * from './outline-source.js';
-export { SDF_INSTANCE_WORD_GUARDS_WGSL } from './sdf-instance-word-guards-wgsl.js';
-export { SDF_SURFACE_POOL_LAYOUT } from './sdf-surface-pool-wgsl.js';
 
 import type { MaterialAsset, MaterialParameter, MaterialValue } from '@forgeax/engine-types';
 import { standardSurfaceParameters, unlitMaterialParameters } from '@forgeax/engine-types';

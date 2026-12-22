@@ -59,6 +59,7 @@ struct ViewSkylightScreenShadow {
 @group(2) @binding(12) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
 @group(2) @binding(13) var s_light_modifier: sampler;
 @group(2) @binding(14) var<storage, read> s_light_tree: array<LightTreeNode>;
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
 @group(2) @binding(32) var prefilterMap: texture_2d<f32>;
 
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
@@ -69,7 +70,7 @@ struct VsOut {
   @location(1) world_n: vec3<f32>,
   @location(2) uv: vec2<f32>,
   @location(3) @interpolate(flat) tint: vec4<f32>,
-  @location(4) @interpolate(flat) obj_meta: vec3<u32>,
+  @location(4) @interpolate(flat) obj_meta: vec4<u32>,
   @location(5) world_t: vec4<f32>,
   @location(6) v_color: vec3<f32>,
   @location(7) v_alpha: f32,
@@ -106,10 +107,10 @@ fn vs_scene_index(
   out.uv = uv;
   let has_tint = obj.params0.w > 0.0;
   out.tint = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), obj.params0, has_tint);
-  out.obj_meta = vec3<u32>(select(0u, 1u, obj.params1.z > -0.5 && obj.params1.z < 1.5), ~bitcast<u32>(obj.params1.y), bitcast<u32>(obj.params1.x));
+  out.obj_meta = vec4<u32>(select(0u, 1u, obj.params1.z > -0.5 && obj.params1.z < 1.5), ~bitcast<u32>(obj.params1.y), bitcast<u32>(obj.params1.x), obj_idx);
   let has_vcolor = tangent.w > 1.5;
   out.v_color = select(vec3<f32>(1.0, 1.0, 1.0), tangent.xyz, has_vcolor);
-  out.v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
+  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
   let has_tangent = !has_vcolor && abs(tangent.w) > 0.5;
   if (has_tangent) {
     let wt = (model_mat * vec4<f32>(tangent.xyz, 0.0)).xyz;
@@ -136,9 +137,7 @@ __FX_TPL_14__
 __FX_TPL_15__
 __FX_TPL_16__
 
-fn lightingChannelsMatch(light_mask: u32, receiver_mask: u32) -> bool {
-  return (light_mask & receiver_mask) != 0u;
-}
+__FX_CHANNELS_MATCH__
 
 fn kernel_light_in_range(_light_index: u32, _light: SceneLightGpu, _world_pos: vec3<f32>) -> bool {
   return true;
@@ -192,7 +191,7 @@ fn screen_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     }
   }
   let range_term = dot(outgoing, outgoing) * modifier.projection.z;
-  let range_factor = clamp(1.0 - range_term * range_term, 0.0, 1.0);
+  let range_factor = saturate(1.0 - range_term * range_term);
   return cookie * range_factor * range_factor;
 }
 
@@ -209,7 +208,7 @@ fn fs_forward_sun_shadow(in: VsOut, @builtin(front_facing) is_front: bool) -> @l
   let duv_dy = dpdy(mat_uv);
   let mat_flags = u32(u_mat.pbr_params.w + 0.5);
   let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);
-  let surface_mip_bias = clamp(u_view.surface_mip_bias.x + bitcast<f32>(u_view.view_flags.z), -16.0, 15.99);
+  let surface_mip_bias = bitcast<f32>(u_view.view_flags.z);
   let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, surface_mip_bias);
   let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, mat_uv, surface_mip_bias).xyz;
   let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, mat_uv, surface_mip_bias);
@@ -226,7 +225,7 @@ fn fs_forward_sun_shadow(in: VsOut, @builtin(front_facing) is_front: bool) -> @l
   let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
   var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  var alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
+  var alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a);
   var alpha_cutoff = u_mat.pbr_params.z;
   let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
   let flat_cross = cross(dpos_dy, dpos_dx);
@@ -249,9 +248,9 @@ fn fs_forward_sun_shadow(in: VsOut, @builtin(front_facing) is_front: bool) -> @l
   }
   let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
   var roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g, 0.04), normal_spread), 0.04, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  var specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
+  var metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
+  var specular_intensity = u_mat.physical2.z;
+  var ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
   var emissive = u_mat.emissive_occ.rgb * emissive_tex;__FX_TPL_19__
   let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
   let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.618034);
@@ -289,25 +288,23 @@ __FX_TPL_20__
 __FX_TPL_22__
 
   let base_diff = base * (1.0 - transmission);
-  let hemi_dir = u_view.fog_params2.yzw;
-  let hemi_len = length(hemi_dir);
-  let hemi_up = select(vec3<f32>(0.0, 1.0, 0.0), hemi_dir / hemi_len, hemi_len > 1e-4);
+  let hemi_up = u_view.fog_params2.yzw;
   let hemi = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(n, hemi_up) * 0.5 + 0.5);
-  let sky_i = max(u_view.sky_color_intensity.w, 0.0);
+  let sky_i = u_view.sky_color_intensity.w;
+  let surface_dfg = env_approximate_dfg(roughness, ndotv);
   let base_hemi_irr = hemi * sky_i;
-  let hemi_kd = eval_dielectric_diffuse_kd(f0_dielectric, dielectric_f90, roughness, metallic, ndotv);
   let screen_ao = select(
     1.0,
-    mix(1.0, screen_vis.a, clamp(u_view_skylight.flags.z, 0.0, 1.0)),
+    mix(1.0, screen_vis.a, saturate(u_view_skylight.flags.z)),
     u_view_skylight.flags.y > 0.5 && u_view_skylight.flags.z > 0.0,
   );
   let eff_ao = ao * screen_ao;
-  var ambient = base_diff * hemi_kd * base_hemi_irr * eff_ao;
+  var ambient: vec3<f32>;
   if (u_view.env_meta.x > 0.0) {
-    let ibl_scale = u_view.env_meta.x * max(u_mat.normal_extra.z, 0.0);
+    let ibl_scale = u_view.env_meta.x * u_mat.normal_extra.z;
     // Off-specular peak direction for GGX IBL (UE 5.8.1 GetOffSpecularPeakReflectionDir).
     let r2 = roughness * roughness;
-    let off_smooth = clamp(1.0 - r2, 0.0, 1.0);
+    let off_smooth = saturate(1.0 - r2);
     let off_lerp = off_smooth * (sqrt(off_smooth) + r2);
     let r_dir = normalize(mix(n, reflect(-v, n), off_lerp));
     let _er = u_view.env_rotation;
@@ -333,12 +330,14 @@ __FX_TPL_22__
       let _sh_b = vec3<f32>(dot(sh[3], _sh_quad), dot(sh[4], _sh_quad), dot(sh[5], _sh_quad));
       env_irr = max(_sh_a + _sh_b + sh[6].xyz * _sh_diff, vec3<f32>(0.0)) * ibl_scale;
     }
-    ambient = eval_ibl_multiscatter(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, eff_ao, env_rad, env_irr, 1.0);
+    ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, eff_ao, env_rad, env_irr, env_irr + base_hemi_irr, surface_dfg));
   } else {
     let sky_irradiance_only = (u_view.view_flags.x & 256u) != 0u;
     if (sky_i > 0.0 && !sky_irradiance_only) {
       let solid_rad = u_view.sky_color_intensity.rgb * sky_i;
-      ambient = eval_ibl_multiscatter(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, eff_ao, solid_rad, base_hemi_irr, 1.0);
+      ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, eff_ao, solid_rad, base_hemi_irr, base_hemi_irr, surface_dfg));
+    } else {
+      ambient = base_diff * eval_dielectric_diffuse_kd_dfg(f0_dielectric, dielectric_f90, metallic, surface_dfg) * base_hemi_irr * eff_ao;
     }
   }
   let lit_raw = (ambient + direct + emissive) * u_view.camera_pos_exposure.w;

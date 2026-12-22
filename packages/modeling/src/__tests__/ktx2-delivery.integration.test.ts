@@ -2,7 +2,7 @@ import { parseKtx2, transcodeKtx2 } from '@forgeax/engine-codec';
 import { basisEncode } from '@forgeax/engine-codec/encode';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { mipChain, normalFromHeight, textureFrom } from '..';
+import { mipChain, normalFromHeight, textureFrom } from '../bake/index';
 import { toksvigRoughness } from '../texture';
 import { encodeKtx2 } from '../tools/ktx2';
 import { decodeBcLevel } from './block-decode-support';

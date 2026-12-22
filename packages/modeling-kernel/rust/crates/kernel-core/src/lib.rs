@@ -37,17 +37,11 @@ pub mod quad;
 #[cfg(feature = "nurbs")]
 pub mod nurbs;
 
-#[cfg(feature = "brep")]
-pub mod brep;
-
 #[cfg(feature = "freeform")]
 pub mod freeform;
 
 #[cfg(feature = "drawing")]
 pub mod drawing;
-
-#[cfg(feature = "font")]
-pub mod font;
 
 #[cfg(feature = "surface")]
 pub mod surface;

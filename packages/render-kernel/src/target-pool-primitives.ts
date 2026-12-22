@@ -162,23 +162,9 @@ export class KernelExternalTargetPool<
   TTex extends ExternalAttachmentTextureLike,
   TDepth extends ExternalAttachmentTextureLike,
 > {
-  readonly entries = new Map<TRT, KernelExternalTargetEntry<TTex, TDepth>>();
+  readonly entries = new Map<TRT, KernelExternalTargetEntry<TTex, TDepth> & { release(): void }>();
   readonly cubeFaces = new WeakMap<TRT, { size: number; faces: readonly Uint16Array[] }>();
-  private readonly boundDispose = new WeakSet<TRT>();
   private sequence = 1;
-
-  private dropEntry(
-    rt: TRT,
-    entry: KernelExternalTargetEntry<TTex, TDepth>,
-    assets: KernelAssetApi,
-    bridge: ExternalTargetBridgeHooks<TTex, TDepth>,
-  ): void {
-    this.entries.delete(rt);
-    for (const tex of entry.texs) bridge.unregisterExternalTargetTexture(tex);
-    if (entry.depthRef) bridge.unregisterExternalTargetTexture(entry.depthRef);
-    for (const id of entry.tids) assets.destroyTexture(id);
-    if (entry.depthId !== undefined) assets.destroyTexture(entry.depthId);
-  }
 
   private matchesExisting(
     existing: KernelExternalTargetEntry<TTex, TDepth>,
@@ -235,7 +221,7 @@ export class KernelExternalTargetPool<
     ) {
       return existing;
     }
-    if (existing) this.dropEntry(rt, existing, assets, bridge);
+    existing?.release();
     return this.allocateEntry(
       rt,
       textures,
@@ -270,6 +256,26 @@ export class KernelExternalTargetPool<
       ),
     );
     const tids: TextureId[] = [];
+    const texs = [...textures];
+    const depthRef = rt.depthTexture;
+    let depthId: TextureId | undefined;
+    const registrations: string[] = [];
+    let registeredColors = 0;
+    let registeredDepth = false;
+    let released = false;
+    // One registration and one lifetime for each attachment, including partial allocation.
+    const release = () => {
+      if (released) return;
+      released = true;
+      rt.removeEventListener?.('dispose', release);
+      this.entries.delete(rt);
+      for (const key of registrations) renderer.unregisterExternalTexture(key);
+      for (let i = 0; i < registeredColors; i++)
+        bridge.unregisterExternalTargetTexture(texs[i] as TTex);
+      if (registeredDepth && depthRef) bridge.unregisterExternalTargetTexture(depthRef);
+      for (const id of tids) assets.destroyTexture(id);
+      if (depthId !== undefined) assets.destroyTexture(depthId);
+    };
     try {
       for (let i = 0; i < fmts.length; i++) {
         tids.push(
@@ -286,7 +292,7 @@ export class KernelExternalTargetPool<
           ),
         );
       }
-      const depthId = wantDepth
+      depthId = wantDepth
         ? unwrapKernelResult(
             assets.createTexture({
               width,
@@ -302,53 +308,39 @@ export class KernelExternalTargetPool<
       const mipGens: TextureId[] = [];
       tids.forEach((tid, idx) => {
         const key = `three-rt-tex-${this.sequence++}`;
-        renderer.registerExternalTexture(`three:${key}`, tid);
         renderer.registerExternalTexture(key, tid);
-        const targetTex = textures[idx];
-        if (targetTex) bridge.registerExternalTargetTexture(targetTex, key, tid);
+        registrations.push(key);
+        bridge.registerExternalTargetTexture(texs[idx] as TTex, key, tid);
+        registeredColors++;
         if ((mips[idx] ?? 1) > 1) mipGens.push(tid);
       });
-      if (depthId !== undefined && rt.depthTexture) {
-        const depthKey = `three-rt-depth-${this.sequence++}`;
-        renderer.registerExternalTexture(`three:${depthKey}`, depthId);
-        renderer.registerExternalTexture(depthKey, depthId);
-        bridge.registerExternalTargetTexture(rt.depthTexture, depthKey, depthId, false);
+      if (depthId !== undefined && depthRef) {
+        const key = `three-rt-depth-${this.sequence++}`;
+        renderer.registerExternalTexture(key, depthId);
+        registrations.push(key);
+        bridge.registerExternalTargetTexture(depthRef, key, depthId, false);
+        registeredDepth = true;
       }
-      const entry: KernelExternalTargetEntry<TTex, TDepth> = {
+      const entry = {
         tids,
-        texs: [...textures],
+        texs,
         fmts,
         mips,
         mipGens,
         depthId,
-        depthRef: rt.depthTexture,
+        depthRef,
         isCube,
         w: width,
         h: height,
+        release,
       };
       this.entries.set(rt, entry);
-      this.bindDisposeListener(rt, assets, bridge);
+      rt.addEventListener?.('dispose', release);
       return entry;
     } catch (err) {
-      for (const id of tids) assets.destroyTexture(id);
+      release();
       throw err;
     }
-  }
-
-  private bindDisposeListener(
-    rt: TRT,
-    assets: KernelAssetApi,
-    bridge: ExternalTargetBridgeHooks<TTex, TDepth>,
-  ): void {
-    if (this.boundDispose.has(rt) || typeof rt.addEventListener !== 'function') return;
-    this.boundDispose.add(rt);
-    const onDispose = () => {
-      rt.removeEventListener?.('dispose', onDispose);
-      this.boundDispose.delete(rt);
-      const cur = this.entries.get(rt);
-      if (cur) this.dropEntry(rt, cur, assets, bridge);
-    };
-    rt.addEventListener('dispose', onDispose);
   }
 
   async readPixels(
@@ -414,13 +406,8 @@ export class KernelExternalTargetPool<
     return bytes;
   }
 
-  disposeAll(assets?: KernelAssetApi, bridge?: ExternalTargetBridgeHooks<TTex, TDepth>): void {
-    if (assets && bridge) {
-      for (const [rt, entry] of Array.from(this.entries.entries())) {
-        this.dropEntry(rt, entry, assets, bridge);
-      }
-    }
-    this.entries.clear();
+  disposeAll(_assets?: KernelAssetApi, _bridge?: ExternalTargetBridgeHooks<TTex, TDepth>): void {
+    for (const entry of this.entries.values()) entry.release();
   }
 }
 
@@ -968,6 +955,7 @@ function canRenderDirectToSurface<TTex, TDepth>(
   return (
     !cam.ao?.enabled &&
     !cam.bloom?.enabled &&
+    !cam.localExposure &&
     !cam.fxaa &&
     !p.sync.hasTransmission &&
     !hasActiveStandardOutputEffects(cam.outputEffects)

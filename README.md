@@ -102,7 +102,7 @@ To reproduce a specific setup, install the exact version from its release notes.
 See the [Engine package guide](packages/engine/README.md#create-a-project) for
 local package testing.
 
-`game-3d` is a third-person reference; `empty` is a minimal start. Read the generated README and skills, then see [Engine](packages/engine/README.md) and the [CLI guide](skills/forgeax-engine-cli/SKILL.md).
+`game-3d` is a third-person reference; `empty` is a minimal start. Read the generated README and skills, then see [Engine](packages/engine/README.md) and the [CLI guide](packages/devkit/features/devkit-cli-workflow.md).
 
 <details>
 <summary>Run and verify</summary>

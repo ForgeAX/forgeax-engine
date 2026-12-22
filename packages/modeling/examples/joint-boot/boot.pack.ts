@@ -1,4 +1,4 @@
-import { meshJobSources } from '@forgeax/engine-modeling';
+import { meshJobSources } from '@forgeax/engine-modeling/tools';
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { BOOT_JOB } from './boot.ts';
 

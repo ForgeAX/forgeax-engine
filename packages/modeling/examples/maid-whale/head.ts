@@ -1,4 +1,5 @@
-import { type Model, model, SurfaceQuery, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
 import { HEAD_PLAN, headCage, TURNS } from './head-plan.ts';
 
 /**
@@ -149,7 +150,8 @@ function seamStrip(head: Model, seam: readonly P3[], neck: readonly P3[]): void 
 /** Rebuilds the head and neck on the G5 figure before it is faceted, as facets (no group facets them again). */
 export function rebuildHead(m: Model): void {
   const skin = sel.tag('head').minus(sel.tag('hair'));
-  const q = SurfaceQuery.of(m.editMesh, skin.evaluate(m.editMesh));
+  const mesh = m.readSnapshot();
+  const q = SurfaceQuery.of(mesh, skin.evaluate(mesh));
   if (!q.ok) throw q.error;
   // The G2 head and its neck column go; the trunk's top ring is the seam.
   m.delete(skin);
@@ -185,7 +187,7 @@ export function rebuildHead(m: Model): void {
   }
   if (seam.length !== cage.boundary) throw new Error(`maid-whale head: neck seam has ${seam.length} vertices, the cage ${cage.boundary} meridians`);
   head.weld({ distance: 1e-7 });
-  head.tag(sel.createdBy('head-face'), 'face-plane');
+  head.attributes(sel.createdBy('head-face'), { tag: 'face-plane' });
   // The form: the cage's limit surface. The facets are an even tiling of the cage (its neck ring
   // pinned for the seam strip) wrapped onto that surface, so they keep the planned form.
   const smooth = model();

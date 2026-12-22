@@ -18,10 +18,10 @@ import {
   type TextureId,
   validateRenderProfile,
 } from '@forgeax/engine-render-kernel';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { EcsAutowireSync, resolveKernelHwrtCapability } from '../../bridge/feature-syncers';
 import { Camera, perspective } from '../../components/camera';
-import { DirectionalLight, Skylight } from '../../components/index';
+import { Atmosphere, DirectionalLight, Skylight } from '../../components/index';
 import { createViewportOutputExtension } from '../../debug-view';
 import { createKernelRenderHost } from '../kernel-render-host';
 
@@ -73,6 +73,7 @@ function createMockKernel(options: {
   };
 
   const recorder = new FrameRecorder();
+  let nextCullId = 1;
   const kernel: RenderKernelExecutionTarget = {
     backendKind: options.backendKind,
     supportsScene4Bgl: true,
@@ -82,17 +83,21 @@ function createMockKernel(options: {
     assets,
     beginFrame: (_frameId, _w, _h) => {
       recorder.reset();
+      nextCullId = 1;
       return ok(recorder);
     },
     cull: () =>
       ok({
-        visibleCount: 0,
-        culledCount: 0,
-        drawCalls: 0,
+        cullId: nextCullId++ as KernelCullSummary['cullId'],
+        candidateCount: 0,
+        visibleOpaqueCount: 0,
+        visibleMaskedCount: 0,
+        visibleTransparentCount: 0,
+        visibleShadowCasterCount: 0,
         visibleBoundsMin: [0, 0, 0],
         visibleBoundsMax: [0, 0, 0],
         visibleLights: [],
-      } as KernelCullSummary),
+      } satisfies KernelCullSummary),
     submitFrame: () => ok({ frameId: 1, status: 'submitted' as const, submittedCommands: 0 }),
   };
 
@@ -274,6 +279,55 @@ describe('resolveKernelHwrtCapability', () => {
 });
 
 describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
+  it('rejects physical sky mixed with ambient before submitting, then accepts a corrected edit', () => {
+    const { kernel } = createMockKernel({ backendKind: 'rust-wgpu-wasm' });
+    const host = createKernelRenderHost(kernel, {
+      headless: true,
+      autoSyncEcsFeatures: false,
+    }).unwrap();
+    const world = createBasicWorld();
+    const [first] = Array.from(world.query({ read: [Skylight] }).unwrap());
+    if (!first) throw new Error('Missing Skylight fixture');
+    const sky = first.entity;
+    const render = () => host.renderWorld(world, { width: 64, height: 64 });
+    try {
+      world.spawn({ component: Atmosphere, data: { backgroundOnly: true } }).unwrap();
+      expect(render().ok).toBe(true);
+      for (const intensity of [0, 1]) {
+        world.set(sky, Skylight, { ambientIrradiance: [0.1, 0, 0], intensity }).unwrap();
+        const rejected = render();
+        expect(rejected.ok).toBe(false);
+        if (!rejected.ok) {
+          expect(rejected.error.owner).toBe('Skylight.ambientIrradiance');
+          expect(rejected.error.handle).toBe(Number(sky));
+        }
+        expect(host.getSkylightDiagnostics()?.conflict).toBe(
+          'physical-sky-ambient-irradiance-forbidden',
+        );
+      }
+      world.set(sky, Skylight, { ambientIrradiance: [0, 0, 0], intensity: 1 }).unwrap();
+      expect(render().ok).toBe(true);
+      expect(host.getSkylightDiagnostics()?.conflict).toBeNull();
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('reads the selected Skylight once for extraction, feature sync and resource binding', () => {
+    const { kernel } = createMockKernel({ backendKind: 'rust-wgpu-wasm' });
+    const host = createKernelRenderHost(kernel, { headless: true }).unwrap();
+    const world = createBasicWorld();
+    const queries = vi.spyOn(world, 'query');
+    try {
+      expect(host.renderWorld(world, { width: 64, height: 64 }).ok).toBe(true);
+      expect(queries.mock.calls.filter(([q]) => q.read?.includes(Skylight))).toHaveLength(1);
+      expect(host.getSkylightDiagnostics()?.source).toBe('legacy-hemisphere');
+    } finally {
+      queries.mockRestore();
+      host.dispose();
+    }
+  });
+
   it('falls back honestly to off on no-HWRT backends without compiling ray-query shaders', () => {
     const { kernel, tracker } = createMockKernel({
       backendKind: 'rust-wgpu-wasm',
@@ -367,15 +421,27 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
 
       // Turn ON again with irradiance-field gather without re-registering shaders
       const shaderCountBefore = tracker.registeredShaders.length;
-      expect(host.setGiConfig({ mode: 'lumen-hwrt', gather: 'irradiance-field' }).ok).toBe(true);
+      expect(
+        host.setGiConfig({
+          mode: 'lumen-hwrt',
+          gather: 'irradiance-field',
+          reflectionsEnabled: false,
+        }).ok,
+      ).toBe(true);
       expect(tracker.registeredShaders.length).toBe(shaderCountBefore);
-      expect(host.getGiDiagnostics()).toMatchObject({
+      expect(host.renderWorld(world, { width: 64, height: 64 }).ok).toBe(true);
+      const ifDiag = host.getGiDiagnostics();
+      expect(ifDiag).toMatchObject({
         requestedMode: 'lumen-hwrt',
         effectiveMode: 'lumen-hwrt',
         gather: 'irradiance-field',
         fallbackReason: null,
         active: true,
       });
+      // Re-configuring an existing Lumen feature must forward setParams() so screen-probe and
+      // reflection passes are genuinely skipped rather than staying stuck on the first config.
+      expect(ifDiag.activePasses.some((p) => p.includes('.sp-'))).toBe(false);
+      expect(ifDiag.activePasses.some((p) => p.includes('.refl-'))).toBe(false);
     } finally {
       host.dispose();
     }
@@ -533,5 +599,88 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
     });
     expect(resolved.effectiveMode).toBe('surface-cache-cards-3d');
     expect(resolved.topologyBucket).toBe('lighting-only');
+  });
+
+  it('admits Deferred G-Buffer unpack and reports pipeline-missing-gbuffer when a path omits GBuffer', () => {
+    const { kernel } = createMockKernel({
+      backendKind: 'rust-wgpu-native',
+      supportsSceneAccel: true,
+    });
+    const host = createKernelRenderHost(kernel, {
+      headless: true,
+      gi: { mode: 'lumen-hwrt', gather: 'screen-probe' },
+    }).unwrap();
+    const world = createBasicWorld();
+
+    try {
+      // Deferred full path must admit Lumen via deferred-gbuf-unpack and composite.
+      expect(
+        host.renderWorld(world, {
+          width: 64,
+          height: 64,
+          renderPath: 'deferred',
+        }).ok,
+      ).toBe(true);
+      const defDiag = host.getGiDiagnostics();
+      expect(defDiag.active).toBe(true);
+      expect(defDiag.effectiveMode).toBe('lumen-hwrt');
+      expect(defDiag.fallbackReason).toBeNull();
+      expect(defDiag.activePasses).toContain('kernel.lumen-hwrt.deferred-gbuf-unpack');
+      expect(defDiag.activePasses).toContain('kernel.lumen-hwrt.composite');
+
+      // Deferred compact path (r32uint) must also admit Lumen cleanly.
+      expect(
+        host.renderWorld(world, {
+          width: 64,
+          height: 64,
+          renderPath: 'deferred',
+          compactGbuffer: true,
+        }).ok,
+      ).toBe(true);
+      const compactDiag = host.getGiDiagnostics();
+      expect(compactDiag.active).toBe(true);
+      expect(compactDiag.effectiveMode).toBe('lumen-hwrt');
+      expect(compactDiag.fallbackReason).toBeNull();
+      expect(compactDiag.activePasses).toContain('kernel.lumen-hwrt.deferred-gbuf-unpack');
+
+      // Forward without MRT GBuffer does not admit Lumen: diagnostics must honestly report fallback.
+      expect(
+        host.renderWorld(world, {
+          width: 64,
+          height: 64,
+          renderPath: 'forward',
+          mrtGBuffer: false,
+        }).ok,
+      ).toBe(true);
+      const skippedDiag = host.getGiDiagnostics();
+      expect(skippedDiag).toEqual({
+        requestedMode: 'lumen-hwrt',
+        effectiveMode: 'off',
+        gather: 'screen-probe',
+        fallbackReason: 'pipeline-missing-gbuffer',
+        active: false,
+        activePasses: [],
+      });
+      const featureEntry = host
+        .getFeatureDiagnostics()
+        .find((d) => d.identity === LUMEN_HWRT_FEATURE_IDENTITY);
+      expect(featureEntry?.status).toBe('disabled');
+
+      // Switching back to Deferred immediately recovers active Lumen diagnostics.
+      expect(
+        host.renderWorld(world, {
+          width: 64,
+          height: 64,
+          renderPath: 'deferred',
+        }).ok,
+      ).toBe(true);
+      const recoveredDiag = host.getGiDiagnostics();
+      expect(recoveredDiag.active).toBe(true);
+      expect(recoveredDiag.effectiveMode).toBe('lumen-hwrt');
+      expect(recoveredDiag.fallbackReason).toBeNull();
+      expect(recoveredDiag.activePasses).toContain('kernel.lumen-hwrt.composite');
+    } finally {
+      host.dispose();
+    }
   });
 });

@@ -40,7 +40,7 @@ impl WgpuKernelExecutor {
                 wgpu::TextureFormat::Rgba8Unorm,
             ),
         );
-        let scene_4bgl = Self::init_scene_4bgl(adapter.as_ref(), &device, &queue);
+        let scene_4bgl = Self::init_scene_4bgl(&backend_name, adapter.as_ref(), &device, &queue, None, None);
         let pipeline_cache = adapter
             .as_ref()
             .and_then(|a| crate::pipeline_cache::PersistentPipelineCache::load(a, &device));
@@ -85,7 +85,11 @@ impl WgpuKernelExecutor {
             borrowed_textures: HashSet::new(),
             dynamic_textures: HashMap::new(),
             buffers: HashMap::new(),
+            buffer_write_gen: HashMap::new(),
+            next_buffer_write_gen: 1,
+            material_rt_wpo_shaders: HashMap::new(),
             samplers: HashMap::new(),
+            sampler_address_modes: HashMap::new(),
             shaders: HashMap::new(),
             materials: SlotVec::new(),
             pool_textures: HashMap::new(),

@@ -4,10 +4,13 @@
 //
 // Zero overhead when unused: non-streamed Cluster LOD assets never instantiate this manager.
 
+import { buildStreamingSnapshotMaterialFallback } from './cluster-lod-multimaterial.js';
 import {
   CLUSTER_LOD_CLUSTER_STRIDE_BYTES,
   CLUSTER_LOD_GROUP_STRIDE_BYTES,
   type ClusterLodAssetTables,
+  type ClusterLodFallbackSubmeshItem,
+  type ClusterLodMaterialRangeItem,
 } from './cluster-lod-types.js';
 
 export type ClusterLodPageResidencyState =
@@ -85,6 +88,10 @@ export interface ClusterLodStreamingRootPackView {
   readonly pageDirectory: readonly ClusterLodStreamingPageDirEntryView[];
   readonly groupRequiredPages: readonly (readonly number[])[];
   readonly clusterPageIds: Int32Array;
+  readonly materialSlots?: readonly number[] | undefined;
+  readonly rootFallbackIndices?: Uint32Array | undefined;
+  readonly rootFallbackSubmeshes?: readonly ClusterLodFallbackSubmeshItem[] | undefined;
+  readonly clusterMaterialRanges?: readonly (readonly ClusterLodMaterialRangeItem[])[] | undefined;
 }
 
 export interface ClusterLodStreamingDetailPageView {
@@ -123,7 +130,18 @@ export interface ClusterLodStreamingSlotRecord {
   pageId: number;
   bytes: number;
   state: 'free' | 'active' | 'retiring';
+  lastReaderFrame: number;
   retiredAtFrame: number;
+}
+
+export interface ClusterLodReclaimedSlotEvent {
+  readonly slotId: number;
+  readonly prevAssetKey: string | undefined;
+  readonly prevAssetGeneration: number;
+  readonly prevPageId: number;
+  readonly lastReaderFrame: number;
+  readonly retiredAtFrame: number;
+  readonly reclaimedAtFrame: number;
 }
 
 export interface ClusterLodStreamingResidencyDiagnostics {
@@ -224,9 +242,13 @@ export type ClusterLodPreparedRootAdmission =
 export class ClusterLodStreamingResidencyManager {
   private readonly rootBudgetBytes: number;
   private readonly slots: ClusterLodStreamingSlotRecord[];
+  private activeSlotLimit: number;
+  private readonly reclaimedSlotHistory: ClusterLodReclaimedSlotEvent[] = [];
+  private totalReclaimedPhysicalSlots = 0;
   private readonly assets = new Map<string, TrackedStreamedAsset>();
   private currentFrame = 0;
   private completedFrame = 0;
+  private explicitReaderTracking = false;
   private globalPublishedGen = 0;
   private nextUploadToken = 0;
   private rootResidentBytes = 0;
@@ -243,6 +265,7 @@ export class ClusterLodStreamingResidencyManager {
   constructor(options?: ClusterLodStreamingResidencyOptions) {
     this.rootBudgetBytes = Math.max(1024, options?.rootBudgetBytes ?? 64 * 1024 * 1024);
     const slotCount = Math.max(1, options?.physicalSlotCount ?? 128);
+    this.activeSlotLimit = slotCount;
     this.slots = Array.from({ length: slotCount }, (_, slotId) => ({
       slotId,
       assetKey: undefined,
@@ -250,12 +273,58 @@ export class ClusterLodStreamingResidencyManager {
       pageId: -1,
       bytes: 0,
       state: 'free',
+      lastReaderFrame: 0,
       retiredAtFrame: 0,
     }));
   }
 
+  setActivePhysicalSlotLimit(limit: number | undefined): void {
+    this.activeSlotLimit =
+      limit !== undefined && Number.isFinite(limit) && limit >= 1
+        ? Math.min(this.slots.length, Math.trunc(limit))
+        : this.slots.length;
+  }
+
+  getActivePhysicalSlotLimit(): number {
+    return this.activeSlotLimit;
+  }
+
   beginFrame(frameId: number): void {
     this.currentFrame = Math.max(this.currentFrame, frameId | 0);
+  }
+
+  /**
+   * Records that submitted GPU frame `frameId` actually bound the currently published
+   * snapshots (and their active detail page slots).
+   */
+  setExplicitReaderTracking(enabled: boolean): void {
+    this.explicitReaderTracking = enabled;
+  }
+
+  recordReaderFrame(frameId: number, assetKeys?: ReadonlySet<string>): void {
+    this.explicitReaderTracking = true;
+    const f = frameId | 0;
+    if (f <= 0) return;
+    for (const slot of this.slots) {
+      if (
+        slot.state === 'active' &&
+        slot.assetKey !== undefined &&
+        (assetKeys === undefined || assetKeys.has(slot.assetKey))
+      ) {
+        const snap = this.assets.get(slot.assetKey)?.lastPublished;
+        if (snap?.activeDetailPages.includes(slot.pageId)) {
+          slot.lastReaderFrame = Math.max(slot.lastReaderFrame, f);
+        }
+      }
+    }
+  }
+
+  getReclaimedSlotHistory(): readonly ClusterLodReclaimedSlotEvent[] {
+    return [...this.reclaimedSlotHistory];
+  }
+
+  getTotalReclaimedSlots(): number {
+    return this.totalReclaimedPhysicalSlots;
   }
 
   /**
@@ -267,11 +336,23 @@ export class ClusterLodStreamingResidencyManager {
     let reclaimed = 0;
     for (const slot of this.slots) {
       if (slot.state === 'retiring' && slot.retiredAtFrame <= this.completedFrame) {
+        this.totalReclaimedPhysicalSlots += 1;
+        this.reclaimedSlotHistory.push({
+          slotId: slot.slotId,
+          prevAssetKey: slot.assetKey,
+          prevAssetGeneration: slot.assetGeneration,
+          prevPageId: slot.pageId,
+          lastReaderFrame: slot.lastReaderFrame,
+          retiredAtFrame: slot.retiredAtFrame,
+          reclaimedAtFrame: this.completedFrame,
+        });
+        if (this.reclaimedSlotHistory.length > 128) this.reclaimedSlotHistory.shift();
         slot.state = 'free';
         slot.assetKey = undefined;
         slot.assetGeneration = 0;
         slot.pageId = -1;
         slot.bytes = 0;
+        slot.lastReaderFrame = 0;
         slot.retiredAtFrame = 0;
         reclaimed++;
       }
@@ -282,8 +363,33 @@ export class ClusterLodStreamingResidencyManager {
   private retireSlot(slotId: number, retireFrame: number): void {
     const slot = this.slots[slotId];
     if (slot === undefined || slot.state !== 'active') return;
+    const effectiveLastReader =
+      this.explicitReaderTracking || slot.lastReaderFrame > 0 ? slot.lastReaderFrame : retireFrame;
+    if (effectiveLastReader <= this.completedFrame) {
+      if (effectiveLastReader > 0) {
+        this.totalReclaimedPhysicalSlots += 1;
+        this.reclaimedSlotHistory.push({
+          slotId: slot.slotId,
+          prevAssetKey: slot.assetKey,
+          prevAssetGeneration: slot.assetGeneration,
+          prevPageId: slot.pageId,
+          lastReaderFrame: slot.lastReaderFrame,
+          retiredAtFrame: effectiveLastReader,
+          reclaimedAtFrame: this.completedFrame,
+        });
+        if (this.reclaimedSlotHistory.length > 128) this.reclaimedSlotHistory.shift();
+      }
+      slot.state = 'free';
+      slot.assetKey = undefined;
+      slot.assetGeneration = 0;
+      slot.pageId = -1;
+      slot.bytes = 0;
+      slot.lastReaderFrame = 0;
+      slot.retiredAtFrame = 0;
+      return;
+    }
     slot.state = 'retiring';
-    slot.retiredAtFrame = Math.max(retireFrame, this.currentFrame);
+    slot.retiredAtFrame = effectiveLastReader;
   }
 
   private allocatePhysicalSlot(
@@ -292,13 +398,15 @@ export class ClusterLodStreamingResidencyManager {
     pageId: number,
     bytes: number,
   ): number {
-    for (const slot of this.slots) {
-      if (slot.state === 'free') {
+    for (let i = 0; i < this.activeSlotLimit; i++) {
+      const slot = this.slots[i];
+      if (slot !== undefined && slot.state === 'free') {
         slot.state = 'active';
         slot.assetKey = assetKey;
         slot.assetGeneration = assetGeneration;
         slot.pageId = pageId;
         slot.bytes = bytes;
+        slot.lastReaderFrame = 0;
         slot.retiredAtFrame = 0;
         return slot.slotId;
       }
@@ -650,6 +758,7 @@ export class ClusterLodStreamingResidencyManager {
         slot.assetGeneration = 0;
         slot.pageId = -1;
         slot.bytes = 0;
+        slot.lastReaderFrame = 0;
         slot.retiredAtFrame = 0;
       }
       p.slotId = -1;
@@ -692,7 +801,11 @@ export class ClusterLodStreamingResidencyManager {
    * Device-loss recovery: drops all GPU detail pages immediately and republishes ONLY Root Packs
    * (`R`) first so rendering resumes immediately while detail pages re-stream cleanly.
    */
-  recoverDeviceRootFirst(): ClusterLodPublishedStreamingSnapshot[] {
+  /**
+   * Resets detail pages and physical slots for device recovery and returns uncommitted Root Pack
+   * snapshots (each asset stays `dirtyPublication = true` until `commitPublishedSnapshot`).
+   */
+  prepareDeviceRecoveryRootSnapshots(): ClusterLodPublishedStreamingSnapshot[] {
     this.deviceRecoveries++;
     this.nextUploadToken++;
     for (const slot of this.slots) {
@@ -701,6 +814,7 @@ export class ClusterLodStreamingResidencyManager {
       slot.assetGeneration = 0;
       slot.pageId = -1;
       slot.bytes = 0;
+      slot.lastReaderFrame = 0;
       slot.retiredAtFrame = 0;
     }
     const snapshots: ClusterLodPublishedStreamingSnapshot[] = [];
@@ -712,12 +826,71 @@ export class ClusterLodStreamingResidencyManager {
         p.uploadToken = 0;
         p.bytes = 0;
       }
+      asset.lastPublished = undefined;
       asset.dirtyPublication = true;
-      const snap = this.buildAssetSnapshot(asset);
-      this.commitPublishedSnapshot(snap);
-      snapshots.push(snap);
+      snapshots.push(this.buildAssetSnapshot(asset));
     }
     return snapshots;
+  }
+
+  recoverDeviceRootFirst(): ClusterLodPublishedStreamingSnapshot[] {
+    const snapshots = this.prepareDeviceRecoveryRootSnapshots();
+    for (const snap of snapshots) {
+      this.commitPublishedSnapshot(snap);
+    }
+    return snapshots;
+  }
+
+  previewSnapshotWithoutPage(
+    assetKey: string,
+    excludedPageId: number,
+  ): ClusterLodPublishedStreamingSnapshot | undefined {
+    const asset = this.assets.get(assetKey);
+    if (asset === undefined) return undefined;
+    return this.buildAssetSnapshot(asset, { excludedPageId, previewOnly: true });
+  }
+
+  previewSnapshotWithoutPages(
+    assetKey: string,
+    excludedPageIds: ReadonlySet<number>,
+  ): ClusterLodPublishedStreamingSnapshot | undefined {
+    const asset = this.assets.get(assetKey);
+    if (asset === undefined) return undefined;
+    return this.buildAssetSnapshot(asset, { excludedPageIds, previewOnly: true });
+  }
+
+  removeAsset(assetKey: string): boolean {
+    const asset = this.assets.get(assetKey);
+    if (asset === undefined) return false;
+    this.nextUploadToken++;
+    this.rootResidentBytes = Math.max(0, this.rootResidentBytes - asset.rootBytes);
+    for (const p of asset.pages.values()) {
+      if (p.slotId >= 0) {
+        this.retireSlot(p.slotId, this.currentFrame);
+        p.slotId = -1;
+      }
+      p.state = 'absent';
+      p.decoded = undefined;
+      p.uploadToken = 0;
+      p.bytes = 0;
+    }
+    this.assets.delete(assetKey);
+    return true;
+  }
+
+  clear(): void {
+    this.nextUploadToken++;
+    this.rootResidentBytes = 0;
+    this.assets.clear();
+    for (const slot of this.slots) {
+      slot.state = 'free';
+      slot.assetKey = undefined;
+      slot.assetGeneration = 0;
+      slot.pageId = -1;
+      slot.bytes = 0;
+      slot.lastReaderFrame = 0;
+      slot.retiredAtFrame = 0;
+    }
   }
 
   /**
@@ -726,24 +899,42 @@ export class ClusterLodStreamingResidencyManager {
    * `commitPublishedSnapshot(snap)` only after registration succeeds, so failed publications
    * preserve the prior version and remain retryable.
    */
-  preparePendingSnapshots(): ClusterLodPublishedStreamingSnapshot[] {
+  preparePendingSnapshots(options?: {
+    readonly onlyAssetKeys?: ReadonlySet<string>;
+    readonly rootOnly?: boolean;
+  }): ClusterLodPublishedStreamingSnapshot[] {
     const out: ClusterLodPublishedStreamingSnapshot[] = [];
     for (const asset of this.assets.values()) {
       if (!asset.dirtyPublication) continue;
-      out.push(this.buildAssetSnapshot(asset));
+      if (options?.onlyAssetKeys !== undefined && !options.onlyAssetKeys.has(asset.assetKey)) {
+        continue;
+      }
+      out.push(this.buildAssetSnapshot(asset, { rootOnly: options?.rootOnly === true }));
     }
     return out;
   }
 
   /** Commits a prepared snapshot after GPU publication succeeds. */
-  commitPublishedSnapshot(snapshot: ClusterLodPublishedStreamingSnapshot): boolean {
+  commitPublishedSnapshot(
+    snapshot: ClusterLodPublishedStreamingSnapshot,
+    options?: { readonly keepDirtyIfResidentPagesPending?: boolean },
+  ): boolean {
     const asset = this.assets.get(snapshot.assetKey);
     if (asset === undefined || asset.rootPack.generation !== snapshot.assetGeneration) {
       return false;
     }
     asset.publishedGeneration = snapshot.publishedGeneration;
     asset.lastPublished = snapshot;
-    asset.dirtyPublication = false;
+    let hasUnpublishedResident = false;
+    if (options?.keepDirtyIfResidentPagesPending === true) {
+      for (const p of asset.pages.values()) {
+        if (p.state === 'resident' && !snapshot.activeDetailPages.includes(p.pageId)) {
+          hasUnpublishedResident = true;
+          break;
+        }
+      }
+    }
+    asset.dirtyPublication = hasUnpublishedResident;
     return true;
   }
 
@@ -928,6 +1119,7 @@ export class ClusterLodStreamingResidencyManager {
   ): {
     readonly oldToNewCluster: Int32Array;
     readonly pubClusters: readonly {
+      readonly sourceClusterId: number;
       readonly producer: number;
       readonly consumer: number;
       readonly firstIndex: number;
@@ -940,6 +1132,7 @@ export class ClusterLodStreamingResidencyManager {
     const beyondRoot = root.groupCount + 1;
     const oldToNewCluster = new Int32Array(root.totalClusterCount).fill(-1);
     const pubClusters: {
+      sourceClusterId: number;
       producer: number;
       consumer: number;
       firstIndex: number;
@@ -975,6 +1168,7 @@ export class ClusterLodStreamingResidencyManager {
         fallbackIndicesArr,
       );
       pubClusters.push({
+        sourceClusterId: cid,
         producer: pubProd,
         consumer: pubCons,
         firstIndex,
@@ -995,6 +1189,7 @@ export class ClusterLodStreamingResidencyManager {
     pubGroupOrder: readonly number[],
     pubLevels: readonly { readonly firstGroup: number; readonly groupCount: number }[],
     pubClusters: readonly {
+      readonly sourceClusterId: number;
       readonly producer: number;
       readonly consumer: number;
       readonly firstIndex: number;
@@ -1051,6 +1246,19 @@ export class ClusterLodStreamingResidencyManager {
     }
 
     const inputsU32 = new Uint32Array(pubInputsArr);
+    const hasExplicitMaterialRanges =
+      root.materialSlots !== undefined &&
+      root.materialSlots.length >= 1 &&
+      root.clusterMaterialRanges !== undefined;
+    const multiFb = hasExplicitMaterialRanges
+      ? buildStreamingSnapshotMaterialFallback({
+          materialSlots: root.materialSlots as readonly number[],
+          pubClusters,
+          allIndices: indicesU32,
+          rootClusterMaterialRanges:
+            root.clusterMaterialRanges as readonly (readonly ClusterLodMaterialRangeItem[])[],
+        })
+      : undefined;
     return {
       generation: candidatePublishedGen,
       groupCount: pubGroupOrder.length,
@@ -1063,18 +1271,46 @@ export class ClusterLodStreamingResidencyManager {
       clustersBytes,
       inputsBytes: new Uint8Array(inputsU32.buffer, inputsU32.byteOffset, inputsU32.byteLength),
       indices: indicesU32,
-      fallbackIndices: fallbackU32,
+      fallbackIndices: multiFb?.fallbackIndices ?? fallbackU32,
       boundsMin: root.boundsMin,
       boundsMax: root.boundsMax,
       boundsSphere: root.boundsSphere,
+      ...(multiFb !== undefined
+        ? {
+            materialSlots: multiFb.materialSlots,
+            fallbackSubmeshes: multiFb.fallbackSubmeshes,
+            clusterMaterialRanges: multiFb.pubClusterMaterialRanges,
+          }
+        : {
+            materialSlots: root.materialSlots ?? [0],
+            fallbackSubmeshes: [
+              {
+                firstIndex: 0,
+                indexCount: fallbackU32.length,
+                materialSlot: root.materialSlots?.[0] ?? 0,
+              },
+            ],
+          }),
     };
   }
 
-  private buildAssetSnapshot(asset: TrackedStreamedAsset): ClusterLodPublishedStreamingSnapshot {
+  private buildAssetSnapshot(
+    asset: TrackedStreamedAsset,
+    options?: {
+      readonly excludedPageId?: number;
+      readonly excludedPageIds?: ReadonlySet<number>;
+      readonly previewOnly?: boolean;
+      readonly rootOnly?: boolean;
+    },
+  ): ClusterLodPublishedStreamingSnapshot {
     const root = asset.rootPack;
     const residentPages = new Set<number>();
-    for (const p of asset.pages.values()) {
-      if (p.state === 'resident' && p.decoded !== undefined) residentPages.add(p.pageId);
+    if (options?.rootOnly !== true) {
+      for (const p of asset.pages.values()) {
+        if (options?.excludedPageId !== undefined && p.pageId === options.excludedPageId) continue;
+        if (options?.excludedPageIds?.has(p.pageId)) continue;
+        if (p.state === 'resident' && p.decoded !== undefined) residentPages.add(p.pageId);
+      }
     }
 
     const { oldToNewGroup, pubLevels, pubGroupOrder } = this.computeTopDownExpandedGroups(
@@ -1102,7 +1338,8 @@ export class ClusterLodStreamingResidencyManager {
         detailClusterLookup,
       );
 
-    const candidatePublishedGen = ++this.globalPublishedGen;
+    const candidatePublishedGen =
+      options?.previewOnly === true ? this.globalPublishedGen + 1 : ++this.globalPublishedGen;
     const tables = this.encodePublishedAssetTables(
       root,
       pubGroupOrder,
@@ -1116,9 +1353,11 @@ export class ClusterLodStreamingResidencyManager {
     );
 
     const residentGeometryBytes = vertexBytes.byteLength + indicesU32.byteLength;
-    const totalNow = this.computeCurrentResidentGeometryBytes();
-    if (totalNow > this.peakResidentGeometryBytes) {
-      this.peakResidentGeometryBytes = totalNow;
+    if (options?.previewOnly !== true) {
+      const totalNow = this.computeCurrentResidentGeometryBytes();
+      if (totalNow > this.peakResidentGeometryBytes) {
+        this.peakResidentGeometryBytes = totalNow;
+      }
     }
 
     return {

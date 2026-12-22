@@ -1,19 +1,5 @@
 import { expect, it } from 'vitest';
-import { sampleMeshDistanceField } from '../distance-field';
-import { buildVisibilityDistanceField } from '../visibility-distance-field';
-
-it('cooks sparse visibility across more than eight million logical samples without a dense allocation', async () => {
-  const result = await buildVisibilityDistanceField(
-    [-15, -5, -9, -14.8, -5, -9, -15, -4.8, -9, 15, 5, 9, 15.2, 5, 9, 15, 5.2, 9],
-    [0, 1, 2, 3, 4, 5],
-    { voxelSize: 0.08, triangleSidedness: [1, 1] },
-  );
-  expect(result.ok, result.ok ? '' : result.error.detail.reason).toBe(true);
-  if (!result.ok) return;
-  expect(result.value.dimensions.reduce((a, b) => a * b)).toBeGreaterThan(8_388_608);
-  expect(result.value.values.byteLength).toBeLessThan(1024 * 1024);
-  expect(sampleMeshDistanceField(result.value, [0, 0, 0])).toBeCloseTo(4 * Math.sqrt(3) * 0.08, 6);
-}, 120_000);
+import { buildMeshDistanceField } from '../distance-field';
 
 it('counts address tables and unique payloads against the unchanged 32 MiB CPU budget', async () => {
   const { FieldBrickBuilder, MAX_DISTANCE_FIELD_BYTES } = await import('../distance-field-bricks');
@@ -68,9 +54,9 @@ it('refuses corrupt brick addresses, padding and unreferenced payloads before ar
   const { encodeMeshDistanceField, decodeMeshDistanceField, validateMeshDistanceField } =
     await import('../distance-field-artifact');
   const field = (
-    await buildVisibilityDistanceField([0, 0, 0, 1, 0, 0, 0, 1, 0], [0, 1, 2], {
-      voxelSize: 0.3,
-      triangleSidedness: [1],
+    await buildMeshDistanceField([0, 0, 0, 1, 0, 0, 0, 1, 0], [0, 1, 2], {
+      resolution: 8,
+      twoSided: true,
     })
   ).unwrap();
   expect(validateMeshDistanceField(field).ok).toBe(true);

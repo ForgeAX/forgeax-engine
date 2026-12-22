@@ -114,10 +114,10 @@ function gapBetween(m: Model, other?: Model): number {
 
 /** Snapshot digests with canonical (name-sorted) tag order: unchanged geometry, tags renumbered (R-M6). */
 const BASE = {
-  one: '9a1fb3a760e4cfa4',
-  far: 'cf0b8107a0710430',
-  near: '0fddd1bf99d584c3',
-  out: 'deb7fc3802370aa4',
+  one: 'fea4ffc5491db045',
+  far: 'd83385cf6ba8fd4a',
+  near: '355ecfbbe4a2a327',
+  out: '6084a3c1145779d9',
 };
 
 const sha = (m: Model) => createHash('sha256').update(m.snapshot()).digest('hex').slice(0, 16);

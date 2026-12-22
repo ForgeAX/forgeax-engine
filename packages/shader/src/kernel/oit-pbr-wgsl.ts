@@ -46,6 +46,7 @@ import {
   kernelPbrLighting,
   kernelPbrVertex,
   kernelSolarTransmittanceWgsl,
+  kernelUniformDirectLighting,
   kernelUniformFallbackReverseZShadowWgsl,
   kernelWgslApplyFog,
   kernelWgslApplyTransparentAerial,
@@ -275,7 +276,15 @@ export function buildKernelUniformPbrOitWgsl(options: KernelUniformPbrOitOptions
     .replaceAll('__FX_TPL_17__', String(kernelUniformFallbackReverseZShadowWgsl()))
     .replaceAll('__FX_TPL_18__', String(OIT_ACCUMULATE_WGSL_HELPER))
     .replaceAll('__FX_TPL_19__', String(OIT_DISPATCH_HELPER_WGSL))
-    .replaceAll('__FX_TPL_20__', String(opt.ltcEval))
+    .replaceAll(
+      '__FX_TPL_20__',
+      kernelUniformDirectLighting({
+        brdf: 'eval_pbr_brdf(n, v, l_dir, base, f0, 1.0, roughness, metallic, ndotv)',
+        ltc: opt.ltcEval,
+        contact: false,
+        locals: true,
+      }),
+    )
     .replaceAll('__FX_TPL_21__', String(opt.planarEval));
 }
 

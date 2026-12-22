@@ -3,10 +3,30 @@
 // evaluator for GPU-Driven Cluster LOD static mesh hierarchies.
 
 import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  type ClusterLodFallbackSubmesh,
+  type ClusterLodMaterialRange,
+  type ClusterLodMaterialTables,
+  decodeClusterLodMaterialSectionBytes,
+  encodeClusterLodMaterialSectionBytes,
+  expectedMaterialSectionByteLength,
+  isTrivialSingleSlotZeroMaterialTables,
+  synthesizeSingleSlotMaterialTables,
+  validateClusterLodMaterialTables,
+} from './cluster-lod-material-table.js';
+import {
+  CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES,
+  type ClusterLodRasterBounds,
+  processRasterBounds,
+  unpackMagnitude,
+} from './cluster-lod-raster-bounds.js';
+
+export { CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES, type ClusterLodRasterBounds };
 
 /** Little-endian `'FXCL'` (`0x46, 0x58, 0x43, 0x4C`). */
 export const CLUSTER_LOD_BIN_MAGIC = 0x4c43_5846;
 export const CLUSTER_LOD_BIN_VERSION = 1 as const;
+export const CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL = 2 as const;
 export const CLUSTER_LOD_BIN_HEADER_BYTES = 304;
 export const CLUSTER_LOD_DIGEST_BYTES = 72;
 
@@ -22,6 +42,9 @@ export const CLUSTER_LOD_FINEST_SENTINEL = 0;
 export const CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK = 1 << 0;
 export const CLUSTER_LOD_HEADER_FLAG_LOCKED_OPEN_BOUNDARY = 1 << 1;
 export const CLUSTER_LOD_HEADER_FLAG_LOCKED_HARD_EDGES = 1 << 2;
+export const CLUSTER_LOD_HEADER_FLAG_MULTI_MATERIAL = 1 << 3;
+/** Opt in to final-index raster bounds immediately following the fixed header. */
+export const CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS = 1 << 4;
 
 const MAX_U32 = 0xffff_ffff;
 const MAX_SAFE_SECTION_BYTES = 0x7fff_ff00;
@@ -50,6 +73,7 @@ export interface ClusterLodSectionSpan {
 }
 
 export interface ClusterLodSectionDirectory {
+  readonly rasterBounds?: ClusterLodSectionSpan | undefined;
   readonly groups: ClusterLodSectionSpan;
   readonly levels: ClusterLodSectionSpan;
   readonly clusters: ClusterLodSectionSpan;
@@ -57,11 +81,12 @@ export interface ClusterLodSectionDirectory {
   readonly vertices: ClusterLodSectionSpan;
   readonly indices: ClusterLodSectionSpan;
   readonly fallbackIndices: ClusterLodSectionSpan;
+  readonly materials?: ClusterLodSectionSpan | undefined;
 }
 
 export interface ClusterLodBinHeader {
   readonly magic: typeof CLUSTER_LOD_BIN_MAGIC;
-  readonly version: typeof CLUSTER_LOD_BIN_VERSION;
+  readonly version: typeof CLUSTER_LOD_BIN_VERSION | typeof CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL;
   readonly flags: number;
   readonly vertexStrideBytes: number;
   readonly vertexCount: number;
@@ -72,6 +97,8 @@ export interface ClusterLodBinHeader {
   readonly inputCount: number;
   readonly fallbackIndexCount: number;
   readonly attributeMask: number;
+  readonly materialSectionCount?: number | undefined;
+  readonly materialRangeCount?: number | undefined;
   readonly sourceGeometryDigest: string;
   readonly builderConfigDigest: string;
   readonly boundsSphere: readonly [number, number, number, number];
@@ -117,7 +144,11 @@ export interface ClusterLodAsset {
   readonly groupsBytes: Uint8Array;
   readonly levelsBytes: Uint8Array;
   readonly clustersBytes: Uint8Array;
+  readonly rasterBoundsBytes?: Uint8Array | undefined;
   readonly inputsBytes: Uint8Array;
+  readonly materialSlots: readonly number[];
+  readonly fallbackSubmeshes: readonly ClusterLodFallbackSubmesh[];
+  readonly clusterMaterialRanges: readonly (readonly ClusterLodMaterialRange[])[];
 }
 
 export interface ClusterLodEncodeInput {
@@ -137,6 +168,10 @@ export interface ClusterLodEncodeInput {
   readonly vertexBytes: Uint8Array;
   readonly indices: Uint32Array | readonly number[];
   readonly fallbackIndices: Uint32Array | readonly number[];
+  readonly materialSlots?: readonly number[] | undefined;
+  readonly fallbackSubmeshes?: readonly ClusterLodFallbackSubmesh[] | undefined;
+  readonly clusterMaterialRanges?: readonly (readonly ClusterLodMaterialRange[])[] | undefined;
+  readonly forceVersion2?: boolean | undefined;
 }
 
 export type ClusterLodValidationErrorCode =
@@ -155,7 +190,8 @@ export type ClusterLodValidationErrorCode =
   | 'cluster-lod-topological-order-violation'
   | 'cluster-lod-non-monotonic-error'
   | 'cluster-lod-non-decreasing-faces'
-  | 'cluster-lod-index-sum-overflow';
+  | 'cluster-lod-index-sum-overflow'
+  | 'cluster-lod-invalid-material-range';
 
 export interface ClusterLodValidationError {
   readonly code: ClusterLodValidationErrorCode;
@@ -231,12 +267,20 @@ const SECTION_NAMES = [
   'fallbackIndices',
 ] as const;
 
-function readHeaderSections(view: DataView): ClusterLodSectionDirectory {
+function readHeaderSections(view: DataView, version: number): ClusterLodSectionDirectory {
   const readSpan = (off: number): ClusterLodSectionSpan => ({
     byteOffset: view.getUint32(off, true),
     byteLength: view.getUint32(off + 4, true),
   });
   return {
+    ...((view.getUint32(8, true) & CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS) !== 0
+      ? {
+          rasterBounds: {
+            byteOffset: CLUSTER_LOD_BIN_HEADER_BYTES,
+            byteLength: view.getUint32(24, true) * CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES,
+          },
+        }
+      : {}),
     groups: readSpan(232),
     levels: readSpan(240),
     clusters: readSpan(248),
@@ -244,6 +288,7 @@ function readHeaderSections(view: DataView): ClusterLodSectionDirectory {
     vertices: readSpan(264),
     indices: readSpan(272),
     fallbackIndices: readSpan(280),
+    ...(version === CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL ? { materials: readSpan(288) } : {}),
   };
 }
 
@@ -331,6 +376,23 @@ function validateSectionSpans(
   };
 
   const activeSpans: { name: string; start: number; end: number }[] = [];
+  const raster = header.sections.rasterBounds;
+  if (raster !== undefined) {
+    const end = raster.byteOffset + raster.byteLength;
+    if (
+      end > totalByteLength ||
+      raster.byteLength !==
+        safeByteProduct(header.clusterCount, CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES)
+    ) {
+      return makeValidationError(
+        'cluster-lod-section-out-of-bounds',
+        sourceKey,
+        'complete raster bounds within the package',
+        String(end),
+      );
+    }
+    activeSpans.push({ name: 'rasterBounds', start: raster.byteOffset, end });
+  }
   for (const name of SECTION_NAMES) {
     const expectedLen = expectedLengths[name];
     const span = header.sections[name];
@@ -362,6 +424,61 @@ function validateSectionSpans(
     if (span.byteLength > 0) activeSpans.push({ name, start: span.byteOffset, end });
   }
 
+  if (header.version === CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL) {
+    const matCheck = validateV2MaterialSectionSpan(header, totalByteLength, sourceKey, activeSpans);
+    if (!matCheck.ok) return matCheck;
+  }
+
+  return checkNonOverlappingSectionSpans(activeSpans, sourceKey);
+}
+
+function validateV2MaterialSectionSpan(
+  header: ClusterLodBinHeader,
+  totalByteLength: number,
+  sourceKey: string,
+  activeSpans: { name: string; start: number; end: number }[],
+): Result<void, ClusterLodValidationError> {
+  const matSpan = header.sections.materials;
+  const expectedMatLen = expectedMaterialSectionByteLength(
+    header.materialSectionCount ?? 0,
+    header.clusterCount,
+    header.materialRangeCount ?? 0,
+  );
+  if (
+    matSpan === undefined ||
+    expectedMatLen === undefined ||
+    matSpan.byteLength !== expectedMatLen
+  ) {
+    return makeValidationError(
+      'cluster-lod-invalid-material-range',
+      sourceKey,
+      `section 'materials' byteLength === ${String(expectedMatLen)}`,
+      String(matSpan?.byteLength),
+    );
+  }
+  const end = matSpan.byteOffset + matSpan.byteLength;
+  if (
+    matSpan.byteOffset < CLUSTER_LOD_BIN_HEADER_BYTES ||
+    matSpan.byteOffset % 4 !== 0 ||
+    end > totalByteLength
+  ) {
+    return makeValidationError(
+      'cluster-lod-section-out-of-bounds',
+      sourceKey,
+      `4-byte aligned section 'materials' within buffer length ${totalByteLength}`,
+      `[${matSpan.byteOffset}, ${end})`,
+    );
+  }
+  if (matSpan.byteLength > 0) {
+    activeSpans.push({ name: 'materials', start: matSpan.byteOffset, end });
+  }
+  return ok(undefined);
+}
+
+function checkNonOverlappingSectionSpans(
+  activeSpans: { name: string; start: number; end: number }[],
+  sourceKey: string,
+): Result<void, ClusterLodValidationError> {
   activeSpans.sort((a, b) => a.start - b.start);
   for (let i = 1; i < activeSpans.length; i++) {
     const prev = activeSpans[i - 1];
@@ -402,28 +519,30 @@ export function decodeClusterLodHeader(
     );
   }
   const version = view.getUint32(4, true);
-  if (version !== CLUSTER_LOD_BIN_VERSION) {
+  if (version !== CLUSTER_LOD_BIN_VERSION && version !== CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL) {
     return makeValidationError(
       'cluster-lod-version-unsupported',
       sourceKey,
-      `version ${CLUSTER_LOD_BIN_VERSION}`,
+      `version ${CLUSTER_LOD_BIN_VERSION} or ${CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL}`,
       `version ${version}`,
     );
   }
-  for (let off = 288; off < 304; off += 4) {
-    if (view.getUint32(off, true) !== 0) {
-      return makeValidationError(
-        'cluster-lod-header-invalid',
-        sourceKey,
-        'reserved header bytes [288..304) === 0',
-        `non-zero word at byte ${off}`,
-      );
+  if (version === CLUSTER_LOD_BIN_VERSION) {
+    for (let off = 288; off < 304; off += 4) {
+      if (view.getUint32(off, true) !== 0) {
+        return makeValidationError(
+          'cluster-lod-header-invalid',
+          sourceKey,
+          'reserved header bytes [288..304) === 0',
+          `non-zero word at byte ${off}`,
+        );
+      }
     }
   }
 
   const header: ClusterLodBinHeader = {
     magic: CLUSTER_LOD_BIN_MAGIC,
-    version: CLUSTER_LOD_BIN_VERSION,
+    version,
     flags: view.getUint32(8, true),
     vertexStrideBytes: view.getUint32(12, true),
     vertexCount: view.getUint32(16, true),
@@ -434,6 +553,15 @@ export function decodeClusterLodHeader(
     inputCount: view.getUint32(36, true),
     fallbackIndexCount: view.getUint32(40, true),
     attributeMask: view.getUint32(44, true),
+    ...(version === CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL
+      ? {
+          materialSectionCount: view.getUint32(296, true),
+          materialRangeCount: view.getUint32(300, true),
+        }
+      : {
+          materialSectionCount: 1,
+          materialRangeCount: view.getUint32(24, true),
+        }),
     sourceGeometryDigest: decodeDigestSlot(bytes.subarray(48, 120)),
     builderConfigDigest: decodeDigestSlot(bytes.subarray(120, 192)),
     boundsSphere: [
@@ -444,7 +572,7 @@ export function decodeClusterLodHeader(
     ],
     boundsMin: [view.getFloat32(208, true), view.getFloat32(212, true), view.getFloat32(216, true)],
     boundsMax: [view.getFloat32(220, true), view.getFloat32(224, true), view.getFloat32(228, true)],
-    sections: readHeaderSections(view),
+    sections: readHeaderSections(view, version),
   };
 
   const scalarRes = validateHeaderScalars(header, sourceKey);
@@ -932,8 +1060,7 @@ function validateClustersAndReplacementProgress(
   });
 }
 
-/** Validates all structural, numerical, bounds, and DAG invariants of a `ClusterLodAsset`. */
-export function validateClusterLodAsset(
+function validateClusterLodTables(
   asset: ClusterLodAsset,
   options: ClusterLodValidateOptions = {},
 ): Result<ClusterLodValidationSummary, ClusterLodValidationError> {
@@ -961,6 +1088,21 @@ export function validateClusterLodAsset(
   if (!levelRes.ok) return levelRes;
   const inputRes = validateGroupsAndInputs(asset, levelRes.value, sourceKey);
   if (!inputRes.ok) return inputRes;
+  const matRes = validateClusterLodMaterialTables({
+    materialSlots: asset.materialSlots,
+    fallbackSubmeshes: asset.fallbackSubmeshes,
+    clusterMaterialRanges: asset.clusterMaterialRanges,
+    clusterIndexCounts: asset.clusters.map((c) => c.indexCount),
+    fallbackIndexCount: asset.fallbackIndices.length,
+  });
+  if (!matRes.ok) {
+    return makeValidationError(
+      'cluster-lod-invalid-material-range',
+      sourceKey,
+      'exhaustive non-overlapping cluster materialRanges and fallbackSubmeshes',
+      matRes.error,
+    );
+  }
   return validateClustersAndReplacementProgress(
     asset,
     inputRes.value,
@@ -969,7 +1111,44 @@ export function validateClusterLodAsset(
   );
 }
 
-/** Decodes and strictly validates a `ClusterLodBin v1` payload into GPU-ready views. */
+/** Validates topology before accessing any triangle, including when sphere checks are disabled. */
+export function validateClusterLodAsset(
+  asset: ClusterLodAsset,
+  options: ClusterLodValidateOptions = {},
+): Result<ClusterLodValidationSummary, ClusterLodValidationError> {
+  const valid = validateClusterLodTables(asset, options);
+  if (!valid.ok) return valid;
+  const sourceKey = options.sourceKey ?? '<cluster-lod-asset>';
+  const expected =
+    (asset.header.flags & CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS) !== 0
+      ? asset.header.clusterCount * CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES
+      : undefined;
+  const bytes = asset.rasterBoundsBytes;
+  if (
+    bytes?.byteLength !== expected ||
+    asset.header.sections.rasterBounds?.byteLength !== expected
+  ) {
+    return makeValidationError(
+      'cluster-lod-section-out-of-bounds',
+      sourceKey,
+      'raster bounds matching header flags and cluster count',
+      String(bytes?.byteLength),
+    );
+  }
+  if (bytes !== undefined) {
+    const invalid = processRasterBounds(asset, bytes, 'verify');
+    if (invalid !== undefined)
+      return makeValidationError(
+        'cluster-lod-bounds-violation',
+        sourceKey,
+        'raster bounds matching the indexed cluster',
+        String(invalid),
+      );
+  }
+  return valid;
+}
+
+/** Decodes and strictly validates a static FXCL payload into GPU-ready views. */
 export function decodeClusterLodBin(
   bytes: Uint8Array,
   options: ClusterLodValidateOptions = {},
@@ -983,11 +1162,43 @@ export function decodeClusterLodBin(
   const sliceSection = (span: ClusterLodSectionSpan) =>
     bytes.subarray(span.byteOffset, span.byteOffset + span.byteLength);
 
+  const decodedClusters = decodeClustersTable(bytes, sections.clusters);
+  let matTables: ClusterLodMaterialTables;
+  if (
+    header.version === CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL &&
+    sections.materials !== undefined
+  ) {
+    const matRes = decodeClusterLodMaterialSectionBytes({
+      bytes,
+      byteOffset: sections.materials.byteOffset,
+      byteLength: sections.materials.byteLength,
+      materialSectionCount: header.materialSectionCount ?? 0,
+      materialRangeCount: header.materialRangeCount ?? 0,
+      clusterIndexCounts: decodedClusters.map((c) => c.indexCount),
+      fallbackIndexCount: header.fallbackIndexCount,
+    });
+    if (!matRes.ok) {
+      return makeValidationError(
+        'cluster-lod-invalid-material-range',
+        sourceKey,
+        'valid v2 material section',
+        matRes.error,
+      );
+    }
+    matTables = matRes.value;
+  } else {
+    matTables = synthesizeSingleSlotMaterialTables(
+      decodedClusters.map((c) => c.indexCount),
+      header.fallbackIndexCount,
+      0,
+    );
+  }
+
   const asset: ClusterLodAsset = {
     header,
     groups: decodeGroupsTable(bytes, sections.groups),
     levels: decodeLevelsTable(bytes, sections.levels),
-    clusters: decodeClustersTable(bytes, sections.clusters),
+    clusters: decodedClusters,
     inputs: readU32Table(bytes, sections.inputs),
     vertexBytes: new Uint8Array(sliceSection(sections.vertices)),
     indices: readU32Table(bytes, sections.indices),
@@ -995,7 +1206,13 @@ export function decodeClusterLodBin(
     groupsBytes: new Uint8Array(sliceSection(sections.groups)),
     levelsBytes: new Uint8Array(sliceSection(sections.levels)),
     clustersBytes: new Uint8Array(sliceSection(sections.clusters)),
+    ...(sections.rasterBounds
+      ? { rasterBoundsBytes: new Uint8Array(sliceSection(sections.rasterBounds)) }
+      : {}),
     inputsBytes: new Uint8Array(sliceSection(sections.inputs)),
+    materialSlots: matTables.materialSlots,
+    fallbackSubmeshes: matTables.fallbackSubmeshes,
+    clusterMaterialRanges: matTables.clusterMaterialRanges,
   };
 
   const valid = validateClusterLodAsset(asset, options);
@@ -1058,6 +1275,42 @@ function writeU32Bytes(values: Uint32Array): Uint8Array {
   return buf;
 }
 
+function reserveRasterBounds(
+  input: ClusterLodEncodeInput,
+  reserve: (byteLength: number) => ClusterLodSectionSpan,
+): Pick<ClusterLodSectionDirectory, 'rasterBounds'> {
+  if (((input.flags ?? 0) & CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS) === 0) return {};
+  return { rasterBounds: reserve(input.clusters.length * CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES) };
+}
+
+function createClusterLodOutput(
+  asset: ClusterLodAsset,
+  totalBytes: number,
+  options: ClusterLodValidateOptions,
+): Result<Uint8Array, ClusterLodValidationError> {
+  const valid = validateClusterLodTables(asset, options);
+  if (!valid.ok) return valid;
+
+  const out = new Uint8Array(totalBytes);
+  const { sections } = asset.header;
+  if (sections.rasterBounds) {
+    const { byteOffset, byteLength } = sections.rasterBounds;
+    const invalid = processRasterBounds(
+      asset,
+      out.subarray(byteOffset, byteOffset + byteLength),
+      'encode',
+    );
+    if (invalid !== undefined)
+      return makeValidationError(
+        'cluster-lod-bounds-violation',
+        options.sourceKey ?? '<cluster-lod-encode>',
+        'finite raster bounds',
+        String(invalid),
+      );
+  }
+  return ok(out);
+}
+
 /** Validates and serializes a `ClusterLodAsset` into 16-byte aligned `ClusterLodBin v1` wire bytes. */
 export function encodeClusterLodBin(
   input: ClusterLodEncodeInput,
@@ -1086,7 +1339,36 @@ export function encodeClusterLodBin(
     return { byteOffset: start, byteLength: len };
   };
 
+  const clusterCounts = input.clusters.map((c) => c.indexCount);
+  const resolvedMatTables: ClusterLodMaterialTables =
+    input.materialSlots !== undefined &&
+    input.fallbackSubmeshes !== undefined &&
+    input.clusterMaterialRanges !== undefined
+      ? {
+          materialSlots: input.materialSlots,
+          fallbackSubmeshes: input.fallbackSubmeshes,
+          clusterMaterialRanges: input.clusterMaterialRanges,
+        }
+      : synthesizeSingleSlotMaterialTables(clusterCounts, fallbackArr.length, 0);
+  const matValid = validateClusterLodMaterialTables({
+    ...resolvedMatTables,
+    clusterIndexCounts: clusterCounts,
+    fallbackIndexCount: fallbackArr.length,
+  });
+  if (!matValid.ok) {
+    return makeValidationError(
+      'cluster-lod-invalid-material-range',
+      options.sourceKey ?? '<cluster-lod-encode>',
+      'valid materialSlots, fallbackSubmeshes, and clusterMaterialRanges',
+      matValid.error,
+    );
+  }
+  const useV2 =
+    input.forceVersion2 === true || !isTrivialSingleSlotZeroMaterialTables(resolvedMatTables);
+  const encodedMat = useV2 ? encodeClusterLodMaterialSectionBytes(resolvedMatTables) : undefined;
+
   const sections: ClusterLodSectionDirectory = {
+    ...reserveRasterBounds(input, reserve),
     groups: reserve(groupsBytes.byteLength),
     levels: reserve(levelsBytes.byteLength),
     clusters: reserve(clustersBytes.byteLength),
@@ -1094,13 +1376,15 @@ export function encodeClusterLodBin(
     vertices: reserve(input.vertexBytes.byteLength),
     indices: reserve(indicesBytes.byteLength),
     fallbackIndices: reserve(fallbackBytes.byteLength),
+    ...(encodedMat !== undefined ? { materials: reserve(encodedMat.bytes.byteLength) } : {}),
   };
 
   const totalBytes = alignUp16(cursor);
+  const baseFlags = (input.flags ?? CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK) >>> 0;
   const header: ClusterLodBinHeader = {
     magic: CLUSTER_LOD_BIN_MAGIC,
-    version: CLUSTER_LOD_BIN_VERSION,
-    flags: (input.flags ?? CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK) >>> 0,
+    version: useV2 ? CLUSTER_LOD_BIN_VERSION_MULTI_MATERIAL : CLUSTER_LOD_BIN_VERSION,
+    flags: (useV2 ? baseFlags | CLUSTER_LOD_HEADER_FLAG_MULTI_MATERIAL : baseFlags) >>> 0,
     vertexStrideBytes: input.vertexStrideBytes,
     vertexCount: input.vertexCount,
     indexCount: indicesArr.length,
@@ -1110,6 +1394,8 @@ export function encodeClusterLodBin(
     inputCount: inputsArr.length,
     fallbackIndexCount: fallbackArr.length,
     attributeMask: (input.attributeMask ?? 0) >>> 0,
+    materialSectionCount: resolvedMatTables.materialSlots.length,
+    materialRangeCount: matValid.value,
     sourceGeometryDigest: input.sourceGeometryDigest,
     builderConfigDigest: input.builderConfigDigest,
     boundsSphere: input.boundsSphere,
@@ -1134,15 +1420,17 @@ export function encodeClusterLodBin(
     levelsBytes,
     clustersBytes,
     inputsBytes,
+    materialSlots: resolvedMatTables.materialSlots,
+    fallbackSubmeshes: resolvedMatTables.fallbackSubmeshes,
+    clusterMaterialRanges: resolvedMatTables.clusterMaterialRanges,
   };
 
-  const valid = validateClusterLodAsset(candidateAsset, options);
-  if (!valid.ok) return valid;
-
-  const out = new Uint8Array(totalBytes);
+  const output = createClusterLodOutput(candidateAsset, totalBytes, options);
+  if (!output.ok) return output;
+  const out = output.value;
   const view = new DataView(out.buffer);
   view.setUint32(0, CLUSTER_LOD_BIN_MAGIC, true);
-  view.setUint32(4, CLUSTER_LOD_BIN_VERSION, true);
+  view.setUint32(4, header.version, true);
   view.setUint32(8, header.flags, true);
   view.setUint32(12, header.vertexStrideBytes, true);
   view.setUint32(16, header.vertexCount, true);
@@ -1180,7 +1468,14 @@ export function encodeClusterLodBin(
   out.set(input.vertexBytes, sections.vertices.byteOffset);
   out.set(indicesBytes, sections.indices.byteOffset);
   out.set(fallbackBytes, sections.fallbackIndices.byteOffset);
-  return ok(out);
+  if (encodedMat !== undefined && sections.materials !== undefined) {
+    view.setUint32(288, sections.materials.byteOffset, true);
+    view.setUint32(292, sections.materials.byteLength, true);
+    view.setUint32(296, encodedMat.materialSectionCount, true);
+    view.setUint32(300, encodedMat.materialRangeCount, true);
+    out.set(encodedMat.bytes, sections.materials.byteOffset);
+  }
+  return output;
 }
 
 /**
@@ -1351,6 +1646,7 @@ export interface ClusterLodCpuEvalResult {
   readonly accept: Uint32Array;
   readonly selectedClusterIds: Uint32Array;
   readonly selectedIndices: Uint32Array;
+  readonly selectedIndicesByMaterial: readonly Uint32Array[];
   readonly totalTriangles: number;
   readonly activeLevels: readonly number[];
   readonly overflowed: boolean;
@@ -1491,6 +1787,25 @@ export function evaluateClusterLodCutCpu(
   const selectedIndices = overflowed
     ? new Uint32Array(0)
     : compactSelectedClusterIndices(asset, chosenClusters, usedIndexCount);
+  const selectedIndicesByMaterial: Uint32Array[] = [];
+  for (let m = 0; m < asset.materialSlots.length; m++) {
+    if (overflowed) {
+      selectedIndicesByMaterial.push(new Uint32Array(0));
+      continue;
+    }
+    const list: number[] = [];
+    for (const c of chosenClusters) {
+      const cl = asset.clusters[c] as ClusterLodClusterRecord;
+      const ranges = asset.clusterMaterialRanges[c] ?? [];
+      for (const rng of ranges) {
+        if (rng.materialIndex !== m) continue;
+        const start = cl.firstIndex + rng.firstTriangle * 3;
+        const end = start + rng.triangleCount * 3;
+        for (let i = start; i < end; i++) list.push(asset.indices[i] as number);
+      }
+    }
+    selectedIndicesByMaterial.push(Uint32Array.from(list));
+  }
   const drawPair = overflowed
     ? new Uint32Array([0, 1, 0, 0, 0, asset.header.fallbackIndexCount, 1, 0, 0, 0])
     : new Uint32Array([usedIndexCount, 1, 0, 0, 0, 0, 1, 0, 0, 0]);
@@ -1499,10 +1814,152 @@ export function evaluateClusterLodCutCpu(
     accept,
     selectedClusterIds: Uint32Array.from(chosenClusters),
     selectedIndices,
+    selectedIndicesByMaterial,
     totalTriangles: overflowed ? asset.header.fallbackIndexCount / 3 : usedIndexCount / 3,
     activeLevels,
     overflowed,
     usedIndexCount,
     drawPair,
   });
+}
+
+/** Accepts either a validated static asset or its expanded runtime tables. */
+export type ClusterLodRasterTables = Pick<
+  ClusterLodAsset,
+  'groupsBytes' | 'clustersBytes' | 'rasterBoundsBytes'
+>;
+
+function tableRecord(bytes: Uint8Array, index: number, stride: number): DataView | undefined {
+  if (!Number.isSafeInteger(index) || index < 0 || (index + 1) * stride > bytes.byteLength)
+    return undefined;
+  return new DataView(bytes.buffer, bytes.byteOffset + index * stride, stride);
+}
+
+function readTriple(record: DataView, at: number): [number, number, number] {
+  return [
+    record.getFloat32(at, true),
+    record.getFloat32(at + 4, true),
+    record.getFloat32(at + 8, true),
+  ];
+}
+
+export function readClusterLodRasterBounds(
+  tables: ClusterLodRasterTables,
+  clusterIndex: number,
+): ClusterLodRasterBounds | undefined {
+  const bytes = tables.rasterBoundsBytes;
+  if (
+    !bytes ||
+    bytes.byteLength * CLUSTER_LOD_CLUSTER_STRIDE_BYTES !==
+      tables.clustersBytes.byteLength * CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES
+  )
+    return undefined;
+  const record = tableRecord(bytes, clusterIndex, CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES);
+  const cluster = tableRecord(tables.clustersBytes, clusterIndex, CLUSTER_LOD_CLUSTER_STRIDE_BYTES);
+  if (!record || !cluster) return undefined;
+  const producer = cluster.getUint32(0, true);
+  const sphere =
+    producer === 0
+      ? cluster
+      : tableRecord(tables.groupsBytes, producer - 1, CLUSTER_LOD_GROUP_STRIDE_BYTES);
+  if (!sphere) return undefined;
+  const at = producer === 0 ? 16 : 0;
+  const lodSphere = [...readTriple(sphere, at), sphere.getFloat32(at + 12, true)] as const;
+  const edge = record.getUint16(14, true);
+  const edgeLength = unpackMagnitude(edge) * (edge & 0x8000 ? -1 : 1);
+  const lodError = unpackMagnitude(record.getUint16(12, true));
+  const center = readTriple(record, 0);
+  const extent = readTriple(record, 16);
+  if (
+    !isFiniteSphere4(lodSphere) ||
+    !center.every(Number.isFinite) ||
+    !extent.every(isFiniteNonNeg) ||
+    !Number.isFinite(edgeLength) ||
+    !Number.isFinite(lodError) ||
+    ((edge & 0x8000) !== 0) !== (producer === 0)
+  )
+    return undefined;
+  return { center, extent, edgeLength, lodError, lodSphere };
+}
+
+export interface ClusterLodRasterView {
+  /** Column-major local-to-camera affine TRS, camera looking down -Z. */
+  readonly localToView: ArrayLike<number>;
+  readonly viewportHeightPx: number;
+  readonly projMatrixYScale: number;
+  readonly near: number;
+  /** Use positive infinity for an infinite perspective far plane. */
+  readonly far: number;
+  readonly isOrthographic?: boolean;
+}
+
+export const CLUSTER_LOD_DEFAULT_MIN_PIXELS_PER_EDGE_HW = 32;
+
+export type ClusterLodRasterCandidate =
+  | 'hardware-missing-bounds'
+  | 'hardware-invalid-view'
+  | 'hardware-clipping'
+  | 'hardware-size'
+  | 'software-candidate';
+
+/**
+ * Geometry-only reference for a selected, visible, static cluster. The default
+ * hardware split is independent of the target LOD error. Device and material
+ * eligibility (including compiled derivative use) remain separate requirements.
+ */
+export function classifyClusterLodRaster(
+  tables: ClusterLodRasterTables,
+  clusterIndex: number,
+  view: ClusterLodRasterView,
+): ClusterLodRasterCandidate {
+  const bounds = readClusterLodRasterBounds(tables, clusterIndex);
+  if (!bounds || bounds.edgeLength === 0) return 'hardware-missing-bounds';
+  const { localToView: m, near, far, viewportHeightPx, projMatrixYScale } = view;
+  const hwScale = Math.fround(
+    computeClusterLodScale(
+      viewportHeightPx,
+      projMatrixYScale,
+      CLUSTER_LOD_DEFAULT_MIN_PIXELS_PER_EDGE_HW,
+    ),
+  );
+  if (
+    !(near > 0 && far > near && hwScale > 0) ||
+    !Number.isFinite(hwScale) ||
+    m.length !== 16 ||
+    m[3] !== 0 ||
+    m[7] !== 0 ||
+    m[11] !== 0 ||
+    m[15] !== 1
+  )
+    return 'hardware-invalid-view';
+  let scale = 0;
+  for (let i = 0; i < 12; i += 4) {
+    const axis = Math.hypot(m[i] as number, m[i + 1] as number, m[i + 2] as number);
+    if (!Number.isFinite(axis) || axis === 0 || !Number.isFinite(m[12 + i / 4]))
+      return 'hardware-invalid-view';
+    scale = Math.max(scale, axis);
+  }
+  // AABB support along the view depth axis for standard near/far planes.
+  // Touching either plane goes to hardware. Side planes alone do not force it.
+  const { center: c, extent: e } = bounds;
+  const x = m[2] as number,
+    y = m[6] as number,
+    z = m[10] as number;
+  const depth = -(x * c[0] + y * c[1] + z * c[2] + (m[14] as number));
+  const radius = Math.abs(x) * e[0] + Math.abs(y) * e[1] + Math.abs(z) * e[2];
+  if (!(depth - radius > near && depth + radius < far)) return 'hardware-clipping';
+  const projected = projectLodSphere(
+    bounds.lodSphere,
+    { uniformScale: scale },
+    {
+      viewMatrix: m,
+      near,
+      lodScale: hwScale,
+      isOrthographic: view.isOrthographic === true,
+    },
+  );
+  const boundary = Math.fround(
+    Math.fround(Math.fround(scale) * Math.abs(bounds.edgeLength)) * hwScale,
+  );
+  return Math.fround(projected.minScale) < boundary ? 'hardware-size' : 'software-candidate';
 }

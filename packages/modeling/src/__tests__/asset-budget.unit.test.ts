@@ -1,12 +1,6 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import {
-  ASSET_OUTPUT_PROFILES,
-  type AssetOutputProfileId,
-  type AssetPart,
-  assetStats,
-  checkAssetBudget,
-} from '../asset-budget';
+import { type AssetPart, type AssetStatsOptions, assetStats } from '../asset-budget';
 import { model } from '../model';
 
 type Tri = readonly [readonly [number, number, number][], readonly [number, number][]];
@@ -91,42 +85,73 @@ function part(id: string, tris: readonly Tri[]): AssetPart {
   return { id, mesh: meshOf(tris) };
 }
 
-function statsOf(parts: AssetPart[], options?: { uvGridSize: number }) {
+function statsOf(parts: AssetPart[], options?: AssetStatsOptions) {
   const r = assetStats(parts, options);
   if (!r.ok) throw new Error(`assetStats failed: ${r.error.message}`);
   return r.value;
 }
 
-/** Stats of the tiny two-triangle asset above; the budget tests vary one field at a time. */
-const BASE = {
-  parts: 1,
-  triangles: 2,
-  vertices: 6,
-  materials: 1,
-  uvCoverage: TEXEL_UNION_512 / (512 * 512),
-  uvOverlap: 0,
-  uvOutOfRange: 0,
-  perMaterial: [
-    {
-      material: 'tiny/surface',
-      triangles: 2,
-      uvCoverage: TEXEL_UNION_512 / (512 * 512),
-      uvOverlap: 0,
-    },
-  ],
-  texelSpread: 2,
-  degenerateTriangles: 0,
-  rawBytes: 192,
-  quantizedBytes: 132,
-};
-
 describe('assetStats', () => {
-  it('measures a hand-built two-triangle asset exactly', () => {
+  it('returns lightweight exact mesh facts by default without UV rasterization or triangle scan', () => {
     const stats = statsOf([part('tiny', [UNIT_TRI, HALF_UV_TRI])]);
     expect(stats).toEqual({
-      ...BASE,
-      // 6 vertices x 20 bytes + 2 triangles x 3 indices x 2 bytes (uint16 at <= 65535 vertices)
-      quantizedBytes: 132,
+      parts: 1,
+      triangles: 2,
+      vertices: 6,
+      materials: 1,
+      perMaterial: [{ material: 'tiny/surface', triangles: 2 }],
+      rawBytes: 192,
+    });
+    expect(stats.degenerateTriangles).toBeUndefined();
+    expect(stats.uvDegenerateTriangles).toBeUndefined();
+    expect(stats.uvCoverage).toBeUndefined();
+    expect(stats.uvOverlap).toBeUndefined();
+    expect(stats.uvOutOfRange).toBeUndefined();
+    expect(stats.texelSpread).toBeUndefined();
+    expect('quantizedBytes' in stats).toBe(false);
+  });
+
+  it('measures meshes without a uv0 stream in lightweight default mode, and requires uv0 when uvGridSize is requested', () => {
+    const mesh = meshOf([UNIT_TRI]);
+    const position = mesh.attributes.position as Float32Array;
+    const noUv: MeshAsset = { ...mesh, attributes: { position } };
+    const light = assetStats([{ id: 'nouv', mesh: noUv }]);
+    expect(light.ok).toBe(true);
+    if (light.ok) {
+      expect(light.value.triangles).toBe(1);
+      expect(light.value.vertices).toBe(3);
+      expect(light.value.materials).toBe(1);
+    }
+    const withUv = assetStats([{ id: 'nouv', mesh: noUv }], { uvGridSize: 64 });
+    expect(withUv.ok).toBe(false);
+    if (!withUv.ok) {
+      expect(withUv.error.code).toBe('model-invalid-argument');
+      expect(withUv.error.detail?.reason).toBe('uv0-stream');
+    }
+  });
+
+  it('computes exact UV raster metrics on demand when uvGridSize is passed', () => {
+    const stats = statsOf([part('tiny', [UNIT_TRI, HALF_UV_TRI])], { uvGridSize: 512 });
+    expect(stats).toEqual({
+      parts: 1,
+      triangles: 2,
+      vertices: 6,
+      materials: 1,
+      uvCoverage: TEXEL_UNION_512 / (512 * 512),
+      uvOverlap: 0,
+      uvOutOfRange: 0,
+      perMaterial: [
+        {
+          material: 'tiny/surface',
+          triangles: 2,
+          uvCoverage: TEXEL_UNION_512 / (512 * 512),
+          uvOverlap: 0,
+        },
+      ],
+      texelSpread: 2,
+      degenerateTriangles: 0,
+      uvDegenerateTriangles: 0,
+      rawBytes: 192,
     });
   });
 
@@ -144,7 +169,7 @@ describe('assetStats', () => {
         [1, 0],
       ],
     ];
-    const stats = statsOf([part('quad', [quadA, quadB])]);
+    const stats = statsOf([part('quad', [quadA, quadB])], { uvGridSize: 512 });
     expect(stats.uvCoverage).toBe(1);
     expect(stats.uvOverlap).toBe(0);
     expect(stats.uvOutOfRange).toBe(0);
@@ -163,19 +188,19 @@ describe('assetStats', () => {
         [1, 0],
       ],
     ];
-    const stats = statsOf([part('stack', [UNIT_TRI, quadB, UNIT_TRI, quadB])]);
+    const stats = statsOf([part('stack', [UNIT_TRI, quadB, UNIT_TRI, quadB])], { uvGridSize: 512 });
     expect(stats.uvCoverage).toBe(1);
     expect(stats.uvOverlap).toBe(1);
   });
 
   it('counts a triple-stacked triangle as full overlap over its own texels', () => {
-    const stats = statsOf([part('stack3', [UNIT_TRI, UNIT_TRI, UNIT_TRI])]);
+    const stats = statsOf([part('stack3', [UNIT_TRI, UNIT_TRI, UNIT_TRI])], { uvGridSize: 512 });
     expect(stats.uvCoverage).toBeCloseTo(131328 / (512 * 512), 12);
     expect(stats.uvOverlap).toBe(1);
   });
 
   it('does not count a shared diagonal edge as overlap', () => {
-    const stats = statsOf([part('shared', [UNIT_TRI, HALF_UV_TRI])]);
+    const stats = statsOf([part('shared', [UNIT_TRI, HALF_UV_TRI])], { uvGridSize: 512 });
     expect(stats.uvOverlap).toBe(0);
   });
 
@@ -188,13 +213,12 @@ describe('assetStats', () => {
         [5, 6],
       ],
     ];
-    const stats = statsOf([part('off', [offsetUv])]);
+    const stats = statsOf([part('off', [offsetUv])], { uvGridSize: 64 });
     expect(stats.uvCoverage).toBe(0);
     expect(stats.uvOutOfRange).toBe(1);
   });
 
   it('measures the outside fraction of a triangle that straddles the unit square', () => {
-    // (0,0),(2,0),(0,2) has area 2 and its part inside [0,1]^2 is the whole square (area 1).
     const straddle: Tri = [
       UNIT_TRI[0],
       [
@@ -203,7 +227,7 @@ describe('assetStats', () => {
         [0, 2],
       ],
     ];
-    const stats = statsOf([part('straddle', [straddle])]);
+    const stats = statsOf([part('straddle', [straddle])], { uvGridSize: 64 });
     expect(stats.uvOutOfRange).toBeCloseTo(0.5, 12);
     expect(stats.uvCoverage).toBe(1);
   });
@@ -215,20 +239,25 @@ describe('assetStats', () => {
   });
 
   it('reports per-material numbers, namespaced by part, and keeps whole-asset overlap across parts', () => {
-    const stats = statsOf([part('a', [UNIT_TRI]), part('b', [UNIT_TRI])]);
+    const stats = statsOf([part('a', [UNIT_TRI]), part('b', [UNIT_TRI])], { uvGridSize: 64 });
     expect(stats.perMaterial.map((m) => m.material)).toEqual(['a/surface', 'b/surface']);
     expect(stats.perMaterial.every((m) => m.uvOverlap === 0)).toBe(true);
-    // The mesh cannot tell whether the two parts share one atlas, so the whole-asset numbers count
-    // both triangles together and report the stacked texels.
     expect(stats.uvOverlap).toBe(1);
   });
 
   it('reports per-material overlap for a slot that overlaps itself', () => {
-    const stats = statsOf([part('stack', [UNIT_TRI, UNIT_TRI]), part('clean', [HALF_UV_TRI])]);
+    const stats = statsOf([part('stack', [UNIT_TRI, UNIT_TRI]), part('clean', [HALF_UV_TRI])], {
+      uvGridSize: 64,
+    });
     const byMaterial = Object.fromEntries(stats.perMaterial.map((m) => [m.material, m]));
     expect(byMaterial['stack/surface']?.uvOverlap).toBe(1);
     expect(byMaterial['clean/surface']?.uvOverlap).toBe(0);
     expect(byMaterial['clean/surface']?.triangles).toBe(1);
+  });
+
+  it('measures texel spread accurately on demand', () => {
+    const stats = statsOf([part('spread', [UNIT_TRI, DENSE_TRI])], { uvGridSize: 64 });
+    expect(stats.texelSpread).toBeCloseTo(10, 3);
   });
 
   it('rejects an invalid uvGridSize', () => {
@@ -237,7 +266,7 @@ describe('assetStats', () => {
     if (!r.ok) expect(r.error.detail?.reason).toBe('uv-grid-size');
   });
 
-  it('counts a zero-area world triangle as degenerate and excludes it from texel spread', () => {
+  it('keeps world degeneracy separate from UV degeneracy and respects running vertex offsets across non-indexed submeshes (R3-04)', () => {
     const collinear: Tri = [
       [
         [0, 0, 0],
@@ -250,28 +279,63 @@ describe('assetStats', () => {
         [2, 0],
       ],
     ];
-    const stats = statsOf([part('line', [UNIT_TRI, collinear])]);
-    expect(stats.degenerateTriangles).toBe(1);
-    expect(stats.texelSpread).toBe(1);
+    const collapsedUv: Tri = [
+      [
+        [0, 0, 0],
+        [1, 0, 0],
+        [0, 1, 0],
+      ],
+      [
+        [0.5, 0.5],
+        [0.5, 0.5],
+        [0.5, 0.5],
+      ],
+    ];
+    const degCheck = statsOf([part('line', [UNIT_TRI, collinear])], { checkDegenerate: true });
+    expect(degCheck.degenerateTriangles).toBe(1);
+    const uvCheck = statsOf([part('line', [UNIT_TRI, collinear])], { uvGridSize: 64 });
+    expect(uvCheck.degenerateTriangles).toBe(1);
+    expect(uvCheck.uvDegenerateTriangles).toBe(1);
+    expect(uvCheck.texelSpread).toBe(1);
+
+    // Valid world triangle with collapsed UV: world degenerateTriangles stays 0, uvDegenerateTriangles is 1.
+    const uvOnlyCheck = statsOf([part('uvcol', [collapsedUv])], { uvGridSize: 64 });
+    expect(uvOnlyCheck.degenerateTriangles).toBe(0);
+    expect(uvOnlyCheck.uvDegenerateTriangles).toBe(1);
+
+    // Two non-indexed submeshes: second submesh starts at vertex 3, not vertex 0.
+    const twoSub = meshOf([UNIT_TRI, collinear]);
+    const splitMesh: MeshAsset = {
+      ...twoSub,
+      submeshes: [
+        {
+          indexOffset: 0,
+          indexCount: 0,
+          vertexCount: 3,
+          topology: 'triangle-list',
+          materialSlot: 0,
+        },
+        {
+          indexOffset: 0,
+          indexCount: 0,
+          vertexCount: 3,
+          topology: 'triangle-list',
+          materialSlot: 0,
+        },
+      ],
+    };
+    const splitStats = statsOf([{ id: 'split', mesh: splitMesh }], { checkDegenerate: true });
+    expect(splitStats.degenerateTriangles).toBe(1);
+    const splitUv = statsOf([{ id: 'split', mesh: splitMesh }], { uvGridSize: 64 });
+    expect(splitUv.degenerateTriangles).toBe(1);
+    expect(splitUv.uvOverlap).toBe(0);
   });
 
-  it('fails closed on a missing uv0 stream', () => {
-    const mesh = meshOf([UNIT_TRI]);
-    const position = mesh.attributes.position as Float32Array;
-    const noUv: MeshAsset = { ...mesh, attributes: { position } };
-    const r = assetStats([{ id: 'nouv', mesh: noUv }]);
-    expect(r.ok).toBe(false);
-    if (!r.ok) {
-      expect(r.error.code).toBe('model-invalid-argument');
-      expect(r.error.detail?.reason).toBe('uv0-stream');
-    }
-  });
-
-  it('fails closed on a non-finite uv0 value', () => {
+  it('fails closed on a non-finite uv0 value when UV analysis is requested', () => {
     const mesh = meshOf([UNIT_TRI]);
     const uv = mesh.attributes.uv as Float32Array;
     uv[0] = Number.NaN;
-    const r = assetStats([{ id: 'nan', mesh }]);
+    const r = assetStats([{ id: 'nan', mesh }], { uvGridSize: 64 });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error.detail?.reason).toBe('uv0-stream');
   });
@@ -281,134 +345,24 @@ describe('assetStats', () => {
     expect(r.ok).toBe(false);
   });
 
-  it('measures a real kernel box and passes the mobile-prop profile', () => {
+  it('measures a real kernel box in lightweight and UV modes', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
     m.uv.auto({ resolution: 64, padding: 2 });
     const built = m.toMesh({ normals: { mode: 'smooth' } });
     if (!built.ok) throw new Error(built.error.message);
-    const stats = statsOf([{ id: 'box', mesh: built.value.mesh }]);
-    expect(stats.triangles).toBe(12);
-    expect(stats.vertices).toBe(24);
-    expect(stats.degenerateTriangles).toBe(0);
-    expect(stats.uvOutOfRange).toBeLessThanOrEqual(0.01);
-    expect(checkAssetBudget(stats, 'mobile-prop').ok).toBe(true);
-  });
-});
+    const light = statsOf([{ id: 'box', mesh: built.value.mesh }]);
+    expect(light.triangles).toBe(12);
+    expect(light.vertices).toBe(24);
+    expect(light.degenerateTriangles).toBeUndefined();
+    expect(light.uvOutOfRange).toBeUndefined();
 
-describe('checkAssetBudget', () => {
-  it('passes a small asset under mobile-prop', () => {
-    const stats = statsOf([part('tiny', [UNIT_TRI, HALF_UV_TRI])]);
-    expect(checkAssetBudget(stats, 'mobile-prop')).toEqual({ ok: true, issues: [] });
-    expect(stats).toEqual(BASE);
-  });
+    const withDeg = statsOf([{ id: 'box', mesh: built.value.mesh }], { checkDegenerate: true });
+    expect(withDeg.degenerateTriangles).toBe(0);
 
-  it('fails budget-triangles on an oversized real mesh', () => {
-    const m = model();
-    m.box({ size: [1, 1, 1], segments: [40, 40, 40] });
-    m.uv.auto({ resolution: 256, padding: 2 });
-    const built = m.toMesh({ normals: { mode: 'smooth' } });
-    if (!built.ok) throw new Error(built.error.message);
-    const stats = statsOf([{ id: 'dense', mesh: built.value.mesh }]);
-    const result = checkAssetBudget(stats, 'mobile-prop');
-    expect(result.ok).toBe(false);
-    expect(result.issues.map((i) => i.code)).toContain('budget-triangles');
-  });
-
-  const base = BASE;
-  it.each([
-    ['budget-triangles', { ...base, triangles: 9000 }],
-    ['budget-vertices', { ...base, vertices: 7000 }],
-    ['budget-materials', { ...base, materials: 4 }],
-    ['uv-coverage-low', { ...base, uvCoverage: 0.01 }],
-    ['uv-overlap', { ...base, uvOverlap: 0.5 }],
-    ['uv-out-of-range', { ...base, uvOutOfRange: 0.2 }],
-    ['budget-texel-spread', { ...base, texelSpread: 9 }],
-    ['budget-degenerate', { ...base, degenerateTriangles: 1 }],
-  ] as const)('fails %s on a stat outside the mobile-prop limit', (code, stats) => {
-    const result = checkAssetBudget(stats, 'mobile-prop');
-    expect(result.ok).toBe(false);
-    expect(result.issues.map((i) => i.code)).toEqual([code]);
-    expect(result.issues[0]?.severity).toBe('error');
-  });
-
-  it('skips the three UV limits when the profile declares uniqueUv false', () => {
-    const tiled = { ...ASSET_OUTPUT_PROFILES['mobile-prop'], uniqueUv: false };
-    const stats = { ...BASE, uvCoverage: 0, uvOverlap: 0.9, uvOutOfRange: 0.9 };
-    expect(checkAssetBudget(stats, tiled)).toEqual({ ok: true, issues: [] });
-    expect(checkAssetBudget(stats, 'mobile-prop').issues.map((i) => i.code)).toEqual([
-      'uv-coverage-low',
-      'uv-overlap',
-      'uv-out-of-range',
-    ]);
-  });
-
-  it('gives every built-in profile unique UV checks', () => {
-    for (const id of Object.keys(ASSET_OUTPUT_PROFILES) as AssetOutputProfileId[]) {
-      expect(ASSET_OUTPUT_PROFILES[id].uniqueUv).toBe(true);
-    }
-  });
-
-  it('fails budget-materials on a real four-material asset', () => {
-    const far: Tri = [
-      UNIT_TRI[0],
-      [
-        [5, 5],
-        [6, 5],
-        [5, 6],
-      ],
-    ];
-    const stats = statsOf([part('a', [far]), part('b', [far]), part('c', [far]), part('d', [far])]);
-    expect(stats.materials).toBe(4);
-    expect(checkAssetBudget(stats, 'mobile-prop').issues.map((i) => i.code)).toContain(
-      'budget-materials',
-    );
-  });
-
-  it('fails budget-texel-spread on a real asset with a 10x density jump', () => {
-    const stats = statsOf([part('spread', [UNIT_TRI, DENSE_TRI])]);
-    expect(stats.texelSpread).toBeCloseTo(10, 3);
-    expect(checkAssetBudget(stats, 'mobile-prop').issues.map((i) => i.code)).toEqual([
-      'budget-texel-spread',
-    ]);
-  });
-
-  it('fails budget-degenerate on a real zero-area triangle', () => {
-    const collinear: Tri = [
-      [
-        [0, 0, 0],
-        [1, 0, 0],
-        [2, 0, 0],
-      ],
-      [
-        [0, 0],
-        [1, 0],
-        [2, 0],
-      ],
-    ];
-    const stats = statsOf([part('line', [UNIT_TRI, collinear])]);
-    expect(checkAssetBudget(stats, 'mobile-prop').issues.map((i) => i.code)).toEqual([
-      'budget-degenerate',
-    ]);
-  });
-
-  it('accepts a caller-declared profile object', () => {
-    const stats = statsOf([part('tiny', [UNIT_TRI, HALF_UV_TRI])]);
-    const strict = { ...ASSET_OUTPUT_PROFILES['mobile-prop'], maxTriangles: 1 };
-    const result = checkAssetBudget(stats, strict);
-    expect(result.issues.map((i) => i.code)).toEqual(['budget-triangles']);
-    expect(result.issues[0]?.detail.profile).toBe('custom');
-  });
-
-  it('passes a small mesh under desktop-hero', () => {
-    const stats = statsOf([part('tiny', [UNIT_TRI, HALF_UV_TRI])]);
-    expect(checkAssetBudget(stats, 'desktop-hero').ok).toBe(true);
-  });
-
-  it('points each failing output at the output, not the source model', () => {
-    const stats = { ...BASE, triangles: 9000 };
-    const issue = checkAssetBudget(stats, 'mobile-prop').issues[0];
-    expect(String(issue?.detail.hint)).toContain('same source');
-    expect(String(issue?.detail.hint)).not.toMatch(/simplify the model/i);
+    const withUv = statsOf([{ id: 'box', mesh: built.value.mesh }], { uvGridSize: 64 });
+    expect(withUv.uvOutOfRange).toBeLessThanOrEqual(0.01);
+    expect(withUv.degenerateTriangles).toBe(0);
+    expect(withUv.uvDegenerateTriangles).toBe(0);
   });
 });

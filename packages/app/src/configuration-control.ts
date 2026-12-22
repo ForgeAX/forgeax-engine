@@ -44,7 +44,9 @@ export function createEngineConfigurationControl(
   dispose(): void;
 } {
   // Re-resolve owns the caller's definition, so later object mutation cannot change recovery.
-  const owned = structuredClone(definition);
+  const owned = ownConfigurationData(definition) as EngineConfigurationDefinition;
+  // A live code request supersedes the startup preset, including a restore to device defaults.
+  const { quality: _initialQuality, ...liveDefinition } = owned;
   let requested = startup;
   let applied = startup;
   let pendingRestart: EngineStartupPlan | undefined;
@@ -120,7 +122,7 @@ export function createEngineConfigurationControl(
             return;
           }
           const resolved = resolveEngineStartup(
-            owned,
+            liveDefinition,
             startup.facts,
             snapshot,
             requested.revision + 1,

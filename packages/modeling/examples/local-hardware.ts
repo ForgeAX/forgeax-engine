@@ -1,3 +1,4 @@
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { type Model, model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
 
 /** Standard metric bolt size labels used by example scenes. */
@@ -98,7 +99,7 @@ export function localHexNut(o: { readonly size: MetricSize; readonly name?: stri
     tag: name,
     material: 'steel',
   });
-  m.rotate(sel.all(), 'x', -90);
+  m.transform(sel.all(), rotateMatrix('x', -90));
   return {
     model: m,
     anchors: { seat: [0, 0, 0] },
@@ -120,7 +121,7 @@ export function localWasher(o: { readonly size: MetricSize; readonly name?: stri
     tag: name,
     material: 'steel',
   });
-  m.rotate(sel.all(), 'x', -90);
+  m.transform(sel.all(), rotateMatrix('x', -90));
   return {
     model: m,
     anchors: { seat: [0, 0, 0] },
@@ -162,8 +163,8 @@ export function localBallBearing(o: {
     tag: name,
     material: 'steel',
   });
-  m.rotate(sel.all(), 'x', -90);
-  m.translate(sel.all(), [0, -o.width / 2, 0]);
+  m.transform(sel.all(), rotateMatrix('x', -90));
+  m.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, -o.width / 2, 0, 0, 1, 0]);
   for (let i = 0; i < balls; i++) {
     const a = (2 * Math.PI * i) / balls;
     m.sphere({
@@ -219,7 +220,7 @@ export function localHydraulicCylinder(o: {
     tag: name,
     material: 'steel',
   });
-  m.translate(sel.createdBy(`${name}-eye`), [0, 0, -eyeThick / 2]);
+  m.transform(sel.createdBy(`${name}-eye`), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -eyeThick / 2]);
 
   // Hollow barrel along +Y so the rod slides inside without self-intersection.
   const barrelInner = Math.max(o.rod / 2 + gap, o.bore * 0.45);
@@ -263,7 +264,7 @@ export function localHydraulicCylinder(o: {
     tag: name,
     material: 'steel',
   });
-  m.translate(sel.createdBy(`${name}-rod-eye`), [0, pinToPin, -eyeThick / 2]);
+  m.transform(sel.createdBy(`${name}-rod-eye`), [1, 0, 0, 0, 0, 1, 0, pinToPin, 0, 0, 1, -eyeThick / 2]);
 
   return {
     model: m,
@@ -363,7 +364,7 @@ export function localGear(o: {
     tag: name,
     material: 'steel',
   });
-  m.translate(sel.all(), [0, 0, -o.width / 2]);
+  m.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -o.width / 2]);
   return {
     model: m,
     anchors: { center: [0, 0, 0] },
@@ -403,7 +404,7 @@ export function localRack(o: {
     tag: name,
     material: 'steel',
   });
-  m.translate(sel.all(), [0, 0, -o.width / 2]);
+  m.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -o.width / 2]);
   return {
     model: m,
     anchors: { start: [0, 0, 0], end: [totalLen, 0, 0] },
@@ -464,7 +465,7 @@ export function localHinge(o: {
       tag: name,
       material: 'steel',
     });
-    kn.rotate(sel.all(), 'x', -90);
+    kn.transform(sel.all(), rotateMatrix('x', -90));
     m.append(kn, { translate: [0, y0, 0] });
   }
 
@@ -486,9 +487,9 @@ export function localHinge(o: {
     tag: `${name}-b`,
     material: 'steel',
   });
-  knB.rotate(sel.all(), 'x', -90);
+  knB.transform(sel.all(), rotateMatrix('x', -90));
   b.append(knB, { translate: [0, o.length * 0.32, 0] });
-  b.rotate(sel.all(), 'y', open);
+  b.transform(sel.all(), rotateMatrix('y', open));
   m.append(b, { tag: name });
 
   return {

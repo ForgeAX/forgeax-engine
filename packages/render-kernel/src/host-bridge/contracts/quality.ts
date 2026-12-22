@@ -15,6 +15,7 @@ export const RENDERING_REQUIREMENT_KEYS = [
   'gi',
   'gpuOcclusion',
   'forwardPrepass',
+  'forwardDirectionalShadowReceiver',
   'directOutput',
   'featureReadOnlyDepthBatching',
   'roughRefraction',
@@ -41,14 +42,23 @@ export function renderingRequirementsOf(value: RenderingRequirements): Rendering
   );
 }
 
-export function renderProfileForRequirements(requirements: RenderingRequirements): RenderProfile {
+export function renderProfileForRequirements(
+  requirements: RenderingRequirements,
+  mobile = false,
+): RenderProfile {
   const { ambientOcclusion, ...selected } = renderingRequirementsOf(requirements);
+  // Resolve defaults while an omitted setting is still distinct from an explicit request.
+  const mobileForward =
+    mobile && (selected.renderPath ?? DEFAULT_STANDARD_PROFILE.renderPath) === 'forward';
   return {
     ...DEFAULT_STANDARD_PROFILE,
+    ...(mobileForward ? { forwardPrepass: 'auto' as const } : {}),
     ...selected,
     ambientOcclusion:
       ambientOcclusion === undefined
-        ? DEFAULT_STANDARD_PROFILE.ambientOcclusion
+        ? mobileForward
+          ? { ...DEFAULT_STANDARD_PROFILE.ambientOcclusion, enabled: false }
+          : DEFAULT_STANDARD_PROFILE.ambientOcclusion
         : {
             ...ambientOcclusion,
             enabled: ambientOcclusion.enabled === undefined ? true : ambientOcclusion.enabled,
@@ -71,9 +81,15 @@ export interface RenderQualityGroups {
 
 /** Concrete, immutable budgets consumed by extraction, graph and shader owners. */
 export interface RenderQualityBudgets {
+  /** Fixed scene pixel budget, independent of the display and overlay. */
+  readonly sceneShortSide?: number;
   readonly resolutionScale: number;
   readonly shadowMapSize: number;
   readonly shadowCascades: number;
+  /** Applied only to directional lights whose filter is auto. */
+  readonly defaultDirectionalShadowFilter?: 'pcfMobile3';
+  /** Platform allocation for the fast camera volume. RGB uses its own volume. */
+  readonly fastAerialDepth?: 4;
   readonly ambientOcclusion: {
     readonly quality: RenderQualityLevel;
     readonly resolutionScale: number;
@@ -92,7 +108,14 @@ export interface RenderQualityBudgets {
 
 /** Explicit project/device ceilings, composed with tier budgets using the stricter value. */
 export type RenderQualityLimits = Partial<
-  Omit<RenderQualityBudgets, 'ambientOcclusion' | 'ssr'>
+  Omit<
+    RenderQualityBudgets,
+    | 'ambientOcclusion'
+    | 'ssr'
+    | 'sceneShortSide'
+    | 'defaultDirectionalShadowFilter'
+    | 'fastAerialDepth'
+  >
 > & {
   readonly ambientOcclusion?: Partial<RenderQualityBudgets['ambientOcclusion']>;
   readonly ssr?: Partial<RenderQualityBudgets['ssr']>;
@@ -183,26 +206,86 @@ export function applyAmbientOcclusionQuality(
   };
 }
 
+function viewQualityBudgets(
+  groups: RenderQualityGroups,
+  limits: RenderQualityLimits | undefined,
+  sceneShortSide: number | undefined,
+  mobileForward: boolean,
+  mobileAtmosphere: boolean,
+): RenderQualityBudgets {
+  const budget = resolveRenderQualityBudgets(groups, limits);
+  return sceneShortSide === undefined && !mobileForward && !mobileAtmosphere
+    ? budget
+    : Object.freeze({
+        ...budget,
+        ...(mobileAtmosphere ? { fastAerialDepth: 4 as const } : {}),
+        ...(mobileForward ? { defaultDirectionalShadowFilter: 'pcfMobile3' as const } : {}),
+        ...(sceneShortSide !== undefined && sceneShortSide > 0 ? { sceneShortSide } : {}),
+        resolutionScale:
+          sceneShortSide === undefined ? budget.resolutionScale : (limits?.resolutionScale ?? 1),
+      });
+}
+
+function volumetricFogForQuality(
+  source: RenderProfile,
+  level: RenderQualityGroups['volumetrics'],
+): NonNullable<RenderProfile['volumetricFog']> {
+  const fog = resolveVolumetricFogProfile(source);
+  return {
+    quality: fog.quality === 'low' || level === 'low' ? 'low' : 'high',
+    depth: level === 'high' ? fog.depth : 48,
+    tileSize: fog.tileSize === 16 || level === 'low' ? 16 : 4,
+  };
+}
+
+function mobileAtmosphereSettings(source: RenderProfile): NonNullable<RenderProfile['atmosphere']> {
+  return {
+    ...source.atmosphere,
+    aerialPerspectiveQuality: source.atmosphere?.aerialPerspectiveQuality ?? 'fast',
+    sampleCountMaxPerSlice: source.atmosphere?.sampleCountMaxPerSlice ?? 1,
+  };
+}
+
 /** The native profile is derived from current author inputs, never the preceding tier. */
 export function renderProfileForQuality(
   authored: RenderProfile | undefined,
   groups: RenderQualityGroups,
   limits?: RenderQualityLimits,
+  sceneShortSide?: number,
+  mobile = false,
 ): RenderProfile {
-  const source = authored ?? DEFAULT_STANDARD_PROFILE;
-  const quality = resolveRenderQualityBudgets(groups, limits);
-  const fog = resolveVolumetricFogProfile(source);
+  const source = authored ?? renderProfileForRequirements({}, mobile);
+  const mobileForward = mobile && source.renderPath === 'forward';
+  // UE Android and IOS EffectsQuality 0..3 share the same fast AP volume.
+  const mobileAtmosphere = mobile && source.atmosphereLutModel !== 'ue5-desktop';
+  const quality = viewQualityBudgets(
+    groups,
+    limits,
+    sceneShortSide,
+    mobileForward,
+    mobileAtmosphere,
+  );
   const gi = source.gi;
-  const lowDirectOutput =
+  const lowForward =
     source.renderPath === 'forward' && groups.shading === 'low' && groups.resolution === 'low';
   const aoEnabled =
     source.ambientOcclusion.enabled &&
-    quality.ambientOcclusion.quality !== 'low' &&
-    !lowDirectOutput;
+    (mobileForward || quality.ambientOcclusion.quality !== 'low') &&
+    source.directOutput !== true &&
+    !(mobileForward && source.forwardPrepass === false);
   return {
     ...source,
+    ...(mobileAtmosphere
+      ? {
+          atmosphere: mobileAtmosphereSettings(source),
+        }
+      : {}),
     quality,
-    ...(lowDirectOutput ? { directOutput: true, forwardPrepass: false } : {}),
+    ...(mobileForward
+      ? { forwardPrepass: source.forwardPrepass ?? 'auto' }
+      : lowForward
+        ? { forwardPrepass: false }
+        : {}),
     ambientOcclusion: source.ambientOcclusion.enabled
       ? {
           ...applyAmbientOcclusionQuality(source.ambientOcclusion, quality.ambientOcclusion),
@@ -211,11 +294,7 @@ export function renderProfileForQuality(
       : source.ambientOcclusion,
     subsurfaceQuality:
       source.subsurfaceQuality === 'low' || groups.shading === 'low' ? 'low' : 'high',
-    volumetricFog: {
-      quality: fog.quality === 'low' || groups.volumetrics === 'low' ? 'low' : 'high',
-      depth: groups.volumetrics === 'high' ? fog.depth : 48,
-      tileSize: fog.tileSize === 16 || groups.volumetrics === 'low' ? 16 : 4,
-    },
+    volumetricFog: volumetricFogForQuality(source, groups.volumetrics),
     ...(gi === undefined
       ? groups.globalIllumination === 'off'
         ? { gi: { mode: 'off' as const } }
@@ -243,9 +322,12 @@ export function textureMipSkipForQuality(
 }
 
 const BUDGET_KEYS = [
+  'sceneShortSide',
   'resolutionScale',
   'shadowMapSize',
   'shadowCascades',
+  'defaultDirectionalShadowFilter',
+  'fastAerialDepth',
   'ambientOcclusion',
   'ssr',
   'cloudSampleScale',
@@ -277,8 +359,12 @@ export function validateRenderQualityBudgets(
     return 'Render quality requires complete typed budgets';
   if (!hasOnlyKeys(value, BUDGET_KEYS)) return 'Render quality contains an unknown budget';
   if (
+    (value.sceneShortSide !== undefined && !isIntIn(value.sceneShortSide, 1, 0xffffffff)) ||
     !isUnitFraction(value.resolutionScale) ||
     !isIntIn(value.shadowMapSize, 0, 16384) ||
+    (value.fastAerialDepth !== undefined && value.fastAerialDepth !== 4) ||
+    (value.defaultDirectionalShadowFilter !== undefined &&
+      value.defaultDirectionalShadowFilter !== 'pcfMobile3') ||
     !isIntIn(value.shadowCascades, 1, 4)
   )
     return 'Render quality has invalid resolution or shadow budgets';
@@ -323,6 +409,8 @@ const HIGH_GROUPS: RenderQualityGroups = {
 export function validateRenderQualityLimits(limits: RenderQualityLimits): string | undefined {
   if (typeof limits !== 'object' || limits === null || Array.isArray(limits))
     return 'Render quality limits must be data';
+  if ('fastAerialDepth' in limits) return 'A platform volume depth is not a quality limit';
+  if ('defaultDirectionalShadowFilter' in limits) return 'A shadow filter is not a quality limit';
   const { textureMipSkip, ...budgets } = limits;
   if (textureMipSkip !== undefined) {
     try {

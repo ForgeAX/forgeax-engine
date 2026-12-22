@@ -18,7 +18,7 @@ struct SceneLightModifier {
 fn kernel_cloud_shadow(to_light: vec3<f32>, world_pos: vec3<f32>) -> f32 {
   let strength = u_view.cloud_shadow_up.w;
   let map_dir = u_view.cloud_shadow_dir.xyz;
-  if (strength <= 0.0 || dot(to_light, map_dir) < 0.999) {
+  if (__FX_SIMPLE_VIEW__ || strength <= 0.0 || dot(to_light, map_dir) < 0.999) {
     return 1.0;
   }
   let offset = world_pos - u_view.cloud_shadow_origin.xyz;
@@ -44,7 +44,7 @@ fn kernel_cloud_shadow(to_light: vec3<f32>, world_pos: vec3<f32>) -> f32 {
   let depth_m = clamp(dot(offset, -map_dir), 0.0, max(u_view.cloud_shadow_right.w, 0.0));
   let path_m = max(0.0, depth_m - column.x * 1000.0);
   let tau = min(column.z, column.y * path_m);
-  return mix(1.0, exp(-tau), clamp(strength, 0.0, 1.0));
+  return mix(1.0, exp(-tau), saturate(strength));
 }
 fn kernel_light_function(light_index: u32, world_pos: vec3<f32>) -> vec3<f32> {
   let index = light_index + 1u;
@@ -80,11 +80,12 @@ fn kernel_light_function_uv(light_index: u32, uv: vec2<f32>) -> vec3<f32> {
   }
   let atlas = s_light_function_info[0].params;
   let min_uv = decodeLightFunctionMinUv(info);
-  let atlas_uv = min_uv + clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * atlas.x;
+  let atlas_uv = min_uv + saturate(uv) * atlas.x;
   let raw = textureSampleLevel(t_light_function_atlas, s_env_cube, atlas_uv, 0.0);
   return decodeLightFunctionSample(raw, u32(atlas.y));
 }
 fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: vec3<f32>) -> vec3<f32> {
+  if (__FX_SIMPLE_VIEW__) { return vec3<f32>(1.0); }
   let color = kernel_light_function(light_index, world_pos);
   let index = light_index + 1u;
   if (index >= arrayLength(&s_light_modifiers)) { return color; }
@@ -129,6 +130,6 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
     }
   }
   let range_term = dot(outgoing, outgoing) * modifier.projection.z;
-  let range_factor = clamp(1.0 - range_term * range_term, 0.0, 1.0);
+  let range_factor = saturate(1.0 - range_term * range_term);
   return color * ies * cookie * range_factor * range_factor;
 }

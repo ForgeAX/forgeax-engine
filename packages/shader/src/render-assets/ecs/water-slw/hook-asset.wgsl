@@ -12,6 +12,19 @@
       let _slw_light_horizon = select(1.0, smoothstep(-0.02, 0.04, dot(_slw_macro_up, l)), kind == 0u);
       let _slw_crest_sss = max(0.0, in.water_meta.z) * pow(clamp(dot(v, -l + n * 0.65), 0.0, 1.0), 3.0) * _slw_sigma_s * 2.2;
       direct = direct + (_slw_scatter_int * _slw_phase + _slw_crest_sss) * radiance * _slw_scatter_open * _slw_light_horizon;
+      if (kind == 0u && _slw_behind_hit && !_slw_underwater_face && _slw_caustics_intensity > 0.001) {
+        let _slw_caustics_mod = slwEvalSeabedCaustics(
+          _slw_behind_world,
+          _slw_water_level_y,
+          _slw_light_distance_m,
+          l,
+          _slw_ior,
+          _slw_time_s,
+          _slw_flow_advection,
+        );
+        let _slw_caustics_scale = clamp(_slw_caustics_mod * clamp(atten, 0.0, 1.0) * _slw_caustics_intensity, vec3<f32>(-0.35), vec3<f32>(3.0));
+        emissive = max(emissive + _slw_transmitted * _slw_caustics_scale, vec3<f32>(0.0));
+      }
 #endif
 #ifdef WATER_SLW_HOOK_INDIRECT
     // UE 5.9.0 SingleLayerWaterComposite.usf:159-165, 250-252: apply one shared EnvBRDF + specular scale

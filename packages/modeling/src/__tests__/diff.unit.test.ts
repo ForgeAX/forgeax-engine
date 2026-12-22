@@ -35,8 +35,8 @@ describe('diffMeshes', () => {
     a.box({ size: [1, 1, 1] });
     const b = model();
     b.box({ size: [1, 1, 1] });
-    b.translate(sel.all(), [1, 0, 0]);
-    b.translate(sel.all(), [-1, 0, 0]);
+    b.transform(sel.all(), [1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0]);
+    b.transform(sel.all(), [1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 0]);
     const d = diff(a.editMesh, b.snapshot());
     expect(d.identical).toBe(true);
     expect(d.differences).toEqual([]);
@@ -71,8 +71,8 @@ describe('diffMeshes', () => {
       region: 'merged',
       label: 'well',
     });
-    b.assign(sel.createdBy('well', 'top'), 'glow');
-    b.tag(sel.createdBy('well'), 'recess');
+    b.attributes(sel.createdBy('well', 'top'), { material: 'glow' });
+    b.attributes(sel.createdBy('well'), { tag: 'recess' });
     const d = diff(a.editMesh, b.editMesh);
     expect(d.counts.faces.delta).toBe(4);
     expect(d.faces).toEqual({ unchanged: 9, moved: 0, added: 5, removed: 1 });

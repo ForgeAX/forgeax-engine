@@ -1,4 +1,5 @@
 
+  let _fx_inst_meta = __FX_TPL_1__;
   let _surf_in = SurfaceInput(
     in.local_pos,
     in.world_pos,
@@ -15,4 +16,8 @@
     obj_to_world,
     frame_time_fs,
     surface_mip_bias,
+    bitcast<f32>(_fx_inst_meta.x),
+    in.tint.rgb,
+    _fx_inst_meta.z,
+    _fx_inst_meta.y,
   );

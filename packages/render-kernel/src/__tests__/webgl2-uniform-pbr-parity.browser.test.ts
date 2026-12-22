@@ -13,6 +13,8 @@ import {
 } from '../index.js';
 import { type WasmWgpuKernelModule, WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 
+import { verifyForwardLightRows } from './forward-light-rows.fixture.js';
+
 const SIZE = 48;
 const QUAD_VERTS = packKernelMeshVertices(
   [-1.0, -1.0, 0, 1.0, -1.0, 0, 1.0, 1.0, 0, -1.0, 1.0, 0],
@@ -32,6 +34,19 @@ function samplePixel(
 }
 
 describe('Wave E WebGL2 Uniform PBR Parity [wgpu-webgl2]', () => {
+  it('keeps primary, extra directional and local contributions independent across grid changes', async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = SIZE;
+    document.body.append(canvas);
+    const module = (await ensureReady()) as unknown as WasmWgpuKernelModule;
+    const kernel = await WasmWgpuRenderKernel.createForCanvas(module, canvas, 'webgl2');
+    try {
+      await verifyForwardLightRows(kernel);
+    } finally {
+      kernel.dispose();
+      canvas.remove();
+    }
+  }, 60_000);
   it('renders collision-free mat_flags, v_alpha, Specular AA, bumpMap, alphaHash, clippingPlanes, and scalar physical layers within the 16-texture WebGL2 limit', async () => {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = SIZE;
@@ -121,6 +136,65 @@ describe('Wave E WebGL2 Uniform PBR Parity [wgpu-webgl2]', () => {
 
       const bareCenter = samplePixel(await renderMat('bare-dielectric', 8601), SIZE, 24, 24);
       const physCenter = samplePixel(await renderMat('phys-bump-gl2', 8602), SIZE, 24, 24);
+      const bare = {
+        key: 'bare-dielectric',
+        baseColor: [0.12, 0.12, 0.15, 1] as const,
+        roughness: 0.78,
+        metallic: 0,
+      };
+      // A tilted authored normal differs from the raster face. Toggle only
+      // the normal source on one material and exercise the biased pass too.
+      const normalMesh = (key: string, normal: readonly number[]) => {
+        const vertices = QUAD_VERTS.slice();
+        for (let i = 0; i < 4; i++) vertices.set(normal, i * 12 + 3);
+        renderer.ensureMesh({ key, vertices, indices: QUAD_INDICES }).unwrap();
+      };
+      normalMesh('tilted', [1, 0, 0]);
+      normalMesh('collapsed', [0, 0, 0]);
+      normalMesh('up', [0, 1, 0]);
+      const normalPixel = async (
+        ticket: number,
+        flatShading: boolean,
+        depthBias = 0,
+        meshKey = 'tilted',
+      ) => {
+        const key = 'normal-source';
+        renderer.ensureMaterial({ ...bare, key, flatShading, depthBias }).unwrap();
+        const pixels = await renderMat(key, ticket, {
+          draws: [{ id: 1, meshKey, materialKey: key, transform: identity }],
+        });
+        return samplePixel(pixels, SIZE, 24, 24);
+      };
+      const smooth = await normalPixel(8630, false);
+      expect(smooth).not.toEqual(bareCenter);
+      expect(await normalPixel(8631, true)).toEqual(bareCenter);
+      expect(await normalPixel(8632, true, 1)).toEqual(bareCenter);
+      expect(await normalPixel(8633, false)).toEqual(smooth);
+      const up = await normalPixel(8634, false, 0, 'up');
+      expect(up).not.toEqual(bareCenter);
+      expect(await normalPixel(8635, false, 0, 'collapsed')).toEqual(up);
+      expect(await normalPixel(8636, true, 0, 'collapsed')).toEqual(bareCenter);
+      const record = () => renderer.getMaterialRecord(bare.key);
+      const parent = record()?.standardParent;
+      expect(record()?.uniformStandardOnly).toBe(true);
+      expect(renderer.getMaterialRecord('phys-bump-gl2')?.uniformStandardOnly).toBe(false);
+      const declared = { ...bare, clearcoatEnabled: true, clearcoat: 0 };
+      renderer.ensureMaterial(declared).unwrap();
+      const revision = record()?.revision;
+      expect(record()?.uniformStandardOnly).toBe(false);
+      const zeroCoat = samplePixel(await renderMat(bare.key, 8620), SIZE, 24, 24);
+      for (const c of [0, 1, 2] as const) {
+        expect(Math.abs(zeroCoat[c] - bareCenter[c])).toBeLessThanOrEqual(1);
+      }
+      renderer.ensureMaterial({ ...declared, clearcoat: 1, clearcoatRoughness: 0.6 }).unwrap();
+      expect(record()?.uniformStandardOnly).toBe(false);
+      expect(record()?.revision).toBeGreaterThan(revision ?? 0);
+      const coat = samplePixel(await renderMat(bare.key, 8621), SIZE, 24, 24);
+      expect(coat).not.toEqual(zeroCoat);
+      renderer.ensureMaterial(bare).unwrap();
+      expect(record()?.uniformStandardOnly).toBe(true);
+      expect(record()?.standardParent).toBe(parent);
+      expect(samplePixel(await renderMat(bare.key, 8622), SIZE, 24, 24)).toEqual(bareCenter);
       // At 520 nm (phase ~ 3*pi), Airy thin-film iridescence constructively boosts G+B while destructively attenuating R,
       // matching 4-BGL WebGPU [106, 126, 137] within <= 1 LSB while exceeding 20 L1 units over bare dielectric.
       expect(physCenter[0] + physCenter[1] + physCenter[2]).toBeGreaterThan(
@@ -157,6 +231,75 @@ describe('Wave E WebGL2 Uniform PBR Parity [wgpu-webgl2]', () => {
       });
       expect(samplePixel(clippedPx, SIZE, 14, 24)[0]).toBeLessThan(5);
       expect(samplePixel(clippedPx, SIZE, 34, 24)[0]).toBeGreaterThan(25);
+
+      // A single material keeps its identity while its actual bindings change.
+      // Poison colors expose stale programs, white fallbacks and wrong alpha channels.
+      for (const [key, rgba] of [
+        ['red', [255, 0, 0, 255]],
+        ['blue', [0, 0, 255, 255]],
+      ] as const) {
+        renderer.ensureTexture({ key, width: 1, height: 1, data: new Uint8Array(rgba) }).unwrap();
+      }
+      const changing = { key: 'changing', unlit: true, baseColor: [1, 1, 1, 1] as const };
+      const instance = (baseColorTextureKey?: string, alphaTextureKey?: string) => ({
+        ...changing,
+        baseColorTextureKey,
+        alphaTextureKey,
+        alphaTextureChannel: 0,
+        alphaMode: 'mask' as const,
+        alphaCutoff: 0.5,
+      });
+      const pixel = async (
+        ticket: number,
+        baseColorTextureKey?: string,
+        alphaTextureKey?: string,
+      ) => {
+        renderer.ensureMaterial(instance(baseColorTextureKey, alphaTextureKey)).unwrap();
+        return samplePixel(await renderMat(changing.key, ticket), SIZE, 24, 24);
+      };
+      const white = await pixel(8610);
+      expect(Math.min(white[0], white[1], white[2])).toBeGreaterThan(100);
+      const plain = renderer.getMaterialRecord(changing.key)?.standardParent;
+      // Residency must not change a declared slot or its layout.
+      expect(await pixel(8611, 'waiting')).toEqual(white);
+      const albedo = renderer.getMaterialRecord(changing.key)?.standardParent;
+      expect(albedo).toBeDefined();
+      expect(albedo).not.toBe(plain);
+      const red = await pixel(8612, 'red');
+      expect(renderer.getMaterialRecord(changing.key)?.standardParent).toBe(albedo);
+      expect(red[0]).toBeGreaterThan(100);
+      expect(red[0] - red[2]).toBeGreaterThan(100);
+      const twin = { ...instance('red'), key: 'twin' };
+      renderer.ensureMaterial(twin).unwrap();
+      const blue = await pixel(8613, 'blue');
+      expect(renderer.getMaterialRecord(twin.key)?.standardParent).toBe(albedo);
+      expect(renderer.getMaterialRecord(changing.key)?.standardParent).toBe(albedo);
+      // A matching parent must not make differently bound draws batch as one.
+      const left = identity.slice();
+      const right = identity.slice();
+      left[0] = right[0] = 0.5;
+      left[12] = -0.6;
+      right[12] = 0.6;
+      const pair = await renderMat(twin.key, 8614, {
+        draws: [
+          { id: 1, meshKey: 'quad', materialKey: twin.key, transform: left },
+          { id: 2, meshKey: 'quad', materialKey: changing.key, transform: right },
+        ],
+      });
+      const leftPixel = samplePixel(pair, SIZE, 14, 24);
+      const rightPixel = samplePixel(pair, SIZE, 34, 24);
+      expect(leftPixel[0] - leftPixel[2]).toBeGreaterThan(100);
+      expect(rightPixel[2] - rightPixel[0]).toBeGreaterThan(100);
+      expect(blue[2] - blue[0]).toBeGreaterThan(100);
+      expect(blue[2]).toBeGreaterThan(100);
+      expect((await pixel(8615, 'blue', 'blue'))[2]).toBeLessThan(5);
+      expect(renderer.getMaterialRecord(changing.key)?.standardParent).not.toBe(albedo);
+      expect((await pixel(8616, 'blue', 'red'))[2]).toBeGreaterThan(100);
+      expect(await pixel(8617)).toEqual(white);
+      expect(renderer.getMaterialRecord(changing.key)?.standardParent).toBe(plain);
+      renderer.ensureMaterial({ ...twin, depthBias: 1 }).unwrap();
+      expect(renderer.getMaterialRecord(twin.key)?.standardParent).toBe(albedo);
+      expect(samplePixel(await renderMat(twin.key, 8618), SIZE, 24, 24)).toEqual(red);
     } finally {
       renderer.dispose();
       kernel.dispose();

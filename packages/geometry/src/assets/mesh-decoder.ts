@@ -15,7 +15,6 @@ import { prepareMeshData } from '../mesh-data';
 import {
   decodeMeshDistanceFieldAttachment,
   MESH_GEOMETRIC_DISTANCE_FIELD_CODEC,
-  MESH_VISIBILITY_DISTANCE_FIELD_CODEC,
 } from '../mesh-distance-field-product';
 import { interleavedMesh } from '../mesh-storage';
 import { decodeMeshBinary, normalizeMeshPayload } from './mesh-binary';
@@ -26,10 +25,9 @@ const meshAssetKind: AssetKind<MeshAsset, 'mesh'> = {
 
 function isMeshDistanceFieldCodec(codec: AssetCodec | undefined): codec is AssetCodec {
   return (
-    codec?.name === MESH_VISIBILITY_DISTANCE_FIELD_CODEC.name &&
-    codec.version === MESH_VISIBILITY_DISTANCE_FIELD_CODEC.version &&
-    (codec.profile === MESH_VISIBILITY_DISTANCE_FIELD_CODEC.profile ||
-      codec.profile === MESH_GEOMETRIC_DISTANCE_FIELD_CODEC.profile)
+    codec?.name === MESH_GEOMETRIC_DISTANCE_FIELD_CODEC.name &&
+    codec.version === MESH_GEOMETRIC_DISTANCE_FIELD_CODEC.version &&
+    codec.profile === MESH_GEOMETRIC_DISTANCE_FIELD_CODEC.profile
   );
 }
 
@@ -64,11 +62,7 @@ async function attachDecodedDistanceField(
   const attached = await decodeMeshDistanceFieldAttachment(canonical, distanceField, read.value);
   if (!attached.ok) return invalid(attached.error.detail.reason);
   const field = attached.value;
-  const codec =
-    field.policy.kind === 'sampled-visibility'
-      ? MESH_VISIBILITY_DISTANCE_FIELD_CODEC
-      : MESH_GEOMETRIC_DISTANCE_FIELD_CODEC;
-  if (artifact.assetCodec.profile !== codec.profile)
+  if (artifact.assetCodec.profile !== MESH_GEOMETRIC_DISTANCE_FIELD_CODEC.profile)
     return invalid('mesh distance field codec policy mismatch');
   return ok({ ...canonical, distanceField: { ...field, artifact } });
 }

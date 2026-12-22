@@ -43,7 +43,7 @@ it('executes the selected external TS recipe and retires its watched build sessi
       resolve(root, 'assets/build.pack.ts'),
       `
       import {definePack,definePackageId} from '@forgeax/engine/pack/source';
-      import {createMeshJobCooker} from '@forgeax/engine/modeling';
+      import {createMeshJobCooker} from '@forgeax/engine/modeling/tools';
       import {ok} from '@forgeax/engine/types';
       import {JOB} from './job.ts';
       export const build={inject:['nativeCookers'],apply(ctx){ctx.effect(()=>ctx.nativeCookers.register(createMeshJobCooker([JOB],{timeoutMs:180000})));}};
@@ -63,7 +63,7 @@ it('executes the selected external TS recipe and retires its watched build sessi
       resolve(root, 'assets/character.pack.ts'),
       `
       import {definePack,definePackageId} from '@forgeax/engine/pack/source';
-      import {assetsJobSources} from '@forgeax/engine/modeling';
+      import {assetsJobSources} from '@forgeax/engine/modeling/tools';
       import {JOB} from './job.ts';
       export default definePack({schemaVersion:'2.0.0',packageId:definePackageId('019fb7ce-4200-7000-8000-00000000c00f'),build:context=>assetsJobSources(JOB,{key:'convoy',packageId:context.packageId,params:{},outputs:['mesh/selected']})});
     `,

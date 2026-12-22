@@ -37,7 +37,7 @@ fn vs_main(
     return out;
   }
   let c = corners[vid % 6u];
-  let life_t = clamp(pos_age.w / max(vel_life.w, 1e-4), 0.0, 1.0);
+  let life_t = saturate(pos_age.w / max(vel_life.w, 1e-4));
   let size = size_flags.x * mix(1.0, max(size_flags.y, 0.0), life_t);
   let world_pos =
     pos_age.xyz +

@@ -1,7 +1,7 @@
 import { definePack } from '@forgeax/engine-pack/source';
 import type { SamplerAsset, TextureAsset } from '@forgeax/engine-types';
 import { linearChannelToSrgb, ok } from '@forgeax/engine-types';
-import { CONTENT_PACKAGE_IDS, CONTENT_SOURCE_KEYS } from '../../src/content/ids.ts';
+import { CONTENT_PACKAGE_IDS, CONTENT_SOURCE_KEYS } from '@forgeax/engine/content';
 
 /** Texels per side; a power of two keeps every mip level an exact 2x2 box reduction. */
 export const CHECKER_SIZE = 256;

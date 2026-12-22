@@ -260,6 +260,8 @@ export interface KernelGraphRasterPassDesc<Frame> {
   readonly reads?: readonly KernelGraphTextureRef[];
   readonly bufferReads?: readonly KernelGraphBufferHandle[];
   readonly when?: (frame: Frame) => boolean;
+  /** A pure frame predicate may run before preceding batch members prepare or encode. */
+  readonly allowEarlyWhen?: boolean;
   /** Optional pre-pass hook for defining `BindingSet`s and writing frame uniforms before `beginRenderPass`. */
   readonly prepare?: (frame: Frame, resources: KernelGraphFrameResources) => void;
   readonly encode: (
@@ -419,6 +421,8 @@ export interface KernelGraphRasterBatchInfo {
   readonly last: number;
   readonly name: string;
   readonly names: readonly string[];
+  /** GPU label when the final, optional color draw is skipped. */
+  readonly nameWithoutTail?: string;
   readonly colorAttachments: readonly KernelGraphColorAttachmentInfo[];
   readonly depthAttachment?: KernelGraphDepthAttachmentInfo | undefined;
 }
@@ -486,6 +490,8 @@ export interface KernelPipelineTargets {
   readonly sceneScale?: number;
   /** Aligned render-domain extent when `sceneScale < 1` (matches `render-extent.ts` 8-px alignment). */
   readonly sceneExtent?: { readonly width: number; readonly height: number };
+  /** Output surface extent known at graph compilation time when available. */
+  readonly surfaceExtent?: { readonly width: number; readonly height: number } | undefined;
   /** True when the compiled graph includes post-opaque transparent draws. */
   readonly hasTransparent?: boolean | undefined;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
@@ -514,6 +520,7 @@ export interface MutableKernelPipelineTargets extends KernelPipelineTargets {
   hdrFormat?: GPUTextureFormat | undefined;
   readonly sceneScale?: number;
   readonly sceneExtent?: { readonly width: number; readonly height: number };
+  readonly surfaceExtent?: { readonly width: number; readonly height: number } | undefined;
   readonly extras: Record<string, KernelGraphTextureHandle>;
   readonly extraBuffers: Record<string, KernelGraphBufferHandle>;
   readonly extraBufferResolvers: Record<string, () => BufferId>;
@@ -535,6 +542,15 @@ export interface KernelRenderFeature<Frame> {
   readonly after?: readonly string[];
   /** When explicitly `false`, this feature is skipped during graph compilation. */
   readonly enabled?: boolean;
+  /** Optional structural cache key suffix evaluated before graph cache lookup. */
+  readonly topologyKey?:
+    | ((topology: {
+        readonly surfaceWidth?: number | undefined;
+        readonly surfaceHeight?: number | undefined;
+        readonly renderScale?: number | undefined;
+        readonly hasTransparent?: boolean | undefined;
+      }) => string)
+    | undefined;
   /**
    * When true on a `before-present` feature, the feature consumes an unblitted `targets.currentColor`
    * directly into `targets.outputTarget` (e.g. TBDR fused 3D upscale + native UI), allowing the
@@ -565,6 +581,11 @@ export interface KernelRenderFeature<Frame> {
     builder: KernelRenderGraphBuilderLike<Frame>,
     targets: KernelPipelineTargets,
   ): Result<void, KernelError>;
+  /** Called only after the prepared frame is accepted by GPU submission. */
+  onFrameSubmitted?(): void;
+  /** Called when a prepared frame is aborted or GPU submission fails before taking effect. */
+  onFrameDiscarded?(): void;
+  getOpaqueIndirectOwnership?(): { readonly diffuse: boolean; readonly specular: boolean };
 }
 
 export interface KernelRenderPipeline<Frame> {

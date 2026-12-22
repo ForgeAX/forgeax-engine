@@ -1,0 +1,49 @@
+{
+  "name": "@forgeax/app-light-shaft",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "forgeax project check",
+    "typecheck": "tsc --noEmit",
+    "build": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' forgeax project build",
+    "dev": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' FORGEAX_GPU_PASS_TIMING=1 forgeax dev start",
+    "preview": "forgeax project preview",
+    "smoke:browser": "FORGEAX_HISTORY_DIR=.forgeax/history FORGEAX_GPU_PASS_TIMING=1 FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' forgeax project play scripts/smoke-browser.mjs --release --require-ui --viewports 1280x720 --backend auto --headless true --timeout-ms 480000 --json",
+    "smoke:browser:webgl2": "LIGHT_SHAFT_WEBGL2=1 pnpm run smoke:browser",
+    "smoke:dawn": "node scripts/smoke-dawn.mjs"
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.40",
+    "typescript": "6.0.3",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
+  },
+  "forgeax": {
+    "startupTimeoutMs": 180000,
+    "frameTimeoutMs": 60000,
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "The release packages cooked assets and multiple generated chunks without one bundle-size entry."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "The completed-frame playthrough checks directional light shaft occlusion, bloom and temporal stability without a fixed frame-rate baseline."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "Light shaft and temporal anti-aliasing performance benchmarks belong to the Engine renderer."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/app-light-shaft typecheck"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "This workspace ships a procedural authoring and regression demo rather than a spike report."
+      }
+    }
+  }
+}

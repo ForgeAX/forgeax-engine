@@ -1,5 +1,6 @@
 import type { InputBackendSample } from '@forgeax/engine-input';
 import { describe, expect, it } from 'vitest';
+import { resolveEngineStartup } from '../configuration';
 import { FrameCreditLedger, renderPipelineCapacityOf } from '../execution/protocol';
 
 const sample: InputBackendSample = {
@@ -114,6 +115,26 @@ describe('frame credit protocol', () => {
     });
     ledger.observeDepth(2);
     expect(ledger.inspect().highWater).toBe(3);
+  });
+
+  it('keeps the launch override until a new quality plan supplies a new limit', () => {
+    const defaults = resolveEngineStartup({}, { platform: 'unknown' }).unwrap();
+    const low = resolveEngineStartup(
+      { quality: { base: { kind: 'preset', preset: 'low' } } },
+      { platform: 'unknown' },
+    ).unwrap();
+    const pinned = resolveEngineStartup(
+      {
+        settings: { execution: { renderPipelineCapacity: 4 } },
+        quality: { base: { kind: 'preset', preset: 'low' } },
+      },
+      { platform: 'unknown' },
+    ).unwrap();
+    expect(renderPipelineCapacityOf(2, defaults)).toBe(2);
+    expect(renderPipelineCapacityOf(3, low, 'apply')).toBe(2);
+    expect(renderPipelineCapacityOf(2, defaults, 'apply')).toBe(3);
+    expect(renderPipelineCapacityOf(2, pinned)).toBe(4);
+    expect(renderPipelineCapacityOf(2, pinned, 'apply')).toBe(4);
   });
 
   it('defaults the split-render pipeline to one publication per stage', () => {

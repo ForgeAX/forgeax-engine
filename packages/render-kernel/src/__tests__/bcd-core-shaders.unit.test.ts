@@ -180,7 +180,7 @@ describe('Stream BCD Core Shaders: Reverse-Z 3-Typed-Array Shadows & View-Z CSM 
       expect(receiver).toContain('fn pick_cascade_layer(');
       expect(receiver).toContain('fn shadow_biased_receiver_depth(');
       expect(receiver).toContain(
-        'receiver_depth + max(normal_bias * (1.0 - clamp(ndotl, 0.0, 1.0)), depth_bias)',
+        'receiver_depth + max(normal_bias * (1.0 - saturate(ndotl)), depth_bias)',
       );
       // Wave A CI projected-deferred-shadow parity (fbd8339d63d)
       expect(receiver).toContain(
@@ -450,7 +450,7 @@ describe('Stream BCD Core Shaders: VS->PS, Detail Fixes, DirectOutput, WebGL2 Li
       WGSL_KERNEL_UNIFORM_UNLIT_OIT,
     ]) {
       expect(uCode).toMatch(/@location\(\d+\)\s+v_color:\s*vec4<f32>/);
-      expect(uCode).toContain('clamp(tangent.w - 3.0, 0.0, 1.0)');
+      expect(uCode).toContain('saturate(tangent.w - 3.0)');
       expect(uCode).toContain('v_col.a');
       expect(countFragmentTextures(uCode)).toBeLessThanOrEqual(16);
     }

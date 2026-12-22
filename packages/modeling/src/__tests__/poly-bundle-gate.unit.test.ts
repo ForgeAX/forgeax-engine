@@ -2,26 +2,22 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bakeMaps } from '@forgeax/engine-modeling';
+import { loadModelingKernel, loadModelingKernelPoly, model, sel } from '@forgeax/engine-modeling';
+import { bakeMaps, composeSurface } from '@forgeax/engine-modeling/bake';
+import { captureModels, decodeSnapshot } from '@forgeax/engine-modeling/recipes';
 import {
-  captureModels,
-  composeSurface,
-  decodeSnapshot,
+  createModelingProtocolClient,
   getLoadedModelingKernelTier,
-  initModelingKernelPolyWasmSync,
-  loadModelingKernelPoly,
-  model,
-  sel,
+  rustNurbsInterpolate,
   unloadModelingKernelWasm,
-} from '@forgeax/engine-modeling/poly';
-import { loadModelingKernel, rustBrepBuildBox } from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel';
+import { initModelingKernelPolyWasmSync } from '@forgeax/modeling-kernel/wasm/poly';
 import { afterAll, describe, expect, it } from 'vitest';
 
 const MODELING_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const REPO_ROOT = resolve(MODELING_ROOT, '../..');
 const KERNEL_DIST = resolve(REPO_ROOT, 'packages/modeling-kernel/dist');
 const MODELING_DIST = resolve(MODELING_ROOT, 'dist');
-const ENGINE_DIST = resolve(REPO_ROOT, 'packages/engine/dist');
 
 const tsupRequire = createRequire(
   realpathSync(resolve(REPO_ROOT, 'node_modules/tsup/package.json')),
@@ -67,16 +63,16 @@ function collectLocalDistClosure(entryFile: string): Map<string, string> {
   return visited;
 }
 
-describe('@forgeax/engine/modeling/poly runtime bundle & capability gate', () => {
+describe('unified @forgeax/engine/modeling poly browser bundle & capability gate', () => {
   afterAll(async () => {
     await loadModelingKernel();
     expect(getLoadedModelingKernelTier()).toBe('full');
   });
 
   it('keeps built dist import closure 100% isolated from full modeling_kernel.wasm, B-Rep, and bake modules', () => {
-    const facadeEntry = resolve(ENGINE_DIST, 'facades/modeling/poly.mjs');
+    const facadeEntry = resolve(KERNEL_DIST, 'poly.mjs');
     const closure = collectLocalDistClosure(facadeEntry);
-    expect(closure.size).toBeGreaterThanOrEqual(4);
+    expect(closure.size).toBeGreaterThanOrEqual(2);
 
     let sawPolyWasmUrl = false;
     for (const [file, code] of closure) {
@@ -91,14 +87,9 @@ describe('@forgeax/engine/modeling/poly runtime bundle & capability gate', () =>
 
   it('bundles @forgeax/engine/modeling/poly and browser runtime consumers with esbuild without pulling full modeling_kernel.wasm', async () => {
     const virtualEntry = `
-      import {
-        captureModels,
-        composeSurface,
-        decodeSnapshot,
-        loadModelingKernelPoly,
-        model,
-        sel,
-      } from '@forgeax/engine/modeling/poly';
+      import { loadModelingKernelPoly, model, sel } from '@forgeax/engine/modeling';
+      import { captureModels, decodeSnapshot } from '@forgeax/engine/modeling/recipes';
+      import { composeSurface } from '@forgeax/engine/modeling/surface';
       export { captureModels, composeSurface, decodeSnapshot, loadModelingKernelPoly, model, sel };
     `;
 
@@ -167,7 +158,7 @@ describe('@forgeax/engine/modeling/poly runtime bundle & capability gate', () =>
         region: 'merged',
         label: 'recess',
       });
-      m.markSharp(sel.edges.dihedral('>', 35));
+      m.attributes(sel.edges.dihedral('>', 35), { sharp: true });
       m.uv.project({ mode: 'box', scale: 0.5 });
       return m;
     });
@@ -191,7 +182,7 @@ describe('@forgeax/engine/modeling/poly runtime bundle & capability gate', () =>
         body.box({ size: [2.0, 0.7, 1.0], tag: 'chassis' });
         const cutter = model();
         cutter.cylinder({ radiusTop: 0.25, radiusBottom: 0.25, height: 1.4, radialSegments: 16 });
-        body.difference(cutter);
+        body.boolean('difference', cutter);
         body.subdivide(sel.all(), { levels: 1 });
         body.uv.project({ mode: 'box', scale: 1 });
         return body;
@@ -260,10 +251,19 @@ describe('@forgeax/engine/modeling/poly runtime bundle & capability gate', () =>
         expect(bakeAttempt.error.code).toBe('model-capability-unavailable');
       }
 
-      const brepAttempt = rustBrepBuildBox({ size: [1, 1, 1] });
-      expect(brepAttempt.ok).toBe(false);
-      if (!brepAttempt.ok) {
-        expect(brepAttempt.error.code).toBe('kernel-capability-unavailable');
+      const polyInfo = createModelingProtocolClient().info();
+      expect(polyInfo.rpcRoutes).not.toContain('rpc.nurbs.');
+      expect(polyInfo.rpcRoutes).not.toContain('rpc.quad.');
+      const nurbsAttempt = rustNurbsInterpolate(
+        [
+          [0, 0, 0],
+          [1, 1, 0],
+        ],
+        { degree: 1 },
+      );
+      expect(nurbsAttempt.ok).toBe(false);
+      if (!nurbsAttempt.ok) {
+        expect(nurbsAttempt.error.code).toBe('kernel-capability-unavailable');
       }
 
       // Upgrade blocked while low/high arena handles are live
@@ -282,6 +282,17 @@ describe('@forgeax/engine/modeling/poly runtime bundle & capability gate', () =>
     // 5. Transparent poly -> full upgrade succeeds once 0 arena handles are live
     await loadModelingKernel();
     expect(getLoadedModelingKernelTier()).toBe('full');
-    expect(rustBrepBuildBox({ size: [1, 1, 1] }).ok).toBe(true);
+    const fullInfo = createModelingProtocolClient().info();
+    expect(fullInfo.rpcRoutes).toContain('rpc.quad.');
+    expect(fullInfo.rpcRoutes).not.toContain('rpc.brep.');
+    expect(
+      rustNurbsInterpolate(
+        [
+          [0, 0, 0],
+          [1, 1, 0],
+        ],
+        { degree: 1 },
+      ).ok,
+    ).toBe(true);
   });
 });

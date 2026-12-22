@@ -63,7 +63,7 @@ export function esmChunkCleanup(...separateOutputs: string[]): NonNullable<Optio
  * - `dts: false` — declarations come exclusively from `tsc -b` composite graph (§K-2).
  * - `treeshake: true` — Rollup pass guards against esbuild's occasional missed-shake (§K-1 / R-4).
  * - `splitting: false` — single-file entry per package keeps published bundle predictable.
- * - `sourcemap: true` — required for stack traces; included in published artifacts.
+ * - `sourcemap: false` — published packages ship readable unminified ESM without `.map` or `src/`.
  * - `clean: false` — tsc owns declarations and build info; source assets share
  *   the output directory. After successful ESM production, remove only obsolete
  *   hashed JS chunks/maps using tsup's current written-file inventory.
@@ -75,12 +75,7 @@ export const baseTsupConfig: Options = {
   splitting: false,
   target: 'es2022',
   platform: 'neutral',
-  sourcemap: true,
-  // Source files are published separately. Keep stack mappings without a second
-  // embedded copy of generated material payloads and ordinary package sources.
-  esbuildOptions(options) {
-    options.sourcesContent = false;
-  },
+  sourcemap: false,
   clean: false,
   plugins: esmChunkCleanup(),
   // Force .mjs extension (tsup 8.x defaults to .js for `type: module` packages, but

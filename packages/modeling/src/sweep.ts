@@ -7,10 +7,12 @@ import {
 import {
   type Frame,
   type FrameMode,
+  isSampledPath,
   type PathInput,
   pathFrames,
   pathLength,
-  samplePath,
+  type SampledPath,
+  samplePathWithFrames,
 } from './curve';
 import { atan2, cos, sin } from './dmath';
 import {
@@ -245,6 +247,12 @@ export interface SweepOptions {
   readonly caps?: boolean;
   /** Subdivisions of every sampled path span (default 1), for smooth twist and scale ramps. */
   readonly segments?: number;
+  /**
+   * Explicit longitudinal ring span count for the display mesh (>= 1; >= 3 when closed),
+   * sampled by arc length from the shared `SampledPath` completely decoupled from curve
+   * table density and part placement count.
+   */
+  readonly steps?: number;
   /** Section corners and path joints turning more than this many degrees get sharp edges (default 40). */
   readonly sharpAngle?: number;
 }
@@ -254,64 +262,6 @@ function isProfileList(
 ): profile is readonly (readonly Point2[])[] {
   const first = profile[0] as unknown;
   return Array.isArray(first) && Array.isArray(first[0]);
-}
-
-function subdivide(points: readonly Tuple3[], closed: boolean, segments: number): Tuple3[] {
-  if (segments === 1) return [...points];
-  const out: Tuple3[] = [];
-  const spans = closed ? points.length : points.length - 1;
-  for (let i = 0; i < spans; i++) {
-    const a = points[i] as Tuple3;
-    const b = points[(i + 1) % points.length] as Tuple3;
-    for (let k = 0; k < segments; k++) out.push(add(a, scale(sub(b, a), k / segments)));
-  }
-  if (!closed) out.push([...(points.at(-1) as Tuple3)]);
-  return out;
-}
-
-/**
- * Frames whose x axis points at the rail: each station looks at the rail point at its own share
- * of arc length, with the part along the tangent removed.
- */
-function railFrames(
-  frames: readonly Frame[],
-  rail: PathInput,
-  closed: boolean,
-  total: number,
-  tolerance: number,
-): Result<Frame[], ModelingError> {
-  const sampled = samplePath(rail, closed, tolerance);
-  if (!sampled.ok) return sampled;
-  const points = sampled.value;
-  const railTotal = pathLength(points, closed);
-  const spans = closed ? points.length : points.length - 1;
-  const at = (share: number): Tuple3 => {
-    let left = share * railTotal;
-    for (let i = 0; i < spans; i++) {
-      const a = points[i] as Tuple3;
-      const b = points[(i + 1) % points.length] as Tuple3;
-      const span = length(sub(b, a));
-      if (left <= span || i === spans - 1)
-        return add(a, scale(sub(b, a), span === 0 ? 0 : left / span));
-      left -= span;
-    }
-    return points[0] as Tuple3;
-  };
-  const out: Frame[] = [];
-  for (let i = 0; i < frames.length; i++) {
-    const frame = frames[i] as Frame;
-    const toward = sub(at(frame.s / total), frame.point);
-    const across = sub(toward, scale(frame.tangent, dot(toward, frame.tangent)));
-    if (length(across) <= 1e-6 * Math.max(length(toward), tolerance)) {
-      return invalidArgument(
-        'the rail runs beside the path: at every station the rail point lies off the path and off its tangent line',
-        { station: i, point: frame.point },
-      );
-    }
-    const x = normalize(across);
-    out.push({ ...frame, x, y: cross(frame.tangent, x) });
-  }
-  return ok(out);
 }
 
 /** Squared closest distance between segments ab and cd. */
@@ -352,11 +302,6 @@ function sweepErrorToModelingError(error: RustSweepDrawingErrorPayload): Modelin
   );
 }
 
-/**
- * The first side-wall crossing between spans of the tube farther apart along the path
- * than a half turn of the section radius (nearer spans are the local fold check's), or
- * undefined. Delegated to `@forgeax/modeling-kernel` (`rustSweepOverlapCheck`).
- */
 function overlapError(
   rows: readonly (readonly Tuple3[])[],
   frames: readonly Frame[],
@@ -383,13 +328,264 @@ function overlapError(
   );
 }
 
+function finalizeSweepRingTurns(rawFrames: readonly Frame[], closed: boolean): Frame[] {
+  const n = rawFrames.length;
+  const at = (i: number): Tuple3 => (rawFrames[(i + n) % n] as Frame).point;
+  return rawFrames.map((fr, i) => {
+    if (fr.corner === true) {
+      return { ...fr };
+    }
+    const hasPrev = closed || i > 0;
+    const hasNext = closed || i < n - 1;
+    if (!hasPrev || !hasNext) {
+      return { ...fr, turn: 0, miterAxis: [0, 0, 0], miter: 1 };
+    }
+    const vIn = sub(at(i), at(i - 1));
+    const vOut = sub(at(i + 1), at(i));
+    if (length(vIn) <= 1e-12 || length(vOut) <= 1e-12) {
+      return { ...fr, turn: 0, miterAxis: [0, 0, 0], miter: 1 };
+    }
+    const dIn = normalize(vIn);
+    const dOut = normalize(vOut);
+    const turn = atan2(length(cross(dIn, dOut)), dot(dIn, dOut));
+    return { ...fr, turn, miterAxis: [0, 0, 0], miter: 1 };
+  });
+}
+
+function apportionRunSpans(runLengths: readonly number[], totalSpans: number): number[] {
+  const runCount = runLengths.length;
+  const spans = new Array<number>(runCount).fill(1);
+  const extra = totalSpans - runCount;
+  if (extra <= 0) return spans;
+  let totalLen = 0;
+  for (const len of runLengths) totalLen += len;
+  if (totalLen <= 0) {
+    spans[0] = (spans[0] as number) + extra;
+    return spans;
+  }
+  const remainders: { idx: number; rem: number; len: number }[] = [];
+  let assigned = 0;
+  for (let r = 0; r < runCount; r++) {
+    const len = runLengths[r] as number;
+    const quota = (extra * len) / totalLen;
+    const whole = Math.floor(quota);
+    spans[r] = 1 + whole;
+    assigned += whole;
+    remainders.push({ idx: r, rem: quota - whole, len });
+  }
+  const left = extra - assigned;
+  if (left > 0) {
+    remainders.sort((a, b) => b.rem - a.rem || b.len - a.len || a.idx - b.idx);
+    for (let k = 0; k < left; k++) {
+      const target = (remainders[k] as { idx: number }).idx;
+      spans[target] = (spans[target] as number) + 1;
+    }
+  }
+  return spans;
+}
+
+function evaluateCornerPreservingSteps(
+  sampled: SampledPath,
+  cornerIndices: readonly number[],
+  totalSpans: number,
+  closed: boolean,
+): Result<{ readonly frames: Frame[]; readonly total: number }, ModelingError> {
+  const n = sampled.frames.length;
+  const bounds = closed
+    ? cornerIndices[0] === 0
+      ? [...cornerIndices, n]
+      : [0, ...cornerIndices, n]
+    : [0, ...cornerIndices, n - 1];
+  const runCount = bounds.length - 1;
+  if (totalSpans < runCount) {
+    return invalidArgument(
+      'steps provides at least one span per corner-delimited path segment so sharp corners are not cut across',
+      {
+        reason: 'insufficient-steps-for-corners',
+        steps: totalSpans,
+        requiredSteps: runCount,
+        corners: cornerIndices.map((idx) => {
+          const cf = sampled.frames[idx] as Frame;
+          return { station: idx, s: cf.s, point: cf.point };
+        }),
+      },
+      `increase steps to at least ${runCount} (or fillet corners with path.polyline(..., bend))`,
+    );
+  }
+  const stationS = (boundIdx: number): number =>
+    boundIdx === n ? sampled.length : (sampled.frames[boundIdx] as Frame).s;
+  const runLengths: number[] = [];
+  for (let r = 0; r < runCount; r++) {
+    runLengths.push(stationS(bounds[r + 1] as number) - stationS(bounds[r] as number));
+  }
+  const runSpans = apportionRunSpans(runLengths, totalSpans);
+  const rawFrames: Frame[] = [];
+
+  for (let r = 0; r < runCount; r++) {
+    const startIdx = bounds[r] as number;
+    const endIdx = bounds[r + 1] as number;
+    const s0 = stationS(startIdx);
+    const s1 = stationS(endIdx);
+    const m = runSpans[r] as number;
+    if (r === 0) {
+      rawFrames.push({ ...(sampled.frames[startIdx] as Frame) });
+    }
+    for (let j = 1; j < m; j++) {
+      const dist = s0 + ((s1 - s0) * j) / m;
+      const evaluated = sampled.frameAt(dist, { side: 'out' });
+      if (!evaluated.ok) return evaluated;
+      rawFrames.push({ ...evaluated.value, s: dist, corner: false });
+    }
+    if (!closed || r < runCount - 1) {
+      const wrappedEnd = endIdx % n;
+      rawFrames.push({ ...(sampled.frames[wrappedEnd] as Frame) });
+    }
+  }
+  return ok({ frames: finalizeSweepRingTurns(rawFrames, closed), total: sampled.length });
+}
+
+function evaluateStepsFromSampledPath(
+  sampled: SampledPath,
+  totalSpans: number,
+  closed: boolean,
+): Result<{ readonly frames: Frame[]; readonly total: number }, ModelingError> {
+  const cornerIndices: number[] = [];
+  for (let i = 0; i < sampled.frames.length; i++) {
+    if ((sampled.frames[i] as Frame).corner === true) cornerIndices.push(i);
+  }
+  if (cornerIndices.length > 0) {
+    return evaluateCornerPreservingSteps(sampled, cornerIndices, totalSpans, closed);
+  }
+  const ringCount = closed ? totalSpans : totalSpans + 1;
+  const rawFrames: Frame[] = [];
+  for (let k = 0; k < ringCount; k++) {
+    const dist = (sampled.length * k) / totalSpans;
+    const evaluated = sampled.frameAt(dist, { side: 'out' });
+    if (!evaluated.ok) return evaluated;
+    rawFrames.push({ ...evaluated.value, s: dist, corner: false });
+  }
+  return ok({ frames: finalizeSweepRingTurns(rawFrames, closed), total: sampled.length });
+}
+
+function subdivideRailedSampledSpans(
+  sampled: SampledPath,
+  segments: number,
+  closed: boolean,
+): Result<{ readonly frames: Frame[]; readonly total: number }, ModelingError> {
+  const n = sampled.frames.length;
+  const baseSpans = closed ? n : n - 1;
+  const rawFrames: Frame[] = [];
+  for (let i = 0; i < baseSpans; i++) {
+    const f0 = sampled.frames[i] as Frame;
+    const s0 = f0.s;
+    const s1 = closed && i === n - 1 ? sampled.length : (sampled.frames[i + 1] as Frame).s;
+    rawFrames.push({ ...f0 });
+    for (let j = 1; j < segments; j++) {
+      const dist = s0 + ((s1 - s0) * j) / segments;
+      const evaluated = sampled.frameAt(dist, { side: 'out' });
+      if (!evaluated.ok) return evaluated;
+      rawFrames.push({ ...evaluated.value, s: dist, corner: false });
+    }
+  }
+  if (!closed) rawFrames.push({ ...(sampled.frames[n - 1] as Frame) });
+  return ok({ frames: finalizeSweepRingTurns(rawFrames, closed), total: sampled.length });
+}
+
+function subdivideSampledPathSpans(
+  sampled: SampledPath,
+  segments: number,
+  closed: boolean,
+  mode: FrameMode,
+  up: Tuple3,
+): Result<{ readonly frames: Frame[]; readonly total: number }, ModelingError> {
+  if (sampled.rail !== undefined) {
+    return subdivideRailedSampledSpans(sampled, segments, closed);
+  }
+  const n = sampled.frames.length;
+  const baseSpans = closed ? n : n - 1;
+  const pts: Tuple3[] = [];
+  for (let i = 0; i < baseSpans; i++) {
+    const a = (sampled.frames[i] as Frame).point;
+    const b = (sampled.frames[(i + 1) % n] as Frame).point;
+    for (let j = 0; j < segments; j++) {
+      pts.push(add(a, scale(sub(b, a), j / segments)));
+    }
+  }
+  if (!closed) pts.push((sampled.frames[n - 1] as Frame).point);
+  const framed = pathFrames(pts, closed, mode, up);
+  if (!framed.ok) return framed;
+  return ok({ frames: framed.value, total: pathLength(pts, closed) });
+}
+
+function resolveSweepSampledPath(
+  options: SweepOptions,
+  closed: boolean,
+  mode: FrameMode,
+  up: Tuple3,
+  tolerance: number,
+): Result<SampledPath, ModelingError> {
+  if (isSampledPath(options.path)) {
+    if (options.path.closed !== closed) {
+      return invalidArgument('sampled path closed flag matches sweep closed option', {
+        reason: 'closed-mismatch',
+        sampledClosed: options.path.closed,
+        closed,
+      });
+    }
+    const hasOverride =
+      options.frame !== undefined || options.up !== undefined || options.rail !== undefined;
+    if (!hasOverride) return ok(options.path);
+    return samplePathWithFrames(options.path, {
+      closed,
+      ...(options.frame === undefined ? {} : { frame: mode }),
+      ...(options.up === undefined ? {} : { up }),
+      ...(options.rail === undefined ? {} : { rail: options.rail }),
+    });
+  }
+  return samplePathWithFrames(
+    options.path,
+    {
+      closed,
+      tolerance,
+      frame: mode,
+      up,
+      ...(options.rail === undefined ? {} : { rail: options.rail }),
+    },
+    options.steps !== undefined,
+  );
+}
+
+function resolveSweepFrames(
+  options: SweepOptions,
+  closed: boolean,
+  mode: FrameMode,
+  up: Tuple3,
+  segments: number,
+  tolerance: number,
+): Result<{ readonly frames: Frame[]; readonly total: number }, ModelingError> {
+  const checkedSteps =
+    options.steps === undefined
+      ? undefined
+      : requireSegments('steps', options.steps, closed ? 3 : 1);
+  if (checkedSteps !== undefined && !checkedSteps.ok) return checkedSteps;
+
+  const sampledRes = resolveSweepSampledPath(options, closed, mode, up, tolerance);
+  if (!sampledRes.ok) return sampledRes;
+  const sampled = sampledRes.value;
+
+  if (checkedSteps !== undefined) {
+    return evaluateStepsFromSampledPath(sampled, checkedSteps.value * segments, closed);
+  }
+  if (segments <= 1) {
+    return ok({ frames: [...sampled.frames], total: sampled.length });
+  }
+  return subdivideSampledPathSpans(sampled, segments, closed, mode, up);
+}
+
 /**
- * Sweep a closed section along a path. Each station places the section in its
- * frame, rotated by the twist ramp, scaled by the scale ramp, and stretched across
- * polyline joints (miter) so walls keep their width. Roles `side`, `start` and
- * `end`; uv0 holds the section perimeter (u) against path arc length (v) in meters.
- * A section that would fold over itself between two stations (a bend tighter than
- * the section) is `model-precondition`, and so is a tube whose distant parts cross.
+ * Sweep a closed section along a path. Consumes either an already-sampled `SampledPath`
+ * (sharing one arc-length and frame evaluation table with project part placement) or a
+ * declarative path specification.
  */
 export function prepareSweep(
   options: SweepOptions,
@@ -410,7 +606,7 @@ export function prepareSweep(
   const matched = (sections.length === 1
     ? sections
     : matchLoops(sections)) as unknown as Point2[][];
-  const closed = options.closed ?? false;
+  const closed = options.closed ?? (isSampledPath(options.path) ? options.path.closed : false);
   if (closed && options.caps === true) {
     return invalidArgument('a closed sweep has no caps (caps: false or omitted)', {});
   }
@@ -424,12 +620,14 @@ export function prepareSweep(
   if (!checkedSegments.ok) return checkedSegments;
   const sharpAngle = requireAngleDegrees('sharpAngle', options.sharpAngle ?? 40);
   if (!sharpAngle.ok) return sharpAngle;
-  const up = options.up ?? [0, 1, 0];
+  const up = options.up ?? (isSampledPath(options.path) ? options.path.up : [0, 1, 0]);
   for (const c of up) {
     const checked = requireFinite('up', c);
     if (!checked.ok) return checked;
   }
   if (length(up) === 0) return invalidArgument('up is a non-zero vector', { up });
+  const mode: FrameMode =
+    options.frame ?? (isSampledPath(options.path) ? options.path.mode : 'rmf');
   if (closed) {
     const [t0, t1] = twist.value;
     const [s0, s1] = sizes.value;
@@ -440,18 +638,17 @@ export function prepareSweep(
       );
     }
   }
-  const sampled = samplePath(options.path, closed, tolerance);
-  if (!sampled.ok) return sampled;
-  const points = subdivide(sampled.value, closed, segments);
-  const framed = pathFrames(points, closed, options.frame ?? 'rmf', up);
-  if (!framed.ok) return framed;
-  const total = pathLength(points, closed);
-  let frames = framed.value;
-  if (options.rail !== undefined) {
-    const railed = railFrames(frames, options.rail, closed, total, tolerance);
-    if (!railed.ok) return railed;
-    frames = railed.value;
-  }
+  const resolvedFrames = resolveSweepFrames(
+    options,
+    closed,
+    mode,
+    up,
+    checkedSegments.value,
+    tolerance,
+  );
+  if (!resolvedFrames.ok) return resolvedFrames;
+  const { frames, total } = resolvedFrames.value;
+
   const n = (matched[0] as Point2[]).length;
   const sectionAt = (f: number): Point2[] => {
     if (matched.length === 1) return matched[0] as Point2[];
@@ -487,8 +684,6 @@ export function prepareSweep(
   });
   const stations = rows.length;
   const spans = closed ? stations : stations - 1;
-  // Every folding span is reported at once (the first 16, each with its worst vertex), so a path
-  // with several tight turns is corrected in one edit instead of one failure per build.
   const folds: { span: number; profileVertex: number; advance: number; at: Tuple3 }[] = [];
   let folded = 0;
   for (let i = 0; i < spans; i++) {

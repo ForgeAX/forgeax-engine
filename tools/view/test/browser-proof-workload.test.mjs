@@ -94,9 +94,9 @@ test('the workflow uses every Engine-owned shard and rejects invalid matrix IDs'
     });
     return JSON.parse(output.trim().slice('shards='.length));
   };
-  for (const ids of [[0, 1, 2, 3], [3, 2, 1, 0]]) assert.deepEqual(execute(ids), ids);
-  for (const invalid of [[], [0, 1, 2], [0, 1, 2, 3, 4], [0, 1, 2, 2], [0, 1, 2, '3'], [0, 1, 2, -1], [0, 1, 2, 0.5], {}, null]) {
-    assert.throws(() => execute(invalid), /four unique numeric shard IDs/);
+  for (const ids of [[0, 1, 2, 3], [0, 1, 2, 3, 4], [3, 2, 1, 0]]) assert.deepEqual(execute(ids), ids);
+  for (const invalid of [[], [0, 1, 2, 2], [0, 1, 2, '3'], [0, 1, 2, -1], [0, 1, 2, 0.5], {}, null]) {
+    assert.throws(() => execute(invalid), /non-empty list of unique numeric shard IDs/);
   }
   const enginePackage = dirname(fileURLToPath(import.meta.resolve('@forgeax/engine/package.json')));
   const engineRunner = resolve(enginePackage, '../../scripts/ci/run-view-integration.mjs');

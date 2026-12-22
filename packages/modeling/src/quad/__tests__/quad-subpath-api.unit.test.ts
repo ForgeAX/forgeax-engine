@@ -1,8 +1,8 @@
-import { EditMesh } from '@forgeax/engine-modeling';
 import {
   type QuadRemeshOptions as PublicOptions,
   quadRemesh as quadRemeshPublic,
 } from '@forgeax/engine-modeling/quad';
+import { EditMesh } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 
 describe('quad subpath public API', () => {

@@ -52,7 +52,7 @@ it('runs Point and Spot power laws and preserves default near floors on the real
       @group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>>;
       fn original(dSquared: f32, invRangeSquared: f32, nearFloor: f32) -> f32 {
         let safeDistance = max(dSquared, nearFloor);
-        let window = clamp(1.0 - (safeDistance * invRangeSquared) * (safeDistance * invRangeSquared), 0.0, 1.0);
+        let window = saturate(1.0 - (safeDistance * invRangeSquared) * (safeDistance * invRangeSquared));
         return window * window / safeDistance;
       }
       @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {

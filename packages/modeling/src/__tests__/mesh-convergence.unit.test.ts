@@ -2,6 +2,7 @@ import { copyMeshAttribute, createMeshBuilder } from '@forgeax/engine-geometry';
 import { describe, expect, it } from 'vitest';
 import { exportMesh } from '../finish';
 import { model } from '../model';
+import { scaleMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 describe('MeshAsset convergence: direct array builder and editable modeling export', () => {
@@ -11,7 +12,7 @@ describe('MeshAsset convergence: direct array builder and editable modeling expo
     m.box({ size: [0.5, 0.5, 0.5], center: [0, 2, 0], label: 'base' });
     m.box({ size: [1, 1, 1], center: [-1, 0, 0], label: 'left', material: 'Metal' });
     m.box({ size: [1, 1, 1], center: [1, 0, 0], label: 'right', material: 'Trim' });
-    m.scale(sel.all(), [2, 0.5, 1.5], [0, 0, 0]);
+    m.transform(sel.all(), scaleMatrix([2, 0.5, 1.5], [0, 0, 0]), { pivot: [0, 0, 0] });
     m.uv.project({ mode: 'box', scale: 1, channel: 'uv0' });
     m.uv.project({ mode: 'box', scale: 0.5, channel: 'uv1' });
 
@@ -67,7 +68,7 @@ describe('MeshAsset convergence: direct array builder and editable modeling expo
     const color = copyMeshAttribute(modelMesh, 'color') as Float32Array;
     const builder = createMeshBuilder({
       attributes: { position: pos, normal: norm, uv, tangent, uv1, color },
-      indices: modelMesh.indices,
+      indices: modelMesh.indices as Uint32Array,
       materialSlots: modelMesh.materialSlots,
       submeshes: modelMesh.submeshes,
       attributeStorage: 'interleaved',
@@ -99,7 +100,7 @@ describe('MeshAsset convergence: direct array builder and editable modeling expo
     }
     const vertexSnapshot = Float32Array.from(sessionMesh.vertices);
     const indexSnapshot = sessionMesh.indices?.slice();
-    m.translate(sel.all(), [10, 20, 30]);
+    m.transform(sel.all(), [1, 0, 0, 10, 0, 1, 0, 20, 0, 0, 1, 30]);
     m.dispose();
     expect(sessionMesh.vertices).toEqual(vertexSnapshot);
     expect(sessionMesh.indices).toEqual(indexSnapshot);

@@ -42,6 +42,74 @@ if (rawArgs[0] === '--__forgeax-backend') {
     const { runLiveProjectProcess } = await import('./live-dev.js');
     await runLiveProjectProcess(root, generation, rawArgs[3]);
   }
+} else if (
+  rawArgs[0] === 'api' &&
+  !rawArgs.some(
+    (tok) =>
+      tok === '-h' ||
+      tok === '--help' ||
+      tok.startsWith('--help=') ||
+      tok === '--input' ||
+      tok.startsWith('--input='),
+  )
+) {
+  const { apiInspectCommand, formatApiInspectOutput, parseApiFastPathArgs } = await import(
+    './api-inspect.js'
+  );
+  const jsonFlag = [...rawArgs]
+    .reverse()
+    .find((arg) => arg === '--json' || arg.startsWith('--json='));
+  const emitJson = jsonFlag !== undefined && jsonFlag !== '--json=false';
+  let result:
+    | {
+        readonly ok: true;
+        readonly command: 'api';
+        readonly value: unknown;
+        readonly artifacts: readonly [];
+      }
+    | {
+        readonly ok: false;
+        readonly command: 'api';
+        readonly artifacts?: readonly [];
+        readonly error: {
+          readonly code: string;
+          readonly expected?: string;
+          readonly hint?: string;
+          readonly detail?: unknown;
+        };
+      };
+  try {
+    const parsed = parseApiFastPathArgs(rawArgs);
+    const outcome = await apiInspectCommand(parsed.options);
+    result = outcome.ok
+      ? { ok: true, command: 'api', value: outcome.value, artifacts: [] }
+      : { ok: false, command: 'api', artifacts: [], error: outcome.error };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    result = {
+      ok: false,
+      command: 'api',
+      error: {
+        code: 'cli-parse-error',
+        expected: 'a valid command path and input object',
+        hint: message,
+        detail: { message },
+      },
+    };
+  }
+  if (emitJson) {
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  } else if (result.ok) {
+    process.stdout.write(`${formatApiInspectOutput(result.value)}\n`);
+  } else {
+    process.stderr.write(
+      `[forgeax] ${result.error.code}: ${result.error.hint ?? 'command failed'}\n`,
+    );
+  }
+  if (!result.ok) process.exitCode = result.error.code === 'cli-parse-error' ? 2 : 1;
+  await new Promise<void>((resolveFlush) => process.stdout.write('', () => resolveFlush()));
+  await new Promise<void>((resolveFlush) => process.stderr.write('', () => resolveFlush()));
+  process.exit();
 } else {
   const { runUnifiedCli } = await import('./unified-cli.js');
   const result = await runUnifiedCli(rawArgs, { presentation: 'compact' });
@@ -119,6 +187,9 @@ if (rawArgs[0] === '--__forgeax-backend') {
       process.stdout.write(
         isTimingOutput(value) ? formatTimingTable(value) : `${JSON.stringify(value)}\n`,
       );
+    } else if (result.command === 'api' && value !== undefined) {
+      const { formatApiInspectOutput } = await import('./api-inspect.js');
+      process.stdout.write(`${formatApiInspectOutput(value)}\n`);
     } else if (value !== undefined) {
       process.stdout.write(`${JSON.stringify(value)}\n`);
       if (result.omitted !== undefined)

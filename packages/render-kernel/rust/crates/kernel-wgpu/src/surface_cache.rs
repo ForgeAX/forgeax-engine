@@ -12,16 +12,22 @@
 //!   `sc_emissive: rg11b10ufloat | rgba16float`).
 
 use crate::executor::executor_types::{NativeMesh, SlotVec};
-use crate::executor::{create_traceable_buffer, create_traceable_texture};
+use crate::executor::{create_traceable_buffer, create_traceable_texture, FrameBatchState};
 use crate::surface_cache_card_build::{CardTemplateEntry, SC_MAX_CARDS_PER_MESH};
 use forgeax_render_kernel_core::pso::{
     RENDER_STATE_CULL_BACK, RENDER_STATE_CULL_NONE, RENDER_STATE_DEPTH_GREATER,
     RENDER_STATE_DEPTH_WRITE, RENDER_STATE_FRONT_FACE_CW,
 };
 use forgeax_render_kernel_core::scene::{
-    RetainedRenderScene, SubmeshRange, OBJ_FLAG_TRANSPARENT, OBJ_FLAG_VISIBLE,
+    obj_flags_participate_in_rt, RetainedRenderScene, SubmeshRange, OBJ_FLAG_RAY_TRACING_FAR_FIELD,
+    OBJ_FLAG_TRANSPARENT,
 };
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
 
 pub const SC_DEFAULT_ATLAS_SIZE: u32 = 4096;
 pub const SC_MIN_ATLAS_SIZE: u32 = 128;
@@ -29,11 +35,30 @@ pub const SC_MAX_ATLAS_SIZE: u32 = 4096;
 pub const SC_PHYSICAL_PAGE_SIZE: u32 = 128;
 pub const SC_VIRTUAL_PAGE_SIZE: u32 = 127;
 pub const SC_MIN_CARD_RESOLUTION: u32 = 8;
+/// UE 5.9.0 `r.LumenScene.SurfaceCache.CardMinResolution = 4` (`LumenSceneRendering.cpp:233`).
+pub const SC_CARD_MIN_RESOLUTION: u32 = 4;
 pub const SC_MIN_RES_LEVEL: u32 = 3; // 2^3 = 8
 pub const SC_MAX_RES_LEVEL: u32 = 11; // 2^11 = 2048
 pub const SC_SUB_ALLOC_RES_LEVEL: u32 = 7; // 2^7 = 128
 pub const SC_CAPTURE_ATLAS_SIZE: u32 = 512;
+/// UE 5.9.0 `GLumenSceneCardCapturesPerFrame = 300` (`LumenSceneRendering.cpp:108`).
 pub const SC_DEFAULT_MAX_CAPTURES_PER_FRAME: u32 = 300;
+/// UE 5.9.0 `Lumen::NumDistanceBuckets = 16` (`Lumen.h:57`).
+pub const SC_NUM_DISTANCE_BUCKETS: usize = 16;
+/// UE 5.9.0 `MaxFramesSinceLastUsed = 2` for locked-mip eviction (`LumenSceneRendering.cpp:1194`).
+pub const SC_LOCKED_EVICT_MAX_FRAMES_SINCE_LAST_USED: u64 = 2;
+/// UE 5.9.0 reallocation distance penalty `2500cm = 25m` (`LumenSceneRendering.cpp:1022`).
+pub const SC_REALLOC_DISTANCE_PENALTY_M: f32 = 25.0;
+/// UE 5.9.0 `FLumenSurfaceCacheFeedback` GPU feedback constants (`LumenSurfaceCacheFeedback.cpp`).
+pub const SC_FEEDBACK_RAW_MAX_ELEMENTS: usize = 16384;
+pub const SC_FEEDBACK_RAW_BYTES: u64 = ((2 + 2 * SC_FEEDBACK_RAW_MAX_ELEMENTS) * 4) as u64;
+pub const SC_FEEDBACK_UNIQUE_ELEMENTS: usize = 1024;
+pub const SC_FEEDBACK_COMPACTED_BYTES: u64 = ((1 + SC_FEEDBACK_UNIQUE_ELEMENTS) * 8) as u64;
+pub const SC_FEEDBACK_MAX_READBACK_BUFFERS: usize = 4;
+/// UE 5.9.0 `r.LumenScene.SurfaceCache.Feedback.MinPageHits = 16`.
+pub const SC_FEEDBACK_MIN_PAGE_HITS: u32 = 16;
+/// UE 5.9.0 `r.LumenScene.SurfaceCache.Feedback.NumFramesToKeepUnusedPages = 256` (`MaxFramesSinceLastUsed = 256`).
+pub const SC_HIRES_EVICT_MAX_FRAMES_SINCE_LAST_USED: u64 = 256;
 pub const SC_INVALID_MESH_CARDS: u32 = 0xFFFF_FFFF;
 
 // UE 5.8.1 cm -> ForgeaX meter conversions (1 m = 100 cm).
@@ -45,12 +70,20 @@ pub const SC_TEXEL_DENSITY_SCALE: f32 = 100.0;
 pub const SC_MAX_TEXEL_DENSITY_PER_M: f32 = 20.0;
 pub const SC_MIN_VIEWER_DIST_M: f32 = 1.0;
 pub const SC_CARD_MAX_DIST_M: f32 = 200.0;
+/// UE 5.9.0 Far Field card max distance (`40000 cm = 400 m`) and texel density (`0.001 texels/cm = 0.1 texels/m`).
+pub const SC_FAR_FIELD_CARD_MAX_DIST_M: f32 = 400.0;
+pub const SC_FAR_FIELD_TEXEL_DENSITY_PER_M: f32 = 0.1;
+pub const SC_CARD_FLAG_FAR_FIELD: u32 = 1u32 << 25;
 
 pub const GPU_MESH_CARDS_STRIDE_BYTES: usize = 80; // 5 x vec4
 pub const GPU_CARD_DATA_STRIDE_BYTES: usize = 96; // 6 x vec4
 pub const GPU_CARD_PAGE_DATA_STRIDE_BYTES: usize = 64; // 4 x vec4
 pub const GPU_PAGE_TABLE_ENTRY_BYTES: usize = 8; // vec2<u32>
 pub const GPU_SC_PARAMS_BYTES: usize = 32; // 2 x vec4
+
+/// Bit 31 of a `(queue_or_tagged_mat, shader_id)` pair in `PHYS_PREPARE_SURFACE_CACHE`
+/// tags a Custom Surface RT WPO compute shader entry (`material_id -> wpo_deform_shader_id`).
+pub const SC_CUSTOM_ENTRY_WPO_FLAG: u32 = 1u32 << 31;
 
 /// Parsed parameters from `PHYS_PREPARE_SURFACE_CACHE`.
 #[derive(Clone, Debug)]
@@ -61,6 +94,7 @@ pub struct SurfaceCachePrepareRequest {
     pub cached_pre_exposure: f32,
     pub max_captures_per_frame: u32,
     pub custom_shader_by_queue: HashMap<u16, u32>,
+    pub custom_wpo_shader_by_material: HashMap<u32, u32>,
 }
 
 /// Physical rectangle in texels inside an atlas (`PhysicalPageSize = 128` aligned for full pages,
@@ -157,6 +191,55 @@ impl SurfaceCacheAllocator {
 
     pub fn free_full_pages(&self) -> u32 {
         (self.full_pages_used.len() as u32).saturating_sub(self.full_used_count)
+    }
+
+    /// Non-mutating space check mirroring UE 5.9.0 `FLumenSurfaceCacheAllocator::IsSpaceAvailable`
+    /// (`LumenSceneRendering.cpp:1192`).
+    pub fn can_alloc_card(&self, pages_x: u32, pages_y: u32, page_w: u32, page_h: u32) -> bool {
+        let needed_pages = pages_x.saturating_mul(pages_y);
+        if needed_pages == 0 {
+            return false;
+        }
+        let w = page_w
+            .clamp(SC_MIN_CARD_RESOLUTION, SC_PHYSICAL_PAGE_SIZE)
+            .next_power_of_two();
+        let h = page_h
+            .clamp(SC_MIN_CARD_RESOLUTION, SC_PHYSICAL_PAGE_SIZE)
+            .next_power_of_two();
+        if w == SC_PHYSICAL_PAGE_SIZE && h == SC_PHYSICAL_PAGE_SIZE {
+            return self.free_full_pages() >= needed_pages;
+        }
+        let lx = w.trailing_zeros();
+        let ly = h.trailing_zeros();
+        let bin_idx = (lx + ly * 8) as usize;
+        let Some(bin) = self.bins.get(bin_idx) else {
+            return false;
+        };
+        let slots_per_block = bin.cols.saturating_mul(bin.rows).max(1);
+        let mut free_slots: u32 = 0;
+        for block in &bin.blocks {
+            free_slots = free_slots
+                .saturating_add((block.slots_used.len() as u32).saturating_sub(block.used_count));
+            if free_slots >= needed_pages {
+                return true;
+            }
+        }
+        let missing = needed_pages.saturating_sub(free_slots);
+        let extra_blocks = missing.div_ceil(slots_per_block);
+        self.free_full_pages() >= extra_blocks
+    }
+
+    /// A smaller mip can reuse a backing page only when no other card shares it.
+    /// Sub-page mips occupy exactly one slot, while multi-page mips use full pages.
+    fn releases_full_page(&self, rect: PhysicalRect) -> bool {
+        if rect.bin_slot == u32::MAX {
+            return true;
+        }
+        let bin = (rect.w.trailing_zeros() + rect.h.trailing_zeros() * 8) as usize;
+        self.bins[bin]
+            .blocks
+            .iter()
+            .any(|block| block.backing_page == rect.backing_page && block.used_count == 1)
     }
 
     fn alloc_full_page(&mut self) -> Option<(u32, u32, u32)> {
@@ -438,6 +521,11 @@ struct ResidentPage {
     res_level_x: u32,
     res_level_y: u32,
     needs_capture: bool,
+    /// True once this physical page has been captured at least once; prevents PageTable blackout
+    /// when a material-dirty recapture overflows the per-frame capture budget.
+    has_valid_capture: bool,
+    pending_capture_rect: Option<PhysicalRect>,
+    pending_is_recapture: bool,
     last_used_frame: u64,
     gpu_page_index: u32,
     state_slot: u32,
@@ -450,6 +538,8 @@ struct ResidentCard {
     mc_origin: [f32; 3],
     mc_extent: [f32; 3],
     local_extent: [f32; 3],
+    /// Unpadded card XY max half-extent in meters, matching UE `LumenCardCullingInfo.GetMaxCardExtent()`.
+    raw_max_extent: f32,
     world_origin: [f32; 3],
     world_axis_x: [f32; 3],
     world_axis_y: [f32; 3],
@@ -459,22 +549,48 @@ struct ResidentCard {
     size_in_pages_x: u32,
     size_in_pages_y: u32,
     page_table_offset: u32,
+    /// UE 5.9.0 `FLumenCardCullingInfo::bVisible`.
+    is_visible: bool,
+    /// UE 5.9.0 `FLumenCardCullingInfo::DesiredLockedResLevelOnLastAlloc` (0 = unallocated).
+    desired_locked_res_level_on_last_alloc: u32,
+    /// Actual allocated res level after progressive downgrade (`<= desired`, 0 = unallocated).
+    allocated_res_level: u32,
+    /// True when this card was upgraded above its locked resolution via GPU Surface Cache Feedback.
+    is_unlocked_hires: bool,
+    /// Frame when GPU Surface Cache Feedback last reported hits for this card.
+    hires_last_feedback_frame: u64,
+    /// Latest per-card viewer distance in meters.
+    card_viewer_dist: f32,
     pages: Vec<ResidentPage>,
+}
+
+/// Retained identity, independent of both dense scene rows and relocatable GPU ranges.
+/// FXK1 supplies ordinals within a batch, not persistent IDs across permutations.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct CardOwner {
+    object_id: u32,
+    member: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
 struct ResidentMeshCards {
+    scene_epoch: u32,
+    submesh_range: (usize, usize),
     scene_row: u32,
     mesh_id: u32,
     mesh_version: u64,
     material_id: u32,
-    material_sig: u64,
+    material_struct_sig: u64,
+    material_param_sig: u64,
     world_matrix: [f32; 16],
     world_origin: [f32; 3],
     /// Columns `[rx, ry, rz]` of LocalToWorld rotation (so `WorldToLocalRot[row]` = column `row`).
     basis: [[f32; 3]; 3],
     mostly_two_sided: bool,
+    is_emissive_light_source: bool,
+    is_far_field: bool,
     neg_det: bool,
+    lighting_channels: u32,
     cards: Vec<ResidentCard>,
     card_lookup: [u32; 6],
     last_seen_frame: u64,
@@ -484,11 +600,89 @@ struct ResidentMeshCards {
     gpu_mesh_cards_index: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SurfaceCacheRequest {
+    oid: CardOwner,
+    card_local_idx: usize,
+    res_level: u32,
+    distance_bin: usize,
+    req_distance_m: f32,
+    is_recapture: bool,
+    is_hires_feedback: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedFeedbackEntry {
+    pub card_idx: u32,
+    pub desired_res_level: u32,
+    pub local_px: u32,
+    pub local_py: u32,
+    pub hits: u32,
+}
+
+/// Decodes the compacted GPU feedback buffer laid out by `feedback-compact.wgsl`:
+/// `[0]=compacted_count`, `[1]=raw_total`, `[2+2*i]=packed_a`, `[3+2*i]=packed_b`.
+pub(crate) fn decode_feedback_compacted(words: &[u32]) -> (u32, Vec<DecodedFeedbackEntry>) {
+    if words.len() < 2 {
+        return (0, Vec::new());
+    }
+    let max_entries = ((words.len() - 2) / 2).min(SC_FEEDBACK_UNIQUE_ELEMENTS);
+    let count = (words[0] as usize).min(max_entries);
+    let raw_total = words[1];
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let packed_a = words[2 + i * 2];
+        let packed_b = words[3 + i * 2];
+        let card_idx = packed_a & 0x00FF_FFFF;
+        let desired_res_level = ((packed_a >> 24) & 0xFF).clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL);
+        let local_px = packed_b & 0xFF;
+        let local_py = (packed_b >> 8) & 0xFF;
+        let hits = (packed_b >> 16) & 0xFFFF;
+        out.push(DecodedFeedbackEntry {
+            card_idx,
+            desired_res_level,
+            local_px,
+            local_py,
+            hits,
+        });
+    }
+    (raw_total, out)
+}
+
+/// UE 5.9.0 `LumenSurfaceCacheFeedback.cpp:367-379`: hi-res feedback requests sit behind locked
+/// low-res cards by `+25m` plus up to `+25m` weighted by `(1 - hits / raw_total)`.
+pub(crate) fn feedback_priority_distance(card_dist_m: f32, hits: u32, raw_total: u32) -> f32 {
+    let frac = if raw_total > 0 {
+        (hits as f32 / raw_total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    card_dist_m
+        + SC_REALLOC_DISTANCE_PENALTY_M
+        + SC_REALLOC_DISTANCE_PENALTY_M * (1.0 - frac)
+}
+
+enum FeedbackReadbackSlotState {
+    Free,
+    Copied,
+    /// `0` = pending, `1` = mapped ok, `2` = failed.
+    Mapping(Arc<AtomicU8>),
+}
+
+struct FeedbackReadbackSlot {
+    staging_buf: wgpu::Buffer,
+    state: FeedbackReadbackSlotState,
+    frame_id: u64,
+    card_index_map: Vec<(CardOwner, usize)>,
+}
+
 /// One card page scheduled for orthographic rasterization into the transient `512x512` Capture Atlas
 /// and subsequent copy into the persistent Surface Cache atlases this frame.
 #[derive(Clone, Debug)]
 pub struct PendingCardCapture {
     pub scene_row: u32,
+    /// Current offset in the synchronized group 2 batch region, if instanced.
+    pub batch_offset: Option<u32>,
     pub mesh_id: u32,
     pub material_id: u32,
     pub material_queue: u16,
@@ -505,6 +699,8 @@ pub struct PendingCardCapture {
     pub world_axis_z: [f32; 3],
     pub local_extent: [f32; 3],
     pub cached_pre_exposure: f32,
+    pub elapsed_seconds: f32,
+    pub is_recapture: bool,
     pub gpu_page_index: u32,
 }
 
@@ -515,6 +711,12 @@ pub struct SurfaceCacheStats {
     pub cards_count: u32,
     pub pages_count: u32,
     pub captured_this_frame: u32,
+    pub culled_cards: u32,
+    pub downgraded_cards: u32,
+    pub evicted_pages: u32,
+    pub feedback_requests_received: u32,
+    pub feedback_hires_upgrades: u32,
+    pub feedback_hires_downgrades: u32,
     pub occupied_texels: u64,
     pub total_texels: u64,
 }
@@ -546,6 +748,7 @@ pub(crate) struct SurfaceCacheAtlases {
     _cap_depth_tex: wgpu::Texture,
     pub(crate) cap_depth_view: wgpu::TextureView,
     pub(crate) copy_pipeline: Option<wgpu::RenderPipeline>,
+    pub(crate) copy_lighting_pipeline: Option<wgpu::RenderPipeline>,
     pub(crate) copy_bgl: Option<wgpu::BindGroupLayout>,
     pub(crate) copy_quads_buf: Option<wgpu::Buffer>,
     pub(crate) copy_quads_bg: Option<wgpu::BindGroup>,
@@ -555,11 +758,51 @@ pub(crate) struct SurfaceCacheAtlases {
     pub(crate) capture_rows_bg: Option<wgpu::BindGroup>,
 }
 
+impl SurfaceCacheAtlases {
+    fn retire(self, frame_batch: &mut FrameBatchState) {
+        for tex in [
+            self._depth_tex,
+            self._albedo_tex,
+            self._normal_tex,
+            self._emissive_tex,
+            self._direct_tex,
+            self._indirect_tex,
+            self._final_tex,
+            self._cap_albedo_tex,
+            self._cap_normal_tex,
+            self._cap_emissive_tex,
+            self._cap_depth_tex,
+        ] {
+            frame_batch.defer_or_destroy_texture(tex);
+        }
+        frame_batch.defer_or_destroy_buffer(self.tile_shadow_ds_buf);
+        for buf in [
+            self.copy_quads_buf,
+            self.capture_view_buf,
+            self.capture_rows_buf,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            frame_batch.defer_or_destroy_buffer(buf);
+        }
+    }
+}
+
 /// Complete UE 5.8.1-aligned Surface Cache runtime state owned by `WgpuKernelExecutor`.
 pub struct SurfaceCacheState {
     allocator: SurfaceCacheAllocator,
     capture_allocator: SurfaceCacheAllocator,
-    resident_by_object: HashMap<u32, ResidentMeshCards>,
+    resident_by_object: HashMap<CardOwner, ResidentMeshCards>,
+    /// Min-heap of evictable (stale/unlocked) pages keyed by `(last_used_frame, owner, card_idx, state_slot)`
+    /// mirroring UE 5.9.0 `FLumenSceneData::UnlockedAllocationHeap` (`LumenScene.cpp:2154`).
+    evictable_page_heap: BinaryHeap<Reverse<(u64, CardOwner, usize, u32)>>,
+    /// Separate min-heap for GPU-feedback-upgraded hi-res pages (`MaxFramesSinceLastUsed = 256`).
+    unlocked_hires_heap: BinaryHeap<Reverse<(u64, CardOwner, usize, u32)>>,
+    feedback_raw_buf: Option<wgpu::Buffer>,
+    feedback_compacted_buf: Option<wgpu::Buffer>,
+    feedback_readback_ring: Vec<FeedbackReadbackSlot>,
+    feedback_card_index_map: Vec<(CardOwner, usize)>,
     row_to_mesh_cards: Vec<u32>,
     prev_row_to_mesh_cards: Vec<u32>,
     mapping_generation: u64,
@@ -600,6 +843,12 @@ impl SurfaceCacheState {
                 SC_CAPTURE_ATLAS_SIZE,
             ),
             resident_by_object: HashMap::new(),
+            evictable_page_heap: BinaryHeap::new(),
+            unlocked_hires_heap: BinaryHeap::new(),
+            feedback_raw_buf: None,
+            feedback_compacted_buf: None,
+            feedback_readback_ring: Vec::new(),
+            feedback_card_index_map: Vec::new(),
             row_to_mesh_cards: Vec::new(),
             prev_row_to_mesh_cards: Vec::new(),
             mapping_generation: 0,
@@ -630,6 +879,8 @@ impl SurfaceCacheState {
         self.last_stats
     }
 
+    /// Ordinary scene rows followed by the current retained batch ranges.
+    /// Batch parents, unused capacity and nonresident members have no group.
     pub fn row_to_mesh_cards(&self) -> &[u32] {
         &self.row_to_mesh_cards
     }
@@ -638,8 +889,10 @@ impl SurfaceCacheState {
         self.mapping_generation
     }
 
-    /// Marks all resident Surface Cache pages using `material_id` dirty for immediate re-capture
-    /// (called when an in-place texture write or dynamic texture upload updates a bound texture).
+    /// Marks all resident Surface Cache pages using `material_id` dirty for in-place re-capture
+    /// (called when an in-place texture write or material uniform param update changes surface data).
+    /// Preserves physical page allocation, `has_valid_capture`, and direct/indirect lighting state
+    /// (UE 5.9.0 `FLumenSceneData::InvalidateSurfaceCache` / `bResampleLastLighting`).
     pub fn mark_material_dirty(&mut self, material_id: u32) {
         for rmc in self.resident_by_object.values_mut() {
             if rmc.material_id == material_id {
@@ -716,6 +969,157 @@ impl SurfaceCacheState {
         self.atlases.as_ref().map(|a| &a.tile_shadow_ds_buf)
     }
 
+    pub fn feedback_raw_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.feedback_raw_buf.as_ref()
+    }
+
+    pub fn feedback_compacted_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.feedback_compacted_buf.as_ref()
+    }
+
+    fn ensure_feedback_buffers(&mut self, device: &wgpu::Device) -> bool {
+        if self.feedback_raw_buf.is_some()
+            && self.feedback_compacted_buf.is_some()
+            && self.feedback_readback_ring.len() == SC_FEEDBACK_MAX_READBACK_BUFFERS
+        {
+            return false;
+        }
+        if self.feedback_raw_buf.is_none() {
+            self.feedback_raw_buf = Some(create_traceable_buffer(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("kernel.sc.feedback_raw"),
+                    size: SC_FEEDBACK_RAW_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ));
+        }
+        if self.feedback_compacted_buf.is_none() {
+            self.feedback_compacted_buf = Some(create_traceable_buffer(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("kernel.sc.feedback_compacted"),
+                    size: SC_FEEDBACK_COMPACTED_BYTES,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ));
+        }
+        while self.feedback_readback_ring.len() < SC_FEEDBACK_MAX_READBACK_BUFFERS {
+            let idx = self.feedback_readback_ring.len();
+            let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("kernel.sc.feedback_readback.{idx}")),
+                size: SC_FEEDBACK_COMPACTED_BYTES,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.feedback_readback_ring.push(FeedbackReadbackSlot {
+                staging_buf,
+                state: FeedbackReadbackSlotState::Free,
+                frame_id: 0,
+                card_index_map: Vec::new(),
+            });
+        }
+        true
+    }
+
+    /// Encodes a non-blocking GPU->staging copy of the compacted feedback buffer into a free slot
+    /// of the 4-slot UE `MaxReadbackBuffers = 4` ring. Silently skips if all slots are busy.
+    pub fn encode_feedback_readback(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(compacted) = self.feedback_compacted_buf.as_ref() else {
+            return;
+        };
+        if self.feedback_card_index_map.is_empty() {
+            return;
+        }
+        let Some(slot) = self
+            .feedback_readback_ring
+            .iter_mut()
+            .find(|s| matches!(s.state, FeedbackReadbackSlotState::Free))
+        else {
+            return;
+        };
+        encoder.copy_buffer_to_buffer(compacted, 0, &slot.staging_buf, 0, SC_FEEDBACK_COMPACTED_BYTES);
+        slot.frame_id = self.frame_counter;
+        slot.card_index_map.clear();
+        slot.card_index_map
+            .extend_from_slice(&self.feedback_card_index_map);
+        slot.state = FeedbackReadbackSlotState::Copied;
+    }
+
+    /// Initiates async `map_async(Read)` on any feedback readback slot copied in the just-submitted
+    /// command buffer(s). Must be called right after `queue.submit(...)`.
+    pub fn after_feedback_submit(&mut self) {
+        for slot in &mut self.feedback_readback_ring {
+            if matches!(slot.state, FeedbackReadbackSlotState::Copied) {
+                let flag = Arc::new(AtomicU8::new(0));
+                let flag_cb = Arc::clone(&flag);
+                slot.staging_buf
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |res| {
+                        flag_cb.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
+                    });
+                slot.state = FeedbackReadbackSlotState::Mapping(flag);
+            }
+        }
+    }
+
+    /// Non-blocking poll of the 4-slot feedback readback ring (UE 5.9.0 `LumenSurfaceCacheFeedback.cpp:150-165`):
+    /// drains all completed readbacks, retains ONLY the newest ready frame, and returns its decoded
+    /// entries plus that frame's `card_index_map`.
+    fn consume_latest_feedback_readback(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Option<(u32, Vec<DecodedFeedbackEntry>, Vec<(CardOwner, usize)>)> {
+        if self.feedback_readback_ring.is_empty() {
+            return None;
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut best_slot: Option<usize> = None;
+        let mut best_frame: u64 = 0;
+        let mut ready_indices: Vec<usize> = Vec::new();
+        for (i, slot) in self.feedback_readback_ring.iter_mut().enumerate() {
+            let status = match &slot.state {
+                FeedbackReadbackSlotState::Mapping(flag) => flag.load(Ordering::Acquire),
+                _ => 0,
+            };
+            if status == 1 {
+                ready_indices.push(i);
+                if best_slot.is_none() || slot.frame_id >= best_frame {
+                    best_slot = Some(i);
+                    best_frame = slot.frame_id;
+                }
+            } else if status == 2 {
+                slot.state = FeedbackReadbackSlotState::Free;
+                slot.card_index_map.clear();
+            }
+        }
+        let mut result = None;
+        for idx in ready_indices {
+            let slot = &mut self.feedback_readback_ring[idx];
+            if Some(idx) == best_slot {
+                if let Ok(mapped) = slot.staging_buf.slice(..).get_mapped_range() {
+                    let words: Vec<u32> = mapped
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    drop(mapped);
+                    let (raw_total, entries) = decode_feedback_compacted(&words);
+                    let map = std::mem::take(&mut slot.card_index_map);
+                    result = Some((raw_total, entries, map));
+                }
+            } else {
+                slot.card_index_map.clear();
+            }
+            slot.staging_buf.unmap();
+            slot.state = FeedbackReadbackSlotState::Free;
+        }
+        result
+    }
+
     fn alloc_page_state_slot(&mut self) -> u32 {
         let slot = if let Some(reused) = self.free_page_state_slots.pop() {
             reused
@@ -751,6 +1155,17 @@ impl SurfaceCacheState {
         self.dirty_page_state_slots.clear();
         self.last_light_hash = 0;
         self.atlases = None;
+        self.evictable_page_heap.clear();
+        self.unlocked_hires_heap.clear();
+        self.feedback_raw_buf = None;
+        self.feedback_compacted_buf = None;
+        for slot in &mut self.feedback_readback_ring {
+            if matches!(slot.state, FeedbackReadbackSlotState::Mapping(_)) {
+                slot.staging_buf.unmap();
+            }
+        }
+        self.feedback_readback_ring.clear();
+        self.feedback_card_index_map.clear();
     }
 
     fn ensure_atlases(
@@ -759,6 +1174,7 @@ impl SurfaceCacheState {
         queue: &wgpu::Queue,
         requested_atlas_size: u32,
         rg11b10_renderable: bool,
+        frame_batch: &mut FrameBatchState,
     ) -> bool {
         let clamped = requested_atlas_size
             .clamp(SC_MIN_ATLAS_SIZE, SC_MAX_ATLAS_SIZE)
@@ -771,10 +1187,18 @@ impl SurfaceCacheState {
         }
         // Reallocate atlas cleanly on first use or size change.
         self.resident_by_object.clear();
+        self.evictable_page_heap.clear();
+        self.unlocked_hires_heap.clear();
+        self.feedback_card_index_map.clear();
         self.next_page_state_slot = 0;
         self.free_page_state_slots.clear();
         self.dirty_page_state_slots.clear();
-        self.page_state_buf = None;
+        if let Some(old_page_state) = self.page_state_buf.take() {
+            frame_batch.defer_or_destroy_buffer(old_page_state);
+        }
+        if let Some(old_atlases) = self.atlases.take() {
+            old_atlases.retire(frame_batch);
+        }
         self.page_state_capacity = 0;
         self.atlas_size = clamped;
         self.allocator = SurfaceCacheAllocator::new(clamped, clamped);
@@ -847,7 +1271,8 @@ impl SurfaceCacheState {
             lighting_usage,
         );
         let tiles_per_axis = (clamped / 8).max(1) as u64;
-        let tile_ds_bytes = (tiles_per_axis * tiles_per_axis * 8).max(16);
+        // UE 5.9.0 `LUMEN_CARD_TILE_SHADOW_DOWNSAMPLE_FACTOR_DWORDS = 8` (256 lights per 8x8 tile).
+        let tile_ds_bytes = (tiles_per_axis * tiles_per_axis * 32).max(32);
         let tile_shadow_ds_buf = create_traceable_buffer(
             device,
             &wgpu::BufferDescriptor {
@@ -958,7 +1383,7 @@ impl SurfaceCacheState {
             });
         }
         init_enc.clear_buffer(&tile_shadow_ds_buf, 0, None);
-        queue.submit(std::iter::once(init_enc.finish()));
+        frame_batch.submit_or_enqueue(queue, init_enc.finish(), std::iter::empty());
 
         let cap_extent = wgpu::Extent3d {
             width: SC_CAPTURE_ATLAS_SIZE,
@@ -1021,6 +1446,7 @@ impl SurfaceCacheState {
             _cap_depth_tex: cap_depth_tex,
             cap_depth_view,
             copy_pipeline: None,
+            copy_lighting_pipeline: None,
             copy_bgl: None,
             copy_quads_buf: None,
             copy_quads_bg: None,
@@ -1032,46 +1458,137 @@ impl SurfaceCacheState {
         true
     }
 
-    fn evict_oldest_object(&mut self, protect_object_id: u32) -> bool {
-        let victim = self
-            .resident_by_object
-            .iter()
-            .filter(|(&oid, _)| oid != protect_object_id)
-            .min_by_key(|(_, mc)| mc.last_seen_frame)
-            .map(|(&oid, _)| oid);
-        let Some(oid) = victim else {
-            return false;
-        };
-        if let Some(removed) = self.resident_by_object.remove(&oid) {
-            for card in &removed.cards {
-                for p in &card.pages {
-                    self.allocator.free(p.rect);
-                    self.free_page_state_slot(p.state_slot);
-                }
+    fn free_card_pages(&mut self, card: &mut ResidentCard) {
+        for p in card.pages.drain(..) {
+            self.allocator.free(p.rect);
+            self.free_page_state_slot(p.state_slot);
+        }
+        card.size_in_pages_x = 0;
+        card.size_in_pages_y = 0;
+        card.is_visible = false;
+        card.desired_locked_res_level_on_last_alloc = 0;
+        card.allocated_res_level = 0;
+        card.is_unlocked_hires = false;
+    }
+
+    /// Evicts the oldest stale unlocked hi-res page (`MaxFramesSinceLastUsed = 256`, UE 5.9.0
+    /// `FLumenSceneData::EvictOldestAllocation` on unlocked high-res allocations).
+    fn evict_oldest_stale_hires_page(&mut self, max_frames_since_last_used: u64) -> bool {
+        let cur_frame = self.frame_counter;
+        while let Some(&Reverse((recorded_frame, oid, card_idx, state_slot))) =
+            self.unlocked_hires_heap.peek()
+        {
+            if recorded_frame.saturating_add(max_frames_since_last_used) > cur_frame {
+                return false;
             }
+            self.unlocked_hires_heap.pop();
+            let Some(mc) = self.resident_by_object.get_mut(&oid) else {
+                continue;
+            };
+            let Some(card) = mc.cards.get_mut(card_idx) else {
+                continue;
+            };
+            if !card.is_unlocked_hires {
+                continue;
+            }
+            let Some(pos) = card.pages.iter().position(|p| p.state_slot == state_slot) else {
+                continue;
+            };
+            let actual_last_used = card.hires_last_feedback_frame;
+            if actual_last_used > recorded_frame {
+                self.unlocked_hires_heap.push(Reverse((
+                    actual_last_used,
+                    oid,
+                    card_idx,
+                    state_slot,
+                )));
+                continue;
+            }
+            if actual_last_used.saturating_add(max_frames_since_last_used) > cur_frame {
+                self.unlocked_hires_heap.push(Reverse((
+                    actual_last_used,
+                    oid,
+                    card_idx,
+                    state_slot,
+                )));
+                return false;
+            }
+            let evicted = card.pages.swap_remove(pos);
+            card.is_unlocked_hires = false;
+            card.desired_locked_res_level_on_last_alloc = 0;
+            if card.pages.is_empty() {
+                card.size_in_pages_x = 0;
+                card.size_in_pages_y = 0;
+                card.is_visible = false;
+                card.allocated_res_level = 0;
+            }
+            self.allocator.free(evicted.rect);
+            self.free_page_state_slot(evicted.state_slot);
             return true;
         }
         false
     }
 
-    fn alloc_with_eviction(
-        &mut self,
-        w: u32,
-        h: u32,
-        protect_object_id: u32,
-    ) -> Option<PhysicalRect> {
-        if let Some(r) = self.allocator.alloc(w, h) {
-            return Some(r);
-        }
-        for _ in 0..8 {
-            if !self.evict_oldest_object(protect_object_id) {
-                break;
+    /// Per-page LRU eviction strictly respecting `MaxFramesSinceLastUsed` retention guard,
+    /// mirroring UE 5.9.0 `FLumenSceneData::EvictOldestAllocation` (`LumenScene.cpp:2154-2177`).
+    /// Never evicts pages touched within the last `max_frames_since_last_used` frames.
+    fn evict_oldest_stale_page(&mut self, max_frames_since_last_used: u64) -> bool {
+        let cur_frame = self.frame_counter;
+        while let Some(&Reverse((recorded_frame, oid, card_idx, state_slot))) =
+            self.evictable_page_heap.peek()
+        {
+            if recorded_frame.saturating_add(max_frames_since_last_used) > cur_frame {
+                // Min-heap top is still within retention window; nothing older exists.
+                return false;
             }
-            if let Some(r) = self.allocator.alloc(w, h) {
-                return Some(r);
+            self.evictable_page_heap.pop();
+
+            let Some(mc) = self.resident_by_object.get_mut(&oid) else {
+                continue;
+            };
+            let Some(card) = mc.cards.get_mut(card_idx) else {
+                continue;
+            };
+            let Some(pos) = card.pages.iter().position(|p| p.state_slot == state_slot) else {
+                continue;
+            };
+            let actual_last_used = card.pages[pos].last_used_frame;
+            if actual_last_used > recorded_frame {
+                // Page was touched more recently; re-insert with updated key and keep searching.
+                self.evictable_page_heap.push(Reverse((
+                    actual_last_used,
+                    oid,
+                    card_idx,
+                    state_slot,
+                )));
+                continue;
             }
+            if actual_last_used.saturating_add(max_frames_since_last_used) > cur_frame {
+                self.evictable_page_heap.push(Reverse((
+                    actual_last_used,
+                    oid,
+                    card_idx,
+                    state_slot,
+                )));
+                return false;
+            }
+
+            let evicted = card.pages.swap_remove(pos);
+            // Reset desired res level even on partial eviction of a multi-page card so a future
+            // visible frame cleanly re-requests and restores all quadrants instead of keeping a hole.
+            card.desired_locked_res_level_on_last_alloc = 0;
+            card.is_unlocked_hires = false;
+            if card.pages.is_empty() {
+                card.size_in_pages_x = 0;
+                card.size_in_pages_y = 0;
+                card.is_visible = false;
+                card.allocated_res_level = 0;
+            }
+            self.allocator.free(evicted.rect);
+            self.free_page_state_slot(evicted.state_slot);
+            return true;
         }
-        None
+        false
     }
 
     /// Stages MeshCards, runs physical page allocation/eviction, builds flattened PageTable and
@@ -1084,39 +1601,68 @@ impl SurfaceCacheState {
         meshes: &SlotVec<NativeMesh>,
         scene: &RetainedRenderScene,
         req: &SurfaceCachePrepareRequest,
+        cull_mask: u32,
         rg11b10_renderable: bool,
-        mut deferred_buffers: Option<&mut Vec<wgpu::Buffer>>,
+        frame_batch: &mut FrameBatchState,
     ) -> bool {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame = self.frame_counter;
-        let mut reallocated =
-            self.ensure_atlases(device, queue, req.atlas_size, rg11b10_renderable);
+        let mut reallocated = self.ensure_atlases(
+            device,
+            queue,
+            req.atlas_size,
+            rg11b10_renderable,
+            frame_batch,
+        );
+        reallocated |= self.ensure_feedback_buffers(device);
+        // Reset GPU raw feedback counter [0..8) before this frame's ray-tracing passes execute,
+        // preserving command order inside multi-frame batches.
+        if let Some(ref raw_buf) = self.feedback_raw_buf {
+            if frame_batch.is_active() {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kernel.sc.feedback_raw.clear"),
+                });
+                enc.clear_buffer(raw_buf, 0, Some(8));
+                frame_batch.submit_or_enqueue(queue, enc.finish(), std::iter::empty());
+            } else {
+                queue.write_buffer(raw_buf, 0, &[0u8; 8]);
+            }
+        }
+        let latest_feedback = self.consume_latest_feedback_readback(device);
 
         let obj_count = scene.object_count();
         self.row_to_mesh_cards.clear();
         self.row_to_mesh_cards
-            .resize(obj_count, SC_INVALID_MESH_CARDS);
+            .resize(obj_count + scene.total_batch_instances as usize, SC_INVALID_MESH_CARDS);
         self.pending_captures.clear();
         self.capture_allocator.reset();
 
         // 1. Identify active rigid opaque/masked objects and retire removed objects immediately.
-        let mut active_objects: HashSet<u32> = HashSet::with_capacity(obj_count);
+        let mut active_objects = HashMap::with_capacity(obj_count);
         for row in 0..obj_count {
             let flags = scene.obj_flags[row];
-            if (flags & OBJ_FLAG_VISIBLE) == 0 || (flags & OBJ_FLAG_TRANSPARENT) != 0 {
+            if !obj_flags_participate_in_rt(flags)
+                || (flags & OBJ_FLAG_TRANSPARENT) != 0
+                || (scene.layer_masks[row] & cull_mask) == 0
+            {
                 continue;
             }
             if scene.skin_slots[row] != 0 {
                 continue; // Skinned/deforming meshes use dynamic BLAS + Hit Lighting.
             }
-            active_objects.insert(scene.object_ids[row]);
+            let id = scene.object_ids[row];
+            active_objects.insert(id, scene.instance_batches.get(&id));
         }
 
-        let stale_ids: Vec<u32> = self
+        let stale_ids: Vec<CardOwner> = self
             .resident_by_object
             .keys()
             .copied()
-            .filter(|oid| !active_objects.contains(oid))
+            .filter(|owner| match (active_objects.get(&owner.object_id), owner.member) {
+                (Some(None), None) => false,
+                (Some(Some(batch)), Some(index)) => index >= batch.count,
+                _ => true,
+            })
             .collect();
         for oid in stale_ids {
             if let Some(removed) = self.resident_by_object.remove(&oid) {
@@ -1135,6 +1681,7 @@ impl SurfaceCacheState {
             light_hash = (light_hash ^ u64::from(l.light_id)).wrapping_mul(0x0000_0100_0000_01b3);
             light_hash = (light_hash ^ u64::from(l.kind)).wrapping_mul(0x0000_0100_0000_01b3);
             light_hash = (light_hash ^ u64::from(l.cast_shadow)).wrapping_mul(0x0000_0100_0000_01b3);
+            light_hash = (light_hash ^ u64::from(l.layer_mask)).wrapping_mul(0x0000_0100_0000_01b3);
             for &v in &[
                 l.position[0],
                 l.position[1],
@@ -1144,6 +1691,7 @@ impl SurfaceCacheState {
                 l.direction[1],
                 l.direction[2],
                 l.intensity,
+                l.indirect_lighting_intensity,
                 l.color[0],
                 l.color[1],
                 l.color[2],
@@ -1153,18 +1701,18 @@ impl SurfaceCacheState {
                     (light_hash ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
-        let lights_changed = light_hash != self.last_light_hash;
+        let mut lights_changed = light_hash != self.last_light_hash;
         self.last_light_hash = light_hash;
 
         // 2. Build / update ResidentMeshCards and allocate pages per object.
         for row in 0..obj_count {
-            let oid = scene.object_ids[row];
-            if !active_objects.contains(&oid) {
+            let object_id = scene.object_ids[row];
+            let Some(&batch) = active_objects.get(&object_id) else {
                 continue;
-            }
+            };
             let mesh_id = scene.mesh_ids[row];
             let mat_id = scene.material_ids[row];
-            let world_m = scene.transforms[row];
+            let root = &scene.transforms[row];
             let sm_start = scene.submesh_start.get(row).copied().unwrap_or(0) as usize;
             let sm_count = scene.submesh_count.get(row).copied().unwrap_or(0) as usize;
             let mesh_ref = meshes.get(&mesh_id);
@@ -1182,32 +1730,30 @@ impl SurfaceCacheState {
                 })
                 .filter(|tpl| tpl.has_geometry && !tpl.cards.is_empty());
             let used_card_template = card_template.is_some();
-            let tight_bounds = card_template
-                .map(|tpl| tpl.local_bounds)
-                .or_else(|| {
-                    mesh_ref
-                        .and_then(|m| m.submesh_local_bounds.as_deref())
-                        .and_then(|bounds| {
-                            if sm_count > 0 && sm_start < bounds.len() {
-                                let end = (sm_start + sm_count).min(bounds.len());
-                                let mut bmin = bounds[sm_start].0;
-                                let mut bmax = bounds[sm_start].1;
-                                for &(mn, mx) in &bounds[sm_start + 1..end] {
-                                    for a in 0..3 {
-                                        bmin[a] = bmin[a].min(mn[a]);
-                                        bmax[a] = bmax[a].max(mx[a]);
-                                    }
+            let tight_bounds = card_template.map(|tpl| tpl.local_bounds).or_else(|| {
+                mesh_ref
+                    .and_then(|m| m.submesh_local_bounds.as_deref())
+                    .and_then(|bounds| {
+                        if sm_count > 0 && sm_start < bounds.len() {
+                            let end = (sm_start + sm_count).min(bounds.len());
+                            let mut bmin = bounds[sm_start].0;
+                            let mut bmax = bounds[sm_start].1;
+                            for &(mn, mx) in &bounds[sm_start + 1..end] {
+                                for a in 0..3 {
+                                    bmin[a] = bmin[a].min(mn[a]);
+                                    bmax[a] = bmax[a].max(mx[a]);
                                 }
-                                if bmin[0] <= bmax[0] && bmin[1] <= bmax[1] && bmin[2] <= bmax[2] {
-                                    Some((bmin, bmax))
-                                } else {
-                                    None
-                                }
+                            }
+                            if bmin[0] <= bmax[0] && bmin[1] <= bmax[1] && bmin[2] <= bmax[2] {
+                                Some((bmin, bmax))
                             } else {
                                 None
                             }
-                        })
-                });
+                        } else {
+                            None
+                        }
+                    })
+            });
             let (local_min, local_max, used_tight_bounds) = match tight_bounds {
                 Some((mn, mx)) => (mn, mx, true),
                 None => (scene.local_aabb_min[row], scene.local_aabb_max[row], false),
@@ -1216,230 +1762,738 @@ impl SurfaceCacheState {
             let double_sided = mat_meta
                 .map(|m| ((m.render_state_bits >> 3) & 3) == 0)
                 .unwrap_or(false);
-            let mat_sig = mat_meta.map_or(0u64, |m| {
-                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-                h = (h ^ u64::from(m.bind_group_generation)).wrapping_mul(0x0000_0100_0000_01b3);
-                h = (h ^ u64::from(m.render_state_bits)).wrapping_mul(0x0000_0100_0000_01b3);
-                for &b in &m.param_bytes {
-                    h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-                }
-                h
+            let is_emissive_light_source = mat_meta.is_some_and(|m| {
+                material_is_emissive_light_source(&m.param_bytes)
+                    || req.custom_shader_by_queue.contains_key(&m.queue)
             });
-            let c0 = [world_m[0], world_m[1], world_m[2]];
-            let c1 = [world_m[4], world_m[5], world_m[6]];
-            let c2 = [world_m[8], world_m[9], world_m[10]];
-            let neg_det = dot3(cross3(c0, c1), c2) < 0.0;
+            let (mat_struct_sig_base, mat_param_sig) = mat_meta.map_or((0u64, 0u64), |m| {
+                let resolved_card_shader = req
+                    .custom_shader_by_queue
+                    .get(&m.queue)
+                    .copied()
+                    .unwrap_or(req.default_card_shader_id);
+                let mut hs: u64 = 0xcbf2_9ce4_8422_2325;
+                hs = (hs ^ u64::from(m.bind_group_generation)).wrapping_mul(0x0000_0100_0000_01b3);
+                hs = (hs ^ u64::from(m.render_state_bits)).wrapping_mul(0x0000_0100_0000_01b3);
+                hs = (hs ^ u64::from(m.queue)).wrapping_mul(0x0000_0100_0000_01b3);
+                hs = (hs ^ u64::from(m.shader_program_id)).wrapping_mul(0x0000_0100_0000_01b3);
+                hs = (hs ^ u64::from(resolved_card_shader)).wrapping_mul(0x0000_0100_0000_01b3);
+                let mut hp: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in &m.param_bytes {
+                    hp = (hp ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                (hs, hp)
+            });
+            // Resolve shared mesh and material metadata once per parent. Only rigid
+            // member worlds produce cards, never the spatial batch's parent transform.
+            let worlds = batch
+                .into_iter()
+                .flat_map(|b| crate::scene_gpu::batch_worlds(root, b))
+                .chain(batch.is_none().then_some(*root));
+            for (index, world_m) in worlds.enumerate() {
+                let oid = CardOwner { object_id, member: batch.map(|_| index as u32) };
+                let mut mat_struct_sig = mat_struct_sig_base;
+                if let Some(b) = batch {
+                    // Match the per-member inputs of the group 2 object record.
+                    for word in [
+                        b.write_instance_index as u32, b.param_y.to_bits(), b.param_z.to_bits(),
+                    ] {
+                        mat_struct_sig = (mat_struct_sig ^ u64::from(word))
+                            .wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    if let Some(rgb) = b.colors.get(index) {
+                        for channel in rgb {
+                            mat_struct_sig = (mat_struct_sig ^ u64::from(channel.to_bits()))
+                                .wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                    }
+                }
+                let c0 = [world_m[0], world_m[1], world_m[2]];
+                let c1 = [world_m[4], world_m[5], world_m[6]];
+                let c2 = [world_m[8], world_m[9], world_m[10]];
+                let neg_det = dot3(cross3(c0, c1), c2) < 0.0;
 
-            let (basis, scale, _trans) = decompose_world_transform(&world_m);
-            let local_center = [
-                0.5 * (local_min[0] + local_max[0]),
-                0.5 * (local_min[1] + local_max[1]),
-                0.5 * (local_min[2] + local_max[2]),
-            ];
-            let scaled_extent = [
-                (0.5 * (local_max[0] - local_min[0]).abs() * scale[0] + SC_CARD_Z_OFFSET_M)
-                    .max(SC_CARD_MIN_EXTENT_M),
-                (0.5 * (local_max[1] - local_min[1]).abs() * scale[1] + SC_CARD_Z_OFFSET_M)
-                    .max(SC_CARD_MIN_EXTENT_M),
-                (0.5 * (local_max[2] - local_min[2]).abs() * scale[2] + SC_CARD_Z_OFFSET_M)
-                    .max(SC_CARD_MIN_EXTENT_M),
-            ];
-            let world_origin = [
-                world_m[12]
-                    + world_m[0] * local_center[0]
-                    + world_m[4] * local_center[1]
-                    + world_m[8] * local_center[2],
-                world_m[13]
-                    + world_m[1] * local_center[0]
-                    + world_m[5] * local_center[1]
-                    + world_m[9] * local_center[2],
-                world_m[14]
-                    + world_m[2] * local_center[0]
-                    + world_m[6] * local_center[1]
-                    + world_m[10] * local_center[2],
-            ];
+                let lighting_channels = !batch
+                    .map_or(scene.draw_params[row][5], |b| b.param_y)
+                    .to_bits();
+                let (basis, scale, _trans) = decompose_world_transform(&world_m);
+                let local_center = [
+                    0.5 * (local_min[0] + local_max[0]),
+                    0.5 * (local_min[1] + local_max[1]),
+                    0.5 * (local_min[2] + local_max[2]),
+                ];
+                let scaled_extent = [
+                    (0.5 * (local_max[0] - local_min[0]).abs() * scale[0] + SC_CARD_Z_OFFSET_M)
+                        .max(SC_CARD_MIN_EXTENT_M),
+                    (0.5 * (local_max[1] - local_min[1]).abs() * scale[1] + SC_CARD_Z_OFFSET_M)
+                        .max(SC_CARD_MIN_EXTENT_M),
+                    (0.5 * (local_max[2] - local_min[2]).abs() * scale[2] + SC_CARD_Z_OFFSET_M)
+                        .max(SC_CARD_MIN_EXTENT_M),
+                ];
+                let world_origin = [
+                    world_m[12]
+                        + world_m[0] * local_center[0]
+                        + world_m[4] * local_center[1]
+                        + world_m[8] * local_center[2],
+                    world_m[13]
+                        + world_m[1] * local_center[0]
+                        + world_m[5] * local_center[1]
+                        + world_m[9] * local_center[2],
+                    world_m[14]
+                        + world_m[2] * local_center[0]
+                        + world_m[6] * local_center[1]
+                        + world_m[10] * local_center[2],
+                ];
 
-            let tight_wmin = [
-                world_origin[0] - scaled_extent[0],
-                world_origin[1] - scaled_extent[1],
-                world_origin[2] - scaled_extent[2],
-            ];
-            let tight_wmax = [
-                world_origin[0] + scaled_extent[0],
-                world_origin[1] + scaled_extent[1],
-                world_origin[2] + scaled_extent[2],
-            ];
-            let viewer_dist = distance_point_to_box(req.camera_pos, tight_wmin, tight_wmax)
-                .max(SC_MIN_VIEWER_DIST_M);
-            if viewer_dist > SC_CARD_MAX_DIST_M {
-                if let Some(removed) = self.resident_by_object.remove(&oid) {
-                    for card in &removed.cards {
-                        for p in &card.pages {
-                            self.allocator.free(p.rect);
-                            self.free_page_state_slot(p.state_slot);
+                let tight_wmin = [
+                    world_origin[0] - scaled_extent[0],
+                    world_origin[1] - scaled_extent[1],
+                    world_origin[2] - scaled_extent[2],
+                ];
+                let tight_wmax = [
+                    world_origin[0] + scaled_extent[0],
+                    world_origin[1] + scaled_extent[1],
+                    world_origin[2] + scaled_extent[2],
+                ];
+                let is_far_field = (scene.obj_flags[row] & OBJ_FLAG_RAY_TRACING_FAR_FIELD) != 0;
+                let max_card_dist = if is_far_field {
+                    SC_FAR_FIELD_CARD_MAX_DIST_M
+                } else {
+                    SC_CARD_MAX_DIST_M
+                };
+                let viewer_dist = distance_point_to_box(req.camera_pos, tight_wmin, tight_wmax)
+                    .max(SC_MIN_VIEWER_DIST_M);
+                if viewer_dist > max_card_dist {
+                    if let Some(removed) = self.resident_by_object.remove(&oid) {
+                        for card in &removed.cards {
+                            for p in &card.pages {
+                                self.allocator.free(p.rect);
+                                self.free_page_state_slot(p.state_slot);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let needs_rebuild = match self.resident_by_object.get(&oid) {
+                    Some(existing) => {
+                        existing.scene_epoch != scene.epoch
+                            || existing.submesh_range != (sm_start, sm_count)
+                            || existing.mesh_id != mesh_id
+                            || existing.mesh_version != mesh_version
+                            || existing.material_id != mat_id
+                            || existing.material_struct_sig != mat_struct_sig
+                            || existing.used_tight_bounds != used_tight_bounds
+                            || existing.used_card_template != used_card_template
+                            || !approx_eq_mat4(&existing.world_matrix, &world_m)
+                    }
+                    None => true,
+                };
+                if !needs_rebuild {
+                    if let Some(existing) = self.resident_by_object.get_mut(&oid) {
+                        if existing.material_param_sig != mat_param_sig {
+                            existing.material_param_sig = mat_param_sig;
+                            existing.is_emissive_light_source = is_emissive_light_source;
+                            for card in &mut existing.cards {
+                                for page in &mut card.pages {
+                                    page.needs_capture = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if needs_rebuild {
+                    if let Some(old) = self.resident_by_object.remove(&oid) {
+                        for card in &old.cards {
+                            for p in &card.pages {
+                                self.allocator.free(p.rect);
+                                self.free_page_state_slot(p.state_slot);
+                            }
+                        }
+                    }
+                    let mut entries: Vec<CardTemplateEntry> = Vec::with_capacity(12);
+                    if let Some(tpl) = card_template {
+                        let mut dir_has_card = [false; 6];
+                        for &e in &tpl.cards {
+                            let mapped_dir = if neg_det && (e.dir_index == 4 || e.dir_index == 5) {
+                                e.dir_index ^ 1
+                            } else {
+                                e.dir_index
+                            };
+                            dir_has_card[(mapped_dir as usize).min(5)] = true;
+                            entries.push(CardTemplateEntry {
+                                dir_index: mapped_dir,
+                                ..e
+                            });
+                        }
+                        // For two-sided materials (e.g. thin curtains/foliage sheets), mirror
+                        // opposite-facing cards into any unpopulated direction so both sides are
+                        // captured without wasting slots on single-sided closed meshes.
+                        if double_sided {
+                            let base_len = entries.len();
+                            for dir in 0..6u8 {
+                                if dir_has_card[dir as usize] || entries.len() >= SC_MAX_CARDS_PER_MESH {
+                                    continue;
+                                }
+                                let opp = dir ^ 1;
+                                let mut mirrored_any = false;
+                                for i in 0..base_len {
+                                    if entries.len() >= SC_MAX_CARDS_PER_MESH {
+                                        break;
+                                    }
+                                    if entries[i].dir_index == opp {
+                                        let mut mirrored = entries[i];
+                                        mirrored.dir_index = dir;
+                                        entries.push(mirrored);
+                                        mirrored_any = true;
+                                    }
+                                }
+                                if !mirrored_any && entries.len() < SC_MAX_CARDS_PER_MESH {
+                                    entries.push(CardTemplateEntry {
+                                        dir_index: dir,
+                                        is_split_layer: false,
+                                        local_min,
+                                        local_max,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        for axis_frame in &CARD_AXIS_FRAMES {
+                            entries.push(CardTemplateEntry {
+                                dir_index: axis_frame.dir_index as u8,
+                                is_split_layer: false,
+                                local_min,
+                                local_max,
+                            });
+                        }
+                    }
+
+                    let mut cards = Vec::with_capacity(entries.len().min(SC_MAX_CARDS_PER_MESH));
+                    let mut card_lookup = [0u32; 6];
+                    let sz_signed = if neg_det { -scale[2] } else { scale[2] };
+                    for entry in entries.into_iter().take(SC_MAX_CARDS_PER_MESH) {
+                        let axis_frame = &CARD_AXIS_FRAMES[(entry.dir_index as usize).min(5)];
+                        let c_center = [
+                            0.5 * (entry.local_min[0] + entry.local_max[0]),
+                            0.5 * (entry.local_min[1] + entry.local_max[1]),
+                            0.5 * (entry.local_min[2] + entry.local_max[2]),
+                        ];
+                        let c_half = [
+                            0.5 * (entry.local_max[0] - entry.local_min[0]).abs(),
+                            0.5 * (entry.local_max[1] - entry.local_min[1]).abs(),
+                            0.5 * (entry.local_max[2] - entry.local_min[2]).abs(),
+                        ];
+                        let pad = if entry.is_split_layer {
+                            SC_CARD_SPLIT_Z_OFFSET_M
+                        } else {
+                            SC_CARD_Z_OFFSET_M
+                        };
+                        let mc_origin = [
+                            (c_center[0] - local_center[0]) * scale[0],
+                            (c_center[1] - local_center[1]) * scale[1],
+                            (c_center[2] - local_center[2]) * sz_signed,
+                        ];
+                        let card_mc_extent = [
+                            (c_half[0] * scale[0] + pad).max(SC_CARD_MIN_EXTENT_M),
+                            (c_half[1] * scale[1] + pad).max(SC_CARD_MIN_EXTENT_M),
+                            (c_half[2] * scale[2] + pad).max(SC_CARD_MIN_EXTENT_M),
+                        ];
+                        let card_world_origin = [
+                            world_origin[0]
+                                + basis[0][0] * mc_origin[0]
+                                + basis[1][0] * mc_origin[1]
+                                + basis[2][0] * mc_origin[2],
+                            world_origin[1]
+                                + basis[0][1] * mc_origin[0]
+                                + basis[1][1] * mc_origin[1]
+                                + basis[2][1] * mc_origin[2],
+                            world_origin[2]
+                                + basis[0][2] * mc_origin[0]
+                                + basis[1][2] * mc_origin[1]
+                                + basis[2][2] * mc_origin[2],
+                        ];
+                        let local_ext_raw =
+                            shuffle_card_axes_abs(card_mc_extent, axis_frame.packed_axes);
+                        let local_ext = [
+                            local_ext_raw[0].max(SC_CARD_MIN_EXTENT_M),
+                            local_ext_raw[1].max(SC_CARD_MIN_EXTENT_M),
+                            local_ext_raw[2].max(SC_CARD_MIN_EXTENT_M),
+                        ];
+                        let raw_scaled_half = [
+                            c_half[0] * scale[0],
+                            c_half[1] * scale[1],
+                            c_half[2] * scale[2],
+                        ];
+                        let raw_card_ext =
+                            shuffle_card_axes_abs(raw_scaled_half, axis_frame.packed_axes);
+                        let raw_max_extent = raw_card_ext[0]
+                            .max(raw_card_ext[1])
+                            .max(SC_CARD_MIN_EXTENT_M);
+                        let (bias_x, bias_y) = compute_res_level_xy_bias(local_ext[0], local_ext[1]);
+
+                        let wx = transform_dir(&basis, axis_frame.axis_x);
+                        let wy = transform_dir(&basis, axis_frame.axis_y);
+                        let wz = transform_dir(&basis, axis_frame.axis_z);
+                        let local_card_idx = cards.len() as u32;
+                        card_lookup[axis_frame.dir_index as usize] |= 1u32 << local_card_idx;
+                        cards.push(ResidentCard {
+                            dir_index: axis_frame.dir_index,
+                            packed_axes: axis_frame.packed_axes,
+                            mc_origin,
+                            mc_extent: card_mc_extent,
+                            local_extent: local_ext,
+                            raw_max_extent,
+                            world_origin: card_world_origin,
+                            world_axis_x: wx,
+                            world_axis_y: wy,
+                            world_axis_z: wz,
+                            res_level_bias_x: bias_x,
+                            res_level_bias_y: bias_y,
+                            size_in_pages_x: 0,
+                            size_in_pages_y: 0,
+                            page_table_offset: 0,
+                            is_visible: false,
+                            desired_locked_res_level_on_last_alloc: 0,
+                            allocated_res_level: 0,
+                            is_unlocked_hires: false,
+                            hires_last_feedback_frame: 0,
+                            card_viewer_dist: viewer_dist,
+                            pages: Vec::new(),
+                        });
+                    }
+                    self.resident_by_object.insert(
+                        oid,
+                        ResidentMeshCards {
+                            scene_epoch: scene.epoch,
+                            submesh_range: (sm_start, sm_count),
+                            scene_row: row as u32,
+                            mesh_id,
+                            mesh_version,
+                            material_id: mat_id,
+                            material_struct_sig: mat_struct_sig,
+                            material_param_sig: mat_param_sig,
+                            world_matrix: world_m,
+                            world_origin,
+                            basis,
+                            mostly_two_sided: double_sided,
+                            is_emissive_light_source,
+                            is_far_field,
+                            neg_det,
+                            lighting_channels,
+                            cards,
+                            card_lookup,
+                            last_seen_frame: frame,
+                            viewer_dist,
+                            used_tight_bounds,
+                            used_card_template,
+                            gpu_mesh_cards_index: SC_INVALID_MESH_CARDS,
+                        },
+                    );
+                } else if let Some(existing) = self.resident_by_object.get_mut(&oid) {
+                    if existing.lighting_channels != lighting_channels {
+                        existing.lighting_channels = lighting_channels;
+                        lights_changed = true;
+                    }
+                    existing.scene_row = row as u32;
+                    existing.last_seen_frame = frame;
+                    existing.viewer_dist = viewer_dist;
+                    existing.is_emissive_light_source = is_emissive_light_source;
+                    existing.is_far_field = is_far_field;
+                }
+            }
+        }
+
+        // 2b. UE 5.9.0 per-card visibility culling (`CardMinResolution = 4`, emissive `= 1`),
+        //     `RemoveCardFromAtlas` for newly culled cards, and 16-bucket distance request
+        //     collection (`LumenSceneRendering.cpp:950-1036`).
+        let max_captures = if req.max_captures_per_frame == 0 {
+            SC_DEFAULT_MAX_CAPTURES_PER_FRAME
+        } else {
+            req.max_captures_per_frame
+        };
+        let mut request_histogram = [0u32; SC_NUM_DISTANCE_BUCKETS];
+        let mut all_requests: Vec<SurfaceCacheRequest> = Vec::new();
+        let mut culled_cards = 0u32;
+        let mut downgraded_cards = 0u32;
+        let mut evicted_pages = 0u32;
+        let mut feedback_requests_received = 0u32;
+        let mut feedback_hires_upgrades = 0u32;
+        let mut feedback_hires_downgrades = 0u32;
+
+        let mut card_pages_to_free: Vec<(CardOwner, usize)> = Vec::new();
+        let atlas_size = self.atlas_size;
+        let cam_pos = req.camera_pos;
+        for (&oid, mc) in self.resident_by_object.iter_mut() {
+            let mat_queue = scene
+                .materials
+                .get(mc.material_id)
+                .map_or(2000u16, |m| m.queue);
+            let card_shader_id = req
+                .custom_shader_by_queue
+                .get(&mat_queue)
+                .copied()
+                .unwrap_or(req.default_card_shader_id);
+            for (card_local_idx, card) in mc.cards.iter_mut().enumerate() {
+                // World-space AABB half-extents of the oriented card OBB.
+                let he = card.local_extent;
+                let wx_h = card.world_axis_x[0].abs() * he[0]
+                    + card.world_axis_y[0].abs() * he[1]
+                    + card.world_axis_z[0].abs() * he[2];
+                let wy_h = card.world_axis_x[1].abs() * he[0]
+                    + card.world_axis_y[1].abs() * he[1]
+                    + card.world_axis_z[1].abs() * he[2];
+                let wz_h = card.world_axis_x[2].abs() * he[0]
+                    + card.world_axis_y[2].abs() * he[1]
+                    + card.world_axis_z[2].abs() * he[2];
+                let cmin = [
+                    card.world_origin[0] - wx_h,
+                    card.world_origin[1] - wy_h,
+                    card.world_origin[2] - wz_h,
+                ];
+                let cmax = [
+                    card.world_origin[0] + wx_h,
+                    card.world_origin[1] + wy_h,
+                    card.world_origin[2] + wz_h,
+                ];
+                let card_dist =
+                    distance_point_to_box(cam_pos, cmin, cmax).max(SC_MIN_VIEWER_DIST_M);
+                card.card_viewer_dist = card_dist;
+
+                let (is_visible, res_level) = if mc.is_far_field && card_dist > SC_CARD_MAX_DIST_M {
+                    let ff_texels = (2.0 * card.raw_max_extent * SC_FAR_FIELD_TEXEL_DENSITY_PER_M)
+                        .clamp(SC_MIN_CARD_RESOLUTION as f32, 64.0);
+                    let lvl = (ff_texels.log2().floor() as u32)
+                        .clamp(SC_MIN_RES_LEVEL, SC_SUB_ALLOC_RES_LEVEL);
+                    (true, lvl)
+                } else {
+                    evaluate_card_visibility_and_res_level(
+                        card.raw_max_extent,
+                        card_dist,
+                        atlas_size,
+                        mc.is_emissive_light_source,
+                    )
+                };
+
+                if !is_visible {
+                    culled_cards += 1;
+                    if card.is_visible || !card.pages.is_empty() {
+                        card_pages_to_free.push((oid, card_local_idx));
+                    }
+                    continue;
+                }
+
+                // Visible card: touch resident pages so active pages stay protected by LRU retention.
+                let mut has_dirty_recapture = false;
+                for p in &mut card.pages {
+                    p.last_used_frame = frame;
+                    if p.needs_capture {
+                        has_dirty_recapture = true;
+                    }
+                }
+
+                if card_shader_id == 0 {
+                    continue;
+                }
+
+                // UE 5.9.0 LumenSceneRendering.cpp:1290-1315: periodic release of unused hi-res
+                // feedback upgrades after `NumFramesToKeepUnusedPages = 256` frames.
+                if card.is_unlocked_hires
+                    && frame.saturating_sub(card.hires_last_feedback_frame)
+                        > SC_HIRES_EVICT_MAX_FRAMES_SINCE_LAST_USED
+                {
+                    card.is_unlocked_hires = false;
+                    card.desired_locked_res_level_on_last_alloc = 0;
+                    feedback_hires_downgrades += 1;
+                }
+
+                // Keep active hi-res feedback allocations resident until they expire or the locked
+                // resolution itself overtakes them.
+                let needs_locked_alloc = !card.is_visible
+                    || card.pages.is_empty()
+                    || (!card.is_unlocked_hires
+                        && card.desired_locked_res_level_on_last_alloc != res_level)
+                    || (card.is_unlocked_hires && res_level > card.allocated_res_level);
+
+                if needs_locked_alloc {
+                    let mut req_dist = card_dist;
+                    if card.is_visible
+                        && !card.pages.is_empty()
+                        && card.desired_locked_res_level_on_last_alloc != res_level
+                    {
+                        // UE 5.9.0 LumenSceneRendering.cpp:1017-1024: prioritize newly visible
+                        // cards ahead of incremental resolution reallocations (+25m penalty).
+                        let delta = card
+                            .desired_locked_res_level_on_last_alloc
+                            .abs_diff(res_level) as f32;
+                        req_dist += (1.0 - ((delta + 1.0) / 3.0).clamp(0.0, 1.0))
+                            * SC_REALLOC_DISTANCE_PENALTY_M;
+                    }
+                    let distance_bin = get_mesh_card_distance_bin(req_dist);
+                    request_histogram[distance_bin] += 1;
+                    all_requests.push(SurfaceCacheRequest {
+                        oid,
+                        card_local_idx,
+                        res_level,
+                        distance_bin,
+                        req_distance_m: req_dist,
+                        is_recapture: false,
+                        is_hires_feedback: false,
+                    });
+                } else if has_dirty_recapture {
+                    // Place material/animated recaptures behind locked new allocations (+25m penalty)
+                    // so continuous time-driven custom surfaces never starve camera-movement cards.
+                    let req_dist = card_dist + SC_REALLOC_DISTANCE_PENALTY_M;
+                    let distance_bin = get_mesh_card_distance_bin(req_dist);
+                    request_histogram[distance_bin] += 1;
+                    all_requests.push(SurfaceCacheRequest {
+                        oid,
+                        card_local_idx,
+                        res_level,
+                        distance_bin,
+                        req_distance_m: req_dist,
+                        is_recapture: true,
+                        is_hires_feedback: false,
+                    });
+                }
+            }
+        }
+
+        // Remove hidden cards before merging delayed feedback (LumenSceneRendering.cpp:1750-1756).
+        // A readback from the previous view must not request new pages for a culled card.
+        for (oid, card_local_idx) in card_pages_to_free {
+            if let Some(mut mc) = self.resident_by_object.remove(&oid) {
+                if let Some(card) = mc.cards.get_mut(card_local_idx) {
+                    self.free_card_pages(card);
+                }
+                self.resident_by_object.insert(oid, mc);
+            }
+        }
+
+        // Merge GPU Surface Cache Feedback hi-res upgrade requests (`LumenSurfaceCacheFeedback.cpp:350-379`).
+        if let Some((raw_total, fb_entries, fb_card_map)) = latest_feedback {
+            // Deduplicate per `(oid, card_local_idx)` taking max desired_res and summed hits.
+            let mut per_card_fb: HashMap<(CardOwner, usize), (u32, u32)> = HashMap::new();
+            for e in fb_entries {
+                if e.hits <= SC_FEEDBACK_MIN_PAGE_HITS {
+                    continue;
+                }
+                let Some(&(oid, card_local_idx)) = fb_card_map.get(e.card_idx as usize) else {
+                    continue;
+                };
+                let entry = per_card_fb.entry((oid, card_local_idx)).or_insert((0, 0));
+                entry.0 = entry.0.max(e.desired_res_level);
+                entry.1 = entry.1.saturating_add(e.hits);
+            }
+            let max_res_for_atlas = (atlas_size.min(SC_CARD_MAX_RES_TEXELS))
+                .trailing_zeros()
+                .clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL);
+            for ((oid, card_local_idx), (desired_res, hits)) in per_card_fb {
+                let Some(mc) = self.resident_by_object.get_mut(&oid) else {
+                    continue;
+                };
+                let mat_queue = scene
+                    .materials
+                    .get(mc.material_id)
+                    .map_or(2000u16, |m| m.queue);
+                let card_shader_id = req
+                    .custom_shader_by_queue
+                    .get(&mat_queue)
+                    .copied()
+                    .unwrap_or(req.default_card_shader_id);
+                if card_shader_id == 0 {
+                    continue;
+                }
+                let Some(card) = mc.cards.get_mut(card_local_idx) else {
+                    continue;
+                };
+                if !card.is_visible {
+                    continue;
+                }
+                feedback_requests_received += 1;
+                card.hires_last_feedback_frame = frame;
+                let clamped_res = desired_res.min(max_res_for_atlas);
+                if clamped_res > card.allocated_res_level {
+                    let req_dist =
+                        feedback_priority_distance(card.card_viewer_dist, hits, raw_total);
+                    let distance_bin = get_mesh_card_distance_bin(req_dist);
+                    request_histogram[distance_bin] += 1;
+                    all_requests.push(SurfaceCacheRequest {
+                        oid,
+                        card_local_idx,
+                        res_level: clamped_res,
+                        distance_bin,
+                        req_distance_m: req_dist,
+                        is_recapture: false,
+                        is_hires_feedback: true,
+                    });
+                }
+            }
+        }
+
+        // 2c. UE 5.9.0 16-bucket histogram cut + `ProcessLumenSurfaceCacheRequests`
+        //     (`LumenSceneRendering.cpp:1170-1280, 1760-1806`):
+        //     select up to `max_captures` highest-priority requests by distance bucket,
+        //     retain the old mip until the replacement fits both atlases, apply
+        //     `EvictOldestAllocation(MaxFramesSinceLastUsed = 2)` + progressive
+        //     `NewLockedAllocationResLevel` downgrade down to `SC_MIN_RES_LEVEL` (8x8),
+        //     and only map physical pages that also fit into the 512x512 capture atlas.
+        let mut total_selected = 0u32;
+        let mut last_bucket_index = SC_NUM_DISTANCE_BUCKETS;
+        let mut last_bucket_quota = 0u32;
+        for (b, &cnt) in request_histogram.iter().enumerate() {
+            total_selected += cnt;
+            if total_selected >= max_captures {
+                last_bucket_index = b;
+                last_bucket_quota = max_captures.saturating_sub(total_selected - cnt);
+                break;
+            }
+        }
+
+        let mut selected_requests: Vec<SurfaceCacheRequest> = Vec::new();
+        if !all_requests.is_empty() && max_captures > 0 {
+            // Deterministic ordering within buckets: nearest distance first, stable tie-break by (oid, card).
+            all_requests.sort_unstable_by(|a, b| {
+                a.distance_bin
+                    .cmp(&b.distance_bin)
+                    .then_with(|| a.req_distance_m.total_cmp(&b.req_distance_m))
+                    .then_with(|| a.oid.cmp(&b.oid))
+                    .then_with(|| a.card_local_idx.cmp(&b.card_local_idx))
+            });
+            let mut rem_last_bucket = last_bucket_quota;
+            for r in all_requests {
+                if r.distance_bin > last_bucket_index {
+                    break;
+                }
+                if r.distance_bin == last_bucket_index {
+                    if rem_last_bucket == 0 {
+                        continue;
+                    }
+                    rem_last_bucket -= 1;
+                }
+                selected_requests.push(r);
+                if selected_requests.len() as u32 >= max_captures {
+                    break;
+                }
+            }
+        }
+
+        let mut scheduled_capture_pages = 0u32;
+        for sreq in selected_requests {
+            if scheduled_capture_pages >= max_captures {
+                break;
+            }
+            if sreq.is_recapture {
+                // UE 5.9.0 RecaptureCardPage (`LumenSceneRendering.cpp:1120-1155`).
+                if let Some(mc) = self.resident_by_object.get_mut(&sreq.oid) {
+                    if let Some(card) = mc.cards.get_mut(sreq.card_local_idx) {
+                        for page in &mut card.pages {
+                            if !page.needs_capture || scheduled_capture_pages >= max_captures {
+                                continue;
+                            }
+                            if let Some(cap_rect) =
+                                self.capture_allocator.alloc(page.rect.w, page.rect.h)
+                            {
+                                page.needs_capture = false;
+                                page.pending_capture_rect = Some(cap_rect);
+                                page.pending_is_recapture = page.has_valid_capture;
+                                page.has_valid_capture = true;
+                                scheduled_capture_pages += 1;
+                            }
                         }
                     }
                 }
                 continue;
             }
 
-            let needs_rebuild = match self.resident_by_object.get(&oid) {
-                Some(existing) => {
-                    existing.mesh_id != mesh_id
-                        || existing.mesh_version != mesh_version
-                        || existing.material_id != mat_id
-                        || existing.material_sig != mat_sig
-                        || existing.used_tight_bounds != used_tight_bounds
-                        || existing.used_card_template != used_card_template
-                        || !approx_eq_mat4(&existing.world_matrix, &world_m)
-                        || (existing.cards.iter().any(|c| c.pages.is_empty())
-                            && self.allocator.free_full_pages() > 0)
-                }
-                None => true,
+            // Locked low-res allocation or res-level reallocation.
+            let Some(card) = self
+                .resident_by_object
+                .get(&sreq.oid)
+                .and_then(|mc| mc.cards.get(sreq.card_local_idx))
+            else {
+                continue;
             };
-
-            if needs_rebuild {
-                if let Some(old) = self.resident_by_object.remove(&oid) {
-                    for card in &old.cards {
-                        for p in &card.pages {
-                            self.allocator.free(p.rect);
-                            self.free_page_state_slot(p.state_slot);
-                        }
-                    }
-                }
-                let mut entries: Vec<CardTemplateEntry> = Vec::with_capacity(12);
-                if let Some(tpl) = card_template {
-                    let mut dir_has_card = [false; 6];
-                    for &e in &tpl.cards {
-                        let mapped_dir = if neg_det && (e.dir_index == 4 || e.dir_index == 5) {
-                            e.dir_index ^ 1
-                        } else {
-                            e.dir_index
-                        };
-                        dir_has_card[(mapped_dir as usize).min(5)] = true;
-                        entries.push(CardTemplateEntry {
-                            dir_index: mapped_dir,
-                            ..e
-                        });
-                    }
-                    // For two-sided materials (e.g. thin curtains/foliage sheets), mirror
-                    // opposite-facing cards into any unpopulated direction so both sides are
-                    // captured without wasting slots on single-sided closed meshes.
-                    if double_sided {
-                        let base_len = entries.len();
-                        for dir in 0..6u8 {
-                            if dir_has_card[dir as usize] || entries.len() >= SC_MAX_CARDS_PER_MESH {
-                                continue;
-                            }
-                            let opp = dir ^ 1;
-                            let mut mirrored_any = false;
-                            for i in 0..base_len {
-                                if entries.len() >= SC_MAX_CARDS_PER_MESH {
-                                    break;
-                                }
-                                if entries[i].dir_index == opp {
-                                    let mut mirrored = entries[i];
-                                    mirrored.dir_index = dir;
-                                    entries.push(mirrored);
-                                    mirrored_any = true;
-                                }
-                            }
-                            if !mirrored_any && entries.len() < SC_MAX_CARDS_PER_MESH {
-                                entries.push(CardTemplateEntry {
-                                    dir_index: dir,
-                                    is_split_layer: false,
-                                    local_min,
-                                    local_max,
-                                });
-                            }
-                        }
-                    }
+            let (bias_x, bias_y) = (card.res_level_bias_x, card.res_level_bias_y);
+            let old_allocated_res = card.allocated_res_level;
+            let mut new_locked_res = sreq.res_level;
+            let mut mip = compute_mip_desc(new_locked_res, bias_x, bias_y);
+            let mut can_alloc = self.allocator.can_alloc_card(mip.2, mip.3, mip.4, mip.5);
+            // A full capture atlas defers the request. Keep the previous page table and
+            // lighting live until both capacity checks pass (LumenSceneRendering.cpp:1210-1226).
+            if !can_alloc && !sreq.is_hires_feedback && new_locked_res < old_allocated_res {
+                let reusable = card
+                    .pages
+                    .iter()
+                    .filter(|p| self.allocator.releases_full_page(p.rect))
+                    .count() as u32;
+                can_alloc = self.allocator.free_full_pages() + reusable >= mip.2 * mip.3;
+            }
+            while !can_alloc {
+                if self.evict_oldest_stale_hires_page(SC_HIRES_EVICT_MAX_FRAMES_SINCE_LAST_USED)
+                    || self.evict_oldest_stale_page(SC_LOCKED_EVICT_MAX_FRAMES_SINCE_LAST_USED)
+                {
+                    evicted_pages += 1;
+                    can_alloc = self.allocator.can_alloc_card(mip.2, mip.3, mip.4, mip.5);
                 } else {
-                    for axis_frame in &CARD_AXIS_FRAMES {
-                        entries.push(CardTemplateEntry {
-                            dir_index: axis_frame.dir_index as u8,
-                            is_split_layer: false,
-                            local_min,
-                            local_max,
-                        });
-                    }
+                    break;
                 }
+            }
+            if sreq.is_hires_feedback {
+                // Hi-res feedback upgrades never downgrade a card below its already-resident mip.
+                while !can_alloc && new_locked_res > old_allocated_res.max(SC_MIN_RES_LEVEL) {
+                    new_locked_res -= 1;
+                    mip = compute_mip_desc(new_locked_res, bias_x, bias_y);
+                    can_alloc = self.allocator.can_alloc_card(mip.2, mip.3, mip.4, mip.5);
+                }
+                if new_locked_res <= old_allocated_res {
+                    continue;
+                }
+            } else {
+                // Progressive locked-mip downgrade down to `SC_MIN_RES_LEVEL` (8x8) when physical
+                // atlas is saturated (`LumenSceneRendering.cpp:1202-1207`).
+                while !can_alloc && new_locked_res > SC_MIN_RES_LEVEL {
+                    new_locked_res -= 1;
+                    mip = compute_mip_desc(new_locked_res, bias_x, bias_y);
+                    can_alloc = self.allocator.can_alloc_card(mip.2, mip.3, mip.4, mip.5);
+                }
+            }
 
-                let mut cards = Vec::with_capacity(entries.len().min(SC_MAX_CARDS_PER_MESH));
-                let mut card_lookup = [0u32; 6];
-                let sz_signed = if neg_det { -scale[2] } else { scale[2] };
-                for entry in entries.into_iter().take(SC_MAX_CARDS_PER_MESH) {
-                    let axis_frame = &CARD_AXIS_FRAMES[(entry.dir_index as usize).min(5)];
-                    let c_center = [
-                        0.5 * (entry.local_min[0] + entry.local_max[0]),
-                        0.5 * (entry.local_min[1] + entry.local_max[1]),
-                        0.5 * (entry.local_min[2] + entry.local_max[2]),
-                    ];
-                    let c_half = [
-                        0.5 * (entry.local_max[0] - entry.local_min[0]).abs(),
-                        0.5 * (entry.local_max[1] - entry.local_min[1]).abs(),
-                        0.5 * (entry.local_max[2] - entry.local_min[2]).abs(),
-                    ];
-                    let pad = if entry.is_split_layer {
-                        SC_CARD_SPLIT_Z_OFFSET_M
-                    } else {
-                        SC_CARD_Z_OFFSET_M
-                    };
-                    let mc_origin = [
-                        (c_center[0] - local_center[0]) * scale[0],
-                        (c_center[1] - local_center[1]) * scale[1],
-                        (c_center[2] - local_center[2]) * sz_signed,
-                    ];
-                    let card_mc_extent = [
-                        (c_half[0] * scale[0] + pad).max(SC_CARD_MIN_EXTENT_M),
-                        (c_half[1] * scale[1] + pad).max(SC_CARD_MIN_EXTENT_M),
-                        (c_half[2] * scale[2] + pad).max(SC_CARD_MIN_EXTENT_M),
-                    ];
-                    let card_world_origin = [
-                        world_origin[0]
-                            + basis[0][0] * mc_origin[0]
-                            + basis[1][0] * mc_origin[1]
-                            + basis[2][0] * mc_origin[2],
-                        world_origin[1]
-                            + basis[0][1] * mc_origin[0]
-                            + basis[1][1] * mc_origin[1]
-                            + basis[2][1] * mc_origin[2],
-                        world_origin[2]
-                            + basis[0][2] * mc_origin[0]
-                            + basis[1][2] * mc_origin[1]
-                            + basis[2][2] * mc_origin[2],
-                    ];
-                    let local_ext_raw =
-                        shuffle_card_axes_abs(card_mc_extent, axis_frame.packed_axes);
-                    let local_ext = [
-                        local_ext_raw[0].max(SC_CARD_MIN_EXTENT_M),
-                        local_ext_raw[1].max(SC_CARD_MIN_EXTENT_M),
-                        local_ext_raw[2].max(SC_CARD_MIN_EXTENT_M),
-                    ];
-                    let (bias_x, bias_y) = compute_res_level_xy_bias(local_ext[0], local_ext[1]);
-                    let target_res = compute_target_res_level(
-                        local_ext[0].max(local_ext[1]),
-                        viewer_dist,
-                        self.atlas_size,
-                    );
-                    let (res_x, res_y, pages_x, pages_y, page_w, page_h) =
-                        compute_mip_desc(target_res, bias_x, bias_y);
+            let (res_x, res_y, pages_x, pages_y, page_w, page_h) = mip;
+            if !can_alloc
+                || !self
+                    .capture_allocator
+                    .can_alloc_card(pages_x, pages_y, page_w, page_h)
+            {
+                continue;
+            }
 
-                    let mut pages = Vec::with_capacity((pages_x * pages_y) as usize);
+            // Both atlases have space. Release the old mip immediately before mapping its replacement.
+            if let Some(mut mc) = self.resident_by_object.remove(&sreq.oid) {
+                if let Some(card) = mc.cards.get_mut(sreq.card_local_idx) {
+                    self.free_card_pages(card);
+                    let mut new_pages = Vec::with_capacity((pages_x * pages_y) as usize);
                     let mut all_ok = true;
                     for py in 0..pages_y {
                         for px in 0..pages_x {
-                            if let Some(rect) = self.alloc_with_eviction(page_w, page_h, oid) {
+                            if let (Some(phys_rect), Some(cap_rect)) = (
+                                self.allocator.alloc(page_w, page_h),
+                                self.capture_allocator.alloc(page_w, page_h),
+                            ) {
                                 let card_uv_rect = compute_card_uv_rect(px, py, pages_x, pages_y);
                                 let state_slot = self.alloc_page_state_slot();
-                                pages.push(ResidentPage {
-                                    rect,
+                                new_pages.push(ResidentPage {
+                                    rect: phys_rect,
                                     card_uv_rect,
                                     local_page_x: px,
                                     local_page_y: py,
                                     res_level_x: res_x,
                                     res_level_y: res_y,
-                                    needs_capture: true,
+                                    needs_capture: false,
+                                    has_valid_capture: true,
+                                    pending_capture_rect: Some(cap_rect),
+                                    pending_is_recapture: false,
                                     last_used_frame: frame,
                                     gpu_page_index: 0,
                                     state_slot,
@@ -1453,82 +2507,70 @@ impl SurfaceCacheState {
                             break;
                         }
                     }
-                    if !all_ok {
-                        for p in &pages {
+                    if all_ok {
+                        scheduled_capture_pages += new_pages.len() as u32;
+                        for p in &new_pages {
+                            if sreq.is_hires_feedback {
+                                self.unlocked_hires_heap.push(Reverse((
+                                    frame,
+                                    sreq.oid,
+                                    sreq.card_local_idx,
+                                    p.state_slot,
+                                )));
+                            } else {
+                                self.evictable_page_heap.push(Reverse((
+                                    frame,
+                                    sreq.oid,
+                                    sreq.card_local_idx,
+                                    p.state_slot,
+                                )));
+                            }
+                        }
+                        card.pages = new_pages;
+                        card.size_in_pages_x = pages_x;
+                        card.size_in_pages_y = pages_y;
+                        card.is_visible = true;
+                        if sreq.is_hires_feedback {
+                            card.is_unlocked_hires = true;
+                            card.hires_last_feedback_frame = frame;
+                            card.allocated_res_level = new_locked_res;
+                            feedback_hires_upgrades += 1;
+                        } else {
+                            // UE 5.9.0 LumenSceneRendering.cpp:1220: record requested res level so
+                            // downgraded cards do not re-request every frame while atlas stays full.
+                            card.is_unlocked_hires = false;
+                            card.desired_locked_res_level_on_last_alloc = sreq.res_level;
+                            card.allocated_res_level = new_locked_res;
+                            if new_locked_res < sreq.res_level {
+                                downgraded_cards += 1;
+                            }
+                        }
+                    } else {
+                        for p in new_pages {
                             self.allocator.free(p.rect);
+                            if let Some(cr) = p.pending_capture_rect {
+                                self.capture_allocator.free(cr);
+                            }
                             self.free_page_state_slot(p.state_slot);
                         }
-                        pages.clear();
                     }
-
-                    let wx = transform_dir(&basis, axis_frame.axis_x);
-                    let wy = transform_dir(&basis, axis_frame.axis_y);
-                    let wz = transform_dir(&basis, axis_frame.axis_z);
-                    let local_card_idx = cards.len() as u32;
-                    card_lookup[axis_frame.dir_index as usize] |= 1u32 << local_card_idx;
-                    cards.push(ResidentCard {
-                        dir_index: axis_frame.dir_index,
-                        packed_axes: axis_frame.packed_axes,
-                        mc_origin,
-                        mc_extent: card_mc_extent,
-                        local_extent: local_ext,
-                        world_origin: card_world_origin,
-                        world_axis_x: wx,
-                        world_axis_y: wy,
-                        world_axis_z: wz,
-                        res_level_bias_x: bias_x,
-                        res_level_bias_y: bias_y,
-                        size_in_pages_x: if pages.is_empty() { 0 } else { pages_x },
-                        size_in_pages_y: if pages.is_empty() { 0 } else { pages_y },
-                        page_table_offset: 0,
-                        pages,
-                    });
                 }
-                self.resident_by_object.insert(
-                    oid,
-                    ResidentMeshCards {
-                        scene_row: row as u32,
-                        mesh_id,
-                        mesh_version,
-                        material_id: mat_id,
-                        material_sig: mat_sig,
-                        world_matrix: world_m,
-                        world_origin,
-                        basis,
-                        mostly_two_sided: double_sided,
-                        neg_det,
-                        cards,
-                        card_lookup,
-                        last_seen_frame: frame,
-                        viewer_dist,
-                        used_tight_bounds,
-                        used_card_template,
-                        gpu_mesh_cards_index: SC_INVALID_MESH_CARDS,
-                    },
-                );
-            } else if let Some(existing) = self.resident_by_object.get_mut(&oid) {
-                existing.scene_row = row as u32;
-                existing.last_seen_frame = frame;
-                existing.viewer_dist = viewer_dist;
+                self.resident_by_object.insert(sreq.oid, mc);
             }
         }
 
         // 3. Pack deterministic GPU arrays (`s_mesh_cards`, `s_cards`, `s_card_pages`, `s_page_table`)
-        //    and schedule up to `max_captures_per_frame` dirty pages into the transient `512x512` capture atlas.
+        //    and emit `PendingCardCapture` entries with exact final `gpu_page_index`.
         self.scratch_mesh_cards_bytes.clear();
         self.scratch_cards_bytes.clear();
         self.scratch_card_pages_bytes.clear();
         self.scratch_page_table_bytes.clear();
+        self.feedback_card_index_map.clear();
 
-        let max_captures = if req.max_captures_per_frame == 0 {
-            SC_DEFAULT_MAX_CAPTURES_PER_FRAME
-        } else {
-            req.max_captures_per_frame
-        };
         let inv_atlas = 1.0 / (self.atlas_size as f32);
 
-        let mut ordered_oids: Vec<u32> = self.resident_by_object.keys().copied().collect();
-        // Order nearest-to-camera first (stable tie-break by oid) so close surfaces capture on Frame 0-1.
+        let mut ordered_oids: Vec<CardOwner> = self.resident_by_object.keys().copied().collect();
+        // Order nearest-to-camera first (stable tie-break by oid).
         ordered_oids.sort_unstable_by(|a, b| {
             let da = self
                 .resident_by_object
@@ -1552,9 +2594,14 @@ impl SurfaceCacheState {
             };
             let mc_idx = total_mesh_cards;
             mc.gpu_mesh_cards_index = mc_idx;
-            if (mc.scene_row as usize) < self.row_to_mesh_cards.len() {
-                self.row_to_mesh_cards[mc.scene_row as usize] = mc_idx;
-            }
+            // Resolve the current layout even when this owner reused all its pages.
+            let batch_offset = oid.member.map(|index| {
+                scene.instance_batches[&oid.object_id].batch_row_offset + index
+            });
+            let mapping_row = batch_offset.map_or(mc.scene_row as usize, |offset| {
+                obj_count + offset as usize
+            });
+            self.row_to_mesh_cards[mapping_row] = mc_idx;
             let card_offset = total_cards;
             let num_cards = mc.cards.len() as u32;
             let mat_queue = scene
@@ -1595,9 +2642,10 @@ impl SurfaceCacheState {
                 Err(_) => (0u16, Vec::new()),
             };
 
-            for card in &mut mc.cards {
+            for (card_local_idx, card) in mc.cards.iter_mut().enumerate() {
                 let card_idx = total_cards;
                 total_cards += 1;
+                self.feedback_card_index_map.push((oid, card_local_idx));
                 let has_pages = !card.pages.is_empty();
                 let pt_off = page_table_cursor;
                 card.page_table_offset = pt_off;
@@ -1609,21 +2657,18 @@ impl SurfaceCacheState {
                     let page_idx = total_pages;
                     total_pages += 1;
                     page.gpu_page_index = page_idx;
-                    page.last_used_frame = frame;
 
-                    // Schedule capture if dirty and within per-frame capture & 512x512 atlas budget.
+                    // Emit PendingCardCapture for pages allocated or scheduled for recapture this frame.
                     let mut just_captured = false;
-                    if page.needs_capture
-                        && (self.pending_captures.len() as u32) < max_captures
-                        && card_shader_id != 0
-                    {
-                        if let Some(cap_rect) =
-                            self.capture_allocator.alloc(page.rect.w, page.rect.h)
-                        {
-                            page.needs_capture = false;
+                    if let Some(cap_rect) = page.pending_capture_rect.take() {
+                        let is_recapture = page.pending_is_recapture;
+                        page.pending_is_recapture = false;
+                        if card_shader_id != 0 {
                             just_captured = true;
+                            page.has_valid_capture = true;
                             self.pending_captures.push(PendingCardCapture {
                                 scene_row: mc.scene_row,
+                                batch_offset,
                                 mesh_id: mc.mesh_id,
                                 material_id: mc.material_id,
                                 material_queue: mat_queue,
@@ -1640,23 +2685,29 @@ impl SurfaceCacheState {
                                 world_axis_z: card.world_axis_z,
                                 local_extent: card.local_extent,
                                 cached_pre_exposure: req.cached_pre_exposure,
+                                elapsed_seconds: scene.elapsed_seconds as f32,
+                                is_recapture,
                                 gpu_page_index: page_idx,
                             });
                         }
                     }
 
-                    // Pack UE O(1) Flattened PageTable entry:
-                    // x = bias_x/8 [0:11] | (bias_y/8 [12:23]) | (res_x [24:27]) | (res_y [28:31])
-                    let bx = (page.rect.x / SC_MIN_CARD_RESOLUTION) & 0xFFF;
-                    let by = (page.rect.y / SC_MIN_CARD_RESOLUTION) & 0xFFF;
-                    let pt_word0 = bx
-                        | (by << 12)
-                        | ((page.res_level_x & 0xF) << 24)
-                        | ((page.res_level_y & 0xF) << 28);
-                    let slot =
-                        (page.local_page_x + page.local_page_y * card.size_in_pages_x) as usize;
-                    if slot < pt_entries.len() {
-                        pt_entries[slot] = [pt_word0, page_idx];
+                    // Pack UE O(1) Flattened PageTable entry whenever the physical slot has been
+                    // captured at least once (so deferred in-place recaptures retain valid lighting
+                    // until their capture budget slot arrives instead of blacking out).
+                    if page.has_valid_capture {
+                        // x = bias_x/8 [0:11] | (bias_y/8 [12:23]) | (res_x [24:27]) | (res_y [28:31])
+                        let bx = (page.rect.x / SC_MIN_CARD_RESOLUTION) & 0xFFF;
+                        let by = (page.rect.y / SC_MIN_CARD_RESOLUTION) & 0xFFF;
+                        let pt_word0 = bx
+                            | (by << 12)
+                            | ((page.res_level_x & 0xF) << 24)
+                            | ((page.res_level_y & 0xF) << 28);
+                        let slot =
+                            (page.local_page_x + page.local_page_y * card.size_in_pages_x) as usize;
+                        if slot < pt_entries.len() {
+                            pt_entries[slot] = [pt_word0, page_idx];
+                        }
                     }
 
                     // Pack GpuCardPageData (64B)
@@ -1685,13 +2736,13 @@ impl SurfaceCacheState {
                     let mut page_flags = 0u32;
                     if just_captured {
                         page_flags |= SC_PAGE_FLAG_JUST_CAPTURED;
-                    } else if page.needs_capture {
+                    } else if !page.has_valid_capture {
                         page_flags |= SC_PAGE_FLAG_UNCAPTURED;
                     }
                     if lights_changed {
                         page_flags |= SC_PAGE_FLAG_LIGHT_DIRTY;
                     }
-                    let dist_cm = (mc.viewer_dist.clamp(0.0, 65000.0) * 100.0) as u32;
+                    let dist_cm = (card.card_viewer_dist.clamp(0.0, 65000.0) * 100.0) as u32;
                     push_u32(&mut self.scratch_card_pages_bytes, page.state_slot);
                     push_u32(&mut self.scratch_card_pages_bytes, phys_xy);
                     push_u32(&mut self.scratch_card_pages_bytes, page_flags);
@@ -1733,7 +2784,8 @@ impl SurfaceCacheState {
                 );
                 let packed_axes_dir = (card.packed_axes & 0x1FF)
                     | ((card.dir_index & 0xF) << 16)
-                    | if has_pages { 1u32 << 24 } else { 0 };
+                    | if has_pages { 1u32 << 24 } else { 0 }
+                    | if mc.is_far_field { SC_CARD_FLAG_FAR_FIELD } else { 0 };
                 push_vec4(
                     &mut self.scratch_cards_bytes,
                     [
@@ -1763,7 +2815,7 @@ impl SurfaceCacheState {
                     (card.size_in_pages_x & 0xFFFF) | ((card.size_in_pages_y & 0xFFFF) << 16);
                 let bias_flags = (card.res_level_bias_x & 0xFF)
                     | ((card.res_level_bias_y & 0xFF) << 8)
-                    | (0xFFFFu32 << 16);
+                    | ((mc.lighting_channels & 0xFFFF) << 16);
                 push_u32(&mut self.scratch_cards_bytes, size_pages_xy);
                 push_u32(&mut self.scratch_cards_bytes, pt_off);
                 push_u32(&mut self.scratch_cards_bytes, bias_flags);
@@ -1796,6 +2848,10 @@ impl SurfaceCacheState {
             total_mesh_cards += 1;
         }
 
+        // Partition pending captures so newly allocated slots (!is_recapture) precede in-place
+        // material recaptures (is_recapture); Pass 2b clears direct/indirect only for the prefix.
+        self.pending_captures.sort_by_key(|c| c.is_recapture);
+
         // Ensure non-empty valid storage buffers (wgpu requires size >= stride).
         if self.scratch_mesh_cards_bytes.is_empty() {
             self.scratch_mesh_cards_bytes
@@ -1814,38 +2870,41 @@ impl SurfaceCacheState {
                 .resize(GPU_PAGE_TABLE_ENTRY_BYTES, 0);
         }
 
-        reallocated |= upload_growing_storage_buf(
-            device,
-            queue,
-            &mut self.mesh_cards_buf,
-            "kernel.sc.mesh_cards",
-            &self.scratch_mesh_cards_bytes,
-            &mut deferred_buffers,
-        );
-        reallocated |= upload_growing_storage_buf(
-            device,
-            queue,
-            &mut self.cards_buf,
-            "kernel.sc.cards",
-            &self.scratch_cards_bytes,
-            &mut deferred_buffers,
-        );
-        reallocated |= upload_growing_storage_buf(
-            device,
-            queue,
-            &mut self.card_pages_buf,
-            "kernel.sc.card_pages",
-            &self.scratch_card_pages_bytes,
-            &mut deferred_buffers,
-        );
-        reallocated |= upload_growing_storage_buf(
-            device,
-            queue,
-            &mut self.page_table_buf,
-            "kernel.sc.page_table",
-            &self.scratch_page_table_bytes,
-            &mut deferred_buffers,
-        );
+        {
+            let mut deferred_buffers = frame_batch.deferred_buffers_mut();
+            reallocated |= upload_growing_storage_buf(
+                device,
+                queue,
+                &mut self.mesh_cards_buf,
+                "kernel.sc.mesh_cards",
+                &self.scratch_mesh_cards_bytes,
+                &mut deferred_buffers,
+            );
+            reallocated |= upload_growing_storage_buf(
+                device,
+                queue,
+                &mut self.cards_buf,
+                "kernel.sc.cards",
+                &self.scratch_cards_bytes,
+                &mut deferred_buffers,
+            );
+            reallocated |= upload_growing_storage_buf(
+                device,
+                queue,
+                &mut self.card_pages_buf,
+                "kernel.sc.card_pages",
+                &self.scratch_card_pages_bytes,
+                &mut deferred_buffers,
+            );
+            reallocated |= upload_growing_storage_buf(
+                device,
+                queue,
+                &mut self.page_table_buf,
+                "kernel.sc.page_table",
+                &self.scratch_page_table_bytes,
+                &mut deferred_buffers,
+            );
+        }
 
         let pre_exp = req.cached_pre_exposure.max(1e-4);
         let mut params_bytes = [0u8; GPU_SC_PARAMS_BYTES];
@@ -1876,9 +2935,13 @@ impl SurfaceCacheState {
         }
 
         // Ensure persistent per-page temporal state buffer (`array<vec4<u32>>`, 16B/slot)
-        // covers `next_page_state_slot`, preserving existing GPU slots on growth and zeroing new slots.
+        // covers `next_page_state_slot`, preserving existing GPU slots on growth and zeroing
+        // newly allocated or recycled slots strictly in command order (mirroring UE 5.9 RDG
+        // ResizeBufferIfNeeded -> MemcpyResource -> per-page update ordering).
         let required_state_slots = self.next_page_state_slot.max(64).next_power_of_two();
+        let mut grew_page_state = false;
         if self.page_state_buf.is_none() || self.page_state_capacity < required_state_slots {
+            let prev_capacity = self.page_state_capacity;
             let new_bytes = (required_state_slots as u64) * 16;
             let new_buf = create_traceable_buffer(
                 device,
@@ -1895,33 +2958,49 @@ impl SurfaceCacheState {
                 label: Some("kernel.sc.page_state.grow"),
             });
             enc.clear_buffer(&new_buf, 0, None);
-            if let Some(old_buf) = self.page_state_buf.replace(new_buf) {
-                let copy_len = (self.page_state_capacity as u64 * 16).min(new_bytes);
+            let old_buf = self.page_state_buf.replace(new_buf);
+            let active_buf = self.page_state_buf.as_ref().unwrap();
+            if let Some(ref old) = old_buf {
+                let copy_len = (prev_capacity as u64 * 16).min(new_bytes);
                 if copy_len > 0 {
-                    enc.copy_buffer_to_buffer(
-                        &old_buf,
-                        0,
-                        self.page_state_buf.as_ref().unwrap(),
-                        0,
-                        copy_len,
-                    );
+                    enc.copy_buffer_to_buffer(old, 0, active_buf, 0, copy_len);
                 }
-                if let Some(list) = deferred_buffers.as_deref_mut() {
-                    list.push(old_buf);
-                } else {
-                    old_buf.destroy();
+                // Clear recycled slots strictly after `copy_buffer_to_buffer` on the same encoder
+                // so stale copied slots from `old` cannot overwrite freshly reallocated slots.
+                // Brand-new slots `>= prev_capacity` are already zeroed by `clear_buffer(&new_buf, 0, None)`.
+                for &slot in &self.dirty_page_state_slots {
+                    if slot < prev_capacity && slot < required_state_slots {
+                        enc.clear_buffer(active_buf, u64::from(slot) * 16, Some(16));
+                    }
                 }
             }
-            queue.submit(std::iter::once(enc.finish()));
+            self.dirty_page_state_slots.clear();
+            frame_batch.submit_or_enqueue(queue, enc.finish(), old_buf);
             self.page_state_capacity = required_state_slots;
             reallocated = true;
+            grew_page_state = true;
         }
-        if !self.dirty_page_state_slots.is_empty() {
+        if !grew_page_state && !self.dirty_page_state_slots.is_empty() {
             if let Some(ref buf) = self.page_state_buf {
-                const ZERO_STATE: [u8; 16] = [0u8; 16];
-                for &slot in &self.dirty_page_state_slots {
-                    if slot < self.page_state_capacity {
-                        queue.write_buffer(buf, u64::from(slot) * 16, &ZERO_STATE);
+                if frame_batch.is_active() {
+                    // Inside a frame batch, record dirty-slot clears into the batch command stream
+                    // so they execute strictly AFTER earlier sub-frames in the same batch rather
+                    // than before them via `queue.write_buffer`.
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("kernel.sc.page_state.clear_dirty"),
+                    });
+                    for &slot in &self.dirty_page_state_slots {
+                        if slot < self.page_state_capacity {
+                            enc.clear_buffer(buf, u64::from(slot) * 16, Some(16));
+                        }
+                    }
+                    frame_batch.submit_or_enqueue(queue, enc.finish(), std::iter::empty());
+                } else {
+                    const ZERO_STATE: [u8; 16] = [0u8; 16];
+                    for &slot in &self.dirty_page_state_slots {
+                        if slot < self.page_state_capacity {
+                            queue.write_buffer(buf, u64::from(slot) * 16, &ZERO_STATE);
+                        }
                     }
                 }
             }
@@ -1941,6 +3020,12 @@ impl SurfaceCacheState {
             cards_count: total_cards,
             pages_count: total_pages,
             captured_this_frame: self.pending_captures.len() as u32,
+            culled_cards,
+            downgraded_cards,
+            evicted_pages,
+            feedback_requests_received,
+            feedback_hires_upgrades,
+            feedback_hires_downgrades,
             occupied_texels: self.allocator.occupied_texels(),
             total_texels: self.allocator.total_texels(),
         };
@@ -2061,6 +3146,80 @@ pub fn compute_res_level_xy_bias(extent_x: f32, extent_y: f32) -> (u32, u32) {
     }
 }
 
+/// Exact UE 5.9.0 `Lumen::GetMeshCardDistanceBin` (`Lumen.cpp:267-271`), converted cm -> m.
+#[inline]
+pub fn get_mesh_card_distance_bin(distance_m: f32) -> usize {
+    let distance_cm = distance_m * 100.0;
+    let offset_cm = (distance_cm - 1000.0).max(1.0) as u32;
+    let bin = 31u32.saturating_sub(offset_cm.leading_zeros()) as usize;
+    bin.min(SC_NUM_DISTANCE_BUCKETS - 1)
+}
+
+/// UE 5.9.0 `SurfaceCacheResolution` scale derived from configured physical atlas size relative to
+/// the 4096 default (`LumenScene.cpp:355-366`, `LumenSceneRendering.cpp:362, 408, 443`).
+#[inline]
+pub fn surface_cache_resolution_scale(atlas_size: u32) -> f32 {
+    (atlas_size as f32 / SC_DEFAULT_ATLAS_SIZE as f32).clamp(0.25, 1.0)
+}
+
+/// Exact UE 5.9.0 per-card visibility & locked ResLevel evaluation
+/// (`LumenSceneRendering.cpp:233, 362, 408, 443, 959, 990-1005, 1066`).
+/// Returns `(is_visible, res_level)`.
+#[inline]
+pub fn evaluate_card_visibility_and_res_level(
+    max_extent_m: f32,
+    viewer_dist_m: f32,
+    atlas_size: u32,
+    is_emissive_light_source: bool,
+) -> (bool, u32) {
+    let res_scale = surface_cache_resolution_scale(atlas_size);
+    let max_card_res = ((SC_CARD_MAX_RES_TEXELS as f32 * res_scale).round().max(1.0) as u32)
+        .min(atlas_size)
+        .max(SC_MIN_CARD_RESOLUTION);
+    let texel_density_scale = SC_TEXEL_DENSITY_SCALE * res_scale;
+    let projected = (texel_density_scale * max_extent_m / viewer_dist_m.max(SC_MIN_VIEWER_DIST_M))
+        .min(SC_MAX_TEXEL_DENSITY_PER_M * max_extent_m);
+    let trunc_res = (projected.max(0.0).trunc() as u32).min(max_card_res);
+    let max_snapped_res = if trunc_res == 0 {
+        0
+    } else {
+        trunc_res.next_power_of_two()
+    };
+    let min_res = if is_emissive_light_source {
+        1
+    } else {
+        ((SC_CARD_MIN_RESOLUTION as f32 * res_scale).round() as u32).clamp(1, 1024)
+    };
+    let is_visible = viewer_dist_m < SC_CARD_MAX_DIST_M && max_snapped_res >= min_res;
+    let res_level = (31 - max_snapped_res.max(SC_MIN_CARD_RESOLUTION).leading_zeros())
+        .clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL);
+    (is_visible, res_level)
+}
+
+/// Detects whether a standard PBR material carries non-zero emissive (`param_bytes[32..44]`,
+/// matching `scene_accel.rs:878`) for UE 5.9.0 `bEmissiveLightSource` culling exception.
+#[inline]
+fn material_is_emissive_light_source(param_bytes: &[u8]) -> bool {
+    if param_bytes.len() < 44 {
+        return false;
+    }
+    let read_f32 = |off: usize| -> f32 {
+        let b: [u8; 4] = [
+            param_bytes[off],
+            param_bytes[off + 1],
+            param_bytes[off + 2],
+            param_bytes[off + 3],
+        ];
+        let v = f32::from_le_bytes(b);
+        if v.is_finite() {
+            v
+        } else {
+            0.0
+        }
+    };
+    read_f32(32) > 1e-4 || read_f32(36) > 1e-4 || read_f32(40) > 1e-4
+}
+
 /// Exact UE target ResLevel from distance & texel density (`LumenSceneRendering.cpp:746-816`).
 pub fn compute_target_res_level(max_extent_m: f32, viewer_dist_m: f32, atlas_size: u32) -> u32 {
     let max_card_res = SC_CARD_MAX_RES_TEXELS
@@ -2153,12 +3312,19 @@ pub fn parse_prepare_surface_cache_request(
             let custom_count = (flags & 0xFFFF) as usize;
             let max_captures = (flags >> 16) & 0xFFFF;
             let mut custom_shader_by_queue = HashMap::with_capacity(custom_count);
+            let mut custom_wpo_shader_by_material = HashMap::new();
             for i in 0..custom_count {
                 let base = cursor + 8 + i * 2;
                 if base + 1 < cursor + word_len {
-                    let q = (phys_cmds[base] & 0xFFFF) as u16;
+                    let raw_key = phys_cmds[base];
                     let sid = phys_cmds[base + 1];
-                    custom_shader_by_queue.insert(q, sid);
+                    if (raw_key & SC_CUSTOM_ENTRY_WPO_FLAG) != 0 {
+                        custom_wpo_shader_by_material
+                            .insert(raw_key & !SC_CUSTOM_ENTRY_WPO_FLAG, sid);
+                    } else {
+                        let q = (raw_key & 0xFFFF) as u16;
+                        custom_shader_by_queue.insert(q, sid);
+                    }
                 }
             }
             return Some(SurfaceCachePrepareRequest {
@@ -2172,6 +3338,7 @@ pub fn parse_prepare_surface_cache_request(
                 },
                 max_captures_per_frame: max_captures,
                 custom_shader_by_queue,
+                custom_wpo_shader_by_material,
             });
         }
         cursor += word_len;
@@ -2180,85 +3347,5 @@ pub fn parse_prepare_surface_cache_request(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn allocator_full_pages_and_sub_bins_recycle_without_leaks() {
-        let mut alloc = SurfaceCacheAllocator::new(256, 256); // 4 full 128x128 pages
-        assert_eq!(alloc.free_full_pages(), 4);
-        assert_eq!(alloc.total_texels(), 256 * 256);
-
-        // Allocate 1 full page + 4 sub-pages (64x64 fits 4 per 128x128 page) + 16 tiny (32x32)
-        let full = alloc.alloc(128, 128).expect("full page");
-        assert_eq!(alloc.free_full_pages(), 3);
-        let mut subs64 = Vec::new();
-        for _ in 0..4 {
-            subs64.push(alloc.alloc(64, 64).expect("64x64 sub-page"));
-        }
-        assert_eq!(alloc.free_full_pages(), 2);
-        let mut subs32 = Vec::new();
-        for _ in 0..16 {
-            subs32.push(alloc.alloc(32, 32).expect("32x32 sub-page"));
-        }
-        assert_eq!(alloc.free_full_pages(), 1);
-        assert_eq!(alloc.occupied_texels(), 3 * 128 * 128);
-
-        // Free all sub-pages and confirm backing full pages return cleanly.
-        for r in subs64 {
-            alloc.free(r);
-        }
-        assert_eq!(alloc.free_full_pages(), 2);
-        for r in subs32 {
-            alloc.free(r);
-        }
-        assert_eq!(alloc.free_full_pages(), 3);
-        alloc.free(full);
-        assert_eq!(alloc.free_full_pages(), 4);
-        assert_eq!(alloc.occupied_texels(), 0);
-    }
-
-    #[test]
-    fn card_axis_frames_are_right_handed_and_match_shuffle_axes() {
-        let v = [1.5f32, -2.25, 3.75];
-        for f in &CARD_AXIS_FRAMES {
-            // Verify right-handed X x Y == Z.
-            let c = cross3(f.axis_x, f.axis_y);
-            assert!((c[0] - f.axis_z[0]).abs() < 1e-6);
-            assert!((c[1] - f.axis_z[1]).abs() < 1e-6);
-            assert!((c[2] - f.axis_z[2]).abs() < 1e-6);
-            // Verify shuffle_card_axes matches dot products with AxisX/Y/Z.
-            let s = shuffle_card_axes(v, f.packed_axes);
-            assert!((s[0] - dot3(v, f.axis_x)).abs() < 1e-6);
-            assert!((s[1] - dot3(v, f.axis_y)).abs() < 1e-6);
-            assert!((s[2] - dot3(v, f.axis_z)).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn interior_card_uv_rect_expands_only_interior_edges_by_half_texel() {
-        // 1x1 card: zero border expansion
-        assert_eq!(compute_card_uv_rect(0, 0, 1, 1), [0.0, 0.0, 1.0, 1.0]);
-        // 2x2 card: page (0,0) expands right & bottom only
-        let r00 = compute_card_uv_rect(0, 0, 2, 2);
-        let b = 0.5 * (0.5 / 128.0);
-        assert_eq!(r00[0], 0.0);
-        assert_eq!(r00[1], 0.0);
-        assert!((r00[2] - (0.5 + b)).abs() < 1e-7);
-        assert!((r00[3] - (0.5 + b)).abs() < 1e-7);
-        // Page (1,1) expands left & top only
-        let r11 = compute_card_uv_rect(1, 1, 2, 2);
-        assert!((r11[0] - (0.5 - b)).abs() < 1e-7);
-        assert!((r11[1] - (0.5 - b)).abs() < 1e-7);
-        assert_eq!(r11[2], 1.0);
-        assert_eq!(r11[3], 1.0);
-    }
-
-    #[test]
-    fn mip_desc_matches_ue_sub_allocation_threshold() {
-        // ResLevel 6 (64x64) with bias (0, 1) => 64x32 single sub-allocated page
-        assert_eq!(compute_mip_desc(6, 0, 1), (6, 5, 1, 1, 64, 32));
-        // ResLevel 8 (256x256) with bias (0, 2) => clamped to >=7 on Y => 2x1 full 128x128 pages
-        assert_eq!(compute_mip_desc(8, 0, 2), (8, 7, 2, 1, 128, 128));
-    }
-}
+#[path = "surface_cache_tests.rs"]
+mod tests;

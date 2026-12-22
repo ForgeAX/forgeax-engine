@@ -63,13 +63,19 @@ fn format_string_array(items: &[String]) -> String {
 }
 
 fn serialize_fxem_names(names: &FxemNames) -> Vec<u8> {
+    let patch_tail = if names.patch_count > 0 {
+        format!(",\"patchCount\":{}", names.patch_count)
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"tags\":{},\"labels\":{},\"roles\":{},\"materials\":{},\"tagWords\":{}}}",
+        "{{\"tags\":{},\"labels\":{},\"roles\":{},\"materials\":{},\"tagWords\":{}{}}}",
         format_string_array(&names.tags),
         format_string_array(&names.labels),
         format_string_array(&names.roles),
         format_string_array(&names.materials),
         names.tag_words,
+        patch_tail,
     )
     .into_bytes()
 }

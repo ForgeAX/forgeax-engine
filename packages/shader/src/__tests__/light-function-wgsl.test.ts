@@ -66,7 +66,7 @@ fn evaluate_light_function(input : LightFunctionInput) -> vec3<f32> {
   let wave = 0.5 + 0.5 * sin(input.uv.x * 6.2831853 + input.frameTime);
   let pole = abs(input.lightVector.y);
   let detail = input.texelSize.x + input.texelSize.y;
-  return vec3<f32>(wave, pole, clamp(detail, 0.0, 1.0));
+  return vec3<f32>(wave, pole, saturate(detail));
 }
 `;
 

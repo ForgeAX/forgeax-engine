@@ -32,8 +32,8 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
+    "src/shaders/**/*.wgsl",
     "README.md",
     "LICENSE"
   ],

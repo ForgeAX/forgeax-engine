@@ -7,16 +7,36 @@
   "sideEffects": false,
   "description": "Scene identity, hierarchy, and world transform propagation.",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs" },
-    "./hierarchy": { "types": "./dist/hierarchy.d.ts", "import": "./dist/hierarchy.mjs" },
-    "./path": { "types": "./dist/path/index.d.ts", "import": "./dist/path/index.mjs" },
-    "./internal": { "types": "./dist/internal.d.ts", "import": "./dist/internal.mjs" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./hierarchy": {
+      "types": "./dist/hierarchy.d.ts",
+      "import": "./dist/hierarchy.mjs"
+    },
+    "./path": {
+      "types": "./dist/path/index.d.ts",
+      "import": "./dist/path/index.mjs"
+    },
+    "./internal": {
+      "types": "./dist/internal.d.ts",
+      "import": "./dist/internal.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
-  "files": ["dist", "src", "!src/**/__tests__/**",  "README.md", "LICENSE"],
-  "scripts": { "build": "tsup", "test": "vitest run" },
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run"
+  },
   "dependencies": {
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
@@ -26,11 +46,29 @@
   "devDependencies": {
     "@forgeax/engine-assets-runtime": "workspace:*"
   },
-  "forgeax": { "metrics": {
-    "bundle-size": { "enabled": true, "path": "dist/index.mjs", "compression": "gzip" },
-    "fps": { "enabled": false, "reason": "headless scene package" },
-    "bench": { "enabled": false, "reason": "scene propagation covered by unit tests" },
-    "gate": { "enabled": false, "reason": "no package binary gate" },
-    "spike-report": { "enabled": false, "reason": "not a spike package" }
-  }}
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": true,
+        "path": "dist/index.mjs",
+        "compression": "gzip"
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "headless scene package"
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "scene propagation covered by unit tests"
+      },
+      "gate": {
+        "enabled": false,
+        "reason": "no package binary gate"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "not a spike package"
+      }
+    }
+  }
 }

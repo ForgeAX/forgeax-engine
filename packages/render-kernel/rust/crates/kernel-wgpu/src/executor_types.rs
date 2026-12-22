@@ -69,6 +69,14 @@ pub(super) const BINDING_KIND_MESH_VB: u32 = 36;
 pub(super) const BINDING_KIND_MESH_IB: u32 = 37;
 pub(super) const BINDING_KIND_MATERIAL_SLOT: u32 = 38;
 pub(super) const BINDING_KIND_SCENE_OBJECTS: u32 = 39;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_FEEDBACK_RAW: u32 = 40;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED: u32 = 41;
+/// UE 5.9.0 `ERayTracingSceneLayer::FarField` dedicated TLAS binding.
+pub(super) const BINDING_KIND_SCENE_FAR_FIELD_TLAS: u32 = 42;
+/// UE 5.9.0 `ERayTracingSceneLayer::FarField` `SceneRtInstance` storage buffer binding.
+pub(super) const BINDING_KIND_SCENE_FAR_FIELD_RT_INSTANCES: u32 = 43;
 pub(super) const BINDING_TEX_SUBRESOURCE_FLAG: u32 = 1 << 30;
 pub(super) const COPY_TEX_TO_BUFFER_FLAG: u32 = 0x8000_0000;
 pub(super) const LOAD_OP_LOAD: u32 = 1;
@@ -276,7 +284,7 @@ pub(crate) struct NativeTex {
     pub(crate) avg_linear_rgb: [f32; 3],
 }
 
-pub(super) struct NativeShader {
+pub(crate) struct NativeShader {
     /// Lazily retained `wgpu::ShaderModule`. Dropped once idle after compiling at least one
     /// PSO or on `trim_pool_textures()` so `wgpu_core` releases parsed `naga::Module` +
     /// validator IR (~1-2 MiB per shader), and transparently recompiled from `desc.code` if a
@@ -304,7 +312,7 @@ pub(super) struct NativeShader {
         ),
         PsoEntry,
     >,
-    pub(super) compute_pipeline: Option<wgpu::ComputePipeline>,
+    pub(crate) compute_pipeline: Option<wgpu::ComputePipeline>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -345,14 +353,15 @@ impl PsoLayoutKind {
 
 pub(crate) struct NativeMaterial {
     pub(super) shader_program_id: u32,
-    pub(super) uniform_buffer: wgpu::Buffer,
+    pub(crate) uniform_buffer: wgpu::Buffer,
     pub(super) uniform_size: u64,
+    pub(crate) param_generation: u64,
     pub(crate) base_color_texture_id: Option<u32>,
     pub(crate) normal_texture_id: Option<u32>,
     pub(crate) metallic_roughness_texture_id: Option<u32>,
     pub(crate) emissive_texture_id: Option<u32>,
     pub(crate) occlusion_texture_id: Option<u32>,
-    pub(super) sampler_id: Option<u32>,
+    pub(crate) sampler_id: Option<u32>,
     pub(super) dynamic_texture_ids: Vec<u32>,
     pub(crate) custom_bindings: Vec<NativeCustomMaterialBinding>,
     pub(super) bind_group: Option<wgpu::BindGroup>,
@@ -775,6 +784,173 @@ pub(super) fn stream_has_persistent_side_effects(phys_cmds: &[u32]) -> bool {
     false
 }
 
+#[inline]
+pub(super) fn is_scene_accel_binding_kind(kind: u32) -> bool {
+    kind == BINDING_KIND_SCENE_TLAS
+        || kind == BINDING_KIND_SCENE_RT_INSTANCES
+        || kind == BINDING_KIND_SCENE_RT_TRIANGLES
+        || kind == BINDING_KIND_SCENE_RT_TEX_TABLE
+        || kind == BINDING_KIND_SCENE_FAR_FIELD_TLAS
+        || kind == BINDING_KIND_SCENE_FAR_FIELD_RT_INSTANCES
+}
+
+pub(super) fn binding_set_uses_scene_accel(entries: &[FrameBindingEntry]) -> bool {
+    entries.iter().any(|e| is_scene_accel_binding_kind(e.kind))
+}
+
+pub(super) fn pass_uses_scene_accel(
+    phys_cmds: &[u32],
+    pass_body_start: usize,
+    end_opcode: u16,
+    binding_sets: &HashMap<u32, Vec<FrameBindingEntry>>,
+) -> bool {
+    use forgeax_render_kernel_core::planner::{
+        PHYS_DISPATCH, PHYS_DISPATCH_INDIRECT, PHYS_DRAW_FULLSCREEN, PHYS_SET_BIND_GROUP,
+    };
+    let mut c = pass_body_start;
+    while c < phys_cmds.len() {
+        let hdr = phys_cmds[c];
+        let op = (hdr & 0xFFFF) as u16;
+        let len = (hdr >> 16) as usize;
+        if len == 0 || c + len > phys_cmds.len() {
+            return false;
+        }
+        if op == end_opcode {
+            return false;
+        }
+        let set_id = match op {
+            PHYS_DISPATCH | PHYS_DISPATCH_INDIRECT if len >= 3 => Some(phys_cmds[c + 2]),
+            PHYS_DRAW_FULLSCREEN if len >= 3 => Some(phys_cmds[c + 2]),
+            PHYS_SET_BIND_GROUP if len >= 3 => Some(phys_cmds[c + 2]),
+            _ => None,
+        };
+        if let Some(sid) = set_id {
+            if binding_sets
+                .get(&sid)
+                .is_some_and(|entries| binding_set_uses_scene_accel(entries))
+            {
+                return true;
+            }
+        }
+        c += len;
+    }
+    false
+}
+
+/// Scans `phys_cmds` prior to the first RT-binding pass and returns every `external_vb` buffer ID
+/// referenced by a `PHYS_DISPATCH` / `PHYS_DISPATCH_INDIRECT` binding set (`BINDING_KIND_BUFFER`),
+/// so same-frame Morph / Cloth compute writes trigger BLAS refit & triangle updates immediately.
+pub(super) fn scan_pre_rt_written_external_vbs(
+    phys_cmds: &[u32],
+    external_vb: &HashMap<u32, u32>,
+) -> Vec<u32> {
+    use forgeax_render_kernel_core::planner::{
+        PHYS_DISPATCH, PHYS_DISPATCH_INDIRECT, PHYS_END_COMPUTE_PASS, PHYS_END_RENDER_PASS,
+    };
+    if external_vb.is_empty() {
+        return Vec::new();
+    }
+    let watched: std::collections::HashSet<u32> = external_vb.values().copied().collect();
+    let mut set_watched_bufs: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut rt_sets: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut written: Vec<u32> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < phys_cmds.len() {
+        let hdr = phys_cmds[cursor];
+        let op = (hdr & 0xFFFF) as u16;
+        let len = (hdr >> 16) as usize;
+        if len == 0 || cursor + len > phys_cmds.len() {
+            break;
+        }
+        match op {
+            PHYS_DEF_BINDING_SET if len >= 3 => {
+                let set_id = phys_cmds[cursor + 1];
+                let count = phys_cmds[cursor + 2] as usize;
+                let end = (cursor + 3 + count.saturating_mul(3)).min(cursor + len);
+                let mut off = cursor + 3;
+                let mut is_rt = false;
+                let mut bufs = Vec::new();
+                while off + 2 < end {
+                    let kind = (phys_cmds[off] >> 16) & 0xFFFF;
+                    let handle = phys_cmds[off + 1];
+                    if is_scene_accel_binding_kind(kind) {
+                        is_rt = true;
+                    } else if kind == BINDING_KIND_BUFFER && watched.contains(&handle) {
+                        bufs.push(handle);
+                    }
+                    off += 3;
+                }
+                if is_rt {
+                    rt_sets.insert(set_id);
+                } else {
+                    rt_sets.remove(&set_id);
+                }
+                if !bufs.is_empty() {
+                    set_watched_bufs.insert(set_id, bufs);
+                } else {
+                    set_watched_bufs.remove(&set_id);
+                }
+            }
+            PHYS_BEGIN_COMPUTE_PASS => {
+                let mut c = cursor + len;
+                let mut hit_rt = false;
+                while c < phys_cmds.len() {
+                    let ch = phys_cmds[c];
+                    let cop = (ch & 0xFFFF) as u16;
+                    let clen = (ch >> 16) as usize;
+                    if clen == 0 || c + clen > phys_cmds.len() {
+                        break;
+                    }
+                    if cop == PHYS_END_COMPUTE_PASS {
+                        c += clen;
+                        break;
+                    }
+                    if (cop == PHYS_DISPATCH || cop == PHYS_DISPATCH_INDIRECT) && clen >= 3 {
+                        let sid = phys_cmds[c + 2];
+                        if rt_sets.contains(&sid) {
+                            hit_rt = true;
+                            break;
+                        }
+                        if let Some(bufs) = set_watched_bufs.get(&sid) {
+                            for &bid in bufs {
+                                if !written.contains(&bid) {
+                                    written.push(bid);
+                                }
+                            }
+                        }
+                    }
+                    c += clen;
+                }
+                if hit_rt {
+                    break;
+                }
+                cursor = c;
+                continue;
+            }
+            PHYS_BEGIN_RENDER_PASS => {
+                let mut c = cursor + len;
+                while c < phys_cmds.len() {
+                    let ch = phys_cmds[c];
+                    let cop = (ch & 0xFFFF) as u16;
+                    let clen = (ch >> 16) as usize;
+                    if clen == 0 || c + clen > phys_cmds.len() {
+                        break;
+                    }
+                    c += clen;
+                    if cop == PHYS_END_RENDER_PASS {
+                        break;
+                    }
+                }
+                cursor = c;
+                continue;
+            }
+            _ => {}
+        }
+        cursor += len;
+    }
+    written
+}
+
 pub(super) fn stream_requests_scene_accel(phys_cmds: &[u32]) -> bool {
     let mut cursor = 0usize;
     while cursor < phys_cmds.len() {
@@ -790,11 +966,7 @@ pub(super) fn stream_requests_scene_accel(phys_cmds: &[u32]) -> bool {
             let mut off = cursor + 3;
             while off + 2 < entries_end {
                 let kind = (phys_cmds[off] >> 16) & 0xFFFF;
-                if kind == BINDING_KIND_SCENE_TLAS
-                    || kind == BINDING_KIND_SCENE_RT_INSTANCES
-                    || kind == BINDING_KIND_SCENE_RT_TRIANGLES
-                    || kind == BINDING_KIND_SCENE_RT_TEX_TABLE
-                {
+                if is_scene_accel_binding_kind(kind) {
                     return true;
                 }
                 off += 3;

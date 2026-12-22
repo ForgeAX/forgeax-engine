@@ -2,7 +2,7 @@ import { AssetGuid, definePack, definePackageId } from '@forgeax/engine-pack/sou
 import { Materials } from '@forgeax/engine-render';
 import { type Asset, ok, type TextureAsset } from '@forgeax/engine-types';
 import { generatePackMeshLods } from '@forgeax/engine-import/mesh-lod-generator';
-import { assetsJobSources } from '@forgeax/engine-modeling';
+import { assetsJobSources } from '@forgeax/engine-modeling/tools';
 import { S6_LODS, S6_NORMALS, type S6Group } from './s6-exterior.ts';
 import { s6JobOf, S6_OUTPUTS } from './s6-job.ts';
 import { buildS6Mechanics, type S6Mechanics, s6MechanicsMaterials } from './s6-mechanics.ts';

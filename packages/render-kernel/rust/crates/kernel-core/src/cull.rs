@@ -30,6 +30,7 @@ pub struct VisibleLightSummary {
 
 #[derive(Debug, Clone)]
 pub struct CullRecord {
+    pub planes: [[f32; 4]; 6],
     pub cull_id: u32,
     pub camera_pos: [f32; 3],
     pub candidate_count: u32,
@@ -221,6 +222,7 @@ pub fn execute_cull(
 
     let visible_rows_len = arena.u32_words.len() - rows_start;
     CullRecord {
+        planes,
         cull_id,
         camera_pos: params.camera_pos,
         candidate_count,

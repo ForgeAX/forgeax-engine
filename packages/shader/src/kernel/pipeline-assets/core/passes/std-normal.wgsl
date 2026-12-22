@@ -35,7 +35,7 @@ __FX_TPL_13__
   let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
   var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  var alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
+  var alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a);
   var alpha_cutoff = u_mat.pbr_params.z;
   let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
   let flat_cross = cross(dpos_dy, dpos_dx);
@@ -54,9 +54,9 @@ __FX_TPL_13__
   let alpha_hash_t = alphaHashThreshold(in.local_pos, _ah_deriv);
   let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
   var roughness = clamp(specularAntiAliasedRoughness(u_mat.pbr_params.x * mr_tex.g, normal_spread), 0.045, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  var specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
+  var metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
+  var specular_intensity = u_mat.physical2.z;
+  var ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
   var emissive = u_mat.emissive_occ.rgb;__FX_TPL_15__
 __FX_TPL_16__
   let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
@@ -95,12 +95,12 @@ __FX_TPL_16__
   }
   var out: GBufferOut;
   out.normal_out = vec4<f32>(n_encoded, 1.0 + _unused_emissive_ref);
-  out.diffuse_out = vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+  out.diffuse_out = vec4<f32>(saturate(base), alpha);
   let q_roughness = round(roughness * 255.0) / 255.0;
-  let gb_ior = max(u_mat.physical0.w, 1.0);
+  let gb_ior = u_mat.physical0.w;
   let gb_ior_r = (gb_ior - 1.0) / (gb_ior + 1.0);
   let gb_f0_s = min(gb_ior_r * gb_ior_r, 1.0) * clamp(specular_intensity, 0.0, 2.0);
-  out.metal_rough_out = vec4<f32>(metallic, q_roughness, ao, clamp(gb_f0_s / 0.16, 0.0, 1.0));
-  out.roughness_out = vec4<f32>(q_roughness, q_roughness, q_roughness, clamp(specular_intensity, 0.0, 1.0));__FX_TPL_18__
+  out.metal_rough_out = vec4<f32>(metallic, q_roughness, ao, saturate(gb_f0_s / 0.16));
+  out.roughness_out = vec4<f32>(q_roughness, q_roughness, q_roughness, saturate(specular_intensity));__FX_TPL_18__
   return out;
 }

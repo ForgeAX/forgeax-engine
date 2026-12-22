@@ -108,7 +108,7 @@ pub fn run_core_frame_on_wgpu(
         .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))?;
     executor.set_occlusion_plan(core.occlusion_slots, &core.occlusion_draws);
     executor.sync_scene_gpu_buffers(&mut core.scene, &core.draw_instance_rows);
-    executor.prepare_scene_acceleration(&core.scene, &core.resolved_phys_cmds);
+    executor.prepare_scene_acceleration(&core.scene, &core.resolved_phys_cmds, 0xFFFF_FFFF)?;
     executor.execute_physical_stream(&core.resolved_phys_cmds, uniform_bytes)
 }
 
@@ -311,112 +311,140 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let delta = build_single_object_delta(mesh, mat);
         assert_eq!(rt.commit_scene_delta(delta).unwrap(), 1);
 
-        rt.begin_frame(1, 32, 32).unwrap();
-        let cull = rt
-            .cull(NativeCullRequest {
-                view_proj: [
-                    1.0, 0.0, 0.0, 0.0,
-                    0.0, 1.0, 0.0, 0.0,
-                    0.0, 0.0, 1.0, 0.0,
-                    0.0, 0.0, 0.0, 1.0,
-                ],
-                camera_pos: [0.0, 0.0, 0.0],
-                layer_mask: 0xFFFF_FFFF,
-                flags: 0,
-                lod_bias: 0.0,
-            })
-            .unwrap();
-        assert_eq!(cull.visible_opaque_count, 1);
+        let draw_frame = |frame_id| {
+            rt.begin_frame(frame_id, 32, 32).unwrap();
+            let cull = rt
+                .cull(NativeCullRequest {
+                    view_proj: [
+                        1.0, 0.0, 0.0, 0.0,
+                        0.0, 1.0, 0.0, 0.0,
+                        0.0, 0.0, 1.0, 0.0,
+                        0.0, 0.0, 0.0, 1.0,
+                    ],
+                    camera_pos: [0.0, 0.0, 0.0],
+                    layer_mask: 0xFFFF_FFFF,
+                    flags: 0,
+                    lod_bias: 0.0,
+                })
+                .unwrap();
+            assert_eq!(cull.visible_opaque_count, 1);
 
-        let scene_color = TEMP_TEXTURE_TAG_BIT | 1;
-        let final_color = TEMP_TEXTURE_TAG_BIT | 2;
-        let tex_usage = (wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC)
-            .bits();
+            let scene_color = TEMP_TEXTURE_TAG_BIT | 1;
+            let final_color = TEMP_TEXTURE_TAG_BIT | 2;
+            let tex_usage = (wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC)
+                .bits();
 
-        let cmds = vec![
-            // Temp textures
-            cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
-            scene_color,
-            1 | (1 << 8),
-            32,
-            32,
-            1 | (1 << 16),
-            tex_usage,
-            cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
-            final_color,
-            1 | (1 << 8),
-            32,
-            32,
-            1 | (1 << 16),
-            tex_usage,
-            // Pass 1: draw triangle into scene_color
-            cmd_header(CMD_BEGIN_RENDER_PASS, 11),
-            1,
-            1,
-            scene_color,
-            0,
-            0,
-            0,
-            0.0f32.to_bits(),
-            0.0f32.to_bits(),
-            0.0f32.to_bits(),
-            1.0f32.to_bits(),
-            cmd_header(CMD_DRAW_RENDERERS, 11),
-            cull.cull_id,
-            1 | (1 << 8) | (1 << 16), // PASS_TAG_FORWARD_OPAQUE, SORT_MATERIAL_PSO, INSTANCING
-            0 | (2500 << 16),
-            0xFFFF_FFFF,
-            0,
-            0,
-            0,
-            0,
-            0,
-            1,
-            cmd_header(CMD_END_RENDER_PASS, 1),
-            // Binding set 1: binding 0 = scene_color (texture=0), binding 1 = sampler (sampler=4)
-            cmd_header(CMD_DEF_BINDING_SET, 9),
-            1,
-            2,
-            0 | (0 << 16),
-            scene_color,
-            0,
-            1 | (4 << 16),
-            sampler,
-            0,
-            // Pass 2: fullscreen swizzle into final_color
-            cmd_header(CMD_BEGIN_RENDER_PASS, 11),
-            2,
-            1,
-            final_color,
-            0,
-            0,
-            0,
-            0.0f32.to_bits(),
-            0.0f32.to_bits(),
-            0.0f32.to_bits(),
-            1.0f32.to_bits(),
-            cmd_header(CMD_DRAW_FULLSCREEN, 5),
-            post_shader,
-            1,
-            0,
-            0,
-            cmd_header(CMD_END_RENDER_PASS, 1),
-        ];
+            let cmds = vec![
+                // Temp textures
+                cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+                scene_color,
+                1 | (1 << 8),
+                32,
+                32,
+                1 | (1 << 16),
+                tex_usage,
+                cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+                final_color,
+                1 | (1 << 8),
+                32,
+                32,
+                1 | (1 << 16),
+                tex_usage,
+                // Pass 1: draw triangle into scene_color
+                cmd_header(CMD_BEGIN_RENDER_PASS, 11),
+                1,
+                1,
+                scene_color,
+                0,
+                0,
+                0,
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                cmd_header(CMD_DRAW_RENDERERS, 11),
+                cull.cull_id,
+                1 | (1 << 8) | (1 << 16), // PASS_TAG_FORWARD_OPAQUE, SORT_MATERIAL_PSO, INSTANCING
+                0 | (2500 << 16),
+                0xFFFF_FFFF,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                cmd_header(CMD_END_RENDER_PASS, 1),
+                // Binding set 1: binding 0 = scene_color (texture=0), binding 1 = sampler (sampler=4)
+                cmd_header(CMD_DEF_BINDING_SET, 9),
+                1,
+                2,
+                0 | (0 << 16),
+                scene_color,
+                0,
+                1 | (4 << 16),
+                sampler,
+                0,
+                // Pass 2: fullscreen swizzle into final_color
+                cmd_header(CMD_BEGIN_RENDER_PASS, 11),
+                2,
+                1,
+                final_color,
+                0,
+                0,
+                0,
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                cmd_header(CMD_DRAW_FULLSCREEN, 5),
+                post_shader,
+                1,
+                0,
+                0,
+                cmd_header(CMD_END_RENDER_PASS, 1),
+            ];
 
-        let receipt = rt.submit_frame_sync(cmds, vec![]).unwrap();
-        assert_eq!(receipt.executed_passes, 2);
-        assert_eq!(receipt.submitted_draw_count, 2);
+            let receipt = rt.submit_frame_sync(cmds, vec![]).unwrap();
+            assert_eq!(receipt.executed_passes, 2);
+            assert_eq!(receipt.submitted_draw_count, 2);
 
-        let (w, h, pixels) = rt.readback_pool_texture(2).unwrap();
-        assert_eq!((w, h), (32, 32));
+            let (w, h, pixels) = rt.readback_pool_texture(2).unwrap();
+            assert_eq!((w, h), (32, 32));
+            pixels
+        };
+        let pixels = draw_frame(1);
         let off = (16 * 32 + 16) * 4;
         // Swizzled (0.8, 0.2, 0.4, 1.0) => ~(204, 51, 102, 255) — identical to Dawn GPU test!
         assert!((pixels[off] as i32 - 204).abs() <= 2, "R={}", pixels[off]);
         assert!((pixels[off + 1] as i32 - 51).abs() <= 2, "G={}", pixels[off + 1]);
         assert!((pixels[off + 2] as i32 - 102).abs() <= 2, "B={}", pixels[off + 2]);
         assert_eq!(pixels[off + 3], 255);
+
+        // Keep the mesh and draw list fixed. Only the slot-0 override changes.
+        let displaced: Vec<u8> = verts
+            .chunks_exact(3)
+            .flat_map(|p| [p[0] + 4.0, p[1], p[2]])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let output = rt
+            .create_buffer(
+                NativeBufferDesc {
+                    size: displaced.len() as u32,
+                    usage: (wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST).bits(),
+                    label: Some("deformed-vertices".to_owned()),
+                },
+                Some(displaced),
+            )
+            .unwrap();
+        rt.set_mesh_external_vertex_buffer(mesh, Some(output)).unwrap();
+        let moved = draw_frame(2);
+        assert_eq!(&moved[off..off + 4], &[0, 0, 0, 255]);
+        rt.set_mesh_external_vertex_buffer(mesh, None).unwrap();
+        rt.destroy_buffer(output).unwrap();
+        let restored = draw_frame(3);
+        assert_eq!(restored, pixels);
     }
 
     #[test]
@@ -557,7 +585,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let ldir = normalize(-light.direction_intensity.xyz);
   let ndotl = max(dot(normalize(in.world_n), ldir), 0.0);
   let lit = u_mat.albedo.rgb * (u_view.ambient.rgb + light.color_outer_cos.rgb * light.direction_intensity.w * ndotl);
-  return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+  return vec4<f32>(saturate(lit), 1.0);
 }
 "#;
 
@@ -906,6 +934,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     #[test]
+    fn queued_display_reply_is_single_use_and_retains_worker_errors() {
+        let Ok(rt) = DedicatedNativeRenderThread::spawn_headless(2) else {
+            return;
+        };
+        assert!(rt.finish_frame(false).is_err());
+        rt.enqueue_frame(70, 16, 16, vec![], Vec::new(), Vec::new())
+            .unwrap();
+        assert!(rt
+            .enqueue_frame(71, 16, 16, vec![], Vec::new(), Vec::new())
+            .is_err());
+        let receipt = rt
+            .finish_frame(false)
+            .unwrap()
+            .unwrap_or_else(|| rt.finish_frame(true).unwrap().unwrap());
+        assert_eq!(receipt.frame_id, 70);
+        assert_eq!(receipt.executed_passes, 0);
+        assert!(rt.finish_frame(true).is_err());
+
+        rt.enqueue_frame(71, 16, 16, vec![], vec![0xffff_ffff], Vec::new())
+            .unwrap();
+        assert!(rt.finish_frame(true).is_err());
+        rt.enqueue_frame(72, 16, 16, vec![], Vec::new(), Vec::new())
+            .unwrap();
+        assert_eq!(rt.finish_frame(true).unwrap().unwrap().frame_id, 72);
+        rt.begin_frame(73, 16, 16).unwrap();
+        assert_eq!(
+            rt.submit_frame_sync(Vec::new(), Vec::new())
+                .unwrap()
+                .frame_id,
+            73
+        );
+    }
+
+    #[test]
     fn detach_surface_suspends_presentation_without_dropping_live_device() {
         let Ok(rt) = DedicatedNativeRenderThread::spawn_headless(2) else {
             return;
@@ -1074,22 +1136,24 @@ struct ProbeOut {
   roughness: f32,
   emissive_g: f32,
   metallic: f32,
+  mesh_cards: u32,
 };
 
 @group(0) @binding(0) var scene_tlas: acceleration_structure;
 @group(0) @binding(1) var<storage, read> scene_rt_instances: array<SceneRtInstance>;
 @group(0) @binding(2) var<storage, read> scene_rt_triangles: array<SceneRtTriangle>;
-@group(0) @binding(3) var<storage, read_write> probe: ProbeOut;
-@group(0) @binding(4) var t_rt_textures: binding_array<texture_2d<f32>, 1024>;
+@group(0) @binding(3) var<storage, read_write> probes: array<ProbeOut>;
+@group(0) @binding(4) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
 @group(0) @binding(5) var s_lin: sampler;
 
 @compute @workgroup_size(1)
-fn cs_main() {
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  var probe: ProbeOut;
   var rq: ray_query;
   rayQueryInitialize(
     &rq,
     scene_tlas,
-    RayDesc(0u, 0xFFu, 0.01, 100.0, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0))
+    RayDesc(0u, 0xFFu, 0.01, 100.0, vec3<f32>(10.0 * f32(gid.x), 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0))
   );
   rayQueryProceed(&rq);
   let inter = rayQueryGetCommittedIntersection(&rq);
@@ -1099,13 +1163,14 @@ fn cs_main() {
     let n = oct_unpack_snorm2x16(tri.w2.y);
     let base_slot = inst.tex_slots.x & 0xFFFFu;
     var albedo_r = inst.albedo_roughness.x;
-    if (base_slot < 1024u) {
+    if (base_slot < 4096u) {
       albedo_r *= textureSampleLevel(t_rt_textures[base_slot], s_lin, vec2<f32>(0.5, 0.5), 0.0).r;
     }
     probe.hit_flag = 1u;
     probe.object_id = inst.ids.y;
     probe.mesh_id = inst.ids.z;
     probe.scene_row = inst.ids.x;
+    probe.mesh_cards = inst.tex_slots.w;
     probe.hit_t = inter.t;
     probe.world_z = inst.world[3].z;
     probe.prev_world_z = inst.prev_world[3].z;
@@ -1128,6 +1193,7 @@ fn cs_main() {
     probe.emissive_g = 0.0;
     probe.metallic = 0.0;
   }
+  probes[gid.x] = probe;
 }
 "#;
 
@@ -1156,15 +1222,7 @@ fn cs_main() {
             out
         }
 
-        fn build_upsert_and_z_delta(
-            revision: u32,
-            base_revision: u32,
-            flags: u32,
-            object_id: u32,
-            mesh_id: u32,
-            mat_id: u32,
-            tz: f32,
-        ) -> Vec<u8> {
+        fn upsert_payload(object_id: u32, mesh_id: u32, mat_id: u32, mat: [f32; 16]) -> Vec<u8> {
             let mut payload = Vec::new();
             payload.extend_from_slice(&(OP_UPSERT_OBJECTS as u32).to_le_bytes());
             payload.extend_from_slice(&1u32.to_le_bytes());
@@ -1182,12 +1240,29 @@ fn cs_main() {
             payload.extend_from_slice(&(OP_SET_TRANSFORMS as u32).to_le_bytes());
             payload.extend_from_slice(&1u32.to_le_bytes());
             payload.extend_from_slice(&object_id.to_le_bytes());
-            let mat: [f32; 16] = [
-                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, tz, 1.0,
-            ];
             for f in mat {
                 payload.extend_from_slice(&f.to_le_bytes());
             }
+            payload
+        }
+
+        fn translated(tz: f32) -> [f32; 16] {
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0, 0.0, 0.0, tz, 1.0,
+            ]
+        }
+
+        fn build_upsert_and_z_delta(
+            revision: u32,
+            base_revision: u32,
+            flags: u32,
+            object_id: u32,
+            mesh_id: u32,
+            mat_id: u32,
+            tz: f32,
+        ) -> Vec<u8> {
+            let payload = upsert_payload(object_id, mesh_id, mat_id, translated(tz));
             pack_delta(revision, base_revision, flags, 2, &payload)
         }
 
@@ -1196,10 +1271,7 @@ fn cs_main() {
             payload.extend_from_slice(&(OP_SET_TRANSFORMS as u32).to_le_bytes());
             payload.extend_from_slice(&1u32.to_le_bytes());
             payload.extend_from_slice(&object_id.to_le_bytes());
-            let mat: [f32; 16] = [
-                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, tz, 1.0,
-            ];
-            for f in mat {
+            for f in translated(tz) {
                 payload.extend_from_slice(&f.to_le_bytes());
             }
             pack_delta(revision, base_revision, 0, 1, &payload)
@@ -1320,6 +1392,7 @@ fn cs_main() {
             return;
         }
 
+        eprintln!("Ray query device: {} ({})", idle_stats.adapter_name, idle_stats.backend_name);
         let rq_shader = rt
             .register_shader_program(NativeShaderProgramDesc {
                 code: WGSL_RAY_QUERY_PROBE.to_owned(),
@@ -1329,15 +1402,17 @@ fn cs_main() {
                 ..Default::default()
             })
             .unwrap();
+        const RAYS: u32 = 3740;
+        const PROBE_BYTES: usize = 52;
         // STORAGE | COPY_SRC | COPY_DST
         let out_buf = rt
             .create_buffer(
                 NativeBufferDesc {
-                    size: 48,
+                    size: RAYS * PROBE_BYTES as u32,
                     usage: 0x0080 | 0x0004 | 0x0008,
                     label: Some("rt-probe-out".to_owned()),
                 },
-                Some(vec![0u8; 48]),
+                None,
             )
             .unwrap();
 
@@ -1350,9 +1425,16 @@ fn cs_main() {
             })
             .unwrap();
 
-        let dispatch_probe = |frame_id: u64| -> (u32, u32, u32, u32, f32, f32, f32, f32, f32, f32, f32, f32) {
+        let dispatch = |frame_id: u64, rays: u32, cards: bool| {
             rt.begin_frame(frame_id, 16, 16).unwrap();
             let mut cmds = Vec::<u32>::new();
+            if cards {
+                // Request real group publication without a raster capture shader.
+                use forgeax_render_kernel_core::planner::CMD_PREPARE_SURFACE_CACHE;
+                cmds.extend([
+                    cmd_header(CMD_PREPARE_SURFACE_CACHE, 8), 1024, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+                ]);
+            }
             // Binding set 1: slot 0 = SCENE_TLAS (6), slot 1 = SCENE_RT_INSTANCES (7),
             // slot 2 = SCENE_RT_TRIANGLES (8), slot 3 = BUFFER (3),
             // slot 4 = SCENE_RT_TEX_TABLE (18), slot 5 = SAMPLER (4)
@@ -1385,13 +1467,17 @@ fn cs_main() {
             cmds.push(1); // set_id
             cmds.push(0);
             cmds.push(0);
-            cmds.push(1);
+            cmds.push(rays);
             cmds.push(1);
             cmds.push(1);
             cmds.push(cmd_header(CMD_END_COMPUTE_PASS, 1));
 
             rt.submit_frame_sync(cmds, Vec::new()).unwrap();
-            let raw = rt.readback_buffer(out_buf, 0, 48).unwrap();
+            rt.readback_buffer(out_buf, 0, u64::from(rays) * PROBE_BYTES as u64).unwrap()
+        };
+        let dispatch_rays = |frame_id, rays| dispatch(frame_id, rays, false);
+        let dispatch_probe = |frame_id: u64| -> (u32, u32, u32, u32, f32, f32, f32, f32, f32, f32, f32, f32) {
+            let raw = dispatch_rays(frame_id, 1);
             let u = |i: usize| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
             let f = |i: usize| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
             (
@@ -1469,6 +1555,166 @@ fn cs_main() {
         assert!((wz - 3.25).abs() < 1e-4);
         assert!((pwz - 3.25).abs() < 1e-4, "expected fresh respawn prev_world_z=3.25, got {pwz}");
         assert!((nz + 1.0).abs() < 1e-4, "expected updated face normal_z=-1.0 after vertex mutation, got {nz}");
+
+        // Exercise the bridge's expanded rows (<=32), a single GPU batch and two
+        // spatial partitions. Only one member per batch covers the ray. The updated
+        // triangle is at local z=0.5, so Z scale must affect the intersection.
+        use forgeax_render_kernel_core::scene::{INSTANCE_FLAG_WORLD_SPACE, OP_SET_INSTANCES};
+        // Rotate +90 degrees about Z and scale non-uniformly. At x=3
+        // only the rotated, widened triangle reaches the ray.
+        let member = |i: u32, hit: bool, z: f32| {
+            let x = if hit { 3.0 } else { 10.0 + i as f32 };
+            let z = if hit { z } else { z + 20.0 };
+            [
+                0.0, 1.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 4.0, 0.0, x, 0.0, z, 1.0,
+            ]
+        };
+        let encode_batch = |id: u32, count: u32, world_space: bool, matrix: &dyn Fn(u32) -> [f32; 16]| {
+            let mut bytes = Vec::new();
+            let flags = if world_space { INSTANCE_FLAG_WORLD_SPACE } else { 0 };
+            for word in [OP_SET_INSTANCES as u32 | ((flags as u32) << 16), 16 + count * 64, id, count, 0, 0] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            for i in 0..count {
+                for f in matrix(i) {
+                    bytes.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            bytes
+        };
+        let batch = |id: u32, count: u32, world_space: bool, z: f32, cover: bool| {
+            // Probe different ordinals so sharing history by row fails.
+            let target = if world_space { 0 } else { count - 1 };
+            encode_batch(id, count, world_space, &|i| member(i, cover && i == target, z))
+        };
+        for count in [31, 32] {
+            let mut payload = Vec::new();
+            for i in 0..count {
+                payload.extend(upsert_payload(200 + i, mesh, mat_id, member(i, i + 1 == count, 8.0)));
+            }
+            rt.commit_scene_delta(pack_delta(count, 0, DELTA_FLAG_BASELINE, 2 * count, &payload)).unwrap();
+            let result = dispatch_probe(count as u64);
+            assert_eq!(result.1, 200 + count - 1);
+            assert!((result.4 - 10.0).abs() < 1e-3);
+            assert_eq!(rt.stats().rt_tlas_instance_count, count);
+        }
+
+        let mut payload = upsert_payload(101, mesh, mat_id, translated(5.0));
+        payload.extend(batch(101, 33, false, 3.0, true));
+        rt.commit_scene_delta(pack_delta(33, 32, DELTA_FLAG_BASELINE, 3, &payload)).unwrap();
+        let result = dispatch_probe(33);
+        assert!((result.4 - 10.0).abs() < 1e-3, "expected last local member, got {result:?}");
+        assert_eq!((result.1, result.5, result.6), (101, 8.0, 8.0));
+        assert_eq!(rt.stats().rt_tlas_instance_count, 33);
+
+        let mut payload = upsert_payload(102, mesh, mat_id, translated(1.0));
+        payload.extend(batch(102, 64, true, 4.0, true));
+        rt.commit_scene_delta(pack_delta(34, 33, 0, 3, &payload)).unwrap();
+        let result = dispatch_probe(34);
+        assert_eq!((result.1, result.3, result.5, result.6), (102, 1, 4.0, 4.0));
+        assert!((result.4 - 6.0).abs() < 1e-3);
+        assert_eq!(rt.stats().rt_tlas_instance_count, 97);
+        assert_eq!(rt.stats().rt_blas_count, 1);
+        assert_eq!(rt.stats().rt_triangle_count, 1);
+
+        rt.commit_scene_delta(build_remove_delta(35, 34, 102)).unwrap();
+        let result = dispatch_probe(35);
+        assert_eq!((result.1, result.5, result.6), (101, 8.0, 8.0));
+        assert_eq!(rt.stats().rt_tlas_instance_count, 33);
+        let mut payload = upsert_payload(102, mesh, mat_id, translated(1.0));
+        payload.extend(batch(102, 64, true, 2.0, true));
+        rt.commit_scene_delta(pack_delta(36, 35, 0, 3, &payload)).unwrap();
+        let result = dispatch_probe(36);
+        assert_eq!((result.1, result.5, result.6), (102, 2.0, 2.0));
+        rt.commit_scene_delta(pack_delta(37, 36, 0, 1, &batch(102, 64, true, 3.0, true))).unwrap();
+        let result = dispatch_probe(37);
+        assert_eq!((result.1, result.5, result.6), (102, 3.0, 2.0));
+        rt.commit_scene_delta(pack_delta(38, 37, 0, 1, &batch(102, 64, true, 3.0, false))).unwrap();
+        assert_eq!(dispatch_probe(38).1, 101, "no phantom hit at the partition root");
+
+        // One disjoint ray per member, including both ends of every partition.
+        // Distinct heights check that the custom-data slot matches the hit transform.
+        const ROWS: u32 = 19;
+        let mut payload = Vec::new();
+        for row in 0..ROWS {
+            let start = row * RAYS / ROWS;
+            let count = (row + 1) * RAYS / ROWS - start;
+            let id = 300 + row;
+            payload.extend(upsert_payload(id, mesh, mat_id, translated(5.0)));
+            payload.extend(encode_batch(id, count, false, &|i| {
+                let mut m = member(i, true, (i % 61) as f32);
+                m[12] += 10.0 * (start + i) as f32;
+                m
+            }));
+        }
+        rt.commit_scene_delta(pack_delta(39, 38, DELTA_FLAG_BASELINE, ROWS * 3, &payload)).unwrap();
+        let hits = dispatch_rays(39, RAYS);
+        assert_eq!(hits.len(), RAYS as usize * PROBE_BYTES);
+        for (ray, hit) in hits.chunks_exact(PROBE_BYTES).enumerate() {
+            let ray = ray as u32;
+            let row = ((ray + 1) * ROWS - 1) / RAYS;
+            let z = 5.0 + ((ray - row * RAYS / ROWS) % 61) as f32;
+            let word = |i: usize| u32::from_le_bytes(hit[4 * i..4 * i + 4].try_into().unwrap());
+            assert_eq!((word(0), word(1), word(2), word(3)), (1, 300 + row, mesh, row), "ray {ray}");
+            assert!((f32::from_bits(word(4)) - (z + 2.0)).abs() < 1e-3, "ray {ray}");
+            assert_eq!((f32::from_bits(word(5)), f32::from_bits(word(6))), (z, z), "ray {ray}");
+        }
+        assert_eq!(rt.stats().rt_tlas_instance_count, RAYS);
+        assert_eq!(rt.stats().rt_blas_count, 1);
+        assert_eq!(rt.stats().rt_triangle_count, 1);
+
+        // Drop the first partition back to an ordinary row without changing its ID.
+        // Its former members must miss, and later partitions must survive slot compaction.
+        let first_count = RAYS / ROWS;
+        let tail = first_count as usize * PROBE_BYTES;
+        let clear = encode_batch(300, 0, false, &|_| unreachable!());
+        rt.commit_scene_delta(pack_delta(40, 39, 0, 1, &clear)).unwrap();
+        let single = dispatch_rays(40, RAYS);
+        assert_eq!(rt.stats().rt_tlas_instance_count, RAYS - first_count + 1);
+        assert!(single[tail..] == hits[tail..], "surviving partitions changed on shrink");
+        for miss in single[PROBE_BYTES..tail].chunks_exact(PROBE_BYTES) {
+            assert_eq!(&miss[..4], &0u32.to_le_bytes());
+        }
+        let root = |i: usize| u32::from_le_bytes(single[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!((root(0), root(1), root(2), root(3)), (1, 300, mesh, 0));
+        assert_eq!((f32::from_bits(root(5)), f32::from_bits(root(6))), (5.0, 5.0));
+
+        // Reuse the same member ordinals at new depths. No removed history can survive.
+        let replacement = encode_batch(300, first_count, true, &|i| {
+            let mut m = member(i, true, 8.0);
+            m[12] += 10.0 * i as f32;
+            m
+        });
+        rt.commit_scene_delta(pack_delta(41, 40, 0, 1, &replacement)).unwrap();
+        let restored = dispatch_rays(41, RAYS);
+        assert_eq!(rt.stats().rt_tlas_instance_count, RAYS);
+        assert!(restored[tail..] == hits[tail..], "surviving partitions changed on reuse");
+        for hit in restored[..tail].chunks_exact(PROBE_BYTES) {
+            let word = |i: usize| u32::from_le_bytes(hit[4 * i..4 * i + 4].try_into().unwrap());
+            assert_eq!((word(0), word(1), word(2), word(3)), (1, 300, mesh, 0));
+            assert_eq!((f32::from_bits(word(5)), f32::from_bits(word(6))), (8.0, 8.0));
+        }
+
+        // Two near members have distinct, distance-ordered groups. The third
+        // remains ray-visible beyond the cache radius and must never alias one.
+        let mut payload = upsert_payload(300, mesh, mat_id, translated(5.0));
+        payload.extend(encode_batch(300, 3, true, &|i| {
+            let mut m = member(i, true, 8.0);
+            m[12] += [10.0, 0.0, 250.0][i as usize];
+            m
+        }));
+        rt.commit_scene_delta(pack_delta(42, 41, DELTA_FLAG_BASELINE, 3, &payload)).unwrap();
+        for (frame, enabled) in [(42, true), (43, false), (44, true)] {
+            let results = dispatch(frame, 26, enabled);
+            for ray in [0usize, 1, 25] {
+                let hit = &results[ray * PROBE_BYTES..];
+                let word = |i: usize| u32::from_le_bytes(hit[4 * i..4 * i + 4].try_into().unwrap());
+                assert_eq!((word(0), word(1)), (1, 300));
+                let expected = if enabled && ray < 2 { ray as u32 } else { u32::MAX };
+                assert_eq!(word(12), expected, "frame {frame}, ray {ray}");
+            }
+        }
     }
 
     #[test]

@@ -21,6 +21,14 @@ import { facesVolume } from '../geom';
 import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { proceduralMaterials } from '../materials';
 import { model } from '../model';
+import {
+  arrayGeometry,
+  buildLowpoly,
+  buildPipeNetwork,
+  cutPanelLine,
+  rotateMatrix,
+  scaleMatrix,
+} from '../recipes/index';
 import { Selector, sel } from '../selectors';
 import {
   createModelPbrSurface,
@@ -33,64 +41,39 @@ beforeAll(() => {
   initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
 });
 
-describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
-  it('matches TS and Rust across box -> tag -> assign -> inset -> extrude -> transform -> subdivide', () => {
-    const runPipeline = (backend: 'rust' | 'ts') => {
-      const m = model({ backend });
-      m.box({ size: [2, 2, 2], segments: [1, 1, 1], label: 'base' });
-      m.tag(sel.facing('+y'), 'roof');
-      m.assign(sel.tag('roof'), 'Trim');
-      m.inset(sel.tag('roof'), { thickness: 0.25, region: 'merged', label: 'cap' });
-      m.extrude(sel.createdBy('cap', 'inner'), { distance: 0.8, region: 'merged', label: 'tower' });
-      m.translate(sel.createdBy('tower', 'top'), [0, 0.2, 0]);
-      m.scale(sel.createdBy('tower', 'top'), [0.9, 1, 0.9], [0, 2, 0]);
-      m.rotate(sel.all(), 'y', 30);
-      m.subdivide(sel.all(), { levels: 2, scheme: 'catmullClark', boundary: 'edgeAndCorner' });
-      m.uv.project({ mode: 'box', scale: 1 });
+describe('Modeling operations and WASM resource lifetime', () => {
+  it('verifies geometric quantities and zero leaked WASM handles across box -> tag -> assign -> inset -> extrude -> transform -> subdivide', () => {
+    const m = model();
+    m.box({ size: [2, 2, 2], segments: [1, 1, 1], label: 'base' });
+    m.attributes(sel.facing('+y'), { tag: 'roof' });
+    m.attributes(sel.tag('roof'), { material: 'Trim' });
+    m.inset(sel.tag('roof'), { thickness: 0.25, region: 'merged', label: 'cap' });
+    m.extrude(sel.createdBy('cap', 'inner'), { distance: 0.8, region: 'merged', label: 'tower' });
+    m.transform(sel.createdBy('tower', 'top'), [1, 0, 0, 0, 0, 1, 0, 0.2, 0, 0, 1, 0]);
+    m.transform(sel.createdBy('tower', 'top'), scaleMatrix([0.9, 1, 0.9], [0, 2, 0]), {
+      pivot: [0, 2, 0],
+    });
+    m.transform(sel.all(), rotateMatrix('y', 30));
+    m.subdivide(sel.all(), { levels: 2, scheme: 'catmullClark', boundary: 'edgeAndCorner' });
+    m.uv.project({ mode: 'box', scale: 1 });
 
-      const finished = m.finish({ key: 'tower' }).unwrap();
-      const mesh = finished['mesh/tower'];
-      const compacted = m.editMesh.compact().mesh;
-      const stats = {
-        faces: compacted.faceCount,
-        vertices: compacted.vertexCount,
-        edges: compacted.edgeCount,
-        pos: compacted.pos.slice(),
-        volume: facesVolume(compacted, compacted.faces()),
-        aabb: Array.from(mesh?.aabb ?? []),
-        vertBytes: mesh?.vertices.byteLength ?? 0,
-        indexCount: mesh?.indices?.length ?? 0,
-        slots: mesh?.materialSlots.map((s) => s.slotName) ?? [],
-      };
-      m.dispose();
-      return stats;
-    };
-
-    const rust = runPipeline('rust');
-    const ts = runPipeline('ts');
-
-    expect(rust.faces).toBe(ts.faces);
-    expect(rust.vertices).toBe(ts.vertices);
-    expect(rust.edges).toBe(ts.edges);
-    expect(rust.pos.length).toBe(ts.pos.length);
-    for (let i = 0; i < rust.pos.length; i++) {
-      expect(Math.abs((rust.pos[i] ?? 0) - (ts.pos[i] ?? 0))).toBeLessThan(1e-12);
-    }
-    expect(rust.volume).toBeCloseTo(ts.volume, 10);
-    expect(rust.vertBytes).toBe(ts.vertBytes);
-    expect(rust.indexCount).toBe(ts.indexCount);
-    expect(rust.slots).toEqual(ts.slots);
-    for (let i = 0; i < 6; i++) {
-      expect(rust.aabb[i]).toBeCloseTo(ts.aabb[i] ?? 0, 5);
-    }
+    const finished = m.finish({ key: 'tower' }).unwrap();
+    const mesh = finished['mesh/tower'];
+    const compacted = m.editMesh.compact().mesh;
+    expect(compacted.faceCount).toBe(224);
+    expect(compacted.vertexCount).toBe(226);
+    expect(facesVolume(compacted, compacted.faces())).toBeGreaterThan(5.0);
+    expect(mesh?.materialSlots.map((s) => s.slotName)).toEqual(['Default', 'Trim']);
+    expect(mesh?.indices?.length).toBe(224 * 6);
+    m.dispose();
     expect(liveRustMeshCount()).toBe(0);
   });
 
-  it('supports mixed Rust + TS op interop and m.try() rollback without leaking WASM handles', () => {
+  it('keeps the active store across queries, subdivision, and rollback', () => {
     const prev = invariantChecksEnabled();
     checkInvariants(false);
     try {
-      const m = model({ backend: 'rust' });
+      const m = model();
       try {
         m.box({ size: [2, 2, 2], segments: [1, 1, 1], tag: 'part' });
         expect(m.store.backend).toBe('rust');
@@ -102,15 +85,13 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         expect(facesAfterLayer).toBeGreaterThan(6);
 
         // bakeGroups, bounds, and inspect stay natively on Rust without TS sync roundtrips
-        m.bakeGroups({ parts: [{ tag: 'part' }] });
+        m.attributes(sel.all(), { bakeGroups: { parts: [{ tag: 'part' }] } });
         expect(m.store.backend).toBe('rust');
         expect(m.bounds(sel.all()).ok).toBe(true);
         expect(m.store.backend).toBe('rust');
         expect(m.inspect().faces).toBe(facesAfterLayer);
         expect(m.store.backend).toBe('rust');
 
-        // Phase 2A queries (meshQuality, validate, auditVisibility, seamVisibility, toMesh)
-        // stay natively on Rust without demoting session authority.
         const quality = m.meshQuality();
         expect(quality.ok).toBe(true);
         expect(m.store.backend).toBe('rust');
@@ -118,7 +99,6 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         expect(m.store.backend).toBe('rust');
         expect(facesAfterTri).toBe(facesAfterLayer);
 
-        // Run subdivide (Rust WASM via tsSubdivideBackend) and then a Rust-authority op
         const subReport = m.subdivide(sel.all(), { levels: 1, scheme: 'simple' });
         expect(subReport.error).toBeUndefined();
         expect(subReport.status).toBe('ok');
@@ -146,55 +126,39 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
     }
   });
 
-  it('matches TS and Rust across Phase 3 ops (mirror, offset, flip, delete, sel.thin, uv.project, uv.unwrap, uv.pack)', () => {
-    const runPhase3 = (backend: 'rust' | 'ts') => {
-      const m = model({ backend });
+  it('exports a mirrored and offset part with packed UVs', () => {
+    const m = model();
+    try {
       m.box({ size: [1, 2, 2], center: [0.5, 0, 0] });
       m.delete(sel.facing('-x'));
       m.mirror({ axis: 'x' });
       m.offset(sel.facing('+y'), { distance: 0.4, region: 'merged', label: 'cap' });
       // Also exercise BVH sel.thin on a thin cap
-      m.tag(sel.thin(5.0), 'measured');
-      m.markSeam(sel.edges.dihedral('>', 60));
+      m.attributes(sel.thin(5.0), { tag: 'measured' });
+      m.attributes(sel.edges.dihedral('>', 60), { seam: true });
       m.uv.unwrap({ seams: 'marked' });
       m.uv.pack({ resolution: 1024, padding: 8 });
-      const exported = m.finish({ key: 'phase3' }).unwrap();
-      const mesh = exported['mesh/phase3'];
-      const compacted = m.editMesh.compact().mesh;
-      const stats = {
-        faces: compacted.faceCount,
-        vertices: compacted.vertexCount,
-        edges: compacted.edgeCount,
-        pos: compacted.pos.slice(),
-        volume: facesVolume(compacted, compacted.faces()),
-        hasUv0: compacted.channels.has('uv0'),
-        aabb: Array.from(mesh?.aabb ?? []),
-      };
+      const asset = m.finish({ key: 'part' }).unwrap()['mesh/part'];
+      const mesh = m.readSnapshot();
+      expect(mesh.faceCount).toBeGreaterThanOrEqual(10);
+      expect(mesh.vertexCount).toBeGreaterThanOrEqual(12);
+      expect(mesh.edgeCount).toBeGreaterThanOrEqual(20);
+      expect(mesh.channels.has('uv0')).toBe(true);
+      expect(asset?.attributes.uv).toBeDefined();
+      expect(facesVolume(mesh, mesh.faces())).toBeGreaterThan(8);
+    } finally {
       m.dispose();
-      return stats;
-    };
-
-    const rust = runPhase3('rust');
-    const ts = runPhase3('ts');
-
-    expect(rust.faces).toBe(ts.faces);
-    expect(rust.vertices).toBe(ts.vertices);
-    expect(rust.edges).toBe(ts.edges);
-    expect(rust.hasUv0).toBe(true);
-    expect(rust.volume).toBeCloseTo(ts.volume, 10);
-    for (let i = 0; i < rust.pos.length; i++) {
-      expect(Math.abs((rust.pos[i] ?? 0) - (ts.pos[i] ?? 0))).toBeLessThan(1e-12);
     }
     expect(liveRustMeshCount()).toBe(0);
   });
 
-  it('runs Phase 4 end-to-end: Model -> UV -> unified Rust bakeMaps -> PbrSurfaceStack -> mipChain TextureAssets with zero leaks', () => {
-    const m = model({ backend: 'rust' });
+  it('bakes a model into a PBR surface stack and exports its mip chain', () => {
+    const m = model();
     m.box({ size: [2, 0.5, 2], center: [0, 0.25, 0], label: 'base' });
     m.inset(sel.facing('+y'), { thickness: 0.4, region: 'merged', label: 'cap' });
     m.extrude(sel.createdBy('cap', 'inner'), { distance: 1.0, region: 'merged', label: 'pillar' });
-    m.assign(sel.createdBy('pillar', 'top'), 'Brass');
-    m.markSeam(sel.edges.dihedral('>', 45));
+    m.attributes(sel.createdBy('pillar', 'top'), { material: 'Brass' });
+    m.attributes(sel.edges.dihedral('>', 45), { seam: true });
     m.uv.unwrap({ seams: 'marked' });
     m.uv.pack({ resolution: 128, padding: 4 });
 
@@ -214,7 +178,6 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         Default: { baseColor: [0, 0, 0, 1] },
         Brass: { baseColor: [1, 0, 0, 1] },
       },
-      backend: 'rust',
     }).unwrap();
     expect(baked.provenance.covered).toBeGreaterThan(1000);
 
@@ -316,9 +279,9 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
   });
 
   it('executes Convoy through native operators and a provenance-preserving boolean', () => {
-    const m = model({ backend: 'rust' });
-    const bore = model({ backend: 'rust' });
-    const extra = model({ backend: 'rust' });
+    const m = model();
+    const bore = model();
+    const extra = model();
     try {
       m.box({ size: [1.0, 0.8, 0.6], material: 'armor', tag: 'body' });
       expect(m.store.backend).toBe('rust');
@@ -334,12 +297,13 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         material: 'dark',
       });
       expect(bore.store.backend).toBe('rust');
-      expect(m.difference(bore).status).toBe('ok');
+      expect(m.boolean('difference', bore).status).toBe('ok');
       expect(m.store.backend).toBe('rust');
       expect(m.count(sel.edges.meshBoundary())).toBe(0);
       expect(m.count(sel.edges.sharp())).toBeGreaterThan(0);
 
-      m.panelLine(
+      cutPanelLine(
+        m,
         { faces: sel.facing('-z'), point: [0, 0, 0], normal: [0, 1, 0] },
         { width: 0.02, depth: 0.01, material: 'dark' },
       );
@@ -376,9 +340,9 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         material: 'ink',
       });
       extra.box({ size: [0.05, 0.05, 0.05], center: [0.5, 0, 0], tag: 'slat' });
-      extra.array(sel.tag('slat'), { linear: { count: 3, offset: [0, 0.08, 0] } });
+      arrayGeometry(extra, sel.tag('slat'), { linear: { count: 3, offset: [0, 0.08, 0] } });
       extra.box({ size: [0.04, 0.04, 0.04], center: [0.3, 0, 0], tag: 'lug' });
-      extra.array(sel.tag('lug'), { radial: { count: 4, axis: 'y' } });
+      arrayGeometry(extra, sel.tag('lug'), { radial: { count: 4, axis: 'y' } });
       extra.taper(sel.tag('slat'), { axis: 'y', factor: 1.15, axes: ['x'] });
       extra.delete(sel.tag('slat').and(sel.facing('+y')));
       extra.fillHoles(sel.edges.meshBoundary());
@@ -388,7 +352,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
 
       m.append(extra, { translate: [0.1, 0, 0], tag: 'extras' });
       expect(m.store.backend).toBe('rust');
-      m.markSharp(sel.edges.dihedral('>', 60));
+      m.attributes(sel.edges.dihedral('>', 60), { sharp: true });
       expect(m.store.backend).toBe('rust');
       m.uv.auto({ resolution: 256, padding: { mips: 2 }, respectSharp: true });
       expect(m.store.backend).toBe('rust');
@@ -405,19 +369,19 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
   });
 
   it('composes native operations and shared UV planning without leaking WASM handles', () => {
-    const ops = model({ backend: 'rust' });
-    const sim = model({ backend: 'rust' });
-    const cut = model({ backend: 'rust' });
-    const sh = model({ backend: 'rust' });
-    const def = model({ backend: 'rust' });
-    const onto = model({ backend: 'rust' });
+    const ops = model();
+    const sim = model();
+    const cut = model();
+    const sh = model();
+    const def = model();
+    const onto = model();
     try {
       // Mark, cleanup & repair
       ops.box({ size: [1.0, 0.4, 1.0], segments: [2, 1, 2], label: 'base' });
-      ops.markRole(sel.all(), 'form');
-      ops.markFloat(sel.facing('+y').atLeast(1), true);
-      ops.markFloat(sel.all(), false);
-      ops.markCrease(sel.edges.dihedral('>', 45), 2);
+      ops.attributes(sel.all(), { role: 'form' });
+      ops.attributes(sel.facing('+y').atLeast(1), { float: true });
+      ops.attributes(sel.all(), { float: false });
+      ops.attributes(sel.edges.dihedral('>', 45), { crease: 2 });
       ops.orient(sel.all());
       ops.triangulate(sel.all());
       ops.cleanup.quads(sel.all(), { maxAngle: 20 });
@@ -430,7 +394,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
       sim.simplify(sel.all(), { targetFaces: 24 });
       sim.remesh(sel.all(), { targetEdgeLength: 0.45, iterations: 1 });
       sim.try((m) => m.cleanup.tiling(sel.all(), { maxError: 0.05, iterations: 2 }));
-      sim.lowpoly(sel.all(), {
+      buildLowpoly(sim, sel.all(), {
         targetFaces: 24,
         hardAngle: 40,
         uv: { resolution: 64, padding: 2 },
@@ -454,8 +418,8 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         sharpRim.evaluate(mesh).slice(0, 1),
       );
       expect(cut.loopCut(singleSeed, { cuts: 1 }).status).toBe('ok');
-      cut.bisect({ point: [0, 0, 0], normal: [0, 1, 0] });
-      cut.planeCut({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive', fillHoles: true });
+      cut.cutPlane({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'both' });
+      cut.cutPlane({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive', fillHoles: true });
       cut.duplicate(sel.facing('+y'), { label: 'copy' });
       cut.disconnect(sel.facing('+x').atLeast(1));
       cut.cone({ radius: 0.25, height: 0.6, radialSegments: 10, center: [1.5, 0, 0] });
@@ -493,7 +457,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
           ],
         ],
       });
-      cut.pipeNetwork({
+      buildPipeNetwork(cut, {
         nodes: [
           [-2, 0, 0],
           [-2, 0.6, 0],
@@ -512,7 +476,7 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
 
       // Deformers & UV ops
       def.box({ size: [1, 0.8, 1], segments: [2, 2, 2] });
-      def.tag(sel.facing('+y'), 'arap-handle');
+      def.attributes(sel.facing('+y'), { tag: 'arap-handle' });
       onto.sphere({ radius: 0.9, widthSegments: 12, heightSegments: 8 });
       def.applyDraft(sel.facing('+x'), {
         neutral: sel.facing('-y'),
@@ -561,76 +525,69 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
     expect(liveRustMeshCount()).toBe(0);
   });
 
-  it('matches Rust vs TS across high-to-low bake atoms (dilateAtlas, resolveBakeCages, bakeCorrespond, evaluateBakeMaps, bakeMaps, bakeLowpoly)', () => {
-    const high = model({ backend: 'rust' });
+  it('fills the gutter from the nearest island without mixing their colors', () => {
+    const w = 16;
+    const h = 16;
+    const owner = new Int32Array(w * h).fill(-1);
+    const mask = new Uint8Array(w * h);
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 4; y < 12; y++) {
+      for (let x = 2; x < 6; x++) {
+        const i = y * w + x;
+        mask[i] = 1;
+        owner[i] = 1;
+        rgba.set([200, 100, 50, 255], i * 4);
+      }
+      for (let x = 10; x < 14; x++) {
+        const i = y * w + x;
+        mask[i] = 1;
+        owner[i] = 2;
+        rgba.set([40, 120, 220, 255], i * 4);
+      }
+    }
+    const texInput = {
+      kind: 'texture' as const,
+      format: 'rgba8unorm' as const,
+      colorSpace: 'linear' as const,
+      shape: { viewDimension: '2d' as const, extent: { width: w, height: h } },
+      mips: { kind: 'none' as const },
+      data: rgba,
+    };
+    const dilated = dilateAtlas({
+      textures: { baseColor: texInput },
+      mask,
+      owner,
+      gutter: 'fill',
+      protectMip: 0,
+      mips: false,
+    }).unwrap();
+    expect(dilated.backend).toBe('rust');
+    expect(dilated.bleed.protectedBleed).toBe(0);
+    const data = dilated.textures.baseColor?.data;
+    if (!data) throw new Error('missing base color');
+    for (const x of [5, 6, 7, 8, 9, 10]) {
+      const start = (8 * w + x) * 4;
+      expect(Array.from(data.slice(start, start + 4)), `column ${x}`).toEqual(
+        x < 8 ? [200, 100, 50, 255] : [40, 120, 220, 255],
+      );
+    }
+  });
+
+  it('matches all maps from staged and direct baking and releases both bakers', () => {
+    const high = model();
     high.box({ size: [1.0, 0.2, 0.8] });
     high.bevel(sel.edges.dihedral('>', 45), { width: 0.03, segments: 2 });
-    high.assign(sel.all(), 'armor');
+    high.attributes(sel.all(), { material: 'armor' });
 
-    const low = model({ backend: 'rust' });
+    const low = model();
     low.box({ size: [1.0, 0.2, 0.8] });
-    low.markSharp(sel.edges.dihedral('>', 45));
+    low.attributes(sel.edges.dihedral('>', 45), { sharp: true });
     low.uv.auto({ resolution: 128, respectSharp: true, padding: { mips: 2 } });
 
     try {
-      // 1. dilateAtlas Rust vs TS
-      const w = 16;
-      const h = 16;
-      const owner = new Int32Array(w * h).fill(-1);
-      const mask = new Uint8Array(w * h);
-      const rgba = new Uint8Array(w * h * 4);
-      for (let y = 4; y < 12; y++) {
-        for (let x = 2; x < 6; x++) {
-          const i = y * w + x;
-          mask[i] = 1;
-          owner[i] = 1;
-          rgba.set([200, 100, 50, 255], i * 4);
-        }
-        for (let x = 10; x < 14; x++) {
-          const i = y * w + x;
-          mask[i] = 1;
-          owner[i] = 2;
-          rgba.set([40, 120, 220, 255], i * 4);
-        }
-      }
-      const texInput = {
-        kind: 'texture' as const,
-        format: 'rgba8unorm' as const,
-        colorSpace: 'linear' as const,
-        shape: { viewDimension: '2d' as const, extent: { width: w, height: h } },
-        mips: { kind: 'none' as const },
-        data: rgba,
-      };
-      const dilTs = dilateAtlas({
-        textures: { baseColor: texInput },
-        mask,
-        owner,
-        gutter: 'fill',
-        protectMip: 0,
-        mips: false,
-        backend: 'ts',
-      }).unwrap();
-      const dilRust = dilateAtlas({
-        textures: { baseColor: texInput },
-        mask,
-        owner,
-        gutter: 'fill',
-        protectMip: 0,
-        mips: false,
-        backend: 'rust',
-      }).unwrap();
-      expect(dilTs.backend).toBe('rust');
-      expect(dilRust.backend).toBe('rust');
-      expect(dilRust.bleed.protectedBleed).toBe(0);
-      expect(dilRust.textures.baseColor?.data).toEqual(dilTs.textures.baseColor?.data);
-
-      // 2. resolveBakeCages Rust vs TS
-      const cageTs = resolveBakeCages({ base: low, detail: high, backend: 'ts' }).unwrap();
-      const cageRust = resolveBakeCages({ base: low, detail: high, backend: 'rust' }).unwrap();
-      expect(cageRust.groups.length).toBe(1);
-      expect(cageRust.groups[0]?.offset).toBeCloseTo(cageTs.groups[0]?.offset ?? 0, 2);
-
-      // 3. bakeCorrespond + evaluateBakeMaps Rust vs TS
+      const cage = resolveBakeCages({ base: low, detail: high }).unwrap();
+      expect(cage.groups).toHaveLength(1);
+      expect(cage.groups[0]?.offset).toBeGreaterThan(0);
       const maps: readonly BakeMapKind[] = [
         'normal',
         'ao',
@@ -640,67 +597,55 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
         'ormh',
         'baseColor',
       ];
-      const corrRust = bakeCorrespond({
+      const correspondence = bakeCorrespond({
         base: low,
         detail: high,
         resolution: 64,
-        backend: 'rust',
       }).unwrap();
-      const corrTs = bakeCorrespond({
-        base: low,
-        detail: high,
-        resolution: 64,
-        backend: 'ts',
-      }).unwrap();
-      expect(corrRust.backend).toBe('rust');
-      expect(corrTs.backend).toBe('rust');
-      expect(corrRust.covered).toBe(corrTs.covered);
-      expect(corrRust.rayHits).toBe(corrTs.rayHits);
-
-      const evalRust = evaluateBakeMaps(corrRust, {
-        maps,
-        ao: { rays: 8 },
-        mips: false,
-      }).unwrap();
-      const evalTs = evaluateBakeMaps(corrTs, {
-        maps,
-        ao: { rays: 8 },
-        mips: false,
-      }).unwrap();
-
-      for (const k of maps) {
-        expect(evalRust.textures[k]?.data.length).toBe(evalTs.textures[k]?.data.length);
+      try {
+        expect(correspondence.backend).toBe('rust');
+        expect(correspondence.covered).toBeGreaterThan(0);
+        expect(correspondence.rayHits).toBeGreaterThan(0);
+        const evaluated = evaluateBakeMaps(correspondence, {
+          maps,
+          ao: { rays: 8 },
+          mips: false,
+        }).unwrap();
+        const direct = bakeMaps({
+          base: low,
+          detail: high,
+          resolution: 64,
+          maps,
+          ao: { rays: 8 },
+          mips: false,
+        }).unwrap();
+        for (const k of maps) {
+          const staged = evaluated.textures[k];
+          expect(staged?.shape.extent, k).toEqual({ width: 64, height: 64 });
+          expect(staged?.data.length, k).toBeGreaterThan(0);
+          expect(direct.textures[k]?.data, k).toEqual(staged?.data);
+        }
+      } finally {
+        correspondence._state.rust?.baker.dispose();
       }
-
-      // 4. bakeMaps Rust end-to-end (ensures zero correspondence handle leak)
-      const directRust = bakeMaps({
-        base: low,
-        detail: high,
-        resolution: 64,
-        maps,
-        ao: { rays: 8 },
-        mips: false,
-        backend: 'rust',
-      }).unwrap();
-      expect(directRust.textures.normal?.data).toEqual(evalRust.textures.normal?.data);
-
-      // 5. bakeLowpoly Rust end-to-end
-      const lpRust = bakeLowpoly({
+      expect(rustExtLiveCorrespondCount()).toBe(0);
+      const lowpoly = bakeLowpoly({
         detail: high,
         key: 'rust-lp',
         resolution: 64,
         maps: ['normal', 'ormh', 'baseColor'],
         lowpoly: { targetFaces: 48, hardAngle: 45 },
         ao: { rays: 4 },
-        backend: 'rust',
       }).unwrap();
-      expect(lpRust.pass).toBe(true);
-      expect(lpRust.correspondence.backend).toBe('rust');
-      expect(lpRust.textures.normal?.shape.extent).toEqual({ width: 64, height: 64 });
-      corrRust._state.rust?.baker.dispose();
-      corrTs._state.rust?.baker.dispose();
-      lpRust.correspondence._state.rust?.baker.dispose();
-      lpRust.base.dispose();
+      try {
+        expect(lowpoly.validation.pass).toBe(true);
+        expect(lowpoly.bake.issues).toEqual([]);
+        expect(lowpoly.correspondence.backend).toBe('rust');
+        expect(lowpoly.textures.normal?.shape.extent).toEqual({ width: 64, height: 64 });
+      } finally {
+        lowpoly.correspondence._state.rust?.baker.dispose();
+        lowpoly.base.dispose();
+      }
     } finally {
       low.dispose();
       high.dispose();
@@ -710,136 +655,19 @@ describe('Phase 2 Rust WASM modeling kernel parity vs TS', () => {
     expect(liveRustMeshCount()).toBe(0);
   });
 
-  it('benchmarks Rust WASM vs TS across simplify, remesh, lowpoly, dilateAtlas, and high-to-low bake', () => {
-    const t = (fn: () => void) => {
-      const s = performance.now();
-      fn();
-      return performance.now() - s;
-    };
-
-    const ms = {
-      simplifyRust: 0,
-      simplifyTs: 0,
-      remeshRust: 0,
-      remeshTs: 0,
-      bakeRust: 0,
-      bakeTs: 0,
-      dilateRust: 0,
-      dilateTs: 0,
-    };
-
-    for (const backend of ['rust', 'ts'] as const) {
-      const m = model({ backend });
+  it('simplifies a segmented box and remeshes the reduced geometry', () => {
+    const m = model();
+    try {
       m.box({ size: [1, 1, 1], segments: [8, 8, 8] });
-      const elapsedSimp = t(() => {
-        m.simplify(sel.all(), { targetFaces: 128 });
-      });
-      const elapsedRemesh = t(() => {
-        m.remesh(sel.all(), { targetEdgeLength: 0.2, iterations: 2 });
-      });
-      if (backend === 'rust') {
-        ms.simplifyRust = elapsedSimp;
-        ms.remeshRust = elapsedRemesh;
-      } else {
-        ms.simplifyTs = elapsedSimp;
-        ms.remeshTs = elapsedRemesh;
-      }
+      expect(m.store.faceCount).toBe(384);
+      expect(m.simplify(sel.all(), { targetFaces: 128 }).status).toBe('ok');
+      expect(m.store.faceCount).toBeLessThanOrEqual(128);
+      expect(m.remesh(sel.all(), { targetEdgeLength: 0.2, iterations: 2 }).status).toBe('ok');
+      expect(m.store.faceCount).toBeGreaterThan(0);
       expect(m.poisoned).toBeUndefined();
+    } finally {
       m.dispose();
     }
-
-    const high = model({ backend: 'rust' });
-    high.sphere({ radius: 0.5, widthSegments: 24, heightSegments: 16 });
-    const low = model({ backend: 'rust' });
-    low.box({ size: [0.9, 0.9, 0.9] });
-    low.markSharp(sel.edges.dihedral('>', 45));
-    low.uv.auto({ resolution: 256, respectSharp: true, padding: 4 });
-
-    ms.bakeRust = t(() => {
-      const r = bakeMaps({
-        base: low,
-        detail: high,
-        resolution: 256,
-        maps: ['normal', 'ao', 'height', 'curvature', 'ormh'],
-        ao: { rays: 16 },
-        mips: false,
-        backend: 'rust',
-      });
-      expect(r.ok).toBe(true);
-    });
-    ms.bakeTs = t(() => {
-      const r = bakeMaps({
-        base: low,
-        detail: high,
-        resolution: 256,
-        maps: ['normal', 'ao', 'height', 'curvature', 'ormh'],
-        ao: { rays: 16 },
-        mips: false,
-        backend: 'ts',
-      });
-      expect(r.ok).toBe(true);
-    });
-
-    const w = 128;
-    const h = 128;
-    const owner = new Int32Array(w * h).fill(-1);
-    const mask = new Uint8Array(w * h);
-    const rgba = new Uint8Array(w * h * 4);
-    for (let y = 16; y < 112; y++) {
-      for (let x = 16; x < 56; x++) {
-        const i = y * w + x;
-        mask[i] = 1;
-        owner[i] = 1;
-        rgba.set([220, 120, 60, 255], i * 4);
-      }
-      for (let x = 72; x < 112; x++) {
-        const i = y * w + x;
-        mask[i] = 1;
-        owner[i] = 2;
-        rgba.set([60, 160, 230, 255], i * 4);
-      }
-    }
-    const tex = {
-      kind: 'texture' as const,
-      format: 'rgba8unorm' as const,
-      colorSpace: 'linear' as const,
-      shape: { viewDimension: '2d' as const, extent: { width: w, height: h } },
-      mips: { kind: 'none' as const },
-      data: rgba,
-    };
-    ms.dilateRust = t(() => {
-      expect(
-        dilateAtlas({
-          textures: { baseColor: tex },
-          mask,
-          owner,
-          gutter: 'fill',
-          mips: false,
-          backend: 'rust',
-        }).ok,
-      ).toBe(true);
-    });
-    ms.dilateTs = t(() => {
-      expect(
-        dilateAtlas({
-          textures: { baseColor: tex },
-          mask,
-          owner,
-          gutter: 'fill',
-          mips: false,
-          backend: 'ts',
-        }).ok,
-      ).toBe(true);
-    });
-
-    high.dispose();
-    low.dispose();
-    expect(ms.simplifyRust).toBeGreaterThan(0);
-    expect(ms.bakeRust).toBeGreaterThan(0);
-    expect(ms.simplifyTs).toBeGreaterThan(0);
-    expect(ms.bakeTs).toBeGreaterThan(0);
-    expect(rustExtLiveCorrespondCount()).toBe(0);
-    expect(liveRustImageCount()).toBe(0);
     expect(liveRustMeshCount()).toBe(0);
   });
 });

@@ -37,7 +37,7 @@
   // and default 5-tap Vogel into one dynamic-bound tap loop so compilers do not unroll 45 copies
   // of the 4-texel bilinear plane-compare body into every caller.
   let transition = max(0.00001, 2.5 * world_texel / max(depth_span, 0.00001));
-  let smooth_scale = select(0.0, mix(0.1, 1.0, clamp(abs_nz_sh, 0.0, 1.0)) / transition, projected_receiver);
+  let smooth_scale = select(0.0, mix(0.1, 1.0, saturate(abs_nz_sh)) / transition, projected_receiver);
   let rot = shadow_vogel_rotation(pixel_xy);
   var tap_count: u32 = 5u;
   var grid_side: u32 = 0u;
@@ -81,10 +81,10 @@
     let x_p = vec4<f32>(lo_p.x, hi_p.x, lo_p.x, hi_p.x) + vec4<f32>(0.5);
     let y_p = vec4<f32>(lo_p.y, lo_p.y, hi_p.y, hi_p.y) + vec4<f32>(0.5);
     let plane = grad_px.x * (x_p - vec4<f32>(origin_px.x)) + grad_px.y * (y_p - vec4<f32>(origin_px.y));
-    let reference = clamp(vec4<f32>(base_depth) + max(vec4<f32>(0.0), plane), vec4<f32>(0.0), vec4<f32>(1.0));
+    let reference = saturate(vec4<f32>(base_depth) + max(vec4<f32>(0.0), plane));
     let lit_hard = select(vec4<f32>(0.0), vec4<f32>(1.0), (reference > stored) | (stored <= vec4<f32>(0.0)));
     let lit_proj = select(
-      clamp(vec4<f32>(1.0) + (reference - stored) * smooth_scale, vec4<f32>(0.0), vec4<f32>(1.0)),
+      saturate(vec4<f32>(1.0) + (reference - stored) * smooth_scale),
       vec4<f32>(1.0),
       stored <= vec4<f32>(0.0),
     );

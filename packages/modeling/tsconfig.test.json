@@ -12,7 +12,6 @@
   "include": [
     "src/**/*",
     "examples/**/*",
-    "scripts/quad-eval/**/*",
     "types/**/*",
     "scripts/asset-bench/**/*"
   ]

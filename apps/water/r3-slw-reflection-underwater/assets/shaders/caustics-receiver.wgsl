@@ -78,12 +78,12 @@ fn receiveCaustics(p: vec4<f32>) -> ReceiverOutput {
   let textureMode = params.style.x < 1.5;
   let patternUv = textureCoordinates(projected, scale, params.domain.y);
   let coordinates = select(dynamicUv, patternUv, textureMode);
-  let raw = sampleField(coordinates, clamp(params.budget.x, 0.0, 1.0) * 5.0);
+  let raw = sampleField(coordinates, saturate(params.budget.x) * 5.0);
   let relative = select(raw / max(params.sun.w, 0.0001), raw, params.domain.w > 0.5);
   let dynamicEnergy = max(min(relative, params.budget.w) - 1.0, 0.0);
   let inside = all(dynamicUv > vec2<f32>(0.0)) && all(dynamicUv < vec2<f32>(1.0));
-  let score = select(clamp(dynamicEnergy / 2.0, 0.0, 1.0), raw, textureMode);
-  let threshold = mix(0.95, 0.08, clamp(params.style.w, 0.0, 1.0));
+  let score = select(saturate(dynamicEnergy / 2.0), raw, textureMode);
+  let threshold = mix(0.95, 0.08, saturate(params.style.w));
   let edge = max(fwidth(score), 0.015 + params.budget.x * 0.12);
   let support = smoothstep(threshold - edge, threshold + edge, score);
   var energy = select(dynamicEnergy * select(0.0, 1.0, inside), raw * 2.0, textureMode) * support;
@@ -103,7 +103,7 @@ fn receiveCaustics(p: vec4<f32>) -> ReceiverOutput {
   var priorEnergy = energy;
   if (textureMode) {
     let priorUv = textureCoordinates(projected, scale, params.history.x);
-    let priorRaw = sampleField(priorUv, clamp(params.budget.x, 0.0, 1.0) * 5.0);
+    let priorRaw = sampleField(priorUv, saturate(params.budget.x) * 5.0);
     priorEnergy = priorRaw * 2.0 * smoothstep(threshold - edge, threshold + edge, priorRaw)
       * texturePulse(projected, scale, params.history.x);
   }

@@ -1,12 +1,3 @@
-// Screen-space directional-light sun light shafts (4-pass Unreal Engine light
-// shaft bloom + GPU Gems 3 ch. 13 cascaded radial blur):
-//   1. Mask (ceil-half): thresholded, depth-unoccluded luminance within SOURCE_RADIUS
-//      of the projected sun (2x2 depth footprint; 4-sample average under 4x MSAA).
-//   2. Fine radial blur (ceil-half): geometric taps covering 1/samples of coarse log range.
-//   3. Coarse radial blur (ceil-half): geometric taps tiling samples^2 over pixel-to-sun
-//      with temporal IGN jitter and quadratic distance falloff `(1 - d / falloffRadius)^2`.
-//   4. Composite (full-res): bilinear upsample * tint * intensity * fade added to HDR scene.
-
 struct LightShaftsOutput {
   @builtin(position) position : vec4<f32>,
   @location(0) uv : vec2<f32>,
@@ -18,135 +9,205 @@ fn vs_main(@builtin(vertex_index) index : u32) -> LightShaftsOutput {
   return LightShaftsOutput(vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
 }
 
-struct LightShaftsParams {
-  sun : vec4<f32>,   // sun uv (top-left), view*offscreen fade, width / height
-  ray : vec4<f32>,   // threshold, max brightness, samples per pass, temporal frame index
-  color : vec4<f32>, // tint * intensity * fade, falloff radius in screen heights
-  depth : vec4<f32>, // near, far, occlusion depth range, reserved
+struct LightShaftParams {
+  originAndAspect : vec4<f32>,       // Sun UV in screen widths, aspect
+  invAspectAndUvMin : vec4<f32>,     // Inverse aspect, first texel center
+  uvMaxAndDepth : vec4<f32>,         // Last texel center, near, far (<= 0 for infinity)
+  // x=invDepthRange, y=bloomScale, z=bloomMaxBrightness, w=occlusionMaskDarkness (Occlusion) or oneOverPreExposure (Bloom)
+  lightShaftParams : vec4<f32>,
+  bloomTintAndThreshold : vec4<f32>,
+  blurAndExposure : vec4<f32>,       // Pass fraction, taps, manual exposure, auto enabled
 };
+@group(0) @binding(0) var<uniform> params : LightShaftParams;
 
-@group(0) @binding(0) var source : texture_2d<f32>;
-@group(0) @binding(1) var linearSampler : sampler;
-@group(0) @binding(2) var<uniform> params : LightShaftsParams;
-
-#ifdef LIGHT_SHAFTS_STAGE_MASK
-const LIGHT_SHAFTS_SOURCE_RADIUS : f32 = 0.2;
-
+#ifdef LIGHT_SHAFTS_DOWNSAMPLE
+#ifdef LIGHT_SHAFTS_STAGE_OCCLUSION_DOWNSAMPLE
+#ifdef LIGHT_SHAFTS_MSAA_DEPTH
+@group(0) @binding(1) var sceneDepth : texture_depth_multisampled_2d;
+#else
+@group(0) @binding(1) var sceneDepth : texture_depth_2d;
+#endif
+#endif
+#ifdef LIGHT_SHAFTS_STAGE_BLOOM_DOWNSAMPLE
+@group(0) @binding(1) var sceneColor : texture_2d<f32>;
+@group(0) @binding(2) var linearSampler : sampler;
 #ifdef LIGHT_SHAFTS_MSAA_DEPTH
 @group(0) @binding(3) var sceneDepth : texture_depth_multisampled_2d;
 #else
 @group(0) @binding(3) var sceneDepth : texture_depth_2d;
 #endif
-
-// Reverse-Z clears to 0: raw <= 0 is sky. Far geometry ramps in from half the
-// occlusion range so distant terrain or clouds do not cut a hard edge.
-fn unoccluded(raw : f32) -> f32 {
-  if (!(raw > 0.0)) {
-    return 1.0;
-  }
-  let near = params.depth.x;
-  let far = params.depth.y;
-  let distance = near / max(raw + (1.0 - raw) * (near / far), 1e-7);
-  let range = params.depth.z;
-  return saturate((distance - 0.5 * range) / (0.5 * range));
-}
-
-fn openness(p : vec2<i32>) -> f32 {
-#ifdef LIGHT_SHAFTS_MSAA_DEPTH
-  return 0.25 * (
-    unoccluded(textureLoad(sceneDepth, p, 0)) +
-    unoccluded(textureLoad(sceneDepth, p, 1)) +
-    unoccluded(textureLoad(sceneDepth, p, 2)) +
-    unoccluded(textureLoad(sceneDepth, p, 3))
-  );
+@group(0) @binding(4) var<uniform> autoExposure : vec4<f32>;
+#endif
 #else
-  return unoccluded(textureLoad(sceneDepth, p, 0));
+@group(0) @binding(1) var sourceTex : texture_2d<f32>;
+@group(0) @binding(2) var linearSampler : sampler;
+#ifdef LIGHT_SHAFTS_STAGE_BLOOM_APPLY
+@group(0) @binding(3) var<uniform> autoExposure : vec4<f32>;
+#endif
+#endif
+
+#ifdef LIGHT_SHAFTS_EXPOSURE
+fn effectiveExposure() -> f32 {
+  let rawExposure = select(max(params.blurAndExposure.z, 1e-6), max(autoExposure.x, 1e-6),
+    params.blurAndExposure.w > 0.5 && autoExposure.y > 0.5);
+  return rawExposure * max(params.lightShaftParams.w, 1e-6);
+}
+#endif
+
+#ifdef LIGHT_SHAFTS_DOWNSAMPLE
+fn linearDepth(raw : f32) -> f32 {
+  if (raw <= 0.0) { return 2.0 / max(params.lightShaftParams.x, 1e-7); }
+  let near = params.uvMaxAndDepth.z;
+  let far = params.uvMaxAndDepth.w;
+  let invFar = select(0.0, 1.0 / far, far > near);
+  return near / max(raw + (1.0 - raw) * (near * invFar), 1e-7);
+}
+
+fn depthMask(raw : f32) -> f32 {
+  let d = linearDepth(raw);
+  let invR = params.lightShaftParams.x;
+#ifdef LIGHT_SHAFTS_STAGE_OCCLUSION_DOWNSAMPLE
+  return saturate(d * invR);
+#else
+  return saturate((d - 0.5 / invR) * invR);
 #endif
 }
 
-@fragment
-fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
-  let toSun = (input.uv - params.sun.xy) * vec2<f32>(params.sun.w, 1.0);
-  let reach = min(LIGHT_SHAFTS_SOURCE_RADIUS, params.color.w);
-  if (params.sun.z <= 0.0 || length(toSun) >= reach) {
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-  }
-  let color = min(textureSampleLevel(source, linearSampler, input.uv, 0.0).rgb, vec3<f32>(65504.0));
-  let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let excess = min(max(luminance - params.ray.x, 0.0), params.ray.y);
-  let bright = color * (excess / max(luminance, 1e-4));
+#ifdef LIGHT_SHAFTS_MSAA_DEPTH
+fn pixelMask(p : vec2<i32>) -> f32 {
+  // Each sample can belong to a different surface, including sky.
+  return 0.25 * (
+    depthMask(textureLoad(sceneDepth, p, 0)) +
+    depthMask(textureLoad(sceneDepth, p, 1)) +
+    depthMask(textureLoad(sceneDepth, p, 2)) +
+    depthMask(textureLoad(sceneDepth, p, 3))
+  );
+}
+#else
+fn pixelMask(p : vec2<i32>) -> f32 {
+  return depthMask(textureLoad(sceneDepth, p, 0));
+}
+#endif
+
+fn filteredMask(uv : vec2<f32>) -> f32 {
   let size = vec2<i32>(textureDimensions(sceneDepth));
-  let maxCoord = size - vec2<i32>(1);
-  let base = vec2<i32>(floor(input.uv * vec2<f32>(size) - 0.5));
-  var open = 0.0;
-  for (var j = 0; j < 2; j += 1) {
-    for (var i = 0; i < 2; i += 1) {
-      open += openness(clamp(base + vec2<i32>(i, j), vec2<i32>(0), maxCoord));
-    }
+  let invFirstCenter = 0.5 / max(params.invAspectAndUvMin.zw, vec2<f32>(1e-6));
+  let targetSize = vec2<i32>(floor(invFirstCenter + vec2<f32>(0.5)));
+  if ((size.x >= targetSize.x * 2 || size.y >= targetSize.y * 2) && size.x >= 2 && size.y >= 2) {
+    let base = clamp(
+      vec2<i32>(floor(uv * vec2<f32>(size) - vec2<f32>(0.5))),
+      vec2<i32>(0),
+      size - vec2<i32>(2),
+    );
+    return 0.25 * (
+      pixelMask(base) +
+      pixelMask(base + vec2<i32>(1, 0)) +
+      pixelMask(base + vec2<i32>(0, 1)) +
+      pixelMask(base + vec2<i32>(1, 1))
+    );
   }
-  let nearSun = 1.0 - smoothstep(0.0, LIGHT_SHAFTS_SOURCE_RADIUS, length(toSun));
-  return vec4<f32>(bright * (open * 0.25 * nearSun), 1.0);
+  let p = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1));
+  return pixelMask(p);
 }
-#endif
-
-#ifdef LIGHT_SHAFTS_STAGE_BLUR
-const LIGHT_SHAFTS_REACH : f32 = 0.001;
-const LIGHT_SHAFTS_SAMPLE_LIMIT : f32 = 64.0;
-
-fn interleavedGradientNoise(p : vec2<f32>) -> f32 {
-  return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
-}
-
-fn radial(input : LightShaftsOutput, exponent : f32) -> vec4<f32> {
-  let fromSun = input.uv - params.sun.xy;
-  let falloff = 1.0 - saturate(length(fromSun * vec2<f32>(params.sun.w, 1.0)) / params.color.w);
-  if (params.sun.z <= 0.0 || falloff <= 0.0) {
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-  }
-  let count = clamp(params.ray.z, 1.0, LIGHT_SHAFTS_SAMPLE_LIMIT);
-  let countU = u32(count);
-  let ratio = pow(LIGHT_SHAFTS_REACH, exponent);
-  let frame = params.ray.w % 64.0;
-  let jitter = interleavedGradientNoise(input.position.xy + 5.588238 * frame);
-  var factor = pow(ratio, jitter);
-  var sum = vec3<f32>(0.0);
-  var total = 0.0;
-  for (var i = 0u; i < 64u; i += 1u) {
-    if (i >= countU) {
-      break;
-    }
-    let uv = params.sun.xy + fromSun * factor;
-    let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
-    let value = textureSampleLevel(source, linearSampler, uv, 0.0).rgb;
-    sum += select(vec3<f32>(0.0), value * factor, inside);
-    total += factor;
-    factor *= ratio;
-  }
-  return vec4<f32>(sum / max(total, 1e-6), falloff);
-}
-
-@fragment
-fn fs_fine(input : LightShaftsOutput) -> @location(0) vec4<f32> {
-  let count = clamp(params.ray.z, 1.0, LIGHT_SHAFTS_SAMPLE_LIMIT);
-  return vec4<f32>(radial(input, 1.0 / (count * count)).rgb, 1.0);
-}
-
-@fragment
-fn fs_coarse(input : LightShaftsOutput) -> @location(0) vec4<f32> {
-  let mean = radial(input, 1.0 / clamp(params.ray.z, 1.0, LIGHT_SHAFTS_SAMPLE_LIMIT));
-  return vec4<f32>(mean.rgb * (mean.a * mean.a), 1.0);
-}
-#endif
-
-#ifdef LIGHT_SHAFTS_STAGE_COMPOSITE
-@group(0) @binding(3) var shafts : texture_2d<f32>;
 
 @fragment
 fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
-  let maxCoord = vec2<i32>(textureDimensions(source)) - vec2<i32>(1);
-  let pixel = clamp(vec2<i32>(input.position.xy), vec2<i32>(0), maxCoord);
-  let scene = textureLoad(source, pixel, 0);
-  let added = textureSampleLevel(shafts, linearSampler, input.uv, 0.0).rgb * params.color.rgb;
-  return vec4<f32>(min(scene.rgb + added, vec3<f32>(65504.0)), scene.a);
+#ifdef LIGHT_SHAFTS_STAGE_BLOOM_DOWNSAMPLE
+  let deltaOrigin = params.originAndAspect.xy - input.uv * params.invAspectAndUvMin.xy;
+  let distSq = dot(deltaOrigin, deltaOrigin);
+  if (distSq >= 0.25) {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  }
+#endif
+  let uvMin = params.invAspectAndUvMin.zw;
+  let uvMax = params.uvMaxAndDepth.xy;
+  let n = clamp((input.uv - uvMin) / max(uvMax - uvMin, vec2<f32>(1e-6)), vec2<f32>(0.0), vec2<f32>(1.0));
+  let e = 1.0 - 8.0 * n.x * (1.0 - n.x) * n.y * (1.0 - n.y);
+  let edgeMask = e * e * e * e;
+  let mask = filteredMask(input.uv);
+#ifdef LIGHT_SHAFTS_STAGE_OCCLUSION_DOWNSAMPLE
+  return vec4<f32>(max(mask, edgeMask), 1.0, 1.0, 1.0);
+#else
+  let scene = textureSampleLevel(sceneColor, linearSampler, input.uv, 0.0).rgb;
+  let color = max(scene, vec3<f32>(0.0)) * effectiveExposure();
+  let luminance = max(dot(color, vec3<f32>(0.3, 0.59, 0.11)), 6.10352e-5);
+  let adjusted = clamp(luminance - params.bloomTintAndThreshold.w, 0.0, params.lightShaftParams.z);
+  let bloomColor = (2.0 * params.lightShaftParams.y) * (color / luminance) * adjusted;
+  let originMask = 1.0 - 2.0 * sqrt(distSq);
+  let rgb = bloomColor * mask * (1.0 - edgeMask) * originMask * originMask;
+  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(65504.0)), 1.0);
+#endif
+}
+#endif
+
+#ifdef LIGHT_SHAFTS_FINISH
+fn finishOcclusion(blurred : f32, deltaOrigin : vec2<f32>) -> vec4<f32> {
+  let o1 = mix(saturate(params.lightShaftParams.w), 1.0, blurred * blurred);
+  let distMask = saturate(length(deltaOrigin) * 0.2);
+  let finalOcc = saturate(mix(o1, 1.0, distMask));
+  return vec4<f32>(finalOcc, 1.0, 1.0, 1.0);
+}
+#endif
+
+#ifdef LIGHT_SHAFTS_BLUR
+@fragment
+fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
+  let aspectUv = input.uv * params.invAspectAndUvMin.xy;
+  let deltaOrigin = params.originAndAspect.xy - aspectUv;
+  // The host scales the fraction exponentially between passes.
+  let blurVector = deltaOrigin * params.blurAndExposure.x;
+  let uvMin = params.invAspectAndUvMin.zw;
+  let uvMax = params.uvMaxAndDepth.xy;
+#ifdef LIGHT_SHAFTS_BLUR_SCALAR
+  var sum = 0.0;
+#else
+  var sum = vec3<f32>(0.0);
+#endif
+#ifdef LIGHT_SHAFTS_FIXED_12_SAMPLES
+  const count = 12u;
+#else
+  let count = clamp(u32(round(params.blurAndExposure.y)), 4u, 32u);
+#endif
+  let invCount = 1.0 / f32(count);
+  let stepUv = (blurVector * invCount) * params.originAndAspect.zw;
+  for (var i = 0u; i < count; i++) {
+    let sampleUv = clamp(input.uv + stepUv * f32(i), uvMin, uvMax);
+    let tap = textureSampleLevel(sourceTex, linearSampler, sampleUv, 0.0);
+#ifdef LIGHT_SHAFTS_BLUR_SCALAR
+    sum += tap.r;
+#else
+    sum += tap.rgb;
+#endif
+  }
+#ifdef LIGHT_SHAFTS_STAGE_BLUR_OCCLUSION_FINISH
+  return finishOcclusion(sum * invCount, deltaOrigin);
+#else
+#ifdef LIGHT_SHAFTS_BLUR_SCALAR
+  return vec4<f32>(sum * invCount, 1.0, 1.0, 1.0);
+#else
+  return vec4<f32>(sum * invCount, 1.0);
+#endif
+#endif
+}
+#endif
+
+#ifdef LIGHT_SHAFTS_STAGE_OCCLUSION_FINISH
+@fragment
+fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
+  let uv = clamp(input.uv, params.invAspectAndUvMin.zw, params.uvMaxAndDepth.xy);
+  let blurred = textureSampleLevel(sourceTex, linearSampler, uv, 0.0).r;
+  return finishOcclusion(blurred, params.originAndAspect.xy - input.uv * params.invAspectAndUvMin.xy);
+}
+#endif
+
+#ifdef LIGHT_SHAFTS_STAGE_BLOOM_APPLY
+@fragment
+fn fs_main(input : LightShaftsOutput) -> @location(0) vec4<f32> {
+  let uv = clamp(input.uv, params.invAspectAndUvMin.zw, params.uvMaxAndDepth.xy);
+  let shaftExposed = max(textureSampleLevel(sourceTex, linearSampler, uv, 0.0).rgb, vec3<f32>(0.0));
+  // Apply BloomTint in the final composite pass (UE 5.9 ApplyLightShaftsPixelMain)
+  // to preserve rg11b10ufloat precision across the radial blur chain.
+  let contribution = min((shaftExposed * params.bloomTintAndThreshold.rgb) / effectiveExposure(), vec3<f32>(65504.0));
+  return vec4<f32>(contribution, 1.0);
 }
 #endif

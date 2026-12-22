@@ -16,8 +16,9 @@ const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tag = 'wasm-artifacts';
 
 function packageDirectory(root, dimension) {
-  if (!['2d', '3d'].includes(dimension)) throw new Error('Expected Rapier dimension: 2d or 3d');
-  return join(root, `packages/physics-rapier${dimension}/pkg`);
+  if (dimension !== '3d')
+    throw new Error('Expected Rapier dimension: 3d (2D physics retired in D45)');
+  return join(root, 'packages/physics-rapier3d/pkg');
 }
 
 async function producer(root, dimension, mode) {

@@ -124,7 +124,6 @@ export function packBloomPrefilterUniform(
     options.outputHeight,
     options.hasPostSceneColorHalf,
   );
-  const quality = resolveBloomQualityLevel(options.quality);
   const threshold = Number.isFinite(options.threshold) ? options.threshold : 0;
   const smoothWidth =
     options.smoothWidth !== undefined &&
@@ -132,8 +131,12 @@ export function packBloomPrefilterUniform(
     options.smoothWidth >= 0
       ? options.smoothWidth
       : 0.01;
-  const useKaris =
-    options.karisAverage ?? (!options.hasPostSceneColorHalf || quality >= BLOOM_QUALITY_MEDIUM);
+  // Match UE 5.9 PostProcessBloom.usf (BloomSetupCommon): when consuming the shared
+  // half-res scene color (`post-scene-color-half`), sample 1:1 directly instead of
+  // running a second 13-tap Karis box filter over half-res pixels (a ±2 half-res
+  // Karis footprint = 9×9 full-res pixels and suppresses thin HDR emissives by 4-6×
+  // before thresholding). Reserve default 13-tap Karis for full-res -> half-res input.
+  const useKaris = options.karisAverage ?? !options.hasPostSceneColorHalf;
 
   // params0: threshold, smoothWidth, invInputWidth, invInputHeight
   out[0] = threshold;

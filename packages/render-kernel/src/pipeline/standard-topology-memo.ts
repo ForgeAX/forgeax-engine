@@ -1,8 +1,9 @@
-import type {
-  KernelStandardCameraInput,
-  KernelStandardFrameInput,
-  KernelStandardGraphTopology,
-  KernelStandardPipelineFrame,
+import {
+  isVirtualShadowMapOptionEnabled,
+  type KernelStandardCameraInput,
+  type KernelStandardFrameInput,
+  type KernelStandardGraphTopology,
+  type KernelStandardPipelineFrame,
 } from '@forgeax/engine-shader/kernel-srp';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { StandardRendererPassHost } from './standard-renderer-pass-host.js';
@@ -42,6 +43,7 @@ export interface StandardTopologyMemoInput {
   readonly forwardScreenRouteInput: string | undefined;
   readonly hasDebugLines: boolean;
   readonly hasUiOverlay: boolean;
+  readonly nativeUi?: 'compositor' | 'texture' | undefined;
   readonly hasOpaqueDepthSnapshot: boolean;
   readonly hasOpaqueColorSnapshot: boolean;
   readonly hasPlanarReflectionInline: boolean;
@@ -85,7 +87,8 @@ function serializeCameraCoreFlags(cam: KernelStandardCameraInput): string {
     boolBit(cam.surfaceMipBias !== undefined, 4) |
     boolBit(cam.lensFlare !== undefined, 5) |
     boolBit(hasCameraBarrelDistortion(cam), 6) |
-    boolBit(cameraOrthoFlag(cam) === 1, 7);
+    boolBit(cameraOrthoFlag(cam) === 1, 7) |
+    boolBit((cam.planarPrefilter?.prefilterRoughness ?? 0) > 0, 8);
   return [
     cam.sampleCount ?? 1,
     flags,
@@ -147,9 +150,10 @@ function serializeEnvironmentAndOutputInput(
       ? Math.round(input.renderScale * 100)
       : 100;
   return [
-    quantizedScale,
+    input.fixedSceneScale ? `fixed-${input.renderScale}` : quantizedScale,
     input.geometryLane ?? '',
     input.forwardScreenRoute ?? '',
+    input.forwardSsaoScale ?? 1,
     input.outputContract ?? '',
     input.outputDither ?? '',
     input.premultipliedAlpha ?? '',
@@ -212,7 +216,7 @@ function buildMemoSignature(m: StandardTopologyMemoInput): string {
     boolBit(m.supportsHzbOcclusion, 14) |
     boolBit(m.supportsDepth32FloatStencil8, 15) |
     boolBit(inp.deferredPath === true, 16) |
-    boolBit(inp.forwardPrepass !== false, 17) |
+    boolBit(inp.forwardPrepass === false, 17) |
     boolBit(inp.directOutput === true, 18) |
     boolBit(inp.directNeedsPresentBlit === true, 19) |
     boolBit(inp.mrtGBuffer === true, 20) |
@@ -242,7 +246,12 @@ function buildMemoSignature(m: StandardTopologyMemoInput): string {
     boolBit(m.forwardScreenShadowNeutral === true, 9) |
     boolBit(m.hasForwardOnlyDeferredMat, 10) |
     boolBit(m.hasFullDeferredContextYMat, 11) |
-    boolBit(m.hasDeferredGbufferMat, 12);
+    boolBit(m.hasDeferredGbufferMat, 12) |
+    boolBit(isVirtualShadowMapOptionEnabled(inp.virtualShadowMap), 13) |
+    boolBit(m.nativeUi === 'compositor', 14) |
+    boolBit(m.nativeUi === 'texture', 15) |
+    boolBit(inp.forwardPrepass === 'auto', 16) |
+    boolBit(inp.forwardPrepass === true, 17);
 
   return [
     m.width,
@@ -299,13 +308,12 @@ export function buildStandardTopologyMemoInput(
   effectiveOutputFormat: GPUTextureFormat,
   effectiveHeadless: boolean,
   effectiveHdrFormat: GPUTextureFormat,
-  forwardScreenShadow:
-    | { readonly format: 'r8unorm' | 'rgba8unorm'; readonly neutral: boolean }
-    | undefined,
+  forwardScreenShadow: KernelStandardGraphTopology['forwardScreenShadow'],
   forwardScreenRouteInput: string | undefined,
   flags: {
     readonly hasDebugLines: boolean;
     readonly hasUiOverlay: boolean;
+    readonly nativeUi?: 'compositor' | 'texture' | undefined;
     readonly hasOpaqueDepthSnapshot: boolean;
     readonly hasOpaqueColorSnapshot: boolean;
     readonly hasPlanarReflectionInline: boolean;
@@ -337,7 +345,9 @@ export function buildStandardTopologyMemoInput(
     effectiveOutputFormat,
     effectiveHeadless,
     effectiveHdrFormat,
-    forwardScreenShadowFormat: forwardScreenShadow?.format,
+    forwardScreenShadowFormat: forwardScreenShadow?.sceneReceiver
+      ? 'scene'
+      : forwardScreenShadow?.format,
     forwardScreenShadowNeutral: forwardScreenShadow?.neutral,
     forwardScreenRouteInput,
     ...flags,

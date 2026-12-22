@@ -18,7 +18,7 @@ fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
 fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   var parameters: VfxParameters;
   _ = parameters.intensity;
-  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let life = saturate((*particle).age / (*particle).lifetime);
   let flicker = sin(f32(ctx.tick) * 0.7 + f32(ctx.particleId) * 2.3) * 0.018;
   (*particle).position.y += flicker;
   (*particle).color.a = (1.0 - life) * 0.9;

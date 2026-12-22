@@ -4,6 +4,7 @@
 // - Per-(view, asset, capacityTier, chunk) 2D-batched dynamic GPU buffer pooling, 192-index stride alignment & recovery
 // - Zero-latency CPU cut-signature mirror keyed per (view, objectId, meshId, generation) + split CPU/memory diagnostics
 
+import { analyzeSurfaceV1Module } from '../../kernel/index.js';
 import type {
   DirectRowIndirectMaterialMeta,
   DirectRowIndirectObjectInfo,
@@ -22,11 +23,19 @@ import {
 } from '../scene-delta.js';
 import { extractFrustumPlanes } from '../shadow-cache.js';
 import type { CachedMaterialRecord, CachedMeshRecord } from '../standard-renderer-resources.js';
+import { snapshotClusterLodConsumers } from './cluster-lod-consumers.js';
 import {
   buildClusterLodHierarchy,
+  buildOrthographicGroupErrors,
   CLUSTER_LOD_VISIBLE_RECORD_BYTES,
   type ClusterLodHierarchyData,
 } from './cluster-lod-hierarchy.js';
+import { ClusterLodHzb, canOcclude } from './cluster-lod-hzb.js';
+import {
+  groupMultiMaterialCandidatesIntoTuples,
+  type ValidatedClusterLodMaterialPack,
+  validateAndPackClusterLodMaterialTables,
+} from './cluster-lod-multimaterial.js';
 import {
   buildClusterLodAssetTierProxy,
   type ClusterLodAssetTierProxy,
@@ -64,6 +73,7 @@ import {
   type ClusterLodCpuSelectionMode,
   type ClusterLodFrameDiagnostics,
   type ClusterLodGpuBatchReadback,
+  type ClusterLodGpuInstanceReadback,
   type ClusterLodGpuReadbackSnapshot,
   type ClusterLodGpuTraversalMode,
   type ClusterLodGpuViewReadback,
@@ -113,6 +123,9 @@ export interface RegisteredClusterLodAsset {
   readonly meshId: MeshId;
   readonly generation: number;
   readonly tables: ClusterLodAssetTables;
+  readonly sectionCount: number;
+  readonly materialSlots: readonly number[];
+  readonly fallbackSubmeshes: ValidatedClusterLodMaterialPack['fallbackSubmeshes'];
   readonly groupLevelZeroBased: boolean;
   readonly maxLodLevel: number;
   readonly outputCapacity: number;
@@ -128,7 +141,66 @@ export interface RegisteredClusterLodAsset {
   readonly fallbackIndexBuffer: BufferId;
 }
 
+// The selection shader ignores the world transform and camera for flat orthographic
+// views. Its remaining inputs are the exact packed words from uniformScale through
+// overrideProjectedScale, including material leader, fallback range and capacity.
+const SHADOW_CUT_KEY_OFFSET = 23 * 4;
+const SHADOW_CUT_KEY_BYTES = CLUSTER_LOD_SELECT_UNIFORM_BYTES - SHADOW_CUT_KEY_OFFSET;
+const MAX_SHADOW_KEY_BYTES_PER_BATCH = 64 * 1024;
+
+interface ShadowCutRecord {
+  readonly key: Uint8Array;
+  size: number;
+  status: 'prepared' | 'encoded' | 'submitted';
+}
+
+function stageShadowCut(
+  st: DynamicBatchState,
+  input: ClusterLodPrepareViewInput,
+  packed: Uint8Array,
+  batchSize: number,
+): boolean {
+  if (
+    !input.reuseShadowCuts ||
+    !input.view.isShadow ||
+    !input.view.isOrthographic ||
+    input.view.orthographicCutOnly ||
+    input.gpuTraversalMode === 'hierarchy-frustum' ||
+    batchSize * SHADOW_CUT_KEY_BYTES > MAX_SHADOW_KEY_BYTES_PER_BATCH
+  ) {
+    st.shadowCut = undefined;
+    return false;
+  }
+  const record = st.shadowCut ?? {
+    key: new Uint8Array(
+      Math.min(MAX_SHADOW_KEY_BYTES_PER_BATCH, st.batchCapacity * SHADOW_CUT_KEY_BYTES),
+    ),
+    size: 0,
+    status: 'prepared',
+  };
+  let matches = record.status === 'submitted' && record.size === batchSize;
+  for (let i = 0; i < batchSize; i++) {
+    const offset = i * CLUSTER_LOD_SELECT_UNIFORM_BYTES + SHADOW_CUT_KEY_OFFSET;
+    const slot = i * SHADOW_CUT_KEY_BYTES;
+    for (let j = 0; j < SHADOW_CUT_KEY_BYTES; j++) {
+      const value = packed[offset + j] as number;
+      if (value !== record.key[slot + j]) {
+        matches = false;
+        record.key[slot + j] = value;
+      }
+    }
+  }
+  if (!matches) record.status = 'prepared';
+  record.size = batchSize;
+  st.shadowCut = record;
+  return matches;
+}
+
 interface DynamicBatchState {
+  readonly viewKey: string;
+  readonly groupKey: string;
+  chunkStart: number;
+  shadowCut?: ShadowCutRecord | undefined;
   meshId: MeshId;
   assetGeneration: number;
   tierIndex: number;
@@ -172,6 +244,9 @@ export interface ClusterLodHierarchyTraverseDispatch {
 }
 
 export interface ClusterLodBatchDispatchPlan {
+  readonly reuseSelection?: boolean;
+  readonly shadowCut?: ShadowCutRecord | undefined;
+  readonly emitWorkgroupsX?: number;
   readonly batchKey: string;
   readonly tierIndex: number;
   readonly asset: RegisteredClusterLodAsset;
@@ -180,7 +255,8 @@ export interface ClusterLodBatchDispatchPlan {
   readonly outputStrideU32: number;
   readonly debugTriStride: number;
   readonly emitDebugMeta: boolean;
-  readonly decisionsOnly?: boolean | undefined;
+  /** Nonzero for an orthographic window consumer that owns selection and emission. */
+  readonly orthographicErrorsBuffer: BufferId;
   readonly batchUniformBytes: Uint8Array;
   readonly selectParamsBuffer: BufferId;
   readonly decisionsBuffer: BufferId;
@@ -194,6 +270,7 @@ export interface ClusterLodBatchDispatchPlan {
 export type ClusterLodInstanceDispatchPlan = ClusterLodBatchDispatchPlan;
 
 export interface ClusterLodPreparedViewPlan {
+  readonly occlusion?: ClusterLodHzb | undefined;
   readonly viewKey: string;
   readonly isShadow: boolean;
   readonly active: boolean;
@@ -206,6 +283,8 @@ export interface ClusterLodPreparedViewPlan {
   readonly maxLodLevel: number;
   readonly draws: readonly ClusterLodPreparedInstanceDraw[];
   readonly dispatches: readonly ClusterLodBatchDispatchPlan[];
+  /** Admitted rigid rows rejected by this view's bounds test. Other missing rows need fallback. */
+  readonly frustumCulledObjectIds?: readonly number[] | undefined;
   readonly failedObjectIds: readonly number[];
   readonly diagnostics: ClusterLodViewDiagnostics;
 }
@@ -215,12 +294,15 @@ export interface ClusterLodPrepareViewInput {
   readonly emitDebugMeta: boolean;
   readonly view: ClusterLodViewInput;
   readonly layerMask: number;
+  /** Reuse submitted flat orthographic shadow index streams with identical selection inputs. */
+  readonly reuseShadowCuts?: boolean | undefined;
   readonly overrideProjectedScale?: number | undefined;
   readonly outputCapacityOverride?: number | undefined;
   readonly maxBatchByteBudgetOverride?: number | undefined;
   readonly tierSafetyMultiplier?: number | undefined;
   readonly motionHistoryMode?: ClusterLodMotionHistoryMode | undefined;
   readonly cpuSelectionMode?: ClusterLodCpuSelectionMode | undefined;
+  readonly twoPassOcclusion?: boolean | undefined;
   readonly gpuTraversalMode?: ClusterLodGpuTraversalMode | undefined;
   readonly maxVisibleClustersOverride?: number | undefined;
   readonly rowToObjectId: ArrayLike<number> | undefined;
@@ -236,6 +318,14 @@ interface CutEvalSummary {
   readonly selectedIndices: number;
   readonly overflow: boolean;
   readonly levelHistogram: number[];
+}
+
+interface OrthographicCut {
+  readonly errors: Float32Array;
+  buffer: BufferId;
+  bytes: number;
+  lastSeenFrame: number;
+  last?: { scale: number; capacity: number; summary: CutEvalSummary };
 }
 
 interface CandidateClusterRow {
@@ -255,9 +345,11 @@ interface EvaluatedCandidateRow {
   readonly tierIndex: 0 | 1 | 2 | 3;
   readonly tierStrideU32: number;
   readonly slotLogicalCap: number;
+  readonly countInstanceStats?: boolean | undefined;
 }
 
 interface AssetBatchLayout {
+  readonly emitWorkgroupsX: number;
   readonly tierIndex: 0 | 1 | 2 | 3;
   readonly cap: number;
   readonly decisionStrideU32: number;
@@ -268,6 +360,7 @@ interface AssetBatchLayout {
 }
 
 interface ViewPlanAccumulator {
+  reusedShadowBatches: number;
   readonly draws: ClusterLodPreparedInstanceDraw[];
   readonly dispatches: ClusterLodBatchDispatchPlan[];
   readonly failedObjectIds: number[];
@@ -648,6 +741,7 @@ export function validateClusterLodAssetTables(t: ClusterLodAssetTables):
       readonly groupLevelZeroBased: boolean;
       readonly maxLodLevel: number;
       readonly defaultCapacity: number;
+      readonly materialPack: ValidatedClusterLodMaterialPack;
     }
   | { readonly ok: false; readonly detail: string } {
   const sizesMatch =
@@ -668,8 +762,11 @@ export function validateClusterLodAssetTables(t: ClusterLodAssetTables):
   if (!lv.ok) return lv;
   const cv = validateClustersInputsAndIndices(t, lv.groupLevelIndex);
   if (!cv.ok) return cv;
+  const matPack = validateAndPackClusterLodMaterialTables(t);
+  if (!matPack.ok) return matPack;
   return {
     ok: true,
+    materialPack: matPack,
     levelRanges: lv.ranges,
     groupLevelZeroBased: lv.zeroBased,
     maxLodLevel: lv.maxLvl,
@@ -860,6 +957,7 @@ function selectCapacityTierForCandidate(
   rawEval: CutEvalSummary,
   assetMaxCap: number,
   safetyMultiplier: number | undefined,
+  explicitCapacity: boolean,
 ): { readonly tierIndex: 0 | 1 | 2 | 3; readonly tierStrideU32: number } {
   const fullStride = alignUp(Math.max(4, assetMaxCap), CLUSTER_LOD_OUTPUT_STRIDE_ALIGN_U32);
   if (fullStride <= CLUSTER_LOD_TIER_SMALL_MAX_INDICES) {
@@ -894,7 +992,14 @@ function selectCapacityTierForCandidate(
   ) {
     return { tierIndex: 2, tierStrideU32: CLUSTER_LOD_TIER_LARGE_MAX_INDICES };
   }
-  return { tierIndex: 3, tierStrideU32: fullStride };
+  // An explicit fourth-tier capacity defines the requested buffer layout.
+  if (explicitCapacity) return { tierIndex: 3, tierStrideU32: fullStride };
+  // Keep the public fourth tier, but pool large cuts in aligned 128K-triangle
+  // increments. The safety multiplier and the asset limit still apply.
+  return {
+    tierIndex: 3,
+    tierStrideU32: Math.min(fullStride, alignUp(est, CLUSTER_LOD_TIER_LARGE_MAX_INDICES)),
+  };
 }
 
 function doesAssetExceedWorkgroupLimits(asset: RegisteredClusterLodAsset, maxWg: number): boolean {
@@ -907,6 +1012,20 @@ function doesAssetExceedWorkgroupLimits(asset: RegisteredClusterLodAsset, maxWg:
   return false;
 }
 
+function visibleStride(
+  asset: RegisteredClusterLodAsset,
+  input: ClusterLodPrepareViewInput,
+): number {
+  if (input.view.orthographicCutOnly || input.gpuTraversalMode !== 'hierarchy-frustum') return 0;
+  return Math.max(
+    1,
+    Math.min(
+      asset.tables.clusterCount,
+      input.maxVisibleClustersOverride ?? asset.tables.clusterCount,
+    ),
+  );
+}
+
 function computeAssetBatchLayout(
   asset: RegisteredClusterLodAsset,
   tierIndex: 0 | 1 | 2 | 3,
@@ -916,6 +1035,7 @@ function computeAssetBatchLayout(
   maxWg: number,
   hardMaxBytes: number,
   overrideBudgetBytes: number | undefined,
+  visibleRecords: number,
 ): AssetBatchLayout | ClusterLodRejectionReason {
   if (doesAssetExceedWorkgroupLimits(asset, maxWg)) {
     return 'device-limits-insufficient';
@@ -933,7 +1053,7 @@ function computeAssetBatchLayout(
     ? alignUp(Math.max(1, Math.ceil(outputStrideU32 / 3)), CLUSTER_LOD_DEBUG_TRI_STRIDE_ALIGN)
     : 0;
 
-  const outBytes = outputStrideU32 * 4;
+  const outBytes = Math.max(outputStrideU32 * 4, visibleRecords * CLUSTER_LOD_VISIBLE_RECORD_BYTES);
   const decBytes = decisionStrideU32 * 4;
   const dbgBytes = debugTriStride * CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES;
   if (outBytes > hardMaxBytes || decBytes > hardMaxBytes || dbgBytes > hardMaxBytes) {
@@ -960,6 +1080,7 @@ function computeAssetBatchLayout(
     decisionStrideU32,
     outputStrideU32,
     debugTriStride,
+    emitWorkgroupsX: Math.min(maxWg, Math.max(1, Math.ceil(asset.tables.clusterCount / 4))),
     maxBatchSize: computeCap(effBudget),
     hardMaxBatchSize,
   };
@@ -970,22 +1091,27 @@ function canReuseBatchCoreBuffers(
   asset: RegisteredClusterLodAsset,
   batchSize: number,
   layout: AssetBatchLayout,
-  decisionsOnly: boolean,
+  orthographicCutOnly: boolean,
 ): boolean {
   return (
     st.meshId === asset.meshId &&
     st.assetGeneration === asset.generation &&
     st.batchCapacity >= batchSize &&
+    // Lazy debug allocation covers every cached slot, including spare capacity.
+    st.batchCapacity <= layout.hardMaxBatchSize &&
     st.decisionStrideU32 >= layout.decisionStrideU32 &&
-    (decisionsOnly ||
-      (st.outputIndexBuffer !== 0 &&
+    (orthographicCutOnly
+      ? st.decisionsBuffer === 0
+      : st.outputIndexBuffer !== 0 &&
         st.drawPairsBuffer !== 0 &&
-        st.outputStrideU32 >= layout.outputStrideU32))
+        st.outputStrideU32 >= layout.outputStrideU32)
   );
 }
 
 export class ClusterLodController {
+  private hzb?: ClusterLodHzb | undefined;
   private readonly assetsByMeshId = new Map<MeshId, RegisteredClusterLodAsset>();
+  private readonly orthographicCuts = new Map<RegisteredClusterLodAsset, OrthographicCut>();
   private readonly batchStates = new Map<string, DynamicBatchState>();
   private readonly cutHistory = new Map<string, InstanceCutHistoryEntry>();
   private readonly retiredBuffers: BufferId[] = [];
@@ -1017,6 +1143,7 @@ export class ClusterLodController {
   private staticAssetBufferBytes = 0;
   private peakDynamicBufferBytes = 0;
 
+  private pendingReadbacks: { active: number; expired: Set<number> } | undefined;
   private readonly framePlans: ClusterLodPreparedViewPlan[] = [];
   private mainViewPlan: ClusterLodPreparedViewPlan | undefined;
   private lastFrameDiagnostics: ClusterLodFrameDiagnostics | undefined;
@@ -1072,8 +1199,23 @@ export class ClusterLodController {
     this.beginFrameInternal(false);
   }
 
-  endBatch(): void {
+  // Recording a compute pass alone cannot publish its buffers. For composite
+  // submissions wait for the outer batch to succeed before publishing any cuts.
+  commitSubmittedShadowCuts(): void {
+    if (this.inExternalBatch) return;
+    this.hzb?.commit();
+    for (const plan of this.framePlans) {
+      if (!plan.isShadow) continue;
+      for (const batch of plan.dispatches) {
+        const cut = batch.shadowCut;
+        if (cut?.status === 'encoded') cut.status = 'submitted';
+      }
+    }
+  }
+
+  endBatch(submitted = false): void {
     this.inExternalBatch = false;
+    if (submitted) this.commitSubmittedShadowCuts();
     this.endFrameInternal();
   }
 
@@ -1098,6 +1240,7 @@ export class ClusterLodController {
     this.inBatch = true;
     this.frameEnabled = enabled;
     this.frameCounter++;
+    this.hzb?.beginFrame();
     this.framePlans.length = 0;
     this.mainViewPlan = undefined;
     this.frameCpuCutEvalMs = 0;
@@ -1115,9 +1258,9 @@ export class ClusterLodController {
     this.frameFallbackReasons.set(reason, (this.frameFallbackReasons.get(reason) ?? 0) + count);
   }
 
-  private retireBuffer(id: BufferId | undefined): void {
+  private retireBuffer(id: BufferId | undefined, lastUse = this.frameCounter): void {
     if (id === undefined || id === 0) return;
-    if (this.inBatch) this.retiredBuffers.push(id);
+    if (this.inBatch && lastUse === this.frameCounter) this.retiredBuffers.push(id);
     else this.assets.destroyBuffer(id);
   }
 
@@ -1149,6 +1292,7 @@ export class ClusterLodController {
     let sum =
       this.rowSliceBuffer !== undefined ? this.rowSliceCapacity * CLUSTER_LOD_SLICE_ALIGN_BYTES : 0;
     if (this.dummyDebugBuffer !== undefined) sum += 16;
+    sum += this.hzb?.bufferBytes ?? 0;
     for (const st of this.batchStates.values()) {
       sum += st.coreBufferBytes + st.debugBufferBytes + st.traverseBufferBytes;
     }
@@ -1174,6 +1318,9 @@ export class ClusterLodController {
       meshId,
       generation: nextGen,
       tables,
+      sectionCount: val.materialPack.sectionCount,
+      materialSlots: val.materialPack.materialSlots,
+      fallbackSubmeshes: val.materialPack.fallbackSubmeshes,
       groupLevelZeroBased: val.groupLevelZeroBased,
       maxLodLevel: val.maxLodLevel,
       outputCapacity: val.defaultCapacity,
@@ -1235,11 +1382,7 @@ export class ClusterLodController {
     readonly reason?: ClusterLodRejectionReason;
     readonly detail?: string;
   } {
-    const srcIdxBytes = new Uint8Array(
-      tables.indices.buffer,
-      tables.indices.byteOffset,
-      tables.indices.byteLength,
-    );
+    const srcIdxBytes = val.materialPack.gpuSourceIndicesBytes;
     const fbIdxBytes = new Uint8Array(
       tables.fallbackIndices.buffer,
       tables.fallbackIndices.byteOffset,
@@ -1301,6 +1444,9 @@ export class ClusterLodController {
       meshId,
       generation: nextGen,
       tables,
+      sectionCount: val.materialPack.sectionCount,
+      materialSlots: val.materialPack.materialSlots,
+      fallbackSubmeshes: val.materialPack.fallbackSubmeshes,
       groupLevelZeroBased: val.groupLevelZeroBased,
       maxLodLevel: val.maxLodLevel,
       outputCapacity: val.defaultCapacity,
@@ -1320,6 +1466,8 @@ export class ClusterLodController {
   }
 
   private destroyRegisteredAssetBuffers(rec: RegisteredClusterLodAsset): void {
+    this.retireBuffer(this.orthographicCuts.get(rec)?.buffer);
+    this.orthographicCuts.delete(rec);
     this.retireBuffer(rec.groupsBuffer);
     this.retireBuffer(rec.clustersBuffer);
     this.retireBuffer(rec.inputsBuffer);
@@ -1350,29 +1498,69 @@ export class ClusterLodController {
     }
     for (const [key, entry] of this.cutHistory) {
       if (entry.meshId === meshId) {
-        this.cutHistory.delete(key);
+        this.cutHistory.set(key, { ...entry, assetGeneration: -1 });
       }
     }
   }
 
   private destroyBatchState(st: DynamicBatchState): void {
-    this.retireBuffer(st.selectParamsBuffer);
-    this.retireBuffer(st.decisionsBuffer);
-    this.retireBuffer(st.countersBuffer);
-    this.retireBuffer(st.outputIndexBuffer);
-    this.retireBuffer(st.drawPairsBuffer);
-    this.retireBuffer(st.debugTriMetaBuffer);
-    this.retireBuffer(st.traverseCountersBuffer);
-    this.retireBuffer(st.visibleRecordsBuffer);
+    this.retireBuffer(st.selectParamsBuffer, st.lastSeenFrame);
+    this.retireBuffer(st.decisionsBuffer, st.lastSeenFrame);
+    this.retireBuffer(st.countersBuffer, st.lastSeenFrame);
+    this.retireBuffer(st.outputIndexBuffer, st.lastSeenFrame);
+    this.retireBuffer(st.drawPairsBuffer, st.lastSeenFrame);
+    this.retireBuffer(st.debugTriMetaBuffer, st.lastSeenFrame);
+    this.retireBuffer(st.traverseCountersBuffer, st.lastSeenFrame);
+    this.retireBuffer(st.visibleRecordsBuffer, st.lastSeenFrame);
   }
 
-  private pruneStaleDynamicStates(): void {
+  // Previous submissions have already consumed their plans. Free cold chunks
+  // before reserving a different stride, preserving earlier views in this batch.
+  private trimUnusedViewBatches(
+    viewKey: string,
+    grouped: ReadonlyMap<string, readonly EvaluatedCandidateRow[]>,
+  ): void {
+    let idleBytesLeft = CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES;
     for (const [key, st] of this.batchStates) {
-      if (this.frameCounter - st.lastSeenFrame > 2) {
+      if (st.viewKey !== viewKey) continue;
+      // Repeating a view in a composite submission must not overwrite its
+      // previous draw pairs. Defer destruction until that submission is over.
+      if (st.lastSeenFrame === this.frameCounter) {
         this.destroyBatchState(st);
         this.batchStates.delete(key);
         continue;
       }
+      if ((grouped.get(st.groupKey)?.length ?? 0) > st.chunkStart) continue;
+      const bytes = st.coreBufferBytes + st.debugBufferBytes + st.traverseBufferBytes;
+      if (bytes <= idleBytesLeft) {
+        idleBytesLeft -= bytes;
+        continue;
+      }
+      this.destroyBatchState(st);
+      this.batchStates.delete(key);
+    }
+  }
+
+  private pruneStaleDynamicStates(): void {
+    for (const [asset, cut] of this.orthographicCuts) {
+      if (this.frameCounter - cut.lastSeenFrame <= 2) continue;
+      this.retireBuffer(cut.buffer);
+      asset.staticBufferBytes -= cut.bytes;
+      this.staticAssetBufferBytes -= cut.bytes;
+      this.orthographicCuts.delete(asset);
+    }
+    // A new stride creates a different pool key. Bound all cold tiers together
+    // while retaining small batches for brief camera reversals.
+    let idleBytesLeft = CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES;
+    for (const [key, st] of this.batchStates) {
+      const age = this.frameCounter - st.lastSeenFrame;
+      const bytes = st.coreBufferBytes + st.debugBufferBytes + st.traverseBufferBytes;
+      if (age > 2 || (age > 0 && bytes > idleBytesLeft)) {
+        this.destroyBatchState(st);
+        this.batchStates.delete(key);
+        continue;
+      }
+      if (age > 0) idleBytesLeft -= bytes;
       if (st.debugTriMetaBuffer !== undefined && this.frameCounter - st.lastDebugFrame > 2) {
         this.retireBuffer(st.debugTriMetaBuffer);
         st.debugTriMetaBuffer = undefined;
@@ -1400,7 +1588,9 @@ export class ClusterLodController {
     this.rowSliceCapacity = 0;
     this.staticAssetBufferBytes = 0;
     this.peakDynamicBufferBytes = 0;
+    this.pendingReadbacks = undefined;
     this.retiredBuffers.length = 0;
+    this.orthographicCuts.clear();
     this.batchStates.clear();
     this.cutHistory.clear();
     this.assetsByMeshId.clear();
@@ -1412,6 +1602,8 @@ export class ClusterLodController {
   }
 
   dispose(): void {
+    this.hzb?.dispose();
+    this.hzb = undefined;
     this.flushRetiredBuffers();
     for (const rec of this.assetsByMeshId.values()) this.destroyRegisteredAssetBuffers(rec);
     this.assetsByMeshId.clear();
@@ -1425,6 +1617,7 @@ export class ClusterLodController {
     this.rowSliceCapacity = 0;
     this.staticAssetBufferBytes = 0;
     this.peakDynamicBufferBytes = 0;
+    this.pendingReadbacks = undefined;
     this.flushRetiredBuffers();
     for (const s of [
       this.initShader,
@@ -1444,6 +1637,37 @@ export class ClusterLodController {
     this.traverseShader = undefined;
     this.emitVisibleShader = undefined;
     this.debugRasterShader = undefined;
+  }
+
+  private checkMaterialRejection(
+    objFlags: number,
+    mat: CachedMaterialRecord,
+  ): ClusterLodRejectionReason | undefined {
+    if (
+      (mat.input.displacementMode ?? 0) !== 0 ||
+      mat.input.extendedMaps?.displacementTexture !== undefined
+    ) {
+      return 'skinned-or-deformed';
+    }
+    const customWgsl =
+      mat.input.visibilitySurfaceSpec?.surfaceModuleWgsl ?? mat.input.surfaceModuleWgsl;
+    let effectiveCanDiscard = mat.canDiscard;
+    if (typeof customWgsl === 'string' && customWgsl.length > 0) {
+      const surfaceInfo = analyzeSurfaceV1Module(
+        customWgsl,
+        mat.input.shadingModel ?? 'standard',
+        mat.input.surfaceSwitches,
+      );
+      if (surfaceInfo.hasDeformVertex) return 'skinned-or-deformed';
+      if (surfaceInfo.hasFinishSurface) return 'non-opaque-or-multi-material';
+      effectiveCanDiscard = /\bdiscard\b/.test(customWgsl);
+    }
+    const nonOpaqueFlags = OBJ_FLAG_TRANSPARENT | OBJ_FLAG_MASKED;
+    const isNonOpaqueMat =
+      mat.transparent || mat.masked || effectiveCanDiscard || (mat.input.alphaCutoff ?? 0) > 0;
+    return (objFlags & nonOpaqueFlags) !== 0 || isNonOpaqueMat
+      ? 'non-opaque-or-multi-material'
+      : undefined;
   }
 
   checkObjectAdmission(
@@ -1470,11 +1694,23 @@ export class ClusterLodController {
     if ((mesh.topologyCode ?? 0) !== 0) {
       return { eligible: false, reason: 'non-triangle-list' };
     }
-    const nonOpaqueFlags = OBJ_FLAG_TRANSPARENT | OBJ_FLAG_MASKED;
-    const isNonOpaqueMat =
-      mat.transparent || mat.masked || mat.canDiscard || (mat.input.alphaCutoff ?? 0) > 0;
-    if (mesh.submeshes.length > 1 || (obj.objFlags & nonOpaqueFlags) !== 0 || isNonOpaqueMat) {
-      return { eligible: false, reason: 'non-opaque-or-multi-material' };
+    const expectedSubs = Math.max(1, asset.sectionCount);
+    if (
+      mesh.submeshes.length !== expectedSubs ||
+      obj.submeshStart < 0 ||
+      obj.submeshStart >= expectedSubs
+    ) {
+      return {
+        eligible: false,
+        reason:
+          expectedSubs === 1 && mesh.submeshes.length > 1
+            ? 'non-opaque-or-multi-material'
+            : 'invalid-cluster-tables',
+      };
+    }
+    const matDisq = this.checkMaterialRejection(obj.objFlags, mat);
+    if (matDisq !== undefined) {
+      return { eligible: false, reason: matDisq };
     }
     const uniformScale = extractRigidUniformPositiveScale(obj.world, obj.offset);
     if (uniformScale === undefined) {
@@ -1585,6 +1821,40 @@ export class ClusterLodController {
     return Boolean(this.traverseShader && this.emitVisibleShader);
   }
 
+  private orthographicCut(asset: RegisteredClusterLodAsset): OrthographicCut {
+    let cut = this.orthographicCuts.get(asset);
+    if (!cut) {
+      cut = {
+        errors: buildOrthographicGroupErrors(asset.tables, asset.levelRanges),
+        bytes: 0,
+        buffer: 0 as BufferId,
+        lastSeenFrame: this.frameCounter,
+      };
+      this.orthographicCuts.set(asset, cut);
+    }
+    cut.lastSeenFrame = this.frameCounter;
+    return cut;
+  }
+
+  private ensureOrthographicCut(asset: RegisteredClusterLodAsset): BufferId {
+    const cut = this.orthographicCut(asset);
+    if (cut.buffer) return cut.buffer;
+    const errors = cut.errors;
+    const bytes = alignedGpuBufferBytes(errors.byteLength);
+    const buffer = this.createSeededBuffer(
+      bytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      `cluster-lod.orthographic-errors.m${asset.meshId}`,
+      new Uint8Array(errors.buffer),
+    );
+    if (!buffer) return 0 as BufferId;
+    cut.buffer = buffer;
+    cut.bytes = bytes;
+    asset.staticBufferBytes += bytes;
+    this.staticAssetBufferBytes += bytes;
+    return buffer;
+  }
+
   private ensureAssetHierarchyGpu(
     asset: RegisteredClusterLodAsset,
   ): RegisteredClusterLodHierarchyGpu | undefined {
@@ -1693,21 +1963,25 @@ export class ClusterLodController {
 
   private ensureBatchState(
     key: string,
+    viewKey: string,
+    groupKey: string,
+    chunkStart: number,
     asset: RegisteredClusterLodAsset,
     batchSize: number,
     layout: AssetBatchLayout,
     emitDebugMeta: boolean,
-    decisionsOnly: boolean,
+    orthographicCutOnly: boolean,
   ): DynamicBatchState | undefined {
     const existing = this.batchStates.get(key);
     if (
       existing !== undefined &&
-      canReuseBatchCoreBuffers(existing, asset, batchSize, layout, decisionsOnly)
+      canReuseBatchCoreBuffers(existing, asset, batchSize, layout, orthographicCutOnly)
     ) {
       if (emitDebugMeta && !this.ensureBatchDebugBuffer(existing, key, layout.debugTriStride)) {
         return undefined;
       }
       existing.lastSeenFrame = this.frameCounter;
+      existing.chunkStart = chunkStart;
       return existing;
     }
 
@@ -1718,29 +1992,22 @@ export class ClusterLodController {
     const batchCap = sameAsset
       ? Math.min(layout.hardMaxBatchSize, Math.max(batchSize, existing.batchCapacity * 2))
       : batchSize;
-    const decStride = sameAsset
-      ? Math.max(layout.decisionStrideU32, existing.decisionStrideU32)
-      : layout.decisionStrideU32;
-    const outStride = decisionsOnly
-      ? 0
-      : sameAsset
-        ? Math.max(layout.outputStrideU32, existing.outputStrideU32)
-        : layout.outputStrideU32;
-    const dbgStride = emitDebugMeta
-      ? Math.max(layout.debugTriStride, sameAsset ? existing.debugTriStride : 0)
-      : 0;
-
+    // The hard limit was computed for this layout. Multiplying its capacity
+    // by a previous, wider stride can exceed the per-buffer byte limit.
     return this.allocateFreshBatchState(
       key,
       asset,
       layout.tierIndex,
       batchCap,
-      decStride,
-      outStride,
-      dbgStride,
+      layout.decisionStrideU32,
+      orthographicCutOnly ? 0 : layout.outputStrideU32,
+      layout.debugTriStride,
       emitDebugMeta,
-      decisionsOnly,
+      orthographicCutOnly,
       existing,
+      viewKey,
+      groupKey,
+      chunkStart,
     );
   }
 
@@ -1748,11 +2015,11 @@ export class ClusterLodController {
     key: string,
     outRaw: number,
     drawRaw: number,
-    decisionsOnly: boolean,
+    orthographicCutOnly: boolean,
   ):
     | { readonly outIb: BufferId; readonly drawPairs: BufferId; readonly bytes: number }
     | undefined {
-    if (decisionsOnly) {
+    if (orthographicCutOnly) {
       return { outIb: 0 as BufferId, drawPairs: 0 as BufferId, bytes: 0 };
     }
     const outIb = this.createSeededBuffer(
@@ -1786,8 +2053,11 @@ export class ClusterLodController {
     outStride: number,
     dbgStride: number,
     emitDebugMeta: boolean,
-    decisionsOnly: boolean,
+    orthographicCutOnly: boolean,
     existing: DynamicBatchState | undefined,
+    viewKey: string,
+    groupKey: string,
+    chunkStart: number,
   ): DynamicBatchState | undefined {
     const selRaw = batchCap * CLUSTER_LOD_SELECT_UNIFORM_BYTES;
     const decRaw = batchCap * decStride * 4;
@@ -1799,21 +2069,25 @@ export class ClusterLodController {
       GPU_USAGE_STORAGE_COPY_DST_SRC,
       `cluster-lod.batch-select.${key}`,
     );
-    const decisionBuf = this.createSeededBuffer(
-      decRaw,
-      GPU_USAGE_STORAGE_COPY_DST_SRC,
-      `cluster-lod.batch-decisions.${key}`,
-    );
-    const countersBuf = this.createSeededBuffer(
-      cntRaw,
-      GPU_USAGE_STORAGE_COPY_DST_SRC,
-      `cluster-lod.batch-counters.${key}`,
-    );
+    const decisionBuf = orthographicCutOnly
+      ? (0 as BufferId)
+      : this.createSeededBuffer(
+          decRaw,
+          GPU_USAGE_STORAGE_COPY_DST_SRC,
+          `cluster-lod.batch-decisions.${key}`,
+        );
+    const countersBuf = orthographicCutOnly
+      ? (0 as BufferId)
+      : this.createSeededBuffer(
+          cntRaw,
+          GPU_USAGE_STORAGE_COPY_DST_SRC,
+          `cluster-lod.batch-counters.${key}`,
+        );
     const emitSet = this.allocateOptionalEmitBuffers(
       key,
       batchCap * outStride * 4,
       batchCap * CLUSTER_LOD_DRAW_PAIR_BYTES,
-      decisionsOnly,
+      orthographicCutOnly,
     );
     const debugBuf = emitDebugMeta
       ? this.createSeededBuffer(
@@ -1823,7 +2097,12 @@ export class ClusterLodController {
         )
       : undefined;
 
-    if (!selectBuf || !decisionBuf || !countersBuf || !emitSet || (emitDebugMeta && !debugBuf)) {
+    if (
+      !selectBuf ||
+      (!orthographicCutOnly && (!decisionBuf || !countersBuf)) ||
+      !emitSet ||
+      (emitDebugMeta && !debugBuf)
+    ) {
       for (const b of [
         selectBuf,
         decisionBuf,
@@ -1839,12 +2118,14 @@ export class ClusterLodController {
     if (existing !== undefined) this.destroyBatchState(existing);
     const coreBufferBytes =
       alignedGpuBufferBytes(selRaw) +
-      alignedGpuBufferBytes(decRaw) +
-      alignedGpuBufferBytes(cntRaw) +
+      (orthographicCutOnly ? 0 : alignedGpuBufferBytes(decRaw) + alignedGpuBufferBytes(cntRaw)) +
       emitSet.bytes;
     const debugBufferBytes = emitDebugMeta ? alignedGpuBufferBytes(dbgRaw) : 0;
 
     const next: DynamicBatchState = {
+      viewKey,
+      groupKey,
+      chunkStart,
       meshId: asset.meshId,
       assetGeneration: asset.generation,
       tierIndex,
@@ -1857,8 +2138,8 @@ export class ClusterLodController {
       debugBufferBytes,
       traverseBufferBytes: 0,
       selectParamsBuffer: selectBuf,
-      decisionsBuffer: decisionBuf,
-      countersBuffer: countersBuf,
+      decisionsBuffer: decisionBuf as BufferId,
+      countersBuffer: countersBuf as BufferId,
       outputIndexBuffer: emitSet.outIb,
       drawPairsBuffer: emitSet.drawPairs,
       debugTriMetaBuffer: debugBuf,
@@ -2011,6 +2292,22 @@ export class ClusterLodController {
     return { maxWg, hardMaxBytes };
   }
 
+  private attachOcclusion(
+    input: ClusterLodPrepareViewInput,
+    plan: ClusterLodPreparedViewPlan,
+  ): void {
+    if (
+      input.twoPassOcclusion &&
+      !input.view.isShadow &&
+      !input.view.orthographicCutOnly &&
+      !this.mainViewPlan &&
+      canOcclude(plan)
+    ) {
+      this.hzb ??= new ClusterLodHzb(this.assets, this.resolveDeviceBatchCaps().hardMaxBytes);
+      Object.assign(plan, { occlusion: this.hzb });
+    }
+  }
+
   prepareView(
     input: ClusterLodPrepareViewInput,
     supportsCompute: boolean,
@@ -2028,6 +2325,10 @@ export class ClusterLodController {
     const viewLodScale = computeViewLodScale(input.view);
     const cullVp = input.view.cullViewProjMatrix ?? input.view.viewProjMatrix;
     if (
+      (input.view.orthographicCutOnly &&
+        (!input.view.isShadow ||
+          !input.view.isOrthographic ||
+          input.overrideProjectedScale !== undefined)) ||
       !camBasis ||
       viewLodScale === undefined ||
       !isFiniteArray(input.view.viewProjMatrix, 0, 16) ||
@@ -2052,7 +2353,10 @@ export class ClusterLodController {
       needDebug,
       t0,
     );
-    this.framePlans.push(plan);
+    this.attachOcclusion(input, plan);
+    // activePlans is borrowed by the general selector. Window-owned plans
+    // never enter it, including when the frame bundle was already published.
+    if (!input.view.orthographicCutOnly) this.framePlans.push(plan);
     if (!input.view.isShadow && this.mainViewPlan === undefined) this.mainViewPlan = plan;
     return plan;
   }
@@ -2073,7 +2377,7 @@ export class ClusterLodController {
     activeGpuCount: number,
     maxShadow: number,
     out: CandidateClusterRow[],
-  ): 'skip' | 'admitted-gpu' | 'admitted-shadow-fb' | 'rejected' {
+  ): 'skip' | 'frustum-culled' | 'admitted-gpu' | 'admitted-shadow-fb' | 'rejected' {
     const obj = input.resolveObject(objectId);
     if (
       !obj ||
@@ -2102,7 +2406,7 @@ export class ClusterLodController {
         obj.localBoundsMax,
         this.frustumScratch,
       );
-    if (!inFrustum) return 'skip';
+    if (!inFrustum) return 'frustum-culled';
     const shadowFallbackOnly = input.view.isShadow && activeGpuCount >= maxShadow;
     if (shadowFallbackOnly) this.recordFallbackReason('output-capacity-exceeded');
     out.push({
@@ -2130,6 +2434,7 @@ export class ClusterLodController {
     const rowCount = rawRows.length;
     const rows = this.snapshotRows(rawRows);
     const candidates: CandidateClusterRow[] = [];
+    let frustumCulledObjectIds: number[] | undefined;
     let rejected = 0;
     let activeGpuCount = 0;
     const maxShadow = input.view.isShadow
@@ -2149,15 +2454,24 @@ export class ClusterLodController {
       );
       if (status === 'admitted-gpu') activeGpuCount++;
       else if (status === 'rejected') rejected++;
+      else if (status === 'frustum-culled' && !input.view.isShadow) {
+        frustumCulledObjectIds ??= [];
+        frustumCulledObjectIds.push(objectId);
+      }
     }
 
     if (candidates.length === 0) {
       this.frameCpuPrepareMs += performance.now() - viewStartMs;
-      return this.emptyViewPlan(input.view, undefined, rejected);
+      const empty = this.emptyViewPlan(input.view, undefined, rejected);
+      return frustumCulledObjectIds ? { ...empty, frustumCulledObjectIds } : empty;
     }
 
     const priorDraws = this.framePlans.reduce((acc, p) => acc + p.draws.length, 0);
-    const rowSliceBuf = this.ensureRowSliceBuffer(priorDraws + candidates.length);
+    // A window draw carries its own scene row. Growing the regular draw
+    // buffer here could retire a main-view binding that is still in use.
+    const rowSliceBuf = input.view.orthographicCutOnly
+      ? (0 as BufferId)
+      : this.ensureRowSliceBuffer(priorDraws + candidates.length);
     if (rowSliceBuf === undefined) {
       this.recordFallbackReason('gpu-resource-allocation-failed');
       this.frameCpuPrepareMs += performance.now() - viewStartMs;
@@ -2180,6 +2494,7 @@ export class ClusterLodController {
       needDebug,
       rejected,
       viewStartMs,
+      frustumCulledObjectIds,
     );
   }
 
@@ -2189,6 +2504,12 @@ export class ClusterLodController {
     rowSliceBuf: BufferId,
     sliceByteOffset: number,
   ): ClusterLodPreparedInstanceDraw {
+    const subIdx = Math.max(0, Math.min(c.asset.sectionCount - 1, c.obj.submeshStart));
+    const fbSub = c.asset.fallbackSubmeshes[subIdx] ?? {
+      firstIndex: 0,
+      indexCount: c.asset.tables.fallbackIndices.length,
+      materialSlot: 0,
+    };
     return {
       instanceKey: instKey,
       objectId: c.objectId,
@@ -2201,8 +2522,11 @@ export class ClusterLodController {
       vertexLayoutId: c.mesh.skinned ? 2 : 1,
       vertexStrideBytes: resolveVertexStrideBytes(c.mesh),
       hasSplitStreams: c.mesh.hasSplitStreams === true,
+      submeshIndex: subIdx,
+      materialSlot: fbSub.materialSlot,
       outputCapacity: 0,
-      fallbackIndexCount: c.asset.tables.fallbackIndices.length,
+      fallbackFirstIndex: fbSub.firstIndex,
+      fallbackIndexCount: fbSub.indexCount,
       selectedIndexBuffer: 0 as BufferId,
       selectedFirstIndex: 0,
       fallbackIndexBuffer: c.asset.fallbackIndexBuffer,
@@ -2259,7 +2583,7 @@ export class ClusterLodController {
       const c = chunk[i] as CandidateClusterRow;
       const slotIndex = priorDraws + acc.draws.length;
       const sliceByteOffset = slotIndex * CLUSTER_LOD_SLICE_ALIGN_BYTES;
-      this.rowSliceWords[slotIndex * wordsPerSlice] = c.sceneRow >>> 0;
+      if (rowSliceBuf) this.rowSliceWords[slotIndex * wordsPerSlice] = c.sceneRow >>> 0;
       acc.draws.push(
         this.buildFallbackOnlyDraw(c, `${viewKey}:${c.objectId}`, rowSliceBuf, sliceByteOffset),
       );
@@ -2316,6 +2640,31 @@ export class ClusterLodController {
     }
   }
 
+  // The shadow cut has no temporal signature. For a directional light the
+  // scale and capacity are the only per-instance inputs to its CPU summary.
+  // Cache one exact result per asset, never a world matrix or a frame.
+  private evaluateOrthographicCut(
+    asset: RegisteredClusterLodAsset,
+    uniformScale: number,
+    viewLodScale: number,
+    capacity: number,
+  ): CutEvalSummary {
+    const scale = Math.fround(viewLodScale * uniformScale);
+    const cut = this.orthographicCut(asset);
+    const last = cut.last;
+    if (last && last.scale === scale && last.capacity === capacity) return last.summary;
+    const need = asset.tables.groupCount + 2;
+    if (this.acceptScratch.length < need) this.acceptScratch = new Uint8Array(need * 2);
+    const errors = cut.errors;
+    for (let i = 0; i < need; i++) {
+      const error = errors[i] as number;
+      this.acceptScratch[i] = error >= 0 && 1 > Math.fround(scale * error) ? 1 : 0;
+    }
+    const summary = summarizeSelectedClusters(asset, this.acceptScratch, capacity, false);
+    cut.last = { scale, capacity, summary };
+    return summary;
+  }
+
   private evaluateAndTierCandidate(
     c: CandidateClusterRow,
     input: ClusterLodPrepareViewInput,
@@ -2331,7 +2680,9 @@ export class ClusterLodController {
 
     const tCut0 = performance.now();
     let rawEval: CutEvalSummary;
-    if (cpuMode === 'full-cpu-cut') {
+    if (input.view.orthographicCutOnly) {
+      rawEval = this.evaluateOrthographicCut(c.asset, c.uniformScale, viewLodScale, assetMaxCap);
+    } else if (cpuMode === 'full-cpu-cut') {
       rawEval = this.evaluateInstanceCut(
         c.asset,
         c.obj.world,
@@ -2380,6 +2731,7 @@ export class ClusterLodController {
       rawEval,
       assetMaxCap,
       input.tierSafetyMultiplier,
+      input.outputCapacityOverride !== undefined,
     );
     const slotLogicalCap = Math.min(assetMaxCap, tierStrideU32);
     const evalStats: CutEvalSummary =
@@ -2401,10 +2753,64 @@ export class ClusterLodController {
     };
   }
 
+  private resolveInstanceSection(
+    asset: RegisteredClusterLodAsset,
+    instIdx: number,
+    submeshStart: number,
+  ): {
+    readonly subIdx: number;
+    readonly leaderSlot: number;
+    readonly fbSub: {
+      readonly firstIndex: number;
+      readonly indexCount: number;
+      readonly materialSlot: number;
+    };
+  } {
+    const isMultiMat = asset.sectionCount > 1;
+    const subIdx = isMultiMat ? Math.max(0, Math.min(asset.sectionCount - 1, submeshStart)) : 0;
+    const leaderSlot = isMultiMat ? Math.max(0, instIdx - subIdx) : instIdx;
+    const fbSub = asset.fallbackSubmeshes[subIdx] ?? {
+      firstIndex: 0,
+      indexCount: asset.tables.fallbackIndices.length,
+      materialSlot: 0,
+    };
+    return { subIdx, leaderSlot, fbSub };
+  }
+
+  private prepareHierarchyTraversal(
+    asset: RegisteredClusterLodAsset,
+    st: DynamicBatchState,
+    batchKey: string,
+    input: ClusterLodPrepareViewInput,
+  ): ClusterLodHierarchyTraverseDispatch | undefined {
+    const visibleRecordStride = visibleStride(asset, input);
+    if (!visibleRecordStride) return;
+    if (!this.ensureTraversalShaders()) return;
+    const hierarchy = this.ensureAssetHierarchyGpu(asset);
+    if (!hierarchy || !this.ensureBatchTraverseBuffers(st, batchKey, visibleRecordStride)) return;
+    return {
+      traverseShaderId: this.traverseShader as ShaderProgramId,
+      emitVisibleShaderId: this.emitVisibleShader as ShaderProgramId,
+      frustumUniformBytes: packClusterLodFrustumUniform(
+        this.frustumScratch,
+        true,
+        hierarchy.data.nodeCount,
+        visibleRecordStride,
+      ),
+      nodesBuffer: hierarchy.nodesBuffer,
+      leafIdsBuffer: hierarchy.leafIdsBuffer,
+      traverseCountersBuffer: st.traverseCountersBuffer as BufferId,
+      visibleRecordsBuffer: st.visibleRecordsBuffer as BufferId,
+      visibleRecordStride,
+    };
+  }
+
   private processSingleAssetBatchChunk(
     asset: RegisteredClusterLodAsset,
     chunk: readonly EvaluatedCandidateRow[],
     chunkIdx: number,
+    groupKey: string,
+    chunkStart: number,
     layout: AssetBatchLayout,
     input: ClusterLodPrepareViewInput,
     priorDraws: number,
@@ -2416,10 +2822,21 @@ export class ClusterLodController {
     acc: ViewPlanAccumulator,
   ): void {
     const batchSize = chunk.length;
-    const batchKey = `${input.view.viewKey}:m${asset.meshId}:g${asset.generation}:t${layout.tierIndex}:c${chunkIdx}`;
-    const decisionsOnly = input.view.decisionsOnly === true;
-    const st = this.ensureBatchState(batchKey, asset, batchSize, layout, needDebug, decisionsOnly);
-    if (st === undefined) {
+    const batchKey = `${input.view.viewKey}:m${asset.meshId}:g${asset.generation}:t${layout.tierIndex}:s${layout.outputStrideU32}:c${chunkIdx}`;
+    const orthographicCutOnly = input.view.orthographicCutOnly === true;
+    const errors = orthographicCutOnly ? this.ensureOrthographicCut(asset) : (0 as BufferId);
+    const st = this.ensureBatchState(
+      batchKey,
+      input.view.viewKey,
+      groupKey,
+      chunkStart,
+      asset,
+      batchSize,
+      layout,
+      needDebug,
+      orthographicCutOnly,
+    );
+    if (st === undefined || (orthographicCutOnly && !errors)) {
       this.recordFailedChunk(
         chunk,
         'gpu-resource-allocation-failed',
@@ -2430,16 +2847,18 @@ export class ClusterLodController {
       );
       return;
     }
-    if (!acc.countedBatchKeys.has(batchKey)) {
-      acc.countedBatchKeys.add(batchKey);
-      acc.viewBatchBufferBytes += st.coreBufferBytes + st.debugBufferBytes + st.traverseBufferBytes;
-    }
-
+    const bytesBefore = acc.indexCopyBytes;
     const scratch = this.ensureSelectParamsScratch(batchSize);
     const wordsPerSlice = CLUSTER_LOD_SLICE_ALIGN_BYTES / 4;
+    const isMultiMat = asset.sectionCount > 1;
     for (let instIdx = 0; instIdx < batchSize; instIdx++) {
       const ev = chunk[instIdx] as EvaluatedCandidateRow;
       const c = ev.candidate;
+      const { subIdx, leaderSlot, fbSub } = this.resolveInstanceSection(
+        asset,
+        instIdx,
+        c.obj.submeshStart,
+      );
       const instKey = `${input.view.viewKey}:${c.objectId}`;
       const motionMode: ClusterLodMotionHistoryMode = input.motionHistoryMode ?? 'cut-signature';
       const cutChanged = this.consumeCutSignatureChange(
@@ -2452,7 +2871,7 @@ export class ClusterLodController {
       );
       const slotIndex = priorDraws + acc.draws.length;
       const sliceByteOffset = slotIndex * CLUSTER_LOD_SLICE_ALIGN_BYTES;
-      this.rowSliceWords[slotIndex * wordsPerSlice] = c.sceneRow >>> 0;
+      if (rowSliceBuf) this.rowSliceWords[slotIndex * wordsPerSlice] = c.sceneRow >>> 0;
 
       packClusterLodSelectUniform(
         {
@@ -2467,10 +2886,15 @@ export class ClusterLodController {
           groupCount: asset.tables.groupCount,
           clusterCount: asset.tables.clusterCount,
           outputCapacity: ev.slotLogicalCap,
-          fallbackIndexCount: asset.tables.fallbackIndices.length,
+          fallbackFirstIndex: fbSub.firstIndex,
+          fallbackIndexCount: fbSub.indexCount,
           emitDebugMeta: needDebug,
           groupLevelZeroBased: asset.groupLevelZeroBased,
           overrideProjectedScale: input.overrideProjectedScale,
+          hasMaterialFilter: isMultiMat,
+          materialSectionIndex: subIdx,
+          materialSectionCount: asset.sectionCount,
+          leaderBatchSlot: leaderSlot,
         },
         scratch.subarray(
           instIdx * CLUSTER_LOD_SELECT_UNIFORM_BYTES,
@@ -2480,6 +2904,7 @@ export class ClusterLodController {
 
       const pairBase = instIdx * CLUSTER_LOD_DRAW_PAIR_BYTES;
       acc.draws.push({
+        encodedConsumers: input.view.isShadow ? undefined : 0,
         instanceKey: instKey,
         batchKey,
         capacityTier: layout.tierIndex,
@@ -2489,12 +2914,16 @@ export class ClusterLodController {
         meshId: c.obj.meshId,
         materialId: c.obj.materialId,
         shaderProgramId: c.matMeta.shaderProgramId,
+        baseQueue: c.obj.baseQueue,
         renderStateBits: c.matMeta.renderStateBits,
         vertexLayoutId: c.mesh.skinned ? 2 : 1,
         vertexStrideBytes: resolveVertexStrideBytes(c.mesh),
         hasSplitStreams: c.mesh.hasSplitStreams === true,
+        submeshIndex: subIdx,
+        materialSlot: fbSub.materialSlot,
         outputCapacity: ev.slotLogicalCap,
-        fallbackIndexCount: asset.tables.fallbackIndices.length,
+        fallbackFirstIndex: fbSub.firstIndex,
+        fallbackIndexCount: fbSub.indexCount,
         selectedIndexBuffer: st.outputIndexBuffer,
         selectedFirstIndex: instIdx * st.outputStrideU32,
         fallbackIndexBuffer: asset.fallbackIndexBuffer,
@@ -2502,57 +2931,40 @@ export class ClusterLodController {
         selectedDrawByteOffset: pairBase + CLUSTER_LOD_SELECTED_DRAW_OFFSET,
         fallbackDrawByteOffset: pairBase + CLUSTER_LOD_FALLBACK_DRAW_OFFSET,
         ...(st.debugTriMetaBuffer !== undefined
-          ? { debugTriMetaBuffer: st.debugTriMetaBuffer }
+          ? { debugTriMetaBuffer: st.debugTriMetaBuffer, debugMaxLodLevel: asset.maxLodLevel }
           : {}),
         debugTriOffset: needDebug ? instIdx * st.debugTriStride : 0,
         rowSliceBuffer: rowSliceBuf,
         rowSliceByteOffset: sliceByteOffset,
         cutChanged,
       });
-      this.accumulateEvalStats(asset, ev.evalStats, layout.tierIndex, acc);
-    }
-
-    this.assets.writeBuffer(
-      st.selectParamsBuffer,
-      0,
-      scratch.subarray(0, batchSize * CLUSTER_LOD_SELECT_UNIFORM_BYTES),
-    );
-
-    let hierarchyTraverse: ClusterLodHierarchyTraverseDispatch | undefined;
-    let visibleRecordStride = 0;
-    if (!decisionsOnly && input.gpuTraversalMode === 'hierarchy-frustum') {
-      const requestedCap = Math.max(
-        1,
-        Math.min(
-          asset.tables.clusterCount,
-          input.maxVisibleClustersOverride ?? asset.tables.clusterCount,
-        ),
-      );
-      if (this.ensureTraversalShaders()) {
-        const hierGpu = this.ensureAssetHierarchyGpu(asset);
-        if (hierGpu !== undefined && this.ensureBatchTraverseBuffers(st, batchKey, requestedCap)) {
-          visibleRecordStride = requestedCap;
-          const frustumUniformBytes = packClusterLodFrustumUniform(
-            this.frustumScratch,
-            true,
-            hierGpu.data.nodeCount,
-            visibleRecordStride,
-          );
-          hierarchyTraverse = {
-            traverseShaderId: this.traverseShader as ShaderProgramId,
-            emitVisibleShaderId: this.emitVisibleShader as ShaderProgramId,
-            frustumUniformBytes,
-            nodesBuffer: hierGpu.nodesBuffer,
-            leafIdsBuffer: hierGpu.leafIdsBuffer,
-            traverseCountersBuffer: st.traverseCountersBuffer as BufferId,
-            visibleRecordsBuffer: st.visibleRecordsBuffer as BufferId,
-            visibleRecordStride,
-          };
-        }
+      if (ev.countInstanceStats !== false) {
+        this.accumulateEvalStats(asset, ev.evalStats, layout.tierIndex, acc);
       }
     }
 
+    const reuseSelection = stageShadowCut(st, input, scratch, batchSize);
+    if (reuseSelection) {
+      acc.reusedShadowBatches++;
+      acc.indexCopyBytes = bytesBefore;
+    } else {
+      this.assets.writeBuffer(
+        st.selectParamsBuffer,
+        0,
+        scratch.subarray(0, batchSize * CLUSTER_LOD_SELECT_UNIFORM_BYTES),
+      );
+    }
+
+    const hierarchyTraverse = this.prepareHierarchyTraversal(asset, st, batchKey, input);
+    if (!acc.countedBatchKeys.has(batchKey)) {
+      acc.countedBatchKeys.add(batchKey);
+      acc.viewBatchBufferBytes += st.coreBufferBytes + st.debugBufferBytes + st.traverseBufferBytes;
+    }
+
     acc.dispatches.push({
+      reuseSelection,
+      shadowCut: st.shadowCut,
+      emitWorkgroupsX: layout.emitWorkgroupsX,
       batchKey,
       tierIndex: layout.tierIndex,
       asset,
@@ -2561,7 +2973,7 @@ export class ClusterLodController {
       outputStrideU32: st.outputStrideU32,
       debugTriStride: st.debugTriStride,
       emitDebugMeta: needDebug,
-      ...(input.view.decisionsOnly === true ? { decisionsOnly: true } : {}),
+      orthographicErrorsBuffer: errors,
       batchUniformBytes: packClusterLodBatchUniform({
         batchSize,
         groupCount: asset.tables.groupCount,
@@ -2570,7 +2982,7 @@ export class ClusterLodController {
         outputStrideU32: st.outputStrideU32,
         debugTriStride: st.debugTriStride,
         emitDebugMeta: needDebug,
-        visibleRecordStride,
+        visibleRecordStride: hierarchyTraverse?.visibleRecordStride ?? 0,
       }),
       selectParamsBuffer: st.selectParamsBuffer,
       decisionsBuffer: st.decisionsBuffer,
@@ -2580,6 +2992,16 @@ export class ClusterLodController {
       debugBufferForEmit: st.debugTriMetaBuffer ?? (this.dummyDebugBuffer as BufferId),
       ...(hierarchyTraverse !== undefined ? { hierarchyTraverse } : {}),
     });
+  }
+
+  private writeRowSlices(buffer: BufferId, first: number, count: number): void {
+    if (!buffer || count === 0) return;
+    const start = first * CLUSTER_LOD_SLICE_ALIGN_BYTES;
+    this.assets.writeBuffer(
+      buffer,
+      start,
+      this.rowSliceScratch.subarray(start, start + count * CLUSTER_LOD_SLICE_ALIGN_BYTES),
+    );
   }
 
   private buildBatchedCandidateDispatches(
@@ -2593,8 +3015,10 @@ export class ClusterLodController {
     needDebug: boolean,
     initialRejected: number,
     viewStartMs: number,
+    frustumCulledObjectIds: readonly number[] | undefined,
   ): ClusterLodPreparedViewPlan {
     const acc: ViewPlanAccumulator = {
+      reusedShadowBatches: 0,
       draws: [],
       dispatches: [],
       failedObjectIds: [],
@@ -2619,7 +3043,7 @@ export class ClusterLodController {
         : (input.cpuSelectionMode ?? 'full-cpu-cut');
     this.frameGpuTraversalMode = input.gpuTraversalMode ?? 'flat';
 
-    const grouped = new Map<string, EvaluatedCandidateRow[]>();
+    const candidatesByAsset = new Map<string, CandidateClusterRow[]>();
     const shadowFallbacks: CandidateClusterRow[] = [];
     for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i] as CandidateClusterRow;
@@ -2627,18 +3051,48 @@ export class ClusterLodController {
         shadowFallbacks.push(c);
         continue;
       }
-      const ev = this.evaluateAndTierCandidate(c, input, camOrigin, camForward, viewLodScale, acc);
-      const gKey = `${c.asset.meshId}:${c.asset.generation}:${ev.tierIndex}`;
-      let list = grouped.get(gKey);
+      const aKey = `${c.asset.meshId}:${c.asset.generation}`;
+      let list = candidatesByAsset.get(aKey);
       if (list === undefined) {
         list = [];
-        grouped.set(gKey, list);
+        candidatesByAsset.set(aKey, list);
       }
-      list.push(ev);
+      list.push(c);
+    }
+
+    const grouped = new Map<string, EvaluatedCandidateRow[]>();
+    for (const assetCandidates of candidatesByAsset.values()) {
+      const asset = (assetCandidates[0] as CandidateClusterRow).asset;
+      const tuples = groupMultiMaterialCandidatesIntoTuples(assetCandidates, asset.sectionCount);
+      for (const tuple of tuples) {
+        const leaderEv = this.evaluateAndTierCandidate(
+          tuple.leader,
+          input,
+          camOrigin,
+          camForward,
+          viewLodScale,
+          acc,
+        );
+        const gKey = `${asset.meshId}:${asset.generation}:${leaderEv.tierIndex}:${leaderEv.tierStrideU32}`;
+        let list = grouped.get(gKey);
+        if (list === undefined) {
+          list = [];
+          grouped.set(gKey, list);
+        }
+        for (let m = 0; m < tuple.members.length; m++) {
+          const member = tuple.members[m] as CandidateClusterRow;
+          list.push({
+            ...leaderEv,
+            candidate: member,
+            countInstanceStats: m === 0,
+          });
+        }
+      }
     }
 
     const { maxWg, hardMaxBytes } = this.resolveDeviceBatchCaps();
-    for (const group of grouped.values()) {
+    this.trimUnusedViewBatches(input.view.viewKey, grouped);
+    for (const [groupKey, group] of grouped) {
       const first = group[0] as EvaluatedCandidateRow;
       const asset = first.candidate.asset;
       const layoutOrErr = computeAssetBatchLayout(
@@ -2650,18 +3104,36 @@ export class ClusterLodController {
         maxWg,
         hardMaxBytes,
         input.maxBatchByteBudgetOverride,
+        visibleStride(asset, input),
       );
       if (typeof layoutOrErr === 'string') {
         this.recordFailedChunk(group, layoutOrErr, input, priorDraws, rowSliceBuf, acc);
         continue;
       }
+      if (layoutOrErr.maxBatchSize < asset.sectionCount) {
+        this.recordFailedChunk(
+          group,
+          'output-capacity-exceeded',
+          input,
+          priorDraws,
+          rowSliceBuf,
+          acc,
+        );
+        continue;
+      }
+      const chunkStep = Math.max(
+        asset.sectionCount,
+        Math.floor(layoutOrErr.maxBatchSize / asset.sectionCount) * asset.sectionCount,
+      );
       let chunkIdx = 0;
-      for (let start = 0; start < group.length; start += layoutOrErr.maxBatchSize) {
-        const chunk = group.slice(start, start + layoutOrErr.maxBatchSize);
+      for (let start = 0; start < group.length; start += chunkStep) {
+        const chunk = group.slice(start, start + chunkStep);
         this.processSingleAssetBatchChunk(
           asset,
           chunk,
           chunkIdx++,
+          groupKey,
+          start,
           layoutOrErr,
           input,
           priorDraws,
@@ -2685,15 +3157,7 @@ export class ClusterLodController {
       );
     }
 
-    if (acc.draws.length > 0) {
-      const startByte = priorDraws * CLUSTER_LOD_SLICE_ALIGN_BYTES;
-      const endByte = (priorDraws + acc.draws.length) * CLUSTER_LOD_SLICE_ALIGN_BYTES;
-      this.assets.writeBuffer(
-        rowSliceBuf,
-        startByte,
-        this.rowSliceScratch.subarray(startByte, endByte),
-      );
-    }
+    this.writeRowSlices(rowSliceBuf, priorDraws, acc.draws.length);
 
     const viewPrepareMs = performance.now() - viewStartMs;
     this.frameCpuCutEvalMs += acc.cpuCutEvalMs;
@@ -2712,12 +3176,14 @@ export class ClusterLodController {
       maxLodLevel: acc.maxLodLevel,
       draws: acc.draws,
       dispatches: acc.dispatches,
+      frustumCulledObjectIds,
       failedObjectIds: acc.failedObjectIds,
       diagnostics: {
         view: input.view.viewKey,
         isShadow: input.view.isShadow,
         active: acc.draws.length > 0,
         batchCount: acc.dispatches.length,
+        reusedShadowBatches: acc.reusedShadowBatches,
         tierInstanceCounts: acc.tierCounts,
         viewBatchBufferBytes: acc.viewBatchBufferBytes,
         cpuCutEvalMs: Number(acc.cpuCutEvalMs.toFixed(4)),
@@ -2839,6 +3305,7 @@ export class ClusterLodController {
   private decodeBatchGpuReadback(
     viewKey: string,
     snap: {
+      readonly mainDraws: readonly ClusterLodGpuInstanceReadback['mainDraw'][] | undefined;
       readonly batchKey: string;
       readonly meshId: MeshId;
       readonly generation: number;
@@ -2870,6 +3337,7 @@ export class ClusterLodController {
     let queuePeak = 0;
     let gpuVisitedNodes = 0;
     let gpuCandidateClusters = 0;
+    const instances: ClusterLodGpuInstanceReadback[] = [];
 
     for (let i = 0; i < snap.batchSize; i++) {
       const cOff = i * CLUSTER_LOD_COUNTERS_STRIDE_BYTES;
@@ -2878,20 +3346,46 @@ export class ClusterLodController {
       const failed = cntView.getUint32(cOff + 4, true);
       const emittedClusters = cntView.getUint32(cOff + 8, true);
       const emittedTris = cntView.getUint32(cOff + 12, true);
+      const selIdxCount = pairView.getUint32(pOff, true);
+      const selInstCount = pairView.getUint32(pOff + 4, true);
+      const selFirstIdx = pairView.getUint32(pOff + 8, true);
+      const fbIdxCount = pairView.getUint32(pOff + 20, true);
+      const fbInstCount = pairView.getUint32(pOff + 24, true);
+      const fbFirstIdx = pairView.getUint32(pOff + 28, true);
+      const selTris = Math.floor((selIdxCount * selInstCount) / 3);
+      const fbTris = Math.floor((fbIdxCount * fbInstCount) / 3);
+      const overflowed = failed !== 0 || fbTris > 0;
       if (used > queuePeak) queuePeak = used;
-      if (failed !== 0) {
+      if (overflowed) {
         fallbackInstances += 1;
       } else {
         selectedClusters += emittedClusters;
         emittedTriangles += emittedTris;
       }
-      submittedIndices += pairView.getUint32(pOff, true);
-      fallbackIndices += pairView.getUint32(pOff + 20, true);
+      submittedIndices += selIdxCount * selInstCount;
+      fallbackIndices += fbIdxCount * fbInstCount;
       if (travView !== undefined) {
         const tOff = i * CLUSTER_LOD_TRAVERSE_COUNTERS_STRIDE_BYTES;
         gpuVisitedNodes += travView.getUint32(tOff, true);
         gpuCandidateClusters += travView.getUint32(tOff + 4, true);
       }
+      instances.push({
+        mainDraw: snap.mainDraws?.[i],
+        batchSlot: i,
+        usedIndices: used,
+        failedFlag: overflowed ? Math.max(1, failed) : 0,
+        selectedClusters: overflowed ? 0 : emittedClusters,
+        emittedTriangles: overflowed ? 0 : emittedTris,
+        selectedIndexCount: selIdxCount,
+        selectedInstanceCount: selInstCount,
+        selectedFirstIndex: selFirstIdx,
+        selectedTriangles: selTris,
+        fallbackIndexCount: fbIdxCount,
+        fallbackInstanceCount: fbInstCount,
+        fallbackFirstIndex: fbFirstIdx,
+        fallbackTriangles: fbTris,
+        overflowed,
+      });
     }
 
     return {
@@ -2912,6 +3406,7 @@ export class ClusterLodController {
       fallbackInstances,
       queuePeak,
       selectedIndexBytes: submittedIndices * 4,
+      instances,
     };
   }
 
@@ -3025,6 +3520,59 @@ export class ClusterLodController {
     };
   }
 
+  // Native render threads clear their completed ticket table above 64 entries.
+  // Leave room for other readers and reject any copy delayed into another frame.
+  private ticketReader(): KernelAssetApi['readBuffer'] {
+    const { beginReadBuffer, pollReadBuffer } = this.assets;
+    if (!beginReadBuffer || !pollReadBuffer) return undefined;
+    this.pendingReadbacks ??= { active: 0, expired: new Set<number>() };
+    const pending = this.pendingReadbacks;
+    if (pending.active) return undefined;
+    for (const ticket of pending.expired) {
+      if (pollReadBuffer.call(this.assets, ticket) !== undefined) pending.expired.delete(ticket);
+    }
+    if (pending.expired.size) return undefined;
+    const deadline = performance.now() + 10_000;
+    const frame = this.frameCounter;
+    const lanes: Promise<Uint8Array | undefined>[] = [];
+    let next = 0;
+    const copy = async (id: BufferId, size: number) => {
+      if (
+        this.pendingReadbacks !== pending ||
+        this.frameCounter !== frame ||
+        performance.now() >= deadline
+      )
+        return undefined;
+      const ticket = beginReadBuffer.call(this.assets, id, size);
+      if (ticket === undefined) return undefined;
+      pending.active++;
+      await Promise.resolve();
+      while (this.pendingReadbacks === pending) {
+        const bytes = pollReadBuffer.call(this.assets, ticket);
+        if (bytes !== undefined) {
+          pending.active--;
+          return bytes;
+        }
+        // There is no native cancellation API. Do not accumulate more staging
+        // buffers if this device stops responding.
+        if (performance.now() >= deadline) {
+          pending.active--;
+          pending.expired.add(ticket);
+          return undefined;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      }
+      return undefined;
+    };
+    return (id, size) => {
+      const lane = next++ % 32;
+      const previous = lanes[lane];
+      const job = previous ? previous.then(() => copy(id, size)) : copy(id, size);
+      lanes[lane] = job;
+      return job;
+    };
+  }
+
   /**
    * Opt-in asynchronous GPU diagnostic readback of actual emitted clusters, triangles,
    * indirect draw index counts, overflow fallbacks, and peak per-instance index output.
@@ -3033,15 +3581,20 @@ export class ClusterLodController {
    * if any batch readback is missing or truncated. Never invoked automatically on normal frames.
    */
   async readGpuCounters(): Promise<ClusterLodGpuReadbackSnapshot | undefined> {
-    const readBuffer = this.assets.readBuffer;
+    const readBuffer = this.assets.readBuffer ?? this.ticketReader();
     if (readBuffer === undefined || this.framePlans.length === 0) return undefined;
     const frameCounter = this.frameCounter;
+    const mainDraws = snapshotClusterLodConsumers(
+      this.currentMainPlan?.draws ?? [],
+      this.currentMainPlan?.occlusion,
+    );
     const planSnapshots = this.framePlans
       .filter((plan) => plan.active && plan.dispatches.length > 0)
       .map((plan) => ({
         viewKey: plan.viewKey,
         isShadow: plan.isShadow,
         batches: plan.dispatches.map((batch) => ({
+          mainDraws: plan.isShadow ? undefined : mainDraws.get(batch.drawPairsBuffer),
           batchKey: batch.batchKey,
           meshId: batch.asset.meshId,
           generation: batch.asset.generation,

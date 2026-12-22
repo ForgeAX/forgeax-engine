@@ -55,7 +55,7 @@ export function buildPauldron(
   m.inset(sel.tag('pauldron').and(sel.facing('+y')), { thickness: rim, region: 'merged', label: 'panel' });
   m.extrude(sel.createdBy('panel', 'inner').and(sel.inBox([-1, -1, -band], [1, 1, band])), { distance: 0.02, region: 'merged', label: 'spine' });
   m.extrude(sel.createdBy('panel', 'inner'), { distance: -0.012, region: 'perIsland', label: 'recess' });
-  m.markSharp(sel.createdBy('spine').or(sel.createdBy('recess')).toEdges('touching'));
+  m.attributes(sel.createdBy('spine').or(sel.createdBy('recess')).toEdges('touching'), { sharp: true });
 
   // Smooth armor: the rim rolls into a rounded lip, the creased panel lines stay crisp.
   // (A rim much narrower than a tenth of the length folds at the corners; subdivide reports it.)
@@ -65,20 +65,20 @@ export function buildPauldron(
   m.lattice(sel.all(), { resolution: [3, 2, 3], offsets: [{ index: [1, 0, 1], offset: [0, 0.07, 0] }, { index: [1, 1, 1], offset: [0, 0.07, 0] }] });
   m.taper(sel.all(), { axis: 'x', factor: 0.72, axes: ['z'] });
   m.bend(sel.all(), { axis: 'x', toward: '-y', angle: p.curl, range: [-half + 0.1, half] });
-  m.translate(sel.all(), [sx + 0.06, sy + 0.34, sz]);
+  m.transform(sel.all(), [1, 0, 0, sx + 0.06, 0, 1, 0, sy + 0.34, 0, 0, 1, sz]);
 
   // Chest-side mount bracket with rounded ends, below the plate's swept inner edge.
   const mount = session('mount');
   mount.box({ size: [0.22, 0.16, 0.5], center: [sx - 0.2, sy - 0.22, sz], segments: [2, 1, 2], label: 'mount', tag: 'collar' });
-  mount.markSharp(sel.edges.parallel('x'));
+  mount.attributes(sel.edges.parallel('x'), { sharp: true });
   mount.subdivide(undefined, { levels: 2 });
 
   // Assemble, color, bind to the mech skeleton, project UVs.
   m.append(mount);
-  m.assign(sel.tag('pauldron'), 'paint');
-  m.assign(sel.createdBy('spine'), 'trim');
-  m.assign(sel.createdBy('recess', 'top'), 'panel');
-  m.assign(sel.tag('collar'), 'steel');
+  m.attributes(sel.tag('pauldron'), { material: 'paint' });
+  m.attributes(sel.createdBy('spine'), { material: 'trim' });
+  m.attributes(sel.createdBy('recess', 'top'), { material: 'panel' });
+  m.attributes(sel.tag('collar'), { material: 'steel' });
   m.uv.project({ mode: 'box', scale: 0.25 });
   return m;
 }

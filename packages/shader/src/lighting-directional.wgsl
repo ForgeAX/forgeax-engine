@@ -575,7 +575,7 @@ fn _projectedDirectionalTap(
     textureLoad(shadowMap, hi, layer, 0));
   // Apply the reverse-Z transition before interpolation. Lit coverage is
   // interpolated, never blocker depth.
-  let visibility = clamp(1.0 + (vec4<f32>(depth) - stored) * scale, vec4<f32>(0.0), vec4<f32>(1.0));
+  let visibility = saturate(1.0 + (vec4<f32>(depth) - stored) * scale);
   let phase = fract(position);
   let rows = mix(visibility.xz, visibility.yw, phase.x);
   return mix(rows.x, rows.y, phase.y);
@@ -600,7 +600,7 @@ fn _sampleProjectedDirectionalCascade(
   // The transition follows the cascade texel size in normalized light depth.
   // Grazing shading normals receive a wider transition, with a bounded slope.
   let transition = max(0.00001, 2.5 * cascade.y / max(cascade.z, 0.00001));
-  let scale = mix(0.1, 1.0, clamp(nDotL, 0.0, 1.0)) / transition;
+  let scale = mix(0.1, 1.0, saturate(nDotL)) / transition;
   let depth = max(0.0, projection.z + view.depthBias);
   var sum = 0.0;
   for (var i = 0u; i < 5u; i++) {

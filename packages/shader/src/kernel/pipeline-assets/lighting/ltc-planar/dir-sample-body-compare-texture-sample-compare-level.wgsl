@@ -3,13 +3,13 @@
     let lit = shadow_dir_pcss(
       origin_px, cascade_idx, base_depth, grad_px, dims_px, world_texel, depth_span, filter_profile, pixel_xy,
     );
-    return vec2<f32>(lit, select(0.0, 1.0, in_bounds));
+    return vec2<f32>(lit, 1.0);
   }
   if (filter_profile == 1u && !use_plane_grad) {
     let lit = shadow_sample_compare_2d_array(
       t_shadow_csm, (floor(origin_px) + vec2<f32>(0.5)) / dims_px, layer, base_depth,
     );
-    return vec2<f32>(lit, select(0.0, 1.0, in_bounds));
+    return vec2<f32>(lit, 1.0);
   }
   if (filter_profile == 7u) {
     let phase = fract(origin_px + vec2<f32>(0.5));
@@ -24,10 +24,10 @@
       let tc = clamp(base_i + vec2<i32>(sx - 2, sy - 2), vec2<i32>(0), hi_i);
       sum_s = sum_s + shadow_dir_point_compare(tc, layer, origin_px, base_depth, grad_px) * wx[sx] * wy[sy];
     }
-    return vec2<f32>(sum_s / 9.0, select(0.0, 1.0, in_bounds));
+    return vec2<f32>(sum_s / 9.0, 1.0);
   }
   let transition = max(0.00001, 2.5 * world_texel / max(depth_span, 0.00001));
-  let smooth_scale = select(0.0, mix(0.1, 1.0, clamp(abs_nz_sh, 0.0, 1.0)) / transition, projected_receiver);
+  let smooth_scale = select(0.0, mix(0.1, 1.0, saturate(abs_nz_sh)) / transition, projected_receiver);
   let rot = shadow_vogel_rotation(pixel_xy);
   var tap_count: u32 = 5u;
   var grid_side: u32 = 0u;
@@ -76,10 +76,10 @@
     let x_p = vec4<f32>(lo_p.x, hi_p.x, lo_p.x, hi_p.x) + vec4<f32>(0.5);
     let y_p = vec4<f32>(lo_p.y, lo_p.y, hi_p.y, hi_p.y) + vec4<f32>(0.5);
     let plane = grad_px.x * (x_p - vec4<f32>(origin_px.x)) + grad_px.y * (y_p - vec4<f32>(origin_px.y));
-    let reference = clamp(vec4<f32>(base_depth) + max(vec4<f32>(0.0), plane), vec4<f32>(0.0), vec4<f32>(1.0));
+    let reference = saturate(vec4<f32>(base_depth) + max(vec4<f32>(0.0), plane));
     let lit_hard = select(vec4<f32>(0.0), vec4<f32>(1.0), (reference > stored) | (stored <= vec4<f32>(0.0)));
     let lit_proj = select(
-      clamp(vec4<f32>(1.0) + (reference - stored) * smooth_scale, vec4<f32>(0.0), vec4<f32>(1.0)),
+      saturate(vec4<f32>(1.0) + (reference - stored) * smooth_scale),
       vec4<f32>(1.0),
       stored <= vec4<f32>(0.0),
     );
@@ -92,4 +92,4 @@
     );
     sum_t = sum_t + dot(lit_v, weights);
   }
-  return vec2<f32>(sum_t / f32(tap_count), select(0.0, 1.0, in_bounds));
+  return vec2<f32>(sum_t / f32(tap_count), 1.0);

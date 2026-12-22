@@ -1,3 +1,4 @@
+import type { SceneShaderSource } from '../kernel/forward-pass-variant.js';
 // Partitioned SceneSource primitive for multi-frontend convergence on KernelStandardSceneRenderer.
 // Allows peer frontends (e.g. Native ECS and Three.js Direct) to publish incremental FXK1 SceneDeltas
 // into the same Rust RenderKernel 4-BGL scene store without colliding on RenderObjectId, resource keys,
@@ -147,12 +148,18 @@ export interface KernelSceneSourceHost {
     params: Float32Array,
   ): Result<MaterialId, KernelError>;
   updateMaterialExtraParams?(key: KernelResourceKey, extraParams: Float32Array): boolean;
-  getMaterialRecord?(key: KernelResourceKey): { readonly queue: number } | undefined;
+  getMaterialRecord?(key: KernelResourceKey):
+    | {
+        readonly queue: number;
+        readonly input?: KernelStandardMaterialInput;
+      }
+    | undefined;
   registerCustomShader(
     key: KernelResourceKey,
-    code: string,
+    code: SceneShaderSource,
     options?: KernelStandardCustomShaderOptions,
   ): Result<ShaderProgramId, KernelError>;
+  removeCustomShader?(key: KernelResourceKey): boolean;
   getCustomShaderCode?(key: KernelResourceKey): string | undefined;
   setSkinPalette(skinKey: KernelResourceKey, matrices: Float32Array, jointCount?: number): number;
   registerMeshClusterLod?(
@@ -330,6 +337,17 @@ export class KernelSceneSource {
     return `${this.namespace}:${String(localKey)}`;
   }
 
+  /** Match a CCW prepass to the actual material variant admitted for this scene row. */
+  getObjectCullMode(entityId: number): 'back' | 'front' | 'none' | undefined {
+    const row = this.objects.rows.get(entityId);
+    if (!row || !this.host.getMaterialRecord) return undefined;
+    const key = this.resolveResourceKey(row.materialKey, this.ownedMaterialKeys);
+    const input = this.host.getMaterialRecord(key)?.input;
+    if (!input) return undefined;
+    if (input.doubleSided || input.cullMode === 'none') return 'none';
+    return (input.cullMode === 'front') !== (input.frontFace === 'cw') ? 'front' : 'back';
+  }
+
   getObjectByObjectId(objectId: number) {
     return this.objects.getByObjectId(objectId);
   }
@@ -466,7 +484,7 @@ export class KernelSceneSource {
 
   registerCustomShader(
     key: KernelResourceKey,
-    code: string,
+    code: SceneShaderSource,
     options?: KernelStandardCustomShaderOptions,
   ): Result<ShaderProgramId, KernelError> {
     if (this.isDisposed) return this.disposedError('registerCustomShader');
@@ -474,6 +492,13 @@ export class KernelSceneSource {
     const res = this.host.registerCustomShader(scoped, code, options);
     if (res.ok) this.ownedShaderKeys.add(scoped);
     return res;
+  }
+
+  removeCustomShader(key: KernelResourceKey): boolean {
+    const scoped = this.scopeKey(key);
+    if (!this.ownedShaderKeys.has(scoped) || !this.host.removeCustomShader?.(scoped)) return false;
+    this.ownedShaderKeys.delete(scoped);
+    return true;
   }
 
   getCustomShaderCode(key: KernelResourceKey): string | undefined {
@@ -677,6 +702,7 @@ export class KernelSceneSource {
     for (const key of this.ownedMeshKeys) this.host.removeMesh(key);
     for (const key of this.ownedTextureKeys) this.host.removeTexture(key);
     for (const key of this.ownedSamplerKeys) this.host.removeSampler(key);
+    for (const key of this.ownedShaderKeys) this.host.removeCustomShader?.(key);
     for (const range of this.ownedSkinRanges) {
       this.host.releaseSkinRange(range.offset, range.jointCount);
     }
@@ -774,9 +800,19 @@ export class KernelSceneSource {
       ...(input.customDeferredGbufferShaderKey === undefined
         ? {}
         : { customDeferredGbufferShaderKey: resolveShader(input.customDeferredGbufferShaderKey) }),
+      ...(input.customDeferredGbufferCompactShaderKey === undefined
+        ? {}
+        : {
+            customDeferredGbufferCompactShaderKey: resolveShader(
+              input.customDeferredGbufferCompactShaderKey,
+            ),
+          }),
       ...(input.customCardCaptureShaderKey === undefined
         ? {}
         : { customCardCaptureShaderKey: resolveShader(input.customCardCaptureShaderKey) }),
+      ...(input.customRtHitEvalShaderKey === undefined
+        ? {}
+        : { customRtHitEvalShaderKey: resolveShader(input.customRtHitEvalShaderKey) }),
       ...(input.samplerKey === undefined ? {} : { samplerKey: resolveSampler(input.samplerKey) }),
       baseColorTextureKey: resolveTex(input.baseColorTextureKey),
       normalTextureKey: resolveTex(input.normalTextureKey),

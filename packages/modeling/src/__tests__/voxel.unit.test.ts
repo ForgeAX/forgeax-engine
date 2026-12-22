@@ -62,17 +62,18 @@ function metrics(m: Model): Record<string, number> {
 
 it('bounds a selected live face by its own vertices after an earlier face was removed', () => {
   const m = model();
-  const mesh = m.editMesh;
-  for (const [i, x] of [0, 10, 20].entries()) {
-    const vertices = [
-      mesh.addVertex(x, 0, 0),
-      mesh.addVertex(x + 1, 0, 0),
-      mesh.addVertex(x, 1, 0),
-    ];
-    const added = mesh.addFace(vertices);
-    expect(added.ok).toBe(true);
-    if (added.ok) mesh.addTag(added.value, mesh.tagIndex(`f${i}`, true));
-  }
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    for (const [i, x] of [0, 10, 20].entries()) {
+      const vertices = [
+        mesh.addVertex(x, 0, 0),
+        mesh.addVertex(x + 1, 0, 0),
+        mesh.addVertex(x, 1, 0),
+      ];
+      const added = mesh.addFace(vertices);
+      expect(added.ok).toBe(true);
+      if (added.ok) mesh.addTag(added.value, mesh.tagIndex(`f${i}`, true));
+    }
+  });
   const options = { voxelSize: 0.25, band: 2, sign: 'winding' } as const;
   const original = m.voxel.fromMesh(sel.tag('f1'), options);
   expect(m.poisoned).toBeUndefined();

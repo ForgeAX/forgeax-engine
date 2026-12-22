@@ -201,7 +201,6 @@ export function createDebugDrawKernelFeature(
       'kernel.volumetric-fog',
       'kernel.water-advanced',
       'kernel.depth-of-field',
-      'standard-light-shafts',
     ],
     enabled: options.enabled ?? true,
     install(builder, targets) {

@@ -34,7 +34,7 @@ __FX_TPL_19__
   let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
   var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  var alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
+  var alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a);
   var alpha_cutoff = u_mat.pbr_params.z;
   let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
   let flat_cross = cross(dpos_dy, dpos_dx);
@@ -53,9 +53,9 @@ __FX_TPL_19__
   let alpha_hash_t = alphaHashThreshold(in.local_pos, _ah_deriv);
   let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
   var roughness = clamp(specularAntiAliasedRoughness(u_mat.pbr_params.x * mr_tex.g, normal_spread), 0.045, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  var specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
+  var metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
+  var specular_intensity = u_mat.physical2.z;
+  var ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
   var emissive = u_mat.emissive_occ.rgb * em_tex;__FX_TPL_15__
 __FX_TPL_16__
   let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
@@ -84,9 +84,9 @@ __FX_TPL_16__
   // UE 5.8.1 LumenCardBasePass EnvBRDFApproxFullyRough energy-conserving diffuse albedo:
   // DiffuseColor + 0.45 * SpecularColor + SubsurfaceColor, stored as sqrt(albedo) in rgba8unorm.
   let _unused_spec_ao = (roughness + specular_intensity + ao) * 0.0;
-  let clamped_base = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
+  let clamped_base = saturate(base);
   let spec_color = mix(vec3<f32>(0.04, 0.04, 0.04), clamped_base, metallic);
-  let diffuse_color = clamp(clamped_base * (1.0 - metallic) + 0.45 * spec_color, vec3<f32>(0.0), vec3<f32>(1.0));
+  let diffuse_color = saturate(clamped_base * (1.0 - metallic) + 0.45 * spec_color);
   let encoded_albedo = sqrt(diffuse_color);
   // Card-local normal: u_view.view_mat rows 0..2 are (world_axis_x, world_axis_y, world_axis_z).
   let cn_raw = (u_view.view_mat * vec4<f32>(n, 0.0)).xyz;
@@ -95,7 +95,7 @@ __FX_TPL_16__
   let pre_exp = max(u_view.env_meta.w, 1e-4);
   var out: CardCaptureOut;
   out.albedo_out = vec4<f32>(encoded_albedo, 1.0 + _unused_spec_ao);
-  out.normal_out = vec4<f32>(clamp(cn.xy * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0, 1.0);
+  out.normal_out = vec4<f32>(saturate(cn.xy * 0.5 + vec2<f32>(0.5)), 0.0, 1.0);
   out.emissive_out = vec4<f32>(max(emissive, vec3<f32>(0.0)) * pre_exp, 1.0);__FX_TPL_18__
   return out;
 }

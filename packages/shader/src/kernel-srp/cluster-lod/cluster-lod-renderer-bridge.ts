@@ -20,6 +20,7 @@ import type {
   KernelStandardSpotShadowState,
 } from '../types.js';
 import { ClusterLodController, type ClusterLodPreparedViewPlan } from './cluster-lod-controller.js';
+import { collectAdmittedMultiMaterialObjectIds } from './cluster-lod-multimaterial.js';
 import {
   CLUSTER_LOD_OPAQUE_QUEUE,
   type ClusterLodAssetTables,
@@ -33,18 +34,25 @@ import {
   type ClusterLodRejectionReason,
   type ClusterLodViewInput,
 } from './cluster-lod-types.js';
+import {
+  GeometryRoutingDebugController,
+  type PreparedGeometryRoutingPlan,
+} from './geometry-routing-debug.js';
 
 export interface ResolvedClusterLodConfig {
   readonly enabled: boolean;
   readonly targetPixelsPerEdge?: number | undefined;
   readonly shadowTargetPixelsPerEdge?: number | undefined;
   readonly maxShadowInstances?: number | undefined;
+  /** Reuse submitted flat orthographic shadow index streams with identical selection inputs. */
+  readonly reuseShadowCuts?: boolean | undefined;
   readonly overrideProjectedScale?: number | undefined;
   readonly outputCapacityOverride?: number | undefined;
   readonly maxBatchByteBudgetOverride?: number | undefined;
   readonly tierSafetyMultiplier?: number | undefined;
   readonly motionHistoryMode?: ClusterLodMotionHistoryMode | undefined;
   readonly cpuSelectionMode?: ClusterLodCpuSelectionMode | undefined;
+  readonly twoPassOcclusion?: boolean | undefined;
   readonly gpuTraversalMode?: ClusterLodGpuTraversalMode | undefined;
   readonly maxVisibleClustersOverride?: number | undefined;
 }
@@ -67,12 +75,14 @@ export function resolveClusterLodConfig(
     targetPixelsPerEdge: opt.targetPixelsPerEdge,
     shadowTargetPixelsPerEdge: opt.shadowTargetPixelsPerEdge,
     maxShadowInstances: opt.maxShadowInstances,
+    reuseShadowCuts: opt.reuseShadowCuts,
     overrideProjectedScale: opt.overrideProjectedScale,
     outputCapacityOverride: opt.outputCapacityOverride,
     maxBatchByteBudgetOverride: opt.maxBatchByteBudgetOverride,
     tierSafetyMultiplier: opt.tierSafetyMultiplier,
     motionHistoryMode: opt.motionHistoryMode,
     cpuSelectionMode: opt.cpuSelectionMode,
+    twoPassOcclusion: opt.twoPassOcclusion,
     gpuTraversalMode: opt.gpuTraversalMode,
     maxVisibleClustersOverride: opt.maxVisibleClustersOverride,
   };
@@ -130,15 +140,46 @@ export function syncClusterLodSceneObjectQueues(args: {
 }): boolean {
   if (!args.controller.hasRegisteredAssets && !args.hadActiveOverrides) return false;
   let anyOverridden = false;
+  let multiMatAdmitted: Set<number> | undefined;
+  if (args.mainViewReady) {
+    const allRows: SceneObjectRecord[] = [];
+    for (const r of args.rootObjects.rows.values()) {
+      if ((args.controller.getAsset(r.meshId)?.sectionCount ?? 1) > 1) allRows.push(r);
+    }
+    for (const src of args.sceneSources) {
+      for (const r of src.internalObjects.rows.values()) {
+        if ((args.controller.getAsset(r.meshId)?.sectionCount ?? 1) > 1) allRows.push(r);
+      }
+    }
+    if (allRows.length > 0) {
+      multiMatAdmitted = collectAdmittedMultiMaterialObjectIds({
+        rows: allRows,
+        excludedObjectIds: args.excludedObjectIds,
+        meshesById: args.meshesById,
+        materialsById: args.materialsById,
+        getSectionCount: (meshId) => args.controller.getAsset(meshId)?.sectionCount ?? 1,
+        isRowAdmissible: (row, mesh, mat) =>
+          args.controller.checkObjectAdmission(row, mesh, mat).eligible,
+      });
+    }
+  }
   const resolveRowQueue = (row: SceneObjectRecord): number => {
     const mat = args.materialsById.get(row.materialId);
     const baseQueue =
       row.baseQueue ?? mat?.queue ?? (row.queue === CLUSTER_LOD_OPAQUE_QUEUE ? 2000 : row.queue);
+    const clAsset = args.controller.getAsset(row.meshId);
     if (
       !args.mainViewReady ||
-      !args.controller.hasAsset(row.meshId) ||
+      clAsset === undefined ||
       args.excludedObjectIds?.has(row.objectId) === true
     ) {
+      return row.queue === CLUSTER_LOD_OPAQUE_QUEUE ? baseQueue : row.queue;
+    }
+    if (clAsset.sectionCount > 1) {
+      if (multiMatAdmitted?.has(row.objectId) === true) {
+        anyOverridden = true;
+        return CLUSTER_LOD_OPAQUE_QUEUE;
+      }
       return row.queue === CLUSTER_LOD_OPAQUE_QUEUE ? baseQueue : row.queue;
     }
     const mesh = args.meshesById.get(row.meshId);
@@ -271,6 +312,7 @@ function tryPrepareSingleShadowView(ctx: ShadowPlanBuilderCtx, args: SingleShado
       emitDebugMeta: false,
       view,
       layerMask: args.layerMask >>> 0,
+      reuseShadowCuts: ctx.cfg.reuseShadowCuts,
       maxBatchByteBudgetOverride: ctx.cfg.maxBatchByteBudgetOverride,
       tierSafetyMultiplier: ctx.cfg.tierSafetyMultiplier,
       motionHistoryMode: ctx.cfg.motionHistoryMode,
@@ -397,6 +439,7 @@ export function prepareClusterLodFramePlans(args: {
       tierSafetyMultiplier: args.cfg.tierSafetyMultiplier,
       motionHistoryMode: args.cfg.motionHistoryMode,
       cpuSelectionMode: args.cfg.cpuSelectionMode,
+      twoPassOcclusion: args.cfg.twoPassOcclusion,
       gpuTraversalMode: args.cfg.gpuTraversalMode,
       maxVisibleClustersOverride: args.cfg.maxVisibleClustersOverride,
       rowToObjectId: args.rowToObjectId,
@@ -443,6 +486,18 @@ export function prepareClusterLodFramePlans(args: {
 
 export class RendererClusterLodState {
   readonly controller: ClusterLodController;
+  readonly geometryRouting: GeometryRoutingDebugController;
+  lastFrameMeta:
+    | {
+        readonly width: number;
+        readonly height: number;
+        readonly cameraViewProj: Float32Array;
+        readonly cameraLayerMask: number;
+        readonly deferredPath: boolean;
+        readonly requestedClusterLod: boolean;
+        readonly requestedVisibilityBuffer: boolean;
+      }
+    | undefined;
   private readonly byMeshKey = new Map<KernelResourceKey, ClusterLodAssetTables>();
   private readonly genByMeshKey = new Map<KernelResourceKey, number>();
   private readonly materialsScratch = new Map<MaterialId, CachedMaterialRecord>();
@@ -472,6 +527,7 @@ export class RendererClusterLodState {
     supportsGpu: () => boolean,
   ) {
     this.controller = new ClusterLodController(kernel, assets, supportsGpu);
+    this.geometryRouting = new GeometryRoutingDebugController(assets);
   }
 
   bindHost(host: NonNullable<RendererClusterLodState['boundHost']>): void {
@@ -500,6 +556,17 @@ export class RendererClusterLodState {
         allPlans: [],
         cutChangedObjectIds: new Set(),
       };
+    const cfg = resolveClusterLodConfig(input.clusterLod);
+    const vp = input.camera.unjitteredViewProj ?? input.camera.viewProj;
+    this.lastFrameMeta = {
+      width,
+      height,
+      cameraViewProj: new Float32Array(vp),
+      cameraLayerMask: input.camera.cullMask ?? 0xffffffff,
+      deferredPath: input.deferredPath === true,
+      requestedClusterLod: cfg.enabled,
+      requestedVisibilityBuffer: input.visibilityBuffer === true,
+    };
     return this.prepareFrame({
       clusterLodOpt: input.clusterLod,
       emitDebugMeta: input.clusterLodDebug === true,
@@ -683,9 +750,43 @@ export class RendererClusterLodState {
     return bundle;
   }
 
+  readonly prepareGeometryRoutingFromPassHost = (
+    input: Omit<import('../types.js').KernelStandardFrameInput, 'objects'>,
+    sampleCount: number,
+    visibilityBufferActive: boolean,
+    clusterLodMainPlan: ClusterLodPreparedViewPlan | undefined,
+  ): PreparedGeometryRoutingPlan | undefined => {
+    const h = this.boundHost;
+    const want =
+      (input.geometryRoutingDebug === true ||
+        input.geometryRoutingReadbackTicketId !== undefined) &&
+      input.compositeOnly !== true &&
+      sampleCount === 1;
+    if (!want || h === undefined) return undefined;
+    return this.geometryRouting.prepareFrame({
+      active: true,
+      camera: input.camera,
+      deferredPath: input.deferredPath === true,
+      visibilityBufferActive,
+      rowToObjectId: h.getRowToObjectId(),
+      resolveObject: h.resolveObject,
+      meshesById: h.meshesById,
+      materialMetaById: h.materialMetaById,
+      clusterLodMainPlan,
+    });
+  };
+
+  buildMaterialsLookup(): ReadonlyMap<MaterialId, CachedMaterialRecord> {
+    const h = this.boundHost;
+    return h !== undefined
+      ? buildMaterialsByIdMap(h.materials, this.materialsScratch)
+      : this.materialsScratch;
+  }
+
   snapshotForRecovery(): Map<KernelResourceKey, ClusterLodAssetTables> {
     const snap = new Map(this.byMeshKey);
     this.controller.resetForRecovery();
+    this.geometryRouting.resetForRecovery();
     this.byMeshKey.clear();
     this.hadQueueOverrides = false;
     this.lastQueueSyncArgs = undefined;
@@ -705,6 +806,7 @@ export class RendererClusterLodState {
 
   dispose(): void {
     this.controller.dispose();
+    this.geometryRouting.dispose();
     this.byMeshKey.clear();
     this.genByMeshKey.clear();
     this.materialsScratch.clear();
@@ -721,6 +823,7 @@ export function resolveClusterLodTopologyOverlay(
   if (!clusterLodBundle.active || baseBuilt.topology.compositeOnly === true) {
     return baseBuilt;
   }
+  const occlusion = clusterLodBundle.mainPlan?.occlusion !== undefined;
   const wantDebug =
     clusterLodDebug === true &&
     clusterLodBundle.mainPlan?.active === true &&
@@ -729,8 +832,9 @@ export function resolveClusterLodTopologyOverlay(
     topology: {
       ...baseBuilt.topology,
       clusterLod: true,
+      clusterLodTwoPass: occlusion,
       ...(wantDebug ? { clusterLodDebug: true } : {}),
     },
-    topoKey: `${baseBuilt.topoKey}:cl1${wantDebug ? ':cldbg' : ''}`,
+    topoKey: `${baseBuilt.topoKey}:cl1${occlusion ? ':clhz' : ''}${wantDebug ? ':cldbg' : ''}`,
   };
 }

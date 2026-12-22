@@ -9,7 +9,7 @@ fn displaceVertex(position : vec3<f32>, normal : vec3<f32>, heightMap : texture_
   metadata : vec4<f32>, rotation : vec4<f32>, coordinates : array<vec2<f32>, 8>) -> vec3<f32> {
   let uv = coordinates[u32(clamp(metadata.x, 0.0, 7.0))];
   let transformed = (materialUvLinear(uv, transform, rotation) + transform.xy) * metadata.zw;
-  let height = clamp(textureSampleLevel(heightMap, heightSampler, transformed, 0.0).r, 0.0, 1.0);
+  let height = saturate(textureSampleLevel(heightMap, heightSampler, transformed, 0.0).r);
   let lengthSquared = dot(normal, normal);
   let direction = normal * inverseSqrt(max(lengthSquared, 1e-20));
   return position + direction * (height * scale + bias);
@@ -30,7 +30,7 @@ fn displacedNormal(position : vec3<f32>, original : vec3<f32>) -> vec3<f32> {
 #ifdef PARALLAX_HEIGHT_FRAGMENT_AVAILABLE
 fn parallaxHeight(heightMap : texture_2d<f32>, heightSampler : sampler, uv : vec2<f32>,
   uvDx : vec2<f32>, uvDy : vec2<f32>, scale : f32, bias : f32) -> f32 {
-  return clamp(textureSampleGrad(heightMap, heightSampler, uv, uvDx, uvDy).r, 0.0, 1.0) * scale + bias;
+  return saturate(textureSampleGrad(heightMap, heightSampler, uv, uvDx, uvDy).r) * scale + bias;
 }
 
 // Parallax occlusion over the vertex kernel's own height d = h * scale + bias
@@ -69,7 +69,7 @@ fn parallaxSourceUvOffset(heightMap : texture_2d<f32>, heightSampler : sampler, 
   let low = min(bias, scale + bias);
   let high = max(bias, scale + bias);
   let reliefPixels = length(screenPerHeight) * (high - low);
-  let fade = clamp(reliefPixels - 1.0, 0.0, 1.0);
+  let fade = saturate(reliefPixels - 1.0);
   if (!(fade > 0.0) || !(abs(slotScale.x * slotScale.y) > 1e-20)) { return vec2<f32>(0.0); }
   let uv = (materialUvLinear(source, transform, rotation) + transform.xy) * metadata.zw;
   // Enter from the slab face toward the camera; `side` makes "below the

@@ -33,7 +33,7 @@ const source: MaterialAsset = {
       program: {
         module: 'forgeax_material::standard',
         fragmentEntry: 'fs_main',
-        moduleSlots: { surface: 'game_3d::rusted_iron_surface' },
+        moduleSlots: { surface: 'preview::rusted_iron_surface' },
       },
     },
   ],
@@ -43,7 +43,7 @@ let record: CookedMaterialRecord;
 
 beforeAll(async () => {
   const root = fileURLToPath(
-    new URL('../../../../../templates/game-3d/assets/shaders/', import.meta.url),
+    new URL('../../../../../apps/preview/assets/shaders/', import.meta.url),
   );
   const cooked = await createMaterialPackCooker([root]).cook({
     guid: '6c771936-3236-50c4-956c-ec4baa8fd381',

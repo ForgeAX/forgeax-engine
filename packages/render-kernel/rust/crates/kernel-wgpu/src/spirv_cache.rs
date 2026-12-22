@@ -1053,6 +1053,7 @@ pub fn compile_wgsl_to_separate_spirv(
         extended_lighting,
         forward_extras,
         point_shadow,
+        true, // Vulkan specialized Forward programs may gather raw CSM depths.
     );
     if !forward_extras || !point_shadow {
         let uses_omitted_group2_binding = module.global_variables.iter().any(|(_, var)| {
@@ -1700,30 +1701,30 @@ fn fs_main() -> @location(0) vec4<f32> {
     fn spirv_profile_matches_scene_gpu_7_ssbo_and_forward_extras_thresholds() {
         let mut limits = wgpu::Limits::default();
         limits.max_sampled_textures_per_shader_stage = 28;
-        limits.max_storage_buffers_per_shader_stage = 6;
+        limits.max_storage_buffers_per_shader_stage = 7;
         limits.max_texture_array_layers = 64;
 
-        // 6 SSBOs must keep compaction enabled (extended_lighting == false, matching executor.rs >= 7).
-        let p_6ssbo = SpirvTargetProfile::vulkan_portable_v1_3_for_limits(&limits);
-        assert_ne!(
-            p_6ssbo.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS,
-            0,
-            "6 SSBOs must compact Group 2 bindings identically to Scene4BglState"
-        );
-        assert_eq!(p_6ssbo.options_flags & SPV_OPT_NO_FORWARD_EXTRAS, 0);
-
-        // 7 SSBOs enables extended_lighting (dense 0..=21, no compaction).
-        limits.max_storage_buffers_per_shader_stage = 7;
+        // 7 SSBOs must keep compaction enabled (extended_lighting == false, matching executor.rs >= 8).
         let p_7ssbo = SpirvTargetProfile::vulkan_portable_v1_3_for_limits(&limits);
-        assert_eq!(p_7ssbo.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS, 0);
+        assert_ne!(
+            p_7ssbo.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS,
+            0,
+            "7 SSBOs must compact Group 2 bindings identically to Scene4BglState"
+        );
         assert_eq!(p_7ssbo.options_flags & SPV_OPT_NO_FORWARD_EXTRAS, 0);
+
+        // 8 SSBOs enables extended_lighting (dense 0..=27,29, no compaction).
+        limits.max_storage_buffers_per_shader_stage = 8;
+        let p_8ssbo = SpirvTargetProfile::vulkan_portable_v1_3_for_limits(&limits);
+        assert_eq!(p_8ssbo.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS, 0);
+        assert_eq!(p_8ssbo.options_flags & SPV_OPT_NO_FORWARD_EXTRAS, 0);
 
         // < 20 sampled textures disables forward_extras and sets SPV_OPT_NO_FORWARD_EXTRAS.
         limits.max_sampled_textures_per_shader_stage = 16;
         let p_low_tex = SpirvTargetProfile::vulkan_portable_v1_3_for_limits(&limits);
         assert_ne!(p_low_tex.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS, 0);
         assert_ne!(p_low_tex.options_flags & SPV_OPT_NO_FORWARD_EXTRAS, 0);
-        assert_ne!(p_low_tex.codegen_fingerprint(), p_6ssbo.codegen_fingerprint());
+        assert_ne!(p_low_tex.codegen_fingerprint(), p_7ssbo.codegen_fingerprint());
 
         // Missing CUBE_ARRAY_TEXTURES sets SPV_OPT_NO_POINT_SHADOW and declines shaders referencing @binding(23).
         let p_no_point = SpirvTargetProfile::vulkan_portable_v1_3_for_caps(

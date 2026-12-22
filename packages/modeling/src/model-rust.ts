@@ -69,7 +69,26 @@ export function resolveRustFaces(
   store: RustEditMeshStore,
   faces: FaceSelector | undefined,
 ): Result<number[], ModelingError> {
-  if (faces !== undefined) return resolveAuthorSelector(store, faces);
+  if (faces !== undefined) {
+    const res = resolveAuthorSelector(store, faces);
+    if (!res.ok) return res;
+    if (res.value.length === 0) {
+      return err(
+        modelingError(
+          'model-selection-empty',
+          `localized face operation requires at least one matching face (${faces.description})`,
+          {
+            selector: faces.description,
+            domain: faces.domain,
+            expectedCardinality: faces.cardinality,
+            matched: 0,
+            reason: 'empty-local-selection',
+          },
+        ),
+      );
+    }
+    return res;
+  }
   return ok(liveFaceIds(store));
 }
 
@@ -97,7 +116,7 @@ function borrowPeerRustMesh(operand: {
     if (!synced.ok) return synced;
     return ok({ toolStore: synced.value, tempStore: synced.value });
   }
-  const created = createEditMeshStore('rust');
+  const created = createEditMeshStore();
   if (!created.ok) return created;
   const empty = created.value as RustEditMeshStore;
   return ok({ toolStore: empty, tempStore: empty });

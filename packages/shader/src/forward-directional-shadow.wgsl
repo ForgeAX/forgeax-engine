@@ -38,7 +38,7 @@ fn projectionGather(atlas : texture_depth_2d_array, layer : i32, uv : vec2<f32>,
     adjustedReference : vec4<f32>, baseReference : f32, invTransition : f32) -> vec4<f32> {
   let depth = textureGather(atlas, projectionDepthSampler, uv, layer);
   // A plane estimate may relieve occlusion but must not add self-shadowing.
-  return clamp(max(adjustedReference, vec4<f32>(baseReference)) - depth * invTransition, vec4<f32>(0.0), vec4<f32>(1.0));
+  return saturate(max(adjustedReference, vec4<f32>(baseReference)) - depth * invTransition);
 }
 
 // Each gather yields bottom-left, bottom-right, top-right, top-left.

@@ -28,7 +28,7 @@
 // since `smoothstep(-1, 1, x)` is the Hermite cubic 0..1 (not a constant 1).
 //
 // Default (decay=2) attenuation (Three r184 squared finite-range authority):
-//   atten = clamp(1 - (d^2 * invR^2)^2, 0, 1)^2 / max(d^2, 1e-4)
+//   atten = saturate(1 - (d^2 * invR^2)^2)^2 / max(d^2, 1e-4)
 // `max(d^2, 1e-4)` math safety net keeps the divisor finite when the
 // fragment is at the light position (zero-distance NaN guard, layer 2 of
 // the two-layer fail-fast strategy alongside the host-side bounds gate).
@@ -107,7 +107,7 @@ fn evalVolumeSpot(
 // The comparisons are written NaN-preserving (`!(x >= 1)`), so a degenerate
 // input still reaches the evaluator and keeps its existing behaviour.
 //
-// Range: evalDistanceAttenuation's window is clamp(1 - x * x, 0, 1) with
+// Range: evalDistanceAttenuation's window is saturate(1 - x * x) with
 // x = max(d^2, 1e-4) * invRangeSquared; x >= 1 gives x * x >= 1 in f32, so
 // the window, and every decay branch built on window * window, is exactly 0.
 fn punctualRangeReaches(
@@ -489,7 +489,7 @@ fn pointShadowVisibility(
   if (constantBias && !(largest >= near && largest <= far)) { return 1.0; }
   let largestAxis = max(largest - select(depthBias, 0.0, constantBias), near);
   let denom = max(largestAxis * (far - near), 1e-6);
-  let depthRef = clamp(near * (far - largestAxis) / denom, 0.0, 1.0) + select(0.0, depthBias, constantBias);
+  let depthRef = saturate(near * (far - largestAxis) / denom) + select(0.0, depthBias, constantBias);
   var direction = lightLocal;
   if (shadowControls.w == 1.0) {
     let size = f32(textureDimensions(shadowAtlas).x);
@@ -682,5 +682,5 @@ fn spotShadowVisibilityAtClip(
   // Three's SpotLight.shadow.intensity is the opacity of the shadow, not a
   // multiplier on the light's candela radiance. A value of 1 keeps the
   // sampled visibility fully opaque; 0 leaves the unshadowed body intact.
-  return mix(1.0, shadowFactor, clamp(shadowIntensity, 0.0, 1.0));
+  return mix(1.0, shadowFactor, saturate(shadowIntensity));
 }

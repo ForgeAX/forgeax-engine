@@ -42,7 +42,7 @@ fn shade_4bgl_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
   let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), flip_y);
   let sample_duv_dx = select(duv_dx, vec2<f32>(duv_dx.x, -duv_dx.y), flip_y);
   let sample_duv_dy = select(duv_dy, vec2<f32>(duv_dy.x, -duv_dy.y), flip_y);
-  let mip_bias = clamp(bitcast<f32>(u_view.view_flags.z), -16.0, 15.99);
+  let mip_bias = bitcast<f32>(u_view.view_flags.z);
   let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, mip_bias);
   let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, sample_uv, mip_bias).xyz;
   let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, sample_uv, mip_bias);
@@ -59,7 +59,7 @@ fn shade_4bgl_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
   let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
   var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  var alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
+  var alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a);
   let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
   let flat_cross = cross(dpos_dy, dpos_dx);
   let flat_len = length(flat_cross);
@@ -81,9 +81,9 @@ fn shade_4bgl_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
   }
   let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
   let roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g, 0.045), normal_spread), 0.045, 1.0);
-  let metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  let specular_intensity = max(u_mat.physical2.z, 0.0);
-  let ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
+  let metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
+  let specular_intensity = u_mat.physical2.z;
+  let ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
   let emissive = u_mat.emissive_occ.rgb * emissive_tex;
 
   let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
@@ -124,34 +124,32 @@ fn shade_4bgl_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
   if (!is_unlit) {
 __FX_TPL_21__
     let base_diff = base * (1.0 - transmission);
-    let hemi_dir = u_view.fog_params2.yzw;
-    let hemi_len = length(hemi_dir);
-    let hemi_up = select(vec3<f32>(0.0, 1.0, 0.0), hemi_dir / hemi_len, hemi_len > 1e-4);
+    let hemi_up = u_view.fog_params2.yzw;
     let hemi = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(n, hemi_up) * 0.5 + 0.5);
     let has_env = u_view.env_meta.x > 0.0;
-    let sky_i = max(u_view.sky_color_intensity.w, 0.0);
+    let sky_i = u_view.sky_color_intensity.w;
     let _probe_eval = eval_view_light_probes(in.world_pos, n);
     let probe_blend = _probe_eval.w;
     let probe_irr = _probe_eval.rgb;
 __FX_TPL_23__
-    let _raw_hemi_irr = mix(hemi * sky_i, probe_irr, probe_blend);
+    let surface_dfg = env_approximate_dfg(roughness, ndotv);
+    let _raw_hemi_irr = sky_diffuse_input(hemi * sky_i, probe_irr, probe_blend, has_env);
     let base_hemi_irr = select(_raw_hemi_irr, mix(_raw_hemi_irr, _lumen_tr_gi.rgb, _lumen_tr_gi.a), !has_env);
-    let hemi_kd = eval_dielectric_diffuse_kd(f0_dielectric, dielectric_f90, roughness, metallic, ndotv);
-    var ambient = base_diff * hemi_kd * base_hemi_irr * ao;
+    var ambient: vec3<f32>;
     var env_irr_out = base_hemi_irr;
     let sky_irradiance_only = (u_view.view_flags.x & 256u) != 0u;
     let r2 = roughness * roughness;
-    let off_s = clamp(1.0 - r2, 0.0, 1.0);
+    let off_s = saturate(1.0 - r2);
     let r_dir = normalize(mix(n, reflect(-v, n), off_s * (sqrt(off_s) + r2)));
     let _rp_base = eval_scene_reflection_probes(in.world_pos, r_dir, roughness);
     let planar_refl = samplePlanarReflection(
       u_planar_reflection, t_planar_reflection, s_env_cube, in.world_pos, n, v, roughness,
     );
     if (has_env) {
-      let ibl_scale = u_view.env_meta.x * max(u_mat.normal_extra.z, 0.0);
+      let ibl_scale = u_view.env_meta.x * u_mat.normal_extra.z;
       let is_pmrem = u_view.env_meta.z > 0.5;
       let spec_max_mip = select(u_view.env_meta.y, max(u_view.env_meta.y - 1.0, 0.0), is_pmrem);
-      let r_clamped = clamp(roughness, 0.0, 1.0);
+      let r_clamped = saturate(roughness);
       let spec_mip = clamp(r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip, 0.0, spec_max_mip);
       let _er = u_view.env_rotation;
       let _eqi = vec3<f32>(-_er.x, -_er.y, -_er.z);
@@ -161,13 +159,13 @@ __FX_TPL_23__
       let n_rot = n + _er.w * _nt + cross(_eqi, _nt);
       var env_rad = textureSampleLevel(t_env_cube, s_env_cube, r_dir_rot, spec_mip).rgb * ibl_scale;
       if (_rp_base.a > 0.0) {
-        env_rad = mix(env_rad, _rp_base.rgb * max(u_mat.normal_extra.z, 0.0), _rp_base.a);
+        env_rad = mix(env_rad, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
       }
       if (ssr_hit.a > 0.0) {
         env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a);
       }
       env_rad = planar_refl.rgb + env_rad * (1.0 - planar_refl.a);
-      var env_irr_raw = textureSampleLevel(t_env_cube, s_env_cube, n_rot, u_view.env_meta.y).rgb * ibl_scale;
+      var env_irr_raw: vec3<f32>;
       if (u_view.env_sky_sh[6].w > 0.5) {
         let _sh_lin = vec4<f32>(n_rot, 1.0);
         let _sh_quad = n_rot.xyzz * n_rot.yzzx;
@@ -183,24 +181,28 @@ __FX_TPL_23__
           dot(u_view.env_sky_sh[5], _sh_quad),
         );
         env_irr_raw = max(_sh_a + _sh_b + u_view.env_sky_sh[6].xyz * _sh_diff, vec3<f32>(0.0)) * ibl_scale;
+      } else {
+        env_irr_raw = textureSampleLevel(t_env_cube, s_env_cube, n_rot, u_view.env_meta.y).rgb * ibl_scale;
       }
       let env_irr_base = mix(env_irr_raw, probe_irr, probe_blend);
       let env_irr = mix(env_irr_base, _lumen_tr_gi.rgb, _lumen_tr_gi.a);
       env_irr_out = env_irr;
-      ambient = eval_ibl_multiscatter(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, 1.0);
+      ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, env_irr + base_hemi_irr, surface_dfg));
     } else if ((sky_i > 0.0 || probe_blend > 0.0 || _lumen_tr_gi.a > 0.0 || _rp_base.a > 0.0 || ssr_hit.a > 0.0 || planar_refl.a > 0.0) && !sky_irradiance_only) {
-      var solid_rad = mix(u_view.sky_color_intensity.rgb * sky_i, _rp_base.rgb * max(u_mat.normal_extra.z, 0.0), _rp_base.a);
+      var solid_rad = mix(u_view.sky_color_intensity.rgb * sky_i, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
       if (ssr_hit.a > 0.0) {
         solid_rad = mix(solid_rad, ssr_hit.rgb, ssr_hit.a);
       }
       solid_rad = planar_refl.rgb + solid_rad * (1.0 - planar_refl.a);
-      ambient = eval_ibl_multiscatter(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, solid_rad, base_hemi_irr, 1.0);
+      ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, solid_rad, base_hemi_irr, base_hemi_irr, surface_dfg));
+    } else {
+      ambient = base_diff * eval_dielectric_diffuse_kd_dfg(f0_dielectric, dielectric_f90, metallic, surface_dfg) * base_hemi_irr * ao;
     }
     var sheen_indirect = vec3<f32>(0.0);
     if (sheen > 0.0) {
       let sheen_albedo = ibl_sheen_brdf(ndotv, sheen_rough);
       let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
-      ambient = ambient * clamp(1.0 - sheen * sheen_max * sheen_albedo, 0.0, 1.0);
+      ambient = ambient * saturate(1.0 - sheen * sheen_max * sheen_albedo);
       let sheen_irr = select(base_hemi_irr, env_irr_out, has_env);
       sheen_indirect = sheen_irr * sheen_color * sheen * sheen_albedo * ao;
     }

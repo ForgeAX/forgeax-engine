@@ -28,7 +28,7 @@ fn sc_obb_card_color(card_idx: u32) -> vec3<f32> {
   let h = fract(f32(card_idx) * 0.61803398875 + 0.13);
   let k = vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0);
   let p = abs(fract(vec3<f32>(h) + k) * 6.0 - vec3<f32>(3.0));
-  let rgb = clamp(p - vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(1.0));
+  let rgb = saturate(p - vec3<f32>(1.0));
   return mix(vec3<f32>(1.0), rgb, 0.72);
 }
 

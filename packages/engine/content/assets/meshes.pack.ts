@@ -19,7 +19,7 @@ import {
   CONTENT_SOURCE_KEYS,
   type ContentMeshName,
   contentGuid,
-} from '../../src/content/ids.ts';
+} from '@forgeax/engine/content';
 
 /** Turn an XY quad facing +Z into an XZ floor facing +Y; a rotation keeps winding. */
 function faceUp(mesh: MeshAsset): MeshAsset {

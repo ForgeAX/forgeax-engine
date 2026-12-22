@@ -115,6 +115,9 @@ describe('standard renderer local lights beyond the former fixed limit', () => {
         camera: {
           viewProj,
           view,
+          proj,
+          near: 0.1,
+          far: 100,
           position: [0, 0, CAMERA_Z] as const,
           clearColor: [0, 0, 0, 1] as const,
           tonemap: 'none' as const,
@@ -153,15 +156,16 @@ describe('standard renderer local lights beyond the former fixed limit', () => {
         expect(Math.max(rgb[0], rgb[1], rgb[2]), `${label} cell ${cell}`).toBeLessThan(12);
       };
 
-      // All 256 lights: every cell carries exactly its own light.
+      // All 256 lights: every cell carries exactly its own light via clustered lighting.
       const full = await render(gridLights(256, 0), 9101);
+      expect(renderer.getLastClusterLightingStats().active).toBe(true);
       for (let i = 0; i < 256; i++) expectLight(full, i, i, 'full');
       // Between four lights nothing reaches the floor.
       const [gx, gy] = cellCenter(0);
       const gap = pixelAt(full, viewProj, gx + SPACING / 2, gy + SPACING / 2);
       expect(Math.max(gap[0], gap[1], gap[2])).toBeLessThan(12);
 
-      // Every light moves 37 cells: the tree is rebuilt and old cells hand over to new lights.
+      // Every light moves 37 cells: the cluster grid is rebuilt and old cells hand over to new lights.
       const moved = await render(gridLights(256, 37), 9102);
       for (let i = 0; i < 256; i++) expectLight(moved, i, (i + 37) % 256, 'moved');
 

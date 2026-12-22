@@ -162,7 +162,11 @@ pub fn rewrite_faces_with_parent(
 }
 
 fn edge_pair_key(a: i32, b: i32) -> (i32, i32) {
-    if a < b { (a, b) } else { (b, a) }
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 fn rewrite_faces_full(
@@ -281,6 +285,18 @@ fn rewrite_faces_full(
                             if let (Some(a), Some(b)) =
                                 (&corner_values[s0][ch_idx], &corner_values[s1][ch_idx])
                             {
+                                if ch_idx == CornerChannelKind::Domain as usize {
+                                    if (a[0] - b[0]).abs() > 0.5 {
+                                        continue;
+                                    }
+                                    let blended = [
+                                        a[0].round(),
+                                        (a[1] as f64 + (b[1] as f64 - a[1] as f64) * t) as f32,
+                                        (a[2] as f64 + (b[2] as f64 - a[2] as f64) * t) as f32,
+                                    ];
+                                    mesh.set_corner(CornerChannelKind::Domain, nh, &blended);
+                                    continue;
+                                }
                                 let blended: Vec<f32> = a
                                     .iter()
                                     .zip(b.iter())
@@ -311,7 +327,33 @@ fn rewrite_faces_full(
                                 Some(v) => v.len(),
                                 None => continue,
                             };
-                            if !slots.iter().all(|&(s, _)| corner_values[s][ch_idx].is_some()) {
+                            if !slots
+                                .iter()
+                                .all(|&(s, _)| corner_values[s][ch_idx].is_some())
+                            {
+                                continue;
+                            }
+                            if ch_idx == CornerChannelKind::Domain as usize {
+                                let p0 =
+                                    corner_values[slots[0].0][ch_idx].as_ref().unwrap()[0].round();
+                                if !slots.iter().all(|&(s, _)| {
+                                    (corner_values[s][ch_idx].as_ref().unwrap()[0] - p0).abs()
+                                        <= 0.5
+                                }) {
+                                    continue;
+                                }
+                                let mut u = 0.0f64;
+                                let mut v = 0.0f64;
+                                for &(s, wt) in &slots {
+                                    let vals = corner_values[s][ch_idx].as_ref().unwrap();
+                                    u += (vals[1] as f64) * wt;
+                                    v += (vals[2] as f64) * wt;
+                                }
+                                mesh.set_corner(
+                                    CornerChannelKind::Domain,
+                                    nh,
+                                    &[p0, u as f32, v as f32],
+                                );
                                 continue;
                             }
                             let mut blended = vec![0.0f64; dim];
@@ -331,33 +373,30 @@ fn rewrite_faces_full(
                 let e = nh >> 1;
                 let [va, vb] = mesh.edge_vertices(e);
                 let key = edge_pair_key(va, vb);
-                let fl = edge_flags
-                    .get(&key)
-                    .copied()
-                    .or_else(|| {
-                        if !parent.is_empty() {
-                            if let Some(&(pa, pb)) = parent.get(&va) {
-                                if vb == pa || vb == pb || parent.get(&vb) == Some(&(pa, pb)) {
-                                    if let Some(&f) = edge_flags.get(&edge_pair_key(pa, pb)) {
-                                        return Some(f);
-                                    }
-                                }
-                            }
-                            if let Some(&(pa, pb)) = parent.get(&vb) {
-                                if va == pa || va == pb {
-                                    if let Some(&f) = edge_flags.get(&edge_pair_key(pa, pb)) {
-                                        return Some(f);
-                                    }
+                let fl = edge_flags.get(&key).copied().or_else(|| {
+                    if !parent.is_empty() {
+                        if let Some(&(pa, pb)) = parent.get(&va) {
+                            if vb == pa || vb == pb || parent.get(&vb) == Some(&(pa, pb)) {
+                                if let Some(&f) = edge_flags.get(&edge_pair_key(pa, pb)) {
+                                    return Some(f);
                                 }
                             }
                         }
-                        if origin.is_empty() {
-                            return None;
+                        if let Some(&(pa, pb)) = parent.get(&vb) {
+                            if va == pa || va == pb {
+                                if let Some(&f) = edge_flags.get(&edge_pair_key(pa, pb)) {
+                                    return Some(f);
+                                }
+                            }
                         }
-                        let oa = origin.get(&va).copied().unwrap_or(va);
-                        let ob = origin.get(&vb).copied().unwrap_or(vb);
-                        edge_flags.get(&edge_pair_key(oa, ob)).copied()
-                    });
+                    }
+                    if origin.is_empty() {
+                        return None;
+                    }
+                    let oa = origin.get(&va).copied().unwrap_or(va);
+                    let ob = origin.get(&vb).copied().unwrap_or(vb);
+                    edge_flags.get(&edge_pair_key(oa, ob)).copied()
+                });
                 if let Some(fl) = fl {
                     mesh.e_flags[e as usize] = merge_flags(mesh.e_flags[e as usize], fl);
                 }

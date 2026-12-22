@@ -7,6 +7,14 @@ import {
   STANDARD_OUTPUT_V2_WGSL,
   type StandardOutputV2EntryPoint,
 } from '../embedded-wgsl.js';
+import { buildDecalGBufferWgsl } from '../kernel/core-pipeline-wgsl.js';
+import { linkForwardPass, type SceneShaderSource } from '../kernel/forward-pass-variant.js';
+import {
+  coreTextureBinding,
+  StandardMaterialTextureSlot as Slot,
+  standardBoundTextureMask,
+  usesMobileBrdf,
+} from '../kernel/standard-material-slots.js';
 import { LTC_TABLE_HEIGHT, LTC_TABLE_WIDTH, LTC_TABLES } from '../ltc/tables.js';
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 import {
@@ -42,6 +50,7 @@ import type {
   KernelBlendMode,
   KernelCustomMaterialBinding,
   KernelCustomMaterialLayoutEntry,
+  KernelDepthStencilDesc,
   KernelMaterialDesc,
   KernelShaderProgramDesc,
   RenderKernelExecutionTarget,
@@ -79,6 +88,7 @@ import {
   RENDER_STATE_DEPTH_WRITE,
   RENDER_STATE_FRONT_FACE_CW,
   RENDER_STATE_MULTIPLICATIVE_BLEND,
+  RENDER_STATE_PASS_VARIANT,
   RENDER_STATE_PREMULTIPLIED_BLEND,
   RENDER_STATE_SEEDED_EQUAL,
   type Result,
@@ -89,7 +99,7 @@ import {
 } from './kernel-primitives.js';
 import {
   buildKernel4BglPbrOitWgsl,
-  buildKernel4BglPbrWgsl,
+  buildKernel4BglPbrProgram,
   buildKernelDeferredLightingWgsl,
   buildKernelUniformPbrOitWgsl,
   buildKernelUniformPbrWgsl,
@@ -100,6 +110,7 @@ import {
   KERNEL_WGSL_IBL_MULTISCATTER,
   KERNEL_WGSL_SPECULAR_AA,
   UNIFORM_PBR_FLAG_INLINE_SSR,
+  UNIFORM_PBR_FLAG_NO_LOCAL,
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
   UNIFORM_PBR_FLAGS_ALL,
@@ -188,6 +199,11 @@ import {
   TRANSMISSION_BACK_TRANSPARENT_QUEUE,
   TRANSMISSION_FRONT_TRANSPARENT_QUEUE,
 } from './standard-graph-passes.js';
+import {
+  canUseStandardOpaquePbr,
+  standardForwardTextureMask,
+  usesDefaultOpaqueInputs,
+} from './standard-material-features.js';
 import { GPU_TEX_RENDER_ATTACHMENT, GPU_TEX_TEXTURE_BINDING } from './standard-renderer-helpers.js';
 import type {
   KernelResourceKey,
@@ -197,6 +213,7 @@ import type {
   KernelStandardMaterialInput,
   KernelStandardMeshInput,
   KernelTonemapMode,
+  StandardMaterialLayout,
   UniformPbrOitVariantKind,
   UniformPbrVariantKind,
 } from './types.js';
@@ -234,7 +251,12 @@ export interface CachedMeshRecord {
   boundsMax: readonly [number, number, number];
 }
 
+export { canUseStandardOpaquePbr };
+
+/** Each record is one instance. Only the renderer's built-in Standard path owns this parent. */
 export interface CachedMaterialRecord {
+  uniformStandardOnly?: boolean | undefined;
+  standardParent?: StandardMaterialParent | undefined;
   materialId: MaterialId;
   revision?: number | undefined;
   skinnedMaterialId?: MaterialId | undefined;
@@ -264,10 +286,18 @@ export interface CachedMaterialRecord {
   uniformFallbackSurface?: import('./types.js').KernelUniformFallbackSurfaceSpec | undefined;
 }
 
-export interface CachedCustomShaderRecord {
+interface RegisteredProgram {
   readonly shaderId: ShaderProgramId;
-  compiledShaderId?: ShaderProgramId | undefined;
+  readonly passVariant?: boolean | undefined;
+}
+
+interface SceneProgram extends RegisteredProgram {
   readonly skinned: boolean;
+}
+
+export interface CachedCustomShaderRecord extends SceneProgram {
+  readonly source?: SceneShaderSource;
+  compiledShaderId?: ShaderProgramId | undefined;
   code: string;
   options: KernelStandardCustomShaderOptions;
 }
@@ -361,6 +391,8 @@ export function resolveSupportsStorageTexture(kernel: RenderKernelExecutionTarge
 }
 
 export interface StandardResourceCapabilities {
+  readonly specializeOpaquePbr?: boolean | undefined;
+  readonly shaderF16?: boolean | undefined;
   readonly supportsCubeArrayDepth?: boolean | undefined;
   readonly float16Filterable?: boolean | undefined;
   readonly r16floatRenderable?: boolean | undefined;
@@ -428,6 +460,7 @@ export function resolveEffectiveShadowTileDim(
   }[],
   defaultShadowMapSize: number,
   hasPointShadow: boolean,
+  maxTileDim: number | boolean = 4096,
 ): number {
   if (hasPointShadow) return defaultShadowMapSize;
   let requested = 0;
@@ -441,7 +474,8 @@ export function resolveEffectiveShadowTileDim(
     }
   }
   const effective = requested > 0 ? requested : defaultShadowMapSize;
-  const maxDim = Math.max(defaultShadowMapSize, 2048);
+  const ceiling = typeof maxTileDim === 'boolean' ? (maxTileDim ? 4096 : 2048) : maxTileDim;
+  const maxDim = Math.max(defaultShadowMapSize, ceiling);
   return Math.max(16, Math.min(maxDim, Math.round(effective)));
 }
 
@@ -545,20 +579,32 @@ export function buildUniformPbrBindGroupLayouts(
   mode: 'standard' | 'skinned' | 'instanced',
   float16Filterable = true,
   featureFlags: number = UNIFORM_PBR_FLAGS_ALL,
+  textureMask?: number,
 ): readonly (readonly KernelBindGroupLayoutEntry[])[] {
+  const slots = standardBoundTextureMask(textureMask);
   const ltcSampleType = float16Filterable ? 'float' : 'unfilterable-float';
   const hasSsr = (featureFlags & UNIFORM_PBR_FLAG_INLINE_SSR) !== 0;
   const hasPlanar = (featureFlags & UNIFORM_PBR_FLAG_PLANAR_REFLECTION) !== 0;
   const hasLtc = (featureFlags & UNIFORM_PBR_FLAG_RECT_AREA_LTC) !== 0;
   const entries: KernelBindGroupLayoutEntry[] = [
     { binding: 0, visibility: STAGE_VERTEX_FRAGMENT, buffer: { type: 'uniform' } },
-    { binding: 1, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
-    { binding: 2, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' } },
-    { binding: 3, visibility: STAGE_VERTEX_FRAGMENT, buffer: { type: 'uniform' } },
-    { binding: 4, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
-    { binding: 5, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
-    { binding: 6, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
-    { binding: 7, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
+  ];
+  for (let slot: number = Slot.baseColor; slot <= Slot.occlusion; slot++) {
+    if (slots & (1 << slot)) {
+      entries.push({
+        binding: coreTextureBinding(slot, true),
+        visibility: STAGE_FRAGMENT,
+        texture: { sampleType: 'float' },
+      });
+    }
+    if (slot === Slot.baseColor) {
+      entries.push(
+        { binding: 2, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 3, visibility: STAGE_VERTEX_FRAGMENT, buffer: { type: 'uniform' } },
+      );
+    }
+  }
+  entries.push(
     {
       binding: 8,
       visibility: STAGE_FRAGMENT,
@@ -566,7 +612,7 @@ export function buildUniformPbrBindGroupLayouts(
     },
     { binding: 9, visibility: STAGE_FRAGMENT, sampler: { type: 'comparison' } },
     { binding: 10, visibility: STAGE_FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
-  ];
+  );
   if (mode === 'skinned' || mode === 'instanced') {
     entries.push({ binding: 11, visibility: STAGE_VERTEX, buffer: { type: 'uniform' } });
   }
@@ -617,11 +663,12 @@ export function getCachedUniformPbrBgl(
   mode: 'standard' | 'skinned' | 'instanced',
   float16Filterable: boolean,
   featureFlags: number,
+  textureMask?: number,
 ): readonly (readonly KernelBindGroupLayoutEntry[])[] {
-  const key = `${mode}:${float16Filterable ? 1 : 0}:${featureFlags}`;
+  const key = `${mode}:${float16Filterable ? 1 : 0}:${featureFlags}:${standardBoundTextureMask(textureMask)}`;
   const cached = UNIFORM_PBR_BGL_CACHE.get(key);
   if (cached !== undefined) return cached;
-  const built = buildUniformPbrBindGroupLayouts(mode, float16Filterable, featureFlags);
+  const built = buildUniformPbrBindGroupLayouts(mode, float16Filterable, featureFlags, textureMask);
   UNIFORM_PBR_BGL_CACHE.set(key, built);
   return built;
 }
@@ -746,10 +793,23 @@ function buildUniformPbrVariantProgramDesc(
       readonly depthCompare: 'greater-equal';
     };
   },
+  textureMask?: number,
+  filter = 0,
+  standardOnly = false,
+  flatShading?: boolean,
+  defaultOpaque?: boolean,
+  shading?: Pick<KernelStandardMaterialInput, 'specularAa' | 'mobileBrdf'>,
 ): KernelShaderProgramDesc {
   const spec = UNIFORM_PBR_VARIANT_SPECS[kind];
   const base = {
     code: buildKernelUniformPbrWgsl({
+      textureMask,
+      flatShading,
+      defaultOpaque,
+      specularAa: shading?.specularAa,
+      mobileBrdf: shading?.mobileBrdf,
+      shadowFilter: filter,
+      standardPbrOnly: standardOnly,
       skinned: spec.skinned,
       instanced: spec.instanced,
       ltcManualBilinear: !float16Filterable,
@@ -759,12 +819,12 @@ function buildUniformPbrVariantProgramDesc(
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: spec.routeB ? 'fs_forward_screen' : 'fs_opaque',
     layoutFamilyId: 0,
-    bindGroupLayouts: getCachedUniformPbrBgl(spec.mode, float16Filterable, flags),
+    bindGroupLayouts: getCachedUniformPbrBgl(spec.mode, float16Filterable, flags, textureMask),
     vertexBufferLayouts: spec.skinned
       ? KERNEL_VERTEX_LAYOUT_SKINNED
       : KERNEL_VERTEX_LAYOUT_STANDARD,
     ...(spec.topology === undefined ? {} : { primitiveTopology: spec.topology }),
-    label: `${spec.label}.v${flags}`,
+    label: `${spec.label}.v${flags}${textureMask === undefined ? '' : `.t${textureMask}`}${filter ? `.f${filter}` : ''}${standardOnly ? '.standard' : ''}${flatShading ? '.flat' : ''}${defaultOpaque ? '.opaque' : ''}`,
   };
   return spec.transparent
     ? { ...base, ...alphaState }
@@ -897,6 +957,26 @@ function defineLazyShaderMap<T extends Record<string, () => ShaderProgramId>>(
 
 export function resolveDeferredTemporalTargetFormat(hdr: GPUTextureFormat): GPUTextureFormat {
   return hdr === 'rgba8unorm' ? 'rgba8unorm' : 'rgba16float';
+}
+
+/** One static five-slot definition per renderer. Never captures an instance or its textures. */
+export interface StandardMaterialParent {
+  readonly layout: StandardMaterialLayout;
+  readonly sceneProgram: (
+    input: KernelStandardMaterialInput,
+    noDiscard: boolean,
+    standardOnly: boolean,
+  ) => RegisteredProgram | undefined;
+  readonly uniformProgram: (
+    kind: UniformPbrVariantKind,
+    flags: number,
+    depth?: KernelDepthStencilDesc,
+    filter?: number,
+    standardOnly?: boolean,
+    flatShading?: boolean,
+    defaultOpaque?: boolean,
+    shading?: Pick<KernelStandardMaterialInput, 'specularAa' | 'mobileBrdf'>,
+  ) => ShaderProgramId;
 }
 
 function standardPrograms(
@@ -1038,43 +1118,117 @@ function standardPrograms(
       ),
     );
 
-  const make4BglPbr = (
+  const specialize = supported && capabilities?.specializeOpaquePbr === true;
+  const linkSceneProgram = (source: SceneShaderSource) =>
+    linkForwardPass(source, specialize, capabilities?.shaderF16);
+
+  const describe4BglPbr = (
     opts: {
+      readonly standardPbrOnly?: boolean;
+      readonly specularAa?: boolean | undefined;
+      readonly mobileBrdf?: boolean | undefined;
+      readonly flatShading?: boolean;
+      readonly defaultOpaque?: boolean;
+      readonly passShadowFilter?: boolean;
+      readonly textureMask?: number;
       readonly skinned?: boolean;
       readonly noDiscard?: boolean;
       readonly forwardScreenMode?: 'none' | 'route-a' | 'route-b';
     },
     label: string,
-  ) =>
-    lazyShader(() =>
-      supported
-        ? {
-            code: applySpecularAa(
-              buildKernel4BglPbrWgsl({
-                skinned: opts.skinned,
-                noDiscard: opts.noDiscard,
-                forwardExtras: supportsForwardExtras,
-                pointShadow: supportsCubeArrayDepth,
-                ltcManualBilinear,
-                forwardScreenMode: opts.forwardScreenMode ?? 'none',
-              }),
-            ),
-            vertexEntryPoint: opts.skinned === true ? 'vs_main' : 'vs_scene_index',
-            fragmentEntryPoint:
-              opts.forwardScreenMode === 'route-a'
-                ? 'fs_forward_sun_shadow'
-                : opts.forwardScreenMode === 'route-b'
-                  ? 'fs_forward_screen'
-                  : 'fs_opaque',
-            layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-            vertexBufferLayouts:
-              opts.skinned === true ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
-            colorFormats: [hdr],
-            depthFormat: 'depth32float',
-            label,
-          }
-        : undefined,
+  ) => {
+    const program = linkSceneProgram(
+      buildKernel4BglPbrProgram({
+        skinned: opts.skinned,
+        noDiscard: opts.noDiscard,
+        standardPbrOnly: opts.standardPbrOnly,
+        flatShading: opts.flatShading,
+        specularAa: opts.specularAa,
+        mobileBrdf: opts.mobileBrdf,
+        defaultOpaque: opts.defaultOpaque,
+        passShadowFilter: opts.passShadowFilter,
+        textureMask: opts.textureMask,
+        forwardExtras: supportsForwardExtras,
+        pointShadow: supportsCubeArrayDepth,
+        ltcManualBilinear,
+        forwardScreenMode: opts.forwardScreenMode ?? 'none',
+      }),
     );
+    const desc: KernelShaderProgramDesc = {
+      code: applySpecularAa(program.code),
+      vertexEntryPoint: opts.skinned === true ? 'vs_main' : 'vs_scene_index',
+      fragmentEntryPoint:
+        opts.forwardScreenMode === 'route-a'
+          ? 'fs_forward_sun_shadow'
+          : opts.forwardScreenMode === 'route-b'
+            ? 'fs_forward_screen'
+            : 'fs_opaque',
+      layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+      vertexBufferLayouts:
+        opts.skinned === true ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
+      colorFormats: [hdr],
+      depthFormat: 'depth32float',
+      label,
+    };
+    return { desc, passVariant: program.passVariant };
+  };
+  const make4BglPbr = (opts: Parameters<typeof describe4BglPbr>[0], label: string) =>
+    lazyShader(() => (supported ? describe4BglPbr(opts, label).desc : undefined));
+
+  const sceneProgram = (
+    variants: Map<string, RegisteredProgram>,
+    textureMask: number,
+    input: KernelStandardMaterialInput,
+    noDiscard: boolean,
+    standardOnly: boolean,
+  ) => {
+    const depthBias = input.depthBias ?? 0;
+    const depthBiasSlopeScale = input.depthBiasSlopeScale ?? 0;
+    const depthBiasClamp = input.depthBiasClamp ?? 0;
+    if (!supported) return;
+    const biased = depthBias !== 0 || depthBiasSlopeScale !== 0 || depthBiasClamp !== 0;
+    const skinned = input.skinned === true;
+    const standardPbrOnly = standardOnly && specialize;
+    const flatShading = input.flatShading === true;
+    const specularAa = !flatShading && input.specularAa !== false;
+    const mobileBrdf = usesMobileBrdf(input, textureMask);
+    const defaultOpaque = noDiscard && standardPbrOnly && usesDefaultOpaqueInputs(input);
+    const key = `${+skinned}:${+noDiscard}:${+standardPbrOnly}:${depthBias}:${depthBiasSlopeScale}:${depthBiasClamp}${flatShading ? ':flat' : !specularAa ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${mobileBrdf ? ':mobile-brdf' : ''}`;
+    const cached = variants.get(key);
+    if (cached !== undefined) return cached;
+    const { desc, passVariant } = describe4BglPbr(
+      {
+        skinned,
+        noDiscard,
+        standardPbrOnly,
+        textureMask,
+        passShadowFilter: specialize,
+        flatShading,
+        specularAa,
+        mobileBrdf,
+        defaultOpaque,
+      },
+      `standard.4bgl-material:${key}:t${textureMask}`,
+    );
+    const res = assets.registerShaderProgram(
+      !biased
+        ? desc
+        : {
+            ...desc,
+            depthStencil: {
+              format: 'depth32float',
+              depthBias,
+              depthBiasSlopeScale,
+              depthBiasClamp,
+            },
+          },
+    );
+    if (!res.ok || res.value === 0) return;
+    const program = { shaderId: res.value, passVariant };
+    variants.set(key, program);
+    allocatedShaders.push(res.value);
+    return program;
+  };
 
   const pbr = make4BglPbr({}, 'standard.4bgl-pbr');
   const pbrForwardSunShadow = make4BglPbr(
@@ -1589,27 +1743,116 @@ function standardPrograms(
   };
   const oitColorTargets = createOitAccumulateColorTargets(r16floatRenderable);
   const oitDepthStencil = createOitAccumulateDepthStencil('depth32float');
-  const uniformPbrCache = new Map<string, ShaderProgramId>();
-  const getUniformPbrShader = (
+  const uniformProgram = (
+    variants: Map<string, RegisteredProgram>,
+    textureMask: number | undefined,
     kind: UniformPbrVariantKind,
     featureFlags: number,
+    depth?: KernelDepthStencilDesc,
+    filter = 0,
+    standardOnly = false,
+    flatShading?: boolean,
+    defaultOpaque?: boolean,
+    shading?: Pick<KernelStandardMaterialInput, 'specularAa' | 'mobileBrdf'>,
   ): ShaderProgramId => {
     const mask =
       kind === 'transparent' || kind === 'transparent-skinned'
         ? UNIFORM_PBR_FLAGS_OIT_ALL
-        : UNIFORM_PBR_FLAGS_ALL;
+        : UNIFORM_PBR_FLAGS_ALL | UNIFORM_PBR_FLAG_NO_LOCAL;
     const flags = featureFlags & mask;
-    const key = `${kind}:${flags}`;
-    const existing = uniformPbrCache.get(key);
-    if (existing !== undefined) return existing;
-    const res = assets.registerShaderProgram(
-      buildUniformPbrVariantProgramDesc(kind, flags, hdr, float16Filterable, alphaState),
+    const variant = `${kind}:${flags}:${filter}:${+standardOnly}${flatShading ? ':flat' : shading?.specularAa === false ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${shading?.mobileBrdf ? ':mobile-brdf' : ''}`;
+    const key =
+      depth === undefined
+        ? variant
+        : `${variant}:${depth.depthWriteEnabled}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
+    const existing = variants.get(key);
+    if (existing !== undefined) return existing.shaderId;
+    const desc = buildUniformPbrVariantProgramDesc(
+      kind,
+      flags,
+      hdr,
+      float16Filterable,
+      alphaState,
+      textureMask,
+      filter,
+      standardOnly,
+      flatShading,
+      defaultOpaque,
+      shading,
     );
-    const id = res.ok ? res.value : (0 as ShaderProgramId);
-    uniformPbrCache.set(key, id);
-    if (id !== 0) allocatedShaders.push(id);
-    return id;
+    const res = assets.registerShaderProgram(
+      depth === undefined ? desc : { ...desc, depthStencil: depth },
+    );
+    if (!res.ok || res.value === 0) return 0 as ShaderProgramId;
+    variants.set(key, { shaderId: res.value });
+    allocatedShaders.push(res.value);
+    return res.value;
   };
+
+  // A static slot recipe selects the parent before any program is requested.
+  // Geometry, pass features and raster state select lazy variants on that parent.
+  const parents = new Map<number, StandardMaterialParent>();
+  const getStandardParent = (textureMask: number): StandardMaterialParent => {
+    const existing = parents.get(textureMask);
+    if (existing !== undefined) return existing;
+    const variants = new Map<string, RegisteredProgram>();
+    const parent: StandardMaterialParent = {
+      layout: Object.freeze({
+        textureMask,
+        boundTextureMask: standardBoundTextureMask(textureMask),
+      }),
+      sceneProgram: (input, noDiscard, standardOnly) =>
+        sceneProgram(variants, textureMask, input, noDiscard, standardOnly),
+      uniformProgram: (
+        kind,
+        flags,
+        depth,
+        filter,
+        standardOnly,
+        flatShading = false,
+        defaultOpaque = false,
+        shading,
+      ) =>
+        uniformProgram(
+          variants,
+          textureMask,
+          kind,
+          flags,
+          depth,
+          filter,
+          standardOnly,
+          flatShading,
+          defaultOpaque,
+          shading,
+        ),
+    };
+    parents.set(textureMask, Object.freeze(parent));
+    return parent;
+  };
+  // Pass-wide overrides have no material and retain the general layout.
+  const uniformPassPrograms = new Map<string, RegisteredProgram>();
+  const getUniformPbrShader = (
+    kind: UniformPbrVariantKind,
+    flags: number,
+    textureMask?: number,
+    filter?: number,
+    standardOnly?: boolean,
+    flatShading?: boolean,
+    defaultOpaque?: boolean,
+    shading?: Pick<KernelStandardMaterialInput, 'specularAa' | 'mobileBrdf'>,
+  ): ShaderProgramId =>
+    textureMask === undefined
+      ? uniformProgram(uniformPassPrograms, undefined, kind, flags)
+      : getStandardParent(textureMask).uniformProgram(
+          kind,
+          flags,
+          undefined,
+          filter,
+          standardOnly,
+          flatShading,
+          defaultOpaque,
+          shading,
+        );
   const uniformOitCache = new Map<string, ShaderProgramId>();
   const getUniformPbrOitShader = (
     kind: UniformPbrOitVariantKind,
@@ -1694,6 +1937,15 @@ function standardPrograms(
     }),
   );
   const materialPrograms = defineLazyShaderMap({
+    standardOnlyOpaque: capabilities?.specializeOpaquePbr
+      ? make4BglPbr({ noDiscard: true, standardPbrOnly: true }, 'standard.4bgl-standard-opaque')
+      : pbrOpaque,
+    skinnedStandardOnlyOpaque: capabilities?.specializeOpaquePbr
+      ? make4BglPbr(
+          { skinned: true, noDiscard: true, standardPbrOnly: true },
+          'standard.4bgl-standard-opaque-skinned',
+        )
+      : skinnedPbrOpaque,
     pbr,
     skinnedPbr,
     pbrOpaque,
@@ -1771,11 +2023,70 @@ function standardPrograms(
     color: { operation: 'add' as const, srcFactor: 'one' as const, dstFactor: 'one' as const },
     alpha: { operation: 'add' as const, srcFactor: 'zero' as const, dstFactor: 'one' as const },
   };
+  const deferredLighting = (
+    directionalShadow: 'virtual' | 'cascaded',
+    withReflections: boolean,
+    withSubsurface: boolean,
+  ) =>
+    lazyShader(() => {
+      if (!supported) return undefined;
+      const nExtra = (withReflections ? 2 : 0) + (withSubsurface ? 1 : 0);
+      return {
+        code: applySpecularAa(
+          buildKernelDeferredLightingWgsl({
+            directionalShadow,
+            withReflections,
+            withSubsurface,
+            forwardExtras: supportsForwardExtras,
+            pointShadow: supportsCubeArrayDepth,
+            ltcManualBilinear,
+          }),
+        ),
+        vertexEntryPoint: 'vs_standard_deferred',
+        fragmentEntryPoint:
+          'fs_standard_deferred' +
+          (withReflections ? '_reflections' : '') +
+          (withSubsurface ? '_sss' : ''),
+        layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
+        vertexBufferLayouts: [],
+        colorTargets: [
+          { format: hdr, blendState: deferredLightingBlend },
+          ...Array.from({ length: nExtra }, () => ({ format: hdr, blendMode: 'none' as const })),
+        ],
+        label:
+          'standard.deferred-lighting' +
+          (withReflections ? '-reflections' : '') +
+          (withSubsurface ? '-subsurface' : '') +
+          (directionalShadow === 'virtual' ? '-vsm' : ''),
+      };
+    });
   const skyDepthStencil = {
     format: 'depth32float' as const,
     depthWriteEnabled: false,
     depthCompare: 'always' as const,
   };
+  const makeGbuffer = (skinned: boolean, compact: boolean, decals = false) =>
+    lazyShader(() => ({
+      code: applySpecularAa(
+        decals
+          ? buildDecalGBufferWgsl(skinned)
+          : skinned
+            ? WGSL_KERNEL_4BGL_GBUFFER_SKINNED
+            : WGSL_KERNEL_4BGL_GBUFFER,
+      ),
+      ...RENDER_ENTRY_POINTS,
+      layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+      vertexBufferLayouts: skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
+      colorTargets: [
+        { format: compact ? 'rgb10a2unorm' : 'rgba16float', blendMode: 'none' },
+        { format: 'rgba8unorm', blendMode: 'none' },
+        { format: 'rgba8unorm', blendMode: 'none' },
+        { format: 'rgba8unorm', blendMode: 'none' },
+      ],
+      depthFormat: 'depth32float',
+      sampleCount: 1,
+      label: `standard.4bgl-gbuffer${compact ? '-compact' : ''}${skinned ? '-skinned' : ''}${decals ? '-decal' : ''}`,
+    }));
   const shaders = defineLazyShaderMap({
     shadow,
     shadowMasked,
@@ -1841,66 +2152,14 @@ function standardPrograms(
     skinnedPbrOpaque,
     sceneDataTemporal,
     sceneDataTemporalMsaa,
-    gbuffer: lazyShader(() => ({
-      code: applySpecularAa(WGSL_KERNEL_4BGL_GBUFFER),
-      ...RENDER_ENTRY_POINTS,
-      layoutFamilyId: 4,
-      vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-      colorTargets: [
-        { format: 'rgba16float', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-      ],
-      depthFormat: 'depth32float',
-      sampleCount: 1,
-      label: 'standard.4bgl-gbuffer',
-    })),
-    gbufferSkinned: lazyShader(() => ({
-      code: applySpecularAa(WGSL_KERNEL_4BGL_GBUFFER_SKINNED),
-      ...RENDER_ENTRY_POINTS,
-      layoutFamilyId: 4,
-      vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
-      colorTargets: [
-        { format: 'rgba16float', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-      ],
-      depthFormat: 'depth32float',
-      sampleCount: 1,
-      label: 'standard.4bgl-gbuffer-skinned',
-    })),
-    gbufferCompact: lazyShader(() => ({
-      code: applySpecularAa(WGSL_KERNEL_4BGL_GBUFFER),
-      ...RENDER_ENTRY_POINTS,
-      layoutFamilyId: 4,
-      vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-      colorTargets: [
-        { format: 'rgb10a2unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-      ],
-      depthFormat: 'depth32float',
-      sampleCount: 1,
-      label: 'standard.4bgl-gbuffer-compact',
-    })),
-    gbufferCompactSkinned: lazyShader(() => ({
-      code: applySpecularAa(WGSL_KERNEL_4BGL_GBUFFER_SKINNED),
-      ...RENDER_ENTRY_POINTS,
-      layoutFamilyId: 4,
-      vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
-      colorTargets: [
-        { format: 'rgb10a2unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-        { format: 'rgba8unorm', blendMode: 'none' },
-      ],
-      depthFormat: 'depth32float',
-      sampleCount: 1,
-      label: 'standard.4bgl-gbuffer-compact-skinned',
-    })),
+    gbuffer: makeGbuffer(false, false),
+    gbufferSkinned: makeGbuffer(true, false),
+    gbufferCompact: makeGbuffer(false, true),
+    gbufferCompactSkinned: makeGbuffer(true, true),
+    gbufferDecal: makeGbuffer(false, false, true),
+    gbufferDecalSkinned: makeGbuffer(true, false, true),
+    gbufferCompactDecal: makeGbuffer(false, true, true),
+    gbufferCompactDecalSkinned: makeGbuffer(true, true, true),
     deferredGbuffer: makeDeferredGbuf(
       WGSL_KERNEL_DEFERRED_GBUFFER,
       false,
@@ -2209,102 +2468,14 @@ function standardPrograms(
       false,
       true,
     ),
-    deferredLighting: lazyShader(() =>
-      supported
-        ? {
-            code: applySpecularAa(
-              buildKernelDeferredLightingWgsl({
-                withReflections: false,
-                withSubsurface: false,
-                forwardExtras: supportsForwardExtras,
-                pointShadow: supportsCubeArrayDepth,
-                ltcManualBilinear,
-              }),
-            ),
-            vertexEntryPoint: 'vs_standard_deferred',
-            fragmentEntryPoint: 'fs_standard_deferred',
-            layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
-            vertexBufferLayouts: [],
-            colorTargets: [{ format: hdr, blendState: deferredLightingBlend }],
-            label: 'standard.deferred-lighting',
-          }
-        : undefined,
-    ),
-    deferredLightingReflections: lazyShader(() =>
-      supported
-        ? {
-            code: applySpecularAa(
-              buildKernelDeferredLightingWgsl({
-                withReflections: true,
-                withSubsurface: false,
-                forwardExtras: supportsForwardExtras,
-                pointShadow: supportsCubeArrayDepth,
-                ltcManualBilinear,
-              }),
-            ),
-            vertexEntryPoint: 'vs_standard_deferred',
-            fragmentEntryPoint: 'fs_standard_deferred_reflections',
-            layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
-            vertexBufferLayouts: [],
-            colorTargets: [
-              { format: hdr, blendState: deferredLightingBlend },
-              { format: hdr, blendMode: 'none' },
-              { format: hdr, blendMode: 'none' },
-            ],
-            label: 'standard.deferred-lighting-reflections',
-          }
-        : undefined,
-    ),
-    deferredLightingSubsurface: lazyShader(() =>
-      supported
-        ? {
-            code: applySpecularAa(
-              buildKernelDeferredLightingWgsl({
-                withReflections: false,
-                withSubsurface: true,
-                forwardExtras: supportsForwardExtras,
-                pointShadow: supportsCubeArrayDepth,
-                ltcManualBilinear,
-              }),
-            ),
-            vertexEntryPoint: 'vs_standard_deferred',
-            fragmentEntryPoint: 'fs_standard_deferred_sss',
-            layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
-            vertexBufferLayouts: [],
-            colorTargets: [
-              { format: hdr, blendState: deferredLightingBlend },
-              { format: hdr, blendMode: 'none' },
-            ],
-            label: 'standard.deferred-lighting-subsurface',
-          }
-        : undefined,
-    ),
-    deferredLightingReflectionsSubsurface: lazyShader(() =>
-      supported
-        ? {
-            code: applySpecularAa(
-              buildKernelDeferredLightingWgsl({
-                withReflections: true,
-                withSubsurface: true,
-                forwardExtras: supportsForwardExtras,
-                pointShadow: supportsCubeArrayDepth,
-                ltcManualBilinear,
-              }),
-            ),
-            vertexEntryPoint: 'vs_standard_deferred',
-            fragmentEntryPoint: 'fs_standard_deferred_reflections_sss',
-            layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
-            vertexBufferLayouts: [],
-            colorTargets: [
-              { format: hdr, blendState: deferredLightingBlend },
-              { format: hdr, blendMode: 'none' },
-              { format: hdr, blendMode: 'none' },
-              { format: hdr, blendMode: 'none' },
-            ],
-            label: 'standard.deferred-lighting-reflections-subsurface',
-          }
-        : undefined,
-    ),
+    deferredLighting: deferredLighting('cascaded', false, false),
+    deferredLightingReflections: deferredLighting('cascaded', true, false),
+    deferredLightingSubsurface: deferredLighting('cascaded', false, true),
+    deferredLightingReflectionsSubsurface: deferredLighting('cascaded', true, true),
+    deferredLightingVsm: deferredLighting('virtual', false, false),
+    deferredLightingVsmReflections: deferredLighting('virtual', true, false),
+    deferredLightingVsmSubsurface: deferredLighting('virtual', false, true),
+    deferredLightingVsmReflectionsSubsurface: deferredLighting('virtual', true, true),
     envBackground: screen(
       WGSL_KERNEL_ENV_BACKGROUND,
       hdr,
@@ -2612,11 +2783,14 @@ function standardPrograms(
     allocatedShaders.length = 0;
     v2Cache.clear();
     bloomComputeCache.clear();
-    uniformPbrCache.clear();
+    uniformPassPrograms.clear();
     uniformOitCache.clear();
+    parents.clear();
   };
   return {
     materialPrograms,
+    linkSceneProgram,
+    getStandardParent,
     shaders,
     getStandardOutputV2Shader,
     getBloomDownsampleComputeShader,
@@ -2770,13 +2944,22 @@ function isPureOpaqueStandardMaterial(input: KernelStandardMaterialInput): boole
   );
 }
 
+function sceneSelection(program: RegisteredProgram, skinned: boolean) {
+  return { shaderProgramId: program.shaderId, skinned, passVariant: program.passVariant };
+}
+
 export function resolveMaterialShaderProgram(
   input: KernelStandardMaterialInput,
-  custom: { readonly shaderId: ShaderProgramId; readonly skinned: boolean } | undefined,
+  custom: SceneProgram | undefined,
   shaders: MaterialPrograms,
   allowNoDiscardOpaque = false,
-): { readonly shaderProgramId: ShaderProgramId; readonly skinned: boolean } {
-  if (custom !== undefined) return { shaderProgramId: custom.shaderId, skinned: custom.skinned };
+  standardParent?: StandardMaterialParent,
+): {
+  readonly shaderProgramId: ShaderProgramId;
+  readonly skinned: boolean;
+  readonly passVariant?: boolean | undefined;
+} {
+  if (custom !== undefined) return sceneSelection(custom, custom.skinned);
   if (input.primitiveTopology === 'line-list' && shaders.lineList !== 0) {
     return { shaderProgramId: shaders.lineList, skinned: false };
   }
@@ -2787,8 +2970,18 @@ export function resolveMaterialShaderProgram(
     return { shaderProgramId: shaders.points, skinned: false };
   }
   const skinned = input.skinned === true;
-  if (allowNoDiscardOpaque && isPureOpaqueStandardMaterial(input)) {
-    const id = skinned ? shaders.skinnedPbrOpaque : shaders.pbrOpaque;
+  const noDiscard = allowNoDiscardOpaque && isPureOpaqueStandardMaterial(input);
+  const standardOnly = noDiscard && canUseStandardOpaquePbr(input);
+  const material = standardParent?.sceneProgram(input, noDiscard, standardOnly);
+  if (material !== undefined) return sceneSelection(material, skinned);
+  if (noDiscard) {
+    const id = standardOnly
+      ? skinned
+        ? shaders.skinnedStandardOnlyOpaque
+        : shaders.standardOnlyOpaque
+      : skinned
+        ? shaders.skinnedPbrOpaque
+        : shaders.pbrOpaque;
     if (id !== 0) return { shaderProgramId: id, skinned };
   }
   return { shaderProgramId: skinned ? shaders.skinnedPbr : shaders.pbr, skinned };
@@ -3032,9 +3225,7 @@ export function resolveNewMaterialSetup(
   input: KernelStandardMaterialInput,
   customShaders: ReadonlyMap<
     KernelResourceKey,
-    {
-      readonly shaderId: ShaderProgramId;
-      readonly skinned: boolean;
+    SceneProgram & {
       readonly code?: string | undefined;
       readonly options?: KernelStandardCustomShaderOptions | undefined;
     }
@@ -3044,7 +3235,9 @@ export function resolveNewMaterialSetup(
   shaders: MaterialPrograms,
   allowNoDiscardOpaque = false,
   defaultMaterialSampler?: SamplerId,
+  getStandardParent?: (textureMask: number) => StandardMaterialParent,
 ): {
+  readonly standardParent: StandardMaterialParent | undefined;
   readonly transparent: boolean;
   readonly masked: boolean;
   readonly canDiscard: boolean;
@@ -3070,11 +3263,17 @@ export function resolveNewMaterialSetup(
   const custom =
     input.customShaderKey === undefined ? undefined : customShaders.get(input.customShaderKey);
   const canDiscard = materialCanDiscard(input, custom?.code);
-  const { shaderProgramId, skinned } = resolveMaterialShaderProgram(
+  const standardParent =
+    input.customShaderKey === undefined &&
+    (input.primitiveTopology ?? 'triangle-list') === 'triangle-list'
+      ? getStandardParent?.(standardForwardTextureMask(input))
+      : undefined;
+  const { shaderProgramId, skinned, passVariant } = resolveMaterialShaderProgram(
     input,
     custom,
     shaders,
     allowNoDiscardOpaque,
+    standardParent,
   );
   const renderStateBits = computeStandardResourceMaterialRenderStateBits(
     input,
@@ -3105,7 +3304,7 @@ export function resolveNewMaterialSetup(
   );
   const desc = buildScene4BglMaterialDesc(
     shaderProgramId,
-    renderStateBits,
+    renderStateBits | (passVariant && !transparent ? RENDER_STATE_PASS_VARIANT : 0),
     queue,
     {
       baseColor: baseColorTexId,
@@ -3119,6 +3318,7 @@ export function resolveNewMaterialSetup(
     input.label,
   );
   return {
+    standardParent,
     transparent,
     masked,
     canDiscard,

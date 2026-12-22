@@ -1,4 +1,5 @@
 import { type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { intersectThreeView, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { buildArm, buildBlockout, DRESS_SECTIONS, G2_PARTS, type SleeveProfile } from './blockout.ts';
 import { LANDMARK, outlineDrawing, part, REF, spans } from './reference.ts';
 
@@ -38,7 +39,7 @@ function ellipse(center: Tuple3, tangent: Tuple3, half: readonly [number, number
 /** The G2 two-view hull of the tail outlines: the exact silhouette envelope. */
 function tailHull(): Model {
   const m = model();
-  m.threeView(outlineDrawing({ front: 'tail', right: 'tail' }), ['front', 'right'], { material: 'navy' });
+  intersectThreeView(m, outlineDrawing({ front: 'tail', right: 'tail' }), ['front', 'right'], { material: 'navy' });
   return m;
 }
 
@@ -61,7 +62,7 @@ export function buildTailG3(): Model {
   const tube = model();
   tube.loft({ profiles: stations.slice(2), match: 'index', tag: 'tail', material: 'navy' });
   const body = tailHull();
-  body.intersection(tube, { label: 'tail-body' });
+  body.boolean('intersection', tube, { label: 'tail-body' });
   m.append(body);
   m.loft({ profiles: stations.slice(0, 3), match: 'index', tag: 'tail-root', material: 'navy' });
   const plate = model();
@@ -76,15 +77,15 @@ export function buildTailG3(): Model {
     tag: 'fluke',
     material: 'navy',
   });
-  plate.translate(sel.tag('fluke'), [0, 0, -0.0175]);
+  plate.transform(sel.tag('fluke'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.0175]);
   plate.taper(sel.tag('fluke'), { axis: 'x', range: [0, 0.16], factor: 0.23, axes: ['z'], origin: [0, 0.18, 0] });
-  plate.rotate(sel.tag('fluke'), 'y', FLUKE_DIRECTION_DEG);
+  plate.transform(sel.tag('fluke'), rotateMatrix('y', FLUKE_DIRECTION_DEG));
   const end = TAIL_PATH[TAIL_PATH.length - 1] as Tuple3;
-  plate.translate(sel.tag('fluke'), [end[0] - 0.015, 0, end[2] + 0.012]);
+  plate.transform(sel.tag('fluke'), [1, 0, 0, end[0] - 0.015, 0, 1, 0, 0, 0, 0, 1, end[2] + 0.012]);
   const fluke = tailHull();
-  fluke.intersection(plate, { label: 'fluke' });
+  fluke.boolean('intersection', plate, { label: 'fluke' });
   m.append(fluke);
-  m.markSharp(sel.edges.dihedral('>', 35));
+  m.attributes(sel.edges.dihedral('>', 35), { sharp: true });
   return m;
 }
 
@@ -178,9 +179,9 @@ function hairParts(options: HairOptions): Model {
   // Cap: the two-view hull of the back and side hair outlines above the
   // long hair, so crown height, occiput depth and back width follow the sheet. The side
   // outline's face notch keeps the face open.
-  m.threeView(outlineDrawing({ back: 'hair', right: 'hair' }), ['back', 'right'], { material: 'hair' });
-  m.planeCut({ point: [0, CAP_FLOOR, 0], normal: [0, 1, 0], keep: 'positive', fillHoles: true, material: 'hair' });
-  m.tag(sel.all(), 'hair-cap');
+  intersectThreeView(m, outlineDrawing({ back: 'hair', right: 'hair' }), ['back', 'right'], { material: 'hair' });
+  m.cutPlane({ point: [0, CAP_FLOOR, 0], normal: [0, 1, 0], keep: 'positive', fillHoles: true, material: 'hair' });
+  m.attributes(sel.all(), { tag: 'hair-cap' });
   const heights = [0.66, 0.56, 0.45, 0.39];
   const angles = [-104, -82, -60, -38, -16, 6, 28, 50, 72, 94];
   for (const [i, deg] of angles.entries()) {
@@ -240,7 +241,7 @@ export function buildHairG3(options: HairOptions = {}): Model {
     m.voxel.union(sel.all(), { voxelSize, radius: 0.003 });
     if (m.poisoned === undefined) break;
   }
-  m.translate(sel.all(), [HAIR_YAW_SHIFT, 0, 0]);
+  m.transform(sel.all(), [1, 0, 0, HAIR_YAW_SHIFT, 0, 1, 0, 0, 0, 0, 1, 0]);
   return m;
 }
 

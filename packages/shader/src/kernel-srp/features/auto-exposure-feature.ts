@@ -940,6 +940,7 @@ export function createAutoExposureKernelFeature(
       state.generation += 1;
       state.hasCommitted = false;
       state.pendingFlip = false;
+      state.activeCandidateBuf = 0 as BufferId;
     },
     getCandidateBufferId,
     getReadStateBuffer,

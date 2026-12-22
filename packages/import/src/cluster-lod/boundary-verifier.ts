@@ -197,12 +197,35 @@ export function areBoundaryMultisetsEqual(
  * 3. Directed boundary segment multiset (including all intermediate vertices — zero T-junctions)
  *    matches the protected child group boundary after `f32` position quantization.
  */
+function filterMaterialTriangles(
+  indices: Uint32Array,
+  materials: Uint16Array,
+  mat: number,
+): Uint32Array {
+  let count = 0;
+  for (let t = 0; t < materials.length; t++) {
+    if (materials[t] === mat) count += 3;
+  }
+  const out = new Uint32Array(count);
+  let cursor = 0;
+  for (let t = 0; t < materials.length; t++) {
+    if (materials[t] !== mat) continue;
+    out[cursor] = indices[t * 3] as number;
+    out[cursor + 1] = indices[t * 3 + 1] as number;
+    out[cursor + 2] = indices[t * 3 + 2] as number;
+    cursor += 3;
+  }
+  return out;
+}
+
 export function verifyDecodedGroupReplacement(params: {
   readonly childIndices: Uint32Array;
+  readonly childMaterials?: Uint16Array;
   readonly childClusterCount: number;
   readonly parentClusters: readonly Uint32Array[];
+  readonly parentClusterMaterials?: readonly Uint16Array[];
   readonly positions: Float32Array;
-  readonly unlockedOpenSilhouetteKeys?: ReadonlySet<string>;
+  readonly unlockedOpenSilhouetteKeys?: ReadonlySet<string> | undefined;
 }): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   const { childIndices, childClusterCount, parentClusters, positions, unlockedOpenSilhouetteKeys } =
     params;
@@ -251,6 +274,72 @@ export function verifyDecodedGroupReplacement(params: {
       ok: false,
       reason: 'post-decode directed boundary segment multiset mismatch (T-junction or moved seam)',
     };
+  }
+  if (
+    params.childMaterials !== undefined &&
+    params.parentClusterMaterials !== undefined &&
+    params.parentClusterMaterials.length === parentClusters.length
+  ) {
+    return verifyPerMaterialGroupBoundaries({
+      childIndices,
+      childMaterials: params.childMaterials,
+      mergedParents,
+      parentClusterMaterials: params.parentClusterMaterials,
+      positions,
+      unlockedOpenSilhouetteKeys,
+    });
+  }
+  return { ok: true };
+}
+
+function verifyPerMaterialGroupBoundaries(params: {
+  readonly childIndices: Uint32Array;
+  readonly childMaterials: Uint16Array;
+  readonly mergedParents: Uint32Array;
+  readonly parentClusterMaterials: readonly Uint16Array[];
+  readonly positions: Float32Array;
+  readonly unlockedOpenSilhouetteKeys?: ReadonlySet<string> | undefined;
+}): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const mergedParentMats = new Uint16Array(params.mergedParents.length / 3);
+  let mOff = 0;
+  for (const pm of params.parentClusterMaterials) {
+    mergedParentMats.set(pm, mOff);
+    mOff += pm.length;
+  }
+  const matSet = new Set<number>();
+  for (let i = 0; i < params.childMaterials.length; i++) matSet.add(params.childMaterials[i] ?? 0);
+  for (let i = 0; i < mergedParentMats.length; i++) matSet.add(mergedParentMats[i] ?? 0);
+  if (matSet.size <= 1) return { ok: true };
+
+  for (const mat of matSet) {
+    const cSlice = filterMaterialTriangles(params.childIndices, params.childMaterials, mat);
+    const pSlice = filterMaterialTriangles(params.mergedParents, mergedParentMats, mat);
+    const cMatInsp = inspectTrianglesWithReader(cSlice, (v) =>
+      readPosFromFloatArray(params.positions, v),
+    );
+    const pMatInsp = inspectTrianglesWithReader(pSlice, (v) =>
+      readPosFromFloatArray(params.positions, v),
+    );
+    if (!pMatInsp.validManifold || !pMatInsp.nonDegenerate) {
+      return {
+        ok: false,
+        reason: `invalid per-material (${mat}) simplified manifold topology`,
+      };
+    }
+    const mValid =
+      params.unlockedOpenSilhouetteKeys !== undefined
+        ? containsAllMandatoryBoundarySegments(
+            cMatInsp.boundaryMultiset,
+            pMatInsp.boundaryMultiset,
+            params.unlockedOpenSilhouetteKeys,
+          )
+        : areBoundaryMultisetsEqual(cMatInsp.boundaryMultiset, pMatInsp.boundaryMultiset);
+    if (!mValid) {
+      return {
+        ok: false,
+        reason: `cross-material seam or boundary mismatch on material section ${mat}`,
+      };
+    }
   }
   return { ok: true };
 }

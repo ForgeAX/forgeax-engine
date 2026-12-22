@@ -53,6 +53,6 @@ fn atmosphere_solar_transmittance(
   let maximum = rho + H;
   let uv = vec2f((dist - minimum) / max(maximum - minimum, 0.00001), rho / max(H, 0.00001));
   let dims = vec2f(textureDimensions(transmittance, 0));
-  let subUv = (vec2f(0.5) + clamp(uv, vec2f(0.0), vec2f(1.0)) * (dims - vec2f(1.0))) / dims;
+  let subUv = (vec2f(0.5) + saturate(uv) * (dims - vec2f(1.0))) / dims;
   return textureSampleLevel(transmittance, filtering, subUv, 0.0).rgb;
 }

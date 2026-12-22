@@ -38,12 +38,19 @@ describe('continuity classes and G3', () => {
       { name: 'b', surface: plate(1, 2, 0.3) },
     ];
     const old = unwrap(
-      checkSurfaceQuality({ surfaces }, { isoparms: 0, position: 1e-4, angle: 0.5 }),
+      checkSurfaceQuality(
+        { surfaces },
+        { continuity: 'G1', isoparms: 0, position: 1e-4, angle: 0.5 },
+      ),
     );
     expect(old.pass).toBe(true);
-    expect(unwrap(checkSurfaceQuality({ surfaces }, { isoparms: 0 })).pass).toBe(false);
+    expect(unwrap(checkSurfaceQuality({ surfaces }, { continuity: 'G1', isoparms: 0 })).pass).toBe(
+      false,
+    );
     expect(old.edges[0]?.class).toBe('primary');
-    const d09 = unwrap(checkSurfaceQuality({ surfaces }, { isoparms: 0, classes: D09_CLASSES }));
+    const d09 = unwrap(
+      checkSurfaceQuality({ surfaces }, { continuity: 'G1', isoparms: 0, classes: D09_CLASSES }),
+    );
     expect(d09.pass).toBe(false);
     expect(d09.edges[0]?.achieved).toBe('G0');
     expect(d09.issues.map((i) => i.code)).toEqual(['surface-continuity']);
@@ -69,7 +76,7 @@ describe('continuity classes and G3', () => {
     const strict = unwrap(
       checkSurfaceQuality(
         { surfaces: surfaces.map(({ transition: _, ...s }) => s) },
-        { isoparms: 0, classes: { primary: { angle: 0.01 } } },
+        { continuity: 'G1', isoparms: 0, classes: { primary: { angle: 0.01 } } },
       ),
     );
     expect(strict.pass).toBe(false);
@@ -143,7 +150,7 @@ describe('continuity classes and G3', () => {
     const d09 = unwrap(
       checkSurfaceQuality(
         { surfaces: m.diagnostics().surfaces },
-        { isoparms: 0, classes: D09_CLASSES },
+        { continuity: 'G1', isoparms: 0, classes: D09_CLASSES },
       ),
     );
     expect(d09.issues.map((i) => i.detail.subject)).toEqual(['base:trim0|wing:u0']);

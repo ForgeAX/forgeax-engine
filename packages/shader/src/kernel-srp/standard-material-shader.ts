@@ -1,9 +1,10 @@
+import { linkForwardPass, type SceneShaderSource } from '../kernel/forward-pass-variant.js';
 import {
   type AnalyzedSurfaceV1Module,
   analyzeSurfaceV1Module,
   buildWaveEVertexBufferLayouts,
   resolveStandardMaterialPassEntryPoints,
-  synthesizeStandardMaterialPassWgsl,
+  synthesizeStandardMaterialPass,
 } from '../kernel/index.js';
 import type { StandardMaterialProgramKey } from './standard-material-contract.js';
 import {
@@ -41,6 +42,7 @@ export {
 };
 
 export interface BuiltStandardMaterial4BglProgram {
+  readonly source: SceneShaderSource;
   readonly wgsl: string;
   readonly tier: 0 | 1;
   readonly pass: StandardMaterialShaderPass;
@@ -81,7 +83,7 @@ export function buildStandardMaterial4BglWgsl(
     surface.hasDeformVertex,
     surface.hasFinishSurface,
   );
-  const wgsl = synthesizeStandardMaterialPassWgsl(
+  const source = synthesizeStandardMaterialPass(
     pass,
     input,
     key,
@@ -92,7 +94,10 @@ export function buildStandardMaterial4BglWgsl(
   );
 
   return {
-    wgsl,
+    source,
+    get wgsl() {
+      return linkForwardPass(source, false).code;
+    },
     tier: plan.tierIndex,
     pass,
     programKey: key,

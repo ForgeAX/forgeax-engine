@@ -63,7 +63,16 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
             syncSafeAreaFromInsets(insets)
             insets
         }
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) window.setDecorFitsSystemWindows(false)
         setContentView(surfaceView)
+        enterImmersiveMode()
 
         nativeRegisterAssetManager(assets)
         nativeSetDirectories(filesDir.absolutePath, cacheDir.absolutePath)
@@ -171,6 +180,27 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enterImmersiveMode()
+    }
+
+    // Keep the entire surface drawable. Only UI placement consumes the safe area.
+    @Suppress("DEPRECATION")
+    private fun enterImmersiveMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.apply {
+                systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsets.Type.systemBars())
+            }
+        } else {
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+        }
+    }
+
     private fun syncSafeAreaFromInsets(insets: WindowInsets) {
         val density = resources.displayMetrics.density.toDouble().let { if (it > 0.0) it else 1.0 }
         val topPx: Int
@@ -178,7 +208,8 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
         val bottomPx: Int
         val leftPx: Int
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val mask = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            val mask = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or
+                WindowInsets.Type.mandatorySystemGestures()
             val rect = insets.getInsets(mask)
             topPx = rect.top
             rightPx = rect.right
@@ -186,14 +217,17 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
             leftPx = rect.left
         } else {
             val cutout = insets.displayCutout
+            val gestures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                insets.mandatorySystemGestureInsets
+            } else null
             @Suppress("DEPRECATION")
-            topPx = maxOf(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0)
+            topPx = maxOf(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0, gestures?.top ?: 0)
             @Suppress("DEPRECATION")
-            rightPx = maxOf(insets.systemWindowInsetRight, cutout?.safeInsetRight ?: 0)
+            rightPx = maxOf(insets.systemWindowInsetRight, cutout?.safeInsetRight ?: 0, gestures?.right ?: 0)
             @Suppress("DEPRECATION")
-            bottomPx = maxOf(insets.systemWindowInsetBottom, cutout?.safeInsetBottom ?: 0)
+            bottomPx = maxOf(insets.systemWindowInsetBottom, cutout?.safeInsetBottom ?: 0, gestures?.bottom ?: 0)
             @Suppress("DEPRECATION")
-            leftPx = maxOf(insets.systemWindowInsetLeft, cutout?.safeInsetLeft ?: 0)
+            leftPx = maxOf(insets.systemWindowInsetLeft, cutout?.safeInsetLeft ?: 0, gestures?.left ?: 0)
         }
         nativeSetSafeArea(
             topPx / density,

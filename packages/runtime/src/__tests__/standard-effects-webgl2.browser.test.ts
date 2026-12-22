@@ -598,16 +598,26 @@ it.each([
               .addComponent(camera, { component: AmbientOcclusion, data: { enabled: true } })
               .unwrap();
             enableEffects(world, camera, 'ssr');
-            const checkPrepass = async (forwardPrepass: boolean) => {
+            const checkPrepass = async (forwardPrepass: boolean | 'auto') => {
               renderValue(renderer.setProfile({ ...DEFAULT_STANDARD_PROFILE, forwardPrepass }));
               await draw();
               const pending = recorder.captureFrame();
               (await recorder.frameBoundary()).unwrap();
-              const pixels = await sample(forwardPrepass ? 'prepass-on' : 'prepass-off');
+              const pixels = await sample(
+                forwardPrepass === 'auto'
+                  ? 'prepass-auto'
+                  : forwardPrepass
+                    ? 'prepass-on'
+                    : 'prepass-off',
+              );
               (await recorder.frameBoundary()).unwrap();
               const bytes = compactTape((await pending).unwrap()).bytes;
               await save(`${effectCase}-prepass-${forwardPrepass}.rhitape`, bytes);
-              expectPrepassState(decodeTape(bytes).unwrap(), renderer.inspect(), forwardPrepass);
+              expectPrepassState(
+                decodeTape(bytes).unwrap(),
+                renderer.inspect(),
+                forwardPrepass !== false,
+              );
               if (!forwardPrepass) {
                 world.removeComponent(camera, ScreenSpaceReflection).unwrap();
                 world.set(camera, AmbientOcclusion, { enabled: false }).unwrap();
@@ -619,6 +629,7 @@ it.each([
               expect(pixels.some((v, i) => i % 4 !== 3 && v > 10)).toBe(true);
             };
             await checkPrepass(false);
+            await checkPrepass('auto');
             await checkPrepass(true);
           }
         };

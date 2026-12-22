@@ -28,8 +28,8 @@ describe('lift', () => {
   it('round-trips an exported mesh: welded topology, hard edges, slots and corner values', () => {
     const source = model();
     source.box({ size: [1, 1, 1] });
-    source.markSharp(sel.edges.dihedral('>', 40));
-    source.assign(sel.facing('+y'), 'glow');
+    source.attributes(sel.edges.dihedral('>', 40), { sharp: true });
+    source.attributes(sel.facing('+y'), { material: 'glow' });
     source.uv.project({ mode: 'box', scale: 1 });
     const original = source.toMesh();
     if (!original.ok) throw original.error;

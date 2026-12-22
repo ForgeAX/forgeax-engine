@@ -59,7 +59,9 @@ function writePathSpec(w: PacketWriter, path: PathInput): Result<void, ModelingE
     w.u8(0);
     writeTuple3Array(w, spec.points);
     if (spec.bend !== undefined) {
-      w.bool(true).f64(spec.bend.radius).f64(spec.bend.segments);
+      w.bool(true)
+        .f64(spec.bend.radius)
+        .f64(spec.bend.segments ?? 8);
     } else {
       w.bool(false);
     }
@@ -68,14 +70,14 @@ function writePathSpec(w: PacketWriter, path: PathInput): Result<void, ModelingE
   if (spec.kind === 'catmullRom') {
     w.u8(1);
     writeTuple3Array(w, spec.points);
-    w.f64(spec.segments);
+    w.f64(spec.segments ?? 16);
     return ok(undefined);
   }
   if (spec.kind === 'arc') {
     w.u8(2)
       .f64(spec.radius)
       .f64(spec.angle)
-      .f64(spec.segments)
+      .f64(spec.segments ?? 16)
       .u8(axisCode(spec.axis))
       .vec3(spec.center ?? [0, 0, 0])
       .f64(spec.startAngle ?? 0);
@@ -332,6 +334,27 @@ function holeThreadGeometryCode(value: unknown): number {
   return 2;
 }
 
+function validateHoleThread(options: HoleCutOptions): Result<void, ModelingError> {
+  if (
+    options.kind === 'tapped' &&
+    (options.thread === null ||
+      typeof options.thread !== 'object' ||
+      typeof options.thread.major !== 'number' ||
+      typeof options.thread.pitch !== 'number' ||
+      typeof options.thread.tapDrill !== 'number')
+  ) {
+    return err(
+      modelingError(
+        'model-invalid-argument',
+        'thread is a numeric ThreadSpec { major, pitch, tapDrill, flankAngle? }',
+        { option: 'thread', value: (options as { thread?: unknown }).thread },
+        'pass numeric major, pitch and tapDrill diameters in meters',
+      ),
+    );
+  }
+  return ok(undefined);
+}
+
 /** Rust-backed `hole` over `RustEditMeshStore`. */
 export function rustHole(
   store: RustEditMeshStore,
@@ -350,7 +373,12 @@ export function rustHole(
   const csDiameter =
     options.kind === 'countersink' ? (options.countersink?.diameter ?? Number.NaN) : 0;
   const csAngle = options.kind === 'countersink' ? options.countersink?.angle : undefined;
-  const thread = options.kind === 'tapped' ? (options.thread ?? '') : '';
+  const thread = validateHoleThread(options);
+  if (!thread.ok) return thread;
+  const threadMajor = options.kind === 'tapped' ? options.thread.major : 0;
+  const threadPitch = options.kind === 'tapped' ? options.thread.pitch : 0;
+  const threadTapDrill = options.kind === 'tapped' ? options.thread.tapDrill : 0;
+  const threadFlankAngle = options.kind === 'tapped' ? options.thread.flankAngle : undefined;
   const threadGeometry =
     options.kind === 'tapped' ? holeThreadGeometryCode(options.threadGeometry) : 0;
   const depthThrough = options.depth === 'through';
@@ -358,7 +386,7 @@ export function rustHole(
   const segments = 'segments' in options ? options.segments : undefined;
   const chordTol = 'tolerance' in options ? options.tolerance : undefined;
 
-  const w = new PacketWriter(faces.length * 4 + centersFlat.value.length * 8 + 128);
+  const w = new PacketWriter(faces.length * 4 + centersFlat.value.length * 8 + 160);
   w.vecI32(faces)
     .string(String(options.kind))
     .f64(diameter)
@@ -366,7 +394,10 @@ export function rustHole(
     .f64(cbDepth)
     .f64(csDiameter)
     .optF64(csAngle)
-    .string(thread)
+    .f64(threadMajor)
+    .f64(threadPitch)
+    .f64(threadTapDrill)
+    .optF64(threadFlankAngle)
     .u8(threadGeometry)
     .bool(depthThrough)
     .f64(depthValue)

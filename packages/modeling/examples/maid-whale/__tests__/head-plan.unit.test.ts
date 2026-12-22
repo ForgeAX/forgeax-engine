@@ -1,4 +1,4 @@
-import { resolveDrawing } from '@forgeax/engine-modeling';
+import { resolveDrawing } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { decalBoxes, FACE_SHEET, HEAD_DRAWING, HEAD_PLAN, headCage, MERIDIANS, planPoles, structureLines } from '../head-plan.ts';
 

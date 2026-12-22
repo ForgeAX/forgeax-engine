@@ -1,10 +1,14 @@
 
+  let _sv_inst_meta = _fx_instance_meta(s_instance_rows[inst]);
   let _sv_in = SurfaceVertexInput(
     local_pos,
     local_n,
     uv_arr[0], uv_arr[1], uv_arr[2], uv_arr[3],
     uv_arr[4], uv_arr[5], uv_arr[6], uv_arr[7],
     frame_time_vs,
+    bitcast<f32>(_sv_inst_meta.x),
+    _sv_inst_meta.z,
+    _sv_inst_meta.y,
   );
   let _sv_out = deform_vertex(_sv_in);
   local_pos = _sv_out.positionOS;

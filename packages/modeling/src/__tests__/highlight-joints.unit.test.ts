@@ -53,7 +53,12 @@ function highlights(
 ) {
   const report = checkSurfaceQuality(
     { surfaces, curves },
-    { highlights: view, isoparms: 0, ...options },
+    {
+      highlights: view,
+      isoparms: 0,
+      fairness: { maxInflections: 0, spike: 0.5, maxRateRatio: 15 },
+      ...options,
+    },
   );
   if (!report.ok) throw report.error;
   return report.value.issues.filter((i) => i.code === 'highlight');

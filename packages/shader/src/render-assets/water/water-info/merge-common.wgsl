@@ -36,20 +36,20 @@ fn eval_water_info_merge(p: vec2<i32>, size: vec2<i32>) -> WaterInfoMergeResult 
       }
     }
     flow = sum / max(count, 1.0);
-    height = clamp((water.r - u.b.x) / water_span, 0.0, 1.0);
+    height = saturate((water.r - u.b.x) / water_span);
   } else if (dilation.a > 0.5) {
-    height = clamp((dilation.r - u.b.w - u.b.x) / water_span, 0.0, 1.0);
+    height = saturate((dilation.r - u.b.w - u.b.x) / water_span);
   }
-  let ground_height = select(0.0, clamp((ground.r - u.b.z) / ground_span, 0.0, 1.0), ground.a > 0.5);
-  let encoded_flow = clamp(flow / __FX_RTPL_0__ + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let ground_height = select(0.0, saturate((ground.r - u.b.z) / ground_span), ground.a > 0.5);
+  let encoded_flow = saturate(flow / __FX_RTPL_0__ + vec2<f32>(0.5));
   let info = vec4<f32>(encoded_flow, height, ground_height);
   // The bed as water surfaces and the shallow solver read it: depth below the highest water
   // level at two ranges, and whether ground was drawn here.
   let bed_depth = u.b.y - ground.r;
   let has_ground = select(0.0, 1.0, ground.a > 0.5);
   let bed = vec4<f32>(
-    clamp((bed_depth + 4.0) / 64.0, 0.0, 1.0) * has_ground,
-    clamp((bed_depth + 1.0) / 6.0, 0.0, 1.0) * has_ground,
+    saturate((bed_depth + 4.0) / 64.0) * has_ground,
+    saturate((bed_depth + 1.0) / 6.0) * has_ground,
     has_ground,
     1.0,
   );

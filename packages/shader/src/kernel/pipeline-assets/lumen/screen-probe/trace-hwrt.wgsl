@@ -29,7 +29,7 @@ __FX_TPL_0__
 @group(0) @binding(13) var t_rc_final_rad: texture_2d<f32>;
 @group(0) @binding(14) var t_rc_occ: texture_2d<f32>;
 @group(0) @binding(15) var s_lin: sampler;
-@group(0) @binding(16) var t_rt_textures: binding_array<texture_2d<f32>, 1024>;
+@group(0) @binding(16) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
 @group(0) @binding(17) var<storage, read> s_lights: array<SceneLightGpu>;
 @group(0) @binding(18) var<storage, read> s_light_tree: array<LightTreeNode>;
 @group(0) @binding(19) var t_sky_env: texture_cube<f32>;
@@ -38,6 +38,12 @@ __FX_TPL_0__
 @group(0) @binding(22) var<storage, read> s_page_table: array<vec2<u32>>;
 @group(0) @binding(23) var t_sc_depth: texture_2d<f32>;
 @group(0) @binding(24) var t_sc_final: texture_2d<f32>;
+@group(0) @binding(25) var s_rt_rep: sampler;
+@group(0) @binding(26) var<storage, read> s_wlg: array<u32>;
+@group(0) @binding(27) var far_field_tlas: acceleration_structure;
+@group(0) @binding(28) var<storage, read> far_field_instances: array<SceneRtInstance>;
+@group(0) @binding(29) var<storage, read_write> s_custom_ctrl: array<atomic<u32>>;
+@group(0) @binding(30) var<storage, read_write> s_custom_hits: array<RtCustomHitRecord>;
 
 __FX_TPL_1__
 
@@ -52,7 +58,9 @@ fn shade_hwrt_hit(
   cam_d: f32,
   probe_speed: f32,
   jit: vec2<f32>,
+  jit_packed: u32,
   ray_seed: u32,
+  deferred_custom: ptr<function, bool>,
 ) -> vec4<f32> {
   var rad = vec3<f32>(0.0);
   var moving = false;
@@ -76,6 +84,23 @@ fn shade_hwrt_hit(
       } else if (sc_fast.w > 0.5) {
         rad = sc_fast.xyz;
         used_sc = true;
+      }
+    }
+    if (lighting_mode == 1u && !used_sc && (inst.geom.z & RT_MAT_FLAG_CUSTOM_SURFACE) != 0u) {
+      let custom_bin = rt_lookup_custom_bin(inst.ids.w);
+      if (custom_bin != RT_CUSTOM_BIN_NONE) {
+        let rec = RtCustomHitRecord(
+          vec4<f32>(origin, hit_t),
+          vec4<f32>(rd, 0.25),
+          vec4<u32>(inst_idx, prim_idx, pack2x16unorm(bary), custom_bin),
+          vec4<u32>(ray_seed, ray_seed, jit_packed, select(0u, 1u, moving)),
+          vec4<f32>(1.0, 1.0, 1.0, hit_t),
+          vec4<f32>(0.0, 0.0, 0.0, max_dist),
+        );
+        if (rt_enqueue_custom_hit(custom_bin, rec)) {
+          *deferred_custom = true;
+          return vec4<f32>(0.0);
+        }
       }
     }
     if (!used_sc) {
@@ -117,7 +142,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let wn = h1.xyz;
   let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
 
-  let hit = rt_trace_primary_masked(origin, rd, tmin, tmax, 0xffu);
+  let hit = rt_trace_primary_masked(origin, rd, tmin, tmax, RT_MASK_OPAQUE_GI);
 
   var has_hit = false;
   var f_t = 0.0;
@@ -143,7 +168,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       result = vec4<f32>(clamped_rc, rc_hit_t);
     } else {
       // Rare uncovered RC edge: trace continuation segment [tmax - 0.05, max_dist] so there is no cliff.
-      let hit2 = rt_trace_primary_masked(origin, rd, max(tmax - 0.05, 0.008), max_dist, 0xffu);
+      let hit2 = rt_trace_primary_masked(origin, rd, max(tmax - 0.05, 0.008), max_dist, RT_MASK_OPAQUE_GI);
       if (hit2.kind != RAY_QUERY_INTERSECTION_NONE) {
         has_hit = true;
         f_t = hit2.t;
@@ -151,16 +176,31 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         f_prim = hit2.primitive_index;
         f_bary = hit2.barycentrics;
       } else {
-        let sky = lumen_clamp_ray_intensity(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * lumen_pre_exposure(u_lumen), 10.0);
-        result = vec4<f32>(sky, max_dist);
+        let stoch_ff = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
+        let ff = rt_trace_far_field_continuation(origin, rd, max_dist, RT_MASK_OPAQUE_GI, 0.12, ray_seed, false, stoch_ff);
+        if (ff.w >= 0.0) {
+          let clamped_ff = lumen_clamp_ray_intensity(ff.rgb * lumen_pre_exposure(u_lumen), 10.0);
+          result = vec4<f32>(clamped_ff, min(ff.w, max_dist));
+        } else {
+          let sky = lumen_clamp_ray_intensity(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * lumen_pre_exposure(u_lumen), 10.0);
+          result = vec4<f32>(sky, max_dist);
+        }
       }
     }
   } else {
-    let sky = lumen_clamp_ray_intensity(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * lumen_pre_exposure(u_lumen), 10.0);
-    result = vec4<f32>(sky, max_dist);
+    let stoch_ff = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
+    let ff = rt_trace_far_field_continuation(origin, rd, tmax, RT_MASK_OPAQUE_GI, 0.12, ray_seed, false, stoch_ff);
+    if (ff.w >= 0.0) {
+      let clamped_ff = lumen_clamp_ray_intensity(ff.rgb * lumen_pre_exposure(u_lumen), 10.0);
+      result = vec4<f32>(clamped_ff, min(ff.w, max_dist));
+    } else {
+      let sky = lumen_clamp_ray_intensity(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * lumen_pre_exposure(u_lumen), 10.0);
+      result = vec4<f32>(sky, max_dist);
+    }
   }
 
   // Single shade_hwrt_hit call site halves inlined ray_query / register pressure on Metal SIMD32.
+  var deferred_custom = false;
   if (has_hit) {
     result = shade_hwrt_hit(
       origin,
@@ -173,8 +213,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       cam_d,
       probe_speed,
       jit,
+      ray.probe_info.w,
       ray_seed,
+      &deferred_custom,
     );
+  }
+  if (deferred_custom) {
+    return;
   }
 
   sp_trace_rad[ray_seed] = result;

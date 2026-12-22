@@ -3,7 +3,7 @@ fn waterInfoFilteredSampleAt(worldXZ: vec2<f32>, vertexHeightMapping: bool) -> v
   let dimensions = max(waterInfoDescriptor.sliceAndSize.yz, vec2<u32>(1u));
   let center = waterInfoDescriptor.centerAndExtent.xy;
   let extent = max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(0.000001));
-  let uv = clamp((worldXZ - center) / extent + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv = saturate((worldXZ - center) / extent + vec2<f32>(0.5));
   let texelPosition = uv * vec2<f32>(dimensions) - vec2<f32>(0.5);
   let low = vec2<i32>(floor(texelPosition));
   let high = low + vec2<i32>(1);
@@ -29,8 +29,8 @@ fn waterInfoSampleAt(worldXZ: vec2<f32>) -> vec4<f32> {
 
 fn waterInfoHeightDepth(worldXZ: vec2<f32>) -> vec3<f32> {
   let info = waterInfoSampleAt(worldXZ);
-  let groundYM = mix(waterInfoDescriptor.heightRange.z, waterInfoDescriptor.heightRange.y, clamp(info.w, 0.0, 1.0));
-  let waterYM = select(groundYM - 2.56, mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, clamp(info.z, 0.0, 1.0)), info.z > 0.0);
+  let groundYM = mix(waterInfoDescriptor.heightRange.z, waterInfoDescriptor.heightRange.y, saturate(info.w));
+  let waterYM = select(groundYM - 2.56, mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, saturate(info.z)), info.z > 0.0);
   return vec3<f32>(waterYM, max(waterYM - groundYM, 0.0), select(0.0, 1.0, info.z > 0.0));
 }
 
@@ -90,7 +90,7 @@ fn waterHeightMappingVS(bodyIndex: u32, worldPositionM: vec3<f32>, bakedFallback
   let sourceMode = (body.modeZoneSlice.x >> 1u) & 3u;
   if (sourceMode == 1u && waterInfoContainsWorldXZ(worldPositionM.xz) && (body.waveRange.w & 2u) == 0u) {
     let encodedHeight = waterInfoFilteredSampleAt(worldPositionM.xz, true).z;
-    sample.x = mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, clamp(encodedHeight, 0.0, 1.0));
+    sample.x = mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, saturate(encodedHeight));
     sample.z = select(0.0, 1.0, encodedHeight > 0.0);
   }
   let delta = select(0.0, sample.x - worldPositionM.y, sample.z > 0.5 && (body.waveRange.w & 2u) == 0u);
@@ -114,11 +114,12 @@ fn slwResolveOceanClipmap(pos: vec3<f32>, vertUv: vec2<f32>) -> SlwOceanClipmapV
   let centerXZ = u_mat.extra[30u].yz;
   let maxWaveHalfM = max(u_mat.extra[30u].w, 16.0);
   if (vertUv.y > 1.5) {
-    let pad = vec2<f32>(maxWaveHalfM + 2048.0);
+    let viewFarM = max(u_view.ssr_proj_meta.y, 0.0);
+    let pad = vec2<f32>(maxWaveHalfM + max(2048.0, viewFarM * 0.94));
     let outerHalf = max(u_mat.extra[9u].zw, pad);
     let minCorner = min(centerXZ - outerHalf, snapXZ - pad);
     let maxCorner = max(centerXZ + outerHalf, snapXZ + pad);
-    let skirtXZ = mix(minCorner, maxCorner, clamp(pos.xz * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0)));
+    let skirtXZ = mix(minCorner, maxCorner, saturate(pos.xz * 0.5 + vec2<f32>(0.5)));
     return SlwOceanClipmapVertex(skirtXZ, skirtXZ - centerXZ, maxWaveHalfM, 0.0);
   }
   let cellM = max(vertUv.x, 0.25);
@@ -168,7 +169,7 @@ fn waterSceneSample(pixelPosition: vec2<f32>) -> WaterSceneSample {
   let maxDepthPx = max(minDepthPx, vec2<i32>(floor(depthRect.zw)) - vec2<i32>(1));
   let depthPixel = clamp(vec2<i32>(floor(clampedPos * depthScale)), minDepthPx, maxDepthPx);
   let activeSpan = max(rect.zw - rect.xy, vec2<f32>(1.0));
-  let uv = clamp((vec2<f32>(colorPixel) + vec2<f32>(0.5) - rect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv = saturate((vec2<f32>(colorPixel) + vec2<f32>(0.5) - rect.xy) / activeSpan);
   return WaterSceneSample(
     textureLoad(t_scene_backdrop, colorPixel, 0).rgb,
     textureLoad(surfaceRawDepthTexture, depthPixel, 0),
@@ -229,7 +230,7 @@ fn waterRefractedSceneSample(
   }
   let invWeight = 1.0 / weightSum;
   let activeSpan = max(rect.zw - rect.xy, vec2<f32>(1.0));
-  let viewportUv = clamp((uvSum * invWeight - rect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
+  let viewportUv = saturate((uvSum * invWeight - rect.xy) / activeSpan);
   return WaterSceneSample(colorSum * invWeight, depthSum * invWeight, viewportUv);
 }
 
@@ -445,7 +446,7 @@ fn slwTraceScreenSpaceReflection(
   if (startClip.w <= nearM) { return vec4<f32>(0.0); }
   var endClip = u_view.view_proj * vec4<f32>(worldPos + reflDir * maxDist, 1.0);
   if (endClip.w < nearM) {
-    let tNear = clamp((startClip.w - nearM) / max(startClip.w - endClip.w, 1e-4), 0.0, 1.0);
+    let tNear = saturate((startClip.w - nearM) / max(startClip.w - endClip.w, 1e-4));
     endClip = mix(startClip, endClip, tNear);
   }
   let startNdc = startClip.xyz / startClip.w;
@@ -458,7 +459,7 @@ fn slwTraceScreenSpaceReflection(
   else if (deltaUv.x < -1e-5) { edgeScale = min(edgeScale, -startUv.x / deltaUv.x); }
   if (deltaUv.y > 1e-5) { edgeScale = min(edgeScale, (1.0 - startUv.y) / deltaUv.y); }
   else if (deltaUv.y < -1e-5) { edgeScale = min(edgeScale, -startUv.y / deltaUv.y); }
-  edgeScale = clamp(edgeScale, 0.0, 1.0);
+  edgeScale = saturate(edgeScale);
   if (edgeScale <= 1e-4 || length(deltaUv * edgeScale) < 1e-4) { return vec4<f32>(0.0); }
   let rayStepUv = deltaUv * edgeScale;
   let rayStepZ = (endNdc.z - startNdc.z) * edgeScale;
@@ -490,7 +491,7 @@ fn slwTraceScreenSpaceReflection(
           let mid = 0.5 * (lo + hi);
           let mUv = startUv + rayStepUv * mid;
           let mZ = startNdc.z + rayStepZ * mid;
-          let mDepth = slwSceneRawDepthAt(mix(activeRect.xy, activeRect.zw, clamp(mUv, vec2<f32>(0.0), vec2<f32>(1.0))), backdropDims);
+          let mDepth = slwSceneRawDepthAt(mix(activeRect.xy, activeRect.zw, saturate(mUv)), backdropDims);
           if (mDepth > 1e-6 && mDepth > mZ) {
             hi = mid;
             hitUv = mUv;
@@ -505,16 +506,16 @@ fn slwTraceScreenSpaceReflection(
         let hitWorldY = hitWorldH.y / select(1.0, hitWorldH.w, abs(hitWorldH.w) > 1e-7);
         if (hitWorldY >= worldPos.y - 0.15) {
           let edgeFade = slwScreenEdgeFade(hitUv);
-          let worldFrac = clamp((hi * endInvW) / max(mix(startInvW, endInvW, hi), 1e-6), 0.0, 1.0);
+          let worldFrac = saturate((hi * endInvW) / max(mix(startInvW, endInvW, hi), 1e-6));
           let distFade = 1.0 - smoothstep(0.72, 1.0, worldFrac);
           let refinedRayLin = kernel_ssr_linear_depth(clamp(startNdc.z + rayStepZ * hi, 1e-7, 1.0), nearM, farM, isOrtho);
           let refinedSceneLin = kernel_ssr_linear_depth(hitDepth, nearM, farM, isOrtho);
           let refinedGap = max(0.0, refinedRayLin - refinedSceneLin);
           let thickFade = 1.0 - smoothstep(adaptiveThick * 0.6, adaptiveThick, refinedGap);
           let roughFade = 1.0 - smoothstep(u_view.ssr_params.w * 0.55, max(u_view.ssr_params.w, 0.05), roughness);
-          let hitPx = mix(activeRect.xy, activeRect.zw, clamp(hitUv, vec2<f32>(0.0), vec2<f32>(1.0)));
-          let color = textureSampleLevel(t_scene_backdrop, waterInfoSampler, clamp(hitPx / backdropDims, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb / max(u_view.camera_pos_exposure.w, 1e-4);
-          return vec4<f32>(color, clamp(edgeFade * distFade * thickFade * roughFade, 0.0, 1.0));
+          let hitPx = mix(activeRect.xy, activeRect.zw, saturate(hitUv));
+          let color = textureSampleLevel(t_scene_backdrop, waterInfoSampler, saturate(hitPx / backdropDims), 0.0).rgb / max(u_view.camera_pos_exposure.w, 1e-4);
+          return vec4<f32>(color, saturate(edgeFade * distFade * thickFade * roughFade));
         }
       }
     }
@@ -529,4 +530,68 @@ fn slwExcludedByVolumes(worldPos: vec3<f32>) -> bool {
     slwPointInExclusionObb(worldPos, u_mat.extra[20u], u_mat.extra[21u], u_mat.extra[22u]) ||
     slwPointInExclusionObb(worldPos, u_mat.extra[23u], u_mat.extra[24u], u_mat.extra[25u]) ||
     slwPointInExclusionObb(worldPos, u_mat.extra[26u], u_mat.extra[27u], u_mat.extra[28u]);
+}
+
+fn slwCausticHash2(p: vec2<f32>) -> vec2<f32> {
+  let q = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)));
+  return fract(sin(q) * 43758.5453);
+}
+
+fn slwCausticVoronoiWeb(p: vec2<f32>, phase: f32) -> f32 {
+  let ip = floor(p);
+  let fp = fract(p);
+  var minDistSq = 4.0;
+  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+      let cell = vec2<f32>(f32(ox), f32(oy));
+      let rnd = slwCausticHash2(ip + cell);
+      let pt = cell + vec2<f32>(0.5) + 0.42 * sin(vec2<f32>(phase) + 6.2831853 * rnd) - fp;
+      minDistSq = min(minDistSq, dot(pt, pt));
+    }
+  }
+  return sqrt(minDistSq);
+}
+
+// UE 5.9-aligned shallow seabed optical caustics projected along the Snell-refracted sun ray
+// onto the water surface plane (`waterLevelY`). Uses two rotated, wave-warped cellular Voronoi
+// convergence octaves with energy-conserving bright filaments and soft interstitial troughs,
+// attenuated by shoreline onset, exponential depth diffusion, and sun elevation fade.
+// Returns `vec4(deltaRgb, envelope)` where `deltaRgb` is a signed multiplicative modulation around 0
+// so focused ridges brighten sunlit seabeds while troughs gently deplete light (mean ~ +0.18).
+fn slwEvalSeabedCaustics(
+  behindWorld: vec3<f32>,
+  waterLevelY: f32,
+  depthM: f32,
+  sunDir: vec3<f32>,
+  ior: f32,
+  timeS: f32,
+  flowAdvection: vec2<f32>,
+) -> vec3<f32> {
+  let sunElev = smoothstep(0.05, 0.35, sunDir.y);
+  let shoreOnset = smoothstep(0.02, 0.22, depthM);
+  let depthDiffusion = exp(-max(depthM, 0.0) * 0.16);
+  let envelope = sunElev * shoreOnset * depthDiffusion;
+  if (envelope <= 1e-4) {
+    return vec3<f32>(0.0);
+  }
+  let refrIn = refract(-sunDir, vec3<f32>(0.0, 1.0, 0.0), 1.0 / max(ior, 1.01));
+  let rayHeightM = max(waterLevelY - behindWorld.y, max(depthM, 0.0));
+  let projXZ = behindWorld.xz - refrIn.xz * (rayHeightM / max(-refrIn.y, 0.25)) - flowAdvection;
+  let warp = vec2<f32>(
+    sin(projXZ.y * 1.15 + timeS * 0.9),
+    cos(projXZ.x * 1.07 - timeS * 0.82),
+  ) * 0.22;
+  let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
+  let p1 = projXZ * 0.56 + warp + vec2<f32>(timeS * 0.14, -timeS * 0.11);
+  let p2 = (rot * projXZ) * 0.88 - warp * 0.7 + vec2<f32>(-timeS * 0.17, timeS * 0.13);
+  let w1 = slwCausticVoronoiWeb(p1, timeS * 1.35);
+  let w2 = slwCausticVoronoiWeb(p2, timeS * 1.65 + 2.1);
+  let ridge = clamp(min(w1, w2) * 0.58 + w1 * w2 * 0.92, 0.0, 1.45);
+  let web = pow(ridge, 2.1);
+  // Subtle prism dispersion along the ridge edge, normalized so bright webs pop even on bright coral sand.
+  let disp = clamp(depthM * 0.09, 0.0, 0.18) * (w1 - w2);
+  let chroma = clamp(vec3<f32>(1.0 + disp, 1.0, 1.0 - disp), vec3<f32>(0.80), vec3<f32>(1.20));
+  // Energy-conserving focusing modulation: gentle trough depletion (~ -0.14) and vivid focused ridges (~ +2.1).
+  let focused = chroma * (web * 2.15) - vec3<f32>(0.14 * (1.0 - saturate(web * 2.5)));
+  return focused * envelope;
 }

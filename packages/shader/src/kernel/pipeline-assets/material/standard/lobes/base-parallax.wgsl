@@ -25,6 +25,6 @@
       _p_cur_depth = 1.0 - textureSampleGrad(__FX_TPL_4__, __FX_TPL_5__, _p_cur_uv, _p_dx, _p_dy).r;
     }
     let _p_after = _p_cur_depth - _p_cur_layer;
-    let _p_w = clamp(_p_after / select(_p_after - _p_prev_diff, 1e-5, abs(_p_after - _p_prev_diff) < 1e-5), 0.0, 1.0);
+    let _p_w = saturate(_p_after / select(_p_after - _p_prev_diff, 1e-5, abs(_p_after - _p_prev_diff) < 1e-5));
     parallax_delta = mix(_p_cur_uv, _p_prev_uv, _p_w) - _p_uv0;
   }

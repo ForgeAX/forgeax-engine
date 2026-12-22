@@ -8,7 +8,11 @@ import {
 } from '@forgeax/modeling-kernel/poly';
 import { type BakeValidateOptions, checkBake } from './bake-checks';
 import type { ResolvedDrawing } from './drawing';
-import { checkDrawings, type DrawingCheckOptions } from './drawing-check';
+import {
+  checkDrawings,
+  type DrawingCheckOptions,
+  validateDrawingCheckOptions,
+} from './drawing-check';
 import { checkEdgeFlow, type EdgeFlowOptions } from './edge-flow';
 import {
   invalidArgument,
@@ -41,7 +45,7 @@ import { canValidateCoreOptionsInRust, rustStoreValidateCore } from './model-rus
 import type { NurbsSurface } from './nurbs';
 import { type Coverage, coverageOf, type Issue, type UncheckedReason } from './report';
 import type { EdgeSelector } from './selectors';
-import { type DtsRow, measureShutLines, type ShutLineOptions, shutLineChecks } from './shut-lines';
+import type { DesignedSeamPair } from './shut-lines';
 import {
   checkSurfaceQuality,
   type FeatureLine,
@@ -79,7 +83,8 @@ export interface WatertightOptions {
    * designs its panels' edges within the shut-line reach of each other, a clearance row
    * (`clearance`, a designed separation such as a tyre in its arch) those within `radius`.
    */
-  readonly table?: readonly DtsRow[];
+  readonly table?: readonly DesignedSeamPair[];
+  readonly shutReach?: number;
   /**
    * The design surface the skin must cover: its samples farther than `tolerance` from every
    * skin face are `mesh-open` errors (`check: 'uncovered'`) outside the shut-line and trim
@@ -175,7 +180,6 @@ export function checkWatertightOnRustStore(
   store: RustEditMeshStore,
   tolerance: number,
   options: WatertightOptions,
-  shutLines?: { readonly table: readonly DtsRow[]; readonly reach?: number },
   tJunctions?: readonly number[],
 ): Result<
   { report: WatertightReport; issues: Issue<'mesh-open' | 't-junction'>[] },
@@ -199,11 +203,30 @@ export function checkWatertightOnRustStore(
     options.reference === undefined ? undefined : resolveWatertightReference(options.reference);
   if (ref !== undefined && !ref.ok) return err(ref.error);
 
-  const table = shutLines?.table ?? options.table;
+  const table = options.table?.map((row) => {
+    const limits =
+      row.limits !== undefined || row.maxVisualGap !== undefined
+        ? {
+            ...row.limits,
+            ...(row.maxVisualGap === undefined ? {} : { visualGap: row.maxVisualGap }),
+          }
+        : undefined;
+    return {
+      id: row.id,
+      parts: row.parts,
+      ...(row.zone === undefined ? {} : { zone: row.zone }),
+      ...(row.clearance !== undefined
+        ? { clearance: row.clearance }
+        : {
+            ...(limits === undefined ? {} : { limits }),
+            ...(row.exception === undefined ? {} : { exception: row.exception }),
+          }),
+    };
+  });
   const rustOptions: RustWatertightOptions = {
     tolerance,
     radius,
-    ...(shutLines?.reach === undefined ? {} : { shutReach: shutLines.reach }),
+    ...(options.shutReach === undefined ? {} : { shutReach: options.shutReach }),
     ...(table === undefined ? {} : { table }),
     ...(tJunctions === undefined ? {} : { tJunctions }),
     ...(ref === undefined ? {} : { reference: ref.value.options }),
@@ -371,12 +394,6 @@ export interface ValidateOptions {
    */
   readonly layout?: boolean | LayoutCheckOptions;
   /**
-   * Measure the shut lines of a DTS table (`measureShutLines`): each row that fails, an
-   * unmeasured one included, is a `shut-line` error with its failed checks and measurements;
-   * an excepted row and a stale exception limit are `shut-line` warnings.
-   */
-  readonly shutLines?: ShutLineOptions;
-  /**
    * Watertightness per part (`part:` face tag, else connected component): maximal chains of
    * free (naked) edges and of shelled panels' outer edges (skin against its own shell wall),
    * each with its `gap` to the facing edge elsewhere within `radius` and its partner, plus the
@@ -390,8 +407,10 @@ export interface ValidateOptions {
   readonly watertight?: true | WatertightOptions;
   /**
    * Check the session state against its design drawings (`m.drawing`): each failed section,
-   * silhouette, feature or dimension check is a `drawing` warning whose `detail.check` names
-   * it (`DrawingFinding`). Tolerances are the items' own.
+   * silhouette, feature, dimension or material check is a `drawing` warning whose `detail.check`
+   * names it (`DrawingFinding`). Spatial tolerances are the items' own (`item.tolerance`);
+   * silhouette IoU (`minIoU`) and feature coverage (`coverage`) are checked only when explicitly
+   * requested in `DrawingCheckOptions`.
    */
   readonly drawing?: boolean | DrawingCheckOptions;
   /**
@@ -599,7 +618,7 @@ function buildSanitizedRustStore(
   mesh: EditMesh,
   validLoops: readonly { readonly face: number; readonly verts: readonly number[] }[],
 ): RustEditMeshStore {
-  const store = createEditMeshStore('rust').unwrap() as RustEditMeshStore;
+  const store = createEditMeshStore().unwrap() as RustEditMeshStore;
   for (const name of mesh.tagNames) store.internTag(name, true);
   for (let i = 1; i < mesh.labelNames.length; i += 1) store.internLabel(mesh.labelNames[i] ?? '');
   for (let i = 1; i < mesh.roleNames.length; i += 1) store.internRole(mesh.roleNames[i] ?? '');
@@ -892,47 +911,6 @@ function invalidOptions(
   checks.pass = false;
 }
 
-function validateShutLines(
-  inputs: ValidationInputs,
-  checks: SessionChecks,
-  options: ValidateOptions,
-): void {
-  const { ledger, issues } = checks;
-  if (options.shutLines === undefined) {
-    ledger.off('shut-line', 'not-requested');
-    return;
-  }
-  const measured = measureShutLines(inputs.mesh, options.shutLines, inputs.drawings);
-  const rows = options.shutLines.table.map((row) => row.id);
-  if (!measured.ok) {
-    invalidOptions(checks, 'shut-line', measured.error, rows);
-    return;
-  }
-  checks.pass &&= measured.value.pass;
-  ledger.enumerated['shut-line'] = rows;
-  const done = new Set<string>();
-  for (const row of measured.value.rows) {
-    if (row.status === 'unmeasured') ledger.skip('shut-line', row.id, 'missing-input');
-    else done.add(row.id);
-    if (row.status === 'fail' || row.status === 'unmeasured')
-      issues.push({ code: 'shut-line', severity: 'error', detail: { ...row } });
-    if (row.status === 'excepted')
-      issues.push({ code: 'shut-line', severity: 'warn', detail: { check: 'excepted', ...row } });
-    if (row.exception !== undefined && row.status !== 'unmeasured') {
-      const unused = shutLineChecks(row.exception.limits).filter(
-        (check) => !row.excepted.includes(check) && !row.failures.includes(check),
-      );
-      if (unused.length > 0)
-        issues.push({
-          code: 'shut-line',
-          severity: 'warn',
-          detail: { check: 'exception-unused', id: row.id, unused, exception: row.exception },
-        });
-    }
-  }
-  ledger.evaluated['shut-line'] = done;
-}
-
 function validateDrawings(
   inputs: ValidationInputs,
   checks: SessionChecks,
@@ -942,12 +920,23 @@ function validateDrawings(
     checks.ledger.off('drawing', 'not-requested');
     return;
   }
+  const drawingOptions = options.drawing === true ? {} : options.drawing;
+  const optError = validateDrawingCheckOptions(drawingOptions);
+  if (optError !== undefined) {
+    invalidOptions(
+      checks,
+      'drawing',
+      optError,
+      inputs.drawings.length > 0 ? inputs.drawings.map((d) => d.name) : ['mesh'],
+    );
+    return;
+  }
   const findings = checkDrawings(
     inputs.mesh,
     inputs.tolerance,
     inputs.drawings,
     inputs.featureLines,
-    options.drawing === true ? {} : options.drawing,
+    drawingOptions,
   );
   for (const finding of findings)
     checks.issues.push({ code: 'drawing', severity: 'warn', detail: { ...finding } });
@@ -1154,7 +1143,6 @@ export function runValidationChecks(
   const checks: SessionChecks = { ledger: new CoverageLedger(), issues: [], pass: mesh.pass };
   validateEdgeFlow(inputs, checks, options);
   validateLayouts(inputs, checks, options);
-  validateShutLines(inputs, checks, options);
   validateDrawings(inputs, checks, options);
   validateShellClearance(inputs, checks);
   validateSurfaceQuality(inputs, checks, options);

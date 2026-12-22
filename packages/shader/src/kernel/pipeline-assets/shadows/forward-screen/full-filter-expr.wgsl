@@ -19,7 +19,7 @@ fn spotShadowVisibilityAtClip(splane : vec4<f32>, tile : i32, depthBias : f32,
   let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(spotShadowMap, 0));
   let texelDz = max(abs(effGrad.x) * texel.x, abs(effGrad.y) * texel.y);
   let slopeBias = select(0.0, max(2.0 * texelDz, 0.00015), useGrad);
-  let biasedDepth = clamp(depthRef + depthBias + slopeBias, 0.0, 1.0);
+  let biasedDepth = saturate(depthRef + depthBias + slopeBias);
   var shadowFactor = 1.0;
   if (shadowControls.z == 1.0) {
     shadowFactor = sampleShadow2dNearest(spotShadowMap, uv, tile, biasedDepth, viewportScale);
@@ -29,7 +29,7 @@ fn spotShadowVisibilityAtClip(splane : vec4<f32>, tile : i32, depthBias : f32,
     shadowFactor = sampleShadow2dPunctual(spotShadowMap, uv, tile, texel * vec2<f32>(1.0, 1.0 / aspect),
       biasedDepth, shadowControls.x, pixel, viewportScale, effGrad);
   }
-  return mix(1.0, shadowFactor, clamp(shadowIntensity, 0.0, 1.0));
+  return mix(1.0, shadowFactor, saturate(shadowIntensity));
 }
 
 fn spotVisibility(pixel : vec2<f32>, light : DirectLightSlot, receiver : PunctualReceiver,

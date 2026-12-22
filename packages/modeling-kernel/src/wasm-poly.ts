@@ -2,7 +2,11 @@ import type {
   ModelingKernelPolyWasmExports,
   ModelingKernelWasmTier,
 } from './generated/modeling-kernel-abi';
-import { installWasmExports, instantiateWasmFromSource } from './wasm-core';
+import {
+  assertCanReplaceWasmExports,
+  installWasmExports,
+  instantiateWasmFromSource,
+} from './wasm-core';
 import {
   getLoadedModelingKernelTier,
   getModelingKernelWasm,
@@ -32,6 +36,7 @@ export function initModelingKernelPolyWasmSync(bytes: BufferSource): ModelingKer
     state.explicitInitialization = true;
     return state.cachedExports;
   }
+  assertCanReplaceWasmExports('replace');
   const mod = new WebAssembly.Module(bytes);
   return installWasmExports(new WebAssembly.Instance(mod, {}).exports, true);
 }
@@ -54,6 +59,7 @@ export async function initModelingKernelPolyWasm(
     state.explicitInitialization = true;
     return state.cachedExports;
   }
+  assertCanReplaceWasmExports('replace');
   return instantiateWasmFromSource(source, true);
 }
 
@@ -75,7 +81,7 @@ export function loadModelingKernelPoly(): Promise<ModelingKernelPolyWasmExports>
     return state.bundledLoad;
   }
   state.bundledLoadTier = 'poly';
-  state.bundledLoad = instantiateWasmFromSource(
+  const pending = instantiateWasmFromSource(
     fetch(modelingKernelPolyWasmUrl()).then((response) => {
       if (!response.ok) {
         throw new Error(`Could not load the poly modeling kernel (HTTP ${response.status})`);
@@ -84,11 +90,14 @@ export function loadModelingKernelPoly(): Promise<ModelingKernelPolyWasmExports>
     }),
     false,
   ).catch((error: unknown) => {
-    state.bundledLoad = undefined;
-    state.bundledLoadTier = undefined;
+    if (state.bundledLoad === pending) {
+      state.bundledLoad = undefined;
+      state.bundledLoadTier = undefined;
+    }
     throw error;
   });
-  return state.bundledLoad;
+  state.bundledLoad = pending;
+  return pending;
 }
 
 /** Resolve the bundled `modeling_kernel_poly.wasm` URL relative to this module. */

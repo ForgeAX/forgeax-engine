@@ -230,7 +230,7 @@ fn fs_main(in: FullscreenOutput) -> @location(0) vec4<f32> {
   let lumaAverage =
     (1.0 / 12.0) *
     (2.0 * (lumaDownUp + lumaLeftRight) + lumaLeftCorners + lumaRightCorners);
-  let subPixelOffset1 = clamp(abs(lumaAverage - lumaCenter) / lumaRange, 0.0, 1.0);
+  let subPixelOffset1 = saturate(abs(lumaAverage - lumaCenter) / lumaRange);
   let subPixelOffset2 = (-2.0 * subPixelOffset1 + 3.0) * subPixelOffset1 * subPixelOffset1;
   let subPixelOffsetFinal = subPixelOffset2 * subPixelOffset2 * SUBPIXEL_QUALITY;
 

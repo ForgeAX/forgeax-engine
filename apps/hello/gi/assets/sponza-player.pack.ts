@@ -209,7 +209,6 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
       };
 
       let mode: SponzaGiMode = 'screen-probe';
-      let hardwareRayTracing = true;
       let hwrtShadows = false;
       let reflections = true;
       let automaticExposure = true;
@@ -249,7 +248,7 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
       const applyProfile = () => {
         if (renderer === undefined || baseProfile === undefined) return;
         const gi =
-          mode === 'off' || !hardwareRayTracing
+          mode === 'off'
             ? ({ mode: 'off' } as const)
             : giProfileFor(mode, SPONZA, { reflections });
         renderer.setProfile({ ...baseProfile, gi });
@@ -302,7 +301,6 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
           },
           settings: {
             mode,
-            hardwareRayTracing,
             hwrtShadows,
             reflections,
             drsEnabled,
@@ -388,7 +386,6 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
       <button id="sp-gi-probe" type="button">3 · Screen Probe</button>
     </div>
     <div class="row">
-      <button id="sp-hwrt" type="button">H · Hardware RT ON</button>
       <button id="sp-shadows" type="button">G · HWRT Shadows OFF (CSM)</button>
       <button id="sp-refl" type="button">L · Reflections ON</button>
       <button id="sp-drs" type="button">T · DRS Auto</button>
@@ -467,11 +464,6 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
           applyProfile();
           syncUi();
         });
-        byId('sp-hwrt')?.addEventListener('click', () => {
-          hardwareRayTracing = !hardwareRayTracing;
-          applyProfile();
-          syncUi();
-        });
         byId('sp-shadows')?.addEventListener('click', () => {
           hwrtShadows = !hwrtShadows;
           applyProfile();
@@ -522,12 +514,7 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
 
         const formatTraversalLabel = (traversal: string) => {
           if (mode === 'off') return 'Tracing: GI off';
-          const engineLabel =
-            traversal === 'ray-query'
-              ? 'Hardware Ray Query'
-              : traversal === 'global-sdf'
-                ? 'Software Global SDF'
-                : traversal;
+          const engineLabel = traversal === 'ray-query' ? 'Hardware Ray Query' : traversal;
           const shadowLabel = hwrtShadows && traversal === 'ray-query' ? 'HWRT Soft' : 'CSM';
           return `Actual: ${engineLabel} · Shadows: ${shadowLabel}`;
         };
@@ -536,14 +523,13 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
         syncUi = () => {
           const traversal = readGiInfo().traversal;
           const isFs = host.fullscreen?.read() ?? false;
-          const key = `${mode}|${hardwareRayTracing}|${hwrtShadows}|${reflections}|${drsEnabled}|${automaticExposure}|${exposureEv.toFixed(1)}|${autoOrbit}|${isFs}|${traversal}`;
+          const key = `${mode}|${hwrtShadows}|${reflections}|${drsEnabled}|${automaticExposure}|${exposureEv.toFixed(1)}|${autoOrbit}|${isFs}|${traversal}`;
           if (key === lastUiKey) return;
           lastUiKey = key;
           byId('sp-gi-off')?.setAttribute('aria-pressed', String(mode === 'off'));
           byId('sp-gi-field')?.setAttribute('aria-pressed', String(mode === 'irradiance-field'));
           byId('sp-gi-probe')?.setAttribute('aria-pressed', String(mode === 'screen-probe'));
-          setToggleButton('sp-hwrt', hardwareRayTracing, hardwareRayTracing ? 'H · Hardware RT ON' : 'H · Hardware RT OFF');
-          setToggleButton('sp-shadows', hwrtShadows && hardwareRayTracing, hwrtShadows ? 'G · HWRT Shadows ON' : 'G · HWRT Shadows OFF (CSM)');
+          setToggleButton('sp-shadows', hwrtShadows, hwrtShadows ? 'G · HWRT Shadows ON' : 'G · HWRT Shadows OFF (CSM)');
           setToggleButton('sp-refl', reflections, reflections ? 'L · Reflections ON' : 'L · Reflections OFF');
           setToggleButton('sp-drs', drsEnabled, drsEnabled ? 'T · DRS Auto' : 'T · TSR 100%');
           setToggleButton(
@@ -640,11 +626,6 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
           syncUi();
         } else if (kb.justPressedCode('Digit3')) {
           mode = 'screen-probe';
-          applyProfile();
-          syncUi();
-        }
-        if (kb.justPressedCode('KeyH')) {
-          hardwareRayTracing = !hardwareRayTracing;
           applyProfile();
           syncUi();
         }

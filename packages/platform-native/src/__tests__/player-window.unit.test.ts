@@ -183,3 +183,40 @@ test('projects mobile safe-area insets in logical units and emits display update
   ]);
   platform.dispose();
 });
+
+test('continuous redraws share a single poll timer and resume through hidden polls', () => {
+  vi.useFakeTimers();
+  try {
+    let visible = true;
+    const now = vi.fn(() => 0);
+    const poll = vi.fn(() => [{ kind: 'redraw' as const }]);
+    const pump = createNativeFramePump({
+      poll,
+      now,
+      fail: (error) => {
+        throw error;
+      },
+    });
+    const stop = pump.start({
+      visible: () => visible,
+      route: (events) => ({ closed: false, redraw: events[0]?.kind === 'redraw' }),
+    });
+    const next = vi.fn();
+    pump.requestHostFrame(() => pump.requestHostFrame(next));
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersToNextTimer();
+    expect(vi.getTimerCount()).toBe(1);
+    visible = false;
+    vi.advanceTimersToNextTimer();
+    expect(next).not.toHaveBeenCalled();
+    visible = true;
+    vi.advanceTimersByTime(4);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(poll).toHaveBeenCalledTimes(3);
+    expect(now).not.toHaveBeenCalled();
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});

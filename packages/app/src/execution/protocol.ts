@@ -151,8 +151,16 @@ export function rendererStartupFields<Options extends object, K extends keyof Op
 }
 
 export function renderPipelineCapacityOf(
-  capacity: ExecutionDiagnosticsOptions['renderPipelineCapacity'],
+  diagnostics: ExecutionDiagnosticsOptions['renderPipelineCapacity'],
+  plan?: import('../configuration').EngineStartupPlan,
+  phase: 'startup' | 'apply' = 'startup',
 ): 2 | 3 | 4 {
+  // Startup diagnostics carry the projected limit, including direct Worker
+  // overrides. A later plan supersedes that snapshot with its own quality.
+  const quality = plan?.rendering.profile.quality?.renderPipelineCapacity;
+  const capacity =
+    plan?.settings.execution?.renderPipelineCapacity ??
+    (phase === 'startup' ? (diagnostics ?? quality) : (quality ?? diagnostics));
   return capacity === 2 || capacity === 4 ? capacity : DEFAULT_RENDER_PIPELINE_CAPACITY;
 }
 

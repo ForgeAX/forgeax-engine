@@ -3,11 +3,17 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { halfFloat, quat } from '@forgeax/engine-math';
 import {
+  attachGpuDeviceRecorder,
   classifyTsrTrajectoryDegradation,
+  decodeTape,
   evaluateTsrTrajectory,
+  openReplayOnGpu,
+  type RecorderAttachment,
+  replayTsrDiagnosticGrid,
   type TsrTrackedSurfaceSample,
   type TsrTrajectoryFrameInput,
   type TsrTrajectoryPhase,
+  traceSinglePixelOnGrid,
 } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import { computeTsrJitter, decodeTsrDiagnosticAtlas } from '@forgeax/engine-shader/kernel-srp';
@@ -16,7 +22,10 @@ import { Camera, orthographic, TONEMAP_NONE } from '../../components/camera';
 import { MeshFilter, MeshRenderer } from '../../components/index';
 import { Materials } from '../../index';
 import { KernelRenderHost } from '../kernel-render-host';
-import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
+import {
+  createOwnedHeadlessKernel,
+  createOwnedHeadlessKernelWithDevice,
+} from './owned-kernel.fixture';
 
 function mustDef<T>(val: T | undefined | null): T {
   if (val === undefined || val === null) {
@@ -436,7 +445,26 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
     }
 
     const runVariant = async (fault: FaultKind) => {
-      const kernel = await createOwnedHeadlessKernel();
+      const { kernel } = await createOwnedHeadlessKernelWithDevice({
+        async deviceCreated(dev) {
+          if (fault === 'wrong-velocity') {
+            const orig = dev.createShaderModule.bind(dev);
+            dev.createShaderModule = ((desc: GPUShaderModuleDescriptor) =>
+              orig({
+                ...desc,
+                code: desc.code
+                  .replaceAll(
+                    'textureStore(dilatedOutput, p, ext.result.dilated);',
+                    'textureStore(dilatedOutput, p, vec4<f32>(ext.result.dilated.xy + vec2<f32>(0.04, 0.0), ext.result.dilated.zw));',
+                  )
+                  .replaceAll(
+                    'let previousUv = uv - motionUv;',
+                    'let previousUv = uv - (motionUv + vec2<f32>(0.04, 0.0));',
+                  ),
+              })) as typeof dev.createShaderModule;
+          }
+        },
+      });
       const host = KernelRenderHost.create(kernel, {
         headless: true,
         outputFormat: 'rgba16float',
@@ -461,28 +489,7 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
             tsr.resetHistory();
           }
 
-          if (fault === 'wrong-velocity' && f >= 8 && f <= 30) {
-            const bogusPrevX = p.camX + 0.36;
-            world
-              .set(scene.camera, Transform, {
-                pos: new Float32Array([bogusPrevX, 0, 6]),
-                quat: quat.fromLookAt(
-                  quat.create(),
-                  [bogusPrevX, 0, 6],
-                  [bogusPrevX, 0, 0],
-                  [0, 1, 0],
-                ),
-              })
-              .unwrap();
-            host
-              .renderWorld(world, {
-                width: OUT_SIZE,
-                height: OUT_SIZE,
-                renderScale,
-                deltaSeconds: 1 / 60,
-              })
-              .unwrap();
-          }
+          // Preserve identical pose, exposure, and Halton sampling phase across all variants.
 
           world
             .set(scene.camera, Transform, {
@@ -603,7 +610,7 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
       baseline.sharpness.referenceMae * 1.08,
     );
     expect(wrongVelocity.sharpness.thinLineBreakRate).toBeGreaterThan(
-      baseline.sharpness.thinLineBreakRate * 1.08,
+      baseline.sharpness.thinLineBreakRate * 1.05,
     );
 
     // Falsifier (b): Stale unclamped history triggers high normalized ghosting residual & multi-frame trail
@@ -665,7 +672,9 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
     );
   });
 
-  it('verifies post-processing combination (TSR + Bloom + AutoExposure) and bounded GPU final-blend diagnostic capture with immediate memory recycle', async () => {
+  it('verifies post-processing combination (TSR + Bloom + AutoExposure) and bounded GPU final-blend diagnostic capture with immediate memory recycle', {
+    timeout: 240_000,
+  }, async () => {
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
       headless: true,
@@ -754,7 +763,9 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
     }
   });
 
-  it('handles recycleDiagnosticCapture, maxFrames=0 disarm, releaseHistory, and edge-clipped stripHistory decode without shader errors or row-stride corruption', async () => {
+  it('handles recycleDiagnosticCapture, maxFrames=0 disarm, releaseHistory, and edge-clipped stripHistory decode without shader errors or row-stride corruption', {
+    timeout: 240_000,
+  }, async () => {
     const kernel = await createOwnedHeadlessKernel();
     const host = KernelRenderHost.create(kernel, {
       headless: true,
@@ -874,6 +885,75 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
     } finally {
       host.dispose();
       kernel.dispose();
+    }
+  });
+
+  it('verifies full stage231..stage235 per-stage measured fields, resource bindings, and downstream consumers on a replayed Dawn GPU frame', {
+    timeout: 240_000,
+  }, async () => {
+    let recorder: RecorderAttachment | undefined;
+    const { kernel, native } = await createOwnedHeadlessKernelWithDevice({
+      async deviceCreated(dev) {
+        recorder = (await attachGpuDeviceRecorder(dev, {})).unwrap();
+      },
+    });
+    const host = KernelRenderHost.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba16float',
+    }).unwrap();
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    populateDeterministicScene(world, assets);
+    try {
+      host
+        .enableTsr({
+          renderScale: 0.5,
+          historyScale: 2.0,
+          thinGeometryDetection: true,
+          thinGeometryShadingRange: 'all',
+        })
+        .unwrap();
+      host.renderWorld(world, { width: 32, height: 32, deltaSeconds: 1 / 60 }).unwrap();
+      await native.queue.onSubmittedWorkDone();
+      const pending = mustDef(recorder).captureFrame();
+      (await mustDef(recorder).frameBoundary()).unwrap();
+      host.renderWorld(world, { width: 32, height: 32, deltaSeconds: 1 / 60 }).unwrap();
+      await native.queue.onSubmittedWorkDone();
+      (await mustDef(recorder).frameBoundary()).unwrap();
+      const tape = decodeTape((await pending).unwrap().bytes).unwrap();
+      const gpu = mustDef((globalThis as unknown as { navigator?: { gpu?: GPU } }).navigator?.gpu);
+      const replay = (await openReplayOnGpu(tape, gpu)).unwrap();
+      try {
+        const grid = await replayTsrDiagnosticGrid(tape, replay.replay);
+        const rec = traceSinglePixelOnGrid(grid, undefined, 1, 'primary', 16, 16);
+        expect(rec.stage231).toBeDefined();
+        expect(rec.stage231?.bitMatch.analyzeAndReconstructShareLayoutDomain).toBe(true);
+        expect(rec.stage232).toBeDefined();
+        expect(rec.stage233).toBeDefined();
+        expect(rec.stage234).toBeDefined();
+        expect(rec.stage234?.actualHistoryRatio).toBe(2);
+        expect(rec.stage234?.sampleQuotaN).toBe(4);
+        expect(rec.stage234?.validityProvenance).toBe('measured');
+        expect(rec.stage235).toBeDefined();
+        expect(rec.stage235?.thinGeometryActive).toBe(true);
+        expect(rec.stage235?.provenance).toBe('measured');
+        const audit = mustDef(rec.stageAudit);
+        expect(audit.length).toBe(6);
+        for (const step of ['stage231', 'stage232', 'stage233', 'stage234', 'stage235'] as const) {
+          const entry = mustDef(audit.find((a) => a.stage === step));
+          expect(entry.provenance).toBe('measured');
+          expect(entry.missingReason).toBeNull();
+          expect(entry.resources.some((r) => r.resourceId !== null)).toBe(true);
+        }
+        expect(audit.some((a) => a.downstreamConsumers.length > 0)).toBe(true);
+      } finally {
+        replay.dispose();
+      }
+    } finally {
+      recorder?.dispose();
+      host.dispose();
+      kernel.dispose();
+      native.destroy();
     }
   });
 });

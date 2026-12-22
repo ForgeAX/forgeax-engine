@@ -8,7 +8,7 @@
 fn waterVertexFlowXZ(color: vec4<f32>, localToWorld: mat4x4<f32>) -> vec2<f32> {
   let angle = color.g * 6.28318530718;
   let worldFlow = (localToWorld * vec4<f32>(cos(angle), 0.0, sin(angle), 0.0)).xz;
-  return worldFlow / max(length(worldFlow), 0.000001) * clamp(color.r, 0.0, 1.0);
+  return worldFlow / max(length(worldFlow), 0.000001) * saturate(color.r);
 }
 
 fn waterVertexFlowMPerSec(flowXZ: vec2<f32>) -> vec2<f32> {

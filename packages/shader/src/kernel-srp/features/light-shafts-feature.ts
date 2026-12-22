@@ -1,638 +1,1100 @@
-// Screen-Space Sun Light Shafts (4-Pass Unreal Engine Directional-Light Light Shaft Bloom
-// + GPU Gems 3 ch. 13 Cascaded Geometric Radial Blur) on KernelRenderGraph:
-//   - Single WGSL authority: consumes `LIGHT_SHAFTS_MASK_WGSL`, `LIGHT_SHAFTS_MASK_MSAA_WGSL`,
-//     `LIGHT_SHAFTS_BLUR_WGSL` (`fs_fine` & `fs_coarse`), and `LIGHT_SHAFTS_COMPOSITE_WGSL`
-//     from `@forgeax/engine-shader` (`packages/shader/src/light-shafts.wgsl`).
-//   - Runs in `after-transparent` BEFORE TAA/TSR at the internal render extent (`targets.sceneExtent`
-//     / `targets.sceneScale`) with explicit `ceil(internalW / 2) x ceil(internalH / 2)` half-res
-//     buffers and lazy MSAA depth compilation gated on actual `depthTex` sampleCount > 1.
-
 import {
-  LIGHT_SHAFTS_BLUR_WGSL,
-  LIGHT_SHAFTS_COMPOSITE_WGSL,
-  LIGHT_SHAFTS_MASK_MSAA_WGSL,
-  LIGHT_SHAFTS_MASK_WGSL,
+  LIGHT_SHAFTS_BLOOM_APPLY_WGSL,
+  LIGHT_SHAFTS_BLOOM_DOWNSAMPLE_MSAA_WGSL,
+  LIGHT_SHAFTS_BLOOM_DOWNSAMPLE_WGSL,
+  LIGHT_SHAFTS_BLUR_BLOOM_FIXED_12_WGSL,
+  LIGHT_SHAFTS_BLUR_BLOOM_WGSL,
+  LIGHT_SHAFTS_BLUR_OCCLUSION_FINISH_FIXED_12_WGSL,
+  LIGHT_SHAFTS_BLUR_OCCLUSION_FINISH_WGSL,
+  LIGHT_SHAFTS_BLUR_OCCLUSION_FIXED_12_WGSL,
+  LIGHT_SHAFTS_BLUR_OCCLUSION_WGSL,
+  LIGHT_SHAFTS_OCCLUSION_DOWNSAMPLE_MSAA_WGSL,
+  LIGHT_SHAFTS_OCCLUSION_DOWNSAMPLE_WGSL,
+  LIGHT_SHAFTS_OCCLUSION_FINISH_WGSL,
 } from '../../embedded-wgsl.js';
+import { COLOR_DOMAIN_LINEAR_HDR } from '../command-stream.js';
 import type {
-  KernelAssetApi,
+  KernelGraphBufferHandle,
+  KernelGraphFrameResources,
   KernelGraphTextureHandle,
+  KernelGraphTextureRef,
   KernelOwnedAssetApi,
   KernelPipelineTargets,
   KernelRenderFeature,
-  KernelRenderFeatureStage,
+  KernelRenderGraphBuilderLike,
 } from '../kernel-interfaces.js';
-import { COLOR_DOMAIN_LINEAR_HDR } from '../kernel-interfaces.js';
-import type { BindingSetId, SamplerId, ShaderProgramId } from '../kernel-primitives.js';
+import type { BindingSetId, BufferId, ShaderProgramId } from '../kernel-primitives.js';
 import { type KernelError, ok, type Result } from '../kernel-primitives.js';
-import { kernelMat4Invert, resolveRenderScaledExtent } from '../math.js';
-import type { KernelStandardPipelineFrame } from '../pipeline-types.js';
+import type {
+  KernelLightShaftBloomInspection,
+  KernelLightShaftConsumers,
+  KernelLightShaftOcclusionInspection,
+  KernelStandardCameraInput,
+  KernelStandardLightShaftsProfile,
+  KernelStandardPipelineFrame,
+} from '../types.js';
+import { PREPASS_CENTER_DEPTH_EXTRA_KEY } from './scene-velocity-feature.js';
 
-export const LIGHT_SHAFTS_MASK_PASS = 'standard-light-shafts-mask';
-export const LIGHT_SHAFTS_FINE_PASS = 'standard-light-shafts-fine';
-export const LIGHT_SHAFTS_BLUR_PASS = 'standard-light-shafts-blur';
-export const LIGHT_SHAFTS_COMPOSITE_PASS = 'standard-light-shafts';
-export const LIGHT_SHAFTS_PASS_NAMES = Object.freeze([
-  LIGHT_SHAFTS_MASK_PASS,
-  LIGHT_SHAFTS_FINE_PASS,
-  LIGHT_SHAFTS_BLUR_PASS,
-  LIGHT_SHAFTS_COMPOSITE_PASS,
-] as const);
+export const LIGHT_SHAFT_OCCLUSION_FEATURE_NAME = 'kernel.light-shaft-occlusion';
+export const LIGHT_SHAFT_BLOOM_FEATURE_NAME = 'kernel.light-shaft-bloom';
+export const LIGHT_SHAFT_OCCLUSION_EXTRA_KEY = 'light-shaft-occlusion';
+export const MAX_LIGHT_SHAFT_BLOOM_LIGHTS = 4;
+export const LIGHT_SHAFT_PARAMS_BYTES = 96;
+export const DEFAULT_LIGHT_SHAFTS_PROFILE: KernelStandardLightShaftsProfile = Object.freeze({
+  enabled: true,
+  downSampleFactor: 2,
+  blurPasses: 3,
+  numSamples: 12,
+  firstPassDistance: 0.1,
+});
 
-export const LIGHT_SHAFTS_PARAMS_BYTES = 64;
+const UNIFORM_ALIGN_BYTES = 256;
+const UNIFORM_ALIGN_FLOATS = UNIFORM_ALIGN_BYTES / 4;
+const LIGHT_SHAFT_PARAMS_FLOATS = LIGHT_SHAFT_PARAMS_BYTES / 4;
+const GPU_BUFFER_COPY_DST = 0x08;
+const GPU_BUFFER_UNIFORM = 0x40;
+const NO_CONSUMERS: KernelLightShaftConsumers = {
+  atmosphere: false,
+  analyticFog: false,
+  volumetricFog: false,
+};
+const MAX_BLURS = 6;
+const APPLY_BLEND: GPUBlendState = {
+  color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+  alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+};
 
-/** Cosine between view forward and the sun below which shafts are fully faded. */
-const ANGLE_FADE_COSINE = 0.34;
-/** NDC distance past the screen edge where an off-screen sun fades out. */
-const OFFSCREEN_FADE_NDC = 1;
+type Extent = { width: number; height: number };
+type Frame = KernelStandardPipelineFrame;
+type SkipReason = KernelLightShaftOcclusionInspection['skipReason'];
+type EyeSource = () => BufferId | undefined;
+type ScaledSize = Extent | { readonly scale: number };
 
-const at = (values: ArrayLike<number>, index: number): number => values[index] ?? 0;
-
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
+function clampDownsampleFactor(value: number): number {
+  return Math.max(1, Math.min(8, Math.round(value)));
 }
 
-/** Mask and both radial passes run at ceil-half of the internal render extent. */
-export function lightShaftsMaskSize(internal: {
-  readonly width: number;
-  readonly height: number;
-}): { readonly width: number; readonly height: number } {
-  return {
-    width: Math.max(1, Math.ceil(internal.width / 2)),
-    height: Math.max(1, Math.ceil(internal.height / 2)),
-  };
+function formatBytesPerPixel(format: GPUTextureFormat): number {
+  if (format === 'r16float') return 2;
+  if (format === 'rgba16float') return 8;
+  if (format === 'rgba32float') return 16;
+  return 4;
 }
 
-/**
- * Project a directional light (outgoing `direction`, so the sun lies along
- * `-direction`) through a column-major view-projection as a point at infinity.
- * `cameraWorld` is the camera's world matrix; its -Z column is the view forward.
- * Writes `[u, v, fade]` at `out[offset]`: screen UV (origin top-left) and
- * view-angle fade times off-screen fade in `[0, 1]`. Behind the view,
- * orthographic views (`w = 0`), and a zero direction write `[0.5, 0.5, 0]`.
- */
-export function projectLightShaftSun(
-  viewProjection: ArrayLike<number>,
-  cameraWorld: ArrayLike<number>,
-  direction: ArrayLike<number>,
-  out: { [index: number]: number },
-  offset = 0,
-): void {
-  out[offset] = 0.5;
-  out[offset + 1] = 0.5;
-  out[offset + 2] = 0;
-  const length = Math.hypot(at(direction, 0), at(direction, 1), at(direction, 2));
-  if (!(length > 0)) return;
-  const sx = -at(direction, 0) / length;
-  const sy = -at(direction, 1) / length;
-  const sz = -at(direction, 2) / length;
-  const row = (r: number) =>
-    at(viewProjection, r) * sx + at(viewProjection, 4 + r) * sy + at(viewProjection, 8 + r) * sz;
-  const clipX = row(0);
-  const clipY = row(1);
-  const clipW = row(3);
-  const fx = -at(cameraWorld, 8);
-  const fy = -at(cameraWorld, 9);
-  const fz = -at(cameraWorld, 10);
-  const forward = Math.hypot(fx, fy, fz);
-  const cosine = forward > 0 ? (fx * sx + fy * sy + fz * sz) / forward : 0;
-  if (!(clipW > 1e-6) || !(cosine > 0)) return;
-  const ndcX = clipX / clipW;
-  const ndcY = clipY / clipW;
-  const outside = Math.max(Math.abs(ndcX), Math.abs(ndcY)) - 1;
-  out[offset] = ndcX * 0.5 + 0.5;
-  out[offset + 1] = 0.5 - ndcY * 0.5;
-  out[offset + 2] =
-    smoothstep(0, ANGLE_FADE_COSINE, cosine) * (1 - smoothstep(0, OFFSCREEN_FADE_NDC, outside));
-}
-
-export interface LightShaftsParamsSnapshot {
-  readonly intensity: number;
-  readonly threshold: number;
-  readonly maxBrightness: number;
-  readonly falloffRadius: number;
-  readonly occlusionDepthRange: number;
-  readonly samples: number;
-  readonly tint: readonly [number, number, number];
-}
-
-export interface LightShaftsFrameInput {
-  readonly viewProjection: ArrayLike<number>;
-  readonly cameraWorld: ArrayLike<number>;
-  /** Outgoing light direction (`-towardSun`). */
-  readonly lightDirection: ArrayLike<number>;
-  /** Directional light intensity; 0 (no sun) fades the shafts out. */
-  readonly lightIntensity: number;
-  readonly near: number;
-  readonly far: number;
-  readonly width: number;
-  readonly height: number;
-  readonly temporalFrameIndex: number;
-}
-
-/** Pack the one 64-byte parameter block shared by mask, fine blur, coarse blur and composite. */
-export function packLightShaftsParams(
-  shafts: LightShaftsParamsSnapshot,
-  frame: LightShaftsFrameInput,
-  out: Float32Array,
-): Float32Array {
-  projectLightShaftSun(frame.viewProjection, frame.cameraWorld, frame.lightDirection, out, 0);
-  if (!(frame.lightIntensity > 0)) out[2] = 0;
-  const fade = out[2] ?? 0;
-  out[3] = frame.width / Math.max(1, frame.height);
-  out[4] = shafts.threshold;
-  out[5] = shafts.maxBrightness;
-  out[6] = shafts.samples;
-  out[7] = frame.temporalFrameIndex % 64;
-  for (let channel = 0; channel < 3; channel += 1) {
-    out[8 + channel] = (shafts.tint[channel] ?? 0) * shafts.intensity * fade;
+function resolveFrameOneOverPreExposure(frame: Frame): number {
+  const direct = frame.oneOverPreExposure;
+  if (direct !== undefined && Number.isFinite(direct) && direct > 0) {
+    return direct;
   }
-  out[11] = shafts.falloffRadius;
-  out[12] = frame.near;
-  out[13] = frame.far;
-  out[14] = shafts.occlusionDepthRange;
-  out[15] = 0;
+  const pre = frame.preExposure;
+  if (pre !== undefined && Number.isFinite(pre) && pre > 0) {
+    return 1 / pre;
+  }
+  return 1;
+}
+
+export function lightShaftScaledExtent(
+  internal: Extent,
+  downSampleFactor: number,
+  out: Extent = { width: 0, height: 0 },
+): Extent {
+  const f = clampDownsampleFactor(downSampleFactor);
+  out.width = Math.max(1, Math.ceil(internal.width / f));
+  out.height = Math.max(1, Math.ceil(internal.height / f));
   return out;
 }
 
-export interface LightShaftsKernelFeatureOptions {
-  readonly name?: string | undefined;
-  readonly stage?: KernelRenderFeatureStage | undefined;
-  readonly hdrFormat?: GPUTextureFormat | undefined;
-  /** Whether backend supports `texture_depth_multisampled_2d` (false on WebGL2). */
-  readonly supportsMsaaDepth?: boolean | undefined;
-  /** Optional explicit internal extent when `targets.sceneExtent` is not provided. */
-  readonly internalWidth?: number | undefined;
-  readonly internalHeight?: number | undefined;
-  readonly enabled?: boolean | undefined;
+export function resolveLightShaftBlurFraction(
+  firstPassDistance: number,
+  numSamples: number,
+  passIndex: number,
+): number {
+  return Math.min(firstPassDistance * (0.4 * numSamples) ** passIndex, 1);
 }
 
-export interface LightShaftsRuntimeParams {
+export function resolveLightShaftEffectiveDirection(
+  direction: ArrayLike<number>,
+  overrideDirection: ArrayLike<number> | undefined,
+  out: Float32Array,
+): Float32Array {
+  let v = direction;
+  if (overrideDirection !== undefined) {
+    const ox = Number(overrideDirection[0]);
+    const oy = Number(overrideDirection[1]);
+    const oz = Number(overrideDirection[2]);
+    if (ox * ox + oy * oy + oz * oz > 1e-12) v = overrideDirection;
+  }
+  const vx = Number(v[0]);
+  const vy = Number(v[1]);
+  const vz = Number(v[2]);
+  const len = Math.hypot(vx, vy, vz) || 1;
+  out[0] = vx / len;
+  out[1] = vy / len;
+  out[2] = vz / len;
+  return out;
+}
+
+/** Writes origin.xy, aspect.xy and inverse aspect.xy to the first six uniform lanes. */
+export function projectLightShaftOrigin(
+  unjitteredViewProj: ArrayLike<number>,
+  effectiveDirection: ArrayLike<number>,
+  downWidth: number,
+  downHeight: number,
+  out: Float32Array,
+): boolean {
+  const m = unjitteredViewProj;
+  const x = -Number(effectiveDirection[0]);
+  const y = -Number(effectiveDirection[1]);
+  const z = -Number(effectiveDirection[2]);
+  const w = Number(m[3]) * x + Number(m[7]) * y + Number(m[11]) * z;
+  if (!(w > 1e-6) || !Number.isFinite(w)) return false;
+  const u = (0.5 * (Number(m[0]) * x + Number(m[4]) * y + Number(m[8]) * z)) / w;
+  const v = (-0.5 * (Number(m[1]) * x + Number(m[5]) * y + Number(m[9]) * z)) / w;
+  const radius = Math.hypot(u, v);
+  if (!Number.isFinite(radius)) return false;
+  const scale = radius > 100 ? 100 / radius : 1;
+  out[0] = 0.5 + u * scale;
+  out[1] = ((0.5 + v * scale) * downHeight) / downWidth;
+  out[2] = 1;
+  out[3] = downWidth / downHeight;
+  out[4] = 1;
+  out[5] = downHeight / downWidth;
+  return true;
+}
+
+export function resolveLightShaftOcclusionFormat(r16floatRenderable: boolean) {
+  return r16floatRenderable ? 'r16float' : 'rgba16float';
+}
+
+export function resolveLightShaftBloomFormat(rg11b10ufloatRenderable: boolean) {
+  return rg11b10ufloatRenderable ? 'rg11b10ufloat' : 'rgba16float';
+}
+
+interface ShaftLight {
+  readonly lightEntityId: number;
+  readonly direction: ArrayLike<number>;
+  readonly overrideDirection?: ArrayLike<number> | undefined;
+  readonly occlusionDepthRange: number;
+}
+
+export interface LightShaftBloomLight extends ShaftLight {
+  readonly bloomScale: number;
+  readonly bloomThreshold: number;
+  readonly bloomMaxBrightness: number;
+  readonly bloomTint: ArrayLike<number>;
+}
+
+interface ShaftParams extends Partial<KernelStandardLightShaftsProfile> {
+  readonly camera?: KernelStandardCameraInput;
+  readonly captureView?: boolean;
+  readonly isOrtho?: boolean;
+  readonly postProcessing?: boolean;
+  readonly directOutput?: boolean;
+}
+
+export interface LightShaftOcclusionRuntimeParams extends ShaftParams, ShaftLight {
   readonly active: boolean;
-  /** Normalized direction TOWARD the sun (`-DirectionalLight.direction`). */
-  readonly towardSun?: readonly [number, number, number] | undefined;
-  /** Directional light intensity (<= 0 fades shafts out; defaults to 1 when active). */
-  readonly lightIntensity?: number | undefined;
-  readonly intensity?: number | undefined;
-  readonly threshold?: number | undefined;
-  readonly maxBrightness?: number | undefined;
-  readonly falloffRadius?: number | undefined;
-  readonly occlusionDepthRange?: number | undefined;
-  readonly samples?: number | undefined;
-  readonly tint?: readonly [number, number, number] | undefined;
-  readonly near?: number | undefined;
-  readonly far?: number | undefined;
-  readonly temporalFrameIndex?: number | undefined;
+  readonly occlusionMaskDarkness: number;
+  readonly consumers: KernelLightShaftConsumers;
 }
 
-export interface LightShaftsKernelFeatureHandle {
-  readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
-  readonly featureName: string;
-  setParams(params: LightShaftsRuntimeParams): void;
-  dispose(): void;
+export interface LightShaftBloomRuntimeParams extends ShaftParams {
+  readonly lights: readonly LightShaftBloomLight[];
+  readonly manualExposure: number;
+  readonly autoExposureActive: boolean;
 }
 
-function resolveLightShaftsDepthSelection(
-  targets: KernelPipelineTargets,
-  allowMsaaDepth: boolean,
-): {
-  readonly sourceDepth: KernelGraphTextureHandle | undefined;
-  readonly isMsaaDepth: boolean;
-} {
-  const resolved1x =
-    targets.resolvedDepth ?? targets.extras?.resolvedDepth ?? targets.extras?.['opaque-depth'];
-  const sourceDepth = resolved1x ?? targets.sceneDepth;
-  if (sourceDepth === undefined) {
-    return { sourceDepth: undefined, isMsaaDepth: false };
-  }
-  const explicitSampleCount = (sourceDepth as { readonly sampleCount?: number }).sampleCount;
-  const depthSampleCount: 1 | 4 =
-    typeof explicitSampleCount === 'number'
-      ? explicitSampleCount > 1
-        ? 4
-        : 1
-      : resolved1x !== undefined
-        ? 1
-        : targets.extras?.['msaa-center-only'] !== undefined
-          ? 1
-          : targets.extras?.msaaColor !== undefined
-            ? 4
-            : 1;
-  return {
-    sourceDepth,
-    isMsaaDepth: allowMsaaDepth && depthSampleCount > 1,
-  };
-}
+type Light = LightShaftOcclusionRuntimeParams | LightShaftBloomLight;
 
-function resolveLightShaftsSizeDescs(
-  targets: KernelPipelineTargets,
-  options: LightShaftsKernelFeatureOptions,
-): {
-  readonly halfSizeDesc: {
-    readonly width?: number;
-    readonly height?: number;
-    readonly scale?: number;
-  };
-  readonly fullSizeDesc: {
-    readonly width?: number;
-    readonly height?: number;
-    readonly scale?: number;
-  };
-} {
-  if (targets.sceneExtent !== undefined) {
-    const w = Math.max(1, targets.sceneExtent.width | 0);
-    const h = Math.max(1, targets.sceneExtent.height | 0);
-    const half = lightShaftsMaskSize({ width: w, height: h });
-    return {
-      halfSizeDesc: { width: half.width, height: half.height },
-      fullSizeDesc: { width: w, height: h },
-    };
+function writeBloomLightParams(bloom: LightShaftBloomLight | undefined, out: Float32Array): void {
+  if (!bloom) {
+    out[13] = 0;
+    out[14] = 0;
+    out[16] = 1;
+    out[17] = 1;
+    out[18] = 1;
+    out[19] = 0;
+    return;
   }
-  if (options.internalWidth !== undefined && options.internalHeight !== undefined) {
-    const base =
-      targets.sceneScale !== undefined && targets.sceneScale < 0.999
-        ? resolveRenderScaledExtent(
-            options.internalWidth,
-            options.internalHeight,
-            targets.sceneScale,
-          )
-        : {
-            width: Math.max(1, options.internalWidth | 0),
-            height: Math.max(1, options.internalHeight | 0),
-          };
-    const half = lightShaftsMaskSize(base);
-    return {
-      halfSizeDesc: { width: half.width, height: half.height },
-      fullSizeDesc: { width: base.width, height: base.height },
-    };
-  }
-  if (targets.sceneScale !== undefined && targets.sceneScale < 0.999) {
-    const clampedScale = Math.max(0.5, Math.min(1, targets.sceneScale));
-    return {
-      halfSizeDesc: { scale: clampedScale * 0.5 },
-      fullSizeDesc: { scale: clampedScale },
-    };
-  }
-  return {
-    halfSizeDesc: { scale: 0.5 },
-    fullSizeDesc: {},
-  };
-}
-
-function resolveLightShaftsHdrFormat(
-  targets: KernelPipelineTargets,
-  optionHdrFormat: GPUTextureFormat | undefined,
-  srcColor: KernelGraphTextureHandle,
-): GPUTextureFormat {
-  const targetsWithHdr = targets as KernelPipelineTargets & {
-    readonly hdrFormat?: GPUTextureFormat | undefined;
-  };
-  return targetsWithHdr.hdrFormat ?? optionHdrFormat ?? srcColor.format ?? 'rgba16float';
+  out[13] = bloom.bloomScale;
+  out[14] = bloom.bloomMaxBrightness;
+  out[16] = Number(bloom.bloomTint[0]);
+  out[17] = Number(bloom.bloomTint[1]);
+  out[18] = Number(bloom.bloomTint[2]);
+  out[19] = bloom.bloomThreshold;
 }
 
 /**
- * Creates the canonical 4-pass Screen-Space Sun Light Shafts `KernelRenderFeature`
- * over `KernelRenderGraph`. Defaults to feature name `'standard-light-shafts'`.
+ * Packs the 96-byte LightShaftParams UBO.
+ * Note: lightShaftParams.w (out[15]) carries occlusionMaskDarkness in Occlusion passes
+ * and oneOverPreExposure in Bloom passes (aligning with View.PreExposure without UBO bloat).
+ * The projection array may alias out.
  */
-export function createLightShaftsKernelFeature(
-  assets: KernelAssetApi & KernelOwnedAssetApi,
-  options: LightShaftsKernelFeatureOptions = {},
-): Result<LightShaftsKernelFeatureHandle, KernelError> {
-  const allowMsaaDepth = options.supportsMsaaDepth !== false;
-  const featureName = options.name ?? LIGHT_SHAFTS_COMPOSITE_PASS;
-  const maskPassName =
-    featureName === LIGHT_SHAFTS_COMPOSITE_PASS ? LIGHT_SHAFTS_MASK_PASS : `${featureName}-mask`;
-  const finePassName =
-    featureName === LIGHT_SHAFTS_COMPOSITE_PASS ? LIGHT_SHAFTS_FINE_PASS : `${featureName}-fine`;
-  const blurPassName =
-    featureName === LIGHT_SHAFTS_COMPOSITE_PASS ? LIGHT_SHAFTS_BLUR_PASS : `${featureName}-blur`;
+export function packLightShaftParams(
+  light: Light,
+  origin: ArrayLike<number>,
+  extent: Extent,
+  near: number,
+  far: number,
+  blurFraction: number,
+  numSamples: number,
+  manualExposure: number,
+  autoExposure: boolean,
+  out: Float32Array,
+  oneOverPreExposure = 1,
+): Float32Array {
+  for (let i = 0; i < 6; i++) out[i] = Number(origin[i]);
+  const halfU = 0.5 / extent.width;
+  const halfV = 0.5 / extent.height;
+  out[6] = halfU;
+  out[7] = halfV;
+  out[8] = 1 - halfU;
+  out[9] = 1 - halfV;
+  out[10] = near;
+  out[11] = Number.isFinite(far) ? far : 0;
+  out[12] = 1 / light.occlusionDepthRange;
+  const safeInvPreExposure =
+    Number.isFinite(oneOverPreExposure) && oneOverPreExposure > 0 ? oneOverPreExposure : 1;
+  out[15] = 'occlusionMaskDarkness' in light ? light.occlusionMaskDarkness : safeInvPreExposure;
+  writeBloomLightParams('bloomScale' in light ? light : undefined, out);
+  out[20] = blurFraction;
+  out[21] = numSamples;
+  out[22] = manualExposure;
+  out[23] = Number(autoExposure);
+  return out;
+}
 
-  const samplerRes = assets.createSampler({
-    minFilter: 'linear',
-    magFilter: 'linear',
-    mipmapFilter: 'nearest',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-    label: `${featureName}.linear-sampler`,
-  });
-  if (!samplerRes.ok) return samplerRes;
-  const linearSampler: SamplerId = samplerRes.value;
+interface ShaftOptions {
+  readonly supportsMsaaDepth?: boolean;
+  readonly enabled?: boolean;
+}
+export interface LightShaftOcclusionKernelFeatureOptions extends ShaftOptions {
+  readonly r16floatRenderable?: boolean;
+}
+export interface LightShaftBloomKernelFeatureOptions extends ShaftOptions {
+  readonly rg11b10ufloatRenderable?: boolean;
+  readonly eyeAdaptationSource?: EyeSource;
+}
 
-  const shaderCache = new Map<string, ShaderProgramId>();
-  const ensureShader = (
-    key: string,
+interface ShaftHandle<P, I> {
+  readonly feature: KernelRenderFeature<Frame>;
+  getTopologyKey(): number;
+  prepareView(camera: KernelStandardCameraInput, directOutput: boolean): number;
+  setParams(params: P | undefined): void;
+  inspect(): I;
+  dispose(): void;
+}
+export type LightShaftOcclusionKernelFeatureHandle = ShaftHandle<
+  LightShaftOcclusionRuntimeParams,
+  KernelLightShaftOcclusionInspection
+>;
+export interface LightShaftBloomKernelFeatureHandle
+  extends ShaftHandle<LightShaftBloomRuntimeParams, KernelLightShaftBloomInspection> {
+  setEyeAdaptationSource(source: EyeSource | undefined): void;
+}
+
+interface UniformOffsets {
+  baseOffset: number;
+  blurBaseOffset: number;
+}
+
+interface BlurShaderSpec {
+  readonly code: string;
+  readonly stage: string;
+}
+
+function isUnsupportedView(
+  params: ShaftParams,
+  camera: KernelStandardCameraInput | undefined,
+  direct: boolean,
+): boolean {
+  if (direct || params.directOutput || params.captureView || params.isOrtho) return true;
+  if (params.postProcessing === false || camera?.postProcessing === false) return true;
+  return camera?.projection === 'orthographic' || camera?.proj?.[15] === 1;
+}
+
+function isPositiveBloomLight(light: LightShaftBloomLight): boolean {
+  if (!(light.bloomScale > 0 && light.bloomMaxBrightness > 0)) return false;
+  const t = light.bloomTint;
+  return Math.max(Number(t[0]) || 0, Number(t[1]) || 0, Number(t[2]) || 0) > 0;
+}
+
+function resolveDepthTarget(
+  targets: KernelPipelineTargets,
+  supportsMsaaDepth: boolean | undefined,
+): { readonly depth: KernelGraphTextureHandle | undefined; readonly msaa: boolean } {
+  const ex = targets.extras;
+  const resolved =
+    targets.resolvedDepth ??
+    ex?.resolvedDepth ??
+    ex?.['opaque-depth'] ??
+    ex?.[PREPASS_CENTER_DEPTH_EXTRA_KEY];
+  const msaa = Boolean(ex?.msaaColor) && supportsMsaaDepth !== false && !ex?.['msaa-center-only'];
+  const depth = msaa ? targets.sceneDepth : (resolved ?? targets.sceneDepth);
+  return { depth, msaa };
+}
+
+interface LightShaftTopologyViewOwner {
+  consumeOrPrepareView(camera: KernelStandardCameraInput, directOutput: boolean): number;
+}
+
+const LIGHT_SHAFT_PASSES_BY_FEATURE = new WeakMap<
+  KernelRenderFeature<Frame>,
+  LightShaftTopologyViewOwner
+>();
+
+export function prepareLightShaftFeatureView(
+  feature: KernelRenderFeature<Frame>,
+  camera: KernelStandardCameraInput,
+  directOutput: boolean,
+): number | undefined {
+  return LIGHT_SHAFT_PASSES_BY_FEATURE.get(feature)?.consumeOrPrepareView(camera, directOutput);
+}
+
+abstract class ShaftPassBase<TParams extends ShaftParams> implements LightShaftTopologyViewOwner {
+  abstract readonly feature: KernelRenderFeature<Frame>;
+
+  protected readonly programs = new Map<string, ShaderProgramId>();
+  protected readonly dir = new Float32Array(3);
+  protected readonly selectOrigin = new Float32Array(6);
+  protected readonly packedUniforms = new Float32Array((1 + MAX_BLURS) * UNIFORM_ALIGN_FLOATS);
+  protected readonly uniforms = new Float32Array(
+    this.packedUniforms.buffer,
+    0,
+    LIGHT_SHAFT_PARAMS_FLOATS,
+  );
+  protected readonly packedViews = Array.from(
+    { length: 1 + MAX_BLURS },
+    (_, extraSlices) =>
+      new Uint8Array(
+        this.packedUniforms.buffer,
+        0,
+        extraSlices * UNIFORM_ALIGN_BYTES + LIGHT_SHAFT_PARAMS_BYTES,
+      ),
+  );
+  protected readonly extent: Extent = { width: 0, height: 0 };
+  protected params: TParams | undefined;
+  protected reason: SkipReason = 'disabled';
+  protected format: GPUTextureFormat = 'rgba16float';
+  protected count = 0;
+  protected blurs = 0;
+  protected divisor = 2;
+  protected fixed12 = true;
+  protected disposed = false;
+
+  private lastCamera: KernelStandardCameraInput | undefined;
+  private lastDirectOutput = false;
+  private lastTopologyKey = 0;
+  private topologyCacheFresh = false;
+
+  constructor(
+    protected readonly assets: KernelOwnedAssetApi,
+    protected readonly baseOptions: ShaftOptions,
+  ) {}
+
+  getTopologyKey(): number {
+    return this.lastTopologyKey;
+  }
+
+  prepareView(camera: KernelStandardCameraInput, directOutput: boolean): number {
+    this.lastTopologyKey = this.select(camera, directOutput);
+    this.lastCamera = camera;
+    this.lastDirectOutput = directOutput;
+    this.topologyCacheFresh = false;
+    return this.lastTopologyKey;
+  }
+
+  consumeOrPrepareView(camera: KernelStandardCameraInput, directOutput: boolean): number {
+    if (
+      this.topologyCacheFresh &&
+      camera === this.lastCamera &&
+      directOutput === this.lastDirectOutput
+    ) {
+      this.topologyCacheFresh = false;
+      return this.lastTopologyKey;
+    }
+    return this.prepareView(camera, directOutput);
+  }
+
+  setParams(params: TParams | undefined): void {
+    this.params = params;
+    this.onParamsUpdated(params);
+    const directOutput = params?.directOutput === true;
+    this.lastTopologyKey = this.select(params?.camera, directOutput);
+    this.lastCamera = params?.camera;
+    this.lastDirectOutput = directOutput;
+    this.topologyCacheFresh = params?.camera !== undefined;
+  }
+
+  protected onParamsUpdated(_params: TParams | undefined): void {}
+  protected abstract resolveFormat(): GPUTextureFormat;
+  protected abstract selectVisibleLights(
+    params: TParams,
+    camera: KernelStandardCameraInput | undefined,
+    direct: boolean,
+  ): SkipReason;
+
+  protected project(
+    light: ShaftLight,
+    camera: KernelStandardCameraInput,
+    out: Float32Array,
+  ): boolean {
+    resolveLightShaftEffectiveDirection(light.direction, light.overrideDirection, this.dir);
+    return projectLightShaftOrigin(
+      camera.unjitteredViewProj ?? camera.viewProj,
+      this.dir,
+      this.extent.width || 1,
+      this.extent.height || 1,
+      out,
+    );
+  }
+
+  private filter(
+    params: TParams | undefined,
+    camera: KernelStandardCameraInput | undefined,
+    direct: boolean,
+  ): SkipReason {
+    if (this.disposed || this.baseOptions.enabled === false || params?.enabled === false) {
+      return 'profile-disabled';
+    }
+    if (!params) return 'disabled';
+    return this.selectVisibleLights(params, camera, direct);
+  }
+
+  protected select(camera: KernelStandardCameraInput | undefined, direct: boolean): number {
+    const p = this.params;
+    const defaults = DEFAULT_LIGHT_SHAFTS_PROFILE;
+    this.count = 0;
+    this.reason = this.filter(p, camera, direct);
+    this.divisor = clampDownsampleFactor(p?.downSampleFactor ?? defaults.downSampleFactor);
+    this.blurs = Math.min(MAX_BLURS, Math.max(0, Math.round(p?.blurPasses ?? defaults.blurPasses)));
+    this.fixed12 = Math.round(p?.numSamples ?? defaults.numSamples) === 12;
+    this.format = this.resolveFormat();
+    if (this.count === 0) return 0;
+    // Only graph shape dimensions participate in the graph cache key.
+    return (
+      this.count |
+      (this.divisor << 3) |
+      (this.blurs << 7) |
+      (Number(this.format === 'rgba16float') << 10) |
+      (Number(this.fixed12) << 11)
+    );
+  }
+
+  protected program(
     code: string,
-    fragmentEntryPoint: string,
-    colorFormat: GPUTextureFormat,
-    label: string,
-  ): Result<ShaderProgramId, KernelError> => {
-    const cached = shaderCache.get(key);
-    if (cached !== undefined) return ok(cached);
-    const res = assets.registerShaderProgram({
+    format: GPUTextureFormat,
+    stage: string,
+    apply = false,
+  ): Result<ShaderProgramId, KernelError> {
+    const key = `${stage}.${format}`;
+    const existing = this.programs.get(key);
+    if (existing !== undefined) return ok(existing);
+    const res = this.assets.registerShaderProgram({
       code,
       vertexEntryPoint: 'vs_main',
-      fragmentEntryPoint,
+      fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
-      colorFormats: [colorFormat],
-      label,
+      colorTargets: [apply ? { format, blendState: APPLY_BLEND, writeMask: 0x7 } : { format }],
+      label: `${this.feature.name}.${key}`,
     });
-    if (!res.ok) return res;
-    shaderCache.set(key, res.value);
+    if (res.ok) this.programs.set(key, res.value);
     return res;
-  };
+  }
 
-  let disposed = false;
-  const cleanup = () => {
-    if (disposed) return;
-    disposed = true;
-    for (const id of shaderCache.values()) assets.destroyShaderProgram(id);
-    shaderCache.clear();
-    assets.destroySampler(linearSampler);
-  };
+  protected writePackedLightUniforms(
+    light: Light,
+    frame: Frame,
+    res: KernelGraphFrameResources,
+    offsets: UniformOffsets,
+    manualExposure: number,
+    autoExposure: boolean,
+    oneOverPreExposure: number,
+  ): void {
+    const p = this.params;
+    if (!p) return;
+    const camera = frame.camera;
+    this.project(light, camera, this.uniforms);
+    const samples = p.numSamples ?? DEFAULT_LIGHT_SHAFTS_PROFILE.numSamples;
+    packLightShaftParams(
+      light,
+      this.uniforms,
+      this.extent,
+      camera.near ?? 0.1,
+      camera.far ?? 0,
+      0,
+      samples,
+      manualExposure,
+      autoExposure,
+      this.uniforms,
+      oneOverPreExposure,
+    );
+    if (this.blurs > 0) {
+      const firstDist = p.firstPassDistance ?? DEFAULT_LIGHT_SHAFTS_PROFILE.firstPassDistance;
+      for (let b = 0; b < this.blurs; b++) {
+        const dstBase = (b + 1) * UNIFORM_ALIGN_FLOATS;
+        this.packedUniforms.set(this.uniforms, dstBase);
+        this.packedUniforms[dstBase + 20] = resolveLightShaftBlurFraction(firstDist, samples, b);
+      }
+      offsets.baseOffset = res.writeUniform(this.packedViews[this.blurs] as Uint8Array).offset;
+      offsets.blurBaseOffset = offsets.baseOffset + UNIFORM_ALIGN_BYTES;
+    } else {
+      offsets.baseOffset = res.writeUniform(this.packedViews[0] as Uint8Array).offset;
+    }
+  }
 
-  const state = {
-    active: options.enabled ?? true,
-    towardSun: [-0.35, 0.3, -0.89] as [number, number, number],
-    lightIntensity: 1.0,
-    intensity: 2.0,
-    threshold: 0.1,
-    maxBrightness: 1.0,
-    falloffRadius: 0.6,
-    occlusionDepthRange: 1000.0,
-    samples: 16,
-    tint: [1, 1, 1] as [number, number, number],
-    near: undefined as number | undefined,
-    far: undefined as number | undefined,
-    temporalFrameIndex: undefined as number | undefined,
-  };
+  protected addRadialBlurPass(
+    builder: KernelRenderGraphBuilderLike<Frame>,
+    passName: string,
+    spec: BlurShaderSpec,
+    input: KernelGraphTextureHandle,
+    output: KernelGraphTextureHandle,
+    offsets: UniformOffsets,
+    blurIndex: number,
+  ): Result<void, KernelError> {
+    const shader = this.program(spec.code, this.format, spec.stage);
+    if (!shader.ok) return shader;
+    let bg: BindingSetId;
+    return builder.addRasterPass(passName, {
+      reads: [input],
+      colorAttachments: [{ target: output, loadOp: 'clear', storeOp: 'store' }],
+      prepare: (frame, res) => {
+        const bind = res.beginBindingSet();
+        bind.bindUniformSlice(
+          0,
+          offsets.blurBaseOffset + blurIndex * UNIFORM_ALIGN_BYTES,
+          LIGHT_SHAFT_PARAMS_BYTES,
+        );
+        res.bindTexture(bind, 1, input);
+        bind.bindSampler(2, frame.postSampler);
+        bg = bind.finish() as BindingSetId;
+      },
+      encode: (pass) => pass.drawFullscreen(shader.value, bg),
+    });
+  }
 
-  const uboF32 = new Float32Array(LIGHT_SHAFTS_PARAMS_BYTES / 4);
-  const uboBytes = new Uint8Array(uboF32.buffer);
-  const camWorldScratch = new Float32Array(16);
-  const outgoingDirScratch = new Float32Array(3);
-  let frameCounter = 0;
+  protected resolveScaledSize(targets: KernelPipelineTargets): ScaledSize {
+    const extent =
+      targets.sceneExtent ??
+      (targets.sceneScale === undefined || targets.sceneScale >= 0.999
+        ? targets.surfaceExtent
+        : undefined);
+    if (extent) {
+      const scaled = lightShaftScaledExtent(extent, this.divisor);
+      Object.assign(this.extent, scaled);
+      return scaled;
+    }
+    return { scale: (targets.sceneScale ?? 1) / this.divisor };
+  }
 
-  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
-    name: featureName,
-    stage: options.stage ?? 'after-transparent',
-    // Samples `sceneColor` and writes `${featureName}.output`.
-    samplesSceneColorOnly: true,
-    after: [
-      'kernel.oit',
-      'kernel.vfx',
-      'kernel.volumetric-fog',
-      'kernel.water-advanced',
-      'kernel.depth-of-field',
-    ],
-    before: ['kernel.debug-draw'],
-    enabled: options.enabled ?? true,
-    install(builder, targets) {
-      const { sourceDepth, isMsaaDepth } = resolveLightShaftsDepthSelection(
-        targets,
-        allowMsaaDepth,
-      );
-      if (sourceDepth === undefined) return ok(undefined);
-      const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
-      const srcColor = targets.currentColor ?? targets.sceneColor;
-      const effectiveHdrFormat = resolveLightShaftsHdrFormat(targets, options.hdrFormat, srcColor);
-      const { halfSizeDesc, fullSizeDesc } = resolveLightShaftsSizeDescs(targets, options);
+  protected updateFrameExtent(size: ScaledSize, frame: Frame): void {
+    if ('width' in size) {
+      this.extent.width = size.width;
+      this.extent.height = size.height;
+      return;
+    }
+    this.extent.width = Math.max(1, Math.round(frame.width * size.scale));
+    this.extent.height = Math.max(1, Math.round(frame.height * size.scale));
+  }
 
-      const maskShaderRes = ensureShader(
-        `mask:1x:${effectiveHdrFormat}`,
-        LIGHT_SHAFTS_MASK_WGSL,
-        'fs_main',
-        effectiveHdrFormat,
-        `${maskPassName}.1x`,
-      );
-      if (!maskShaderRes.ok) return maskShaderRes;
-      const fineShaderRes = ensureShader(
-        `fine:${effectiveHdrFormat}`,
-        LIGHT_SHAFTS_BLUR_WGSL,
-        'fs_fine',
-        effectiveHdrFormat,
-        finePassName,
-      );
-      if (!fineShaderRes.ok) return fineShaderRes;
-      const coarseShaderRes = ensureShader(
-        `coarse:${effectiveHdrFormat}`,
-        LIGHT_SHAFTS_BLUR_WGSL,
-        'fs_coarse',
-        effectiveHdrFormat,
-        blurPassName,
-      );
-      if (!coarseShaderRes.ok) return coarseShaderRes;
-      const compShaderRes = ensureShader(
-        `composite:${effectiveHdrFormat}`,
-        LIGHT_SHAFTS_COMPOSITE_WGSL,
-        'fs_main',
-        effectiveHdrFormat,
-        featureName,
-      );
-      if (!compShaderRes.ok) return compShaderRes;
+  protected inspectBase(passNames: readonly string[]) {
+    const bpp = formatBytesPerPixel(this.format);
+    return {
+      status: this.reason === null ? ('active' as const) : ('skipped' as const),
+      skipReason: this.reason,
+      extent: { ...this.extent },
+      format: this.format,
+      passNames,
+      estimatedTransientBytes: this.count ? this.extent.width * this.extent.height * bpp * 2 : 0,
+    };
+  }
 
-      const maskShader = maskShaderRes.value;
-      const fineShader = fineShaderRes.value;
-      const coarseShader = coarseShaderRes.value;
-      const compShader = compShaderRes.value;
+  protected disposeBase(): void {
+    for (const id of this.programs.values()) this.assets.destroyShaderProgram(id);
+    this.programs.clear();
+    this.params = undefined;
+    this.lastCamera = undefined;
+    this.lastTopologyKey = 0;
+    this.topologyCacheFresh = false;
+    this.select(undefined, false);
+  }
+}
 
-      // Lazily compile MSAA mask shader ONLY when actual `sourceDepth` has sampleCount > 1 (already gated on `allowMsaaDepth`).
-      let maskMsaaShader: ShaderProgramId | undefined;
-      let maskMsaaAttempted = false;
-      const resolveMaskShader = (_frame: KernelStandardPipelineFrame): ShaderProgramId => {
-        if (!isMsaaDepth) return maskShader;
-        if (!maskMsaaAttempted) {
-          maskMsaaAttempted = true;
-          const res = ensureShader(
-            `mask:msaa:${effectiveHdrFormat}`,
-            LIGHT_SHAFTS_MASK_MSAA_WGSL,
-            'fs_main',
-            effectiveHdrFormat,
-            `${maskPassName}.msaa`,
-          );
-          if (res.ok) maskMsaaShader = res.value;
-        }
-        return maskMsaaShader ?? maskShader;
+class OcclusionShaftPasses extends ShaftPassBase<LightShaftOcclusionRuntimeParams> {
+  readonly feature: KernelRenderFeature<Frame>;
+  private visibleLight: LightShaftOcclusionRuntimeParams | undefined;
+
+  constructor(
+    assets: KernelOwnedAssetApi,
+    private readonly options: LightShaftOcclusionKernelFeatureOptions,
+  ) {
+    super(assets, options);
+    this.feature = {
+      name: LIGHT_SHAFT_OCCLUSION_FEATURE_NAME,
+      stage: 'after-opaque',
+      samplesSceneColorOnly: true,
+      before: [
+        'kernel.atmosphere-sky',
+        'kernel.atmosphere-sky.aerial',
+        'kernel.opaque-fog',
+        'kernel.volumetric-cloud',
+        'kernel.water-advanced',
+      ],
+      enabled: options.enabled ?? true,
+      install: (builder, targets) => this.install(builder, targets),
+    };
+    LIGHT_SHAFT_PASSES_BY_FEATURE.set(this.feature, this);
+  }
+
+  protected override resolveFormat(): GPUTextureFormat {
+    return resolveLightShaftOcclusionFormat(this.options.r16floatRenderable ?? false);
+  }
+
+  protected override selectVisibleLights(
+    params: LightShaftOcclusionRuntimeParams,
+    camera: KernelStandardCameraInput | undefined,
+    direct: boolean,
+  ): SkipReason {
+    this.visibleLight = undefined;
+    if (!params.active || params.occlusionMaskDarkness === 1) return 'disabled';
+    const c = params.consumers;
+    if (!c.atmosphere && !c.analyticFog && !c.volumetricFog) return 'no-scattering-consumer';
+    if (isUnsupportedView(params, camera, direct)) return 'unsupported-view';
+    if (camera && !this.project(params, camera, this.selectOrigin)) return 'behind-camera';
+    this.visibleLight = params;
+    this.count = 1;
+    return null;
+  }
+
+  private blurSpec(fusedFinish: boolean): BlurShaderSpec {
+    if (fusedFinish) {
+      return {
+        code: this.fixed12
+          ? LIGHT_SHAFTS_BLUR_OCCLUSION_FINISH_FIXED_12_WGSL
+          : LIGHT_SHAFTS_BLUR_OCCLUSION_FINISH_WGSL,
+        stage: this.fixed12 ? 'blur-finish-12' : 'blur-finish',
       };
+    }
+    return {
+      code: this.fixed12
+        ? LIGHT_SHAFTS_BLUR_OCCLUSION_FIXED_12_WGSL
+        : LIGHT_SHAFTS_BLUR_OCCLUSION_WGSL,
+      stage: this.fixed12 ? 'blur-12' : 'blur',
+    };
+  }
 
-      const maskTexRes = builder.createTexture(`${maskPassName}.tex`, {
-        format: effectiveHdrFormat,
-        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-        ...halfSizeDesc,
-      });
-      if (!maskTexRes.ok) return maskTexRes;
-      const fineTexRes = builder.createTexture(`${finePassName}.tex`, {
-        format: effectiveHdrFormat,
-        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-        ...halfSizeDesc,
-      });
-      if (!fineTexRes.ok) return fineTexRes;
-      const blurTexRes = builder.createTexture(`${blurPassName}.tex`, {
-        format: effectiveHdrFormat,
-        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-        ...halfSizeDesc,
-      });
-      if (!blurTexRes.ok) return blurTexRes;
-      const outRes = builder.createTexture(`${featureName}.output`, {
-        format: effectiveHdrFormat,
-        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-        ...fullSizeDesc,
-      });
-      if (!outRes.ok) return outRes;
-
-      const maskTex = maskTexRes.value;
-      const fineTex = fineTexRes.value;
-      const blurTex = blurTexRes.value;
-      const outTex = outRes.value;
-
-      let uboSliceOffset = 0;
-      let uboSliceLength = LIGHT_SHAFTS_PARAMS_BYTES;
-      let maskBg = 0;
-      let fineBg = 0;
-      let blurBg = 0;
-      let compBg = 0;
-
-      const passMask = builder.addRasterPass(maskPassName, {
-        reads: [srcColor, depthView],
-        colorAttachments: [
-          { target: maskTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
-        prepare: (frame, res) => {
-          if (frame.camera.view !== undefined) {
-            kernelMat4Invert(frame.camera.view, camWorldScratch);
-          } else {
-            camWorldScratch.fill(0);
-            camWorldScratch[0] = camWorldScratch[5] = camWorldScratch[10] = camWorldScratch[15] = 1;
-          }
-          outgoingDirScratch[0] = -state.towardSun[0];
-          outgoingDirScratch[1] = -state.towardSun[1];
-          outgoingDirScratch[2] = -state.towardSun[2];
-          const temporalIdx = state.temporalFrameIndex ?? frameCounter;
-          frameCounter = (frameCounter + 1) & 0x3f;
-          packLightShaftsParams(
-            state,
-            {
-              viewProjection: frame.camera.viewProj,
-              cameraWorld: camWorldScratch,
-              lightDirection: outgoingDirScratch,
-              lightIntensity: state.active ? state.lightIntensity : 0,
-              near: state.near ?? frame.camera.near ?? 0.1,
-              far: state.far ?? frame.camera.far ?? 1000,
-              width: targets.sceneExtent?.width ?? frame.width,
-              height: targets.sceneExtent?.height ?? frame.height,
-              temporalFrameIndex: temporalIdx,
-            },
-            uboF32,
-          );
-          const slice = res.writeUniform(uboBytes);
-          uboSliceOffset = slice.offset;
-          uboSliceLength = slice.length;
-
-          const b = res.beginBindingSet();
-          res.bindTexture(b, 0, srcColor);
-          b.bindSampler(1, linearSampler);
-          b.bindUniformSlice(2, uboSliceOffset, uboSliceLength);
-          res.bindTexture(b, 3, depthView);
-          maskBg = b.finish();
-        },
-        encode: (pass, frame) => {
-          pass.drawFullscreen(resolveMaskShader(frame), maskBg as BindingSetId);
-        },
-      });
-      if (!passMask.ok) return passMask;
-
-      const passFine = builder.addRasterPass(finePassName, {
-        reads: [maskTex],
-        colorAttachments: [
-          { target: fineTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
-        prepare: (_frame, res) => {
-          const b = res.beginBindingSet();
-          res.bindTexture(b, 0, maskTex);
-          b.bindSampler(1, linearSampler);
-          b.bindUniformSlice(2, uboSliceOffset, uboSliceLength);
-          fineBg = b.finish();
-        },
-        encode: (pass) => {
-          pass.drawFullscreen(fineShader, fineBg as BindingSetId);
-        },
-      });
-      if (!passFine.ok) return passFine;
-
-      const passBlur = builder.addRasterPass(blurPassName, {
-        reads: [fineTex],
-        colorAttachments: [
-          { target: blurTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
-        prepare: (_frame, res) => {
-          const b = res.beginBindingSet();
-          res.bindTexture(b, 0, fineTex);
-          b.bindSampler(1, linearSampler);
-          b.bindUniformSlice(2, uboSliceOffset, uboSliceLength);
-          blurBg = b.finish();
-        },
-        encode: (pass) => {
-          pass.drawFullscreen(coarseShader, blurBg as BindingSetId);
-        },
-      });
-      if (!passBlur.ok) return passBlur;
-
-      const passComp = builder.addRasterPass(featureName, {
-        reads: [srcColor, blurTex],
-        colorAttachments: [
-          { target: outTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
-        prepare: (_frame, res) => {
-          const b = res.beginBindingSet();
-          res.bindTexture(b, 0, srcColor);
-          b.bindSampler(1, linearSampler);
-          b.bindUniformSlice(2, uboSliceOffset, uboSliceLength);
-          res.bindTexture(b, 3, blurTex);
-          compBg = b.finish();
-        },
-        encode: (pass) => {
-          pass.drawFullscreen(compShader, compBg as BindingSetId);
-        },
-      });
-      if (!passComp.ok) return passComp;
-
-      targets.setCurrentColor?.(outTex);
+  private install(
+    builder: KernelRenderGraphBuilderLike<Frame>,
+    targets: KernelPipelineTargets,
+  ): Result<void, KernelError> {
+    if (this.reason !== null || this.disposed) return ok(undefined);
+    const { depth, msaa } = resolveDepthTarget(targets, this.options.supportsMsaaDepth);
+    if (!depth) {
+      this.reason = 'unsupported-view';
+      this.count = 0;
+      this.visibleLight = undefined;
       return ok(undefined);
-    },
-  };
+    }
+    const depthView = builder.view(depth, { aspect: 'depth-only' });
+    const size = this.resolveScaledSize(targets);
+    const desc = { ...size, format: this.format, colorDomain: COLOR_DOMAIN_LINEAR_HDR };
+    const scratchRes = builder.createTexture('ls-occ-a', desc);
+    if (!scratchRes.ok) return scratchRes;
+    const finalRes = builder.createTexture('ls-occ-final', desc);
+    if (!finalRes.ok) return finalRes;
+    const scratch = scratchRes.value;
+    const finalTarget = finalRes.value;
+    const downRes = this.program(
+      msaa ? LIGHT_SHAFTS_OCCLUSION_DOWNSAMPLE_MSAA_WGSL : LIGHT_SHAFTS_OCCLUSION_DOWNSAMPLE_WGSL,
+      this.format,
+      msaa ? 'downsample-msaa' : 'downsample',
+    );
+    if (!downRes.ok) return downRes;
+    const downShader = downRes.value;
+    const prefix = LIGHT_SHAFT_OCCLUSION_EXTRA_KEY;
+    const dsTarget = this.blurs > 0 && (this.blurs & 1) === 0 ? finalTarget : scratch;
+    const offsets: UniformOffsets = { baseOffset: 0, blurBaseOffset: 0 };
 
+    let downBg: BindingSetId;
+    const dsPass = builder.addRasterPass(`${prefix}-downsample`, {
+      reads: [depthView],
+      colorAttachments: [{ target: dsTarget, loadOp: 'clear', storeOp: 'store' }],
+      prepare: (frame, res) => {
+        this.updateFrameExtent(size, frame);
+        if (this.visibleLight) {
+          this.writePackedLightUniforms(this.visibleLight, frame, res, offsets, 1, false, 1);
+        }
+        const bind = res.beginBindingSet();
+        bind.bindUniformSlice(0, offsets.baseOffset, LIGHT_SHAFT_PARAMS_BYTES);
+        res.bindTexture(bind, 1, depthView);
+        downBg = bind.finish() as BindingSetId;
+      },
+      encode: (pass) => pass.drawFullscreen(downShader, downBg),
+    });
+    if (!dsPass.ok) return dsPass;
+
+    let source = dsTarget;
+    for (let i = 0; i < this.blurs; i++) {
+      const remaining = this.blurs - 1 - i;
+      const output = (remaining & 1) === 0 ? finalTarget : scratch;
+      const blurPass = this.addRadialBlurPass(
+        builder,
+        `${prefix}-blur-${i}`,
+        this.blurSpec(remaining === 0),
+        source,
+        output,
+        offsets,
+        i,
+      );
+      if (!blurPass.ok) return blurPass;
+      source = output;
+    }
+
+    if (this.blurs === 0) {
+      const finishRes = this.program(LIGHT_SHAFTS_OCCLUSION_FINISH_WGSL, this.format, 'finish');
+      if (!finishRes.ok) return finishRes;
+      const finishShader = finishRes.value;
+      const finishInput = source;
+      let finishBg: BindingSetId;
+      const finishPass = builder.addRasterPass(`${prefix}-finish`, {
+        reads: [finishInput],
+        colorAttachments: [{ target: finalTarget, loadOp: 'clear', storeOp: 'store' }],
+        prepare: (frame, res) => {
+          const bind = res.beginBindingSet();
+          bind.bindUniformSlice(0, offsets.baseOffset, LIGHT_SHAFT_PARAMS_BYTES);
+          res.bindTexture(bind, 1, finishInput);
+          bind.bindSampler(2, frame.postSampler);
+          finishBg = bind.finish() as BindingSetId;
+        },
+        encode: (pass) => pass.drawFullscreen(finishShader, finishBg),
+      });
+      if (!finishPass.ok) return finishPass;
+    }
+
+    targets.setExtra?.(LIGHT_SHAFT_OCCLUSION_EXTRA_KEY, finalTarget);
+    return ok(undefined);
+  }
+
+  inspect(): KernelLightShaftOcclusionInspection {
+    const passNames: string[] = [];
+    if (this.count > 0) {
+      const prefix = LIGHT_SHAFT_OCCLUSION_EXTRA_KEY;
+      passNames.push(`${prefix}-downsample`);
+      for (let i = 0; i < this.blurs; i++) passNames.push(`${prefix}-blur-${i}`);
+      if (this.blurs === 0) passNames.push(`${prefix}-finish`);
+    }
+    return {
+      ...this.inspectBase(passNames),
+      lightEntityId: this.params?.lightEntityId ?? null,
+      consumers: { ...(this.params?.consumers ?? NO_CONSUMERS) },
+    };
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.visibleLight = undefined;
+    this.disposeBase();
+  }
+}
+
+class BloomShaftPasses extends ShaftPassBase<LightShaftBloomRuntimeParams> {
+  readonly feature: KernelRenderFeature<Frame>;
+  private readonly visibleLights: LightShaftBloomLight[] = [];
+  private neutralExposureBuffer = 0 as BufferId;
+  private eyeAdaptationBuffer: BufferId | undefined;
+  eyeSource: EyeSource | undefined;
+
+  constructor(
+    assets: KernelOwnedAssetApi,
+    private readonly options: LightShaftBloomKernelFeatureOptions,
+  ) {
+    super(assets, options);
+    this.eyeSource = options.eyeAdaptationSource;
+    this.feature = {
+      name: LIGHT_SHAFT_BLOOM_FEATURE_NAME,
+      stage: 'after-transparent',
+      samplesSceneColorOnly: true,
+      after: ['kernel.oit', 'kernel.vfx', 'kernel.water-advanced', 'kernel.volumetric-fog'],
+      before: ['kernel.depth-of-field', 'kernel.debug-draw'],
+      enabled: options.enabled ?? true,
+      install: (builder, targets) => this.install(builder, targets),
+    };
+    LIGHT_SHAFT_PASSES_BY_FEATURE.set(this.feature, this);
+  }
+
+  protected override onParamsUpdated(params: LightShaftBloomRuntimeParams | undefined): void {
+    if (!params?.autoExposureActive) {
+      this.eyeAdaptationBuffer = undefined;
+    }
+  }
+
+  protected override resolveFormat(): GPUTextureFormat {
+    return resolveLightShaftBloomFormat(this.options.rg11b10ufloatRenderable ?? false);
+  }
+
+  private containsLight(id: number): boolean {
+    for (let i = 0; i < this.count; i++) {
+      if (this.visibleLights[i]?.lightEntityId === id) return true;
+    }
+    return false;
+  }
+
+  protected override selectVisibleLights(
+    params: LightShaftBloomRuntimeParams,
+    camera: KernelStandardCameraInput | undefined,
+    direct: boolean,
+  ): SkipReason {
+    if (isUnsupportedView(params, camera, direct)) {
+      this.visibleLights.length = 0;
+      return 'unsupported-view';
+    }
+    let behind = false;
+    for (let i = 0; i < params.lights.length && this.count < MAX_LIGHT_SHAFT_BLOOM_LIGHTS; i++) {
+      const light = params.lights[i];
+      if (!light || !isPositiveBloomLight(light)) continue;
+      if (camera && !this.project(light, camera, this.selectOrigin)) {
+        behind = true;
+        continue;
+      }
+      if (!this.containsLight(light.lightEntityId)) {
+        this.visibleLights[this.count++] = light;
+      }
+    }
+    this.visibleLights.length = this.count;
+    return this.count ? null : behind ? 'behind-camera' : 'disabled';
+  }
+
+  private blurSpec(): BlurShaderSpec {
+    return {
+      code: this.fixed12 ? LIGHT_SHAFTS_BLUR_BLOOM_FIXED_12_WGSL : LIGHT_SHAFTS_BLUR_BLOOM_WGSL,
+      stage: this.fixed12 ? 'blur-12' : 'blur',
+    };
+  }
+
+  private ensureNeutralBuffer(): Result<void, KernelError> {
+    if (this.neutralExposureBuffer) return ok(undefined);
+    const buffer = this.assets.createBuffer(
+      {
+        size: 16,
+        usage: GPU_BUFFER_UNIFORM | GPU_BUFFER_COPY_DST,
+        label: 'light-shaft-bloom.neutral',
+      },
+      new Uint8Array(new Float32Array([1, 0, 0, 0]).buffer),
+    );
+    if (!buffer.ok) return buffer;
+    this.neutralExposureBuffer = buffer.value;
+    return ok(undefined);
+  }
+
+  private resolveEyeBufferId(): BufferId {
+    const resolved = this.params?.autoExposureActive ? this.eyeSource?.() : undefined;
+    return resolved || this.neutralExposureBuffer;
+  }
+
+  private lightPrefix(index: number): string {
+    return index === 0 ? 'light-shaft-bloom' : `light-shaft-bloom-${index}`;
+  }
+
+  private installLightChain(
+    builder: KernelRenderGraphBuilderLike<Frame>,
+    index: number,
+    size: ScaledSize,
+    sceneColor: KernelGraphTextureHandle,
+    depthView: KernelGraphTextureRef,
+    ping: KernelGraphTextureHandle,
+    pong: KernelGraphTextureHandle,
+    downShader: ShaderProgramId,
+    applyShader: ShaderProgramId,
+    blurSpec: BlurShaderSpec,
+    eyeBufferReads: { readonly bufferReads?: readonly KernelGraphBufferHandle[] },
+  ): Result<void, KernelError> {
+    const prefix = this.lightPrefix(index);
+    const offsets: UniformOffsets = { baseOffset: 0, blurBaseOffset: 0 };
+
+    let downBg: BindingSetId;
+    const dsPass = builder.addRasterPass(`${prefix}-downsample`, {
+      reads: [sceneColor, depthView],
+      ...eyeBufferReads,
+      colorAttachments: [{ target: ping, loadOp: 'clear', storeOp: 'store' }],
+      prepare: (frame, res) => {
+        this.updateFrameExtent(size, frame);
+        const light = this.visibleLights[index];
+        const p = this.params;
+        if (light && p) {
+          if (index === 0) {
+            this.eyeAdaptationBuffer = p.autoExposureActive ? this.eyeSource?.() : undefined;
+          }
+          this.writePackedLightUniforms(
+            light,
+            frame,
+            res,
+            offsets,
+            p.manualExposure,
+            !!this.eyeAdaptationBuffer,
+            resolveFrameOneOverPreExposure(frame),
+          );
+        }
+        const bind = res.beginBindingSet();
+        bind.bindUniformSlice(0, offsets.baseOffset, LIGHT_SHAFT_PARAMS_BYTES);
+        res.bindTexture(bind, 1, sceneColor);
+        bind.bindSampler(2, frame.postSampler);
+        res.bindTexture(bind, 3, depthView);
+        bind.bindBuffer(4, this.eyeAdaptationBuffer || this.neutralExposureBuffer);
+        downBg = bind.finish() as BindingSetId;
+      },
+      encode: (pass) => pass.drawFullscreen(downShader, downBg),
+    });
+    if (!dsPass.ok) return dsPass;
+
+    let source = ping;
+    for (let i = 0; i < this.blurs; i++) {
+      const output = i % 2 === 0 ? pong : ping;
+      const blurPass = this.addRadialBlurPass(
+        builder,
+        `${prefix}-blur-${i}`,
+        blurSpec,
+        source,
+        output,
+        offsets,
+        i,
+      );
+      if (!blurPass.ok) return blurPass;
+      source = output;
+    }
+
+    const applyInput = source;
+    let applyBg: BindingSetId;
+    return builder.addRasterPass(`${prefix}-apply`, {
+      reads: [applyInput],
+      ...eyeBufferReads,
+      colorAttachments: [{ target: sceneColor, loadOp: 'load', storeOp: 'store' }],
+      prepare: (frame, res) => {
+        const bind = res.beginBindingSet();
+        bind.bindUniformSlice(0, offsets.baseOffset, LIGHT_SHAFT_PARAMS_BYTES);
+        res.bindTexture(bind, 1, applyInput);
+        bind.bindSampler(2, frame.postSampler);
+        bind.bindBuffer(3, this.eyeAdaptationBuffer || this.neutralExposureBuffer);
+        applyBg = bind.finish() as BindingSetId;
+      },
+      encode: (pass) => pass.drawFullscreen(applyShader, applyBg),
+    });
+  }
+
+  private install(
+    builder: KernelRenderGraphBuilderLike<Frame>,
+    targets: KernelPipelineTargets,
+  ): Result<void, KernelError> {
+    if (this.reason !== null || this.disposed) return ok(undefined);
+    const { depth, msaa } = resolveDepthTarget(targets, this.options.supportsMsaaDepth);
+    if (!depth) {
+      this.reason = 'unsupported-view';
+      this.count = 0;
+      this.visibleLights.length = 0;
+      return ok(undefined);
+    }
+    const depthView = builder.view(depth, { aspect: 'depth-only' });
+    const sceneColor = targets.currentColor ?? targets.sceneColor;
+    const size = this.resolveScaledSize(targets);
+    const desc = { ...size, format: this.format, colorDomain: COLOR_DOMAIN_LINEAR_HDR };
+    const pingRes = builder.createTexture('ls-bloom-a', desc);
+    if (!pingRes.ok) return pingRes;
+    const pongRes = builder.createTexture('ls-bloom-b', desc);
+    if (!pongRes.ok) return pongRes;
+    const neutral = this.ensureNeutralBuffer();
+    if (!neutral.ok) return neutral;
+    const eyeBufferRes =
+      typeof builder.importBuffer === 'function'
+        ? builder.importBuffer('ls-bloom-eye', () => this.resolveEyeBufferId())
+        : ok(undefined);
+    if (!eyeBufferRes.ok) return eyeBufferRes;
+    const downRes = this.program(
+      msaa ? LIGHT_SHAFTS_BLOOM_DOWNSAMPLE_MSAA_WGSL : LIGHT_SHAFTS_BLOOM_DOWNSAMPLE_WGSL,
+      this.format,
+      msaa ? 'downsample-msaa' : 'downsample',
+    );
+    if (!downRes.ok) return downRes;
+    const applyRes = this.program(LIGHT_SHAFTS_BLOOM_APPLY_WGSL, sceneColor.format, 'apply', true);
+    if (!applyRes.ok) return applyRes;
+
+    const blurSpec = this.blurSpec();
+    const eyeBufferReads =
+      eyeBufferRes.value !== undefined ? { bufferReads: [eyeBufferRes.value] as const } : {};
+
+    for (let index = 0; index < this.count; index++) {
+      const chainRes = this.installLightChain(
+        builder,
+        index,
+        size,
+        sceneColor,
+        depthView,
+        pingRes.value,
+        pongRes.value,
+        downRes.value,
+        applyRes.value,
+        blurSpec,
+        eyeBufferReads,
+      );
+      if (!chainRes.ok) return chainRes;
+    }
+
+    return ok(undefined);
+  }
+
+  inspect(): KernelLightShaftBloomInspection {
+    const passNames: string[] = [];
+    for (let i = 0; i < this.count; i++) {
+      const prefix = this.lightPrefix(i);
+      passNames.push(`${prefix}-downsample`);
+      for (let j = 0; j < this.blurs; j++) passNames.push(`${prefix}-blur-${j}`);
+      passNames.push(`${prefix}-apply`);
+    }
+    return {
+      ...this.inspectBase(passNames),
+      activeLightCount: this.count,
+      exposureSource: this.eyeAdaptationBuffer ? 'auto' : 'manual',
+    };
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.visibleLights.length = 0;
+    if (this.neutralExposureBuffer) this.assets.destroyBuffer(this.neutralExposureBuffer);
+    this.eyeAdaptationBuffer = undefined;
+    this.disposeBase();
+  }
+}
+
+export function createLightShaftOcclusionKernelFeature(
+  assets: KernelOwnedAssetApi,
+  options: LightShaftOcclusionKernelFeatureOptions = {},
+): Result<LightShaftOcclusionKernelFeatureHandle, KernelError> {
+  const passes = new OcclusionShaftPasses(assets, options);
   return ok({
-    feature,
-    featureName,
-    setParams(params) {
-      state.active = params.active;
-      if (params.towardSun !== undefined) {
-        const len = Math.hypot(params.towardSun[0], params.towardSun[1], params.towardSun[2]) || 1;
-        state.towardSun = [
-          params.towardSun[0] / len,
-          params.towardSun[1] / len,
-          params.towardSun[2] / len,
-        ];
-      }
-      if (params.lightIntensity !== undefined) state.lightIntensity = params.lightIntensity;
-      if (params.intensity !== undefined) state.intensity = params.intensity;
-      if (params.threshold !== undefined) state.threshold = params.threshold;
-      if (params.maxBrightness !== undefined) state.maxBrightness = params.maxBrightness;
-      if (params.falloffRadius !== undefined) state.falloffRadius = params.falloffRadius;
-      if (params.occlusionDepthRange !== undefined) {
-        state.occlusionDepthRange = params.occlusionDepthRange;
-      }
-      if (params.samples !== undefined) state.samples = params.samples;
-      if (params.tint !== undefined) {
-        state.tint = [params.tint[0], params.tint[1], params.tint[2]];
-      }
-      if (params.near !== undefined) state.near = params.near;
-      if (params.far !== undefined) state.far = params.far;
-      if (params.temporalFrameIndex !== undefined) {
-        state.temporalFrameIndex = params.temporalFrameIndex;
-      }
+    feature: passes.feature,
+    getTopologyKey: () => passes.getTopologyKey(),
+    prepareView: (camera, directOutput) => passes.prepareView(camera, directOutput),
+    setParams: (p) => passes.setParams(p),
+    inspect: () => passes.inspect(),
+    dispose: () => passes.dispose(),
+  });
+}
+
+export function createLightShaftBloomKernelFeature(
+  assets: KernelOwnedAssetApi,
+  options: LightShaftBloomKernelFeatureOptions = {},
+): Result<LightShaftBloomKernelFeatureHandle, KernelError> {
+  const passes = new BloomShaftPasses(assets, options);
+  return ok({
+    feature: passes.feature,
+    getTopologyKey: () => passes.getTopologyKey(),
+    prepareView: (camera, directOutput) => passes.prepareView(camera, directOutput),
+    setParams: (p) => passes.setParams(p),
+    setEyeAdaptationSource: (source) => {
+      passes.eyeSource = source;
     },
-    dispose() {
-      cleanup();
-    },
+    inspect: () => passes.inspect(),
+    dispose: () => passes.dispose(),
   });
 }

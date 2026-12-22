@@ -149,7 +149,7 @@ fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
 fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   (*particle).velocity += vec3<f32>(0.0, -0.4, 0.0) * ctx.delta;
   vfx_integrate(ctx, particle);
-  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let life = saturate((*particle).age / (*particle).lifetime);
   (*particle).sprite_size = vec2<f32>(mix(0.22, 0.04, life));
   (*particle).color = vec4<f32>(mix(vec3<f32>(0.2, 0.6, 1.0), vec3<f32>(0.05, 0.2, 1.0), life), 1.0 - life);
 }`;
@@ -944,7 +944,7 @@ fn forgeax_vfx_trail_main(@builtin(global_invocation_id) invocation: vec3<u32>) 
   let materialLanes = u32(max(0.0, forgeax_vfx_runtime.billboard.w));
   let base = outputRank * (12u + materialLanes * 4u);
 ${RIBBON_COMMON_WORDS}
-  let taper = clamp(forgeax_vfx_renderer_taper(particleIndex), 0.0, 1.0);
+  let taper = saturate(forgeax_vfx_renderer_taper(particleIndex));
   forgeax_vfx_billboard_instances[base + 10u] = forgeax_vfx_renderer_width(particleIndex) * mix(1.0, taper, f32(segment) / f32(segmentCount));
   forgeax_vfx_billboard_instances[base + 11u] = f32(segment) / f32(segmentCount);
 ${materialWrites(12, options?.maxLanes)}
@@ -1552,7 +1552,7 @@ const WATER_GRID_PARTICLE_UPDATE_WGSL = `fn forgeax_vfx_water_curve_sample(
   sampleCount: u32,
   curve: u32,
 ) -> f32 {
-  let position = clamp(value, 0.0, 1.0) * f32(sampleCount - 1u);
+  let position = saturate(value) * f32(sampleCount - 1u);
   let lower = min(u32(floor(position)), sampleCount - 1u);
   let upper = min(lower + 1u, sampleCount - 1u);
   let fraction = position - f32(lower);
@@ -1571,7 +1571,7 @@ const WATER_GRID_PARTICLE_UPDATE_WGSL = `fn forgeax_vfx_water_curve_sample(
 fn forgeax_vfx_water_update_particle(
   particle: ptr<function, VfxParticle>,
 ) {
-  let normalizedAge = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let normalizedAge = saturate((*particle).age / (*particle).lifetime);
   (*particle).color.w = forgeax_vfx_water_curve_sample(
     normalizedAge,
     forgeax_vfx_water_emission.limits.z,

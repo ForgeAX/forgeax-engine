@@ -52,7 +52,7 @@ import {
   type GltfMaterialTextureSlot,
   materialTextureBinding,
 } from './material/parse-material.js';
-import { cookGltfMeshCards, cookGltfMeshDistanceField } from './mesh-derived.js';
+import { cookGltfMeshCards } from './mesh-derived.js';
 import { groupMeshPrimitives } from './mesh-primitives.js';
 import type { GltfDoc, GltfMaterialIr, GltfParseOptions } from './parse-gltf.js';
 import { GLTF_UV_SET_COUNT, gltfMeshUvSet, parseGlb, parseGltf } from './parse-gltf.js';
@@ -602,11 +602,12 @@ function conformLowerLodSections(
     rootSub.sourceKey,
   );
   const reordered = sourceOf.some((j, k) => j !== k) || prims.length !== rootPrims.length;
-  const cooked = reordered
-    ? (['meshDistanceField', 'meshCollision'] as const).find(
-        (s) => ctx.importSettings[s] !== undefined && ctx.importSettings[s] !== false,
-      )
-    : undefined;
+  const cooked =
+    reordered &&
+    ctx.importSettings.meshCollision !== undefined &&
+    ctx.importSettings.meshCollision !== false
+      ? 'meshCollision'
+      : undefined;
   if (cooked !== undefined) {
     return {
       ok: false,
@@ -762,16 +763,6 @@ async function importMeshSubAsset(
   if (!lowerLevel.ok) return lowerLevel;
   const stabilizedMesh =
     lowerLevel.value ?? stabilizeMeshMaterialSlots(cards.value, ctx, sub.guid, sub.sourceKey);
-  const distanceField = await cookGltfMeshDistanceField(
-    cards.value,
-    sub.guid,
-    prims,
-    doc.materials,
-    ctx.importSettings.meshDistanceField,
-  );
-  if (!distanceField.ok) {
-    return { ok: false, error: meshCookError(sub.sourceIndex, distanceField.error) };
-  }
   const lodLevels = resolveMeshLodLevels(session, sub);
   if (!lodLevels.ok) return lodLevels;
   const sourceMeshPayload: MeshAsset =
@@ -806,13 +797,9 @@ async function importMeshSubAsset(
       ...displayName(session, prims[0]?.name),
       payload: {
         kind: 'mesh',
-        ...(distanceField.value === undefined
-          ? {}
-          : { distanceField: distanceField.value.payload }),
       },
       refs: materialRefs,
       artifacts: {
-        ...distanceField.value?.artifacts,
         body: {
           mediaType: 'application/x-forgeax-mesh',
           assetCodec: { name: 'mesh-binary', version: '5' },

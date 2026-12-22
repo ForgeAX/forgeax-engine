@@ -6,8 +6,12 @@ import {
   CLUSTER_LOD_CLUSTER_STRIDE_BYTES,
   CLUSTER_LOD_FINEST_SENTINEL,
   CLUSTER_LOD_GROUP_STRIDE_BYTES,
+  CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK,
+  CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS,
   CLUSTER_LOD_LEVEL_STRIDE_BYTES,
+  CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES,
   type ClusterLodEncodeInput,
+  classifyClusterLodRaster,
   clusterLodBeyondRootSentinel,
   computeClusterLodScale,
   decodeClusterLodBin,
@@ -16,10 +20,16 @@ import {
   evaluateClusterLodCutCpu,
   packClusterLodGroupFlags,
   projectLodSphere,
+  readClusterLodRasterBounds,
   unpackClusterLodGroupHighFlags,
   unpackClusterLodGroupLevel,
   validateClusterLodAsset,
 } from '../cluster-lod-contract.js';
+import {
+  buildClusterLodStreamingPackage,
+  decodeClusterLodDetailPage,
+  decodeClusterLodRootPack,
+} from '../cluster-lod-streaming-pack.js';
 import {
   decodeMeshBinHeader,
   MESH_BIN_HEADER_BYTES,
@@ -506,5 +516,168 @@ describe('projectLodSphere and evaluateClusterLodCutCpu reference semantics', ()
       expect(recovered.value.overflowed).toBe(false);
       expect([...recovered.value.drawPair]).toEqual([18, 1, 0, 0, 0, 0, 1, 0, 0, 0]);
     }
+  });
+  it('partitions detail clusters across spatial-x pages and enforces FXCR/FXCP checksum round-trips', () => {
+    const encoded = encodeClusterLodBin(makeValidTwoLevelFixture());
+    expect(encoded.ok).toBe(true);
+    if (!encoded.ok) return;
+    const decoded = decodeClusterLodBin(encoded.value);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+
+    const pkg = buildClusterLodStreamingPackage(decoded.value, {
+      generation: 7,
+      targetDetailPages: 3,
+      partitionOrder: 'spatial-x',
+    });
+    expect(pkg.detailPageBlobs.length).toBe(3);
+    const rootDecoded = decodeClusterLodRootPack(pkg.rootPackBytes);
+    expect(rootDecoded.ok).toBe(true);
+    if (!rootDecoded.ok) return;
+    expect(rootDecoded.value.generation).toBe(7);
+    expect(rootDecoded.value.pageDirectory.length).toBe(3);
+
+    for (let i = 0; i < 3; i++) {
+      const blob = pkg.detailPageBlobs[i];
+      expect(blob).toBeDefined();
+      if (blob === undefined) continue;
+      const pageRes = decodeClusterLodDetailPage(blob);
+      expect(pageRes.ok).toBe(true);
+      if (!pageRes.ok) continue;
+      expect(pageRes.value.pageId).toBe(i);
+      expect(pageRes.value.checksum).toBe(rootDecoded.value.pageDirectory[i]?.checksum);
+
+      const corrupted = blob.slice();
+      corrupted[corrupted.length - 1] = ((corrupted[corrupted.length - 1] ?? 0) ^ 0xff) & 0xff;
+      const badRes = decodeClusterLodDetailPage(corrupted);
+      if (badRes.ok) {
+        expect(badRes.value.checksum).not.toBe(rootDecoded.value.pageDirectory[i]?.checksum);
+      } else {
+        expect(badRes.ok).toBe(false);
+      }
+    }
+  });
+});
+
+describe('static cluster raster bounds', () => {
+  const flags = CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK | CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS;
+  const view = {
+    localToView: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -10, 1],
+    viewportHeightPx: 64,
+    projMatrixYScale: 1,
+    near: 1,
+    far: 20,
+  };
+
+  it.each([
+    false,
+    true,
+  ])('keeps the selected FXCL format and producer identity (v2=%s)', (forceVersion2) => {
+    const fixture = makeValidTwoLevelFixture();
+    const groups = fixture.groups.map((g, i) =>
+      i === 1 ? { ...g, sphere: [0, 0, 0, 5] as const } : g,
+    );
+    const input = { ...fixture, groups, forceVersion2 };
+    const legacy = encodeClusterLodBin(input);
+    const encoded = encodeClusterLodBin({ ...input, flags });
+    if (!legacy.ok || !encoded.ok) throw new Error('encode failed');
+    const old = decodeClusterLodBin(legacy.value);
+    const current = decodeClusterLodBin(encoded.value);
+    if (!old.ok || !current.ok) throw new Error('decode failed');
+    expect(old.value.rasterBoundsBytes).toBeUndefined();
+    expect(classifyClusterLodRaster(old.value, 0, view)).toBe('hardware-missing-bounds');
+    const a = current.value;
+    expect(a.header.version).toBe(forceVersion2 ? 2 : 1);
+    expect(a.clustersBytes).toEqual(old.value.clustersBytes);
+    expect(a.groupsBytes).toEqual(old.value.groupsBytes);
+    expect(a.clusterMaterialRanges).toEqual(old.value.clusterMaterialRanges);
+    expect(a.rasterBoundsBytes?.byteLength).toBe(8 * CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES);
+    expect(readClusterLodRasterBounds(a, 0)).toMatchObject({
+      center: [-1.5, 0, 0],
+      extent: [0.5, 1, 0],
+      edgeLength: -2.236328125,
+      lodSphere: [0, 0, 0, 3],
+    });
+    expect(readClusterLodRasterBounds(a, 3)?.edgeLength).toBeLessThan(0);
+    expect(readClusterLodRasterBounds(a, 6)).toMatchObject({
+      lodSphere: [0, 0, 0, 5],
+      edgeLength: 3.60546875,
+    });
+    expect(readClusterLodRasterBounds(a, 8)).toBeUndefined();
+    expect(classifyClusterLodRaster(a, 0, view)).toBe('software-candidate');
+    expect(classifyClusterLodRaster(a, 0, { ...view, near: 10 })).toBe('hardware-clipping');
+    expect(classifyClusterLodRaster(a, 0, { ...view, far: 10 })).toBe('hardware-clipping');
+    expect(classifyClusterLodRaster(a, 0, { ...view, viewportHeightPx: 1080 })).toBe(
+      'hardware-size',
+    );
+  });
+
+  it('uses the closing edge, nearest-even half precision and the strict 32 px split', () => {
+    const input = makeValidTwoLevelFixture();
+    // Two disconnected triangles. Only the last-to-first edge of the first
+    // triangle reaches a half-float midpoint, and the gap must not count.
+    const vertexBytes = packSimpleVertices32([
+      [-2, 0, 0],
+      [-1.5, 0.25, 0],
+      [0, 0, 0],
+      [0, 0, 0],
+      [1, 0, 0],
+      [0, 0, 0],
+      [-1 + 2 ** -11, 0, 0],
+      [0, 0, 0],
+      [2, 0, 0],
+      [1.5, 0.25, 0],
+    ]);
+    const indices = Uint32Array.from(input.indices);
+    indices.set([0, 1, 6, 4, 9, 8]);
+    const encoded = encodeClusterLodBin({ ...input, vertexBytes, indices, flags }).unwrap();
+    const a = decodeClusterLodBin(encoded).unwrap();
+    expect(readClusterLodRasterBounds(a, 0)).toMatchObject({
+      edgeLength: -1,
+      extent: [2, 0.125, 0],
+    });
+    const ortho = { ...view, isOrthographic: true };
+    expect(classifyClusterLodRaster(a, 0, ortho)).toBe('software-candidate');
+    expect(classifyClusterLodRaster(a, 0, { ...ortho, projMatrixYScale: nextFloat32Up(1) })).toBe(
+      'hardware-size',
+    );
+    expect(
+      classifyClusterLodRaster(a, 0, {
+        ...ortho,
+        localToView: [2, 0, 0, 0, ...view.localToView.slice(4)],
+      }),
+    ).toBe('hardware-size');
+    const rotated = { ...ortho, localToView: [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, -10, 1] };
+    expect(classifyClusterLodRaster(a, 0, { ...rotated, near: 8 })).toBe('hardware-clipping');
+    expect(classifyClusterLodRaster(a, 0, { ...rotated, far: 12 })).toBe('hardware-clipping');
+    expect(classifyClusterLodRaster(a, 0, { ...rotated, near: nextFloat32Down(8) })).toBe(
+      'software-candidate',
+    );
+    expect(classifyClusterLodRaster(a, 0, { ...ortho, projMatrixYScale: NaN })).toBe(
+      'hardware-invalid-view',
+    );
+  });
+
+  it('rejects forged spans and stale final-index bounds even without vertex enclosure checks', () => {
+    const input = makeValidTwoLevelFixture();
+    const plain = encodeClusterLodBin(input);
+    const encoded = encodeClusterLodBin({ ...input, flags });
+    if (!plain.ok || !encoded.ok) throw new Error('encode failed');
+    new DataView(plain.value.buffer).setUint32(8, flags, true);
+    expect(decodeClusterLodBin(plain.value)).toMatchObject({
+      ok: false,
+      error: { code: 'cluster-lod-section-overlap' },
+    });
+    const header = decodeClusterLodHeader(encoded.value);
+    if (!header.ok || !header.value.sections.rasterBounds) throw new Error('missing span');
+    new DataView(encoded.value.buffer).setUint16(
+      header.value.sections.rasterBounds.byteOffset + 14,
+      0,
+      true,
+    );
+    expect(decodeClusterLodBin(encoded.value, { verifyVertexBounds: false })).toMatchObject({
+      ok: false,
+      error: { code: 'cluster-lod-bounds-violation' },
+    });
   });
 });

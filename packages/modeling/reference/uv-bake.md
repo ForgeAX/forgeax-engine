@@ -4,12 +4,18 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 
 ## UV unwrap and pack (compute jobs)
 
+![Checker pattern on a rim, with square cells on the barrel and compressed strips around the lip](images/uv-checker.png)
+
+Compare the barrel with the thin strips around the rim. If squares turn into long
+rectangles, inspect the chart stretch and seam placement before increasing texture
+resolution. Try the [wheel UV example](../examples/wheel-uv/) with the same checker.
+
 Run `m.uv.project({ mode: 'box' | 'planar' | 'cylinder', scale, faces?, channel? })` after the
 last topology edit: `finish` rejects faces without `uv0`, and without `uv1` once any face has it.
 
 `m.uv.unwrap(options)` flattens faces (default all; `faces` selects) per island. Islands
-are cut by seams: `seams: 'marked'` (default, edges flagged by `markSeam`), `'sharp'`
-(marked plus sharp edges, the design 5.4 coupling) or an edge selector (marked plus the
+are cut by seams: `seams: 'marked'` (default, edges flagged by `m.attributes(edges, { seam: true })`), `'sharp'`
+(marked plus sharp edges) or an edge selector (marked plus the
 selection, not written back), and by the selection boundary. Corners of one vertex
 split into UV elements around it, so bowties and slit ends split exactly. Each island is
 flattened by `method: 'lscm'` (default) or `'expmap'`, then normalized to its 3D area
@@ -160,18 +166,14 @@ out side by side along +u. Pack afterwards for an atlas.
   no finding; a uniform pack fails a 2x part, the multiplied pack passes.
 - `measureUv(mesh, channel?)` measures any complete channel the same way (per island and
   totals plus `faceIsland`); `validate({ uniqueUv: true })` reports overlaps.
-- Both are compute jobs (`uv.unwrap`, `uv.pack`: one FXEM in, f32 corner UVs in FXEM
-  order out, provenance `faceIsland` plus island metrics or placements). `solve.sparse`
-  takes FXCS CSR bytes (`encodeCsr`), the right-hand side and an optional initial guess
-  (`encodeVector`) with `method: 'cg' | 'pcg-jacobi' | 'cgls'`; `solveSparse` and
-  `TripletList` are the in-process forms. All three report backend, identity, quality,
-  cache key and metrics, honor `budget` and the signal, and are byte-deterministic. The
-  native backends (Eigen, xatlas) are deferred: `compute: 'native'` fails
-  `model-capability-unavailable`.
+- Both UV unwrap and pack run through the internal compute-job runner (`uv.unwrap`, `uv.pack`:
+  one FXEM in, f32 corner UVs in FXEM order out, provenance `faceIsland` plus island metrics or
+  placements) and are byte-deterministic. The native backends (Eigen, xatlas) are deferred:
+  `compute: 'native'` fails `model-capability-unavailable`.
 
 ### Seam planning: `uv.plan`
 
-`m.uv.plan({ faces?, ...options })` writes seams as `markSeam` intent and leaves the islands
+`m.uv.plan({ faces?, ...options })` writes seams as `m.attributes(edges, { seam: true })` intent and leaves the islands
 unpacked (run `uv.pack` after it). Order of work: marked seams, material and tag borders and
 edges sharper than `hardAngle` first; then every island is unwrapped and measured, and each one
 over `maxStretch`, flipped, collapsed or self-overlapping is cut open by a geodesic cone cut or a
@@ -201,7 +203,7 @@ The info diagnostic carries `semantic` (seams from semantics), `merged`, `pruned
 `part` (material and tag borders), `patch` (seams marked before the call, `force`), `feature` (`hardAngle`,
 `respectSharp`) and `curvature` (measured stretch, length and arm cuts); between equally long borders a merge prefers to give up the weakest source
 (curvature, then feature, patch, part). The planner is deterministic. The plan on a
-form survives `lowpoly` (the simplifier keeps seam edges); re-plan the final low with
+form survives `buildLowpoly` (the simplifier keeps seam edges); re-plan the final low with
 `manual: true` so only measured cuts are added.
 
 `uv.pack` options for regular layouts: `snap: true` rounds every island rectangle to whole
@@ -237,7 +239,7 @@ other face and warned about. `force`, `forbid` and `avoid` name edges of the ori
 > [!IMPORTANT]
 > Union, then triangulate once, then unwrap and bake: combine overlapping parts with `m.lowpoly` (exact union, [Voxels](voxels-remesh.md)) before `uv.auto`, and gate the low mesh with `m.validate({ shells: { expected } })` (`shell-overlap`, [Validation](validation.md)). Appended overlapping instances bake buried faces into the maps.
 
-`m.uv.auto({ resolution, padding })` cuts seams automatically (design 13): the `uv.chart` job seeds `maxCharts` (default 100) patches by
+`m.uv.auto({ resolution, padding })` cuts seams automatically: the `uv.chart` job seeds `maxCharts` (default 100) patches by
 normal-weighted farthest-point sampling over the face graph, grows them by the same
 distance, then merges neighbors (most similar first, normal limit in four stages up to
 `maxNormalDeviation`, default 45 degrees) while the joint ExpMap keeps the area-weighted
@@ -300,15 +302,13 @@ maps read: `{ baseColor?: [r, g, b, a] (sRGB), roughness?, metallic?, emissive?:
 `emissive` the emission, `opacity` the alpha (times its ray-hit coverage). A slot without an
 entry, or an unset field, takes `slots['*']`, then the defaults (white opaque, 0.5, 0, no
 emission, intensity 1); `'*'` never names a material slot. Fields out of range are
-`model-invalid-argument`, misspelt ones too (`detail.option`). `bakeTrimSheet` reads the
-same table (`slots`), and its analytic modules map their `material` names through it.
+`model-invalid-argument`, misspelt ones too (`detail.option`).
 `materialId` takes three finite channels in [0, 1]: the slot's value, then `slots['*']`,
 then the existing slot-order palette (which cycles after eight colors). Assign distinct
 colors for stable slot identities beyond that palette, or share a color across slots
 to bake a semantic family mask. Changing appearance or slot order does not change an
 authored ID. ID colors affect only the ID map and its provenance; they do not affect
-base color, opacity, emission or material response. Mesh and analytic trim modules
-use the same policy.
+base color, opacity, emission or material response.
 IDs stay categorical through the complete bake: each texel keeps its first accepted
 opaque correspondence sample, gutter rings copy the first covered neighbor in row
 order, the B-spline filter skips IDs, and mips point-sample level 0. Continuous maps
@@ -329,7 +329,7 @@ mesh join): they bake into the normal map, but `height` reads the solid detail u
 and AO never sees them. A face with two group tags, or a base group without detail faces,
 is `model-precondition`. `provenance.groups[].steepArea` is the share of the group's
 detail area that stands within 15 degrees of its rays (V3: vertical engraving and boss
-walls no bake can see); above 3% the bake reports `steep-wall` (see Bake checks).
+walls). Read this value per group when choosing a projection direction.
 
 **Cage**: `cage: { offset, maxRay }`, each `'auto'` (default) or meters. Auto measures
 the group both ways on a grid of 1/64 of its diagonal (every detail sample against its
@@ -340,7 +340,7 @@ blind hole measured 0.61 m before): the largest outward distance times
 1.05 is `offset`, `offset` plus the largest inward distance times 1.05 is `maxRay` (at least 0.1% of the diagonal each). An automatic offset or depth beyond 20% of the group
 diagonal is `model-precondition` with the group (split the parts into groups or pass an
 explicit cage). `provenance.groups` reports each group's resolved cage, samples, ray hits
-and nearest-point fallbacks (V2); a group under 99% hits reports `ray-miss`.
+and nearest-point fallbacks (V2). The miss clusters locate uncovered regions.
 
 **Direction** (`direction`, also per group):
 
@@ -410,9 +410,9 @@ sharp (the plain filter bent the texels next to a chamfer crease by about 9.5 de
 `report.metrics.work` counts each tile row's own BVH visits, so every Worker split reports
 the serial count.
 
-**Bake checks** (BK-V): `result.pass` is false when `result.issues` holds an
-`error` or `warn` issue (every bake check is `warn`; the maps are still delivered).
-`issues` are `Issue<Code>` over the bake-time part of the one `BakeCheck` catalogue, whose
+**Bake observations** (BK-V). Read `result.provenance.groups` for measurements and
+`result.issues` for located diagnostics. A successful bake can still contain misses.
+The baking and validation APIs share the `BakeCheck` catalogue. Its
 mesh-time part (`BAKE_CHECKS`) runs in `validate({ bake })`. The cage-clip check needs a bake
 outcome: pass `validate({ bake: { outcome: result } })`, and without it the report lists `cage-clip`
 as not checked. The outcome carries no mesh identity, so pass the result of the mesh being validated.
@@ -421,17 +421,13 @@ Measurements stay in
 
 | Code | BK-V | Reported when | `detail` | Fix |
 |:--|:--|:--|:--|:--|
-| `ray-miss` | V2 | a group's rays found the detail for fewer than 99% of its samples (the rest took the nearest point) | `subject` (group id), `samples`, `rayHits` | widen the cage (`offset` out, `maxRay` in) or split the parts into groups |
-| `steep-wall` | V3 | over 3% of a group's detail area stands within 15 degrees of its rays | `subject` (group id), `steepArea` | slope or chamfer engraving and boss walls (about 60 degrees), or rely on height and AO |
+| `ray-miss` | V2 | a sampled group has at least one miss cluster | `subject` (group id), `samples`, `rayHits` | widen the cage (`offset` out, `maxRay` in) or split the parts into groups |
 | `mip-bleed` | V4 | a 2^k block down to `protectMip` mixes charts or background | `protectMip`, `bleeding` (`level`, `blocks`) | pack with `padding: { mips: protectMip }` and keep `gutter: 'fill'` |
 | `stack-conflict` | V5 | any texture bake: sub-samples that stacked or mirrored UVs share conflict when their bake tangent-space normals differ by more than 5 degrees or their heights along the ray by more than 2 % of the height range (each later triangle re-derives both; strict interior only, so shared chart edges do not count); reported over 1 % of the stacked sub-samples, or at 4 or more conflicts when one reaches 45 degrees or 10 % of the height range (a small asymmetric bump) | `subject` (base face of the first conflicting texel), `samples`, `conflicts`, `maxAngle` (degrees), `maxHeight` (m); totals also in `provenance.stack` | stack only modules with the same detail; mirror the detail with a mirrored island, or give the island its own UV space |
 | `tangent-seam` | tangent handedness | samples land on base triangles whose corners disagree on tangent handedness; the frame interpolates through w = 0 and the normal map bends up to 15 degrees | `subject` (smallest such base face), `samples`; `provenance.handedness` | `exportMesh` already splits a welded mirror seam on uv0 handedness, so this fires only for a corner whose face has no uv area (sign 0 joins either side): give that face uv area or cut a UV seam there |
 | `opacity-coverage` | V12 | an opacity mip, down to a 16-texel side, moves its alpha-test coverage more than 0.05 from mip 0 | `level`, `coverage`, `base`, `cutoff` | keep the default coverage-preserving opacity mips; do not re-filter the map |
 | `cage-clip` | cage span | any sample of a group has facing detail outside its cage span: within `maxRay` beyond the ray's start (the start sits inside a feature, so the ray found a surface under it or nothing) or, when the ray found nothing, within `maxRay` past its end (a hole deeper than the cage). V2's 99 % ratio let a small stamp top or a pinhole vanish silently | `subject` (group id), `samples`, `clipped`, `offset`, `maxRay`, `hint`, `clusters` (one per clipped feature: `side`, `samples`, `worst`, `bounds`, `baseFaces`, `detailFaces`, `hint`); `provenance.groups[].clipped`, `.clipClusters` | raise `offset` above the tallest feature and `maxRay` past the deepest, or use the automatic cage; each cluster's `hint` names the values to raise, or the feature to bake as its own group |
 | `stray-detail` | hovering part | samples landed on a detail part (welded by its source vertices, floaters excluded) whose smallest distance to the group's base exceeds the relief of the parts that touch it (plus 0.1 % of the diagonal): a foreign part the cage caught | `subject` (group id), `parts`, `gap` (meters), `samples`, `hint`, `clusters` (one per hovering part: `part`, `samples`, `gap`, `bounds`, `baseFaces`, `detailFaces`, `hint`); `provenance.groups[].stray`, `.stray.clusters` | move the part to its own bake group (`tags.groupPrefix`), tag it `tags.floater` if it is meant to float, or drop it from the detail |
-
-`bakeTrimSheet` forwards the mesh-module bake's `pass` and `issues` (an analytic-only sheet
-passes). The V5 re-derivation reads no AO or other map and leaves every output byte-identical.
 
 `cage-clip` costs one extra any-hit ray per sample (two on a miss), `stray-detail` one
 nearest-point query per detail vertex at preparation; both leave the output bytes unchanged
@@ -502,8 +498,8 @@ native Embree is deferred
 (`compute: 'native'` is `model-capability-unavailable`).
 
 **Compute-job cache.** `ComputeOptions.cache` (the `@forgeax/engine-types` `ByteCache`,
-`{ get(key), put(key, bytes) }`) is a host result store consulted only by `runComputeJob`, keyed by
-`computeCacheKey(request, backendIdentity)` (the `report.cacheKey` of every job). An entry
+`{ get(key), put(key, bytes) }`) is a host result store keyed internally by request inputs and
+backend identity (reported as `report.cacheKey` on cached bake/cook jobs). An entry
 carries the digest of its key and body; a verified entry returns the stored result
 byte-identical to a run (outputs, provenance, locations, status and metrics including
 `work`), while a missing, corrupt or foreign entry runs the job and rewrites it. A
@@ -513,8 +509,8 @@ forward the cook host's `context.cache` (DevKit backs it with the project build 
 an assets job receives it as `build(params, { packageId, cache })` for the jobs it runs, so
 a geometry edit re-runs only the jobs whose inputs changed.
 
-**Part map and group ID map (`m.bakeGroups`, `idMap`)**: instead of tagging `bake:<id>` per face, list the parts once:
-`m.bakeGroups({ parts: ['barbette', { tag: 'house', group: 'trim', where: sel.inBox(...) }, 'house'] }, faces?)` tags each
+**Part map and group ID map (`m.attributes`, `idMap`)**: instead of tagging `bake:<id>` per face, list the parts once:
+`m.attributes(faces, { bakeGroups: { parts: ['barbette', 'house'] } })` tags each
 selected face `<prefix><group>` (`prefix` default `'bake:'`) by the first matching part: a narrower entry goes before the
 entry it carves out of, `group` renames or merges a part, `where` restricts it to a selection. Faces of `roles` (default
 `form` and `detail`; `tool` never bakes) are grouped; a face that already has a group tag keeps it. Run it on the low and on
@@ -526,169 +522,56 @@ reads which group. A mesh without the channel on every corner is a `model-precon
 
 **Analytic bake: `analytic` (BK63)**: `bake({ ..., analytic: true })` (or `{ verify?, patches?, domain? }`; `true` is `{ verify: 'all' }`) answers `position`, `normal`, `normalObject` and `height` from the exact `m.surface` patches instead of rays against their tessellation. Default off: the bake is byte-identical to the ray bake (a test pins a golden digest). Texture target only. Every other map (`ao`, `thickness`, `curvature`, `cavity`, `edgeWear`, `opacity`, `ormh`, `baseColor`, `emissive`, `materialId`, `resample`) stays on rays; when a ray-only map shares the sample, the ray evaluation still runs and only the four analytic maps are overwritten, so the ray maps are byte-identical.
 
-- How a sample is solved: the base carries the normalized patch domain `(s, t)` in a corner channel (`analytic.domain`, default the base Model's carrier: uv1, or uv2 after `uv.lightmap copyTo-uv2`). The domain interpolated at the sample seeds a damped Newton solve of `S(s, t) = P + lambda c` (3x3 Cramer, at most 8 iterations, (s, t) clamped to the domain, residual at most `1e-7` of the diagonal). The hit is accepted under the ray bake's own rules: the height `dot(S - P, c)` lies in the cage span `[offset - maxRay, offset]`, the patch normal (turned to the base triangle's side, so reflected and transposed patches are exact) faces the ray by more than the 84 degree rule, and under an averaged cage direction it stays within the own-side cone. A solve that does not converge, leaves the span or fails a rule is not an answer: that sample is ray-baked.
+- Analytic sampling reads normalized patch coordinates `(s, t)` from the non-rendered `domain` corner channel by default. An explicit `analytic.domain` selects the base corner channel. The domain interpolated at the sample seeds a damped Newton solve of `S(s, t) = P + lambda c` (3x3 Cramer, at most 8 iterations, (s, t) clamped to the domain, residual at most `1e-7` of the diagonal). The hit is accepted under the ray bake's own rules: the height `dot(S - P, c)` lies in the cage span `[offset - maxRay, offset]`, the patch normal (turned to the base triangle's side, so reflected and transposed patches are exact) faces the ray by more than the 84 degree rule, and under an averaged cage direction it stays within the own-side cone. A solve that does not converge, leaves the span or fails a rule is not an answer: that sample is ray-baked.
 - Coverage is fail-closed. A bake group is analytic only when every detail face of it carries a patch tag and none floats; a base triangle is analytic when the domain is set on its three corners and a patch of its group tags its face. The report counts `analyticSamples` and `raySamples` per group and overall, and a group that is not analytic names its `reason`: `no-patches` (no base triangle carries the domain), `detail-not-patches` (an untagged or floating detail face), `tiled-detail` (a `wrap` period: the patches describe one tile), `detail-moved` (the stale-descriptor guard: the detail's vertices left the patch), `mismatch` (the verifier failed it). A bytes detail has no patch records (pass `analytic.patches`); the vertex target and a map set without an analytic map skip the analytic bake with an `info` diagnostic that says why.
 - Tolerance: the analytic and ray answers must agree within `max(step, chord)` for height and position and `turn + normalStep` for normals, where `step` is one encoded step (height `(outer - inner) / (2^bits - 1)`, position extent / 255), `normalStep` is `atan(2 / 255)` = 0.45 degrees, `chord` is the patch's tessellation setting and `turn` is the measured tessellation turn of the detail: the largest angle between the exact normals of two consecutive corners of one detail face (the ray bake interpolates normals across a face, so it differs from the exact normal by less than that turn; measured with the facet reference on the honest assets the largest analytic-to-ray normal deviation is 2.9 to 6.9 degrees against limits of 8.9 to 12.5 degrees (quality-body without blends 4.1 against 7.6). A detail without the domain channel has no measured turn: the recorded `angle` bounds the normal instead (12 degrees by default), which hides normal errors below it. A coarse detail legitimately differs by its own turn (28 degrees for a 90 degree sphere zone in 8 faces), and the tolerance follows it: the normal check is only as sharp as the tessellation it is compared with, so verify against a fine detail. Descriptors come from the detail Model's recorded surfaces; `m.surface({ chord, angle })` are recorded with them (defaults 0.001 m and 12 degrees).
 - Verifier (`verify`): `'all'` (default) compares the exact patch with `Baker.probe` (the ray bake's own correspondence) at every analytic sub-sample before sampling. `'sample'` compares at most 256 area-stratified, deterministic points per group and `'off'` trusts the patches; both are explicit opt-outs with a limit. A 256-point sample missed a 10 mm move of four faces in 2 of 10 positions (more than 35 texels more than 4 mm off) that `'all'` caught in all 10, and `'off'` writes whatever the descriptors say except what the guard below refuses. The analytic bake buys accuracy, not speed: at 256 x 256 the ray bake takes about 0.5 s, the analytic bake 1.1 s with `'off'` or `'sample'` and 1.9 s with `'all'`. A disagreement beyond the tolerance ray-bakes the whole group (fail-closed), raises the `warn` check `analytic-mismatch` and lists `{ group, patch, map, worst, tolerance, count }` in `provenance.analytic.mismatches`. The guard compares every face of one patch up to 2048 faces and a deterministic every-Nth-face stride above that (a 2484-face patch is compared at stride 2; one moved face is still caught through its shared vertices, a contiguous 2 to 25 % hole is caught by `sample` and `all`, and a single deleted face is missed by `sample` and caught by `all`); under `off` it sees no deleted face at all, so a large patch under `off` is only as safe as its descriptor. The normal limit is `turn + 0.45 degrees` where `turn` is the measured corner turn of the detail. Without the domain channel the limit is the declared tessellation `angle` plus 0.45 degrees: that is the declared tolerance, not a verified bound on the honest facet deviation, and without uv1 the normal check is chord-limited to about `chord * sin(angle)`. This is a precise documented loss: at the default angle 12 a flat patch tilted up to about 11 degrees inside a crease is accepted there (the limit is 12.45 degrees), and the normal check does not require uv1. A known over-refusal (behaviour unchanged, recorded): on `quality-body` with blends the honest hood's normal worst is 1.5589 against a limit of 1.5514 (0.0075 degrees over), inside a group that already falls back to rays on the fender (28.28 against 7.44), so the hood's miss has no output effect today. The verifier compares the exact patch normal with the detail triangle's own facet normal (not the interpolated shading normal), so an autoSmooth crease leans the shading but not the facet: the honest 30 degree crease stays analytic with a 0 degree normal deviation. Measured tilt acceptance of a flat patch inside that crease (default autoSmooth 35, detail chord 0.01 m, tessellation angle 12): with the domain channel (guard on) 2, 5, 8 and 11 degrees are refused as `mismatch` on the normal, and 30 degrees as `detail-moved`; without the domain channel (guard off, patch angle 12) 2, 5, 8 and 11 degrees are accepted (normal limit 12.45 degrees, the documented loss), 30 degrees is refused; with the patch angle 4 (guard off), 5, 8, 11 and 30 degrees are refused and 2 degrees (inside 4.45) is accepted. A mesh `tag` equal to a patch name tags every face, so the guard matches a patch's faces by its name tag minus every other patch's name tag. A wrong or shifted patch therefore never reaches the output with the default verifier, which the mutation set in the gate proves.
 - Stale descriptor guard (independent of `verify`): a Model detail records its patches when `m.surface` runs, and a later `translate`, `scale`, `rotate` or edit of the detail moves the vertices and not the descriptors. Before sampling, up to 2048 faces per patch (a deterministic stride) are checked: every corner of a face tagged with the patch carries the patch domain in the detail's own channel, and the patch evaluated there must lie within the patch `chord` of the corner's vertex. A patch that fails sends its group to rays with reason `detail-moved`, and the move is listed as a `position` mismatch (`worst` is the largest distance, `count` the corners beyond the chord) with the `analytic-mismatch` warn. The guard needs the domain channel on the detail: a bytes detail or a Model detail that lost it reports `guarded: 0` for the group, and its descriptors are trusted exactly as far as the verifier checks them. Small edits inside the chord pass the guard by design (they are within the tolerance of the verifier too).
 - Report: `provenance.analytic` has `verify`, `analyticSamples`, `raySamples`, per-map `{ verified, max, p99, tolerance }` (meters, or degrees for normals), per-group `{ id, patches, analytic, reason?, verified, guarded, analyticSamples, raySamples }` and `mismatches`; an `info` diagnostic summarizes the exact share. With an analytic bake `report.metrics.samples`, `rayHits` and `rayHitRatio` count the ray samples only (an analytic-only bake can report 0 samples); `report.metrics.analyticSamples` carries the exact ones, and `analyticSamples + samples` equals the `samples` of the ray-only bake. Unknown option names are rejected (`model-invalid-argument`).
 - Parallel bake: `bakeMapsParallel` produces the same bytes (the plan is re-prepared deterministically in each worker).
-- Exact lane: `AnalyticPatch` (`{ kind: 'nurbs', name, surface, chord, angle }`) is the one contract; a primitive Shape producer (X6a) supplies descriptors through `analytic.patches`, and a new `kind` adds one case to `evaluate` and one to `normalAt` in `compute/bake-analytic.ts` (no brep import).
+The [analytic bake tests](../src/__tests__/bake-analytic.unit.test.ts) exercise
+a sphere, cylinder and bicubic surface. The [audit cases](../src/__tests__/bake-analytic-audit.unit.test.ts)
+cover stale descriptors, orientation and sampling failures.
 
-Gate: `bake-analytic.unit.test.ts` and `bake-analytic-audit.unit.test.ts` (default verifier, stale-descriptor guard, measured normal tolerance with an 8 degree falsifier, solve and sample-plan units, floater and localized-error gates), and the mutation set `scripts/mutation/sets/uv2-bk63-analytic.json`: the first file has (sphere, cylinder and bicubic agreement with `verify: 'all'`, reversed parametrization, exact versus the ray bake on a coarse sphere, offset-patch mutant, orientation and cage-span falsifiers, mixed base, fail-closed fallbacks, mixed analytic and ray maps, default-off golden digest, determinism and parallel splits). Design note: `phase2/design-C-BK63-analytic-bake.md`.
+## Mapping part of a texture
 
-## Trim sheets: `trimSheet`, `uv.trim`, `uv.swatch`, `stamp`, `trimReport`
-
-A trim sheet is one shared texture whose regions hold detail modules: the
-runtime keeps a flat form (a quad or face run) and maps it into a region; the detail
-exists only at build time, baked from a mesh or stamped from a height field.
+Define a `TrimRegion` alongside the texture. On a 512 by 512 atlas, a 33-pixel
+cell with half a pixel of inset on each side spans 32 texels. For a part 0.125 m
+wide this gives 256 texels per meter.
 
 ```ts
-const sheet = trimSheet({
-  key: 'kitwall', size: 1024, density: 320, padding: 8,   // texels per meter of cells
-  modules: [
-    { id: 'louvre', size: [0.96, 0.24], tiling: 'u', period: 0.24, source: { kind: 'mesh', detail: slats } },
-    { id: 'bolt', size: [0.13, 0.13], source: { kind: 'analytic', height: (s, t) => boltHeight(s, t) } },
-    { id: 'recess', size: [0.1, 0.1], source: { kind: 'flat', material: 'dark' } },
-  ],
-});
-if (!sheet.ok) throw sheet.error;
-m.uv.trim({ faces: sel.tag('louvre'), region: sheet.value.regions.louvre, axis: [0, 1, 0] });
-const maps = bakeTrimSheet(sheet.value, { maps: ['normal', 'ao', 'height', 'materialId'], texture });
+import { model, sel, type TrimRegion } from '@forgeax/engine/modeling';
+
+const region: TrimRegion = {
+  sheet: 'kit', id: 'bolt', family: 'bolt', scale: 1, variant: 0,
+  resolution: 512, rect: [16, 96, 33, 33], inset: 0.5,
+  uv: [16 / 512, 96 / 512, 49 / 512, 129 / 512],
+  size: [0.125, 0.125], density: [256, 256], tiling: 'none',
+};
+const m = model();
+try {
+  m.box({ size: [0.125, 0.125, 0.125] });
+  const result = m.uv.trim({ faces: sel.all(), region });
+  if (result.status !== 'ok') throw result.error;
+  console.log(result.diagnostics);
+} finally {
+  m.dispose();
+}
 ```
 
-- **Module space**: s along +x, t along +y, the module plane z = 0 facing +z, the lower-left
-  corner at the origin; `size: [s, t]` in meters. Texel x runs along u and rows along v,
-  and `uv.trim` maps an instance with u along its s axis and v along t = n x s, so the
-  runtime tangent frame is the one the module was baked in (no mirroring).
-- **Layout** (`trimSheet`, pure, no baking): fixed `rect`s first (a standardized layout keeps
-  region ids and places), then `tiling: 'u'` strips across the whole width, top-down in
-  declaration order (thin strips first), then cells tallest first, first fit on a
-  `block` grid (default 4 texels, BC-aligned). A strip's density is `size / size[0]` (its
-  length fills the width; sample with repeat addressing); a cell's is `density` (per module
-  override for its closest view distance). `padding` (a `UvPadding`: even texels or
-  `{ mips: k }` = 2^(k+1); default: the mips down to the 128-texel level, the one mip
-  default bake `protectMip` shares, 16 texels at 1024) is the texel gap between contents, half at
-  the border, edge-padded in the bake. `inset` (default 0.5 texel) borders every region
-  content: `uv.trim` / `uv.swatch` map inside it (strips: along v only), so bilinear taps
-  never reach a neighbor or, through repeat addressing, the opposite sheet edge (edge bleed); rects grow by 2 x inset so the content keeps the density.
-  `fill: true` scales every auto cell by the largest common factor that fits;
-  `fill: { grow }` (grow in [1, 2]) then grows each cell, largest first, by up to `grow`
-  more (one scale bucket), so free texels are used. Each region reports `rect`, `uv`,
-  `size`, per-axis `density`, `tiling` and `period`; the sheet reports `utilization`
-  (content texels / sheet texels), `reserved`, `fillScale` and `densitySpread`.
-- **`period`** divides `size[0]` a whole number of times, or `model-invalid-argument` (the
-  repeat would not tile). A strip with `density`, duplicate ids, a rect outside the sheet
-  or overlapping another are `model-invalid-argument`; regions that do not fit are
-  `model-precondition` (lower the density, raise the size).
-- **`m.uv.trim({ faces, region, axis?, fit?, offset?, anchor?, split? })`**: instances are face
-  runs joined across edges that are not seams or sharp and turn by at most `split`
-  degrees (default 30). Each is projected onto its own plane: u along `axis` (a world
-  direction projected into the plane) or, by default, the long side of its minimal
-  rectangle. Per axis, `fit` is `'metric'` (meters at the region density; the instance must
-  fit, else `model-precondition`), `'fit'` (stretch over the region) or `'tile'` (u of a strip
-  only: meters, repeating past the region; default there). `offset` shifts in meters;
-  `anchor: 'world'` measures from the world origin so tiling continues across instances.
-  Every instance lands in the same region (stacked): the info diagnostic reports instances,
-  per-instance density along u and v, `densityDeviation` (largest relative difference from
-  the region density) and `projectionError` (measured over planned density). Warnings:
-  deviation above 10 % (stretched instances: declare a region or scale bucket at their
-  size) and projection error above 2 % (a non-planar run: trim flat runs separately).
-- **`m.uv.swatch({ faces, region })`** (swatch UVs): every face on its own
-  stretched into the region inside its `inset` (the region owns it; default 0.5 texel), so
-  bilinear taps never leave the region and a flat swatch colors the face exactly.
-- **`bakeTrimSheet(sheet, { maps, samples?, cage?, ao?, slots?, filter?, detailNormals?, mips?, texture? })`**:
-  maps from `TRIM_MAP_KINDS` (normal, ao, height, curvature, materialId, baseColor, emissive; `slots` as in `bakeMaps`, `report.emissiveScale`). Mesh modules go
-  through one `bakeMaps` job, each module on its own plane far from the others (AO holds
-  self-occlusion only), a strip with copies of its detail one length on
-  either side so its ends tile; a plate at z = 0 (slot `trim-base`) catches rays unless the
-  detail reaches below z = 0 (a detail with grooves brings its own floor) or
-  `backing: false`. Analytic modules are rasterized: normals from the height gradient,
-  cosine-weighted horizon occlusion (8 directions x 8 steps, the bake's bias), height and
-  mean curvature on the bake's encodings; an analytic `normal(s, t)` (stamps give it)
-  shades each sample by the surface it lands on, as a ray bake does, instead of a finite
-  difference across a cliff; flat modules are the plane. Mesh bakes use `filter: 'none'`
-  by default (the box-filtered supersamples analytic modules use, so both kinds filter
-  alike; 'bspline' smooths as `bakeMaps` does). Every region is then
-  edge-padded with its own border texels over half the padding. Defaults: `samples` 4,
-  `cage: { offset, maxRay }` (the `bakeMaps` cage) 1.25 x the largest relief and twice
-  that (analytic relief sampled at twice the texel grid; heights encode by
-  `heightRange` = max(offset, maxRay - offset)),
-  `ao.distance` 2 x the relief, detail normals autoSmooth 35 degrees, mips on; texture keys
-  `<sheet key>-<map>`. Byte-deterministic.
-- **Gates** (`trim.unit.test.ts`): the pilot region set lays out at 56.5 % (627 px fan,
-  42 px bolt), 65.7 % with `fill: true`, 74.9 % with `fill: { grow: Math.SQRT2 }` (densities
-  within a factor of sqrt 2); module-size quads in any placement land on the region
-  corners within 1e-6 with zero density deviation; analytic normals match the field's
-  gradient at p95 0.31 degrees; strips tile across the wrap with seam error 0 degrees (mesh
-  and analytic), while the same mesh detail baked as a cell shows 21.6 degrees (falsifier);
-  mesh and analytic sources of one relief agree at p95 1.0 / 1.0 degrees (both axes), AO
-  within 0.018 mean and height within 0.002.
-- **Reuse**: a module's `signature: { id, params }` is its canonical identity
-  (numbers at 5 significant digits: M12 and M12.0001 match). Members with one content key
-  (signature, or the FXEM digest of a mesh detail, or a flat slot) plus declaration, bucket
-  and variant share one region: `metrics.dedupeHits`, `members[].alias`. One signature
-  declared twice differently is `model-invalid-argument` (it would miss the dedupe).
-  `scales: [..]` (cells) adds scale buckets at the module density and `variants: n` adds
-  detail variants from a source factory `({ variant, scale }) => source` (a plain source
-  scales with its bucket); regions are `<id>` for the bucket nearest 1, variant 0, and
-  `<id>.s<bucket>v<variant>` otherwise, listed in `sheet.families.<id>`.
-  `report.cacheKey` is the DDC key: the bake job's `computeCacheKey` (TS backend identity)
-  over the settings and region keys; undefined when a region has no identity.
-- **Families in `uv.trim`**: pass `region: sheet.families.bolt`; each instance takes the
-  bucket nearest its size (geometric mean against the module size) and maps `fit` there,
-  so sqrt 2 buckets keep density within 2^(1/4) - 1 = 19 %. `variation` picks per instance,
-  from a hash of its centroid (0.1 mm) and `seed`: `variant` ('hash' by default with
-  variants), `rotate` ('hash' or quarter turns; quarter turns on square cells only),
-  `mirror` (mirrored UVs flip the tangent sign; export splits them, and uv.trim does not
-  warn about them), `phase` (strips: a whole-period offset) and `hashTo: true` (the hash in
-  the corner color alpha, the documented per-instance lane a material reads for tint or
-  wear, until the surface contract names mask targets; default off).
-  `tolerance` (default 0.1) sets the density warning.
-- **`trimReport(sheet, meshes, { replaced?, cloneLimit?, bytesPerTriangle?, bytesPerTexel? })`**:
-  attributes each UV island to the region holding its UV centroid (a strip by its band)
-  and reports per region instances, utilization (texels some instance samples), measured
-  density (min, max, mean, spread), scale range and mirrored count; per family clones (more
-  than `cloneLimit`, default 8, instances with one region, one mirroring and one hash
-  color: BK-V7) and, with `replaced` triangles per instance, the break-even
-  (`savedBytes`, `regionBytes` = texels x 4/3 x 2.67, `instancesNeeded`, `worthIt`: BK-V10);
-  for the sheet coverage, used texels, instances, islands outside every region, density
-  spread, unused regions and dedupe counts. Warnings: clones, costly families, unused regions.
-- **Stamps**: `stamp.boltHex({ across, height, chamfer?, rotation?, washer?, margin?,
-  material? })` (the `recipes.hexBolt` head: 45 degree rim chamfer 0.05 x across),
-  `stamp.rivet`, `stamp.hole` (dark slot 'hole', optional countersink; a texture trim, not geometry: `m.hole` cuts the real hole), `stamp.slot`, and
-  the tileable strips `stamp.groove` (v or u profile), `stamp.perforation` (square or
-  staggered), `stamp.treadPlate` (crossed lugs), `stamp.knurl` (crossed V grooves,
-  pyramids; period pitch / sin(angle)) and `stamp.weldBead` (crown with chevron
-  ripples), plus `stamp.text({ text, height, depth })` (`textRegion` outlines rastered by
-  `coverage` at 64 samples per cap height; negative depth engraves) and
-  `stamp.outline({ region, depth, margin?, edge?, samplesPerMeter?, material? })` for any
-  filled `Region2` (outer loops with holes; height = depth x coverage, sloped over `edge`).
-  Outline holes follow even-odd coverage, so their winding is free, but a hole outside its
-  outer loop is rejected with `model-invalid-argument`. Real typefaces enter through
-  `parseTrueTypeFont` and `fontRegion` (static TrueType, quadratic glyf): the reader
-  bounds-checks every table and refuses CFF, collections, variable fonts, point-matching
-  composites and missing `vmtx` with `model-capability-unavailable`. `fontRegion` resolves
-  glyph contours by nonzero winding (TrueType fill rule; overlapping same-direction
-  contours union, so the crossbar of `A` adds no counter) and returns `{ region, missing }`;
-  a `segment-budget` overrun reports `model-work-budget`. Its output is a disjoint
-  `Region2` for `stamp.outline`. Each returns
-  `{ size, tiling?, period?, source, signature }` to spread into a module:
-  `{ id: 'bolt', ...stamp.boltHex({ across: 0.018, height: 0.0075 }).value }`. Shapes are
-  signed distances (planes for polygons, so chamfer faces are exact) with height profiles
-  (flat top with chamfer, spherical dome, floor with walls), raised or cut in order.
-- **Reuse gates** (`trim-reuse.unit.test.ts`, `stamp.unit.test.ts`, `stamp-outline.unit.test.ts`): the analytic M12 head
-  matches the `recipes.hexBolt` bake at p95 0.0 degrees (byte-identical normals) and AO
-  MAE 0.026 (gate 0.035), and a 20 %
-  larger head gives 45 degrees (falsifier); instances from 0.6x to 1.7x stay within 17.9 %
-  of the density with sqrt 2 buckets and drift 66.7 % with one (falsifier); a wall of
-  40 fans and 214 other parts reports 40 fan instances at coverage 0.5656, the fan
-  break-even at 31 instances and the bolt at 3, clones without variation and
-  none with rotate / mirror hashing; stamp strips (knurl included) tile with seam error 0 degrees.
-- **Pitfalls**: map with `uv.trim` before exporting tangents (the frame derives from the
-  UVs); keep a strip's u tiling on strips only (a cell has no repeat); trim each flat run
-  separately (a box's faces are 6 instances by the 30 degree split); a `TrimSheet` keeps
-  the module sources by reference, so bake before mutating a detail model.
+| Goal | Operation |
+|:--|:--|
+| Preserve scale | `m.uv.trim` maps connected runs independently. Seams, sharp edges and turns over `split` (default 30 degrees) separate runs. The default `'metric'` fit on a single cell rejects runs that exceed its size. |
+| Fill a cell | Use `fit: { u: 'fit', v: 'fit' }`. Pass a family of regions to choose a scale per instance. |
+| Continue a strip across parts | Use a region with `tiling: 'u'`, set `axis` along the strip and use `anchor: 'world'`. The U coordinate repeats in physical units. |
+| Sample a flat colour | `m.uv.swatch({ faces, region })` maps each face inside the inset. |
+
+In the info diagnostic, compare `densityU` and `densityV` with the chosen region's
+`targetDensityU` and `targetDensityV` per instance. `metrics.densityDeviation` is the
+largest relative error over all instances and both axes. `metrics.projectionError`
+measures the relative difference between the area-derived density and the geometric
+mean of the two mapped densities. Pass `tolerance: 0.1` to warn about density errors
+above 10%. Without a tolerance the measurements are still available.
 
 ## Thin holes and grilles: `thinHole`, `thinHoleCheck`
 
@@ -704,7 +587,8 @@ settings, so nothing here is a new bake concept.
 | `'recess'` | blind pockets `depth` deep (at most the plate thickness) | detail plate over a floor slab at `-depth`; no opacity map | opaque material with `displacementTexture` from the `height` map (POM or vertex displacement) and the baked normal and AO |
 
 ```ts
-import { bakeMaps, thinHole, thinHoleCheck } from '@forgeax/engine/modeling';
+import { bakeMaps } from '@forgeax/engine/modeling/bake';
+import { thinHole, thinHoleCheck } from '@forgeax/engine/modeling/recipes';
 
 const plan = thinHole({
   width: 0.12, height: 0.12, diameter: 0.007, pitch: 0.011, pattern: 'hex',
@@ -739,9 +623,9 @@ const report = thinHoleCheck(baked.value, plan.value);          // { pass, expec
   stays within `tolerance` of the solid share `1 - openFraction`, so the holes neither
   close nor widen with distance. Recess: the share of mip-0 floor texels is within
   `tolerance` of `openFraction`. A missing map fails.
-- **Expected bake warnings.** An opacity bake reports `ray-miss` (the holes are the misses
-  by design) and `steep-wall` (the hole walls stand along the rays), both warnings. Judge
-  the bake with `thinHoleCheck` and `validate()` of `detail`; do not silence the bake checks.
+- **Reading a vent bake.** Check whether the `ray-miss` clusters line up with the holes.
+  Their walls can account for a large `steepArea`. Compare the measured coverage with
+  `plan.openFraction` and inspect the detail geometry with `validate()`.
 - **Choose by distance.** A hole smaller than about one texel at the closest view cannot
   be resolved: pick `'recess'` or flat shading there. Keep real geometry for holes
   seen at grazing angles at arm's length (classifier `classifyDetail`).
@@ -767,20 +651,22 @@ Design note: `phase2/design-P2-S1-surface-contract.md`.
 
 ### Game UV from the patch domain: `m.uv.fromPatch`
 
-`m.surface` stores the normalized patch domain in `uv1` (the surface parameter that
-`{ mode: 'surface' }` normals read). `m.uv.fromPatch({ mode, zone?, period?, faces? })` rewrites
-`uv0` from it and never writes `uv1`. Patch groups are the faces joined through edges whose
-`uv1` agrees on both sides (a patch border, trim or cut separates groups).
+`m.surface` stores normalized patch coordinates in the separate `domain` corner channel.
+Surface normals and `m.uv.fromPatch({ mode, channel?, zone?, period?, faces? })` read those coordinates.
+`fromPatch` writes `uv0` by default. For a decal that uses the second texture set, call
+`m.uv.fromPatch({ mode: 'intrinsic', channel: 'uv1' })` before assigning the material.
+This keeps the original texture scale on `uv0`. Faces join a patch group across an edge when the patch coordinates
+match on both sides. A discontinuity starts a new group.
 
-| `mode` | uv0 of a group |
+| `mode` | Coordinates written for each group |
 |:--|:--|
 | `intrinsic` | `zone + (s, t)`: each group fills its own unit cell, density follows the parameterization |
 | `conformalScaled` | `zone + ((s - s0) * lu, (t - t0) * lv) / period`: `lu`, `lv` are the group's area-weighted RMS isoparm lengths in meters, `period` (meters per cell, default the largest group extent) is shared, so every patch has one texel density and stays in its cell |
 
 The info diagnostic carries `mode`, `groups`, `faces`, `skipped` (degenerate domains keep their
-uv0, plus a `degenerate-domain` warning), `period` and `densitySpread` (largest over smallest
+existing texture coordinates, plus a `degenerate-domain` warning), `period` and `densitySpread` (largest over smallest
 group density, 1 is uniform). Errors: `model-invalid-argument` with `detail.code` `mode`, `zone`
-`period` or `overflow` (`zone` is an integer cell within +-1024; a result that float32 cannot hold, such as a tiny `period`, fails and writes nothing); `model-precondition` with `no-patch-domain` when a face has no `uv1`. A `period`
+`period` or `overflow` (`zone` is an integer cell within +-1024; a result that float32 cannot hold, such as a tiny `period`, fails and writes nothing); `model-precondition` with `no-patch-domain` when a face has no patch coordinates. A `period`
 below a group's extent makes the result straddle its cell, which `validate({ surface })` reports
 as `zone-straddle`. Gate: `uv-from-patch.unit.test.ts`. Design note:
 `phase2/design-C-BK51-uv-from-patch.md`.
@@ -789,17 +675,16 @@ as `zone-straddle`. Gate: `uv-from-patch.unit.test.ts`. Design note:
 
 `uv0` is the tiling material set (may overlap); `uv1` is the unique unit-square set for lightmaps and decals.
 
-- `m.uv.lightmap({ resolution, padding?, from?, pack?, domain? })` packs the uv0 islands once into uv1: `stack: false` (a lightmap cannot share texels), `normalize: true` (one texel density), one atlas, padding `{ mips: k }` with k the largest keeping the 128-texel mip free of bleeding (override with `padding`). `uv0` is never written. `pack` takes `method`, `rotate`, `snap`. The info diagnostic carries the pack metrics. Check the result with `validate({ surface: { uniqueUv1: true } })` (`uv1-overlap`).
-- `m.uv.channel({ op, from?, to?, faces? })`: `copy` writes `to` from `from`, `swap` exchanges them (unset corners move as unset), `delete` clears `to` (the channel is dropped when no face is left). Channels must have one dimension. Errors: `model-invalid-argument` for a bad op or channel pair; `model-precondition` with `channel-missing` (copy from an absent channel) or `channel-protected` (delete of `uv0`, or any write to the patch-domain carrier).
-- Patch-domain carrier: `m.surface` writes the normalized patch domain to uv1 and the session records uv1 as its carrier (`{ mode: 'surface' }` normals and `uv.fromPatch` read the recorded channel). A `lightmap` on a uv1 that holds the domain fails with `patch-domain-carrier` and changes nothing; `domain: 'copyTo-uv2'` copies uv1 to uv2 (`channel-occupied` if uv2 already has data), packs the lightmap into uv1 and records uv2 as the carrier. Surface-mode normals are identical before and after. `uv.fromPatch` and `surfaceField` (through `report.normalDomain`, pass it as `domain`) read the recorded carrier; `fromPatch` fails with `no-patch-domain` (`detail.carrier`) and writes nothing on faces the carrier does not cover. A later `m.surface` writes the new patches' domain to the recorded carrier (a `domain-carrier` warning; their uv1 is a copy of the domain until `uv.lightmap` runs again). `project`, `unwrap`, `pack`, `auto`, `trim` and `swatch` warn (`domain-overwritten`) when their output `channel` holds the domain of a selected face; they still write it, as before, because the default carrier uv1 is a free channel to them (a refusal broke the shell workflows that project uv1 over rims and patches). Known limit: `surfaceField` called on a bare MeshAsset reads uv1 unless given `domain`. The carrier is session state captured and restored with the patches (a rolled-back `try()` restores it); an FXEM snapshot does not carry it.
+- `m.uv.lightmap({ resolution, padding?, from?, pack? })` packs the uv0 islands once into uv1: `stack: false` (a lightmap cannot share texels), `normalize: true` (one texel density), one atlas, padding `{ mips: k }` with k the largest keeping the 128-texel mip free of bleeding (override with `padding`). `uv0` is never written. `pack` takes `method`, `rotate`, `snap`. The info diagnostic carries the pack metrics. Check the result with `validate({ surface: { uniqueUv1: true } })` (`uv1-overlap`).
+- `m.uv.channel({ op, from?, to?, faces? })` copies, swaps or deletes texture coordinates. A copy from an absent channel reports `channel-missing`. Deleting `uv0` or editing `domain` reports `channel-protected`.
+- After `m.uv.lightmap({ resolution: 256 })`, `uv1` holds the lightmap. You can rerun `m.uv.fromPatch({ mode: 'intrinsic' })` to regenerate material coordinates from the original patch. No copy to `uv2` is needed.
+- When using `m.append`, `arrayGeometry(m, operand, options)` or a Boolean operation, either or both inputs can have lightmaps. Patch coordinates remain independent of the texture channels.
 
-- Joining sessions keeps one patch-domain carrier. `m.append`, `m.array(operand)` and the booleans (`union`, `difference`, `intersection`, `splitBy`) with a session or snapshot operand fail with `model-precondition`, `detail.code` `carrier-mismatch` (`detail.host`, `detail.operand`) and leave the host unchanged when both sides actually hold patch-domain data on different channels, e.g. a moved session (uv2) and an unmoved one (uv1). A session holds patch-domain data when it records patches or has adopted a carrier from a patched operand (as host and as operand alike, so a scratch kit session that only appended a patched session counts, and it keeps counting after its patch faces were deleted). A snapshot records no carrier, so it is derived from its channels (uv2 present: uv2, else uv1; `detail.derived: true`) and is only a heuristic: a user-made uv2 is treated as a moved patch domain. A free host adopts the carrier of the patched session it joins, and of a snapshot only when that carrier is uv2; a uv1-only snapshot never marks a free host (uv1 is the default channel of every lightmapped or projected bare mesh), though it is still compared against a host that holds patch data on uv2. Sessions without patches never conflict: an empty host or a bare/lightmapped box joins any operand in either order. Patches adopted from a session also protect the carrier from `uv.lightmap` (without `domain`) and `uv.channel`; a carrier adopted from a snapshot protects nothing, as the snapshot names no patches. Before the check the join succeeded and `toMesh` then failed with "every face has uv2 values". Run `uv.lightmap` with `domain: 'copyTo-uv2'` on the unmoved session first, or move neither. Known limits: a snapshot of a lightmapped, patch-free mesh that has uv1 reads as uv1 and conflicts with a moved host (the snapshot cannot say whether uv1 is a domain); joining uv1-patch snapshots and then a moved patch snapshot into a free host is not detected (join the sessions, not their snapshots).
-
-Gate: `uv-channel.unit.test.ts`. Design note: `phase2/design-C-BK56-dual-channel-ops.md`.
+See `uv-channel.unit.test.ts` for the four lightmap combinations, channel edits and surface normal checks.
 
 ### Role visibility audit: `m.auditVisibility`
 
-Part roles (`form`, `detail`, `tool`) decide what `lowpoly` keeps and what the bake reads as detail,
+Part roles (`form`, `detail`, `tool`) decide what `buildLowpoly` keeps and what the bake reads as detail,
 and roles can be wrong. `m.auditVisibility({ views?, occluders?, samples?, minVisible?, faces? })`
 returns `Result<VisibilityAudit>` and never changes the session. A part is a vertex-connected
 component of faces that share one role (a `detail` boss welded to a `form` body is its own part, so
@@ -864,51 +749,29 @@ hidden 0.957); the hatch recess is not thin. Gate: `seam-visibility.unit.test.ts
 
 ## Bake verification metrics (tools)
 
-`@forgeax/engine-modeling/tools` (Node only) carries the image metrics that bake gates and
-case reports use. Images are `ColorImage { width, height, rgb }` with sRGB-encoded values in
+`@forgeax/engine/modeling/tools` (Node only) exports the image metrics. Images are `ColorImage { width, height, rgb }` with sRGB-encoded values in
 [0, 1] (`colorImage(width, height, rgba8)` from a readback, `readPng(bytes)` through the
 Engine image decoder); `PixelMask` is one byte per pixel.
 
 | Function | Definition | Validation |
 |:--|:--|:--|
-| `flip(ref, test, { ppd? })` | LDR FLIP, implemented from its published definition: CSF filtering in YCxCz, Hunt-adjusted HyAB color difference with the green-blue normalizer, edge and point feature detectors; `{ mean, p95, map }`, default 67.02 pixels per degree | a published reference pair: mean 0.159697 vs the published 0.159693 (test with `FORGEAX_FLIP_REFERENCE_DIR`; the images are not committed); green against blue is 1 |
 | `ssim(ref, test, mask?)` | SSIM on luma, Gaussian 11 taps sigma 1.5, K1 0.01, K2 0.03 | identity, symmetry, monotonic in noise |
 | `deltaE2000(lab1, lab2)`, `imageDeltaE(ref, test, mask?)`, `srgbToLab` | CIEDE2000, D65 sRGB | all 34 published pairs within 5e-5 |
 | `shimmer(frames, mask?)` | mean per-pixel temporal standard deviation of luma over frames rendered at sub-pixel camera offsets (BK-V6 proxy) | 0 on still frames; an aliasing checker rises |
 | `heatmapPng(map, width, height, max, mask?)` | an error map as a PNG (Engine PNG encoder), masked pixels gray | decoder round trip |
 
-Silhouette IoU from ID / alpha passes is the kernel's `maskIoU` (one owner). Sizes that differ are a `RangeError` (a caller bug, as in the other tools).
+For silhouettes from ID or alpha passes, use `maskIoU` from `@forgeax/engine/modeling/recipes`.
+Compare masks at the same resolution.
 
-## Golden bakes and `model.bake`
-
-`goldenCase(shape, uvResolution?)` (`./tools`) builds a low-poly base with uv0 and a dense
-detail of an analytic surface: `sphere` (r 0.5), `cylinder` (r 0.4, height 1, hard rims),
-`bevelledBox` (unit box, edges rounded with r 0.1) and `torus` (0.5 / 0.2), with their
-`GOLDEN_SURFACES` (signed distance and exact normal). `goldenReport(case, bakeResult,
-{ resolution, distance, ao? }, thresholds?)` decodes every texel the base's uv0 covers
-through the shaders' `applyTBN` with the exported frame, compares it in object space with
-the analytic normal where the bake ray from `distance` outside along the base normal meets
-the true surface, and compares the AO texel with the analytic open fraction of the same
-ray cone (a 24 x 24 quadrature with sphere-traced visibility and the bake's attenuation,
-`ao.attenuation` default `'linear'`; convex shapes are exactly open). The report is `{ pass, texels, normal: { p50, p95, p99, max }, ao: { mae, max },
-issues }`; issues are `bake` warnings (`golden-normal`, `golden-ao`) beyond the gates
-(p95 3 and p99 8 degrees, AO MAE 0.05).
-
-Measured at 128 px with defaults (`golden.integration.test.ts`): sphere and torus p95 under
-0.7 degrees, bevelled box 2.7 (its 12-segment bevel facets), torus AO MAE 0.0006 at 64
-rays (linear attenuation). Falsifiers: a faceted detail fails the normal gate, half the AO distance misses the
-AO truth (MAE 0.007), a mirrored tangent handedness is far off. A hard-rimmed cylinder
-passes with the default averaged rays (max under 1 degree; before S1b they baked the cap
-into the first side row).
+## Inspect a bake
 
 `forgeax model bake --source a.pack.ts --base <session> --detail <session> --resolution N`
 (`model.bake`) captures both sessions, bakes them with `bakeMaps` (the bake options as
 arguments: `maps`, default normal and AO, `samples`, `distance`, `gutter`, `filter`,
-`normals`, `detailNormals`, `ao`) and returns the `forgeax.model.bake/1` report: `pass`,
-the sessions and outputs, the job metrics (ray hit ratio, covered, rays hits, nearest,
+`normals`, `detailNormals`, `ao`) and returns a `forgeax.model.bake/2` report with
+the sessions and outputs, the job metrics (ray hit ratio, covered, ray hits, nearest,
 cache key), per-map channel statistics, and `issues` (`validate({ bake })` on the base and
 the bake's own warnings). `--out <dir>` writes `<map>.png` (level 0, project-relative;
 paths outside the project are `tool-invalid-args`). `--compare true` adds `model.render`
 argument pairs of the high and low sessions over the front, three-quarter, top and grazing
-views (`BAKE_COMPARE_VIEWS`) for visual review; the deterministic gate is the golden
-harness, and the metrics above compare renders.
+views (`BAKE_COMPARE_VIEWS`). Compare those views under the same lighting.

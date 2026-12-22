@@ -1,14 +1,8 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import {
-  Camera,
-  DEFAULT_STANDARD_PROFILE,
-  MeshFilter,
-  MeshRenderer,
-  perspective,
-} from '@forgeax/engine-render';
-import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
+import { DEFAULT_STANDARD_PROFILE, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import {
   applyStandardCompatOutputPolicy,
@@ -24,7 +18,7 @@ import {
 import { buildTimingObservationFromData } from '../kernel-compat-inspection';
 import {
   createKernelDynamicGeometryController,
-  extractSubmittedDisplayMapping,
+  freezeDisplayCamera,
   inspectCanvasExtentForDraw,
   normalizeLinearHdrReadback,
   startNonBlockingShaderManifest,
@@ -47,17 +41,16 @@ describe('kernel compat surface helpers', () => {
       height: 64,
     });
 
-    const world = new World();
-    registerPropagateTransforms(world);
-    const camEntity = world
-      .spawn(
-        { component: Transform, data: { pos: [0, 0, 4] } },
-        { component: Camera, data: perspective({ fov: Math.PI / 3, aspect: 96 / 64 }) },
-      )
-      .unwrap();
-    world.update(1 / 60).unwrap();
-
-    const mapping = extractSubmittedDisplayMapping(world, 96, 64, Number(camEntity));
+    const matrix = new Float32Array(16);
+    matrix[0] = 1;
+    const mapping = freezeDisplayCamera(
+      { position: [0, 0, 0], viewProj: matrix, clearColor: [0, 0, 0, 1], exposure: 1 },
+      96,
+      64,
+    );
+    matrix[0] = 3;
+    expect(mapping.camera?.viewMatrix[0]).toBe(1);
+    expect(mapping.camera?.far).toBe(1000);
     expect(mapping.width).toBe(96);
     expect(mapping.height).toBe(64);
     expect(mapping.camera?.projection).toBe('perspective');

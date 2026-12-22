@@ -68,7 +68,7 @@ export function recordPlanarCaptureBackground(
           texture: cap.outputTextureId,
           loadOp: 'clear',
           storeOp: 'store',
-          clearColor: [0, 0, 0, 1],
+          clearColor: [0, 0, 0, 0],
         },
       ],
     });
@@ -96,7 +96,7 @@ export function recordPlanarCaptureBackground(
           texture: cap.outputTextureId,
           loadOp: 'clear',
           storeOp: 'store',
-          clearColor: [0, 0, 0, 1],
+          clearColor: [0, 0, 0, 0],
         },
       ],
     });
@@ -137,7 +137,7 @@ export function recordPlanarCaptureBackground(
           texture: cap.outputTextureId,
           loadOp: 'clear',
           storeOp: 'store',
-          clearColor: [0, 0, 0, 1],
+          clearColor: [0, 0, 0, 0],
         },
       ],
     });

@@ -52,7 +52,7 @@ fn cloud_mode0_noise(atlas: texture_2d<f32>, tracePosition: vec2f, phase: f32, v
 // The reference budget is CLOUD_BASE_SAMPLE_COUNTS.view in the render policy.
 // Below it, taper the strength cubically to suppress coarse-step flicker while keeping all eight phases.
 fn cloud_mode0_view_sample_phase(noise: f32, viewSampleBudget: f32) -> f32 {
-  let budgetRatio = clamp(viewSampleBudget / 96.0, 0.0, 1.0);
+  let budgetRatio = saturate(viewSampleBudget / 96.0);
   return mix(0.5, noise, budgetRatio * budgetRatio * budgetRatio);
 }
 

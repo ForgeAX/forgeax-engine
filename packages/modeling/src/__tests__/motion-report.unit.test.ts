@@ -39,10 +39,10 @@ describe('Rig.motionReport and retired API boundary (D28, D29, D30, D32)', () =>
     });
     expect(report.ok).toBe(true);
     if (!report.ok) return;
-    expect(report.value.issues).toEqual([]);
     expect(report.value.concurrency).toBe(1);
     expect(report.value.frames).toBe(24);
     expect(report.value.groups.arm?.length).toBeGreaterThan(0);
+    expect('issues' in report.value).toBe(false);
   });
 
   it('omits retired D28/D29/D30/D32 exports from the public package entry', () => {

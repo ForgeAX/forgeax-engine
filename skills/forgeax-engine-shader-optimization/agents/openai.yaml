@@ -1,0 +1,4 @@
+interface:
+  display_name: "ForgeAX Shader Optimization"
+  short_description: "Specialize generated shaders and verify GPU cost"
+  default_prompt: "Use $forgeax-engine-shader-optimization to trace a rendered draw, optimize its generated shader and verify the result."

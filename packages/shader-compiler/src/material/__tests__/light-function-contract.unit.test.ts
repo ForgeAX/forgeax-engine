@@ -233,7 +233,7 @@ describe('Light Function composition and 3-variant cooking', () => {
 #import forgeax_material::parameters::{material}
 fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
   let d = length(input.uv - vec2<f32>(0.5));
-  return vec3<f32>(clamp(1.0 - d * 2.0, 0.0, 1.0)) * material.intensity;
+  return vec3<f32>(saturate(1.0 - d * 2.0)) * material.intensity;
 }`;
     const composed = composeLightFunctionSource({
       material: 'mat-radial',

@@ -10,6 +10,7 @@ import {
 import type { AssetGuid, SceneAsset, SceneEntity } from '@forgeax/engine/types';
 import { ok } from '@forgeax/engine/types';
 import { assetGuid, guidText, PACKAGE_IDS, SUN_OUTGOING_DIRECTION } from './shared/asset-refs.ts';
+import { ironSphereCenter, ironSphereRadius } from './shared/iron-sphere.ts';
 import { PLAYER_COLLIDER, PLAYER_RIG } from './shared/player-rig.ts';
 import {
   CAMERA_DISTANCE,
@@ -95,12 +96,12 @@ function showcaseScene(): SceneAsset {
         'iron-sphere',
         'Rusted Iron Sphere',
         assetGuid(PACKAGE_IDS.geometry, 'mesh/iron-sphere'),
-        [0, 1, 2.4],
+        ironSphereCenter,
         [1, 1, 1],
         [0, 0, 0, 1],
         {
           RigidBody: { type: RigidBodyTypeValue.static },
-          Collider: { shape: ColliderShapeValue.sphere, radius: 1, friction: 0.86, restitution: 0 },
+          Collider: { shape: ColliderShapeValue.sphere, radius: ironSphereRadius, friction: 0.86, restitution: 0 },
         },
       ),
       keyed('sun', {
@@ -137,7 +138,7 @@ function showcaseScene(): SceneAsset {
       keyed('sphere-reflection', {
         components: {
           Name: { value: 'Iron Sphere Reflection' },
-          Transform: { pos: [0, 1, 2.4] },
+          Transform: { pos: ironSphereCenter },
           ReflectionProbe: {
             halfExtents: [3, 3, 3],
             resolution: 128,

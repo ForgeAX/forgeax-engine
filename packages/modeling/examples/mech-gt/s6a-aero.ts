@@ -1,4 +1,5 @@
 import { type Model, model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { BODY_NOSE, BODY_TAIL, bodyPoint, NOSE, planHalf } from './s3-rough.ts';
 
 /**
@@ -62,7 +63,7 @@ export function frontSplitter(): Model {
   const m = model();
   // Drawn in XY as (x, z) and extruded along +Z; turning +90 about X lays it flat with its top at y = 0.
   m.extrudePolygon({ points: outline, depth: SPLITTER.thickness, label: 'front-splitter', tag: 'part:bumper-center', material: 'carbon' });
-  m.rotate(sel.all(), 'x', 90);
-  m.translate(sel.all(), [0, top, 0]);
+  m.transform(sel.all(), rotateMatrix('x', 90));
+  m.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, top, 0, 0, 1, 0]);
   return m;
 }

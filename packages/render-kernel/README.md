@@ -9,10 +9,21 @@ ForgeAX RenderKernel V1 binary ABI:
 - Fixed 4-BGL layout contract (`[view, material, mesh-array, instances]`) with
   128-bit integer `PsoKey` lookup.
 - Synchronous `cull()` returning a frame-scoped `CullId` and lightweight summary.
+- Bounded, indexed opaque Scene4Bgl batches retain the mesh-local box in an
+  optional 24-byte tail of `OP_SET_INSTANCES`. For compatible main and shadow
+  passes, a compute pass compacts scene row IDs per view, preserving order.
+  Indexed indirect draws consume the visible count without CPU readback.
+  The planner reports upper bounds. Inspect `instance-frustum.draws` for
+  executed counts. Missing bounds, incompatible layouts, competing HZB row
+  sources or unsupported indirect first-instance retain the direct path.
 - Zero-allocation imperative `FrameRecorder` writing a compact `Uint32Array`
   command stream with two-pass linear transient RT pooling, conflict detection,
   compatible raster pass batching, `CMD_DRAW_RENDERERS` sorting/instancing, and
   shared-handle RHI passthrough.
+  Adjacent raster passes can share their attachments. An ordinary `when` remains
+  a boundary. A pure frame predicate may opt into `allowEarlyWhen` for the last
+  color-only load/store pass, with no resolve. The graph evaluates it once before
+  preparing the batch. A skipped tail contributes no bindings, draws or GPU label.
 - `wgpu` as the sole RHI execution authority:
   - Browser, Worker, and WeChat Mini Game execute through the unified WASM
     `kernel-wgpu` backend (`packages/render-wasm`: WebGPU via `web-sys` `GPUDevice`,
@@ -21,16 +32,172 @@ ForgeAX RenderKernel V1 binary ABI:
     `rust/crates/kernel-wgpu` (Metal / DX12 / Vulkan / GLES + hardware Ray Query),
     with window and device services supplied by `@forgeax/engine-native-runtime`
     (and `@forgeax/engine-render-kernel/native-cabi` for the standalone V8 Host).
+- **Native atomic visibility.** Check `kernel.supportsTextureAtomic64` on creation
+  and after device recovery. Only a device with `SHADER_INT64`, `TEXTURE_ATOMIC`
+  and `TEXTURE_INT64_ATOMIC`, compute support and writable fragment storage
+  can use `TEXTURE_FORMAT_R64_UINT` for a single-mip, single-sample 2D texture.
+  Bind the same texture as `{ format: 'r64uint', access: 'atomic' }` with explicit
+  fragment and compute visibility. Recreate the texture and programs after
+  recovery. If the capability is absent, keep the hardware raster path.
+- **Native mesh deformation.** Call `kernel.assets.setMeshExternalVertexBuffer(mesh, output)`
+  before the draw that should read the deformed vertices in slot 0. Pass `undefined`
+  to restore the original mesh before retiring the output. The buffer must remain
+  alive through its last draw. In a frame capture, inspect the resolved
+  `setVertexBuffer` command for that slot. See the [native ABI mapping](../native-runtime/README.md#mesh-deformation).
 - Frame capture & native replay via `@forgeax/engine-rhi-debug`:
   - WASM WebGPU / Node Dawn attaches `attachGpuDeviceRecorder` through `gpuDeviceObserver` (with a headless WebGPU Twin on WebGL2 hosts with WebGPU, or an `FXKJ` kernel call journal on WebGL2 hosts without WebGPU).
   - Native Rust `NativeRenderKernel.captureRhiFrame(options)` (`packages/render-kernel/src/desktop/core.ts`) captures direct `kernel-wgpu` frames—including hardware Ray Query (`BLAS` / `TLAS`)—into v7 `.rhitape` via `rust/crates/rhi-tape-recorder` (`#![cfg(not(target_arch = "wasm32"))]`, `+0` WASM bytes) and the deadlock-free two-phase C-ABI (`kernel_arm_rhi_capture` / `kernel_take_rhi_capture` across Node-API and V8 C-ABI).
   - Native Rust `openNativeRhiReplaySession` (`@forgeax/engine-render-kernel/native`, backed by `rust/crates/rhi-tape-replayer` over C-ABI) replays v7 `.rhitape` artifacts—including hardware Ray Query acceleration structures (`BLAS` / `TLAS`)—directly on native `wgpu`, while `rust/crates/wgpu-ray-query` owns native Ray Query conformance and reference verification.
+
+Native Ray Query culls static instance batches by the retained row bounds.
+Each admitted member shares the row's BLAS and gets a TLAS slot and a matching
+hit record, up to the device limit. Local matrices use the raster path's
+parent transform. World-space matrices pass through unchanged. Motion history
+uses the object ID and member ordinal within the batch, so it assumes stable
+member order across submissions.
+
+The native Lumen Surface Cache gives each eligible rigid member its own
+MeshCards group. The parent supplies mesh and material metadata. Capture
+uses the member's current GPU object row. When a batch moves in storage, its
+mapping follows the new range. Removed members release their pages, and
+changes to member transforms or shading inputs invalidate affected cards.
+A hit without an admitted group carries the invalid index, including frames
+that do not request the cache. Page residency and capture still depend on the
+atlas and frame budgets. When a visible card requests a smaller mip, its
+previous pages stay mapped until the replacement fits both the physical
+atlas and the current frame’s capture atlas. A deferred resize retries on
+the next frame while the card remains visible. The cache releases culled
+cards before it processes feedback from earlier views.
 
 For a muted native video backdrop, `openNativeVideo` accepts a local
 single-track AVC MP4. It decodes on a worker with bounded frame read-ahead.
 Start a `NativeVideoLayer` with the decoder, install its feature before the
 UI overlay and call `update` on the host frame clock. Stop the layer when its
 owner retires or switches the clip. Playback uses decoded 8-bit RGBA frames.
+
+## Forward pass pipeline constants
+
+Built-in scene materials that declare the fragment override `fx_pass_variant`
+opt in with material state bit 14. For a Forward opaque draw using that
+material's own shader, the planner copies draw flag bits 9–14 to PSO state
+bits 24–29 and removes the opt-in. For ordinary keys the low three bits select
+the primary directional shadow filter. Zero keeps the module's filter
+default. The other three bits encode mutually exclusive lighting choices.
+
+| Value | Light access |
+| --- | --- |
+| 0 | Full directional and local spans, including unknown layouts |
+| 8 | The only source light is directional. Read row zero directly |
+| 16 | Locals are present, with at most one directional. Omit further directional iterations |
+| 32 | No locals were admitted. Use the directional span, preserving source rows |
+
+The mobile 3×3 filter uses the reserved high-bit combination 48. The
+low three bits then represent the lighting values above divided by eight.
+Bit 8 disables inline SSR only when no history slot exists and deferred
+SSR is disabled. In that bank, a three-bit complement encodes a view with
+no scene probe or planar capture. The normal families use zero or one set
+bit and their complements use two or three. For example, the single-sun key
+57 becomes 62. Unknown scene bindings, a live capture, or either pending
+planar resource keeps the original key. The environment cube remains active.
+A local light budget of zero cannot promote a directional to source row zero.
+
+The executor supplies the constant at pipeline creation. Views with different
+light lists and filters can reuse the same material. Custom shaders, shader
+overrides and shadow casters keep their existing keys. Speculative scene prewarming skips opted-in
+materials until the draw supplies the view's lighting settings.
+
+### Forward depth scheduling
+
+Mobile Forward defaults to `forwardPrepass: 'auto'` for every quality tier. Set
+`rendering.forwardPrepass` to `true` to force early depth or `false` to suppress
+it and the effects that require it. Direct output and externally supplied depth
+retain their own depth contracts. Desktop and XR retain their profile defaults.
+
+In a single-sample view the opaque pass clears and writes depth unless an earlier
+reader needs the complete view. Projected screen shadows, contact shadows,
+pre-lighting SSAO and inline SSR require early depth. Velocity can produce it
+itself. Direct shadow-map sampling, late decals, sky and aerial composition can
+use the normal opaque path. At 4x MSAA a late single-sample depth reader can
+still require a depth resolve or a separate center-sample pass. Position-only
+vertex support controls how to draw depth, not whether a mobile view needs it.
+
+### Forward ambient occlusion
+
+The effective AO scale participates in the Forward graph key only for views
+using AO. A scale below one selects a reduced visibility pass and a full-size
+resolve before opaque lighting or directional shadow composition. The resolved
+mask can use the same lighting bindings as a full-size view.
+
+### Forward light indices
+
+The standard renderer prepares directional and local indices for each view.
+In the scene storage header, words 9 and 10 hold the directional span offset
+and count. Word 8 locates the local index list. A zero grid width selects a
+flat list with the count in word 3. A nonzero width selects the cell range.
+The source light rows keep their original order for shadow and modifier lookup.
+
+Both synchronous and pipelined submissions stage changed indices in the scene
+delta. A camera edit can change the grid even when no lights changed. Only an
+accepted delta advances the comparison copy. A rejected delta owns a snapshot
+for retry, so rebuilding the next view cannot mutate its pending indices.
+
+### Native screen UI
+
+The mobile V8 player selects Blitz GPU recording on Vulkan and Metal when the native document reports Vello GPU support. The standard renderer owns one dynamic target. A clean paint retains the last accepted revision. Layered recordings draw over the final surface via `screen-native-ui`. A full-scene Vello recording needs that pass followed by a read of its output in `screen-ui-composite`. The two routes use different graph keys. CPU documents and GLES keep the RGBA route.
+
+When a single fullscreen draw writes the swapchain and the next command overlays retained tiles or vector layers, the executor can draw both in the same render pass. FXAA still filters the scene before the UI. The capture and GPU timing label is `kernel.fullscreen + kernel.ui-compositor.quads` for the combined work. A new raster, a backdrop filter, a promoted canvas, an alternate target or an intervening command keeps the separate UI pass.
+
+A pooled UI tile or vector layer keeps one bind group for its own view and last sampler. A sampler change replaces the binding. Texture eviction or replacement releases it with the texture. Trimming transient pipelines keeps the layout and samplers alive. Canvas and external scene inputs still bind their current views on each draw.
+
+Check a changing label, translucent controls and foreground restoration on the physical device. A successful paint or a GPU-capable document alone does not verify presentation. Measure the first record separately from steady updates because raster pool and pipeline setup can delay the loading screen.
+
+### Recording and submission
+
+The standard renderer records the graph once per view. Immediate culling and
+packed culling share the same ordering for cascades, planar captures and the
+main view. The calling thread can be a local runtime or a Render Worker. The
+kernel independently selects how to submit the recorded work.
+
+`KernelScenePublication` owns the accepted scene revision, light and cluster
+tables, sort configuration and shadow invalidation. A rejected delta retains
+its bytes and shadow change for retry before later edits. A successful FIFO
+handoff advances the published scene. The external async API marks this
+acknowledgement with `queued: true` and keeps its existing admission status.
+It has no executed draw counts. Use `flush()` to check deferred errors.
+Readbacks and consumers of submission history require a real receipt.
+
+### Android display submission
+
+The Android V8 player opts into `queueDisplaySubmission` for single-view
+display draws. The render thread receives culls, commands and uniforms in
+one packet. One outstanding receipt can overlap the next game update. The
+next draw joins before reusing frame state. A timer polls the last receipt
+when no further draw arrives. Resizes, batched views, offscreen targets and
+synchronous readbacks use the immediate path.
+
+A display receipt can settle after the final GPU queue submission, before
+the render thread calls `present`. The thread still owns the acquired surface,
+presentation, in-flight limits and resource retirement. Later commands, reads
+and synchronous surface detach stay behind that work on the same FIFO. Capture,
+pass timing, pending readbacks, mobile compilation bursts and post-trim drains
+keep the full worker boundary. A rejected frame resolves its own `completed`
+promise with an error and cannot advance renderer history.
+
+The receipt's `encodeSubmitUs` stops at its reply boundary. The render thread's
+completed-frame counters include the remaining work and can trail the receipt.
+For phone comparisons, match the moving scene and measure both the next scene
+commit and actual presentation intervals. Measure GPU execution separately.
+
+### Native submission timing
+
+A native frame can submit several command buffers before the final one.
+For a single-view stream, each intermediate finish, queue submission and
+blocking poll is counted in HAL encoding, submission and GPU wait respectively.
+These are host-clock intervals. A wait can include earlier queued work and
+does not replace a GPU timestamp. Android GLES keeps the one-operation limit
+on cold, compiling, post-trim and batched frames. Warm render passes use a
+four-operation threshold. Transfer, mip-generation and compute thresholds
+and the blocking drain at each boundary are unchanged.
 
 ## SDK & Native Binary Distribution Contract
 
@@ -48,3 +215,15 @@ Published `@forgeax/engine` npm tarballs are single-package, cross-platform arch
   - Pre-capture snapshots use a two-phase Read-Before-Write (RBW) strategy: potentially GPU-writable resources are snapshotted Smallest-First at frame begin (prioritizing storage & single-mip targets ahead of mipmapped static PBR textures), write-before-read and unreferenced seeds are pruned at frame end, and referenced read-only static assets are read back at frame end. Resources exceeding `maxResourceBytes` (default 128 MiB) or `byteBudget` (default 2 GiB) are recorded in `unseededResources` (`omitted: true`) and begin replay at zero.
 - **Two-phase C-ABI & Cargo feature gating**: Both `@forgeax/engine-render-kernel/native` (Node-API) and `@forgeax/engine-render-kernel/native-cabi` (V8 Host) drive `kernel_arm_rhi_capture` / `kernel_take_rhi_capture`. `forgeax-render-kernel-wgpu/rhi-debug` is enabled in `forgeax-native-runtime`'s `default` dev/desktop feature set and disabled in `c-abi-only` static release builds for zero release overhead.
 - **HWRT & CLI replay**: Hardware Ray Query (`BLAS` / `TLAS`) frames captured via `captureRhiFrame` inspect and replay through `forgeax rhi` (`rhi.summary`, `rhi.inspect`, `rhi.read`, `rhi.timing`) backed by native Rust `.rhitape` v7 replay. See compiled coverage in `packages/render-kernel/src/__tests__/native-rhi-capture.unit.test.ts` and `packages/devkit/src/__tests__/rhi-debug-native-capture.integration.test.ts`.
+
+## Orthographic shadow geometry
+
+Set `clusterLod.reuseShadowCuts` on a standard profile to opt into the
+[flat shadow selection cache](../render/features/cluster-lod.md#flat-selection-and-shadow-reuse).
+The renderer publishes encoded results only on successful submission, including
+the outer boundary of a composite frame. This optimization keeps shadow map
+updates independent of index selection.
+
+## Streamed mesh revisions
+
+The [asset bridge](src/host-bridge/asset-bridge-core.ts) resolves a stable mesh handle to the published mesh and section table. An instance may bind more material slots than that table uses. Generate rows for its published sections and resolve the slot of each section independently. A new cut can change the row count. The [publisher](src/pipeline/cluster-lod/cluster-lod-streaming-publisher.ts) accounts for both revisions until the last reader of the prior mesh completes. A rejected registration leaves the last complete version available.

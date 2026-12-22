@@ -1,7 +1,10 @@
 // Fullscreen Cluster LOD & Visibility Buffer debug visualizer pass for KernelViewportOutputController.
 // Zero cost in 'lit' mode (installed only when viewport output feature is active and guarded by when()).
 
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type {
+  ClusterLodBatchDispatchPlan,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
 import { buildClusterVisibilityViewportWgsl } from '@forgeax/engine-shader/kernel-srp';
 import type { KernelAssetApi } from '../contract.js';
 import {
@@ -19,6 +22,7 @@ import type {
   KernelRenderGraphBuilderLike,
 } from '../graph/types.js';
 import type { BindingSetId, BufferId, ShaderProgramId, TextureId } from '../handles.js';
+import { forEachClusterTriangleRange } from '../pipeline/cluster-triangle-ids.js';
 import {
   isClusterOrVisibilityViewportMode,
   type ViewportOutputMode,
@@ -26,6 +30,8 @@ import {
 
 export interface ClusterVisibilityVisOwned {
   readonly shader: ShaderProgramId;
+  triangleShader?: ShaderProgramId | undefined;
+  readonly createTriangleShader: () => ShaderProgramId | undefined;
   readonly dummyU32: TextureId;
   readonly dummyRg32u: TextureId;
   readonly dummyRgba32u: TextureId;
@@ -54,6 +60,8 @@ export function clusterVisibilityModeIndex(mode: ViewportOutputMode): number {
       return 7;
     case 'cluster-lod-overview':
       return 8;
+    case 'geometry-routing':
+      return 9;
     default:
       return -1;
   }
@@ -100,9 +108,20 @@ export function createClusterVisibilityVisResources(
     createdTex.push(r.value);
   }
 
-  const uboBuf = new ArrayBuffer(32);
+  const uboBuf = new ArrayBuffer(48);
   return {
     shader: sh.value,
+    createTriangleShader: () => {
+      const result = assets.registerShaderProgram({
+        code: buildClusterVisibilityViewportWgsl(true),
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: [hdrFormat],
+        label: `${featureName}.cluster-triangles`,
+      });
+      return result.ok ? result.value : undefined;
+    },
     dummyU32: createdTex[0] as TextureId,
     dummyRg32u: createdTex[1] as TextureId,
     dummyRgba32u: createdTex[2] as TextureId,
@@ -118,6 +137,7 @@ export function destroyClusterVisibilityVisResources(
 ): void {
   if (res === undefined) return;
   assets.destroyShaderProgram(res.shader);
+  if (res.triangleShader !== undefined) assets.destroyShaderProgram(res.triangleShader);
   assets.destroyTexture(res.dummyU32);
   assets.destroyTexture(res.dummyRg32u);
   assets.destroyTexture(res.dummyRgba32u);
@@ -171,10 +191,26 @@ export function installClusterVisibilityVisPass(args: {
     cvOwned.dummyRgba32u,
   );
   if (!clVisH.ok) return clVisH;
+  const routingH = resolveOptU32Tex(
+    'geometry-routing-id',
+    'rgba32uint',
+    'dummy-routing-id',
+    cvOwned.dummyRgba32u,
+  );
+  if (!routingH.ok) return routingH;
 
   let bgId = 0;
+  const triangleGroups: BindingSetId[] = [];
+  const batches = new Map<BufferId, ClusterLodBatchDispatchPlan>();
   const reads: KernelGraphTextureRef[] = [
-    ...new Set<KernelGraphTextureRef>([src, depthV, hitH.value, maskH.value, clVisH.value]),
+    ...new Set<KernelGraphTextureRef>([
+      src,
+      depthV,
+      hitH.value,
+      maskH.value,
+      clVisH.value,
+      routingH.value,
+    ]),
   ];
   const passRes = builder.addRasterPass('viewport-output-cluster-visibility', {
     when: () => isClusterOrVisibilityViewportMode(getMode()),
@@ -183,6 +219,7 @@ export function installClusterVisibilityVisPass(args: {
       { target: outHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
     ],
     prepare: (frame, res) => {
+      triangleGroups.length = 0;
       const mIdx = clusterVisibilityModeIndex(getMode());
       if (mIdx < 0) {
         bgId = 0;
@@ -199,18 +236,46 @@ export function installClusterVisibilityVisPass(args: {
       cvOwned.uboF32[5] = fp.near;
       cvOwned.uboF32[6] = fp.far;
       cvOwned.uboU32[7] = 0;
-      const sl = res.writeUniform(cvOwned.uboBytes);
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, sl.offset, sl.length);
-      res.bindTexture(b, 1, src);
-      res.bindTexture(b, 2, depthV);
-      res.bindTexture(b, 3, hitH.value);
-      res.bindTexture(b, 4, maskH.value);
-      res.bindTexture(b, 5, clVisH.value);
-      bgId = b.finish();
+      const bind = (metadata?: BufferId) => {
+        const sl = res.writeUniform(cvOwned.uboBytes);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, sl.offset, sl.length);
+        res.bindTexture(b, 1, src);
+        res.bindTexture(b, 2, depthV);
+        res.bindTexture(b, 3, hitH.value);
+        res.bindTexture(b, 4, maskH.value);
+        res.bindTexture(b, 5, clVisH.value);
+        res.bindTexture(b, 6, routingH.value);
+        if (metadata !== undefined) b.bindBuffer(7, metadata);
+        return b.finish();
+      };
+      bgId = 0;
+      const vb = frame.visibilityBufferPlan;
+      const cl = frame.clusterLodMainPlan;
+      if ((mIdx !== 0 && mIdx !== 3) || !vb?.active || !cl?.active) {
+        bgId = bind();
+        return;
+      }
+      cvOwned.triangleShader ??= cvOwned.createTriangleShader();
+      if (cvOwned.triangleShader === undefined) {
+        bgId = bind();
+        return;
+      }
+      forEachClusterTriangleRange(vb, cl, batches, (firstHit, count, firstMeta, batch) => {
+        cvOwned.uboU32[4] = firstHit;
+        cvOwned.uboU32[5] = count;
+        cvOwned.uboU32[6] = firstMeta;
+        cvOwned.uboU32[7] = batch.debugTriStride;
+        cvOwned.uboU32[8] = triangleGroups.length === 0 ? 0 : 1;
+        triangleGroups.push(bind(batch.debugBufferForEmit));
+      });
+      if (triangleGroups.length === 0) bgId = bind();
     },
     encode: (pass) => {
       if (bgId !== 0) pass.drawFullscreen(cvOwned.shader, bgId as BindingSetId);
+      if (cvOwned.triangleShader !== undefined) {
+        for (const group of triangleGroups) pass.drawFullscreen(cvOwned.triangleShader, group);
+      }
     },
   });
   if (!passRes.ok) return passRes;

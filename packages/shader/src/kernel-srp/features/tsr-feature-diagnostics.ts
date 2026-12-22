@@ -1,9 +1,14 @@
 import { deriveGroup0LayoutFromWgsl } from '../../kernel/index.js';
-import { TSR_DIAGNOSTIC_CAPTURE_WGSL } from '../../tsr-source.js';
+import {
+  TSR_DIAGNOSTIC_CAPTURE_NO_ATOMICS_WGSL,
+  TSR_DIAGNOSTIC_CAPTURE_WGSL,
+} from '../../tsr-source.js';
 import type {
+  KernelGraphBufferHandle,
   KernelGraphTextureHandle,
   KernelGraphTextureRef,
   KernelOwnedAssetApi,
+  KernelRenderFeatureStage,
   KernelRenderGraphBuilderLike,
 } from '../kernel-interfaces.js';
 import {
@@ -19,6 +24,26 @@ import {
 } from '../kernel-primitives.js';
 import { resolveRenderScaledExtent } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
+import {
+  computeTsrPrevAtomicBufferBytes,
+  computeTsrReprojectionFieldBytes,
+} from './tsr-atomic-buffers.js';
+import {
+  TSR_HISTORY_PEER_BYTES_PER_PIXEL,
+  TSR_INPUT_BYTES_PER_PIXEL,
+} from './tsr-graph-targets.js';
+import {
+  clampTsrMaxHistorySamples,
+  computePersistentBytesForScale,
+  computeTsrHistoryUpdateQuota,
+  resolveTsrEffectiveHistoryScale,
+  resolveTsrPresetDefaults,
+  type TsrComputedHistoryUpdateQuota,
+  type TsrHistoryScaleDowngradeReason,
+  type TsrHistoryUpdateQuality,
+  type TsrQualityPreset,
+  type TsrRejectionAntiAliasingQuality,
+} from './tsr-history-quota.js';
 
 const DIAG_TEX_USAGE = 0x01 | 0x04 | 0x08; // COPY_SRC | TEXTURE_BINDING | STORAGE_BINDING
 const DIAG_BUF_USAGE = 0x08 | 0x40; // COPY_DST | UNIFORM
@@ -114,33 +139,186 @@ export interface DecodedTsrDiagnosticAtlas {
   at(outputX: number, outputY: number): DecodedTsrDiagnosticPixel | undefined;
 }
 
+export type TsrHistoryColorFormatPolicy =
+  | 'alpha-requires-rgba16float'
+  | 'webgpu-compute-storage-write-rgba16float'
+  | 'no-alpha-rg11b10ufloat'
+  | 'raster-rgba16float';
+
+export interface ResolvedTsrHistoryColorFormat {
+  readonly requestedFormat: GPUTextureFormat;
+  readonly effectiveFormat: GPUTextureFormat;
+  readonly bytesPerPixel: 4 | 8;
+  readonly supportsAlpha: boolean;
+  readonly policy: TsrHistoryColorFormatPolicy;
+  readonly fallbackApplied: boolean;
+  readonly fallbackReason: string | null;
+}
+
+/**
+ * Resolves the reachable TSR history color texture format before allocation:
+ * - Alpha preservation (`supportsAlpha: true`) unconditionally requires `rgba16float`.
+ * - Compute lane (`useCompute: true`) binds `texture_storage_2d<rgba16float, write>` in
+ *   `tsr-reconstruct{,-lean}.wgsl` and `tsr-resolve.wgsl`, so `rg11b10ufloat` is not reachable
+ *   on compute storage writes and falls back to `rgba16float` before allocation.
+ * - Raster MRT lane (`useCompute: false`) can use `rg11b10ufloat` only when alpha is not required
+ *   and `rg11b10ufloatRenderable` is available; otherwise it falls back to `rgba16float`.
+ */
+export function resolveEffectiveTsrHistoryColorFormat(params: {
+  readonly requestedHdrFormat: GPUTextureFormat | undefined;
+  readonly useCompute: boolean;
+  readonly supportsAlpha?: boolean | undefined;
+  readonly rg11b10ufloatRenderable?: boolean | undefined;
+}): ResolvedTsrHistoryColorFormat {
+  const requestedFormat: GPUTextureFormat = params.requestedHdrFormat ?? 'rgba16float';
+  const supportsAlpha = params.supportsAlpha === true;
+  if (supportsAlpha) {
+    const fallbackApplied = requestedFormat !== 'rgba16float';
+    return {
+      requestedFormat,
+      effectiveFormat: 'rgba16float',
+      bytesPerPixel: 8,
+      supportsAlpha: true,
+      policy: 'alpha-requires-rgba16float',
+      fallbackApplied,
+      fallbackReason: fallbackApplied
+        ? `requested ${requestedFormat} fell back to rgba16float because supportsAlpha=true`
+        : null,
+    };
+  }
+  if (params.useCompute) {
+    const fallbackApplied = requestedFormat !== 'rgba16float';
+    return {
+      requestedFormat,
+      effectiveFormat: 'rgba16float',
+      bytesPerPixel: 8,
+      supportsAlpha: false,
+      policy: 'webgpu-compute-storage-write-rgba16float',
+      fallbackApplied,
+      fallbackReason: fallbackApplied
+        ? `requested ${requestedFormat} fell back to rgba16float because compute shaders bind texture_storage_2d<rgba16float, write>`
+        : null,
+    };
+  }
+  if (requestedFormat === 'rg11b10ufloat') {
+    if (params.rg11b10ufloatRenderable === false) {
+      return {
+        requestedFormat,
+        effectiveFormat: 'rgba16float',
+        bytesPerPixel: 8,
+        supportsAlpha: false,
+        policy: 'raster-rgba16float',
+        fallbackApplied: true,
+        fallbackReason:
+          'requested rg11b10ufloat fell back to rgba16float because rg11b10ufloatRenderable=false',
+      };
+    }
+    return {
+      requestedFormat,
+      effectiveFormat: 'rg11b10ufloat',
+      bytesPerPixel: 4,
+      supportsAlpha: false,
+      policy: 'no-alpha-rg11b10ufloat',
+      fallbackApplied: false,
+      fallbackReason: null,
+    };
+  }
+  return {
+    requestedFormat,
+    effectiveFormat: 'rgba16float',
+    bytesPerPixel: 8,
+    supportsAlpha: false,
+    policy: 'raster-rgba16float',
+    fallbackApplied: requestedFormat !== 'rgba16float',
+    fallbackReason:
+      requestedFormat !== 'rgba16float'
+        ? `requested ${requestedFormat} normalized to rgba16float on raster lane`
+        : null,
+  };
+}
+
+export interface TsrResidentTextureLifecycleInspection {
+  readonly effectivePath: 'compute' | 'raster';
+  readonly requestedHistoryColorFormat: GPUTextureFormat;
+  readonly effectiveHistoryColorFormat: GPUTextureFormat;
+  readonly historyColorFormatPolicy: TsrHistoryColorFormatPolicy;
+  readonly formatFallbackApplied: boolean;
+  readonly formatFallbackReason: string | null;
+  readonly committedHistoryTextures: number;
+  readonly stagedHistoryTextures: number;
+  readonly committedResurrectionTextures: number;
+  readonly stagedResurrectionTextures: number;
+  readonly totalPoolAllocatedTextures: number;
+  readonly committedHistoryBytes: number;
+  readonly stagedHistoryBytes: number;
+  readonly committedResurrectionBytes: number;
+  readonly stagedResurrectionBytes: number;
+  readonly atomicPrevBufferBytes: number;
+  readonly reprojectionFieldBytes: number;
+  readonly diagnosticAllocatedBytes: number;
+  readonly transientAliasingIncluded: false;
+  readonly driverResidencyMeasurable: false;
+}
+
 export interface TsrHistoryBudgetInput {
   readonly outputWidth: number;
   readonly outputHeight: number;
   readonly renderScale: number;
+  readonly fixedSceneScale?: boolean | undefined;
   readonly historyScale: 1 | 2;
   readonly useCompute: boolean;
   readonly hdrFormat: GPUTextureFormat;
+  readonly supportsAlpha?: boolean | undefined;
+  readonly rg11b10ufloatRenderable?: boolean | undefined;
   readonly leanTemporal: boolean;
   readonly hasTranslucentResponse: boolean;
   readonly resurrection: boolean;
+  readonly thinGeometryActive?: boolean | undefined;
+  readonly spatialActive?: boolean | undefined;
+  readonly emitHalfOutput?: boolean | undefined;
   readonly diagnosticAllocatedBytes: number;
+  readonly maxTextureDimension2D?: number | undefined;
+  readonly maxHistoryPersistentBytes?: number | undefined;
+  readonly maxSingleResourceBytes?: number | undefined;
+  readonly historySamples?: number | undefined;
 }
 
 export interface TsrHistoryBudgetInspection {
+  readonly accountingScope: 'descriptor-budget-projection';
+  readonly driverResidencyMeasurable: false;
+  readonly transientAliasingMode: 'unaliased-upper-bound';
+  readonly hasExplicitPreviousBytes: boolean;
+  readonly requestedHistoryScale: 1 | 2;
+  /** Effective allocated history scale after pre-allocation dimension/budget checks. */
   readonly historyScale: 1 | 2;
+  /** Actual history width divided by output width (r = actualHistoryWidth / outputWidth). */
+  readonly effectiveHistoryRatio: number;
+  readonly downgraded: boolean;
+  readonly downgradeReason: TsrHistoryScaleDowngradeReason;
+  readonly quota: TsrComputedHistoryUpdateQuota;
   readonly renderScale: number;
   readonly inputExtent: { readonly width: number; readonly height: number };
   readonly outputExtent: { readonly width: number; readonly height: number };
   readonly historyExtent: { readonly width: number; readonly height: number };
   readonly historyPixelMultiplier: 1 | 4;
+  readonly requestedHistoryColorFormat: GPUTextureFormat;
+  readonly historyColorFormat: GPUTextureFormat;
+  readonly formatFallbackApplied: boolean;
+  readonly formatFallbackReason: string | null;
+  readonly supportsAlpha: boolean;
+  readonly historyColorBytesPerPixel: 4 | 8;
+  readonly historyColorFormatPolicy: TsrHistoryColorFormatPolicy;
+  readonly prevAtomicBufferBytes: number;
+  readonly reprojectionFieldBytes: number;
   readonly colorHistoryBytes: number;
   readonly stabilityHistoryBytes: number;
   readonly dilatedHistoryBytes: number;
   readonly guideHistoryBytes: number;
   readonly moireHistoryBytes: number;
+  readonly coverageHistoryBytes: number;
   readonly translucentResponseHistoryBytes: number;
   readonly resurrectionColorBytes: number;
+  readonly resurrectionMetadataBytes: number;
   readonly resurrectionGuideBytes: number;
   readonly totalPersistentBytes: number;
   readonly transientGraphBytes: number;
@@ -155,59 +333,111 @@ export function computeTsrHistoryBudget(
 ): TsrHistoryBudgetInspection {
   const outW = Math.max(1, input.outputWidth | 0);
   const outH = Math.max(1, input.outputHeight | 0);
-  const scale = Math.max(0.5, Math.min(1.0, input.renderScale));
-  const inExt = resolveRenderScaledExtent(outW, outH, scale);
-  const histW = outW * input.historyScale;
-  const histH = outH * input.historyScale;
+  const scale = input.fixedSceneScale
+    ? input.renderScale
+    : Math.max(0.5, Math.min(1.0, input.renderScale));
+  const inExt = resolveRenderScaledExtent(outW, outH, scale, input.fixedSceneScale);
+  const resolvedFmt = resolveEffectiveTsrHistoryColorFormat({
+    requestedHdrFormat: input.hdrFormat,
+    useCompute: input.useCompute,
+    supportsAlpha: input.supportsAlpha,
+    rg11b10ufloatRenderable: input.rg11b10ufloatRenderable,
+  });
+  const hdrBpp = resolvedFmt.bytesPerPixel;
+  const resolved = resolveTsrEffectiveHistoryScale({
+    outputWidth: outW,
+    outputHeight: outH,
+    inputWidth: inExt.width,
+    inputHeight: inExt.height,
+    requestedHistoryScale: input.historyScale,
+    hdrBpp,
+    leanTemporal: input.leanTemporal,
+    hasTranslucentResponse: input.hasTranslucentResponse,
+    resurrection: input.resurrection,
+    thinGeometryActive: input.thinGeometryActive,
+    maxTextureDimension2D: input.maxTextureDimension2D,
+    maxHistoryPersistentBytes: input.maxHistoryPersistentBytes,
+    maxSingleResourceBytes: input.maxSingleResourceBytes,
+  });
+  const effScale = resolved.effectiveHistoryScale;
+  const bytes = computePersistentBytesForScale({
+    outW,
+    outH,
+    inW: inExt.width,
+    inH: inExt.height,
+    scale: effScale,
+    hdrBpp,
+    leanTemporal: input.leanTemporal,
+    hasTranslucentResponse: input.hasTranslucentResponse,
+    resurrection: input.resurrection,
+    thinGeometryActive: input.thinGeometryActive,
+  });
   const inPx = inExt.width * inExt.height;
   const outPx = outW * outH;
-  const histPx = histW * histH;
-  const hdrBpp = input.hdrFormat === 'rg11b10ufloat' ? 4 : 8;
-
-  const colorHistoryBytes = 2 * histPx * hdrBpp;
-  const stabilityHistoryBytes = 2 * histPx * 4;
-  const dilatedHistoryBytes = 2 * (input.leanTemporal ? outPx : histPx) * 8;
-  const guideHistoryBytes = 2 * outPx * 8;
-  const moireHistoryBytes = 2 * outPx * 8;
-  const translucentResponseHistoryBytes = input.hasTranslucentResponse ? 2 * outPx * 4 : 0;
-  const resurrectionColorBytes = input.resurrection ? 2 * histPx * 8 : 0;
-  const resurrectionGuideBytes = input.resurrection ? 2 * inPx * 8 : 0;
-
-  const totalPersistentBytes =
-    colorHistoryBytes +
-    stabilityHistoryBytes +
-    dilatedHistoryBytes +
-    guideHistoryBytes +
-    moireHistoryBytes +
-    translucentResponseHistoryBytes +
-    resurrectionColorBytes +
-    resurrectionGuideBytes;
-
-  // 16 FP16 + 4 RGBA8 transient graph targets + opaque guide + optional 1x resolved color when historyScale === 2
-  const transientInputDomainBytes = inPx * (16 * 8 + 5 * 4 + (input.leanTemporal ? 0 : 8));
-  const transientResolveBytes = input.historyScale === 2 ? outPx * hdrBpp : 0;
-  const transientGraphBytes = transientInputDomainBytes + transientResolveBytes;
-
-  const prevBytes = previousPersistentBytes > 0 ? previousPersistentBytes : totalPersistentBytes;
+  const covHistBytes = bytes.coverageHistoryBytes;
+  const totalPersistentWithCov = bytes.totalPersistentBytes;
+  // Sum descriptors before graph aliasing, including opaque luma and the optional half output.
+  const inputBytesPerPixel =
+    TSR_INPUT_BYTES_PER_PIXEL +
+    4 +
+    (input.spatialActive === false ? 0 : 4) +
+    (input.leanTemporal ? 0 : 8) +
+    (input.thinGeometryActive === true ? 16 : 0);
+  const transientGraphBytes =
+    inPx * inputBytesPerPixel +
+    (input.useCompute ? inPx : outPx) * TSR_HISTORY_PEER_BYTES_PER_PIXEL +
+    (effScale === 2 ? outPx * hdrBpp : 0) +
+    (input.useCompute && input.emitHalfOutput
+      ? Math.round(outW / 2) * Math.round(outH / 2) * hdrBpp
+      : 0);
+  const hasExplicitPreviousBytes = previousPersistentBytes > 0;
+  const prevBytes = hasExplicitPreviousBytes ? previousPersistentBytes : totalPersistentWithCov;
+  const quota = computeTsrHistoryUpdateQuota(bytes.histW, outW, input.historySamples);
+  const prevAtomicBufferBytes = input.useCompute
+    ? computeTsrPrevAtomicBufferBytes(inExt.width, inExt.height)
+    : 0;
+  const reprojectionFieldBytes = input.useCompute
+    ? computeTsrReprojectionFieldBytes(inExt.width, inExt.height)
+    : 0;
   return {
-    historyScale: input.historyScale,
+    accountingScope: 'descriptor-budget-projection',
+    driverResidencyMeasurable: false,
+    transientAliasingMode: 'unaliased-upper-bound',
+    hasExplicitPreviousBytes,
+    requestedHistoryScale: input.historyScale,
+    historyScale: effScale,
+    effectiveHistoryRatio: resolved.effectiveHistoryRatio,
+    downgraded: resolved.downgraded,
+    downgradeReason: resolved.downgradeReason,
+    quota,
     renderScale: scale,
     inputExtent: inExt,
     outputExtent: { width: outW, height: outH },
-    historyExtent: { width: histW, height: histH },
-    historyPixelMultiplier: input.historyScale === 2 ? 4 : 1,
-    colorHistoryBytes,
-    stabilityHistoryBytes,
-    dilatedHistoryBytes,
-    guideHistoryBytes,
-    moireHistoryBytes,
-    translucentResponseHistoryBytes,
-    resurrectionColorBytes,
-    resurrectionGuideBytes,
-    totalPersistentBytes,
+    historyExtent: { width: bytes.histW, height: bytes.histH },
+    historyPixelMultiplier: effScale === 2 ? 4 : 1,
+    requestedHistoryColorFormat: resolvedFmt.requestedFormat,
+    historyColorFormat: resolvedFmt.effectiveFormat,
+    formatFallbackApplied: resolvedFmt.fallbackApplied,
+    formatFallbackReason: resolvedFmt.fallbackReason,
+    supportsAlpha: resolvedFmt.supportsAlpha,
+    historyColorBytesPerPixel: resolvedFmt.bytesPerPixel,
+    historyColorFormatPolicy: resolvedFmt.policy,
+    prevAtomicBufferBytes,
+    reprojectionFieldBytes,
+    colorHistoryBytes: bytes.colorHistoryBytes,
+    stabilityHistoryBytes: bytes.stabilityHistoryBytes,
+    dilatedHistoryBytes: bytes.dilatedHistoryBytes,
+    guideHistoryBytes: bytes.guideHistoryBytes,
+    moireHistoryBytes: bytes.moireHistoryBytes,
+    coverageHistoryBytes: covHistBytes,
+    translucentResponseHistoryBytes: bytes.translucentResponseHistoryBytes,
+    resurrectionColorBytes: bytes.resurrectionColorBytes,
+    resurrectionMetadataBytes: bytes.resurrectionMetadataBytes,
+    resurrectionGuideBytes: bytes.resurrectionGuideBytes,
+    totalPersistentBytes: totalPersistentWithCov,
     transientGraphBytes,
-    cpuSequentialResizePeakBytes: Math.max(prevBytes, totalPersistentBytes),
-    gpuInFlightResizeCoexistencePeakBytes: prevBytes + totalPersistentBytes,
+    cpuSequentialResizePeakBytes: Math.max(prevBytes, totalPersistentWithCov),
+    gpuInFlightResizeCoexistencePeakBytes: prevBytes + totalPersistentWithCov,
     diagnosticAllocatedBytes: input.diagnosticAllocatedBytes,
   };
 }
@@ -357,6 +587,8 @@ export class TsrDiagnosticCaptureController {
   private activeDispatchW = 0;
   private activeDispatchH = 0;
   private shaderId: ShaderProgramId | undefined;
+  private noAtomicsShaderId: ShaderProgramId | undefined;
+  private activeUseRfStorage = false;
   private diagTexId: TextureId | undefined;
   private diagTexW = 0;
   private diagTexH = 0;
@@ -452,6 +684,10 @@ export class TsrDiagnosticCaptureController {
       readonly finalColor: KernelGraphTextureHandle;
       readonly linearSampler: SamplerId;
       readonly getParamsBuf: () => BufferId;
+      readonly reprojectionFieldHandle?: KernelGraphBufferHandle | undefined;
+      readonly getReprojectionFieldBuf?: (() => BufferId) | undefined;
+      readonly isReprojectionFieldActive?: (() => boolean) | undefined;
+      readonly canBindStorageBuffers?: boolean | undefined;
       readonly getFrameState: (frame: KernelStandardPipelineFrame) => {
         readonly inW: number;
         readonly inH: number;
@@ -468,7 +704,8 @@ export class TsrDiagnosticCaptureController {
       this.passInstalled = false;
       return ok(undefined);
     }
-    const shaderRes = this.ensureShader();
+    const allowStorage = inputs.canBindStorageBuffers !== false;
+    const shaderRes = this.ensureShaders(allowStorage);
     if (!shaderRes.ok) return shaderRes;
 
     const diagTexHandleRes = builder.importTexture(
@@ -489,7 +726,10 @@ export class TsrDiagnosticCaptureController {
     const computeRes = builder.addComputePass('tsr-diagnostic-capture', {
       textureReads: [...inputs.reads, inputs.finalColor],
       textureWrites: [diagTexHandle],
-      bufferReads: [diagBufHandle],
+      bufferReads:
+        inputs.reprojectionFieldHandle !== undefined
+          ? [diagBufHandle, inputs.reprojectionFieldHandle]
+          : [diagBufHandle],
       when: () => this.canCaptureNextFrame(),
       prepare: (frame, res) => {
         const cfg = this.config;
@@ -529,6 +769,14 @@ export class TsrDiagnosticCaptureController {
         res.bindTexture(b, 14, inputs.finalColor);
         b.bindBuffer(15, pBuf);
         res.bindTexture(b, 16, diagTexHandle);
+        const rfBuf =
+          allowStorage && inputs.isReprojectionFieldActive?.() === true
+            ? (inputs.getReprojectionFieldBuf?.() ?? (0 as BufferId))
+            : (0 as BufferId);
+        this.activeUseRfStorage = rfBuf !== (0 as BufferId) && this.shaderId !== undefined;
+        if (this.activeUseRfStorage) {
+          b.bindBuffer(20, rfBuf);
+        }
         bg = b.finish();
 
         const ticketId = this.nextTicketId++;
@@ -555,7 +803,9 @@ export class TsrDiagnosticCaptureController {
         });
       },
       encode: (pass) => {
-        const liveShader = this.shaderId;
+        const liveShader = this.activeUseRfStorage
+          ? this.shaderId
+          : (this.noAtomicsShaderId ?? this.shaderId);
         if (!this.activeFrameArmed || this.config === undefined || liveShader === undefined) return;
         pass.dispatch(
           liveShader,
@@ -584,7 +834,21 @@ export class TsrDiagnosticCaptureController {
     return this.isArmed() && this.tickets.length < this.effectiveMaxFrames;
   }
 
-  private ensureShader(): Result<ShaderProgramId, KernelError> {
+  private ensureShaders(allowStorage: boolean): Result<ShaderProgramId, KernelError> {
+    if (this.noAtomicsShaderId === undefined) {
+      const noAtRes = this.assets.registerShaderProgram({
+        code: TSR_DIAGNOSTIC_CAPTURE_NO_ATOMICS_WGSL,
+        computeEntryPoint: 'tsr_diagnostic_capture',
+        layoutFamilyId: 0,
+        bindGroupLayouts: [deriveGroup0LayoutFromWgsl(TSR_DIAGNOSTIC_CAPTURE_NO_ATOMICS_WGSL)],
+        label: `${this.featureName}.diagnosticCaptureNoAtomics`,
+      });
+      if (!noAtRes.ok) return noAtRes;
+      this.noAtomicsShaderId = noAtRes.value;
+    }
+    if (!allowStorage) {
+      return ok(this.noAtomicsShaderId);
+    }
     if (this.shaderId !== undefined) return ok(this.shaderId);
     const res = this.assets.registerShaderProgram({
       code: TSR_DIAGNOSTIC_CAPTURE_WGSL,
@@ -668,9 +932,175 @@ export class TsrDiagnosticCaptureController {
       this.assets.destroyShaderProgram(this.shaderId);
       this.shaderId = undefined;
     }
+    if (this.noAtomicsShaderId !== undefined) {
+      this.assets.destroyShaderProgram(this.noAtomicsShaderId);
+      this.noAtomicsShaderId = undefined;
+    }
     this.allocatedBytes = 0;
     this.recycledBytes += freed;
     this.passInstalled = false;
     return freed;
   }
+}
+
+export interface TsrResidentLifecycleViewInput {
+  readonly scopeViewKey: string;
+  readonly historyKeys: readonly string[];
+  readonly resurrectionSlots: readonly {
+    readonly guideTex?: unknown;
+    readonly colorTex?: unknown;
+    readonly metadataTex?: unknown;
+    readonly guideWidth: number;
+    readonly guideHeight: number;
+    readonly width: number;
+    readonly height: number;
+  }[];
+  readonly stagedResurrection?:
+    | {
+        readonly guideWidth: number;
+        readonly guideHeight: number;
+        readonly width: number;
+        readonly height: number;
+      }
+    | undefined;
+}
+
+export function buildTsrResidentTextureLifecycleInspection(input: {
+  readonly useCompute: boolean;
+  readonly resolvedColorFormat: ResolvedTsrHistoryColorFormat;
+  readonly views: Iterable<TsrResidentLifecycleViewInput>;
+  readonly peekEntryLifecycle: (
+    key: string,
+    viewKey: string,
+  ) => {
+    readonly committedTextures: number;
+    readonly stagedTextures: number;
+    readonly committedBytes: number;
+    readonly stagedBytes: number;
+  };
+  readonly atomicActive: boolean;
+  readonly prevAtomicsBytes: number;
+  readonly reprojectionFieldBytes: number;
+  readonly diagnosticAllocatedBytes: number;
+}): TsrResidentTextureLifecycleInspection {
+  const colorBpp = input.resolvedColorFormat.bytesPerPixel;
+  let committedHistoryTextures = 0;
+  let stagedHistoryTextures = 0;
+  let committedHistoryBytes = 0;
+  let stagedHistoryBytes = 0;
+  let committedResurrectionTextures = 0;
+  let stagedResurrectionTextures = 0;
+  let committedResurrectionBytes = 0;
+  let stagedResurrectionBytes = 0;
+  for (const vs of input.views) {
+    for (const k of vs.historyKeys) {
+      const lc = input.peekEntryLifecycle(k, vs.scopeViewKey);
+      committedHistoryTextures += lc.committedTextures;
+      stagedHistoryTextures += lc.stagedTextures;
+      committedHistoryBytes += lc.committedBytes;
+      stagedHistoryBytes += lc.stagedBytes;
+    }
+    for (const slot of vs.resurrectionSlots) {
+      if (slot.guideTex !== undefined) {
+        committedResurrectionTextures += 1;
+        committedResurrectionBytes += slot.guideWidth * slot.guideHeight * 8;
+      }
+      if (slot.colorTex !== undefined) {
+        committedResurrectionTextures += 1;
+        committedResurrectionBytes += slot.width * slot.height * colorBpp;
+      }
+      if (slot.metadataTex !== undefined) {
+        committedResurrectionTextures += 1;
+        committedResurrectionBytes += slot.width * slot.height * 4;
+      }
+    }
+    const st = vs.stagedResurrection;
+    if (st !== undefined) {
+      stagedResurrectionTextures += 3;
+      stagedResurrectionBytes +=
+        st.guideWidth * st.guideHeight * 8 + st.width * st.height * (colorBpp + 4);
+    }
+  }
+  return {
+    effectivePath: input.useCompute ? 'compute' : 'raster',
+    requestedHistoryColorFormat: input.resolvedColorFormat.requestedFormat,
+    effectiveHistoryColorFormat: input.resolvedColorFormat.effectiveFormat,
+    historyColorFormatPolicy: input.resolvedColorFormat.policy,
+    formatFallbackApplied: input.resolvedColorFormat.fallbackApplied,
+    formatFallbackReason: input.resolvedColorFormat.fallbackReason,
+    committedHistoryTextures,
+    stagedHistoryTextures,
+    committedResurrectionTextures,
+    stagedResurrectionTextures,
+    totalPoolAllocatedTextures:
+      committedHistoryTextures +
+      stagedHistoryTextures +
+      committedResurrectionTextures +
+      stagedResurrectionTextures,
+    committedHistoryBytes,
+    stagedHistoryBytes,
+    committedResurrectionBytes,
+    stagedResurrectionBytes,
+    atomicPrevBufferBytes: input.atomicActive ? input.prevAtomicsBytes : 0,
+    reprojectionFieldBytes: input.atomicActive ? input.reprojectionFieldBytes : 0,
+    diagnosticAllocatedBytes: input.diagnosticAllocatedBytes,
+    transientAliasingIncluded: false,
+    driverResidencyMeasurable: false,
+  };
+}
+
+export interface TsrInitialRuntimeConfigInput {
+  readonly name?: string | undefined;
+  readonly stage?: KernelRenderFeatureStage | undefined;
+  readonly hdrFormat?: GPUTextureFormat | undefined;
+  readonly supportsAlpha?: boolean | undefined;
+  readonly rg11b10ufloatRenderable?: boolean | undefined;
+  readonly renderScale?: number | undefined;
+  readonly historySamples?: number | undefined;
+  readonly exposureHint?: number | undefined;
+  readonly resurrection?: boolean | undefined;
+  readonly resurrectionInterval?: number | undefined;
+  readonly reprojectionField?: boolean | undefined;
+  readonly thinGeometryDetection?: boolean | undefined;
+  readonly pixelAnimationClamping?: boolean | undefined;
+  readonly qualityPreset?: TsrQualityPreset | undefined;
+  readonly historyScale?: 1 | 2 | undefined;
+  readonly historyUpdateQuality?: TsrHistoryUpdateQuality | undefined;
+  readonly rejectionAntiAliasingQuality?: TsrRejectionAntiAliasingQuality | undefined;
+}
+
+export function resolveTsrInitialRuntimeConfig(
+  options: TsrInitialRuntimeConfigInput,
+  useCompute: boolean,
+  defaultResurrectionInterval: number,
+) {
+  const presetDefaults = resolveTsrPresetDefaults(options.qualityPreset);
+  const reqScale = options.historyScale ?? presetDefaults.historyScale;
+  const resolvedColorFormat = resolveEffectiveTsrHistoryColorFormat({
+    requestedHdrFormat: options.hdrFormat,
+    useCompute,
+    supportsAlpha: options.supportsAlpha,
+    rg11b10ufloatRenderable: options.rg11b10ufloatRenderable,
+  });
+  return {
+    name: options.name ?? 'kernel.tsr',
+    stage: (options.stage ?? 'before-post') as KernelRenderFeatureStage,
+    hdrFormat: resolvedColorFormat.effectiveFormat,
+    resolvedColorFormat,
+    renderScale: Math.max(0.5, Math.min(1.0, options.renderScale ?? 1.0)),
+    historySamples: clampTsrMaxHistorySamples(options.historySamples),
+    exposureHint: Math.max(0.1, options.exposureHint ?? 1.0),
+    resurrection: options.resurrection ?? true,
+    resurrectionInterval: Math.max(
+      2,
+      Math.trunc(options.resurrectionInterval ?? defaultResurrectionInterval),
+    ),
+    reprojectionField: options.reprojectionField !== false,
+    thinGeometry: Boolean(options.thinGeometryDetection) && useCompute,
+    pixelAnimationClamp: options.pixelAnimationClamping !== false,
+    historyScale: (reqScale === 2 ? 2 : 1) as 1 | 2,
+    historyUpdateQuality: options.historyUpdateQuality ?? presetDefaults.historyUpdateQuality,
+    rejectionAntiAliasingQuality:
+      options.rejectionAntiAliasingQuality ?? presetDefaults.rejectionAntiAliasingQuality,
+  };
 }

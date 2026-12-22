@@ -11,7 +11,6 @@ test('Rapier export verification accepts its real payload and refuses changed gl
   const root = await mkdtemp(resolve(tmpdir(), 'forgeax-rapier-export-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(resolve(root, 'scripts/forgeax'), { recursive: true });
-  await mkdir(resolve(root, 'packages/physics-rapier2d'), { recursive: true });
   await mkdir(resolve(root, 'scripts/lib'), { recursive: true });
   await cp(resolve('scripts/lib'), resolve(root, 'scripts/lib'), { recursive: true });
   for (const directory of ['scripts', 'patches'])
@@ -20,9 +19,17 @@ test('Rapier export verification accepts its real payload and refuses changed gl
       resolve(root, 'packages/physics-rapier3d', directory),
       { recursive: true },
     );
+  const nativeTest = 'packages/physics-rapier3d/src/__tests__/contact-point-velocity.native.rs';
+  await mkdir(resolve(root, 'packages/physics-rapier3d/src/__tests__'), { recursive: true });
+  await cp(resolve(nativeTest), resolve(root, nativeTest));
   await cp(
     resolve('packages/physics-rapier3d/package.json'),
     resolve(root, 'packages/physics-rapier3d/package.json'),
+  );
+  await cp(
+    resolve('packages/physics-rapier3d/pkg'),
+    resolve(root, 'packages/physics-rapier3d/pkg'),
+    { recursive: true },
   );
   await symlink(
     resolve('packages/physics-rapier3d/node_modules'),
@@ -34,27 +41,13 @@ test('Rapier export verification accepts its real payload and refuses changed gl
     resolve(root, 'scripts/forgeax/build-rapier-native.mjs'),
   );
   await cp(resolve('package.json'), resolve(root, 'package.json'));
-  await cp(
-    resolve('packages/physics-rapier2d/package.json'),
-    resolve(root, 'packages/physics-rapier2d/package.json'),
-  );
-  await cp(
-    resolve('packages/physics-rapier2d/pkg'),
-    resolve(root, 'packages/physics-rapier2d/pkg'),
-    { recursive: true },
-  );
   await symlink(resolve('node_modules'), resolve(root, 'node_modules'), 'junction');
-  await symlink(
-    resolve('packages/physics-rapier2d/node_modules'),
-    resolve(root, 'packages/physics-rapier2d/node_modules'),
-    'junction',
-  );
   const invoke = () =>
-    exec(process.execPath, ['scripts/forgeax/build-rapier-native.mjs', '2d', '--verify'], {
+    exec(process.execPath, ['scripts/forgeax/build-rapier-native.mjs', '3d', '--verify'], {
       cwd: root,
     });
   await invoke();
-  const glue = resolve(root, 'packages/physics-rapier2d/pkg/rapier-native.mjs');
+  const glue = resolve(root, 'packages/physics-rapier3d/pkg/rapier-native.mjs');
   const bad = `${await readFile(glue, 'utf8')}\n// changed payload\n`;
   await writeFile(glue, bad);
   await assert.rejects(invoke(), (error) => {

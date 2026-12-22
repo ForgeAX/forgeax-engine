@@ -608,6 +608,10 @@ export const SURFACE_INPUT_FIELDS = [
   ['objectToWorld', 'mat3x3<f32>'],
   ['frameTime', 'f32'],
   ['materialTextureMipBias', 'f32'],
+  ['instanceRandom', 'f32'],
+  ['instanceColor', 'vec3<f32>'],
+  ['instanceCustomDataCount', 'u32'],
+  ['instanceCustomDataOffset', 'u32'],
 ] as const;
 
 const SURFACE_DATA_FIELDS = [

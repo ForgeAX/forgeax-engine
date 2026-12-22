@@ -4,11 +4,14 @@ import { EditMesh } from '../mesh';
 import { RustEditMeshStore } from '../mesh-store-rust';
 import { model } from '../model';
 import { sel } from '../selectors';
-import { TsEditMeshStore } from './helpers/ts-edit-mesh-store';
 
 describe('EditMeshStore and zero-clone production run path', () => {
-  it('exposes live zero-copy SoA views and tracks memoryGeneration on growth', () => {
-    const store = new TsEditMeshStore();
+  it('reflects live position edits and restores topology in the session store', ({
+    onTestFinished,
+  }) => {
+    const m = model();
+    onTestFinished(() => m.dispose());
+    const store = m.store;
     const v0 = store.addVertex(0, 0, 0);
     const v1 = store.addVertex(1, 0, 0);
     const v2 = store.addVertex(0, 1, 0);
@@ -19,8 +22,7 @@ describe('EditMeshStore and zero-clone production run path', () => {
     expect(views.faceHighWater).toBe(1);
     // In-place geometry mutation via SoA view reflects immediately without copying.
     views.pos[v1 * 3] = 2.5;
-    store.bumpShapeStamp();
-    expect(store.mesh.position(v1)).toEqual([2.5, 0, 0]);
+    expect(m.readSnapshot().position(v1)).toEqual([2.5, 0, 0]);
 
     const snap = store.takeSnapshot();
     store.removeFace(f0);
@@ -28,7 +30,9 @@ describe('EditMeshStore and zero-clone production run path', () => {
     store.restoreSnapshot(snap);
     expect(store.faceCount).toBe(1);
     store.releaseSnapshot(snap);
-    store.dispose();
+    const restored = m.readSnapshot();
+    expect(restored.faceVertices(f0)).toEqual([v0, v1, v2]);
+    expect(restored.position(v1)).toEqual([2.5, 0, 0]);
   });
 
   it('keeps single-authority Rust across m.editMesh reads and m.try() with zero EditMesh.clone()', () => {
@@ -37,8 +41,8 @@ describe('EditMeshStore and zero-clone production run path', () => {
     const cloneSpy = vi.spyOn(EditMesh.prototype, 'clone');
     const rustTakeSpy = vi.spyOn(RustEditMeshStore.prototype, 'takeSnapshot');
     const rustRestoreSpy = vi.spyOn(RustEditMeshStore.prototype, 'restoreSnapshot');
+    const m = model();
     try {
-      const m = model();
       m.box({ size: [1, 1, 1], tag: 'shell' });
       m.inset(sel.tag('shell').and(sel.facing('+z')).one(), {
         thickness: 0.1,
@@ -86,6 +90,7 @@ describe('EditMeshStore and zero-clone production run path', () => {
       expect(m.uv.project({ mode: 'box', scale: 1 }).status).toBe('ok');
       expect(m.finish({ key: 'test' }).ok).toBe(true);
     } finally {
+      m.dispose();
       rustRestoreSpy.mockRestore();
       rustTakeSpy.mockRestore();
       cloneSpy.mockRestore();

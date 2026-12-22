@@ -74,7 +74,7 @@ fn projectDecal(world : vec3<f32>, receiverNormal : vec3<f32>, valid : bool) -> 
   let direction = normalize(decal.transform[2].xyz);
   if (dot(receiverNormal, direction) < decal.settings.w) { return DecalProjection(DecalOutput(), false); }
   let color = textureSampleGrad(colorTexture, colorSampler, uv0, dx0, dy0) * decal.color;
-  let alpha = clamp(color.a * decal.weights.w, 0.0, 1.0);
+  let alpha = saturate(color.a * decal.weights.w);
   if (alpha <= 0.0 || color.a < decal.flags.z) { return DecalProjection(DecalOutput(), false); }
   let tangentCandidate = decal.transform[0].xyz - receiverNormal * dot(receiverNormal, decal.transform[0].xyz);
   var normal = receiverNormal;

@@ -17,36 +17,24 @@ import type { Issue } from './report';
 import type { FeatureLine } from './surface-analysis';
 
 /**
- * Edge-flow check: whether the mesh's edges follow the feature
- * lines, how regular its faces are, and where its triangles and poles sit. Measured on
- * the editable n-gon mesh (the quads a subdivision or a modeler sees), not on its export
- * triangulation.
+ * Edge-flow measurements: how mesh edges follow given feature lines, face aspect and size-ratio
+ * distributions, triangles, and poles on the editable n-gon mesh.
+ *
+ * Measures every face in `options.faces` (default all) uniformly without hidden tag exemptions or
+ * default pass/fail cutoffs. Pass explicit `maxAspect`, `maxSizeRatio`, or `coverage` limits when
+ * limit-violation checks are wanted.
  */
-/**
- * Least share of a line its counterpart must cover by default (an edge loop for a feature
- * line, a session feature line for a drawn one).
- * @internal
- */
-export const LINE_COVERAGE = 0.98;
-
 export interface EdgeFlowOptions {
-  /** Faces to measure (default all). */
+  /** Faces to measure (default all). Pass an explicit subset to exclude or isolate specific tags. */
   readonly faces?: readonly number[];
   /** Largest distance from a feature line for an edge to lie on it (default 5e-4 m). */
   readonly tolerance?: number;
-  /** Least share of a feature line's length its edge loop must cover (default 0.98). */
+  /** Optional caller-supplied minimum coverage share of each feature line in (0, 1]. */
   readonly coverage?: number;
-  /** Largest face aspect ratio (default 4). */
+  /** Optional caller-supplied largest face aspect ratio (> 0). */
   readonly maxAspect?: number;
-  /** Largest size ratio between faces sharing an edge (default 2). */
+  /** Optional caller-supplied largest size ratio between adjacent faces (> 0). */
   readonly maxSizeRatio?: number;
-  /**
-   * The cells a trim cuts (tag `trim`: along a blend's seam, a hole, a shut line) take their
-   * shape from the cut, so they are judged as their own group: largest aspect (default 8) and
-   * size ratio to a neighbour (default 4).
-   */
-  readonly maxTrimAspect?: number;
-  readonly maxTrimSizeRatio?: number;
   /** Located examples kept per finding (default 16). */
   readonly limit?: number;
 }
@@ -55,9 +43,9 @@ export interface Distribution {
   readonly max: number;
   readonly p50: number;
   readonly p95: number;
-  /** Values above the limit. */
-  readonly over: number;
-  readonly limit: number;
+  /** Values above the caller-supplied `limit`; omitted when no limit was supplied. */
+  readonly over?: number;
+  readonly limit?: number;
 }
 
 export interface FeatureLoop {
@@ -70,37 +58,25 @@ export interface FeatureLoop {
   readonly chains: number;
   /** Uncovered stretches: normalized arc-length range and a point in it. */
   readonly gaps: readonly { readonly range: readonly [number, number]; readonly point: Tuple3 }[];
-  readonly pass: boolean;
+  /** Present only when caller supplied `options.coverage`. */
+  readonly pass?: boolean;
 }
 
-export type EdgeFlowCode =
-  | 'feature-loop'
-  | 'aspect'
-  | 'size-ratio'
-  | 'trim-aspect'
-  | 'trim-size-ratio'
-  | 'triangles'
-  | 'poles';
+export type EdgeFlowCode = 'feature-loop' | 'aspect' | 'size-ratio' | 'triangles' | 'poles';
 
 export interface EdgeFlowReport {
-  readonly pass: boolean;
+  /** Present only when caller supplied at least one explicit limit (`maxAspect`, `maxSizeRatio`, or `coverage` with feature lines). */
+  readonly pass?: boolean;
   readonly faces: number;
   readonly quads: number;
   readonly triangles: number;
   readonly ngons: number;
   readonly aspect: Distribution;
   readonly sizeRatio: Distribution;
-  /** The trim-cut cells' own group (`maxTrimAspect`, `maxTrimSizeRatio`): their count and shapes. */
-  readonly trim: {
-    readonly faces: number;
-    readonly triangles: number;
-    readonly aspect: Distribution;
-    readonly sizeRatio: Distribution;
-  };
   /** Interior vertices of valence other than 4 and boundary vertices above 3, by valence. */
   readonly poles: { readonly count: number; readonly byValence: Readonly<Record<string, number>> };
   readonly featureLoops: readonly FeatureLoop[];
-  /** `warn` fails the edge flow; `info` records triangles and poles. */
+  /** `warn` records violations of caller-supplied limits; `info` locates triangles and poles. */
   readonly issues: readonly Issue<EdgeFlowCode>[];
 }
 
@@ -147,17 +123,18 @@ export function faceAspect(points: readonly Tuple3[], normal: Tuple3): number {
   return small > 0 ? Math.sqrt((mean + root) / small) : Infinity;
 }
 
-function distribution(values: number[], limit: number): Distribution {
+function distribution(values: number[], limit?: number): Distribution {
   const sorted = [...values].sort((a, b) => a - b);
   const at = (q: number) =>
     sorted.length === 0 ? 0 : (sorted[Math.floor(q * (sorted.length - 1))] as number);
-  return {
+  const base = {
     max: sorted.length === 0 ? 0 : (sorted[sorted.length - 1] as number),
     p50: at(0.5),
     p95: at(0.95),
-    over: sorted.filter((v) => v > limit).length,
-    limit,
   };
+  return limit === undefined
+    ? base
+    : { ...base, over: sorted.filter((v) => v > limit).length, limit };
 }
 
 const round = (p: Tuple3): Tuple3 => [
@@ -166,15 +143,7 @@ const round = (p: Tuple3): Tuple3 => [
   Math.round(p[2] * 1e6) / 1e6,
 ];
 
-/** How well mesh edges trace one feature line. */
-function featureLoop(
-  mesh: EditMesh,
-  edges: readonly number[],
-  line: FeatureLine,
-  tolerance: number,
-  minimum: number,
-  limit: number,
-): FeatureLoop {
+function sampleFeatureLine(line: FeatureLine) {
   const [t0, t1] = domain(line.curve);
   const count = 512;
   const points: Tuple3[] = [];
@@ -184,9 +153,21 @@ function featureLoop(
     arc.push(k === 0 ? 0 : (arc[k - 1] as number) + len(sub(p, points[k - 1] as Tuple3)));
     points.push(p);
   }
+  return { points, arc, count };
+}
+
+/** How well mesh edges trace one feature line. */
+function featureLoop(
+  mesh: EditMesh,
+  edges: readonly number[],
+  line: FeatureLine,
+  tolerance: number,
+  minimum: number | undefined,
+  limit: number,
+): FeatureLoop {
+  const { points, arc, count } = sampleFeatureLine(line);
   const length = arc[count] as number;
   const closed = len(sub(points[0] as Tuple3, points[count] as Tuple3)) <= tolerance;
-  // Segments hashed on a grid of cells at least as large as a segment and the tolerance.
   const cell = Math.max(length / count, tolerance) * 2;
   const key = (p: Tuple3) =>
     `${Math.floor(p[0] / cell)},${Math.floor(p[1] / cell)},${Math.floor(p[2] / cell)}`;
@@ -200,7 +181,6 @@ function featureLoop(
       grid.set(key(p), list);
     }
   }
-  /** Arc length of the closest line point within the tolerance, if any. */
   const project = (p: Tuple3): number | undefined => {
     let best: { d: number; s: number } | undefined;
     const [ix, iy, iz] = [
@@ -234,10 +214,7 @@ function featureLoop(
     if (sa === undefined) continue;
     const sb = project(mesh.position(b));
     if (sb === undefined) continue;
-    // The edge runs along the line: its length matches the arc it spans.
     const l = len(sub(mesh.position(b), mesh.position(a)));
-    // A closed line's seam vertex is arc 0 and arc `length` at once: take the end that
-    // lets the edge span its own length.
     const ends = (s: number): number[] =>
       closed && s <= tolerance ? [s, length] : closed && length - s <= tolerance ? [s, 0] : [s];
     let span: [number, number] | undefined;
@@ -285,50 +262,40 @@ function featureLoop(
     edges: matched,
     chains,
     gaps,
-    pass: coverage >= minimum && chains === 1,
+    ...(minimum === undefined ? {} : { pass: coverage >= minimum && chains === 1 }),
   };
 }
 
-/** Measure edge flow on `faces` of `mesh` against the feature lines. */
+/** Measure edge flow on `faces` of `mesh` against the given feature lines. */
 export function checkEdgeFlow(
   mesh: EditMesh,
   lines: readonly FeatureLine[],
   options: EdgeFlowOptions = {},
 ): Result<EdgeFlowReport, ModelingError> {
   const tolerance = options.tolerance ?? 5e-4;
-  const minimum = options.coverage ?? LINE_COVERAGE;
-  const maxAspect = options.maxAspect ?? 4;
-  const maxSizeRatio = options.maxSizeRatio ?? 2;
-  const maxTrimAspect = options.maxTrimAspect ?? 8;
-  const maxTrimSizeRatio = options.maxTrimSizeRatio ?? 4;
+  const minimum = options.coverage;
+  const maxAspect = options.maxAspect;
+  const maxSizeRatio = options.maxSizeRatio;
   const limit = options.limit ?? 16;
-  for (const [name, v] of Object.entries({
-    tolerance,
-    maxAspect,
-    maxSizeRatio,
-    maxTrimAspect,
-    maxTrimSizeRatio,
-  }))
-    if (!(typeof v === 'number' && Number.isFinite(v) && v > 0))
-      return err(invalid(`${name} is positive`, { [name]: v }));
-  if (!(minimum > 0 && minimum <= 1))
+  if (!(typeof tolerance === 'number' && Number.isFinite(tolerance) && tolerance > 0))
+    return err(invalid('tolerance is positive', { tolerance }));
+  if (
+    maxAspect !== undefined &&
+    !(typeof maxAspect === 'number' && Number.isFinite(maxAspect) && maxAspect > 0)
+  )
+    return err(invalid('maxAspect is positive', { maxAspect }));
+  if (
+    maxSizeRatio !== undefined &&
+    !(typeof maxSizeRatio === 'number' && Number.isFinite(maxSizeRatio) && maxSizeRatio > 0)
+  )
+    return err(invalid('maxSizeRatio is positive', { maxSizeRatio }));
+  if (minimum !== undefined && !(typeof minimum === 'number' && minimum > 0 && minimum <= 1))
     return err(invalid('coverage is in (0, 1]', { coverage: minimum }));
   if (!(Number.isInteger(limit) && limit >= 0))
     return err(invalid('limit is a non-negative integer', { limit }));
+
   const faces = options.faces ?? mesh.faces();
   const inside = new Set(faces);
-  // Support strips are thin by design (subdivision support loops, blend bands): no shape
-  // limits, and their triangles and poles are not counted.
-  const supportTag = mesh.tagNames.indexOf('support');
-  const thin = (f: number) => supportTag >= 0 && mesh.hasTag(f, supportTag);
-  const trimTag = mesh.tagNames.indexOf('trim');
-  const cut = (f: number) => !thin(f) && trimTag >= 0 && mesh.hasTag(f, trimTag);
-  const trimAspects: number[] = [];
-  const trimRatios: number[] = [];
-  const worstTrimAspect: { face: number; value: number; point: Tuple3 }[] = [];
-  const worstTrimRatio: { faces: [number, number]; value: number; point: Tuple3 }[] = [];
-  let trimFaces = 0;
-  let trimTriangles = 0;
   const issues: Issue<EdgeFlowCode>[] = [];
   const aspects: number[] = [];
   const worstAspect: { face: number; value: number; point: Tuple3 }[] = [];
@@ -339,32 +306,26 @@ export function checkEdgeFlow(
   const triangleAt: { face: number; point: Tuple3 }[] = [];
   for (const f of faces) {
     const loop = facePoints(mesh, f);
-    if (cut(f)) {
-      trimFaces++;
-      if (loop.length === 3) trimTriangles++;
-    }
     if (loop.length === 3) {
-      if (!thin(f) && !cut(f)) {
-        triangles++;
-        if (triangleAt.length < limit)
-          triangleAt.push({ face: f, point: round(faceCentroid(mesh, f)) });
-      }
-    } else if (loop.length === 4) quads++;
-    else ngons++;
+      triangles++;
+      if (triangleAt.length < limit)
+        triangleAt.push({ face: f, point: round(faceCentroid(mesh, f)) });
+    } else if (loop.length === 4) {
+      quads++;
+    } else {
+      ngons++;
+    }
     area.set(f, faceArea(mesh, f));
-    if (thin(f)) continue;
     const aspect = faceAspect(loop, faceNormal(mesh, f));
-    const [values, bound, worst] = cut(f)
-      ? [trimAspects, maxTrimAspect, worstTrimAspect]
-      : [aspects, maxAspect, worstAspect];
-    values.push(aspect);
-    if (aspect > bound) worst.push({ face: f, value: aspect, point: round(faceCentroid(mesh, f)) });
+    aspects.push(aspect);
+    if (maxAspect !== undefined && aspect > maxAspect) {
+      worstAspect.push({ face: f, value: aspect, point: round(faceCentroid(mesh, f)) });
+    }
   }
   const ratios: number[] = [];
   const worstRatio: { faces: [number, number]; value: number; point: Tuple3 }[] = [];
   const valence = new Map<number, number>();
   const boundary = new Set<number>();
-  const supported = new Set<number>();
   const edges: number[] = [];
   for (const e of mesh.edges()) {
     const fa = mesh.hFace[2 * e] as number;
@@ -372,10 +333,6 @@ export function checkEdgeFlow(
     if (!inside.has(fa) && !inside.has(fb)) continue;
     edges.push(e);
     const [a, b] = mesh.edgeVertices(e);
-    if (thin(fa) || thin(fb) || cut(fa) || cut(fb)) {
-      supported.add(a);
-      supported.add(b);
-    }
     valence.set(a, (valence.get(a) ?? 0) + 1);
     valence.set(b, (valence.get(b) ?? 0) + 1);
     if (!(inside.has(fa) && inside.has(fb))) {
@@ -383,16 +340,14 @@ export function checkEdgeFlow(
       boundary.add(b);
       continue;
     }
-    if (thin(fa) || thin(fb)) continue;
     const ra = area.get(fa) as number;
     const rb = area.get(fb) as number;
     const ratio = Math.sqrt(Math.max(ra, rb) / Math.max(Math.min(ra, rb), 1e-300));
-    const trimmed = cut(fa) || cut(fb);
-    (trimmed ? trimRatios : ratios).push(ratio);
-    if (ratio > (trimmed ? maxTrimSizeRatio : maxSizeRatio)) {
+    ratios.push(ratio);
+    if (maxSizeRatio !== undefined && ratio > maxSizeRatio) {
       const pa = mesh.position(a);
       const pb = mesh.position(b);
-      (trimmed ? worstTrimRatio : worstRatio).push({
+      worstRatio.push({
         faces: [fa, fb],
         value: ratio,
         point: round([(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2]),
@@ -404,15 +359,15 @@ export function checkEdgeFlow(
   let poles = 0;
   for (const [v, n] of [...valence].sort((x, y) => x[0] - y[0])) {
     const pole = boundary.has(v) ? n > 3 : n !== 4;
-    if (!pole || supported.has(v)) continue;
+    if (!pole) continue;
     poles++;
     byValence[String(n)] = (byValence[String(n)] ?? 0) + 1;
     if (poleAt.length < limit)
       poleAt.push({ vertex: v, valence: n, point: round(mesh.position(v)) });
   }
   const loops = lines.map((line) => featureLoop(mesh, edges, line, tolerance, minimum, limit));
-  for (const loop of loops)
-    if (!loop.pass)
+  for (const loop of loops) {
+    if (loop.pass === false) {
       issues.push({
         code: 'feature-loop',
         severity: 'warn',
@@ -424,10 +379,12 @@ export function checkEdgeFlow(
           ...(loop.gaps[0] === undefined ? {} : { point: loop.gaps[0].point }),
         },
       });
+    }
+  }
   const byValue = <T extends { value: number }>(list: T[]) =>
     list.sort((x, y) => y.value - x.value).slice(0, limit);
   const aspect = distribution(aspects, maxAspect);
-  if (aspect.over > 0) {
+  if (maxAspect !== undefined && (aspect.over ?? 0) > 0) {
     const worst = byValue(worstAspect);
     issues.push({
       code: 'aspect',
@@ -442,7 +399,7 @@ export function checkEdgeFlow(
     });
   }
   const sizeRatio = distribution(ratios, maxSizeRatio);
-  if (sizeRatio.over > 0) {
+  if (maxSizeRatio !== undefined && (sizeRatio.over ?? 0) > 0) {
     const worst = byValue(worstRatio);
     issues.push({
       code: 'size-ratio',
@@ -456,46 +413,32 @@ export function checkEdgeFlow(
       },
     });
   }
-  const trimAspect = distribution(trimAspects, maxTrimAspect);
-  const trimSizeRatio = distribution(trimRatios, maxTrimSizeRatio);
-  for (const [code, d, worstList, bound] of [
-    ['trim-aspect', trimAspect, worstTrimAspect, maxTrimAspect],
-    ['trim-size-ratio', trimSizeRatio, worstTrimRatio, maxTrimSizeRatio],
-  ] as const) {
-    if (d.over === 0) continue;
-    const worst = byValue([...worstList] as { value: number; point: Tuple3 }[]);
-    issues.push({
-      code,
-      severity: 'warn',
-      detail: { over: d.over, limit: bound, worst, point: worst[0]?.point },
-    });
-  }
-  if (triangles > 0)
+  if (triangles > 0) {
     issues.push({
       code: 'triangles',
       severity: 'info',
       detail: { count: triangles, at: triangleAt, faces: triangleAt.map((t) => t.face) },
     });
-  if (poles > 0)
+  }
+  if (poles > 0) {
     issues.push({
       code: 'poles',
       severity: 'info',
       detail: { count: poles, byValence, at: poleAt, vertices: poleAt.map((p) => p.vertex) },
     });
+  }
+  const hasLimits =
+    maxAspect !== undefined ||
+    maxSizeRatio !== undefined ||
+    (minimum !== undefined && loops.length > 0);
   return ok({
-    pass: issues.every((i) => i.severity === 'info'),
+    ...(hasLimits ? { pass: issues.every((i) => i.severity === 'info') } : {}),
     faces: faces.length,
     quads,
     triangles,
     ngons,
     aspect,
     sizeRatio,
-    trim: {
-      faces: trimFaces,
-      triangles: trimTriangles,
-      aspect: trimAspect,
-      sizeRatio: trimSizeRatio,
-    },
     poles: { count: poles, byValence },
     featureLoops: loops,
     issues,

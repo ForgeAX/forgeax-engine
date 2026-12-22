@@ -215,7 +215,7 @@ describe('session queries, cancellation and budget', () => {
       ]);
       expect(m.count(selector)).toBe(0);
     }
-    const op = m.tag(sel.near([0, 0, 0], 0), 'x');
+    const op = m.attributes(sel.near([0, 0, 0], 0), { tag: 'x' });
     expect(op.error?.code).toBe('model-invalid-argument');
     expect(op.error?.detail?.count).toBe(0);
   });
@@ -224,7 +224,7 @@ describe('session queries, cancellation and budget', () => {
     const m = grid(4);
     const block = sel.inBox([-1.01, -1.01, -1], [1.01, 1.01, 1]);
     expect(m.count(block)).toBe(4);
-    m.markSharp(block.toEdges('touching').minus(block.toEdges('contained')));
+    m.attributes(block.toEdges('touching').minus(block.toEdges('contained')), { sharp: true });
     const ring = sel.edges.sharp();
     const fence = m.count(ring);
     expect(fence).toBe(8);

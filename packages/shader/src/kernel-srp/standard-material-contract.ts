@@ -89,43 +89,12 @@ export const STANDARD_MATERIAL_TEXTURE_SLOTS = [
 export type CanonicalMaterialTextureSlotName = (typeof STANDARD_MATERIAL_TEXTURE_SLOTS)[number];
 export type ExtendedTextureSlotName = CanonicalMaterialTextureSlotName;
 
-export const StandardMaterialTextureSlot = {
-  baseColor: 0,
-  normal: 1,
-  metallicRoughness: 2,
-  emissive: 3,
-  occlusion: 4,
-  metallic: 5,
-  roughness: 6,
-  alpha: 7,
-  bump: 8,
-  displacement: 9,
-  lightMap: 10,
-  clearcoat: 11,
-  clearcoatRoughness: 12,
-  clearcoatNormal: 13,
-  sheenColor: 14,
-  sheenRoughness: 15,
-  iridescence: 16,
-  iridescenceThickness: 17,
-  anisotropy: 18,
-  specular: 19,
-  specularIntensity: 19,
-  specularColor: 20,
-  transmission: 21,
-  thickness: 22,
-  diffuseTransmission: 23,
-  diffuseTransmissionColor: 24,
-  scatterMask: 25,
-  gradientMap: 26,
-  toonGradient: 26,
-  matcap: 27,
-  brdfLut: 28,
-  envBrdfLut: 28,
-  directDfgLut: 29,
-} as const;
-export type StandardMaterialTextureSlot =
-  (typeof StandardMaterialTextureSlot)[keyof typeof StandardMaterialTextureSlot];
+import {
+  STANDARD_MATERIAL_CORE_TIER0_MASK,
+  StandardMaterialTextureSlot,
+} from '../kernel/standard-material-slots.js';
+
+export { STANDARD_MATERIAL_CORE_TIER0_MASK, StandardMaterialTextureSlot };
 
 export type StandardMaterialTextureSlotId =
   (typeof StandardMaterialTextureSlot)[keyof typeof StandardMaterialTextureSlot];
@@ -186,7 +155,6 @@ export function standardReusesOcclusionFromMR(candidate: OrmReuseCandidate): boo
   );
 }
 
-export const STANDARD_MATERIAL_CORE_TIER0_MASK = 0b1_1111;
 export const STANDARD_UV_TRANSFORM_STRIDE_FLOATS = 12;
 export const STANDARD_UV_TRANSFORM_STRIDE_BYTES = 48;
 export const DEFAULT_MATERIAL_SAMPLER_MAX_ANISOTROPY = 4;
@@ -931,21 +899,4 @@ export function encodeKernelShadingModelCode(model: KernelShadingModel | undefin
   return SHADING_MODEL_CODE_MAP[model] ?? 0;
 }
 
-export interface StandardMaterialProgramKey {
-  readonly pass?: string | undefined;
-  readonly shadingModel: KernelShadingModel;
-  readonly tier: StandardMaterialTier;
-  readonly tierIndex?: 0 | 1 | undefined;
-  readonly textureMask: number;
-  readonly lobeFlags: number;
-  readonly layerBits: number;
-  readonly featureBits?: number | undefined;
-  readonly alphaMode: 'opaque' | 'mask' | 'hash' | 'blend';
-  readonly skinned: boolean;
-  readonly hasVertexColor: boolean;
-  readonly tangentFrame32: boolean;
-  readonly uvPairCount: 1 | 2 | 3 | 4;
-  readonly maxUvChannel?: number | undefined;
-  readonly uvChannelMask?: number | undefined;
-  readonly localClipPlaneCount: 0 | 1 | 2 | 3 | 4 | 5 | 6;
-}
+export type { StandardMaterialProgramKey } from '../kernel/standard-material-lobes-wgsl.js';

@@ -17,13 +17,13 @@ import {
   RENDER_STATE_DEPTH_GREATER_EQUAL,
   RENDER_STATE_DEPTH_WRITE,
   RENDER_STATE_FRONT_FACE_CW,
-  RENDER_STATE_HAS_STENCIL_REF,
+  RENDER_STATE_PLANNER_METADATA_MASK,
   RENDER_STATE_SEEDED_EQUAL,
-  RENDER_STATE_STENCIL_REF_MASK,
   type Result,
 } from '../kernel-primitives.js';
 import { applyPassViewportScissor } from '../standard-graph-passes.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
+import { type ClusterLodConsumer, recordClusterLodConsumer } from './cluster-lod-consumers.js';
 import type {
   ClusterLodBatchDispatchPlan,
   ClusterLodPreparedViewPlan,
@@ -39,8 +39,6 @@ const DEBUG_DRAW_UBO_WORDS = new Uint32Array(8);
 const DEBUG_DRAW_UBO_BYTES = new Uint8Array(DEBUG_DRAW_UBO_WORDS.buffer);
 
 const INDIRECT_DEPTH_COMPARE_MASK = (0x3 << 1) | RENDER_STATE_DEPTH_COMPARE_HI;
-const INDIRECT_PLANNER_METADATA_MASK =
-  RENDER_STATE_SEEDED_EQUAL | RENDER_STATE_HAS_STENCIL_REF | RENDER_STATE_STENCIL_REF_MASK;
 
 function resolveClusterLodRenderStateBits(renderStateBits: number, seededDepth: boolean): number {
   let bits = renderStateBits;
@@ -53,7 +51,7 @@ function resolveClusterLodRenderStateBits(renderStateBits: number, seededDepth: 
           RENDER_STATE_DEPTH_EQUAL;
       } else {
         const wasLegacyWriteOnly =
-          (bits & ~INDIRECT_PLANNER_METADATA_MASK) === RENDER_STATE_DEPTH_WRITE;
+          (bits & ~RENDER_STATE_PLANNER_METADATA_MASK) === RENDER_STATE_DEPTH_WRITE;
         bits &= ~RENDER_STATE_DEPTH_WRITE;
         if (wasLegacyWriteOnly) {
           bits |= RENDER_STATE_DEPTH_GREATER_EQUAL;
@@ -61,7 +59,7 @@ function resolveClusterLodRenderStateBits(renderStateBits: number, seededDepth: 
       }
     }
   }
-  return (bits & ~INDIRECT_PLANNER_METADATA_MASK) >>> 0;
+  return (bits & ~RENDER_STATE_PLANNER_METADATA_MASK) >>> 0;
 }
 
 interface PreparedSelectBatchBindings {
@@ -71,7 +69,6 @@ interface PreparedSelectBatchBindings {
   readonly finishShaderId: ShaderProgramId;
   readonly traverseShaderId?: ShaderProgramId | undefined;
   readonly batchSize: number;
-  readonly decisionsOnly: boolean;
   readonly initBg: BindingSetId;
   readonly initWorkgroupsX: number;
   readonly decideBgs: readonly BindingSetId[];
@@ -80,6 +77,7 @@ interface PreparedSelectBatchBindings {
   readonly traverseWorkgroupsX: number;
   readonly emitBg: BindingSetId;
   readonly emitWorkgroupsX: number;
+  readonly shadowCut?: ClusterLodBatchDispatchPlan['shadowCut'];
   readonly finishBg: BindingSetId;
   readonly finishWorkgroupsX: number;
 }
@@ -114,27 +112,6 @@ function prepareBatchSelectBindings(
     decSet.bindBuffer(6, batch.decisionsBuffer);
     decideBgs.push(decSet.finish());
     decideWorkgroupsX.push(Math.max(1, Math.ceil(range[1] / 64)));
-  }
-
-  const decisionsOnly = batch.decisionsOnly === true;
-  if (decisionsOnly) {
-    return {
-      initShaderId: plan.initShaderId,
-      decideShaderId: plan.decideShaderId,
-      emitShaderId: plan.emitShaderId,
-      finishShaderId: plan.finishShaderId,
-      batchSize: batch.batchSize,
-      decisionsOnly: true,
-      initBg,
-      initWorkgroupsX: Math.max(1, Math.ceil(asset.tables.groupCount / 64)),
-      decideBgs,
-      decideWorkgroupsX,
-      traverseWorkgroupsX: 0,
-      emitBg: 0 as BindingSetId,
-      emitWorkgroupsX: 0,
-      finishBg: 0 as BindingSetId,
-      finishWorkgroupsX: 0,
-    };
   }
 
   const hier = batch.hierarchyTraverse;
@@ -182,7 +159,8 @@ function prepareBatchSelectBindings(
     emitSet.bindBuffer(8, batch.debugBufferForEmit);
     emitBg = emitSet.finish();
     emitShaderId = plan.emitShaderId;
-    emitWorkgroupsX = Math.max(1, Math.ceil(asset.tables.clusterCount / 64));
+    emitWorkgroupsX =
+      batch.emitWorkgroupsX ?? Math.max(1, Math.ceil(asset.tables.clusterCount / 64));
   }
 
   const finishSet = res.beginBindingSet();
@@ -199,7 +177,6 @@ function prepareBatchSelectBindings(
     finishShaderId: plan.finishShaderId,
     ...(hier !== undefined ? { traverseShaderId: hier.traverseShaderId, traverseBg } : {}),
     batchSize: batch.batchSize,
-    decisionsOnly: false,
     initBg,
     initWorkgroupsX: Math.max(1, Math.ceil(asset.tables.groupCount / 64)),
     decideBgs,
@@ -208,6 +185,7 @@ function prepareBatchSelectBindings(
     emitBg,
     emitWorkgroupsX,
     finishBg,
+    shadowCut: batch.shadowCut,
     finishWorkgroupsX: Math.max(1, Math.ceil(batch.batchSize / 64)),
   };
 }
@@ -228,7 +206,6 @@ function encodePhaseBatchedClusterSelect(
   prepared: readonly PreparedSelectBatchBindings[],
 ): void {
   const n = prepared.length;
-  if (n === 0) return;
   let maxLevels = 0;
   for (let i = 0; i < n; i++) {
     const item = prepared[i];
@@ -249,7 +226,6 @@ function encodePhaseBatchedClusterSelect(
     const item = prepared[i];
     if (
       item !== undefined &&
-      !item.decisionsOnly &&
       item.traverseShaderId !== undefined &&
       item.traverseBg !== undefined
     ) {
@@ -258,14 +234,15 @@ function encodePhaseBatchedClusterSelect(
   }
   for (let i = 0; i < n; i++) {
     const item = prepared[i];
-    if (item !== undefined && !item.decisionsOnly) {
+    if (item !== undefined) {
       pass.dispatch(item.emitShaderId, item.emitBg, 0, 0, item.emitWorkgroupsX, item.batchSize, 1);
     }
   }
   for (let i = 0; i < n; i++) {
     const item = prepared[i];
-    if (item !== undefined && !item.decisionsOnly) {
+    if (item !== undefined) {
       pass.dispatch(item.finishShaderId, item.finishBg, 0, 0, item.finishWorkgroupsX, 1, 1);
+      if (item.shadowCut) item.shadowCut.status = 'encoded';
     }
   }
 }
@@ -297,7 +274,7 @@ export function addClusterLodSelectPass(
         if (plan?.active !== true) continue;
         for (let i = 0; i < plan.dispatches.length; i++) {
           const batch = plan.dispatches[i];
-          if (batch !== undefined) {
+          if (batch !== undefined && !batch.reuseSelection) {
             prepared.push(prepareBatchSelectBindings(res, plan, batch));
           }
         }
@@ -310,9 +287,11 @@ export function addClusterLodSelectPass(
 }
 
 export interface ClusterLodRasterEncodeOptions {
+  readonly consumer?: ClusterLodConsumer;
   readonly viewUniformOffset: number;
   readonly extraBindings: BindingSetId | 0;
   readonly overrideShader?: ShaderProgramId | undefined;
+  readonly resolveDrawShader?: ((d: ClusterLodPreparedInstanceDraw) => ShaderProgramId) | undefined;
   readonly overrideRenderStateBits?: number | undefined;
   readonly passAttachmentId: number;
   readonly seededDepth?: boolean | undefined;
@@ -353,10 +332,10 @@ function bindClusterLodDrawState(
   opts: ClusterLodRasterEncodeOptions,
   st: RasterTrackerState,
 ): boolean {
+  const resolvedOverride =
+    opts.resolveDrawShader !== undefined ? opts.resolveDrawShader(d) : opts.overrideShader;
   const shaderId =
-    opts.overrideShader !== undefined && opts.overrideShader !== 0
-      ? opts.overrideShader
-      : d.shaderProgramId;
+    resolvedOverride !== undefined && resolvedOverride !== 0 ? resolvedOverride : d.shaderProgramId;
   if (shaderId === 0 || ib === 0) return false;
 
   const stateBits =
@@ -419,13 +398,14 @@ export function encodeClusterLodPairedIndirectDraws(
     if (d === undefined || g3Bg === undefined) continue;
     if (d.fallbackOnly === true) {
       if (bindClusterLodDrawState(pass, d, g3Bg, d.fallbackIndexBuffer, opts, st)) {
-        pass.drawIndexed(d.fallbackIndexCount, 1, 0, 0, 0);
+        pass.drawIndexed(d.fallbackIndexCount, 1, d.fallbackFirstIndex ?? 0, 0, 0);
         st.emitted += 1;
       }
       continue;
     }
     if (bindClusterLodDrawState(pass, d, g3Bg, d.selectedIndexBuffer, opts, st)) {
       pass.drawIndexedIndirect(d.drawPairBuffer, d.selectedDrawByteOffset);
+      if (opts.consumer) recordClusterLodConsumer(d, opts.consumer, false);
       st.emitted += 1;
     }
   }
@@ -438,6 +418,7 @@ export function encodeClusterLodPairedIndirectDraws(
     if (d === undefined || g3Bg === undefined || d.fallbackOnly === true) continue;
     if (bindClusterLodDrawState(pass, d, g3Bg, d.fallbackIndexBuffer, opts, st)) {
       pass.drawIndexedIndirect(d.drawPairBuffer, d.fallbackDrawByteOffset);
+      if (opts.consumer) recordClusterLodConsumer(d, opts.consumer, true);
       st.emitted += 1;
     }
   }
@@ -520,7 +501,7 @@ export function addClusterLodDebugRasterPass(
             d.sceneRow,
             d.vertexStrideBytes,
             false,
-            plan.maxLodLevel,
+            d.debugMaxLodLevel ?? plan.maxLodLevel,
             d.selectedFirstIndex,
             d.debugTriOffset,
           ),
@@ -539,8 +520,8 @@ export function addClusterLodDebugRasterPass(
             d.sceneRow,
             d.vertexStrideBytes,
             true,
-            plan.maxLodLevel,
-            0,
+            d.debugMaxLodLevel ?? plan.maxLodLevel,
+            d.fallbackFirstIndex ?? 0,
             0,
           ),
         );

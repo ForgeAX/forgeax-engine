@@ -50,11 +50,15 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
       | 'preparePipelines'
       | 'renderLayers'
       | 'frustumCulled'
+      | 'rayTracingFarField'
+      | 'rayTracingMinLod'
     >();
     expectTypeOf<Data['materials']>().toEqualTypeOf<readonly AssetHandle<'material'>[]>();
     expectTypeOf<Data['lightingChannels']>().toEqualTypeOf<number>();
     expectTypeOf<Data['renderLayers']>().toEqualTypeOf<number>();
     expectTypeOf<Data['frustumCulled']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['rayTracingFarField']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['rayTracingMinLod']>().toEqualTypeOf<number>();
     expectTypeOf<Data['tint']>().toEqualTypeOf<Float32Array>();
     expectTypeOf<Data['preparePipelines']>().toEqualTypeOf<boolean>();
   });
@@ -165,12 +169,24 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     expectTypeOf<keyof Data>().toEqualTypeOf<
       | 'direction'
       | 'color'
+      | 'useTemperature'
+      | 'temperature'
       | 'intensity'
+      | 'indirectLightingIntensity'
       | 'lightingChannels'
       | 'castShadow'
       | 'mapSize'
       | 'cascadeCount'
       | 'sourceAngle'
+      | 'lightShaftOcclusion'
+      | 'occlusionMaskDarkness'
+      | 'occlusionDepthRange'
+      | 'lightShaftBloom'
+      | 'bloomScale'
+      | 'bloomThreshold'
+      | 'bloomMaxBrightness'
+      | 'bloomTint'
+      | 'lightShaftOverrideDirection'
       | 'perPixelAtmosphereTransmittance'
       | 'splitLambda'
       | 'cascadeBlend'
@@ -195,7 +211,10 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     >();
     expectTypeOf<Data['direction']>().toEqualTypeOf<Float32Array>();
     expectTypeOf<Data['color']>().toEqualTypeOf<Float32Array>();
+    expectTypeOf<Data['useTemperature']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['temperature']>().toEqualTypeOf<number>();
     expectTypeOf<Data['intensity']>().toEqualTypeOf<number>();
+    expectTypeOf<Data['indirectLightingIntensity']>().toEqualTypeOf<number>();
     expectTypeOf<Data['lightingChannels']>().toEqualTypeOf<number>();
     expectTypeOf<Data['perPixelAtmosphereTransmittance']>().toEqualTypeOf<boolean>();
     // bool column narrows to boolean, not number.
@@ -231,6 +250,8 @@ describe('w7 type-level - component name literal types are preserved', () => {
       | 'preparePipelines'
       | 'renderLayers'
       | 'frustumCulled'
+      | 'rayTracingFarField'
+      | 'rayTracingMinLod'
     >();
   });
 

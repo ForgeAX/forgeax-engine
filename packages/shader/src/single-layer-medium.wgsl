@@ -436,7 +436,7 @@ fn sampleSurfaceBackground(frame: SurfaceFrameFacts, pixelPosition: vec4<f32>, r
         hadForeground = true;
       }
       if (valid) {
-        let uv = clamp(surfaceUv(pixel, depthDimensions), vec2<f32>(0.0), vec2<f32>(1.0));
+        let uv = saturate(surfaceUv(pixel, depthDimensions));
         // The validity mask is shared by color and depth. LOD zero keeps a
         // rough refraction footprint from filtering across a rejected edge;
         // roughness still controls the probe reflection below.
@@ -453,7 +453,7 @@ fn sampleSurfaceBackground(frame: SurfaceFrameFacts, pixelPosition: vec4<f32>, r
   let valid = sameExtent && frame.backgroundAvailable != 0u && (footprintValid || (originalOffset && centerValid));
   var color = frame.background;
   var depth = centerDepth;
-  var uv = clamp(surfaceUv(centerPixel, depthDimensions), vec2<f32>(0.0), vec2<f32>(1.0));
+  var uv = saturate(surfaceUv(centerPixel, depthDimensions));
   // The paired resolver already selected the color belonging to the nearest
   // hardware-depth sample at this pixel. Preserve that exact pair when the
   // refracted ray has no screen-space displacement; averaging the surrounding
@@ -540,7 +540,7 @@ fn sampleMediumDiffuse(
   diffuse += mediumSkylight.ambientIrradiance.xyz * 0.3183098861837907;
 #ifdef CLUSTER_FORWARD_AVAILABLE
   let dimensions = vec2<f32>(textureDimensions(surfaceBackdropTexture));
-  let ssaoUv = clamp(pixelPosition.xy / max(dimensions, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+  let ssaoUv = saturate(pixelPosition.xy / max(dimensions, vec2<f32>(1.0)));
   let ssao = textureSample(forwardScreenSurface, viewLinearSampler, ssaoUv).r;
   // The AO producer already applied the intensity exponent before filtering.
   diffuse *= select(1.0, ssao, get_ssao_intensity() > 0.0);
@@ -551,7 +551,7 @@ fn sampleMediumDiffuse(
 fn fresnelWeight(normal: vec3<f32>, viewDirection: vec3<f32>, ior: f32) -> f32 {
   let f = (ior - 1.0) / (ior + 1.0);
   let f0 = f * f;
-  return clamp(f0 + (1.0 - f0) * pow(1.0 - max(dot(normal, viewDirection), 0.0), 5.0), 0.0, 1.0);
+  return saturate(f0 + (1.0 - f0) * pow(1.0 - max(dot(normal, viewDirection), 0.0), 5.0));
 }
 
 // Sun glint: the Three.js Water specular term. The mirrored sun direction against
@@ -613,7 +613,7 @@ fn mediumSingleScatterIntegral(sigmaS: f32, sigmaT: f32, distance: f32) -> f32 {
 fn clipDepth(input: VsOut) -> f32 {
   // Fragment @builtin(position).z is already framebuffer/window depth in the
   // WebGPU depth space used by the raw-depth and nearest-layer producers.
-  return clamp(input.clipPosition.z, 0.0, 1.0);
+  return saturate(input.clipPosition.z);
 }
 
 fn mediumColorVisible(input: VsOut, surface: SingleLayerMediumSurfaceData, frame: SurfaceFrameFacts) -> bool {
@@ -703,11 +703,11 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
   let light = directLight + sampleMediumDiffuse(orientedNormal, pixelPosition);
   var transmissionColor = background * transmittance + inScatter * light;
 #ifdef SURFACE_MEDIUM_V2
-  transmissionColor=mix(transmissionColor+surface.transmissionEmission,surface.transmissionTint,clamp(surface.transmissionTintWeight,0.0,1.0));
+  transmissionColor=mix(transmissionColor+surface.transmissionEmission,surface.transmissionTint,saturate(surface.transmissionTintWeight));
 #endif
   var fresnel = fresnelWeight(orientedNormal, viewDirection, ior);
 #ifdef SURFACE_MEDIUM_V2
-  fresnel*=clamp(surface.reflectionStrength,0.0,1.0);
+  fresnel*=saturate(surface.reflectionStrength);
 #endif
   let planar = samplePlanarReflection(planarReflection, planarReflectionTexture,
     surfaceBackdropSampler, input.positionWS, orientedNormal, viewDirection, roughness);
@@ -723,7 +723,7 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
 #endif
   let reflection = planar.rgb + tracedReflection * (1.0 - planar.a);
 
-  let foam = clamp(surface.foam, 0.0, 1.0);
+  let foam = saturate(surface.foam);
   var foamTint=vec3<f32>(0.9,0.95,1.0);
 #ifdef SURFACE_MEDIUM_V2
   let foamLight=sampleMediumDiffuse(orientedNormal,pixelPosition)+(0.5*max(dot(orientedNormal,lightDirection),0.0)+0.3)*directSunColor*directionalShadow;
@@ -755,12 +755,12 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
   // backdrop as is, the way translucent_fog_transmission does for glass.
   var carried = background * transmittance * (1.0 - foam) * (1.0 - fresnel);
 #ifdef SURFACE_MEDIUM_V2
-  carried*=1.0-clamp(surface.transmissionTintWeight,0.0,1.0);
+  carried*=1.0-saturate(surface.transmissionTintWeight);
 #endif
   let fog = view_fog(view, input.positionWS);
   let waterOpacity = vec3<f32>(1.0) - transmittance * (1.0 - foam) * (1.0 - fresnel);
   let result = (shaded - carried) * fog.transmittance + carried + waterOpacity * fog.inscatter;
-  return vec4<f32>(max(result, vec3<f32>(0.0)), clamp(surface.coverage, 0.0, 1.0));
+  return vec4<f32>(max(result, vec3<f32>(0.0)), saturate(surface.coverage));
 }
 
 @fragment
@@ -772,7 +772,7 @@ fn fs_temporal(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @locat
   if (!mediumGeometryCovered(input)) { discard; }
   if (!mediumColorVisible(input, surface, frame)) { discard; }
   return packSceneTemporalV1WithValidity(input.currentClip, input.previousClip, view.temporalProjection,
-    1.0 - clamp(surface.coverage * input.normalWSAndMask.w, 0.0, 1.0), input.motionValid != 0u);
+    1.0 - saturate(surface.coverage * input.normalWSAndMask.w), input.motionValid != 0u);
 }
 
 @fragment
@@ -785,7 +785,7 @@ fn fs_nearest_layer(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @
   if (surface.coverage <= 0.0) {
     discard;
   }
-  return vec4<f32>(clipDepth(input), 0.0, 0.0, clamp(surface.coverage, 0.0, 1.0));
+  return vec4<f32>(clipDepth(input), 0.0, 0.0, saturate(surface.coverage));
 }
 
 @fragment

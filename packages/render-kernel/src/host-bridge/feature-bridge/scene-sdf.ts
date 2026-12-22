@@ -19,12 +19,7 @@ const SCENE_SDF_WORKGROUP_SIZE = 64;
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
 type AttachedDistanceField = NonNullable<MeshAsset['distanceField']>;
-export type GeometricCollisionField = AttachedDistanceField & {
-  readonly policy: Exclude<
-    AttachedDistanceField['policy'],
-    { readonly kind: 'sampled-visibility' }
-  >;
-};
+export type GeometricCollisionField = AttachedDistanceField;
 
 export interface RawWorldSdfRow {
   readonly entityKey: number;
@@ -57,8 +52,7 @@ function asUint8(data: ArrayBufferView): Uint8Array {
 export function isGeometricCollisionField(
   field: AttachedDistanceField,
 ): field is GeometricCollisionField {
-  if (field.policy.kind === 'sampled-visibility' || !validateMeshDistanceField(field).ok)
-    return false;
+  if (!validateMeshDistanceField(field).ok) return false;
   const art = field.artifact;
   if (!art || art.integrity.algorithm !== 'sha256' || !SHA256_DIGEST_RE.test(art.integrity.digest))
     return false;

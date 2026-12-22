@@ -17,8 +17,7 @@ Owners:
 | Joint ranges, loops, solving | [mechanism-design](mechanism-design.md), [rig](../reference/rig.md) |
 | Character pose planning | [stylized-character](stylized-character.md) |
 
-Runnable shape: `examples/limb-choreography` (a limb that transforms in seven phases) built
-on `examples/transforming-limb`.
+See the [transforming limb](../examples/transforming-limb/) for a joint path and part bindings.
 
 ## 1. Path first, timing second
 
@@ -37,7 +36,6 @@ claim has to be re-run after any change to timing, easing, anticipation or overs
 ## 2. Phases with `rig.choreograph`
 
 ```ts
-// examples/limb-choreography/choreo.ts
 const phases = [
   { id: 'fender-open', from: { 'fender-hinge': 0 }, to: { 'fender-hinge': 105 },
     beat: { span: [0, 1], overshoot: 0.03 } },
@@ -86,29 +84,15 @@ The result carries:
 
 ## 3. One thing at a time
 
-The viewer follows one main action. Overlap is a tool, not a default: small secondary motion
-(a latch settling, a cover closing) may overlap a main swing, two big swings must not.
+`rig.motionReport(path, { groups, main, duration, fps, still, readPoints })`
+samples the path and records when each group moves. Name the groups after parts
+the viewer can follow, such as a wheel and its cover.
 
-`rig.motionReport(path, { groups, main, duration, fps: 24, still: 0.02, readPoints, hold: 8 })`
-samples the motion per frame and reports, per joint group, the intervals in which it moves
-(speed above `still`, in rad/s or m/s). Name the groups by the story, not by joint:
-
-```ts
-const GROUPS = { fender: ['fender-hinge'], wheel: ['wheel-swing'],
-                 arm: ['shoulder', 'elbow'], hand: ['telescope', 'claw'] };
-```
-
-Readings:
-
-- `concurrency`: the share of frames in which at most one main group moves. The issue
-  `concurrent` fires below 90 percent. Raise it by moving a window, not by speeding things
-  up: shrinking a window to avoid overlap makes the motion snappy and hard to follow.
-- `holds`: the still stretches, and the still frames after each read point. The issue
-  `short-hold` fires when a read point is held fewer than `hold` frames (default 8 at 24 fps,
-  one third of a second). A pose that is not held is not read.
-
-Typical windows: a big swing 0.8 to 1.5 s, a small adjustment 0.4 to 0.7 s, a hold after each
-read point 0.3 s or more, a longer hold (a second) at the end pose of the story.
+If the wheel moves while its cover opens, inspect their motion intervals.
+`concurrency` gives the share of frames with at most one main group moving.
+`holds` and the still frames after each read point help distinguish a brief
+pause from a sustained pose. Move the cover earlier and compare the two clips at
+the same frame rate. Keep the overlap if that is the intended action.
 
 ## 4. Space and timing together
 
@@ -141,35 +125,12 @@ a design question: add a stop or a detent, or move the read point to a pose that
 
 ## 6. Hero pose for a figure
 
-A still pose is judged with `rig.poseReport(pose, { front, up, ground, hips, shoulders,
-feet, contact: 0.005, density, limits })`. The report measures, from the front view:
-
-| Measure | Issue code | Threshold |
-|:--|:--|:--|
-| hip line and shoulder line tilt in opposite directions, 5 to 15 degrees apart (`contrapposto`) | `no-contrapposto` | outside that range or same direction |
-| centre of mass against the convex support polygon of the grounded feet (`margin`) | `unbalanced` | negative margin |
-| each foot's `gap` to the ground | `not-grounded` | gap above `contact` (5 mm) |
-| silhouette `fill` of its bounding rectangle | `thin-silhouette` | fill below 0.41 |
-| background share inside the silhouette rows above the hip line (`negativeSpace`) | `no-negative-space` | below 4 percent |
-| deviation of the silhouette midline from a straight line (`lineOfAction`, shape `straight`, `C` or `S`) | `straight-line-of-action` | within 1 percent of the height |
-| open parts carry no mass | `massless` | listed in `massless` |
-
-Weigh the intent behind each:
-
-- Contrapposto: hips and shoulders tilt against each other so the pose has weight and rhythm.
-  A stiff, symmetrical pose is correct for a monument and wrong for a character.
-- Balance and grounding: a pose that cannot stand reads as falling or floating. A deliberately
-  airborne pose is the exception, and the report will say so.
-- Silhouette: the pose should read as a black shape. A thin fill (a stick figure) or a box
-  with no gaps between arms and torso is a weak silhouette; open the elbows, move a hand out.
-- Line of action: one flowing line through the pose (C or S) gives energy; a ruler-straight
-  one is stiff.
-
-`coverage.unchecked` lists the checks the options left out (`not-requested`) or could not run
-(`missing-input`); `pass` needs no issue and at least one check performed, so an empty request
-never reads as a pass. A pose past a joint limit is rejected unless `limits: 'clamp'`, which
-lists the joints in `clamped`. All of this is necessary, not sufficient: the pose still has to
-look good from the camera that shows it.
+Start from the camera that will show the pose. The [pose report](../reference/rig.md)
+measures hip and shoulder tilts, the silhouette, foot gaps and support.
+For a planted character check which feet touch the ground and where the centre of
+mass falls relative to their support polygon. For a jump, use the same gaps to
+measure lift. If an arm disappears against the torso, move the elbow and compare
+the visible opening in both renders. The measurements alone cannot choose a pose.
 
 ## 7. From path to clip
 

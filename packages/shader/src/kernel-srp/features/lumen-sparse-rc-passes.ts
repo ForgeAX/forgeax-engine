@@ -63,6 +63,11 @@ import {
   type TextureId,
 } from '../kernel-primitives.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
+import {
+  addCustomHitClearPass,
+  addCustomHitResolvePasses,
+  type CustomHitPassContext,
+} from './lumen-custom-hit.js';
 
 const STORAGE_BUF = 0x80 | 0x08 | 0x04; // STORAGE | COPY_DST | COPY_SRC
 const INDIRECT_STORAGE_BUF = 0x100 | STORAGE_BUF;
@@ -341,6 +346,10 @@ export function packAndUploadSparseRcUniforms(
   rc: SparseRcResources,
   camPos: readonly [number, number, number],
   active: boolean,
+  globalLightingEpoch = 0,
+  localChangeRcFrame = 0,
+  localDirtySphere: readonly [number, number, number, number] = [0, 0, 0, 0],
+  localJumpActive = false,
 ): void {
   const { state: s } = rc;
   const { uboF32: f, uboU32: u } = s;
@@ -378,10 +387,14 @@ export function packAndUploadSparseRcUniforms(
   u[49] = RC_TEMP_POOL_W;
   u[50] = RC_TEMP_POOL_SHIFT;
   u[51] = 0;
-  u[52] = 0;
-  u[53] = 0;
-  u[54] = 0;
+  u[52] = globalLightingEpoch >>> 0;
+  u[53] = localChangeRcFrame >>> 0;
+  u[54] = localJumpActive ? 1 : 0;
   u[55] = 0;
+  f[56] = localDirtySphere[0];
+  f[57] = localDirtySphere[1];
+  f[58] = localDirtySphere[2];
+  f[59] = localDirtySphere[3];
   assets.writeBuffer(rc.buffers.ubo, 0, s.uboBytes);
 }
 
@@ -456,11 +469,16 @@ export interface SparseRcPassContext {
   readonly depthView: KernelGraphTextureViewHandle;
   readonly gbufNormal: KernelGraphTextureHandle;
   readonly linearSampler: SamplerId;
+  readonly repeatSampler: SamplerId;
   readonly atmoIblCube?: KernelGraphTextureHandle | undefined;
   readonly scDoneDep?: KernelGraphBufferHandle | undefined;
+  readonly wlgDep?: KernelGraphBufferHandle | undefined;
+  readonly getWlgBufferId: () => BufferId;
   readonly getLumenUbo: () => { readonly offset: number; readonly length: number };
   readonly getProbeGrid: () => { readonly w: number; readonly h: number };
   readonly isActive?: (() => boolean) | undefined;
+  readonly getCustomHitBufs?: () => { readonly ctrl: BufferId; readonly hits: BufferId };
+  readonly customHit?: CustomHitPassContext | undefined;
 }
 
 function addBufferOnlyComputePass(
@@ -603,7 +621,17 @@ function addSparseRcTraceAndFinalizePasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: SparseRcPassContext,
 ): Result<void, KernelError> {
-  const { name, rc, h, depthView, gbufNormal, linearSampler, getLumenUbo, isActive } = ctx;
+  const {
+    name,
+    rc,
+    h,
+    depthView,
+    gbufNormal,
+    linearSampler,
+    repeatSampler,
+    getLumenUbo,
+    isActive,
+  } = ctx;
   const { buffers: b, shaders: s } = rc;
 
   let offBg: BindingSetId | 0 = 0;
@@ -629,18 +657,31 @@ function addSparseRcTraceAndFinalizePasses(
   });
   if (!pOff.ok) return pOff;
 
+  if (ctx.customHit !== undefined) {
+    const pClear = addCustomHitClearPass(builder, ctx.customHit);
+    if (!pClear.ok) return pClear;
+  }
+
   let trBg: BindingSetId | 0 = 0;
   const rcTraceReads: readonly KernelGraphTextureHandle[] =
     ctx.atmoIblCube !== undefined ? [h.finalIrr, h.occ, ctx.atmoIblCube] : [h.finalIrr, h.occ];
-  const rcTraceBufReads: readonly KernelGraphBufferHandle[] =
-    ctx.scDoneDep !== undefined
-      ? [h.ubo, h.indirCurr, h.meta, h.traceList, h.indirectArgs, ctx.scDoneDep]
-      : [h.ubo, h.indirCurr, h.meta, h.traceList, h.indirectArgs];
+  const rcTraceBufReads: readonly KernelGraphBufferHandle[] = [
+    h.ubo,
+    h.indirCurr,
+    h.meta,
+    h.traceList,
+    h.indirectArgs,
+    ...(ctx.scDoneDep !== undefined ? [ctx.scDoneDep] : []),
+    ...(ctx.wlgDep !== undefined ? [ctx.wlgDep] : []),
+  ];
+  const rcTraceBufWrites: readonly KernelGraphBufferHandle[] =
+    ctx.customHit !== undefined ? [ctx.customHit.graphBufs.ctrl, ctx.customHit.graphBufs.hits] : [];
   const pTrace = builder.addComputePass(`${name}.rc-trace`, {
     ...(isActive !== undefined ? { when: isActive } : {}),
     textureReads: rcTraceReads,
     textureWrites: [h.rawRad],
     bufferReads: rcTraceBufReads,
+    ...(rcTraceBufWrites.length > 0 ? { bufferWrites: rcTraceBufWrites } : {}),
     prepare(frame, res) {
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
@@ -668,6 +709,15 @@ function addSparseRcTraceAndFinalizePasses(
       bg.bindSceneScPageTable(19);
       bg.bindSceneScDepthAtlas(20);
       bg.bindSceneScFinalAtlas(21);
+      bg.bindSampler(22, repeatSampler);
+      bg.bindBuffer(23, ctx.getWlgBufferId(), 0);
+      bg.bindSceneFarFieldTlas(24);
+      bg.bindSceneFarFieldRtInstances(25);
+      if (ctx.getCustomHitBufs !== undefined) {
+        const cb = ctx.getCustomHitBufs();
+        bg.bindBuffer(26, cb.ctrl, 0);
+        bg.bindBuffer(27, cb.hits, 0);
+      }
       trBg = bg.finish();
     },
     encode(pass) {
@@ -675,6 +725,11 @@ function addSparseRcTraceAndFinalizePasses(
     },
   });
   if (!pTrace.ok) return pTrace;
+
+  if (ctx.customHit !== undefined) {
+    const pRes = addCustomHitResolvePasses(builder, ctx.customHit);
+    if (!pRes.ok) return pRes;
+  }
 
   let filtBg: BindingSetId | 0 = 0;
   const pFilt = builder.addComputePass(`${name}.rc-filter`, {

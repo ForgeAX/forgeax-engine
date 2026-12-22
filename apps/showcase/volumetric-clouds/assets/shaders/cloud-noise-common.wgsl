@@ -75,7 +75,7 @@ fn worley2_periodic(uv: vec2<f32>, period: i32, seed: u32) -> f32 {
       min_d2 = min(min_d2, dot(diff, diff));
     }
   }
-  return clamp(1.0 - sqrt(min_d2), 0.0, 1.0);
+  return saturate(1.0 - sqrt(min_d2));
 }
 
 fn grad3(cell: vec3<u32>, seed: u32) -> vec3<f32> {
@@ -132,9 +132,9 @@ fn worley3_periodic(uvw: vec3<f32>, period: i32, seed: u32) -> f32 {
       }
     }
   }
-  return clamp(1.0 - sqrt(min_d2), 0.0, 1.0);
+  return saturate(1.0 - sqrt(min_d2));
 }
 
 fn smooth_ridge(v: f32, sharpness: f32) -> f32 {
-  return clamp(1.0 - sqrt(v * v * sharpness * sharpness + 0.018), 0.0, 1.0);
+  return saturate(1.0 - sqrt(v * v * sharpness * sharpness + 0.018));
 }

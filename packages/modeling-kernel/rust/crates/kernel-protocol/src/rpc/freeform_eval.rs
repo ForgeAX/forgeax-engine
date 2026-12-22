@@ -1167,13 +1167,14 @@ where
 
 fn serialize_deviation_report(report: &DeviationReport) -> Vec<u8> {
     let mut out = String::with_capacity(512);
-    let _ = write!(
-        out,
-        "{{\"pass\":{},\"tolerance\":{},\"toSurfaces\":{}",
-        report.pass,
-        fmt_json_f64(report.tolerance),
-        fmt_deviation_side(&report.to_surfaces),
-    );
+    out.push('{');
+    if let Some(pass) = report.pass {
+        let _ = write!(out, "\"pass\":{pass},");
+    }
+    if let Some(tolerance) = report.tolerance {
+        let _ = write!(out, "\"tolerance\":{},", fmt_json_f64(tolerance));
+    }
+    let _ = write!(out, "\"toSurfaces\":{}", fmt_deviation_side(&report.to_surfaces));
     if let Some(ref rev) = report.to_target {
         let _ = write!(out, ",\"toTarget\":{}", fmt_deviation_side(rev));
     }
@@ -1225,8 +1226,8 @@ fn fmt_curve_spikes(ss: &[CurveSpike]) -> String {
 }
 
 fn fmt_curve_fairness(f: &CurveFairness) -> String {
-    format!(
-        "{{\"name\":{},\"length\":{},\"maxCurvature\":{},\"inflections\":{},\"designed\":{},\"spikes\":{},\"curvatureRate\":{},\"rateRatio\":{},\"rateAt\":{},\"pass\":{}}}",
+    let mut out = format!(
+        "{{\"name\":{},\"length\":{},\"maxCurvature\":{},\"inflections\":{},\"designed\":{},\"spikes\":{},\"curvatureRate\":{},\"rateRatio\":{},\"rateAt\":{}",
         json_escape(&f.name),
         fmt_json_f64(f.length),
         fmt_json_f64(f.max_curvature),
@@ -1236,8 +1237,12 @@ fn fmt_curve_fairness(f: &CurveFairness) -> String {
         fmt_json_f64(f.curvature_rate),
         fmt_json_f64(f.rate_ratio),
         fmt_curve_place(&f.rate_at),
-        f.pass,
-    )
+    );
+    if let Some(p) = f.pass {
+        let _ = write!(out, ",\"pass\":{p}");
+    }
+    out.push('}');
+    out
 }
 
 fn fmt_worst(w: &Worst) -> String {
@@ -1298,36 +1303,50 @@ fn fmt_quality_thresholds(t: &SurfaceQualityThresholds) -> String {
     }
     let _ = write!(
         out,
-        ",\"rate\":{},\"classes\":{},\"continuity\":{},\"adjacency\":{},\"reach\":{},\"maxNet\":[{},{}],\"maxInflections\":{},\"spike\":{}",
+        ",\"rate\":{},\"classes\":{}",
         fmt_json_f64(t.rate),
         fmt_classes_map(&t.classes),
-        json_escape(t.continuity.as_str()),
-        fmt_json_f64(t.adjacency),
-        fmt_json_f64(t.reach),
-        t.max_net[0],
-        t.max_net[1],
-        t.max_inflections,
-        fmt_json_f64(t.spike),
     );
-    if let Some(mcr) = t.max_curvature_rate {
-        let _ = write!(out, ",\"maxCurvatureRate\":{}", fmt_json_f64(mcr));
+    if let Some(cont) = t.continuity {
+        let _ = write!(out, ",\"continuity\":{}", json_escape(cont.as_str()));
     }
     let _ = write!(
         out,
-        ",\"maxRateRatio\":{}}}",
-        fmt_json_f64(t.max_rate_ratio)
+        ",\"adjacency\":{},\"reach\":{}",
+        fmt_json_f64(t.adjacency),
+        fmt_json_f64(t.reach),
     );
+    if let Some(mn) = t.max_net {
+        let _ = write!(out, ",\"maxNet\":[{},{}]", mn[0], mn[1]);
+    }
+    if let Some(mi) = t.max_inflections {
+        let _ = write!(out, ",\"maxInflections\":{mi}");
+    }
+    if let Some(sp) = t.spike {
+        let _ = write!(out, ",\"spike\":{}", fmt_json_f64(sp));
+    }
+    if let Some(mcr) = t.max_curvature_rate {
+        let _ = write!(out, ",\"maxCurvatureRate\":{}", fmt_json_f64(mcr));
+    }
+    if let Some(mrr) = t.max_rate_ratio {
+        let _ = write!(out, ",\"maxRateRatio\":{}", fmt_json_f64(mrr));
+    }
+    out.push('}');
     out
 }
 
 fn fmt_surface_density(d: &SurfaceDensity) -> String {
-    format!(
-        "{{\"name\":{},\"net\":[{},{}],\"pass\":{}}}",
+    let mut out = format!(
+        "{{\"name\":{},\"net\":[{},{}]",
         json_escape(&d.name),
         d.net[0],
         d.net[1],
-        d.pass,
-    )
+    );
+    if let Some(p) = d.pass {
+        let _ = write!(out, ",\"pass\":{p}");
+    }
+    out.push('}');
+    out
 }
 
 fn fmt_continuity_edge(e: &ContinuityEdge) -> String {
@@ -1343,7 +1362,7 @@ fn fmt_continuity_edge(e: &ContinuityEdge) -> String {
     }
     let _ = write!(
         out,
-        ",\"b\":{},\"sideB\":{},\"range\":[{},{}],\"samples\":{},\"skipped\":{},\"gap\":{},\"angle\":{},\"curvature\":{},\"rate\":{},\"class\":{},\"achieved\":{},\"required\":{}",
+        ",\"b\":{},\"sideB\":{},\"range\":[{},{}],\"samples\":{},\"skipped\":{},\"gap\":{},\"angle\":{},\"curvature\":{}",
         json_escape(&e.b),
         json_escape(e.side_b.as_str()),
         fmt_json_f64(e.range[0]),
@@ -1353,19 +1372,27 @@ fn fmt_continuity_edge(e: &ContinuityEdge) -> String {
         fmt_worst(&e.gap),
         fmt_worst(&e.angle),
         fmt_worst(&e.curvature),
-        fmt_worst(&e.rate),
-        json_escape(e.class.as_str()),
-        json_escape(e.achieved.as_str()),
-        json_escape(e.required.as_str()),
     );
-    if let Some(ref feat) = e.feature {
-        let _ = write!(out, ",\"feature\":{}", json_escape(feat));
+    if let Some(ref rw) = e.rate {
+        let _ = write!(out, ",\"rate\":{}", fmt_worst(rw));
     }
     let _ = write!(
         out,
-        ",\"designedBreak\":{},\"pass\":{}}}",
-        e.designed_break, e.pass,
+        ",\"class\":{},\"achieved\":{}",
+        json_escape(e.class.as_str()),
+        json_escape(e.achieved.as_str()),
     );
+    if let Some(req) = e.required {
+        let _ = write!(out, ",\"required\":{}", json_escape(req.as_str()));
+    }
+    if let Some(ref feat) = e.feature {
+        let _ = write!(out, ",\"feature\":{}", json_escape(feat));
+    }
+    let _ = write!(out, ",\"designedBreak\":{}", e.designed_break);
+    if let Some(p) = e.pass {
+        let _ = write!(out, ",\"pass\":{p}");
+    }
+    out.push('}');
     out
 }
 
@@ -1438,14 +1465,18 @@ fn serialize_quality_report(report: &SurfaceQualityReport) -> Vec<u8> {
     }
     curves.push(']');
 
-    format!(
-        "{{\"pass\":{},\"thresholds\":{},\"surfaces\":{surfaces},\"edges\":{edges},\"curves\":{curves},\"issues\":{},\"coverage\":{}}}",
-        report.pass,
+    let mut out = String::from("{");
+    if let Some(p) = report.pass {
+        let _ = write!(out, "\"pass\":{p},");
+    }
+    let _ = write!(
+        out,
+        "\"thresholds\":{},\"surfaces\":{surfaces},\"edges\":{edges},\"curves\":{curves},\"issues\":{},\"coverage\":{}}}",
         fmt_quality_thresholds(&report.thresholds),
         fmt_issues(&report.issues, SurfaceQualityCode::as_str),
         fmt_coverage(&report.coverage),
-    )
-    .into_bytes()
+    );
+    out.into_bytes()
 }
 
 // ---- Core Dispatch Runners ----------------------------------------------------------------
@@ -2319,9 +2350,10 @@ mod tests {
         assert_eq!(st, 0);
         let json = std::str::from_utf8(&blob).unwrap();
         assert!(json.contains("\"pass\":true"));
+        assert!(json.contains("\"tolerance\":0.001"));
         assert!(!json.contains("\"toTarget\""));
 
-        // Mesh target
+        // Mesh target (measure-only, no tolerance)
         let mut wm = BinWriter::with_capacity(512);
         wm.push_u32(DEVIATION_TARGET_MESH);
         wm.push_u32(1);
@@ -2341,18 +2373,19 @@ mod tests {
         let (st, blob) = run_surface_deviation(&wm.finish()).unwrap();
         assert_eq!(st, 0);
         let json = std::str::from_utf8(&blob).unwrap();
-        assert!(json.contains("\"pass\":true"));
+        assert!(!json.contains("\"pass\":"));
+        assert!(!json.contains("\"tolerance\":"));
         assert!(json.contains("\"toTarget\""));
 
-        // Surfaces target
+        // Surfaces target (with explicit tolerance)
         let mut ws = BinWriter::with_capacity(512);
         ws.push_u32(DEVIATION_TARGET_SURFACES);
         ws.push_u32(1);
-        ws.push_u32(DEVIATION_FLAG_HAS_SAMPLES);
+        ws.push_u32(DEVIATION_FLAG_HAS_SAMPLES | DEVIATION_FLAG_HAS_TOLERANCE);
         ws.push_u32(4);
         ws.push_u32(0);
         ws.push_u32(0);
-        ws.push_f64(0.0);
+        ws.push_f64(1e-3);
         write_surface(&mut ws, &plane);
         ws.push_u32(1);
         ws.push_u32(0);
@@ -2361,6 +2394,7 @@ mod tests {
         assert_eq!(st, 0);
         let json = std::str::from_utf8(&blob).unwrap();
         assert!(json.contains("\"pass\":true"));
+        assert!(json.contains("\"tolerance\":0.001"));
     }
 
     #[test]
@@ -2455,7 +2489,7 @@ mod tests {
         assert_eq!(st, 0);
         let json = std::str::from_utf8(&blob).unwrap();
         assert!(json.contains("\"name\":\"arc\""));
-        assert!(json.contains("\"pass\":true"));
+        assert!(!json.contains("\"pass\":"));
     }
 
     #[test]

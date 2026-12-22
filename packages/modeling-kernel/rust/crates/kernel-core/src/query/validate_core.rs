@@ -2230,10 +2230,24 @@ mod tests {
         .unwrap();
         tag_faces(&mut thin, &fs, "strip").unwrap();
         triangulate_faces(&mut thin, &fs).unwrap();
-        let v = parse_json(
+        // Without caller quality limits, stretched geometry does not emit default mesh-quality warnings.
+        let v_unjudged = parse_json(
             &validate_mesh_core_json(
                 &thin,
                 "{\"slivers\":{\"width\":0.01,\"part\":\"strip\"},\"quality\":[{\"part\":\"strip\"}]}",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_unjudged.get("pass").and_then(JsonValue::as_bool), Some(false));
+        assert!(issue_codes(&v_unjudged).contains(&"face-degenerate".to_string()));
+        assert!(!issue_codes(&v_unjudged).contains(&"mesh-quality".to_string()));
+
+        // With explicit caller limits, mesh-quality reports the violated limit.
+        let v = parse_json(
+            &validate_mesh_core_json(
+                &thin,
+                "{\"slivers\":{\"width\":0.01,\"part\":\"strip\"},\"quality\":[{\"part\":\"strip\",\"limits\":{\"aspectP90\":4}}]}",
             )
             .unwrap(),
         )

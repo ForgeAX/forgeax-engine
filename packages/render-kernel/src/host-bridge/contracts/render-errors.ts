@@ -467,20 +467,23 @@ export class LightShaftsInvalidParameterError extends defineRenderError(
   'light-shafts-invalid-parameter',
   (
     field:
-      | 'intensity'
-      | 'threshold'
-      | 'maxBrightness'
-      | 'falloffRadius'
+      | 'occlusionMaskDarkness'
       | 'occlusionDepthRange'
-      | 'samples'
-      | 'tint',
+      | 'bloomScale'
+      | 'bloomThreshold'
+      | 'bloomMaxBrightness'
+      | 'bloomTint'
+      | 'lightShaftOverrideDirection',
     value: number,
     minimum: number,
     maximum: number,
   ) => ({
-    message: 'light-shafts-invalid-parameter',
-    expected: 'light-shafts-invalid-parameter',
-    hint: 'light-shafts-invalid-parameter',
+    message: `Invalid light shaft parameter ${field}`,
+    expected:
+      field === 'occlusionDepthRange'
+        ? 'finite depth in (0, 10000000] metres'
+        : `finite number in [${minimum}, ${maximum}]`,
+    hint: `repair ${field} on the directional light and retry`,
     detail: { field, value, minimum, maximum },
   }),
 ) {}

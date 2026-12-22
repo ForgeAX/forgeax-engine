@@ -12,4 +12,10 @@ export {
   validateRenderProfile,
   validateRenderQualityLimits,
 } from '@forgeax/engine-render-kernel';
+export {
+  androidGpuFamily,
+  mobileGpuPolicy,
+  mobileQualityRecommendation,
+  mobileSceneShortSide,
+} from './device/mobile-device-policy';
 export { freezeSubmittedEditorAssistanceFrame } from './features/editor-assistance/state';

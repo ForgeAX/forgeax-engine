@@ -1,7 +1,7 @@
 import type { MaterialAsset, MaterialValue } from './asset.js';
 
-/** Author choices select compiled material features; they never enter uniform values. */
-export const MATERIAL_STATIC_SWITCH_NAMES = [
+/** Standard PBR material static switches supported directly by built-in Standard surfaces. */
+export const STANDARD_MATERIAL_STATIC_SWITCH_NAMES = [
   'textures',
   'normalMapping',
   'displacement',
@@ -27,6 +27,10 @@ export const MATERIAL_STATIC_SWITCH_NAMES = [
   // Explicit false compiles the preintegrated LUT fetch.
   // Selects code only, never the ABI.
   'environmentBrdfApprox',
+] as const;
+
+/** Water-domain material static switches. */
+export const WATER_MATERIAL_STATIC_SWITCH_NAMES = [
   'waterWaves',
   'waterVertexMapping',
   'waterDynamicBoundsClip',
@@ -48,7 +52,26 @@ export const MATERIAL_STATIC_SWITCH_NAMES = [
   'waterRiver',
   'waterTransitionLake',
   'waterTransitionOcean',
+  /** Curvature roughening for smooth normals. Disable only on known flat surfaces. */
+  'specularAa',
+  /** Opt into the cheaper joint visibility and single-scatter fit for Forward. */
+  'mobileBrdf',
 ] as const;
+
+/** Author choices select compiled material features; they never enter uniform values. */
+export const MATERIAL_STATIC_SWITCH_NAMES = [
+  ...STANDARD_MATERIAL_STATIC_SWITCH_NAMES,
+  ...WATER_MATERIAL_STATIC_SWITCH_NAMES,
+] as const;
+
+const STANDARD_MATERIAL_STATIC_SWITCH_SET: ReadonlySet<string> = new Set(
+  STANDARD_MATERIAL_STATIC_SWITCH_NAMES,
+);
+
+/** Whether a static switch belongs to the built-in Standard surface contract. */
+export function isStandardStaticSwitchName(name: string): boolean {
+  return STANDARD_MATERIAL_STATIC_SWITCH_SET.has(name);
+}
 
 export type MaterialStaticSwitchName = (typeof MATERIAL_STATIC_SWITCH_NAMES)[number];
 export type MaterialStaticSwitches = Readonly<Partial<Record<MaterialStaticSwitchName, boolean>>>;
@@ -75,9 +98,69 @@ const STANDARD_ROOT_MODULES = new Set([
   'forgeax_material::pbr-skin',
 ]);
 
+const BUILTIN_STANDARD_SURFACE_MODULES: ReadonlySet<string> = new Set([
+  '',
+  'forgeax::standard_surface',
+  'forgeax_material::standard_surface',
+  'forgeax::default_standard_surface',
+  'forgeax_material::default_standard_surface',
+  'forgeax_material::opaque_surface',
+  'forgeax::default-standard-pbr',
+]);
+
+export type BuiltinStandardSurfaceCandidate = {
+  readonly domain?: string;
+  readonly surface?: { readonly module?: string };
+  readonly passes?: readonly {
+    readonly program: {
+      readonly module: string;
+      readonly moduleSlots?: Readonly<Record<string, string>>;
+    };
+    readonly renderState?: {
+      readonly tags?: Readonly<Record<string, unknown>>;
+    };
+  }[];
+};
+
+function hasInlineSurfaceWgslTag(pass: {
+  readonly program?: { readonly moduleSlots?: Readonly<Record<string, string>> };
+  readonly renderState?: { readonly tags?: Readonly<Record<string, unknown>> };
+}): boolean {
+  const slot = pass.program?.moduleSlots?.surface;
+  if (typeof slot !== 'string' || !slot.startsWith('inline::surface_')) return false;
+  const raw = pass.renderState?.tags?.SurfaceWgsl;
+  return typeof raw === 'string' && raw.trim().length > 0;
+}
+
 /** Shared ownership predicate for Standard authoring and publication. */
 export function isStandardRootModule(module: string): boolean {
   return STANDARD_ROOT_MODULES.has(module);
+}
+
+/**
+ * Whether an authored material targets the built-in Standard PBR surface or a
+ * self-contained runtime inline `surfaceWgsl` hook (so runtime admission can
+ * synthesize it directly without a pre-cooked Pack specialization).
+ */
+export function isBuiltinStandardRuntimeSurface(
+  asset: BuiltinStandardSurfaceCandidate | undefined,
+): boolean {
+  if (asset?.domain !== 'surface' || !Array.isArray(asset.passes) || asset.passes.length === 0) {
+    return false;
+  }
+  const direct = asset.surface?.module;
+  if (typeof direct === 'string' && !BUILTIN_STANDARD_SURFACE_MODULES.has(direct)) return false;
+  for (const pass of asset.passes) {
+    const slot = pass.program?.moduleSlots?.surface;
+    if (
+      typeof slot === 'string' &&
+      !BUILTIN_STANDARD_SURFACE_MODULES.has(slot) &&
+      !hasInlineSurfaceWgslTag(pass)
+    ) {
+      return false;
+    }
+  }
+  return asset.passes.some((pass) => isStandardRootModule(pass.program.module));
 }
 
 /** Resolve choices after inheritance; runtime weights never select a layer. */

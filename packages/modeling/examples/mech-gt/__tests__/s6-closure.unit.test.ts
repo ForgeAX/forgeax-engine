@@ -10,7 +10,7 @@ function shelledPanel(m: ReturnType<typeof model>, part: string, x0: number, x1:
   const p = model();
   p.plane({ width: x1 - x0, height: 0.6, heightSegments: rows, center: [(x0 + x1) / 2, 0.5, lift] });
   p.shell(sel.all(), { thickness: 0.003, label: 'wall' });
-  p.tag(sel.all(), `part:${part}`);
+  p.attributes(sel.all(), { tag: `part:${part}` });
   if (p.poisoned !== undefined) throw p.poisoned;
   m.append(p);
 }
@@ -25,9 +25,9 @@ describe('C-100 criterion 14 closure gate', () => {
   it('a closed body hides its internals; a hole in it leaks and names the panel', () => {
     const closed = model();
     closed.box({ size: [1, 0.6, 2], center: [0, 0.5, 0] });
-    closed.tag(sel.all(), 'part:roof-front');
+    closed.attributes(sel.all(), { tag: 'part:roof-front' });
     closed.box({ size: [0.3, 0.2, 0.3], center: [0, 0.5, 0] });
-    closed.tag(sel.all().minus(sel.tag('part:roof-front')), 'part:v12-engine');
+    closed.attributes(sel.all().minus(sel.tag('part:roof-front')), { tag: 'part:v12-engine' });
     const ok = closureRays(closed, 2000);
     expect(ok.hits).toBeGreaterThan(1000);
     expect(ok.failures).toEqual({});

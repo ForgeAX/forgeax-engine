@@ -302,11 +302,11 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
     occlusion = occlusion + select(slice_occ, 0.0, slice_occ < 1e-4);
   }
 
-  let raw_ao = clamp(1.0 - occlusion * inv_slice_count, 0.0, 1.0);
-  var shaped = clamp(pow(raw_ao, max(intensity, 0.01)), 0.0, 1.0);
+  let raw_ao = saturate(1.0 - occlusion * inv_slice_count);
+  var shaped = saturate(pow(raw_ao, max(intensity, 0.01)));
   if (fade_dist > 0.0) {
     let fade_radius = max(u_gtao.fade_params.y, 1e-4);
-    let fade_t = clamp((view_z - (fade_dist - fade_radius)) / fade_radius, 0.0, 1.0);
+    let fade_t = saturate((view_z - (fade_dist - fade_radius)) / fade_radius);
     shaped = mix(shaped, 1.0, fade_t);
   }
   return vec4<f32>(shaped, view_z, 0.0, 1.0);

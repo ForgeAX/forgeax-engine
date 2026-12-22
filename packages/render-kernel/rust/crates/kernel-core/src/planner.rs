@@ -57,6 +57,8 @@ pub const PHYS_SET_VB: u16 = 0x86;
 pub const PHYS_SET_IB: u16 = 0x87;
 pub const PHYS_DRAW: u16 = 0x88;
 pub const PHYS_DRAW_INDEXED: u16 = 0x89;
+/// Direct prefix, six mesh-bound floats, then six view planes.
+pub const INDEXED_BATCH_VIEW_WORDS: u16 = 6 + 6 + 6 * 4;
 pub const PHYS_DRAW_INDIRECT: u16 = 0x8A;
 pub const PHYS_END_RENDER_PASS: u16 = 0x8B;
 pub const PHYS_BEGIN_COMPUTE_PASS: u16 = 0x8C;

@@ -786,9 +786,22 @@ describe('Visibility Buffer v1 — Real Engine Units 1-4 Dawn WebGPU & RHI Verif
       for (const mat of workload.materials) renderer.ensureMaterial(mat).unwrap();
 
       // Add a second texture set on the same Standard program + a Tier-1 iridescence program + a near-plane straddling triangle!
+      // The asset bridge publishes the same explicit sampler on the material and its slot.
+      const sampler = {
+        addressModeU: 'repeat',
+        addressModeV: 'repeat',
+        minFilter: 'linear',
+        magFilter: 'linear',
+        mipmapFilter: 'linear',
+      } as const;
+      renderer.ensureSampler('linear-repeat', sampler).unwrap();
       renderer
         .ensureMaterial({
           key: 'mat:show-standard-texB',
+          samplerKey: 'linear-repeat',
+          extendedMaps: {
+            baseColorTexture: { textureKey: 'tex:albedo-b', samplerKey: 'linear-repeat', sampler },
+          },
           baseColor: [1, 1, 1, 1],
           roughness: 0.35,
           metallic: 0.25,

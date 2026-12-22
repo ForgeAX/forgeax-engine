@@ -4,28 +4,23 @@ Baking moves surface detail from a dense **detail** model onto a light **base** 
 (normal, AO, height, material id and more), so the base can stay low-poly while keeping its
 look. It matters whenever a part carries many small repeated features (bolts, panel lines,
 louvers, vents), or when a triangle budget forces detail into textures. The API owner is
-[`reference/uv-bake.md`](../reference/uv-bake.md) (`bakeMaps`, `bakeSources`, `trimSheet`,
-`bakeTrimSheet`, `trimReport`, `thinHole`); the checks it runs are listed in
-[`reference/validation.md`](../reference/validation.md). UV layout (seams, unwrap, pack) is the
+[`reference/uv-bake.md`](../reference/uv-bake.md). See the [validation reference](../reference/validation.md)
+for checks on the baked output. UV layout (seams, unwrap, pack) is the
 companion topic in [uv-cuts-lowpoly.md](uv-cuts-lowpoly.md); export normals are in
 [`reference/export.md`](../reference/export.md). The order of the whole chain is in [game-asset-pipeline.md](game-asset-pipeline.md). This page covers what to decide, what the
 tools measure, and how to recover from each failure code.
 
-## Decide first: should this detail be a texture at all
+## Choose geometry or a texture
 
-A triangle costs on the order of 100 bytes of vertex and index data; a compressed texel costs
-about 4 bytes. Detail is worth baking when it is small, dense and repeated, and when its
-silhouette does not matter at the viewing distance. It is not worth baking when:
+Keep the edges that change the silhouette at the intended viewing distance.
+For a grille, compare a grazing view as well as the front view. Normal maps
+cannot reveal the background through a hole. Compare an opacity map with
+[thin geometry](../reference/uv-bake.md#thin-holes-and-grilles-thinhole-thinholecheck).
 
-- it forms a large plane's bevel or a visible silhouette edge: keep it as geometry;
-- it is a buried face that no view can see: delete it from the detail, never bake it;
-- it is a hole or vent that must read from the side: bake an opacity map or use `thinHole`
-  (see below), not a normal map.
-
-`trimReport(sheet, meshes, { replaced, cloneLimit, bytesPerTriangle, bytesPerTexel })` turns the
-break-even into numbers (`worthIt`, `savedBytes`, `regionBytes`, `instancesNeeded`): a shared
-trim sheet only pays when enough instances reuse it. Treat its verdict as a measurement and
-the byte constants as arguments you can change.
+Measure both exports with `assetStats([{ id, mesh }])`. Compare `rawBytes`
+for the mesh buffers and count each shared texture once. For example,
+`textureBytes(512, 512, true)` gives 1,398,100 bytes for one RGBA8 map
+with all mip levels. Count the actual format separately for compressed textures.
 
 ## The bake in one picture
 
@@ -40,7 +35,7 @@ Consequences worth holding in mind:
 - The base and detail must overlap in space. The base is the thing that renders; the detail is
   only a source and is never exported.
 - Walls parallel to the rays are never sampled. Slope them in the detail (a few degrees) or
-  accept a visible stretch. The `steep-wall` check measures this.
+  accept a visible stretch. Inspect `provenance.groups[].steepArea`.
 - A detail that hovers far from the base inflates the auto cage of a shared group. Give such a
   part its own group.
 
@@ -105,14 +100,13 @@ just do not weld across the mirror line and expect one smooth normal.
 
 ## Bake checks and recovery
 
-`bakeMaps` returns `Result<BakeResult>`; `result.pass` is the gate. `issues` are
-`Issue<Code>`, all severity `warn`, and the maps are still delivered, so read them as
-measurements.
+`bakeMaps` returns `Result<BakeResult>`. Check `baked.ok` before reading
+`baked.value.provenance.groups`. Compare `samples`, `rayHits` and `steepArea` per group.
+Use `baked.value.issues` to locate regions to inspect. A grille can have intentional ray misses.
 
 | Code | Trigger | Recover |
 |:--|:--|:--|
-| `ray-miss` | fewer than 99 percent of samples hit | widen `cage.maxRay`; check the detail covers the base |
-| `steep-wall` | more than 3 percent of detail area within 15 degrees of the rays | slope walls in the detail, or change direction |
+| `ray-miss` | a sampled group has one or more miss clusters | compare their bounds with intended holes and check the cage span |
 | `mip-bleed` | a chart mixes with a neighbour at the protected mip | more `padding`, `gutter: 'fill'`, or a higher `protectMip` |
 | `stack-conflict` | stacked or mirrored samples disagree (over 5 degrees normal, over 2 percent height) | unstack the differing part, or make the detail symmetric |
 | `tangent-seam` | corners disagree in handedness | split the seam in UV, or keep mirrors on a hard edge |
@@ -164,30 +158,12 @@ puts each part in its own unit cell, which is also its material zone for `valida
 `by: 'fit'` when only capacity matters, and `priority: { cockpit: 1 }` when one part must keep its density
 while the rest give way. `fill: 'tight'` buys a few points of utilization for roughly seven times the work.
 
-## Trim sheets: shared detail for many parts
+## Reuse a texture region
 
-A trim sheet bakes repeated strips and cells once and lets many parts map into them.
-`trimSheet({ key, size, density, padding, modules, fill, inset, slots })` lays out modules
-(`tiling: 'u'` strips with a `period` that divides `size[0]`, fixed `rect` cells, `density`
-overrides) and reports each region's `rect`, `uv`, `size`, `density`, plus sheet
-`utilization`, `reserved`, `fillScale`, `densitySpread`. Layout order: fixed rects, then
-strips top-down, then cells tallest first on a 4-texel grid. `padding` defaults to the
-mips-to-128-texel level; `inset` defaults to half a texel; `fill: true | { grow }` expands
-modules to use spare space.
-
-Module sources: `{ kind: 'mesh' }`, `{ kind: 'analytic' }`, or `{ kind: 'flat' }`. The
-`stamp.*` helpers (`boltHex`, `rivet`, `hole`, `slot`, `groove`, `perforation`, `treadPlate`,
-`knurl`, `weldBead`, `text`, `outline`) each return a Result with `size`, `tiling?`, `period?`,
-`source` and `signature`.
-
-Use the sheet on geometry with `m.uv.trim({ faces, region, axis?, fit?: 'metric' | 'fit' |
-'tile', offset?, anchor?: 'world', split?, variation, tolerance })`. It warns when density
-deviates by more than 10 percent or the projection error exceeds 2 percent. Trim each flat
-run separately, and trim before exporting tangents. `m.uv.swatch({ faces, region })` maps a
-face to a flat swatch. `bakeTrimSheet(sheet, { maps, ... })` bakes the sheet itself
-(`TRIM_MAP_KINDS`: normal, ao, height, curvature, materialId, baseColor, emissive). A strip
-tiles seamlessly; a mesh detail baked as a cell shows its seam instead, so keep tileable
-detail in strips.
+Use `m.uv.trim` to map a run of faces onto an atlas strip and `m.uv.swatch` for
+a flat patch. Inspect a checker before baking and look for stretching across a bend.
+For a tileable surface, compare both sides of the repeating boundary under the
+same lighting. See the [UV reference](../reference/uv-bake.md#mapping-part-of-a-texture).
 
 ## Thin holes and grilles
 
@@ -208,11 +184,11 @@ use `bakeSources({ base, detail, maps, resolution, key })`, which returns
 
 ## Verifying a bake
 
-Compare renders, not just maps. `tools` offers `flip`, `ssim`, `deltaE2000`, `imageDeltaE`,
-`shimmer`, `heatmapPng` and `maskIoU`; `goldenCase` and `goldenReport` give a reference
-scene with thresholds (p95 3 degrees, p99 8 degrees, AO mean error 0.05). The CLI route is
+Use the [image metrics](../reference/uv-bake.md#bake-verification-metrics-tools)
+on matched cameras. Check the silhouette before comparing shaded pixels.
+Generate the bake report and the matching render arguments with
 `forgeax model bake --source a.pack.ts --base <session> --detail <session> --resolution N`
-(report `forgeax.model.bake/1`, `--out`, `--compare true`).
+(report `forgeax.model.bake/2`, `--out`, `--compare true`).
 
 ## Where the seams show
 
@@ -227,14 +203,13 @@ Two limits to keep in mind: a seam that no viewpoint can face scores as hidden, 
 seam never block it, so a crease between open sheets reads as visible (a V-groove of two sheets scores 0
 where about 0.67 is true). Close the shell before trusting the score on such parts.
 
-## Runnable shape (examples/armor-bake)
+## Baking the base and detail from `examples/armor-bake`
 
 ```ts
-import { bakeMaps, model, sel } from '@forgeax/engine-modeling';
+import { bakeMaps } from '@forgeax/engine/modeling/bake';
 
 const BASE_NORMALS = { mode: 'autoSmooth', angle: 40 } as const;
-// base: b.markSharp(sel.edges.dihedral('>', 40)); b.assign(sel.all(), 'baked');
-//       b.uv.auto({ resolution, padding: 8 });
+// The base already has material slots and a packed uv0 atlas.
 const baked = bakeMaps({
   base, detail,
   maps: ['normal', 'ao', 'materialId'],

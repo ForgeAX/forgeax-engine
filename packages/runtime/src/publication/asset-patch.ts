@@ -16,7 +16,14 @@ export type PublishedAssetPatch = Readonly<Record<'handle' | 'base' | 'revision'
   readonly removed: readonly string[];
   readonly fields: Readonly<Record<string, unknown>>;
 };
-const derivedGeometry = new Set(['collision', 'cardLayout', 'distanceField', 'clusterLod']);
+const derivedGeometry = new Set([
+  'collision',
+  'cardLayout',
+  'distanceField',
+  'clusterLod',
+  'clusterLodRootPack',
+  'geometryProvenance',
+]);
 function binary(value: unknown, path: readonly string[]): Uint8Array {
   for (const key of path) {
     if (value === null || typeof value !== 'object' || !Object.hasOwn(value, key))

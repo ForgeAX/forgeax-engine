@@ -419,6 +419,7 @@ export function createBakedFieldKernelFeature(
 
     if (frame.envSkySh !== undefined && frame.envSkySh.length >= 28) {
       uboF32.set(frame.envSkySh.subarray(0, 28), 52);
+      uboF32[52 + 27] = 1.0;
     } else {
       uboF32.fill(0, 52, 80);
     }

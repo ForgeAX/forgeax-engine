@@ -625,7 +625,38 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(sawRouteBSurface).toBe(true);
     const namesB = routeB.value.inspect().passes.map((p) => p.name);
     expect(namesB.some((n) => n.includes('forward-screen'))).toBe(true);
+    // Contact and decal projection use the depth texture directly.
+    expect(namesB.some((n) => n.includes('hzb'))).toBe(false);
+    expect(
+      routeB.value.inspect().resources.find((r) => r.name === 'forward-screen-data'),
+    ).toMatchObject({
+      width: 2560,
+      height: 1440,
+      format: 'rgba16float',
+    });
 
+    const traced = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        makeBaseTopology({
+          headless: true,
+          forwardScreenRoute: 'route-b',
+          hasContactShadow: true,
+          hwrtDirectionalShadow: true,
+        }),
+        { forwardRouteBShaders: routeBShaders.value },
+      ),
+      [observer],
+      { surfaceSize: { width: 1280, height: 720 } },
+    )
+      .unwrap()
+      .inspect();
+    const tracedNames = traced.passes.map((p) => p.name);
+    expect(tracedNames).not.toContain('forward-contact-shadow');
+    expect(tracedNames).toContain('standard-hwrt-dir-shadow-trace');
+    expect(tracedNames).toContain('standard-hwrt-dir-shadow-filter');
+    expect(tracedNames.indexOf('forward-screen-compose')).toBeGreaterThan(
+      tracedNames.indexOf('standard-hwrt-dir-shadow-filter'),
+    );
     // Wave A CI guard: compositeOnly / hasExternalDepthTarget disable forward screen pass & contact mask
     const guarded = compileKernelRenderPipeline(
       createKernelStandardPipeline(
@@ -867,6 +898,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
             rg16floatRenderable: false,
             forwardScreenRoute: 'route-b',
             hasContactShadow: true,
+            aoEnabled: true,
             oitEnabled: true,
             hasTransparent: true,
             bloomEnabled: true,
@@ -875,6 +907,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
           {
             depthPyramidShaders: webgl2DepthPyramid.value,
             forwardRouteBShaders: webgl2RouteB.value,
+            hdrpAoShaders: webgl2Ao.value,
           },
         ),
         [],

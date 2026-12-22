@@ -1,7 +1,9 @@
 // Runs one Worker-pool job under a heap limit and prints `{ ok, code, text }`. A child process
 // because `--max-old-space-size` in NODE_OPTIONS overrides a Worker's resourceLimits, so the
 // parent test run's flags must not reach the pool.
-import { bakeMapsParallel, model } from '@forgeax/engine-modeling';
+
+import { model } from '@forgeax/engine-modeling';
+import { bakeMapsParallel } from '@forgeax/engine-modeling/bake';
 import { bakeWorkers, meshJobWorkers } from '@forgeax/engine-modeling/tools';
 import { FIXTURE_JOBS } from './mesh-jobs.mjs';
 

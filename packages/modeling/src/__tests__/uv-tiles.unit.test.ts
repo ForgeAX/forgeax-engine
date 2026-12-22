@@ -21,9 +21,9 @@ function parts(scale = [1, 1.6, 2.4]): Model {
   for (const [i, tag] of TAGS.entries()) {
     const k = scale[i] as number;
     m.box({ size: [k, k * 0.8, k * 0.6], center: [i * 4, 0, 0], label: `p${i}` });
-    m.tag(sel.createdBy(`p${i}`), tag);
+    m.attributes(sel.createdBy(`p${i}`), { tag: tag });
   }
-  m.markSharp(sel.edges.dihedral('>', 30));
+  m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
   m.uv.unwrap({ seams: 'sharp' });
   return m;
 }
@@ -136,9 +136,9 @@ describe('uv.pack tiles', () => {
       const m = model();
       for (const [i, tag] of (['a', 'b'] as const).entries()) {
         m.box({ size: [1, 0.8, 0.6], center: [i * 4, 0, 0], label: `p${i}` });
-        m.tag(sel.createdBy(`p${i}`), tag);
+        m.attributes(sel.createdBy(`p${i}`), { tag: tag });
       }
-      m.markSharp(sel.edges.dihedral('>', 30));
+      m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
       m.uv.unwrap({ seams: 'sharp' });
       return m;
     };
@@ -328,9 +328,9 @@ describe('uv.pack fill', () => {
     for (const [i, tag] of TAGS.entries()) {
       const k = [1, 1.6, 2.4][i] as number;
       m.box({ size: [k, k * 0.8, k * 0.6], center: [i * 4, 0, 0], label: `p${i}` });
-      m.tag(sel.createdBy(`p${i}`), tag);
+      m.attributes(sel.createdBy(`p${i}`), { tag: tag });
     }
-    m.markSharp(sel.edges.dihedral('>', 30));
+    m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
     m.uv.unwrap({ seams: 'sharp' });
     const tight = pack(m, { groups: [...TAGS], fill: 'tight' });
     expect(tight.status).toBe('ok');

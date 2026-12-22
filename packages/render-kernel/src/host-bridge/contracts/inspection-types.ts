@@ -88,7 +88,11 @@ export type GiRequestedMode = 'off' | 'lumen-hwrt';
 export type GiEffectiveMode = 'off' | 'lumen-hwrt';
 type GiFallbackReasonU0 = 'disabled-by-config' | 'backend-has-no-ray-query';
 type GiFallbackReasonU1 = 'adapter-lacks-feature' | 'native-tlas-unavailable';
-export type GiFallbackReason = GiFallbackReasonU0 | GiFallbackReasonU1 | 'feature-init-failed';
+export type GiFallbackReason =
+  | GiFallbackReasonU0
+  | GiFallbackReasonU1
+  | 'feature-init-failed'
+  | 'pipeline-missing-gbuffer';
 export interface GiDiagnostics {
   readonly requestedMode: GiRequestedMode;
   readonly effectiveMode: GiEffectiveMode;

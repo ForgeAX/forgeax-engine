@@ -1,3 +1,4 @@
+import type { SceneShaderSource } from '../kernel/forward-pass-variant.js';
 // Wave E Tier-1 standard material program synthesis, WGSL capability stripping,
 // and material rebuild diffing helpers for KernelStandardSceneRenderer.
 
@@ -22,9 +23,10 @@ import {
   needsWaveECustomDepthOrShadow,
   resolveCustomBindingTexIds,
   resolveWaveEFwdExtraOpts,
-  sanitizeWaveEExtendedMaps,
   shouldSynthesizeWaveETier1,
   supportsSplitUpload,
+  usesWaveESplitVertexColors,
+  waveEMaterialTextureInputs,
 } from './material-input-primitives.js';
 import {
   buildStandardMaterial4BglWgsl,
@@ -34,7 +36,7 @@ import {
   resolveMaterialGroup1Plan,
   resolveWaveETier1CustomBindings,
 } from './standard-material-shader.js';
-import { MATERIAL_UBO_FLOATS, needsForwardInDeferred } from './standard-renderer-helpers.js';
+import { MATERIAL_UBO_FLOATS } from './standard-renderer-helpers.js';
 import {
   resolveDeferredTemporalTargetFormat,
   type StandardResources,
@@ -97,7 +99,7 @@ export interface WaveERendererHost {
   ensureSampler(key: KernelResourceKey, desc: KernelSamplerDesc): Result<SamplerId, KernelError>;
   registerCustomShader(
     key: KernelResourceKey,
-    code: string,
+    code: SceneShaderSource,
     options?: KernelStandardCustomShaderOptions,
   ): Result<ShaderProgramId, KernelError>;
 }
@@ -145,7 +147,6 @@ function ensureWaveEShaderBundle(
   sig: string,
   buildIn: Parameters<typeof buildStandardMaterialCompanionPrograms>[0],
   bundleOpts: {
-    readonly forwardOnlyInDef: boolean;
     readonly needDepthPrepass: boolean;
     readonly needCustomShadow: boolean;
     readonly shadowCullMode: KernelStandardMaterialInput['shadowCullMode'];
@@ -176,7 +177,7 @@ function ensureWaveEShaderBundle(
   ): string | undefined => {
     if (prog === undefined) return undefined;
     const skey = passKey(suffix);
-    const r = host.registerCustomShader(skey, prog.wgsl, passOptions(prog, extraOpts));
+    const r = host.registerCustomShader(skey, prog.source, passOptions(prog, extraOpts));
     return r.ok ? skey : undefined;
   };
   const fwd =
@@ -186,23 +187,24 @@ function ensureWaveEShaderBundle(
     suffix: string,
     pass: 'deferred-gbuffer-full' | 'deferred-gbuffer-compact',
     colorFormats: readonly GPUTextureFormat[],
-  ): string | undefined =>
-    bundleOpts.forwardOnlyInDef
-      ? undefined
-      : regPass(suffix, programs.get(pass), {
-          colorFormats,
-          lazy: true,
-          temporalVariant: {
-            key: passKey(`${suffix}_temporal`),
-            build: () => {
-              const prog = buildStandardMaterial4BglWgsl({ ...buildIn, withTemporal: true, pass });
-              return {
-                code: prog.wgsl,
-                options: passOptions(prog, { colorFormats: [...colorFormats, temporalFormat] }),
-              };
-            },
-          },
-        });
+  ): string | undefined => {
+    const program = programs.get(pass);
+    if (program === undefined) return undefined;
+    return regPass(suffix, program, {
+      colorFormats,
+      lazy: true,
+      temporalVariant: {
+        key: passKey(`${suffix}_temporal`),
+        build: () => {
+          const prog = buildStandardMaterial4BglWgsl({ ...buildIn, withTemporal: true, pass });
+          return {
+            code: prog.wgsl,
+            options: passOptions(prog, { colorFormats: [...colorFormats, temporalFormat] }),
+          };
+        },
+      },
+    });
+  };
   const gbuf = regDeferred('gbuf', 'deferred-gbuffer-full', [
     host.hdrFormat,
     'rg32uint',
@@ -262,41 +264,23 @@ function attachWaveEShaderBundle(
   customBindings: ReturnType<typeof resolveWaveETier1CustomBindings>,
   extraParams: Float32Array,
 ): KernelStandardMaterialInput {
-  const forwardOnlyInDef = needsForwardInDeferred({
-    ...raw,
-    customShaderKey: undefined,
-    customDeferredGbufferShaderKey: undefined,
-  });
   return {
     ...raw,
     customShaderKey: activeBundle.fwd,
-    ...(!forwardOnlyInDef && activeBundle.gbuf !== undefined
+    sceneSunReceiver: true,
+    ...(activeBundle.gbuf !== undefined
       ? { customDeferredGbufferShaderKey: activeBundle.gbuf }
       : {}),
-    ...(!forwardOnlyInDef && activeBundle.gbufSss !== undefined
+    ...(activeBundle.gbufSss !== undefined
       ? { __fullSssDeferredShaderKey: activeBundle.gbufSss }
       : {}),
-    ...(!forwardOnlyInDef && activeBundle.cgbuf !== undefined
-      ? { __compactDeferredShaderKey: activeBundle.cgbuf }
-      : {}),
+    ...(activeBundle.cgbuf !== undefined ? { __compactDeferredShaderKey: activeBundle.cgbuf } : {}),
     ...(activeBundle.fss !== undefined ? { customScreenShadowShaderKey: activeBundle.fss } : {}),
     ...(activeBundle.pre !== undefined ? { customDepthPrepassShaderKey: activeBundle.pre } : {}),
     ...(activeBundle.shd !== undefined ? { customShadowShaderKey: activeBundle.shd } : {}),
     customBindings,
     extraParams,
   } as KernelStandardMaterialInput;
-}
-
-function usesWaveESplitVertexColors(
-  raw: KernelStandardMaterialInput,
-  splitStreams: boolean,
-): boolean {
-  return (
-    splitStreams &&
-    raw.vertexColors === true &&
-    raw.interleavedVertexColors !== true &&
-    (raw.skinned !== true || raw.tangentFrame32 === true)
-  );
 }
 
 export function prepareWaveEMaterialInput(
@@ -308,12 +292,13 @@ export function prepareWaveEMaterialInput(
   if (!shouldSynthesizeWaveETier1(host.supportsScene4Bgl, splitStreams, raw)) {
     return aliasLegacyFiveSlotMaterialInput(raw);
   }
-  const extMaps = sanitizeWaveEExtendedMaps(raw, splitStreams);
   const buildIn = {
     shadingModel: raw.unlit === true ? 'unlit' : raw.shadingModel,
-    extendedMapSlots: collectActiveWaveEExtendedSlots(raw),
-    extendedMaps: extMaps,
-    standardReusesOcclusionFromMR: raw.standardReusesOcclusionFromMR,
+    forwardOnlyInDeferred: raw.forwardOnlyInDeferred,
+    flatShading: raw.flatShading === true,
+    specularAa: raw.specularAa,
+    mobileBrdf: raw.mobileBrdf,
+    ...waveEMaterialTextureInputs(raw, splitStreams),
     displacementMode: raw.displacementMode,
     directMultiscattering: raw.directMultiscattering,
     directMultiscatteringLut: raw.directMultiscatteringLut,
@@ -323,7 +308,8 @@ export function prepareWaveEMaterialInput(
     alphaMode: raw.alphaMode,
     alphaHash: raw.alphaHash,
     alphaToCoverage: raw.alphaToCoverage,
-    transparent: raw.transparent,
+    transparent: raw.transparent === true,
+    additive: raw.additive,
     premultipliedAlpha: raw.premultipliedAlpha,
     multiplicativeBlend: raw.multiplicativeBlend,
     thinTranslucentStage: raw.thinTranslucentStage,
@@ -352,11 +338,6 @@ export function prepareWaveEMaterialInput(
   } as const;
   const key = deriveStandardMaterialProgramKey(buildIn);
   const plan = resolveMaterialGroup1Plan(buildIn, key);
-  const forwardOnlyInDef = needsForwardInDeferred({
-    ...raw,
-    customShaderKey: undefined,
-    customDeferredGbufferShaderKey: undefined,
-  });
   const needDepthPrepass = needsWaveECustomDepthOrShadow(raw, splitStreams);
   const needCustomShadow =
     needDepthPrepass || raw.shadowCullMode !== undefined || raw.customShadowShaderKey !== undefined;
@@ -364,7 +345,7 @@ export function prepareWaveEMaterialInput(
   const sig = JSON.stringify([
     key,
     raw.surfaceModuleWgsl ?? '',
-    forwardOnlyInDef ? 1 : 0,
+    buildIn.forwardOnlyInDeferred ? 1 : 0,
     needDepthPrepass ? 1 : 0,
     needCustomShadow ? 1 : 0,
     raw.shadowAlphaMode ?? '',
@@ -372,7 +353,6 @@ export function prepareWaveEMaterialInput(
     fwdExtraOpts ?? null,
   ]);
   const activeBundle = ensureWaveEShaderBundle(host, state, sig, buildIn, {
-    forwardOnlyInDef,
     needDepthPrepass,
     needCustomShadow,
     shadowCullMode: raw.shadowCullMode,

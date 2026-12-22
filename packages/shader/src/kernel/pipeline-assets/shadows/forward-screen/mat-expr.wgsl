@@ -37,7 +37,7 @@ fn vs_depth_masked(
   out.tint_a = select(1.0, obj.params0.a, has_tint);
   out.lod_fade = obj.params1.x;
   let has_vcolor = tangent.w > 1.5;
-  out.v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
+  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
   return out;
 }
 
@@ -56,7 +56,7 @@ fn fs_depth_masked(in: DepthMaskVsOut) {
   );
   let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint_a * v_a, 0.0, 1.0);
+  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint_a * v_a);
   let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
   let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.618033989);
   alphaHashTemporalSample = vec4<f32>(in.pos.xy, _ah_rot, _ah_temporal);

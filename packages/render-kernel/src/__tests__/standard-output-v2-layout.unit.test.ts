@@ -24,6 +24,7 @@ import {
   deriveBloomLevelDimensions,
   POST_SCENE_COLOR_HALF_WGSL,
   packBloomPrefilterUniform,
+  packStandardOutputV2FrameUniforms,
   resolveBloomPrefilterInput,
   resolveBloomQualityLevel,
   updateBloomBlurParams,
@@ -487,6 +488,8 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
     expect(fullInput.isHalfRes).toBe(false);
 
     const ubo = new Float32Array(BLOOM_PREFILTER_UBO_FLOATS);
+    // Half-res input (`post-scene-color-half`) reads 1:1 directly (UE 5.9 BloomSetupCommon),
+    // avoiding a second 9x9 Karis average that crushes thin HDR emissives before thresholding.
     packBloomPrefilterUniform(ubo, {
       threshold: 1.2,
       smoothWidth: 0.25,
@@ -501,11 +504,25 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
     expect(ubo[2]).toBeCloseTo(1 / 640, 6);
     expect(ubo[3]).toBeCloseTo(1 / 360, 6);
     expect(ubo[4]).toBe(1);
-    expect(ubo[5]).toBe(1);
+    expect(ubo[5]).toBe(0);
     expect(ubo[6]).toBe(65504);
     expect(ubo[7]).toBe(1);
 
-    // Low quality with half-res input disables 13-tap Karis unless explicitly requested
+    // Full-res -> half-res prefilter enables 13-tap Karis firefly suppression by default
+    packBloomPrefilterUniform(ubo, {
+      threshold: 0.8,
+      smoothWidth: 0,
+      outputWidth: 1280,
+      outputHeight: 720,
+      hasPostSceneColorHalf: false,
+      packed: false,
+      quality: BLOOM_QUALITY_HIGH,
+    });
+    expect(ubo[4]).toBe(0);
+    expect(ubo[5]).toBe(1);
+    expect(ubo[7]).toBe(0);
+
+    // Explicit karisAverage override still works when requested on half-res input
     packBloomPrefilterUniform(ubo, {
       threshold: 0.8,
       smoothWidth: 0,
@@ -514,9 +531,10 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
       hasPostSceneColorHalf: true,
       packed: false,
       quality: BLOOM_QUALITY_LOW,
+      karisAverage: true,
     });
     expect(ubo[4]).toBe(0);
-    expect(ubo[5]).toBe(0);
+    expect(ubo[5]).toBe(1);
 
     expect(WGSL_KERNEL_BLOOM_PREFILTER).toContain('fn bloomKarisBox(');
     expect(WGSL_KERNEL_BLOOM_PREFILTER).toContain('bloomAttachmentColor(');
@@ -692,4 +710,70 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
       'bloom-vertical-0',
     ]);
   });
+
+  it('scales positive bloomThreshold and bloomSmoothWidth by preExposure / camera.exposure (UE 5.9 PostProcessBloom.usf:54)', () => {
+    const prefilterUbo = new Float32Array(BLOOM_PREFILTER_UBO_FLOATS);
+    const blurBank = createBloomBlurUboBank();
+    const scratch = () => ({
+      f32: new Float32Array(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.floatCount),
+      u32: new Uint32Array(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.floatCount),
+    });
+    const baseCamera = {
+      position: [0, 0, 5] as const,
+      viewProj: new Float32Array(16),
+      exposure: 2.0,
+      bloom: { enabled: true, threshold: 1.0, smoothWidth: 0.4, intensity: 0.5, radius: 0.35 },
+    } as unknown as KernelStandardCameraInput;
+    packStandardOutputV2FrameUniforms(
+      { camera: baseCamera, lights: [] },
+      1280,
+      720,
+      'rg11b10ufloat',
+      TONEMAP_SHADER_MODE.ueFilmic,
+      prefilterUbo,
+      blurBank,
+      scratch(),
+      scratch(),
+      scratch(),
+      undefined,
+      0.5,
+    );
+    // threshold * (preExposure / manualExposure) = 1.0 * (0.5 / 2.0) = 0.25
+    expect(prefilterUbo[0]).toBeCloseTo(0.25, 6);
+    expect(prefilterUbo[1]).toBeCloseTo(0.1, 6);
+
+    // Negative threshold (-1.0 physical bloom bypass) remains negative unchanged
+    const physicalCamera = {
+      ...baseCamera,
+      bloom: { enabled: true, threshold: -1.0, intensity: 0.5, radius: 0.35 },
+    } as unknown as KernelStandardCameraInput;
+    packStandardOutputV2FrameUniforms(
+      { camera: physicalCamera, lights: [] },
+      1280,
+      720,
+      'rg11b10ufloat',
+      TONEMAP_SHADER_MODE.ueFilmic,
+      prefilterUbo,
+      blurBank,
+      scratch(),
+      scratch(),
+      scratch(),
+      undefined,
+      0.5,
+    );
+    expect(prefilterUbo[0]).toBe(-1.0);
+  });
+});
+
+it('keeps FXAA in the scene domain only ahead of independent spatial upscaling', () => {
+  const input = { fxaa: true, spatialUpscale: true, surfaceFormat: 'rgba8unorm' as const };
+  const plan = planStandardOutputV2Route(input);
+  expect(plan.finalEntryPoint).toBe('fs_spatial_finish');
+  expect(plan.passNames).toEqual(['standard-grade', 'standard-scene-fxaa', 'standard-final']);
+  expect(planStandardOutputV2Route({ ...input, fxaa: false }).passNames).toEqual([
+    'standard-grade',
+  ]);
+  expect(planStandardOutputV2Route({ ...input, hasLdrReadback: true }).passNames).not.toContain(
+    'standard-scene-fxaa',
+  );
 });

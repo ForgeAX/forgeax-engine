@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createSubsurfaceScatterKernelFeature,
   type KernelShadingModel,
@@ -51,6 +51,7 @@ describe('Wave E Stream E2 Dawn GPU end-to-end material suite', { timeout: 120_0
     const deviceErrors: string[] = [];
     const kernel = await createOwnedHeadlessKernel();
     const unsub = kernel.onDeviceError((msg) => deviceErrors.push(msg));
+    const programs = vi.spyOn(kernel.assets, 'registerShaderProgram');
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
       outputFormat: 'rgba8unorm',
@@ -196,8 +197,24 @@ describe('Wave E Stream E2 Dawn GPU end-to-end material suite', { timeout: 120_0
         }
       }
 
+      // Extended shading models are generated independently from five-texture Standard.
+      const forward = programs.mock.calls
+        .map(([desc]) => desc)
+        .filter(
+          ({ code }) =>
+            code.includes('fn fs_opaque(') &&
+            code.includes('var direct_diffuse') &&
+            code.includes('s_cluster_data'),
+        );
+      expect(forward.length).toBeGreaterThan(0);
+      for (const { code, label } of forward) {
+        expect(code.includes('_cl_total'), label).toBe(false);
+        expect(code.includes('s_light_tree[i_at]'), label).toBe(false);
+        expect(code.includes('s_cluster_data[local_start + j]'), label).toBe(true);
+      }
       expect(deviceErrors).toEqual([]);
     } finally {
+      programs.mockRestore();
       unsub();
       renderer.dispose();
       kernel.dispose();
@@ -243,7 +260,7 @@ describe('Wave E Stream E2 Dawn GPU end-to-end material suite', { timeout: 120_0
               var d = default_surface_data(input);
               let wx = normalize(input.objectToWorld * vec3<f32>(1.0, 0.0, 0.0));
               d.baseColor = vec3<f32>(0.0);
-              d.emissive = vec3<f32>(clamp(wx.x, 0.0, 1.0), clamp(wx.y, 0.0, 1.0), input.uv7.x);
+              d.emissive = vec3<f32>(saturate(wx.x), saturate(wx.y), input.uv7.x);
               return d;
             }
 

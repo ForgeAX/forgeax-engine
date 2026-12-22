@@ -118,6 +118,34 @@ test('splits the reference into a directory and small domain files it links', ()
     files['api/render.md'],
     /Light units: `PointLight` \/ `SpotLight` `intensity` is candela/,
   );
+  // High-traffic PBR, lighting, reflection, cloud, POD asset, and water contracts stay surfaced.
+  for (const snippet of [
+    'normalTexture?:',
+    'metallicRoughnessTexture?:',
+    'transmission?:',
+    'triplanar?:',
+    '`VolumetricFog {',
+    '`PlanarReflection {',
+    '`ReflectionProbe {',
+    '`ScreenSpaceReflection {',
+    '`VolumetricCloudLayer {',
+    '`Instances { transforms:',
+  ])
+    assert.ok(files['api/render.md'].includes(snippet), `api/render.md missing ${snippet}`);
+  for (const snippet of [
+    '`TextureAsset {',
+    '`SamplerAsset {',
+    '`EquirectAsset {',
+    '`MeshAsset {',
+    '`Submesh {',
+    '`VertexAttributeMap {',
+    'query(',
+  ])
+    assert.ok(files['api/core.md'].includes(snippet), `api/core.md missing ${snippet}`);
+  for (const snippet of ['`WaterZoneInput {', '`WaterBodyInput {', '`WaterWaveSetInput {'])
+    assert.ok(files['api/water.md'].includes(snippet), `api/water.md missing ${snippet}`);
+  for (const snippet of ['meshAttributeWindow(', 'withVertexColors(', 'createMeshBuilder('])
+    assert.ok(files['api/geometry.md'].includes(snippet), `api/geometry.md missing ${snippet}`);
 });
 
 test('explicitly selected documents must exist and match source generation', () => {

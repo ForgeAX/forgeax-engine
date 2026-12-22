@@ -57,7 +57,7 @@ fn isFinite(value : f32) -> bool {
 }
 
 fn finiteUnit(value : f32) -> f32 {
-  return select(0.0, clamp(value, 0.0, 1.0), isFinite(value));
+  return select(0.0, saturate(value), isFinite(value));
 }
 
 fn finitePositive(value : f32) -> f32 {
@@ -222,7 +222,7 @@ fn evaluateSsrReflectionMip(id : vec3<u32>, size : vec2<u32>) -> vec4<f32> {
   for (var y = first.y; y < end.y; y++) {
     for (var x = first.x; x < end.x; x++) {
       let sample = textureLoad(currentTrace, vec2<i32>(x, y), 0);
-      let coverage = clamp(sample.a, 0.0, 1.0);
+      let coverage = saturate(sample.a);
       // The presentation level stores premultiplied radiance. Keep that
       // representation through every pyramid level so a filtered miss does
       // not pull black/invalid color into a valid hit.
@@ -500,7 +500,7 @@ fn resolveWaterSsr(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     let currentWeight = (1.0 - params.maxHistoryWeight) / (max(filtered.x, 0.0) + 4.0);
     resolved = (history * historyWeight + filtered * currentWeight) / max(historyWeight + currentWeight, 1e-8);
   }
-  resolved.a = select(clamp(resolved.a, 0.0, 1.0), 1.0, resolved.a > 0.995);
+  resolved.a = select(saturate(resolved.a), 1.0, resolved.a > 0.995);
   return waterLinearColor(resolved);
 }
 

@@ -11,6 +11,63 @@ import type { Tape } from './protocol/types';
 import type { BatchReadRequest, ReplaySession } from './replay/session';
 import { decodeTexelRaw } from './texel-decode';
 import {
+  buildTsrStageAudit,
+  type TsrStageDownstreamConsumer,
+  type TsrStageResourceBinding,
+  type TsrStageStepAudit,
+  type TsrStageStepId,
+} from './tsr-diagnostics-stage-audit';
+import {
+  buildPixelOcclusionReprojectionTrace,
+  computeJacobianUpscaleFactor,
+  decodeEncodedBoundaryWord,
+  decodeEncodedJacobianWord,
+  decodeEncodedVelocityWord,
+  decodeHoleFillPolarVelocity,
+  evaluateAnalyzeAndReconstructLayoutMatch,
+  evaluateConsumedMotionFromStage232,
+  evaluateReconstructParallaxAcceptance,
+  isHistoryPixelWithinOffsetBoundaryCpu,
+  prevAtomicBufferIndexCpu,
+  replayStage232Buffers,
+  TSR_DIAG_ENCODED_NO_BOUNDARY,
+  TSR_DIAG_IDENTITY_JACOBIAN,
+  TSR_DIAG_RF_FLAG_DISOCCLUDED,
+  TSR_DIAG_RF_FLAG_HOLE_FILLED,
+  TSR_DIAG_RF_FLAG_OFFSCREEN,
+  TSR_DIAG_RF_FLAG_PIXEL_ANIM,
+  TSR_DIAG_RF_FLAG_RESURRECTED,
+  TSR_DIAG_RF_FLAG_TRUSTED_JACOBIAN,
+  TSR_DIAG_ZERO_JACOBIAN,
+  type TsrPixelOcclusionReprojectionTrace,
+  type TsrStage232BufferReadbacks,
+} from './tsr-diagnostics-stage232';
+import {
+  buildPixelStage233Trace,
+  type TsrPixelStage233Trace,
+  type TsrStage233SnapshotContext,
+} from './tsr-diagnostics-stage233';
+import {
+  buildPixelStage234Trace,
+  computeDiagHistoryUpdateQuota,
+  decodePackedSecondaryQualityWord,
+  type TsrDiagHistoryUpdateQuota,
+  type TsrDiagUpdateQuality,
+  type TsrPixelStage234Trace,
+} from './tsr-diagnostics-stage234';
+import {
+  buildPixelStage235Trace,
+  decodeThinCoverageByte,
+  decodeThinGeometryEncodedByte,
+  decodeThinMaterialClassCode,
+  decodeThinParamsBuffer,
+  replayStage235ThinParams,
+  type TsrDecodedThinParams,
+  type TsrDiagMaterialClassLabel,
+  type TsrPixelStage235FieldProvenance,
+  type TsrPixelStage235Trace,
+} from './tsr-diagnostics-stage235';
+import {
   evaluateTsrTrajectory,
   type TsrDegradationKind,
   type TsrReportedAntialiasMode,
@@ -19,6 +76,30 @@ import {
   type TsrTrajectoryReport,
   type TsrWorstRegionSummary,
 } from './tsr-motion-metrics';
+
+export {
+  buildPixelStage234Trace,
+  buildPixelStage235Trace,
+  buildTsrStageAudit,
+  computeDiagHistoryUpdateQuota,
+  decodePackedSecondaryQualityWord,
+  decodeThinCoverageByte,
+  decodeThinGeometryEncodedByte,
+  decodeThinMaterialClassCode,
+  decodeThinParamsBuffer,
+  replayStage235ThinParams,
+  type TsrDecodedThinParams,
+  type TsrDiagHistoryUpdateQuota,
+  type TsrDiagMaterialClassLabel,
+  type TsrDiagUpdateQuality,
+  type TsrPixelStage234Trace,
+  type TsrPixelStage235FieldProvenance,
+  type TsrPixelStage235Trace,
+  type TsrStageDownstreamConsumer,
+  type TsrStageResourceBinding,
+  type TsrStageStepAudit,
+  type TsrStageStepId,
+};
 
 export type TsrValueProvenance = 'measured' | 'derived' | 'missing';
 
@@ -34,6 +115,7 @@ export type TsrDiagnosticFailureCode =
 
 export type TsrFirstDeviationStep =
   | 'none'
+  | 'reference-unavailable'
   | 'history-missing-unseeded'
   | 'input-velocity-or-dilate'
   | 'reprojection-or-disocclusion'
@@ -63,6 +145,9 @@ export interface TsrMeasuredBlendPixel {
   readonly normalizedHistoryWeight: number;
   readonly normalizedCurrentWeight: number;
   readonly finalOutputRgb: readonly [number, number, number];
+  readonly disoccluded?: boolean;
+  readonly historySampleValid?: boolean;
+  readonly resurrected?: boolean;
   readonly workIndex?: number;
   readonly resourceId?: string;
   readonly textureLabel?: string;
@@ -138,6 +223,105 @@ export interface TsrRunSummaryOutput {
   readonly replayCommands: readonly string[];
 }
 
+export {
+  computeJacobianUpscaleFactor,
+  decodeEncodedBoundaryWord,
+  decodeEncodedJacobianWord,
+  decodeEncodedVelocityWord,
+  decodeHoleFillPolarVelocity,
+  isHistoryPixelWithinOffsetBoundaryCpu,
+  prevAtomicBufferIndexCpu,
+  TSR_DIAG_ENCODED_NO_BOUNDARY,
+  TSR_DIAG_IDENTITY_JACOBIAN,
+  TSR_DIAG_RF_FLAG_DISOCCLUDED,
+  TSR_DIAG_RF_FLAG_HOLE_FILLED,
+  TSR_DIAG_RF_FLAG_OFFSCREEN,
+  TSR_DIAG_RF_FLAG_PIXEL_ANIM,
+  TSR_DIAG_RF_FLAG_RESURRECTED,
+  TSR_DIAG_RF_FLAG_TRUSTED_JACOBIAN,
+  TSR_DIAG_ZERO_JACOBIAN,
+  type TsrPixelOcclusionReprojectionTrace,
+  type TsrPixelStage233Trace,
+  type TsrStage232BufferReadbacks,
+  type TsrStage233SnapshotContext,
+};
+export const TSR_FEATURE_FLAG_INPUT_DILATED_PREV = 1;
+export const TSR_FEATURE_FLAG_REPROJECTION_FIELD = 2;
+export const TSR_FEATURE_FLAG_THIN_GEOMETRY = 4;
+export const TSR_FEATURE_FLAG_PIXEL_ANIMATION_CLAMP = 8;
+
+export interface TsrDecodedFeatureFlags {
+  readonly rawMask: number;
+  readonly inputDilatedPrev: boolean;
+  readonly reprojectionFieldEnabled: boolean;
+  readonly thinGeometryEnabled: boolean;
+  readonly pixelAnimationClampEnabled: boolean;
+}
+
+export function decodeTsrFeatureFlagsMask(rawMask: number): TsrDecodedFeatureFlags {
+  const m = rawMask >>> 0;
+  return {
+    rawMask: m,
+    inputDilatedPrev: (m & TSR_FEATURE_FLAG_INPUT_DILATED_PREV) !== 0,
+    reprojectionFieldEnabled: (m & TSR_FEATURE_FLAG_REPROJECTION_FIELD) !== 0,
+    thinGeometryEnabled: (m & TSR_FEATURE_FLAG_THIN_GEOMETRY) !== 0,
+    pixelAnimationClampEnabled: (m & TSR_FEATURE_FLAG_PIXEL_ANIMATION_CLAMP) !== 0,
+  };
+}
+
+export interface TsrTemporalTapFootprint {
+  readonly uv: readonly [number, number];
+  readonly motionUv: readonly [number, number];
+  readonly previousUv: readonly [number, number];
+  readonly texelPosition: readonly [number, number];
+  readonly baseXY: readonly [number, number];
+  readonly nearestXY: readonly [number, number];
+  readonly bilinearTapsXY: readonly [
+    readonly [number, number],
+    readonly [number, number],
+    readonly [number, number],
+    readonly [number, number],
+  ];
+}
+
+export interface TsrPixelAddressingTrace {
+  readonly rawFeatureFlagsMask: number;
+  readonly flags: TsrDecodedFeatureFlags;
+  readonly validRects: {
+    readonly input: readonly [0, 0, number, number];
+    readonly previousInput: readonly [0, 0, number, number];
+    readonly previousTemporal: readonly [0, 0, number, number];
+    readonly history: readonly [0, 0, number, number];
+    readonly output: readonly [0, 0, number, number];
+  };
+  readonly physicalTextureSizes: {
+    readonly scene: readonly [number, number] | null;
+    readonly previousTemporal: readonly [number, number] | null;
+    readonly previousGuide: readonly [number, number] | null;
+    readonly previousMoire: readonly [number, number] | null;
+    readonly previousColor: readonly [number, number] | null;
+    readonly colorOutput: readonly [number, number] | null;
+  };
+  readonly appliedPreviousJitterUv: readonly [number, number];
+  readonly previousTemporalVelocityScale: readonly [number, number];
+  readonly velocityScaleDomain: 'output-extent' | 'previous-temporal-texture-extent';
+  readonly analyzeStage: TsrTemporalTapFootprint & {
+    readonly previousGuideUv: readonly [number, number];
+    readonly previousMoireXY: readonly [number, number] | null;
+    readonly historyAccepted: boolean | null;
+    readonly historyAcceptedProvenance: TsrValueProvenance;
+  };
+  readonly reconstructStage: TsrTemporalTapFootprint & {
+    readonly parallaxAccepted: boolean | null;
+    readonly parallaxAcceptedProvenance: TsrValueProvenance;
+  };
+  readonly bitMatch: {
+    readonly layoutBitMatchesSecondaryCoverageContract: boolean | null;
+    readonly previousTemporalPhysicalCoversValidRect: boolean | null;
+    readonly analyzeAndReconstructShareLayoutDomain: boolean | null;
+  };
+}
+
 export interface TsrDecodedParams {
   readonly jitterUv: readonly [number, number];
   readonly previousJitterUv: readonly [number, number];
@@ -154,10 +338,24 @@ export interface TsrDecodedParams {
   readonly exposure: number;
   readonly previousExposure: number;
   readonly resurrectionAvailable: boolean;
+  readonly featureFlagsMask?: number;
   readonly dilatedPrev: boolean;
   readonly reprojectionFieldEnabled: boolean;
   readonly thinGeometryEnabled: boolean;
+  readonly pixelAnimationClampEnabled?: boolean;
   readonly depthModel?: readonly [number, number, number, number];
+  readonly projectionZ?: readonly [number, number, number, number];
+  readonly clipToPrevClip?: readonly number[];
+  readonly rotationalClipToPrevClip?: readonly number[];
+  readonly atomicInputExtent?: readonly [number, number];
+  readonly prevPreExposureRatio?: number;
+  readonly resurrectionPreExposureRatio?: number;
+  readonly translucencyFlags?: number;
+  readonly translucencyValidRect?: readonly [number, number, number, number];
+  readonly updateQuality?: TsrDiagUpdateQuality;
+  readonly spatialAaQuality?: 0 | 1 | 2;
+  readonly spatialAaIterations?: 0 | 3 | 8;
+  readonly maxSampleCount?: number;
 }
 
 export interface TsrPixelTraceRecord {
@@ -209,6 +407,14 @@ export interface TsrPixelTraceRecord {
     readonly previousOutputXY: readonly [number, number];
     readonly insidePreviousViewport: boolean;
   };
+  readonly addressing: TsrPixelAddressingTrace;
+  readonly occlusionAndReprojectionField?: TsrPixelOcclusionReprojectionTrace;
+  readonly stage231?: TsrPixelAddressingTrace;
+  readonly stage232?: TsrPixelOcclusionReprojectionTrace;
+  readonly stage233?: TsrPixelStage233Trace;
+  readonly stage234?: TsrPixelStage234Trace;
+  readonly stage235?: TsrPixelStage235Trace;
+  readonly stageAudit?: readonly TsrStageStepAudit[];
   readonly validityAndRejection: {
     readonly historyValidParam: boolean;
     readonly analysisValidParam: boolean;
@@ -317,19 +523,35 @@ export interface TsrFrameDiagnosticGrid {
   readonly moireError: TsrReplayedStageTexels | null;
   readonly decision: TsrReplayedStageTexels | null;
   readonly spatial: TsrReplayedStageTexels | null;
+  readonly previousTemporal?: TsrReplayedStageTexels | null;
+  readonly previousGuide?: TsrReplayedStageTexels | null;
+  readonly previousMoire?: TsrReplayedStageTexels | null;
   readonly previousColor: TsrReplayedStageTexels | null;
   readonly previousMetadata: TsrReplayedStageTexels | null;
   readonly resurrectedColor: TsrReplayedStageTexels | null;
   readonly resurrectedMetadata: TsrReplayedStageTexels | null;
   readonly thinGeometry: TsrReplayedStageTexels | null;
+  readonly currentCoverage?: TsrReplayedStageTexels | null;
+  readonly previousCoverage?: TsrReplayedStageTexels | null;
+  readonly historyCoverageOutput?: TsrReplayedStageTexels | null;
+  readonly clampEnergy?: TsrReplayedStageTexels | null;
+  readonly clampDelta?: TsrReplayedStageTexels | null;
   readonly colorOutput: TsrReplayedStageTexels | null;
   readonly metadataOutput: TsrReplayedStageTexels | null;
   readonly resolvedOutput: TsrReplayedStageTexels | null;
+  readonly stage232?: TsrStage232BufferReadbacks | null;
+  readonly previousCommittedProducer?: {
+    readonly leanTemporal: boolean;
+    readonly hasSecondaryOrCoverage: boolean;
+  } | null;
+  readonly stage233?: {
+    readonly snapshot?: TsrStage233SnapshotContext | null;
+    readonly candidateTileTriggeredByTile?: Readonly<Record<string, boolean>>;
+  } | null;
+  readonly thinParams?: TsrDecodedThinParams | null;
 }
 
 const TSR_HISTORY_SAMPLE_COUNT = 16.0;
-const TSR_REJECTED_SAMPLE_COUNT = 2.0;
-const TSR_VELOCITY_SAMPLE_COUNT = 4.0;
 
 function mapFailureCode(
   degradation: TsrDegradationKind,
@@ -486,7 +708,7 @@ export function decodeTsrParamsBuffer(bytes: Uint8Array): TsrDecodedParams {
   const f32 = new Float32Array(padded.buffer);
   const u32 = new Uint32Array(padded.buffer);
   const rawHistScale = readF32At(f32, 19, 0);
-  const flags = u32[78] ?? 0;
+  const decodedFlags = decodeTsrFeatureFlagsMask(u32[78] ?? 0);
   const rawExp = readPosF32At(f32, 22, 1);
   const oneOverPreExp = bytes.byteLength >= 336 ? readPosF32At(f32, 80, 1) : 1;
   return {
@@ -497,7 +719,7 @@ export function decodeTsrParamsBuffer(bytes: Uint8Array): TsrDecodedParams {
     historyValid: Boolean(u32[8]),
     analysisValid: Boolean(u32[9]),
     frameIndex: u32[10] ?? 0,
-    hasSecondary: Boolean(u32[11]),
+    ...decodePackedSecondaryQualityWord(u32[11] ?? 0),
     hasCoverage: Boolean(u32[12]),
     deltaSeconds: readF32At(f32, 13, 1 / 60),
     outputSize: [Math.max(1, readF32At(f32, 14, 1)), Math.max(1, readF32At(f32, 15, 1))],
@@ -505,15 +727,46 @@ export function decodeTsrParamsBuffer(bytes: Uint8Array): TsrDecodedParams {
     exposure: rawExp * oneOverPreExp,
     previousExposure: readPosF32At(f32, 23, 1),
     resurrectionAvailable: Boolean(u32[76]),
-    dilatedPrev: (flags & 1) !== 0,
-    reprojectionFieldEnabled: (flags & 2) !== 0,
-    thinGeometryEnabled: (flags & 4) !== 0,
+    featureFlagsMask: decodedFlags.rawMask,
+    dilatedPrev: decodedFlags.inputDilatedPrev,
+    reprojectionFieldEnabled: decodedFlags.reprojectionFieldEnabled,
+    thinGeometryEnabled: decodedFlags.thinGeometryEnabled,
+    pixelAnimationClampEnabled: decodedFlags.pixelAnimationClampEnabled,
     depthModel: [
       readF32At(f32, 16, 0),
       readF32At(f32, 17, 0),
       readF32At(f32, 18, 0),
       readF32At(f32, 19, 0),
     ],
+    projectionZ: [
+      readF32At(f32, 56, 0),
+      readF32At(f32, 57, 0),
+      readF32At(f32, 58, 0),
+      readF32At(f32, 59, 0),
+    ],
+    clipToPrevClip: Array.from({ length: 16 }, (_, idx) =>
+      readF32At(f32, 24 + idx, idx % 5 === 0 ? 1 : 0),
+    ),
+    rotationalClipToPrevClip: Array.from({ length: 16 }, (_, idx) =>
+      readF32At(f32, 40 + idx, idx % 5 === 0 ? 1 : 0),
+    ),
+    prevPreExposureRatio: bytes.byteLength >= 336 ? readPosF32At(f32, 81, 1) : 1,
+    resurrectionPreExposureRatio: bytes.byteLength >= 336 ? readPosF32At(f32, 82, 1) : 1,
+    translucencyFlags: (u32[79] ?? 0) & 0xf,
+    translucencyValidRect: [
+      ((u32[78] ?? 0) >>> 4) & 0x3fff,
+      ((u32[78] ?? 0) >>> 18) & 0x3fff,
+      ((u32[79] ?? 0) >>> 4) & 0x3fff || Math.max(1, Math.round(readF32At(f32, 4, 1))),
+      ((u32[79] ?? 0) >>> 18) & 0x3fff || Math.max(1, Math.round(readF32At(f32, 5, 1))),
+    ],
+    ...(bytes.byteLength >= 336 && (u32[83] ?? 0) !== 0
+      ? {
+          atomicInputExtent: [
+            Math.max(1, (u32[83] ?? 0) & 0xffff),
+            Math.max(1, ((u32[83] ?? 0) >>> 16) & 0xffff),
+          ] as const,
+        }
+      : {}),
   };
 }
 
@@ -687,7 +940,16 @@ function decodeTextureToFloatRgba(
   return out;
 }
 
-type GridStageKey = keyof Omit<TsrFrameDiagnosticGrid, 'params' | 'model' | 'unseededIds'>;
+type GridStageKey = keyof Omit<
+  TsrFrameDiagnosticGrid,
+  | 'params'
+  | 'model'
+  | 'unseededIds'
+  | 'stage232'
+  | 'previousCommittedProducer'
+  | 'stage233'
+  | 'thinParams'
+>;
 
 interface PendingGridSlot {
   readonly key: GridStageKey;
@@ -770,31 +1032,185 @@ function collectPendingTsrGridSlots(model: FrameModel, reconstruct: WorkEntry): 
   pushBinding('scene', reconstruct, 0);
   pushBinding('dilated', reconstruct, 1);
   pushBinding('previousColor', reconstruct, 2, true);
+  pushBinding('previousTemporal', reconstruct, 3, true);
   pushBinding('previousMetadata', reconstruct, 4, true);
   pushBinding('decision', reconstruct, 5);
-  pushBinding('spatial', reconstruct, 8);
+  if (findTsrWork(model, 'tsr_spatial') !== undefined) {
+    pushBinding('spatial', reconstruct, 8);
+  }
   pushBinding('resurrectedColor', reconstruct, 9, true);
   pushBinding('resurrectedMetadata', reconstruct, 10, true);
   pushBinding('dilateEdge', reconstruct, 11);
 
   pushOutput('dilateEdge', findTsrWork(model, 'tsr_dilate'), 4, 1);
   const analyze = findTsrWork(model, 'tsr_analyze');
+  pushBinding('previousGuide', analyze, 2, true);
+  pushBinding('previousMoire', analyze, 3, true);
   pushOutput('inputGcs', analyze, 9, 0);
   pushOutput('historyGcs', analyze, 10, 1);
   pushOutput('decimate', analyze, 12, 3);
   const moireHist = findTsrWork(model, 'tsr_moire_history');
   pushOutput('moireHistory', moireHist, 7, 0);
   pushOutput('moireError', moireHist, 8, 1);
+  const measureCovWork = findTsrWork(model, 'tsr_measure_coverage');
+  pushOutput('currentCoverage', measureCovWork, 5, 0);
+  const detectThinWork = findTsrWork(model, 'tsr_detect_thin_geometry');
+  pushBinding('previousCoverage', detectThinWork, 1, true);
+  const weightRelaxWork = findTsrWork(model, 'tsr_weight_relaxation');
+  if (weightRelaxWork) {
+    pushOutput('thinGeometry', weightRelaxWork, 5, 0);
+    pushOutput('historyCoverageOutput', weightRelaxWork, 6, 1);
+  } else if (detectThinWork) {
+    pushOutput('thinGeometry', detectThinWork, 9, 0);
+    pushOutput('historyCoverageOutput', detectThinWork, 10, 1);
+  }
+  const measureWork = findTsrWork(model, 'tsr_measure');
+  pushOutput('clampEnergy', measureWork, 6, 0);
+  pushOutput('clampDelta', measureWork, 7, 1);
 
-  const isLeanCompute =
-    reconstruct.kind === 'dispatchWorkgroups' &&
-    !reconstruct.bindings.some(
-      (b) => b.groupIndex === 0 && b.binding === 16 && b.access === 'write',
-    );
   pushOutput('colorOutput', reconstruct, 14, 0);
-  pushOutput('metadataOutput', reconstruct, isLeanCompute ? 15 : 16, 2);
+  const verifiedMetaSlot = resolveVerifiedReconstructMetadataSlot(model, reconstruct);
+  if (verifiedMetaSlot !== null) {
+    slots.push(verifiedMetaSlot);
+  }
   pushOutput('resolvedOutput', findTsrWork(model, 'tsr_resolve'), 3, 0);
   return slots;
+}
+
+function resolveReconstructColorOutputTexId(
+  model: FrameModel,
+  reconstruct: WorkEntry,
+): string | null {
+  if (reconstruct.kind === 'dispatchWorkgroups') {
+    const sb = reconstruct.bindings.find(
+      (x) =>
+        x.groupIndex === 0 &&
+        x.binding === 14 &&
+        (x.access === 'write' || x.access === 'read-write'),
+    );
+    return sb ? parentTextureId(model, String(sb.resourceId)) : null;
+  }
+  const attId = reconstruct.attachments?.colorViewHandleIds[0];
+  return attId !== undefined && attId !== null ? parentTextureId(model, String(attId)) : null;
+}
+
+function isCompatibleMetadataTexture(
+  model: FrameModel,
+  metaTexId: string,
+  colorTexId: string,
+  colorW: number,
+  colorH: number,
+): boolean {
+  if (metaTexId === colorTexId) return false;
+  const info = resourceDescriptorInfo(model, metaTexId);
+  return info.format === 'rgba8unorm' && info.width === colorW && info.height === colorH;
+}
+
+function resolveComputeMetadataSlotWithoutSource(
+  model: FrameModel,
+  reconstruct: WorkEntry,
+  colorTexId: string,
+  colorW: number,
+  colorH: number,
+): PendingGridSlot | null {
+  const findWriteTex = (idx: number) => {
+    const sb = reconstruct.bindings.find(
+      (x) =>
+        x.groupIndex === 0 &&
+        x.binding === idx &&
+        (x.access === 'write' || x.access === 'read-write'),
+    );
+    return sb ? parentTextureId(model, String(sb.resourceId)) : null;
+  };
+  const t15 = findWriteTex(15);
+  const t16 = findWriteTex(16);
+  const ok15 = t15 !== null && isCompatibleMetadataTexture(model, t15, colorTexId, colorW, colorH);
+  const ok16 = t16 !== null && isCompatibleMetadataTexture(model, t16, colorTexId, colorW, colorH);
+  if (ok15 && !ok16 && t15 !== null) {
+    return {
+      key: 'metadataOutput',
+      work: reconstruct,
+      texId: t15,
+      binding: { group: 0, binding: 15 },
+    };
+  }
+  if (ok16 && !ok15 && t15 !== null && t16 !== null) {
+    const t15Info = resourceDescriptorInfo(model, t15);
+    const isFloatTemporal =
+      (t15Info.format === 'rgba16float' || t15Info.format === 'rgba32float') &&
+      t15Info.width === colorW &&
+      t15Info.height === colorH;
+    if (isFloatTemporal) {
+      return {
+        key: 'metadataOutput',
+        work: reconstruct,
+        texId: t16,
+        binding: { group: 0, binding: 16 },
+      };
+    }
+  }
+  return null;
+}
+
+function resolveVerifiedReconstructMetadataSlot(
+  model: FrameModel,
+  reconstruct: WorkEntry,
+): PendingGridSlot | null {
+  const colorTexId = resolveReconstructColorOutputTexId(model, reconstruct);
+  if (colorTexId === null) return null;
+  const colorInfo = resourceDescriptorInfo(model, colorTexId);
+  if (reconstruct.kind === 'dispatchWorkgroups') {
+    const computeSrc =
+      reconstruct.pipeline.shaders.find((s) => s.stage === 'compute')?.source ?? null;
+    if (computeSrc === null) {
+      return resolveComputeMetadataSlotWithoutSource(
+        model,
+        reconstruct,
+        colorTexId,
+        colorInfo.width,
+        colorInfo.height,
+      );
+    }
+    const decl =
+      /@group\(\s*0\s*\)\s*@binding\(\s*(\d+)\s*\)\s*var\s+metadataOutput\s*:\s*texture_storage_2d<\s*([a-z0-9_]+)\s*,\s*write\s*>/i.exec(
+        computeSrc,
+      );
+    if (!decl || decl[2]?.toLowerCase() !== 'rgba8unorm') return null;
+    const bIdx = Number(decl[1]);
+    const hasTemporalOut = /@binding\(\s*15\s*\)\s*var\s+temporalOutput\b/.test(computeSrc);
+    if ((hasTemporalOut && bIdx !== 16) || (!hasTemporalOut && bIdx !== 15)) return null;
+    const sb = reconstruct.bindings.find(
+      (x) =>
+        x.groupIndex === 0 &&
+        x.binding === bIdx &&
+        (x.access === 'write' || x.access === 'read-write'),
+    );
+    if (!sb) return null;
+    const texId = parentTextureId(model, String(sb.resourceId));
+    if (!isCompatibleMetadataTexture(model, texId, colorTexId, colorInfo.width, colorInfo.height)) {
+      return null;
+    }
+    return {
+      key: 'metadataOutput',
+      work: reconstruct,
+      texId,
+      binding: { group: 0, binding: bIdx },
+    };
+  }
+  const fragSrc = reconstruct.pipeline.shaders.find((s) => s.stage === 'fragment')?.source ?? null;
+  let locIdx = 2;
+  if (fragSrc !== null) {
+    const locMatch = /@location\(\s*(\d+)\s*\)\s*metadata\b/.exec(fragSrc);
+    if (!locMatch) return null;
+    locIdx = Number(locMatch[1]);
+  }
+  const attId = reconstruct.attachments?.colorViewHandleIds[locIdx];
+  if (attId === undefined || attId === null) return null;
+  const texId = parentTextureId(model, String(attId));
+  if (!isCompatibleMetadataTexture(model, texId, colorTexId, colorInfo.width, colorInfo.height)) {
+    return null;
+  }
+  return { key: 'metadataOutput', work: reconstruct, texId, binding: null };
 }
 
 function deduplicateValidTextureSlots(
@@ -858,7 +1274,16 @@ export async function replayTsrDiagnosticGrid(
         passLabel: passLabelOfWork(model, slot.work),
         entryPoint: entryPointOfWork(slot.work),
         binding: slot.binding,
-        unseeded: unseededIds.has(slot.texId),
+        unseeded:
+          Boolean(slot.beforeWork) &&
+          unseededIds.has(slot.texId) &&
+          !(
+            model.resources
+              .find((r) => r.resourceId === slot.texId)
+              ?.consumers.some(
+                (c) => c.access === 'write' && c.eventIndex < slot.work.eventIndex,
+              ) ?? false
+          ),
         rgba: decodeTextureToFloatRgba(
           item.value.bytes,
           w,
@@ -870,7 +1295,18 @@ export async function replayTsrDiagnosticGrid(
     }
   }
 
-  return finalizeDiagnosticGrid(params, model, unseededIds, built);
+  const stage232 = await replayStage232Buffers(
+    model,
+    reconstruct,
+    params,
+    session,
+    decodeTsrParamsBuffer,
+  );
+  if (stage232.reprojectionFieldStage !== null) {
+    built.reprojectionField = stage232.reprojectionFieldStage;
+  }
+  const thinParams = await replayStage235ThinParams(model, session);
+  return finalizeDiagnosticGrid(params, model, unseededIds, built, stage232, thinParams);
 }
 
 function orNullStage(s: TsrReplayedStageTexels | undefined): TsrReplayedStageTexels | null {
@@ -882,6 +1318,8 @@ function finalizeDiagnosticGrid(
   model: FrameModel,
   unseededIds: ReadonlySet<string>,
   built: Partial<Record<GridStageKey, TsrReplayedStageTexels>>,
+  stage232: TsrStage232BufferReadbacks | null = null,
+  thinParams: TsrDecodedThinParams | null = null,
 ): TsrFrameDiagnosticGrid {
   return {
     params,
@@ -898,14 +1336,24 @@ function finalizeDiagnosticGrid(
     moireError: orNullStage(built.moireError),
     decision: orNullStage(built.decision),
     spatial: orNullStage(built.spatial),
+    previousTemporal: orNullStage(built.previousTemporal),
+    previousGuide: orNullStage(built.previousGuide),
+    previousMoire: orNullStage(built.previousMoire),
     previousColor: orNullStage(built.previousColor),
     previousMetadata: orNullStage(built.previousMetadata),
     resurrectedColor: orNullStage(built.resurrectedColor),
     resurrectedMetadata: orNullStage(built.resurrectedMetadata),
     thinGeometry: orNullStage(built.thinGeometry),
+    currentCoverage: orNullStage(built.currentCoverage),
+    previousCoverage: orNullStage(built.previousCoverage),
+    historyCoverageOutput: orNullStage(built.historyCoverageOutput),
+    clampEnergy: orNullStage(built.clampEnergy),
+    clampDelta: orNullStage(built.clampDelta),
     colorOutput: orNullStage(built.colorOutput),
     metadataOutput: orNullStage(built.metadataOutput),
     resolvedOutput: orNullStage(built.resolvedOutput),
+    stage232,
+    thinParams,
   };
 }
 
@@ -1055,6 +1503,7 @@ function filteredInput5Tap(
   kernelPixel: readonly [number, number],
   kernelFactor: number,
   exposure: number,
+  moveFarToCorner = true,
 ): {
   readonly color: readonly [number, number, number];
   readonly low: readonly [number, number, number];
@@ -1062,11 +1511,11 @@ function filteredInput5Tap(
 } {
   const c0 = loadTexel(scene, kernelPixel[0], kernelPixel[1]);
   const center: readonly [number, number, number] = [c0[0], c0[1], c0[2]];
-  const towardX = dKO[0] < 0 ? -1 : 1;
-  const towardY = dKO[1] < 0 ? -1 : 1;
-  const sqX = Math.abs(dKO[0]) >= 0.25 ? 1 : -1;
-  const sqY = Math.abs(dKO[1]) >= 0.25 ? 1 : -1;
-  const duplicated = sqX + sqY === 2;
+  const towardX = Object.is(dKO[0], -0) || dKO[0] < 0 ? -1 : 1;
+  const towardY = Object.is(dKO[1], -0) || dKO[1] < 0 ? -1 : 1;
+  const sqX = moveFarToCorner && Math.abs(dKO[0]) >= 0.25 ? 1 : -1;
+  const sqY = moveFarToCorner && Math.abs(dKO[1]) >= 0.25 ? 1 : -1;
+  const duplicated = moveFarToCorner && sqX + sqY === 2;
   const offsets: [number, number][] = [
     [towardX, 0],
     [0, towardY],
@@ -1105,6 +1554,11 @@ function filteredInput5Tap(
   };
 }
 
+interface ExtractedFramePixelResult {
+  readonly rgb: readonly [number, number, number] | null;
+  readonly unavailableReason: string | null;
+}
+
 function classifyPixelFirstDeviation(
   historyMissing: boolean,
   disoccluded: boolean,
@@ -1114,6 +1568,7 @@ function classifyPixelFirstDeviation(
   speed: number,
   normHistWeight: number | null,
   outputErrorL1: number | null,
+  referenceUnavailableReason: string | null = null,
 ): { readonly step: TsrFirstDeviationStep; readonly detail: string } {
   if (historyMissing) {
     return {
@@ -1121,7 +1576,13 @@ function classifyPixelFirstDeviation(
       detail: 'History texture is unseeded/missing in capture; blend weights cannot be attributed',
     };
   }
-  if (outputErrorL1 === null || outputErrorL1 < 0.04) {
+  if (outputErrorL1 === null) {
+    return {
+      step: 'reference-unavailable',
+      detail: `Reference comparison unperformed (${referenceUnavailableReason ?? 'referenceLinear missing'}); no match or fault claimed`,
+    };
+  }
+  if (outputErrorL1 < 0.04) {
     return {
       step: 'none',
       detail: 'Output matches spatial supersampled reference within tolerance',
@@ -1130,30 +1591,30 @@ function classifyPixelFirstDeviation(
   if (disoccluded && normHistWeight !== null && normHistWeight > 0.15 && disableClamp > 0.2) {
     return {
       step: 'reprojection-or-disocclusion',
-      detail: `Disoccluded pixel retained unclamped history weight=${normHistWeight.toFixed(3)}`,
+      detail: `Candidate replay stage (not proven algorithmic root cause): disoccluded pixel retained unclamped history weight=${normHistWeight.toFixed(3)}`,
     };
   }
   if (moireError > 0.05 && lfr > 0.8 && outputErrorL1 >= 0.08) {
     return {
       step: 'moire-anti-flicker',
-      detail: `Moire error (${moireError.toFixed(3)}) widened rejection box while output diverged (${outputErrorL1.toFixed(3)})`,
+      detail: `Candidate replay stage (not proven algorithmic root cause): moire error (${moireError.toFixed(3)}) widened rejection box while output diverged (${outputErrorL1.toFixed(3)})`,
     };
   }
   if (lfr > 0.75 && normHistWeight !== null && normHistWeight > 0.25 && speed > 0.5) {
     return {
       step: 'input-velocity-or-dilate',
-      detail: `Moving pixel (speed=${speed.toFixed(2)} px) reprojected mismatched history without rejection`,
+      detail: `Candidate replay stage (not proven algorithmic root cause): moving pixel (speed=${speed.toFixed(2)} px) reprojected history without rejection while output diverged (${outputErrorL1.toFixed(3)})`,
     };
   }
-  if (lfr < 0.25 || (normHistWeight !== null && normHistWeight > 0.2)) {
+  if (lfr < 0.75 || disableClamp > 0.5) {
     return {
       step: 'shading-rejection-or-clamp',
-      detail: `Rejection/clamp factor (lfr=${lfr.toFixed(3)}, clampOff=${disableClamp.toFixed(3)}) left output error=${outputErrorL1.toFixed(3)}`,
+      detail: `Candidate replay stage (not proven algorithmic root cause): rejection/clamp factor (lfr=${lfr.toFixed(3)}, clampOff=${disableClamp.toFixed(3)}) left output error=${outputErrorL1.toFixed(3)}`,
     };
   }
   return {
     step: 'final-history-blend',
-    detail: `Final output diverged from reference by L1=${outputErrorL1.toFixed(3)}`,
+    detail: `Candidate replay stage (not proven algorithmic root cause): final output diverged from reference by L1=${outputErrorL1.toFixed(3)}`,
   };
 }
 
@@ -1173,12 +1634,45 @@ function extractFramePixelRgb(
   buf: Float32Array | readonly number[] | undefined,
   channels: number,
   outW: number,
+  outH: number,
   cx: number,
   cy: number,
-): readonly [number, number, number] | null {
-  if (buf === undefined) return null;
+  label: string,
+): ExtractedFramePixelResult {
+  if (buf === undefined) {
+    return { rgb: null, unavailableReason: `${label} not provided` };
+  }
+  if (channels < 3 || outW <= 0 || outH <= 0 || cx < 0 || cy < 0 || cx >= outW || cy >= outH) {
+    return {
+      rgb: null,
+      unavailableReason: `${label} invalid dimensions/coordinates (${outW}x${outH}x${channels} @ ${cx},${cy})`,
+    };
+  }
+  const requiredLength = outW * outH * channels;
   const idx = (cy * outW + cx) * channels;
-  return [buf[idx] ?? 0, buf[idx + 1] ?? 0, buf[idx + 2] ?? 0];
+  if (buf.length < requiredLength || idx + 2 >= buf.length) {
+    return {
+      rgb: null,
+      unavailableReason: `${label} truncated (length=${buf.length} < expected=${requiredLength})`,
+    };
+  }
+  const r = buf[idx];
+  const g = buf[idx + 1];
+  const b = buf[idx + 2];
+  if (
+    r === undefined ||
+    g === undefined ||
+    b === undefined ||
+    !Number.isFinite(r) ||
+    !Number.isFinite(g) ||
+    !Number.isFinite(b)
+  ) {
+    return {
+      rgb: null,
+      unavailableReason: `${label} contains non-finite value at (${cx},${cy})`,
+    };
+  }
+  return { rgb: [r, g, b], unavailableReason: null };
 }
 
 function cpuDeviceZAtDepth(depth: number, dm: readonly [number, number, number, number]): number {
@@ -1232,7 +1726,8 @@ function cpuNeighborOk(
   tup: readonly [number, number, number, number],
 ): boolean {
   if (nx === anchorX && ny === anchorY) return false;
-  if (tup[2] < 0 || tup[3] >= 2.0) return false;
+  const baseW = tup[3] >= 4.0 ? tup[3] - 4.0 : tup[3];
+  if (tup[2] < 0 || baseW >= 2.0) return false;
   return loadTexel(grid.dilateEdge, nx, ny)[1] < 0.5;
 }
 
@@ -1382,18 +1877,41 @@ function evaluateReprojectionMotion(
   curUvY: number,
   dilatedTuple: readonly [number, number, number, number],
   dilateOffset: readonly [number, number],
+  histW = inW,
 ): {
   readonly jacobian: readonly [number, number, number, number] | null;
   readonly jacobianProvenance: TsrValueProvenance;
   readonly effMotionX: number;
   readonly effMotionY: number;
+  readonly boundaryDilateOffset: readonly [number, number];
+  readonly shiftedInputPixel: readonly [number, number];
+  readonly upscaleCorrection: number;
+  readonly rfWord: readonly [number, number, number, number] | null;
 } {
+  const fromBuf = evaluateConsumedMotionFromStage232(
+    grid,
+    inW,
+    inH,
+    inPxX,
+    inPxY,
+    curUvX,
+    curUvY,
+    histW,
+    dilatedTuple,
+  );
+  if (fromBuf !== null) {
+    return fromBuf;
+  }
   if (!grid.params.reprojectionFieldEnabled) {
     return {
       jacobian: null,
       jacobianProvenance: 'derived',
       effMotionX: dilatedTuple[0],
       effMotionY: dilatedTuple[1],
+      boundaryDilateOffset: [0, 0],
+      shiftedInputPixel: [inPxX, inPxY],
+      upscaleCorrection: 1.0,
+      rfWord: null,
     };
   }
   if (grid.dilated === null || grid.dilateEdge === null) {
@@ -1402,6 +1920,10 @@ function evaluateReprojectionMotion(
       jacobianProvenance: 'missing',
       effMotionX: dilatedTuple[0],
       effMotionY: dilatedTuple[1],
+      boundaryDilateOffset: [0, 0],
+      shiftedInputPixel: [inPxX, inPxY],
+      upscaleCorrection: 1.0,
+      rfWord: null,
     };
   }
   const rawDkoX = Math.min(0.5, Math.max(-0.5, curUvX * inW - (inPxX + 0.5)));
@@ -1417,12 +1939,17 @@ function evaluateReprojectionMotion(
     dilatedTuple,
     dilateOffset,
   );
-  if (anc.geomTuple[2] < 0 || anc.geomTuple[3] >= 2.0) {
+  const ancBaseW = anc.geomTuple[3] >= 4.0 ? anc.geomTuple[3] - 4.0 : anc.geomTuple[3];
+  if (anc.geomTuple[2] < 0 || ancBaseW >= 2.0) {
     return {
       jacobian: [0, 0, 0, 0],
       jacobianProvenance: 'derived',
       effMotionX: anc.geomTuple[0],
       effMotionY: anc.geomTuple[1],
+      boundaryDilateOffset: [anc.anchorX - inPxX, anc.anchorY - inPxY],
+      shiftedInputPixel: [anc.anchorX, anc.anchorY],
+      upscaleCorrection: 1.0,
+      rfWord: null,
     };
   }
   const anchorTuple = loadTexel(grid.dilated, anc.anchorX, anc.anchorY);
@@ -1477,26 +2004,407 @@ function evaluateReprojectionMotion(
       anc.geomTuple[0] + (jacobian[0] * anc.coordX + jacobian[2] * anc.coordY) / Math.max(1, inW),
     effMotionY:
       anc.geomTuple[1] + (jacobian[1] * anc.coordX + jacobian[3] * anc.coordY) / Math.max(1, inH),
+    boundaryDilateOffset: [anc.anchorX - inPxX, anc.anchorY - inPxY],
+    shiftedInputPixel: [anc.anchorX, anc.anchorY],
+    upscaleCorrection: 1.0 / Math.max(computeJacobianUpscaleFactor(jacobian), 1.0),
+    rfWord: null,
   };
 }
 
+function resolveRawFlagsFromParams(params: TsrDecodedParams): number {
+  if (params.featureFlagsMask !== undefined) return params.featureFlagsMask >>> 0;
+  let mask = 0;
+  if (params.dilatedPrev) mask |= TSR_FEATURE_FLAG_INPUT_DILATED_PREV;
+  if (params.reprojectionFieldEnabled) mask |= TSR_FEATURE_FLAG_REPROJECTION_FIELD;
+  if (params.thinGeometryEnabled) mask |= TSR_FEATURE_FLAG_THIN_GEOMETRY;
+  if (params.pixelAnimationClampEnabled !== false) mask |= TSR_FEATURE_FLAG_PIXEL_ANIMATION_CLAMP;
+  return mask;
+}
+
+function stageSizeTuple(
+  stage: TsrReplayedStageTexels | null | undefined,
+): readonly [number, number] | null {
+  return stage ? [stage.width, stage.height] : null;
+}
+
+function evaluateTemporalTapFootprint(
+  uv: readonly [number, number],
+  motionUv: readonly [number, number],
+  appliedPrevJitter: readonly [number, number],
+  prevExtent: readonly [number, number],
+): TsrTemporalTapFootprint {
+  const prevUvX = uv[0] - motionUv[0];
+  const prevUvY = uv[1] - motionUv[1];
+  const posX = (prevUvX + appliedPrevJitter[0]) * prevExtent[0] - 0.5;
+  const posY = (prevUvY + appliedPrevJitter[1]) * prevExtent[1] - 0.5;
+  const baseX = Math.floor(posX);
+  const baseY = Math.floor(posY);
+  const nearX = posX - baseX >= 0.5 ? 1 : 0;
+  const nearY = posY - baseY >= 0.5 ? 1 : 0;
+  const clampX = (v: number) => Math.min(Math.max(0, prevExtent[0] - 1), Math.max(0, v));
+  const clampY = (v: number) => Math.min(Math.max(0, prevExtent[1] - 1), Math.max(0, v));
+  return {
+    uv,
+    motionUv,
+    previousUv: [prevUvX, prevUvY],
+    texelPosition: [posX, posY],
+    baseXY: [baseX, baseY],
+    nearestXY: [clampX(baseX + nearX), clampY(baseY + nearY)],
+    bilinearTapsXY: [
+      [clampX(baseX), clampY(baseY)],
+      [clampX(baseX + 1), clampY(baseY)],
+      [clampX(baseX), clampY(baseY + 1)],
+      [clampX(baseX + 1), clampY(baseY + 1)],
+    ],
+  };
+}
+
+function evaluateRand3dPcg16XY(px: number, py: number, pz: number): readonly [number, number] {
+  const imul = Math.imul;
+  let vx = (imul(px | 0, 1664525) + 1013904223) >>> 0;
+  let vy = (imul(py | 0, 1664525) + 1013904223) >>> 0;
+  let vz = (imul(pz | 0, 1664525) + 1013904223) >>> 0;
+  vx = (vx + imul(vy, vz)) >>> 0;
+  vy = (vy + imul(vz, vx)) >>> 0;
+  vz = (vz + imul(vx, vy)) >>> 0;
+  vx = (vx + imul(vy, vz)) >>> 0;
+  vy = (vy + imul(vz, vx)) >>> 0;
+  return [(vx >>> 16) / 65536, (vy >>> 16) / 65536];
+}
+
+function resolvePreviousTemporalAddressingDomain(
+  grid: TsrFrameDiagnosticGrid,
+  outW: number,
+  outH: number,
+  histW: number,
+  histH: number,
+) {
+  const { params } = grid;
+  const flags = decodeTsrFeatureFlagsMask(resolveRawFlagsFromParams(params));
+  const prevInW = Math.max(1, Math.round(params.previousInputSize[0]));
+  const prevInH = Math.max(1, Math.round(params.previousInputSize[1]));
+  const prevTempPhysical = stageSizeTuple(grid.previousTemporal);
+  const fallbackW = flags.inputDilatedPrev ? outW : histW;
+  const fallbackH = flags.inputDilatedPrev ? outH : histH;
+  const prevTexW = prevTempPhysical ? prevTempPhysical[0] : fallbackW;
+  const prevTexH = prevTempPhysical ? prevTempPhysical[1] : fallbackH;
+  const prevTempValidW = flags.inputDilatedPrev ? prevInW : prevTexW;
+  const prevTempValidH = flags.inputDilatedPrev ? prevInH : prevTexH;
+  const appliedPrevJitter: readonly [number, number] = flags.inputDilatedPrev
+    ? params.previousJitterUv
+    : [0, 0];
+  const velScale: readonly [number, number] = flags.inputDilatedPrev
+    ? [outW, outH]
+    : [prevTexW, prevTexH];
+  const physicalCoversValid =
+    prevTempPhysical !== null
+      ? prevTempPhysical[0] >= prevTempValidW && prevTempPhysical[1] >= prevTempValidH
+      : null;
+  return {
+    flags,
+    prevInW,
+    prevInH,
+    prevTempPhysical,
+    prevTempValidW,
+    prevTempValidH,
+    appliedPrevJitter,
+    velScale,
+    physicalCoversValid,
+  };
+}
+
+function evaluatePreviousMoirePixelXY(
+  params: TsrDecodedParams,
+  moirePhysical: readonly [number, number] | null,
+  outW: number,
+  outH: number,
+  prevInW: number,
+  prevInH: number,
+  inPxX: number,
+  inPxY: number,
+  analyzePreviousUv: readonly [number, number],
+): readonly [number, number] | null {
+  if (!params.analysisValid) return null;
+  const mW = moirePhysical ? moirePhysical[0] : outW;
+  const mH = moirePhysical ? moirePhysical[1] : outH;
+  const rnd = evaluateRand3dPcg16XY(inPxX, inPxY, params.frameIndex % 8);
+  const maxValidX = Math.min(Math.max(0, prevInW - 1), Math.max(0, mW - 1));
+  const maxValidY = Math.min(Math.max(0, prevInH - 1), Math.max(0, mH - 1));
+  return [
+    Math.min(maxValidX, Math.max(0, Math.trunc(analyzePreviousUv[0] * prevInW + rnd[0] - 0.5))),
+    Math.min(maxValidY, Math.max(0, Math.trunc(analyzePreviousUv[1] * prevInH + rnd[1] - 0.5))),
+  ];
+}
+
+function resolveAnalyzeAcceptanceState(
+  grid: TsrFrameDiagnosticGrid,
+  histGcsAlpha: number,
+): { readonly accepted: boolean | null; readonly provenance: TsrValueProvenance } {
+  const hasEvidence =
+    grid.params.historyValid && grid.historyGcs !== null && !grid.historyGcs.unseeded;
+  return {
+    accepted: hasEvidence ? histGcsAlpha >= 0.5 : null,
+    provenance: hasEvidence ? 'measured' : 'missing',
+  };
+}
+
+function buildPixelAddressingTrace(
+  grid: TsrFrameDiagnosticGrid,
+  inW: number,
+  inH: number,
+  outW: number,
+  outH: number,
+  histW: number,
+  histH: number,
+  inPxX: number,
+  inPxY: number,
+  reconUv: readonly [number, number],
+  dilatedMotionUv: readonly [number, number],
+  reconMotionUv: readonly [number, number],
+  histGcsAlpha: number,
+  viewDepth: number,
+  validDepth: boolean,
+  motionValid: boolean,
+  depthEdge: boolean,
+  resurrected: boolean,
+  rfWord: readonly [number, number, number, number] | null,
+  measuredBlend?: TsrMeasuredBlendPixel | undefined,
+): TsrPixelAddressingTrace {
+  const { params } = grid;
+  const dom = resolvePreviousTemporalAddressingDomain(grid, outW, outH, histW, histH);
+  const validSize: readonly [number, number] = [dom.prevTempValidW, dom.prevTempValidH];
+  const analyzeUv: readonly [number, number] = [(inPxX + 0.5) / inW, (inPxY + 0.5) / inH];
+  const analyzeFoot = evaluateTemporalTapFootprint(
+    analyzeUv,
+    dilatedMotionUv,
+    dom.appliedPrevJitter,
+    validSize,
+  );
+  const reconFoot = evaluateTemporalTapFootprint(
+    reconUv,
+    reconMotionUv,
+    dom.appliedPrevJitter,
+    validSize,
+  );
+  const guidePhysical = stageSizeTuple(grid.previousGuide);
+  const guideExtent: readonly [number, number] = guidePhysical ?? [outW, outH];
+  const moirePhysical = stageSizeTuple(grid.previousMoire);
+  const previousMoireXY = evaluatePreviousMoirePixelXY(
+    params,
+    moirePhysical,
+    outW,
+    outH,
+    dom.prevInW,
+    dom.prevInH,
+    inPxX,
+    inPxY,
+    analyzeFoot.previousUv,
+  );
+  const analyzeAcc = resolveAnalyzeAcceptanceState(grid, histGcsAlpha);
+  const reconParallax = evaluateReconstructParallaxAcceptance(
+    grid,
+    reconUv,
+    reconFoot.previousUv,
+    reconMotionUv,
+    dom.appliedPrevJitter,
+    validSize,
+    dom.velScale,
+    viewDepth,
+    validDepth,
+    motionValid,
+    depthEdge,
+    resurrected,
+    rfWord,
+    measuredBlend,
+  );
+  let layoutContractOk: boolean | null = null;
+  if (grid.previousCommittedProducer !== undefined && grid.previousCommittedProducer !== null) {
+    const prevProd = grid.previousCommittedProducer;
+    layoutContractOk =
+      dom.flags.inputDilatedPrev === prevProd.leanTemporal &&
+      (!prevProd.hasSecondaryOrCoverage || !dom.flags.inputDilatedPrev);
+  } else if (!params.historyValid) {
+    layoutContractOk = !(params.hasSecondary || params.hasCoverage) || !dom.flags.inputDilatedPrev;
+  } else if (grid.previousTemporal && !grid.previousTemporal.unseeded) {
+    if ((params.hasSecondary || params.hasCoverage) && dom.flags.inputDilatedPrev) {
+      layoutContractOk = false;
+    } else if (histW > outW || histH > outH) {
+      const expectsOutExtent = dom.flags.inputDilatedPrev;
+      const matchesOut =
+        grid.previousTemporal.width === outW && grid.previousTemporal.height === outH;
+      const matchesHist =
+        grid.previousTemporal.width === histW && grid.previousTemporal.height === histH;
+      layoutContractOk = expectsOutExtent ? matchesOut : matchesHist;
+    } else {
+      layoutContractOk = null;
+    }
+  }
+  return {
+    rawFeatureFlagsMask: dom.flags.rawMask,
+    flags: dom.flags,
+    validRects: {
+      input: [0, 0, inW, inH],
+      previousInput: [0, 0, dom.prevInW, dom.prevInH],
+      previousTemporal: [0, 0, dom.prevTempValidW, dom.prevTempValidH],
+      history: [0, 0, histW, histH],
+      output: [0, 0, outW, outH],
+    },
+    physicalTextureSizes: {
+      scene: stageSizeTuple(grid.scene),
+      previousTemporal: dom.prevTempPhysical,
+      previousGuide: guidePhysical,
+      previousMoire: moirePhysical,
+      previousColor: stageSizeTuple(grid.previousColor),
+      colorOutput: stageSizeTuple(grid.colorOutput),
+    },
+    appliedPreviousJitterUv: dom.appliedPrevJitter,
+    previousTemporalVelocityScale: dom.velScale,
+    velocityScaleDomain: dom.flags.inputDilatedPrev
+      ? 'output-extent'
+      : 'previous-temporal-texture-extent',
+    analyzeStage: {
+      ...analyzeFoot,
+      previousGuideUv: [
+        (analyzeFoot.previousUv[0] * dom.prevInW) / Math.max(1, guideExtent[0]),
+        (analyzeFoot.previousUv[1] * dom.prevInH) / Math.max(1, guideExtent[1]),
+      ],
+      previousMoireXY,
+      historyAccepted: analyzeAcc.accepted,
+      historyAcceptedProvenance: analyzeAcc.provenance,
+    },
+    reconstructStage: {
+      ...reconFoot,
+      parallaxAccepted: reconParallax.accepted,
+      parallaxAcceptedProvenance: reconParallax.provenance,
+    },
+    bitMatch: {
+      layoutBitMatchesSecondaryCoverageContract: layoutContractOk,
+      previousTemporalPhysicalCoversValidRect: dom.physicalCoversValid,
+      analyzeAndReconstructShareLayoutDomain: evaluateAnalyzeAndReconstructLayoutMatch(grid),
+    },
+  };
+}
+
+function decodeDilatedTemporalDecisionAux(
+  params: TsrDecodedParams,
+  decTuple: readonly [number, number, number, number],
+  rawW: number,
+  validD: boolean,
+  disoccluded: boolean,
+  rfWord: readonly [number, number, number, number] | null,
+) {
+  const lfr = params.analysisValid ? decTuple[0] : 1.0;
+  const hasAnimLane = rawW >= 4.0;
+  const rfHasAnim = rfWord !== null && (rfWord[2] & TSR_DIAG_RF_FLAG_PIXEL_ANIM) !== 0;
+  const hasPixelAnim =
+    params.pixelAnimationClampEnabled !== false && (rfHasAnim || (validD && hasAnimLane));
+  const disableClamp = params.analysisValid && !disoccluded && !hasPixelAnim ? decTuple[1] : 0.0;
+  const decreaseValidity = disoccluded ? 1.0 : params.analysisValid ? decTuple[2] : 0.0;
+  const wNoAnim = hasAnimLane ? rawW - 4.0 : rawW;
+  const motionInvalid = wNoAnim >= 2.0;
+  const reactive = Math.min(1, Math.max(0, wNoAnim - (motionInvalid ? 2.0 : 0.0)));
+  return { lfr, disableClamp, decreaseValidity, motionInvalid, reactive };
+}
+
 function resolvePixelRejectionFlags(
+  grid: TsrFrameDiagnosticGrid,
   params: TsrDecodedParams,
   insidePrev: boolean,
+  prevUv: readonly [number, number],
+  effMotion: readonly [number, number],
   decTuple: readonly [number, number, number, number],
-  histGcsTuple: readonly [number, number, number, number],
   dilatedTuple: readonly [number, number, number, number],
+  depthEdge: boolean,
+  rfWord: readonly [number, number, number, number] | null,
+  measuredBlend: TsrMeasuredBlendPixel | undefined,
 ) {
   const decisionBits = Math.round(decTuple[3] * 255);
   const resurrected =
-    params.analysisValid && params.resurrectionAvailable && (decisionBits & 2) !== 0;
-  const disoccluded = !resurrected && (!insidePrev || histGcsTuple[3] < 0.5);
-  const lfr = params.analysisValid ? decTuple[0] : 1.0;
-  const disableClamp = params.analysisValid && !disoccluded ? decTuple[1] : 0.0;
-  const decreaseValidity = disoccluded ? 1.0 : params.analysisValid ? decTuple[2] : 0.0;
-  const motionInvalid = dilatedTuple[3] >= 2.0;
-  const reactive = Math.min(1, Math.max(0, dilatedTuple[3] - (motionInvalid ? 2.0 : 0.0)));
-  return { decisionBits, resurrected, disoccluded, lfr, disableClamp, decreaseValidity, reactive };
+    measuredBlend?.resurrected ??
+    (params.analysisValid && params.resurrectionAvailable && (decisionBits & 2) !== 0);
+  const outW = Math.max(1, Math.round(params.outputSize[0]));
+  const outH = Math.max(1, Math.round(params.outputSize[1]));
+  const histW = grid.colorOutput ? grid.colorOutput.width : Math.round(outW * params.historyScale);
+  const histH = grid.colorOutput ? grid.colorOutput.height : Math.round(outH * params.historyScale);
+  const dom = resolvePreviousTemporalAddressingDomain(grid, outW, outH, histW, histH);
+  const validD = dilatedTuple[2] >= 0;
+  const viewD = validD ? Math.max(0, 2 ** dilatedTuple[2] - 1) : 0;
+  const reconPar = evaluateReconstructParallaxAcceptance(
+    grid,
+    [prevUv[0] + effMotion[0], prevUv[1] + effMotion[1]],
+    prevUv,
+    effMotion,
+    dom.appliedPrevJitter,
+    [dom.prevTempValidW, dom.prevTempValidH],
+    dom.velScale,
+    viewD,
+    validD,
+    (dilatedTuple[3] >= 4.0 ? dilatedTuple[3] - 4.0 : dilatedTuple[3]) < 2.0,
+    depthEdge,
+    resurrected,
+    rfWord,
+    measuredBlend,
+  );
+  const parallaxEvidenceMissing = insidePrev && !resurrected && reconPar.accepted === null;
+  const parallaxDisoccluded = reconPar.accepted !== null ? !reconPar.accepted : false;
+  const disoccluded = !resurrected && (!insidePrev || parallaxDisoccluded);
+  // The input filter consumes atomic visibility independently of the history tap test.
+  const inputDisoccluded =
+    disoccluded ||
+    (params.reprojectionFieldEnabled &&
+      !resurrected &&
+      rfWord !== null &&
+      (rfWord[2] & TSR_DIAG_RF_FLAG_DISOCCLUDED) !== 0);
+  const aux = decodeDilatedTemporalDecisionAux(
+    params,
+    decTuple,
+    dilatedTuple[3],
+    validD,
+    disoccluded,
+    rfWord,
+  );
+  const { lfr, disableClamp, decreaseValidity, reactive } = aux;
+  return {
+    decisionBits,
+    resurrected,
+    disoccluded,
+    inputDisoccluded,
+    parallaxEvidenceMissing,
+    lfr,
+    disableClamp,
+    decreaseValidity,
+    reactive,
+  };
+}
+
+function resolvePixelSharedDomainCoords(grid: TsrFrameDiagnosticGrid, x: number, y: number) {
+  const { params } = grid;
+  const outW = Math.round(params.outputSize[0]);
+  const outH = Math.round(params.outputSize[1]);
+  const inW = Math.round(params.inputSize[0]);
+  const inH = Math.round(params.inputSize[1]);
+  const histW = grid.colorOutput ? grid.colorOutput.width : Math.round(outW * params.historyScale);
+  const histH = grid.colorOutput ? grid.colorOutput.height : Math.round(outH * params.historyScale);
+  const rawX = Math.trunc(x);
+  const rawY = Math.trunc(y);
+  const outputInBounds = rawX >= 0 && rawY >= 0 && rawX < outW && rawY < outH;
+  const unclampedHistX = Math.floor(((rawX + 0.5) * histW) / Math.max(1, outW));
+  const unclampedHistY = Math.floor(((rawY + 0.5) * histH) / Math.max(1, outH));
+  return {
+    outW,
+    outH,
+    inW,
+    inH,
+    histW,
+    histH,
+    outputInBounds,
+    unclampedHistX,
+    unclampedHistY,
+    cx: Math.min(outW - 1, Math.max(0, rawX)),
+    cy: Math.min(outH - 1, Math.max(0, rawY)),
+    histX: Math.min(histW - 1, Math.max(0, unclampedHistX)),
+    histY: Math.min(histH - 1, Math.max(0, unclampedHistY)),
+  };
 }
 
 function computePixelSharedHeader(
@@ -1505,18 +2413,24 @@ function computePixelSharedHeader(
   view: string,
   x: number,
   y: number,
+  measuredBlend?: TsrMeasuredBlendPixel | undefined,
 ) {
   const { params } = grid;
-  const outW = Math.round(params.outputSize[0]);
-  const outH = Math.round(params.outputSize[1]);
-  const inW = Math.round(params.inputSize[0]);
-  const inH = Math.round(params.inputSize[1]);
-  const histW = grid.colorOutput ? grid.colorOutput.width : Math.round(outW * params.historyScale);
-  const histH = grid.colorOutput ? grid.colorOutput.height : Math.round(outH * params.historyScale);
-  const cx = Math.min(outW - 1, Math.max(0, Math.trunc(x)));
-  const cy = Math.min(outH - 1, Math.max(0, Math.trunc(y)));
-  const histX = Math.min(histW - 1, Math.floor(((cx + 0.5) * histW) / outW));
-  const histY = Math.min(histH - 1, Math.floor(((cy + 0.5) * histH) / outH));
+  const {
+    outW,
+    outH,
+    inW,
+    inH,
+    histW,
+    histH,
+    outputInBounds,
+    unclampedHistX,
+    unclampedHistY,
+    cx,
+    cy,
+    histX,
+    histY,
+  } = resolvePixelSharedDomainCoords(grid, x, y);
   const uvX = (histX + 0.5) / histW;
   const uvY = (histY + 0.5) / histH;
   const curUvX = uvX + params.jitterUv[0];
@@ -1527,6 +2441,8 @@ function computePixelSharedHeader(
   const dilatedTuple = loadTexel(grid.dilated, inPxX, inPxY);
   const edgeTuple = loadTexel(grid.dilateEdge, inPxX, inPxY);
   const decTuple = loadTexel(grid.decision, inPxX, inPxY);
+  const decimateTuple = loadTexel(grid.decimate, inPxX, inPxY);
+  const decimateBits = Math.round(decimateTuple[2] * 255);
   const histGcsTuple = loadTexel(grid.historyGcs, inPxX, inPxY);
   const moireHistTuple = loadTexel(grid.moireHistory, inPxX, inPxY);
   const moireErrTuple = loadTexel(grid.moireError, inPxX, inPxY);
@@ -1542,6 +2458,7 @@ function computePixelSharedHeader(
     curUvY,
     dilatedTuple,
     dilateOffInfo.offset,
+    histW,
   );
 
   const prevUvX = uvX - motion.effMotionX;
@@ -1549,30 +2466,97 @@ function computePixelSharedHeader(
   const insidePrev = prevUvX >= 0 && prevUvX < 1 && prevUvY >= 0 && prevUvY < 1;
   const prevOutX = Math.min(outW - 1, Math.max(0, Math.floor(prevUvX * outW)));
   const prevOutY = Math.min(outH - 1, Math.max(0, Math.floor(prevUvY * outH)));
-  const { decisionBits, resurrected, disoccluded, lfr, disableClamp, decreaseValidity, reactive } =
-    resolvePixelRejectionFlags(params, insidePrev, decTuple, histGcsTuple, dilatedTuple);
+  const {
+    decisionBits,
+    resurrected,
+    disoccluded,
+    inputDisoccluded,
+    parallaxEvidenceMissing,
+    lfr,
+    disableClamp,
+    decreaseValidity,
+    reactive,
+  } = resolvePixelRejectionFlags(
+    grid,
+    params,
+    insidePrev,
+    [prevUvX, prevUvY],
+    [motion.effMotionX, motion.effMotionY],
+    decTuple,
+    dilatedTuple,
+    edgeTuple[2] > 0.5,
+    motion.rfWord,
+    measuredBlend,
+  );
 
-  const aaOffset = decodeAaOffset(spatialTuple[0], spatialTuple[1]);
+  const enableRejectionAa =
+    (params.updateQuality ?? 'epic') !== 'low' && (params.spatialAaIterations ?? 8) > 0;
+  const aaOffset: readonly [number, number] = enableRejectionAa
+    ? decodeAaOffset(spatialTuple[0], spatialTuple[1])
+    : [0, 0];
   const aaLerp =
-    insidePrev && !disoccluded && params.historyValid ? Math.min(1, Math.max(0, 1 - lfr * 4)) : 1;
+    insidePrev && !inputDisoccluded && params.historyValid
+      ? Math.min(1, Math.max(0, 1 - lfr * 4))
+      : 1;
   const outPosInX = curUvX * inW + aaOffset[0] * aaLerp;
   const outPosInY = curUvY * inH + aaOffset[1] * aaLerp;
   const kernelPxX = Math.min(inW - 1, Math.max(0, Math.floor(outPosInX)));
   const kernelPxY = Math.min(inH - 1, Math.max(0, Math.floor(outPosInY)));
   const dKO: readonly [number, number] = [
-    Math.min(0.5, Math.max(-0.5, outPosInX - (kernelPxX + 0.5))),
-    Math.min(0.5, Math.max(-0.5, outPosInY - (kernelPxY + 0.5))),
+    Math.min(0.5, Math.max(-0.5, outPosInX - (Math.floor(outPosInX) + 0.5))),
+    Math.min(0.5, Math.max(-0.5, outPosInY - (Math.floor(outPosInY) + 0.5))),
   ];
   const outVelX = motion.effMotionX * outW;
   const outVelY = motion.effMotionY * outH;
   const outSpeed = Math.hypot(outVelX, outVelY);
   const validDepth = dilatedTuple[2] >= 0;
 
+  const viewDepthVal = validDepth ? Math.max(0, 2 ** dilatedTuple[2] - 1) : 0;
+  const addressingTrace = buildPixelAddressingTrace(
+    grid,
+    inW,
+    inH,
+    outW,
+    outH,
+    histW,
+    histH,
+    inPxX,
+    inPxY,
+    [uvX, uvY],
+    [dilatedTuple[0], dilatedTuple[1]],
+    [motion.effMotionX, motion.effMotionY],
+    histGcsTuple[3],
+    viewDepthVal,
+    validDepth,
+    (dilatedTuple[3] >= 4.0 ? dilatedTuple[3] - 4.0 : dilatedTuple[3]) < 2.0,
+    edgeTuple[2] > 0.5,
+    resurrected,
+    motion.rfWord,
+    measuredBlend,
+  );
+  const stage232Trace = buildPixelOcclusionReprojectionTrace(
+    grid,
+    inW,
+    inH,
+    histW,
+    inPxX,
+    inPxY,
+    motion.shiftedInputPixel,
+    motion.boundaryDilateOffset,
+    [prevUvX, prevUvY],
+    motion.upscaleCorrection,
+    addressingTrace.analyzeStage.previousGuideUv,
+    addressingTrace.analyzeStage.previousMoireXY,
+  );
+
   return {
     cx,
     cy,
     histX,
     histY,
+    outputInBounds,
+    unclampedHistX,
+    unclampedHistY,
     outW,
     outH,
     inW,
@@ -1585,11 +2569,19 @@ function computePixelSharedHeader(
     kernelPxX,
     kernelPxY,
     dKO,
-    spatialZ: spatialTuple[2],
+    spatialZ: enableRejectionAa ? spatialTuple[2] : 0,
+    upscaleCorrection: motion.upscaleCorrection,
     moireErrorVal: moireErrTuple[0],
     effMotionX: motion.effMotionX,
     effMotionY: motion.effMotionY,
     outSpeed,
+    decisionBits,
+    decimateBits,
+    inPxX,
+    inPxY,
+    rfWord: motion.rfWord,
+    inputDisoccluded,
+    parallaxEvidenceMissing,
     resurrected,
     disoccluded,
     lfr,
@@ -1648,6 +2640,8 @@ function computePixelSharedHeader(
         previousOutputXY: [prevOutX, prevOutY] as const,
         insidePreviousViewport: insidePrev,
       },
+      addressing: addressingTrace,
+      occlusionAndReprojectionField: stage232Trace,
       validityAndRejection: {
         historyValidParam: params.historyValid,
         analysisValidParam: params.analysisValid,
@@ -1656,7 +2650,7 @@ function computePixelSharedHeader(
         lowFrequencyRejection: lfr,
         disableHistoryClamp: disableClamp,
         decreaseValidityMultiplier: decreaseValidity,
-        spatialAaActive: (decisionBits & 1) !== 0,
+        spatialAaActive: enableRejectionAa && (decisionBits & 1) !== 0,
         spatialAaOffset: aaOffset,
         reactive,
       },
@@ -1682,17 +2676,88 @@ function buildUnseededHistoryPixelTrace(
   liveOutRgb: readonly [number, number, number] | null,
   refRgb: readonly [number, number, number] | null,
   outputErrorL1: number | null,
+  referenceUnavailableReason: string | null,
 ): TsrPixelTraceRecord {
+  const uq = grid.params.updateQuality ?? 'epic';
   const filt = filteredInput5Tap(
     grid.scene,
     hdr.dKO,
     [hdr.kernelPxX, hdr.kernelPxY],
     1.0,
     grid.params.exposure,
+    uq === 'high' || uq === 'epic',
   );
   const missingReason = 'history-resource-unseeded-or-stripped';
+  const stage233 = buildPixelStage233Trace(
+    grid,
+    grid.params,
+    hdr.inPxX,
+    hdr.inPxY,
+    hdr.decisionBits,
+    hdr.decimateBits,
+    hdr.rfWord,
+    true,
+    false,
+    null,
+  );
+  const stage234 = buildPixelStage234Trace({
+    params: grid.params,
+    inW: hdr.inW,
+    outW: hdr.outW,
+    histW: hdr.histW,
+    historyUnseeded: true,
+    kernelLerpFactor: 0,
+    hdrNormalizedCurrentShare: null,
+    colorShareProvenance: 'missing',
+    unweightedValiditySum: null,
+    measuredValidityR: null,
+  });
+  const stage235 = buildPixelStage235Trace({
+    params: grid.params,
+    thinParams: grid.thinParams,
+    inPxX: hdr.inPxX,
+    inPxY: hdr.inPxY,
+    dilatedStage: grid.dilated,
+    decimateStage: grid.decimate,
+    currentCoverageStage: grid.currentCoverage,
+    previousCoverageStage: grid.previousCoverage,
+    historyCoverageOutputStage: grid.historyCoverageOutput,
+    thinGeometryStage: grid.thinGeometry,
+    clampEnergyStage: grid.clampEnergy,
+    clampDeltaStage: grid.clampDelta,
+  });
+  const unseededFirstDev = classifyPixelFirstDeviation(
+    true,
+    hdr.disoccluded,
+    hdr.lfr,
+    hdr.disableClamp,
+    hdr.moireErrorVal,
+    hdr.outSpeed,
+    null,
+    outputErrorL1,
+    referenceUnavailableReason,
+  );
+  const unseededAudit = buildTsrStageAudit({
+    grid,
+    stage231: hdr.baseRecord.addressing,
+    stage232: hdr.baseRecord.occlusionAndReprojectionField,
+    stage233,
+    stage234,
+    stage235,
+    historyUnseeded: true,
+    blendProvenance: 'missing',
+    firstDeviation: unseededFirstDev,
+  });
   return {
     ...hdr.baseRecord,
+    stage231: hdr.baseRecord.addressing,
+    ...(hdr.baseRecord.occlusionAndReprojectionField === undefined
+      ? {}
+      : { stage232: hdr.baseRecord.occlusionAndReprojectionField }),
+    stage233,
+    stage234,
+    stage235,
+    stageAudit: unseededAudit,
     accumulation: {
       previousValidity: makeAttributed<number>(null, 'missing', histMetaTex, 'r', missingReason),
       clampedPrevValidity: makeAttributed<number>(null, 'missing', histMetaTex, 'r', missingReason),
@@ -1747,16 +2812,7 @@ function buildUnseededHistoryPixelTrace(
     },
     attributionLimited: true,
     attributionLimitedStep: 'history-reprojection-and-final-blend',
-    firstDeviation: classifyPixelFirstDeviation(
-      true,
-      hdr.disoccluded,
-      hdr.lfr,
-      hdr.disableClamp,
-      hdr.moireErrorVal,
-      hdr.outSpeed,
-      null,
-      outputErrorL1,
-    ),
+    firstDeviation: unseededFirstDev,
   };
 }
 
@@ -1766,8 +2822,13 @@ function evaluateDerivedHistoryBlend(
   histTex: TsrReplayedStageTexels | null,
   histMetaTex: TsrReplayedStageTexels | null,
 ) {
-  const h = 1.0 / TSR_HISTORY_SAMPLE_COUNT;
-  const inputToHistory = hdr.histW / hdr.inW;
+  const quota = computeDiagHistoryUpdateQuota(
+    hdr.histW,
+    hdr.outW,
+    grid.params.maxSampleCount ?? TSR_HISTORY_SAMPLE_COUNT,
+  );
+  const h = quota.hysteresisH;
+  const effRatio = Math.max(1.0, hdr.histW / Math.max(1, hdr.inW));
   const validHistory =
     grid.params.historyValid &&
     hdr.insidePrev &&
@@ -1776,33 +2837,38 @@ function evaluateDerivedHistoryBlend(
   const prevValidity = validHistory
     ? sampleBilinear(histMetaTex, hdr.prevUvX, hdr.prevUvY)[0]
     : 0.0;
-  const blendFactor = validHistory ? 1.0 - hdr.lfr : 1.0;
+  const minRejLfr = Math.min(hdr.lfr, hdr.upscaleCorrection);
+  const blendFactor = validHistory ? 1.0 - minRejLfr : 1.0;
   const prevWeightMult = (1.0 - blendFactor) / Math.max(blendFactor, 1e-20);
   const clampedPrev = Math.min(
     prevValidity,
-    1.0 - (1.0 - TSR_REJECTED_SAMPLE_COUNT * h) * Math.max(hdr.decreaseValidity, hdr.reactive),
+    1.0 - quota.rejectionFactor * Math.max(hdr.decreaseValidity, hdr.reactive),
   );
   const coarseCurrent = sampleWeight(1.0, hdr.dKO[0], hdr.dKO[1], 0.0) * h;
-  const idealCurrent = sampleWeight(inputToHistory, hdr.dKO[0], hdr.dKO[1], 0.0) * h;
+  const idealCurrent = sampleWeight(effRatio, hdr.dKO[0], hdr.dKO[1], 0.0) * h;
   const refHyst =
     clampedPrev + idealCurrent > 0 ? idealCurrent / (clampedPrev + idealCurrent) : 1.0;
   const coarseRej = Math.min(coarseCurrent * prevWeightMult, 1.0);
   const coarseRef = Math.min(coarseCurrent * ((1 - refHyst) / Math.max(refHyst, 1e-20)), 1.0);
   const refining = Math.min(
     coarseRej < coarseRef ? 0.0 : 1.0,
-    Math.min(1, Math.max(0, clampedPrev * TSR_HISTORY_SAMPLE_COUNT)),
+    Math.min(1, Math.max(0, clampedPrev * quota.sampleQuotaN)),
   );
   const kernelLerp =
-    validHistory && !hdr.disoccluded ? Math.min(1, Math.max(0, hdr.lfr * 16 - 13)) * refining : 0.0;
-  const kernelFactor = (1.0 - 0.5 * hdr.spatialZ) * (1 - kernelLerp) + inputToHistory * kernelLerp;
+    validHistory && !hdr.inputDisoccluded
+      ? Math.min(1, Math.max(0, hdr.lfr * 16 - 13)) * refining
+      : 0.0;
+  const kernelFactor = (1.0 - 0.5 * hdr.spatialZ) * (1 - kernelLerp) + effRatio * kernelLerp;
+  const uq = grid.params.updateQuality ?? 'epic';
   const filtered = filteredInput5Tap(
     grid.scene,
     hdr.dKO,
     [hdr.kernelPxX, hdr.kernelPxY],
     kernelFactor,
     grid.params.exposure,
+    uq === 'high' || uq === 'epic',
   );
-  const alignFactor = 1.0 * (1 - kernelLerp) + inputToHistory * kernelLerp;
+  const alignFactor = 1.0 * (1 - kernelLerp) + effRatio * kernelLerp;
   const currentWeight = sampleWeight(alignFactor, hdr.dKO[0], hdr.dKO[1], 0.0) * h;
   let prevWeight = Math.min(
     (currentWeight > 0 ? currentWeight : coarseCurrent) * prevWeightMult,
@@ -1832,12 +2898,12 @@ function evaluateDerivedHistoryBlend(
       clampedHistRgb[1] + (rawHistRgb[1] - clampedHistRgb[1]) * rawFrac,
       clampedHistRgb[2] + (rawHistRgb[2] - clampedHistRgb[2]) * rawFrac,
     ];
-    const amp = Math.min(1, Math.max(0, 1 - TSR_VELOCITY_SAMPLE_COUNT * h));
     const histL = luma4(blendedHistRgb);
     const currL = luma4(filtered.color);
     const stab = Math.abs(currL - histL) / Math.max(Math.max(currL, histL), 1e-4);
     const histSpeed = Math.hypot(hdr.effMotionX * hdr.histW, hdr.effMotionY * hdr.histH);
-    prevWeight = Math.min(prevWeight, Math.max(1 - amp * Math.min(1, histSpeed), stab));
+    const speedNorm = Math.min(1, histSpeed * quota.invVelocityThreshold);
+    prevWeight = Math.min(prevWeight, Math.max(1 - quota.velocityClampAmplitude * speedNorm, stab));
     const blendHist = prevWeight * hdrWeightY(histL, grid.params.exposure);
     const blendCurr = currentWeight * hdrWeightY(currL, grid.params.exposure);
     const total = blendHist + blendCurr;
@@ -1847,6 +2913,8 @@ function evaluateDerivedHistoryBlend(
     }
   }
   return {
+    quota,
+    kernelLerp,
     validHistory,
     prevValidity,
     clampedPrev,
@@ -1861,6 +2929,59 @@ function evaluateDerivedHistoryBlend(
   };
 }
 
+function readVerifiedMeasuredMetadataValidityR(
+  grid: TsrFrameDiagnosticGrid,
+  histW: number,
+  histH: number,
+  histX: number,
+  histY: number,
+): number | null {
+  const meta = grid.metadataOutput;
+  if (meta === null || meta.format !== 'rgba8unorm') return null;
+  if (meta.width !== histW || meta.height !== histH) return null;
+  if (
+    grid.colorOutput !== null &&
+    (grid.colorOutput.width !== meta.width ||
+      grid.colorOutput.height !== meta.height ||
+      grid.colorOutput.resourceId === meta.resourceId)
+  ) {
+    return null;
+  }
+  if (
+    !Number.isInteger(histX) ||
+    !Number.isInteger(histY) ||
+    histX < 0 ||
+    histY < 0 ||
+    histX >= meta.width ||
+    histY >= meta.height
+  ) {
+    return null;
+  }
+  const idx = (histY * meta.width + histX) * 4;
+  if (idx < 0 || idx >= meta.rgba.length) return null;
+  const val = meta.rgba[idx];
+  return val !== undefined && Number.isFinite(val) ? val : null;
+}
+
+function resolveSeededBlendSummary(
+  resurrected: boolean,
+  blend: ReturnType<typeof evaluateDerivedHistoryBlend>,
+  verifiedMetaOutR: number | null,
+  measuredBlend: TsrMeasuredBlendPixel | undefined,
+) {
+  const outValidity = verifiedMetaOutR;
+  const blendProv: TsrValueProvenance = measuredBlend !== undefined ? 'measured' : 'derived';
+  const effNormHistW = measuredBlend ? measuredBlend.normalizedHistoryWeight : blend.normHistW;
+  const effNormCurrW = measuredBlend ? measuredBlend.normalizedCurrentWeight : blend.normCurrW;
+  const historyKind: TsrPixelTraceRecord['historySource']['kind'] =
+    !blend.validHistory || effNormHistW <= 0
+      ? 'rejected-current-only'
+      : resurrected
+        ? 'resurrection-snapshot'
+        : 'previous-frame';
+  return { outValidity, blendProv, effNormHistW, effNormCurrW, historyKind };
+}
+
 function buildSeededHistoryPixelTrace(
   grid: TsrFrameDiagnosticGrid,
   hdr: ReturnType<typeof computePixelSharedHeader>,
@@ -1873,25 +2994,89 @@ function buildSeededHistoryPixelTrace(
   liveOutRgb: readonly [number, number, number] | null,
   refRgb: readonly [number, number, number] | null,
   outputErrorL1: number | null,
+  referenceUnavailableReason: string | null,
 ): TsrPixelTraceRecord {
   const blend = evaluateDerivedHistoryBlend(grid, hdr, histTex, histMetaTex);
-  const metaOutTuple = loadTexel(grid.metadataOutput, hdr.histX, hdr.histY);
-  const outValidity =
-    grid.metadataOutput !== null
-      ? metaOutTuple[0]
-      : Math.ceil(255 * (blend.currentWeight + blend.prevWeight)) / 255;
-  const blendProv: TsrValueProvenance = measuredBlend !== undefined ? 'measured' : 'derived';
-  const effNormHistW = measuredBlend ? measuredBlend.normalizedHistoryWeight : blend.normHistW;
-  const effNormCurrW = measuredBlend ? measuredBlend.normalizedCurrentWeight : blend.normCurrW;
-  const historyKind: TsrPixelTraceRecord['historySource']['kind'] =
-    !blend.validHistory || effNormHistW <= 0
-      ? 'rejected-current-only'
-      : hdr.resurrected
-        ? 'resurrection-snapshot'
-        : 'previous-frame';
+  const verifiedMetaOutR = readVerifiedMeasuredMetadataValidityR(
+    grid,
+    hdr.histW,
+    hdr.histH,
+    hdr.outputInBounds ? hdr.unclampedHistX : -1,
+    hdr.outputInBounds ? hdr.unclampedHistY : -1,
+  );
+  const { outValidity, blendProv, effNormHistW, effNormCurrW, historyKind } =
+    resolveSeededBlendSummary(hdr.resurrected, blend, verifiedMetaOutR, measuredBlend);
+  const stage233 = buildPixelStage233Trace(
+    grid,
+    grid.params,
+    hdr.inPxX,
+    hdr.inPxY,
+    hdr.decisionBits,
+    hdr.decimateBits,
+    hdr.rfWord,
+    false,
+    blend.validHistory,
+    effNormHistW,
+  );
+  const stage234 = buildPixelStage234Trace({
+    params: grid.params,
+    inW: hdr.inW,
+    outW: hdr.outW,
+    histW: hdr.histW,
+    historyUnseeded: false,
+    kernelLerpFactor: blend.kernelLerp,
+    hdrNormalizedCurrentShare: effNormCurrW,
+    colorShareProvenance: blendProv,
+    unweightedValiditySum: blend.currentWeight + blend.prevWeight,
+    measuredValidityR: verifiedMetaOutR,
+  });
 
+  const stage235 = buildPixelStage235Trace({
+    params: grid.params,
+    thinParams: grid.thinParams,
+    inPxX: hdr.inPxX,
+    inPxY: hdr.inPxY,
+    dilatedStage: grid.dilated,
+    decimateStage: grid.decimate,
+    currentCoverageStage: grid.currentCoverage,
+    previousCoverageStage: grid.previousCoverage,
+    historyCoverageOutputStage: grid.historyCoverageOutput,
+    thinGeometryStage: grid.thinGeometry,
+    clampEnergyStage: grid.clampEnergy,
+    clampDeltaStage: grid.clampDelta,
+  });
+  const seededFirstDev = classifyPixelFirstDeviation(
+    false,
+    hdr.disoccluded,
+    hdr.lfr,
+    hdr.disableClamp,
+    hdr.moireErrorVal,
+    hdr.outSpeed,
+    effNormHistW,
+    outputErrorL1,
+    referenceUnavailableReason,
+  );
+  const seededAudit = buildTsrStageAudit({
+    grid,
+    stage231: hdr.baseRecord.addressing,
+    stage232: hdr.baseRecord.occlusionAndReprojectionField,
+    stage233,
+    stage234,
+    stage235,
+    historyUnseeded: false,
+    blendProvenance: blendProv,
+    firstDeviation: seededFirstDev,
+  });
   return {
     ...hdr.baseRecord,
+    stage231: hdr.baseRecord.addressing,
+    ...(hdr.baseRecord.occlusionAndReprojectionField === undefined
+      ? {}
+      : { stage232: hdr.baseRecord.occlusionAndReprojectionField }),
+    stage233,
+    stage234,
+    stage235,
+    stageAudit: seededAudit,
     accumulation: {
       previousValidity: makeAttributed(
         blend.prevValidity,
@@ -1900,18 +3085,31 @@ function buildSeededHistoryPixelTrace(
         'r',
       ),
       clampedPrevValidity: makeAttributed(blend.clampedPrev, 'derived', histMetaTex, 'r'),
-      outputValidity: makeAttributed(
-        outValidity,
-        grid.metadataOutput !== null ? 'measured' : 'derived',
-        grid.metadataOutput,
-        'r',
-      ),
-      accumulatedSamples: makeAttributed(
-        outValidity * TSR_HISTORY_SAMPLE_COUNT,
-        'derived',
-        grid.metadataOutput,
-        'r*16',
-      ),
+      outputValidity:
+        outValidity !== null
+          ? makeAttributed(outValidity, 'measured', grid.metadataOutput, 'r')
+          : makeAttributed<number>(
+              null,
+              'missing',
+              null,
+              'r',
+              'metadata-output-missing-or-mismatched',
+            ),
+      accumulatedSamples:
+        outValidity !== null
+          ? makeAttributed(
+              outValidity * blend.quota.sampleQuotaN,
+              'derived',
+              grid.metadataOutput,
+              `r*${blend.quota.sampleQuotaN}`,
+            )
+          : makeAttributed<number>(
+              null,
+              'missing',
+              null,
+              `r*${blend.quota.sampleQuotaN}`,
+              'metadata-output-missing-or-mismatched',
+            ),
     },
     historySource: {
       kind: historyKind,
@@ -1958,18 +3156,11 @@ function buildSeededHistoryPixelTrace(
       referenceColor: refRgb,
       outputErrorL1,
     },
-    attributionLimited: false,
-    attributionLimitedStep: null,
-    firstDeviation: classifyPixelFirstDeviation(
-      false,
-      hdr.disoccluded,
-      hdr.lfr,
-      hdr.disableClamp,
-      hdr.moireErrorVal,
-      hdr.outSpeed,
-      effNormHistW,
-      outputErrorL1,
-    ),
+    attributionLimited: hdr.parallaxEvidenceMissing,
+    attributionLimitedStep: hdr.parallaxEvidenceMissing
+      ? 'reconstruct-parallax-evidence-missing'
+      : null,
+    firstDeviation: seededFirstDev,
   };
 }
 
@@ -1981,7 +3172,12 @@ export function traceSinglePixelOnGrid(
   x: number,
   y: number,
 ): TsrPixelTraceRecord {
-  const hdr = computePixelSharedHeader(grid, submittedFrame, view, x, y);
+  const outWGuess = Math.max(1, Math.round(grid.params.outputSize[0]));
+  const outHGuess = Math.max(1, Math.round(grid.params.outputSize[1]));
+  const cxGuess = Math.min(outWGuess - 1, Math.max(0, Math.trunc(x)));
+  const cyGuess = Math.min(outHGuess - 1, Math.max(0, Math.trunc(y)));
+  const measuredBlend = lookupMeasuredBlend(frameEntry, cxGuess, cyGuess);
+  const hdr = computePixelSharedHeader(grid, submittedFrame, view, x, y, measuredBlend);
   const histTex = hdr.resurrected ? grid.resurrectedColor : grid.previousColor;
   const histMetaTex = hdr.resurrected ? grid.resurrectedMetadata : grid.previousMetadata;
   const historySlotMissing = grid.params.historyValid && (histTex === null || histMetaTex === null);
@@ -2002,8 +3198,26 @@ export function traceSinglePixelOnGrid(
     replayedOutTuple[2],
   ];
   const ch = frameEntry?.channels ?? 4;
-  const liveOutRgb = extractFramePixelRgb(frameEntry?.outputLinear, ch, hdr.outW, hdr.cx, hdr.cy);
-  const refRgb = extractFramePixelRgb(frameEntry?.referenceLinear, ch, hdr.outW, hdr.cx, hdr.cy);
+  const liveOutSample = extractFramePixelRgb(
+    frameEntry?.outputLinear,
+    ch,
+    hdr.outW,
+    hdr.outH,
+    hdr.cx,
+    hdr.cy,
+    'outputLinear',
+  );
+  const refSample = extractFramePixelRgb(
+    frameEntry?.referenceLinear,
+    ch,
+    hdr.outW,
+    hdr.outH,
+    hdr.cx,
+    hdr.cy,
+    'referenceLinear',
+  );
+  const liveOutRgb = liveOutSample.rgb;
+  const refRgb = refSample.rgb;
   const effOut = historyUnseeded && liveOutRgb !== null ? liveOutRgb : replayedOutRgb;
   const outputErrorL1 =
     refRgb !== null
@@ -2023,9 +3237,9 @@ export function traceSinglePixelOnGrid(
       liveOutRgb,
       refRgb,
       outputErrorL1,
+      refSample.unavailableReason,
     );
   }
-  const measuredBlend = lookupMeasuredBlend(frameEntry, hdr.cx, hdr.cy);
   return buildSeededHistoryPixelTrace(
     grid,
     hdr,
@@ -2038,6 +3252,7 @@ export function traceSinglePixelOnGrid(
     liveOutRgb,
     refRgb,
     outputErrorL1,
+    refSample.unavailableReason,
   );
 }
 
@@ -2051,6 +3266,31 @@ export interface TraceTsrPixelOptions {
     frame: number,
     entry: TsrCapturedFrameEntry | undefined,
   ) => Promise<TsrFrameDiagnosticGrid | null>;
+}
+
+function collectPatchPixelTraces(
+  grid: TsrFrameDiagnosticGrid,
+  targetEntry: TsrCapturedFrameEntry | undefined,
+  submittedFrame: number,
+  view: string,
+  x: number,
+  y: number,
+  patchRadius: number | undefined,
+  outW: number,
+  outH: number,
+): TsrPixelTraceRecord[] {
+  const patch: TsrPixelTraceRecord[] = [];
+  const r = Math.min(4, Math.max(0, Math.trunc(patchRadius ?? 0)));
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const px = x + dx;
+      const py = y + dy;
+      if (px >= 0 && px < outW && py >= 0 && py < outH) {
+        patch.push(traceSinglePixelOnGrid(grid, targetEntry, submittedFrame, view, px, py));
+      }
+    }
+  }
+  return patch;
 }
 
 export async function traceTsrPixel(
@@ -2071,18 +3311,17 @@ export async function traceTsrPixel(
   const [x, y] = options.outputXY;
   const center = traceSinglePixelOnGrid(grid, targetEntry, options.submittedFrame, view, x, y);
 
-  const patch: TsrPixelTraceRecord[] = [];
-  const r = Math.min(4, Math.max(0, Math.trunc(options.patchRadius ?? 0)));
-  const outW = center.dimensions.outputWidth;
-  const outH = center.dimensions.outputHeight;
-  for (let dy = -r; dy <= r; dy++) {
-    for (let dx = -r; dx <= r; dx++) {
-      const px = x + dx;
-      const py = y + dy;
-      if (px < 0 || px >= outW || py < 0 || py >= outH) continue;
-      patch.push(traceSinglePixelOnGrid(grid, targetEntry, options.submittedFrame, view, px, py));
-    }
-  }
+  const patch = collectPatchPixelTraces(
+    grid,
+    targetEntry,
+    options.submittedFrame,
+    view,
+    x,
+    y,
+    options.patchRadius,
+    center.dimensions.outputWidth,
+    center.dimensions.outputHeight,
+  );
 
   // Backward cross-frame surface tracking: updates (curX, curY) via reprojected landing previousUv!
   const maxBack = Math.min(16, Math.max(0, Math.trunc(options.trackFrames ?? 3)));
@@ -2112,6 +3351,18 @@ export async function traceTsrPixel(
         submittedFrame: prevFrameNum,
         trackedOutputXY: currTrace.landing.previousOutputXY,
         stopReason: 'offscreen',
+        trace: null,
+      });
+      break;
+    }
+    if (
+      currTrace.attributionLimited &&
+      currTrace.attributionLimitedStep === 'reconstruct-parallax-evidence-missing'
+    ) {
+      surfaceTrack.push({
+        submittedFrame: prevFrameNum,
+        trackedOutputXY: currTrace.landing.previousOutputXY,
+        stopReason: 'missing-frame',
         trace: null,
       });
       break;

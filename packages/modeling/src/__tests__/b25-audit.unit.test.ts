@@ -155,7 +155,7 @@ describe('B25 audit A2: half-sharp edges keep smooth export normals', () => {
       const m = model();
       m.box({ size: [1, 1, 1] });
       m.uv.project({ mode: 'planar', axis: 'y', scale: 1 });
-      m.markCrease(sel.edges.all(), s);
+      m.attributes(sel.edges.all(), { crease: s });
       const out = m.toMesh({ normals: { mode: 'smooth' } });
       if (!out.ok) throw out.error;
       return out.value.report.gpuVertices;
@@ -166,11 +166,13 @@ describe('B25 audit A2: half-sharp edges keep smooth export normals', () => {
   it('smoothAcross is false only on an infinite crease', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     const e = mesh.edges()[0] as number;
     mesh.eFlags[e] = withCrease(0, 0.5);
     expect(smoothAcross(mesh, e, { mode: 'smooth' })).toBe(true);
     mesh.eFlags[e] = withCrease(0, Infinity);
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     expect(smoothAcross(mesh, e, { mode: 'smooth' })).toBe(false);
   });
 });
@@ -199,16 +201,19 @@ describe('B25 audit A3: every flag merge keeps the larger sharpness', () => {
   it('markSharp off then on yields an infinite crease, not the old level', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.markCrease(sel.edges.all(), 0.5);
-    m.markSharp(sel.edges.all(), false);
-    const mesh = m.editMesh;
+    m.attributes(sel.edges.all(), { crease: 0.5 });
+    m.attributes(sel.edges.all(), { sharp: false });
+    let mesh = m.readSnapshot();
     expect(mesh.edges().every((e) => mesh.eFlags[e] === 0)).toBe(true);
-    m.markSharp(sel.edges.all(), true);
+    m.attributes(sel.edges.all(), { sharp: true });
+    mesh = m.readSnapshot();
     expect(mesh.edges().every((e) => flagSharpness(mesh.eFlags[e] as number) === Infinity)).toBe(
       true,
     );
-    m.markCrease(sel.edges.all(), 0.5);
-    m.markSharp(sel.edges.all(), true);
+    m.attributes(sel.edges.all(), { crease: 0.5 });
+    mesh = m.readSnapshot();
+    m.attributes(sel.edges.all(), { sharp: true });
+    mesh = m.readSnapshot();
     expect(mesh.edges().every((e) => flagSharpness(mesh.eFlags[e] as number) === Infinity)).toBe(
       true,
     );
@@ -217,7 +222,7 @@ describe('B25 audit A3: every flag merge keeps the larger sharpness', () => {
   it('remesh carries a half-sharp crease through unchanged', { timeout: 120000 }, () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.markCrease(sel.edges.dihedral('>', 40), 0.5);
+    m.attributes(sel.edges.dihedral('>', 40), { crease: 0.5 });
     const r = m.remesh(undefined, { targetEdgeLength: 0.2, iterations: 3 });
     expect(r.status).toBe('ok');
     const mesh = m.editMesh;
@@ -231,17 +236,17 @@ describe('B25 audit A4: the journal serializes an infinite sharpness', () => {
   it('survives a JSON round trip and replays to the same crease', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.markCrease(sel.edges.all(), Infinity);
-    m.markCrease(sel.edges.all(), 1.5);
+    m.attributes(sel.edges.all(), { crease: Infinity });
+    m.attributes(sel.edges.all(), { crease: 1.5 });
     const journal = JSON.parse(JSON.stringify(m.journal.slice(-2))) as {
       op: string;
-      args: { sharpness: number | string };
+      args: { changes: { crease: number | string } };
     }[];
-    expect(journal.map((entry) => entry.args.sharpness)).toEqual(['Infinity', 1.5]);
+    expect(journal.map((entry) => entry.args.changes.crease)).toEqual(['Infinity', 1.5]);
     const replay = model();
     replay.box({ size: [1, 1, 1] });
     const first = journal[0] as (typeof journal)[number];
-    replay.markCrease(sel.edges.all(), Number(first.args.sharpness));
+    replay.attributes(sel.edges.all(), { crease: Number(first.args.changes.crease) });
     const mesh = replay.editMesh;
     expect(mesh.edges().every((e) => flagSharpness(mesh.eFlags[e] as number) === Infinity)).toBe(
       true,
@@ -253,10 +258,12 @@ describe('B25 audit A5: finite sharpness on an open boundary is reported', () =>
   it('warns once with the edge count and still stores the flag', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     mesh.removeFace(mesh.faces()[0] as number);
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     const open = mesh.edges().filter((e) => mesh.isBoundaryEdge(e));
-    const r = m.markCrease(sel.edges.all(), 0.5);
+    const r = m.attributes(sel.edges.all(), { crease: 0.5 });
     expect(r.status).toBe('ok');
     const warn = r.diagnostics?.filter((d) => d.message.includes('open-boundary')) ?? [];
     expect(warn.length).toBe(1);
@@ -264,8 +271,10 @@ describe('B25 audit A5: finite sharpness on an open boundary is reported', () =>
       sharpness: 0.5,
       boundaryEdges: open.length,
     });
-    expect(m.markCrease(sel.edges.all(), Infinity).diagnostics ?? []).toEqual([]);
-    expect(m.markCrease(sel.edges.all(), CREASE_INFINITE).diagnostics ?? []).toEqual([]);
+    expect(m.attributes(sel.edges.all(), { crease: Infinity }).diagnostics ?? []).toEqual([]);
+    expect(m.attributes(sel.edges.all(), { crease: CREASE_INFINITE }).diagnostics ?? []).toEqual(
+      [],
+    );
   });
 });
 

@@ -46,6 +46,11 @@ import {
   createMaterialError,
   projectMaterialParameterSchema,
 } from '@forgeax/engine-types';
+import {
+  type BuiltinStandardSurfaceCandidate,
+  isBuiltinStandardRuntimeSurface,
+  isStandardStaticSwitchName,
+} from '@forgeax/engine-types/internal/material-static-switches';
 import type { MaterialLoadError, MaterialReady, SourceMaterialPayload } from './loader';
 
 export type PrepareMaterialSourceProgram = (
@@ -175,76 +180,11 @@ export function adoptReceivedMaterialTemplatePrograms(
   }
 }
 
-const WAVE_E_RUNTIME_SURFACE_SWITCHES: ReadonlySet<string> = new Set([
-  'normalMapping',
-  'displacement',
-  'clearcoat',
-  'sheen',
-  'anisotropy',
-  'iridescence',
-  'diffuseTransmission',
-  'twoSidedFoliage',
-  'cloth',
-  'hair',
-  'eye',
-  'subsurface',
-  'preintegratedSkin',
-  'transmission',
-  'subsurfaceDiffusion',
-  'alphaClipping',
-  'alphaHash',
-  'triplanarProjection',
-  'objectSpaceNormal',
-  'directMultiscattering',
-  'environmentBrdfApprox',
-]);
-
-const DEFAULT_RUNTIME_SURFACE_MODULES: ReadonlySet<string> = new Set([
-  '',
-  'forgeax::standard_surface',
-  'forgeax_material::standard_surface',
-  'forgeax::default_standard_surface',
-  'forgeax_material::default_standard_surface',
-  'forgeax::default-standard-pbr',
-]);
-
-type StaticSelectionMaterialLike = {
-  readonly domain?: string;
-  readonly surface?: { readonly module?: string };
-  readonly passes?: readonly {
-    readonly program: {
-      readonly module: string;
-      readonly moduleSlots?: Readonly<Record<string, string>>;
-    };
-  }[];
-};
-
-function hasCustomProjectSurfaceModule(asset: StaticSelectionMaterialLike): boolean {
-  const direct = asset.surface?.module;
-  if (typeof direct === 'string' && !DEFAULT_RUNTIME_SURFACE_MODULES.has(direct)) return true;
-  return (asset.passes ?? []).some((p) => {
-    const slot = p.program?.moduleSlots?.surface;
-    return typeof slot === 'string' && !DEFAULT_RUNTIME_SURFACE_MODULES.has(slot);
-  });
-}
-
-function isWaveERuntimeSynthesizedSurface(
-  asset: StaticSelectionMaterialLike | undefined,
+function isBuiltinStandardRuntimeStaticSelection(
+  asset: BuiltinStandardSurfaceCandidate | undefined,
   names: readonly string[],
 ): boolean {
-  if (
-    asset?.domain !== 'surface' ||
-    !Array.isArray(asset.passes) ||
-    asset.passes.length === 0 ||
-    hasCustomProjectSurfaceModule(asset)
-  ) {
-    return false;
-  }
-  const usesStandardRuntimeRoot = asset.passes.some(
-    (p) =>
-      p.program.module === 'forgeax_material::standard' || p.program.module === 'forgeax::pbr-skin',
-  );
-  return usesStandardRuntimeRoot && names.every((n) => WAVE_E_RUNTIME_SURFACE_SWITCHES.has(n));
+  return isBuiltinStandardRuntimeSurface(asset) && names.every(isStandardStaticSwitchName);
 }
 
 /** Static author choices require their exact admitted publication, including children. */
@@ -252,13 +192,13 @@ export function assertMaterialStaticSelection(
   switches: MaterialStaticSwitches | undefined,
   projection: MaterialRenderProjection | undefined,
   material = '<unpublished-static-material>',
-  asset?: StaticSelectionMaterialLike,
+  asset?: BuiltinStandardSurfaceCandidate,
 ): void {
   if (switches === undefined) return;
   const names = Object.keys(switches) as (keyof MaterialStaticSwitches)[];
   if (
     names.length === 0 ||
-    (projection === undefined && isWaveERuntimeSynthesizedSurface(asset, names)) ||
+    (projection === undefined && isBuiltinStandardRuntimeStaticSelection(asset, names)) ||
     (projection !== undefined &&
       names.every((name) =>
         projection.staticSelection.includes(`static-switch:${name}=${switches[name]}`),
@@ -273,16 +213,17 @@ export function assertMaterialStaticSelection(
   throw Object.assign(new Error(error.message), error);
 }
 
-/** Standard parameters whose resources and shading exist only in a cooked program. */
+/** Standard parameters whose custom-surface resources and shading exist only in a cooked program. */
 const COOKED_ONLY_PARAMETERS: ReadonlySet<string> = new Set(['planarReflection']);
 
-/** A code-created material cannot select a cooked-only capability: the default program lacks it. */
+/** Built-in kernel Standard PBR binds planar reflections inline; custom surface modules still require a cooked program. */
 export function assertMaterialCookedParameters(
   parameters: readonly { readonly name: string }[] | undefined,
   projection: MaterialRenderProjection | undefined,
   material = '<runtime-material>',
+  asset?: BuiltinStandardSurfaceCandidate,
 ): void {
-  if (projection !== undefined) return;
+  if (projection !== undefined || isBuiltinStandardRuntimeSurface(asset)) return;
   const selection = (parameters ?? [])
     .filter((parameter) => COOKED_ONLY_PARAMETERS.has(parameter.name))
     .map((parameter) => `parameter:${parameter.name}`);

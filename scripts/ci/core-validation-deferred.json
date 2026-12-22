@@ -81,38 +81,6 @@
     "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
   },
   {
-    "file": "packages/shader/src/__tests__/sdf-scene-texture.dawn.test.ts",
-    "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
-    "file": "packages/shader/src/__tests__/sdf-surface-accept.dawn.test.ts",
-    "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
-    "file": "packages/shader/src/__tests__/sdf-surface-closed-boundary.dawn.test.ts",
-    "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
-    "file": "packages/shader/src/__tests__/sdf-surface-correlated-triangle.dawn.test.ts",
-    "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
-    "file": "packages/shader/src/__tests__/sdf-surface-exact-bits.dawn.test.ts",
-    "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
-    "file": "packages/shader/src/__tests__/sdf-surface-exact-endpoints.dawn.test.ts",
-    "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
-    "file": "packages/shader/src/__tests__/sdf-surface-local-ray.dawn.test.ts",
-    "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
-    "file": "packages/shader/src/__tests__/sdf-surface-pool.dawn.test.ts",
-    "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
     "file": "packages/three/src/__tests__/anisotropy.browser.test.ts",
     "reason": "Daily Dawn retains the exact real-GPU rendering twin; full Nightly validation adds Chromium WebGPU.",
     "retained": "packages/three/src/__tests__/anisotropy.dawn.test.ts"

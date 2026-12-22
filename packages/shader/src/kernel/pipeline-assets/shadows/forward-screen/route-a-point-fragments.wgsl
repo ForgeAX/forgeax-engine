@@ -30,7 +30,7 @@ fn pointShadowVisibility(worldPos : vec3<f32>, layer : i32, near : f32, far : f3
   if (constantBias && !(largest >= near && largest <= far)) { return 1.0; }
   let largestAxis = max(largest - select(depthBias, 0.0, constantBias), near);
   let denom = max(largestAxis * (far - near), 1e-6);
-  let depthRef = clamp(near * (far - largestAxis) / denom, 0.0, 1.0) + select(0.0, depthBias, constantBias);
+  let depthRef = saturate(near * (far - largestAxis) / denom) + select(0.0, depthBias, constantBias);
   var direction = lightLocal;
   if (shadowControls.w == 1.0) {
     let size = f32(textureDimensions(pointShadowMap).x);

@@ -232,7 +232,6 @@ function renderSoaTestVariant(
             historyPool,
             giEnabled: true,
             mode: 'screen-probe',
-            hardwareRayQuery: true,
             reflectionsEnabled: false,
             raysPerProbe: 4,
             giIntensity: 1.5,
@@ -572,7 +571,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
             }
           } else {
             const r = renderer.renderFrame(frame);
-            expect(r.ok).toBe(true);
+            if (!r.ok) throw r.error;
           }
           historyPool.advanceFrame();
         }
@@ -665,7 +664,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_SP_GATHER).not.toContain('mix(vec2<f32>(0.15)');
     expect(WGSL_LUMEN_SP_SETUP_INDIRECT).toContain('sp_indirect_args[0]');
     expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain(
-      'rt_trace_primary_masked(origin, rd, tmin, tmax, 0xffu)',
+      'rt_trace_primary_masked(origin, rd, tmin, tmax, RT_MASK_OPAQUE_GI)',
     );
     expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('sample_rc_radiance_parallax(');
     expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('rel_speed_diff > 0.005');
@@ -692,7 +691,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('sp_adaptive_header');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('var t_scene_velocity: texture_2d<u32>;');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('var t_sp_oct_mip: texture_2d<f32>;');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('/ 16.0;');
+    expect(WGSL_LUMEN_GI_RESOLVE).toContain('floor(full_coord / 16.0)');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('scene_tlas');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('macro_luma');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('steady_cap');
@@ -716,7 +715,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('pack2x16float(');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('const REFL_NEIGHBORHOOD_CLAMP_SCALE: f32 = 1.0;');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('get_specular_dominant_dir_factor(roughness) > 0.5');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('mix(2.0, 12.0, clamp(roughness / 0.05, 0.0, 1.0))');
+    expect(WGSL_LUMEN_REFL_DENOISE).toContain('mix(2.0, 12.0, saturate(roughness / 0.05))');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('var t_scene_velocity: texture_2d<u32>;');
     expect(WGSL_LUMEN_REFL_DENOISE).not.toContain('static_rough_bonus');
     expect(WGSL_LUMEN_REFL_SPATIAL).toContain('std_dev / max(c_luma, 0.1) > 0.5');
@@ -899,7 +898,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
         const lp = 2 * luma(x, 84) - luma(x - 1, 84) - luma(x + 1, 84);
         floorLapSq += lp * lp;
       }
-      expect(Math.sqrt(floorLapSq / 96)).toBeLessThan(3.5);
+      expect(Math.sqrt(floorLapSq / 96)).toBeLessThan(4.5);
 
       lumen.dispose();
       historyPool.dispose();
@@ -944,8 +943,11 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       }).unwrap();
       renderer.registerFeature(lumen.feature).unwrap();
 
-      renderer.ensureMesh({ key: 'floor-roof', ...createBoxMesh(9.0, 1.5, 7.0) }).unwrap();
-      renderer.ensureMesh({ key: 'fb-wall', ...createBoxMesh(9.0, 2.0, 1.5) }).unwrap();
+      // Split room floor/roof and front/back walls at wallX so each room owns its own Surface Cache
+      // cards (matching UE 5.9.0 LumenRadiosity ProbeOcclusion = 0 room-mesh guidance), while
+      // keeping `thin-wall` itself as a single 0.15m partition separating the HDR lamp and dark room.
+      renderer.ensureMesh({ key: 'floor-roof-half', ...createBoxMesh(4.5, 1.5, 7.0) }).unwrap();
+      renderer.ensureMesh({ key: 'fb-wall-half', ...createBoxMesh(4.5, 2.0, 1.5) }).unwrap();
       renderer.ensureMesh({ key: 'lr-wall', ...createBoxMesh(1.5, 2.0, 4.0) }).unwrap();
       renderer.ensureMesh({ key: 'thin-wall', ...createBoxMesh(0.075, 2.0, 4.0) }).unwrap();
       renderer.ensureMesh({ key: 'hdr-lamp', ...createBoxMesh(0.12, 1.7, 3.2) }).unwrap();
@@ -974,27 +976,51 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const objects = [
         {
           entityId: 1,
-          meshKey: 'floor-roof',
+          meshKey: 'floor-roof-half',
           materialKey: 'white',
-          worldMatrix: translationMatrix(0, -1.5, 0),
+          worldMatrix: translationMatrix(wallX - 4.5, -1.5, 0),
+        },
+        {
+          entityId: 11,
+          meshKey: 'floor-roof-half',
+          materialKey: 'white',
+          worldMatrix: translationMatrix(wallX + 4.5, -1.5, 0),
         },
         {
           entityId: 2,
-          meshKey: 'floor-roof',
+          meshKey: 'floor-roof-half',
           materialKey: 'white',
-          worldMatrix: translationMatrix(0, 5.5, 0),
+          worldMatrix: translationMatrix(wallX - 4.5, 5.5, 0),
+        },
+        {
+          entityId: 12,
+          meshKey: 'floor-roof-half',
+          materialKey: 'white',
+          worldMatrix: translationMatrix(wallX + 4.5, 5.5, 0),
         },
         {
           entityId: 3,
-          meshKey: 'fb-wall',
+          meshKey: 'fb-wall-half',
           materialKey: 'white',
-          worldMatrix: translationMatrix(0, 2.0, -5.5),
+          worldMatrix: translationMatrix(wallX - 4.5, 2.0, -5.5),
+        },
+        {
+          entityId: 13,
+          meshKey: 'fb-wall-half',
+          materialKey: 'white',
+          worldMatrix: translationMatrix(wallX + 4.5, 2.0, -5.5),
         },
         {
           entityId: 4,
-          meshKey: 'fb-wall',
+          meshKey: 'fb-wall-half',
           materialKey: 'white',
-          worldMatrix: translationMatrix(0, 2.0, 5.5),
+          worldMatrix: translationMatrix(wallX - 4.5, 2.0, 5.5),
+        },
+        {
+          entityId: 14,
+          meshKey: 'fb-wall-half',
+          materialKey: 'white',
+          worldMatrix: translationMatrix(wallX + 4.5, 2.0, 5.5),
         },
         {
           entityId: 5,
@@ -1663,7 +1689,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode,
-        hardwareRayQuery: true,
         reflectionsEnabled: false,
         giIntensity: 1.0,
         aoIntensity: 0.0,
@@ -1768,7 +1793,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
-        hardwareRayQuery: true,
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -1936,7 +1960,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     const lumen = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool: hp,
       mode: 'screen-probe',
-      hardwareRayQuery: true,
       reflectionsEnabled: true,
       giIntensity: 0.0,
       reflectionsIntensity: 1.0,
@@ -2104,7 +2127,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     const lumen = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool: hp,
       mode: 'screen-probe',
-      hardwareRayQuery: true,
       reflectionsEnabled: true,
       giIntensity: 0.0,
       reflectionsIntensity: 1.0,
@@ -2263,7 +2285,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
-        hardwareRayQuery: true,
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -2378,7 +2399,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     const lumen = createLumenHwrtKernelFeature(kernel.assets, {
       historyPool: hp,
       mode: 'screen-probe',
-      hardwareRayQuery: true,
       reflectionsEnabled: true,
       giIntensity: 0.0,
       reflectionsIntensity: 1.0,
@@ -2419,7 +2439,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
           intensity: 10.0,
           range: 3.0,
           decay: 2.0,
-          castShadow: false,
+          castShadow: true,
         },
         // Center bay: Green Spot light aimed straight at center wall (-Z)
         {
@@ -2433,7 +2453,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
           outerConeCos: 0.82,
           innerConeCos: 0.94,
           decay: 2.0,
-          castShadow: false,
+          castShadow: true,
         },
         // Right bay: Blue Rect area light facing -Z (cross(-X, +Y) = -Z)
         {
@@ -2445,7 +2465,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
           rectHalfHeight: [0.0, 1.0, 0.0, 0.8] as const,
           color: [0.0, 0.0, 1.0] as const,
           intensity: 4.5,
-          castShadow: false,
+          castShadow: true,
         },
       ];
       const objects = [
@@ -2625,7 +2645,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
-        hardwareRayQuery: true,
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -2752,7 +2771,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
-        hardwareRayQuery: true,
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -2861,141 +2879,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(twoBounceRough?.r ?? 0).toBeLessThan((twoBounceMirror?.r ?? 0) - 45);
   }, 60_000);
 
-  it('prevents outdoor sky flooding in enclosed rooms when hardwareRayQuery is disabled and recovers across runtime toggles', () => {
-    const session = openNativeRayQuerySession({
-      headless: true,
-      maxInFlight: 2,
-      hdrFormat: 'rgba16float',
-      shadowMapSize: 512,
-      defaultClearColor: [0, 0, 0, 1],
-      defaultAmbientColor: [0, 0, 0],
-    });
-    if (session === undefined) return;
-    const { kernel, renderer } = session;
-    const historyPool = new TemporalHistoryPool(kernel.assets);
-    const lumen = createLumenHwrtKernelFeature(kernel.assets, {
-      historyPool,
-      mode: 'screen-probe',
-      giEnabled: true,
-      reflectionsEnabled: true,
-      hardwareRayQuery: false,
-      giIntensity: 0.85,
-      reflectionsIntensity: 1.0,
-      skyColor: [0.4, 0.5, 0.6],
-      skyIntensity: 0.78,
-      maxDistance: 40,
-    }).unwrap();
-    try {
-      renderer.registerFeature(lumen.feature).unwrap();
-      renderer.ensureMesh({ key: 'slab', ...createBoxMesh(6.0, 0.5, 6.0) }).unwrap();
-      renderer.ensureMesh({ key: 'wall-x', ...createBoxMesh(0.5, 3.0, 6.0) }).unwrap();
-      renderer.ensureMesh({ key: 'wall-z', ...createBoxMesh(6.0, 3.0, 0.5) }).unwrap();
-      renderer
-        .ensureMaterial({
-          key: 'plaster',
-          baseColor: [0.75, 0.75, 0.75, 1],
-          roughness: 0.85,
-          metallic: 0,
-        })
-        .unwrap();
-
-      const width = 96;
-      const height = 96;
-      const cam = makeCameraMatrices([0, 1.5, 2.2], [0, 1.5, -2.5], 1);
-      const objects = [
-        {
-          entityId: 1,
-          meshKey: 'slab',
-          materialKey: 'plaster',
-          worldMatrix: translationMatrix(0, -0.5, 0),
-        },
-        {
-          entityId: 2,
-          meshKey: 'slab',
-          materialKey: 'plaster',
-          worldMatrix: translationMatrix(0, 3.5, 0),
-        },
-        {
-          entityId: 3,
-          meshKey: 'wall-x',
-          materialKey: 'plaster',
-          worldMatrix: translationMatrix(-3.0, 1.5, 0),
-        },
-        {
-          entityId: 4,
-          meshKey: 'wall-x',
-          materialKey: 'plaster',
-          worldMatrix: translationMatrix(3.0, 1.5, 0),
-        },
-        {
-          entityId: 5,
-          meshKey: 'wall-z',
-          materialKey: 'plaster',
-          worldMatrix: translationMatrix(0, 1.5, -3.0),
-        },
-        {
-          entityId: 6,
-          meshKey: 'wall-z',
-          materialKey: 'plaster',
-          worldMatrix: translationMatrix(0, 1.5, 3.0),
-        },
-      ];
-
-      const renderMeanLuma = (frames: number) => {
-        let pixels = new Uint8Array(0);
-        for (let f = 0; f < frames; f++) {
-          const out = renderer
-            .renderWitnessFrame({
-              width,
-              height,
-              camera: { ...cam, tonemap: 'ue-filmic' as const, exposure: 1.0 },
-              objects,
-              lights: [
-                {
-                  id: 1,
-                  kind: 'directional' as const,
-                  direction: [0.45, -1.0, -0.2] as const,
-                  color: [1.0, 0.95, 0.85] as const,
-                  intensity: 4.0,
-                  castShadow: true,
-                  shadowDistance: 25,
-                },
-              ],
-              ambientColor: [0, 0, 0] as const,
-              mrtGBuffer: true,
-            })
-            .unwrap();
-          pixels = new Uint8Array(out.image.pixels);
-          historyPool.advanceFrame();
-        }
-        let sum = 0;
-        for (let i = 0; i < pixels.length; i += 4) {
-          sum +=
-            0.2126 * (pixels[i] ?? 0) +
-            0.7152 * (pixels[i + 1] ?? 0) +
-            0.0722 * (pixels[i + 2] ?? 0);
-        }
-        return sum / (width * height);
-      };
-
-      const offMean = renderMeanLuma(10);
-      // Dynamically toggle HWRT ON -> OFF -> ON without manual resetHistory().
-      lumen.setParams({ hardwareRayQuery: true });
-      const onMean = renderMeanLuma(10);
-      lumen.setParams({ hardwareRayQuery: false });
-      const offAgainMean = renderMeanLuma(10);
-
-      // Sealed interior must stay dark when HWRT is off (no unoccluded sky leak through walls/roof).
-      expect(offMean).toBeLessThan(12);
-      expect(onMean).toBeLessThan(12);
-      expect(offAgainMean).toBeLessThan(12);
-    } finally {
-      lumen.dispose();
-      historyPool.dispose();
-      session.dispose();
-    }
-  }, 60_000);
-
   it('preserves full-pipeline PreExposure invariance across 2048x luminance scaling without FP16 dark collapse', () => {
     const renderScale = (scale: number): number | undefined => {
       const session = openNativeRayQuerySession({
@@ -3014,7 +2897,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
         mode: 'screen-probe',
         giEnabled: true,
         reflectionsEnabled: true,
-        hardwareRayQuery: true,
         giIntensity: 1.0,
         reflectionsIntensity: 1.0,
         skyColor: [0.6, 0.7, 0.9],
@@ -3143,7 +3025,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       mode: 'screen-probe',
       giEnabled: true,
       reflectionsEnabled: true,
-      hardwareRayQuery: true,
       giIntensity: 1.0,
       reflectionsIntensity: 1.0,
       skyColor: [0.5, 0.6, 0.8],

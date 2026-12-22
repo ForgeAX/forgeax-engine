@@ -60,7 +60,7 @@ fn _px_march_offset(
   let low = min(bias, scale + bias);
   let high = max(bias, scale + bias);
   let relief_px = length(screen_per_h) * (high - low);
-  let fade = clamp(relief_px - 1.0, 0.0, 1.0);
+  let fade = saturate(relief_px - 1.0);
   if (!(fade > 0.0) || !(abs(sc.x * sc.y) > 1e-20)) {
     return vec2<f32>(0.0);
   }

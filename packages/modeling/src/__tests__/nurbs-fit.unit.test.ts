@@ -62,7 +62,7 @@ describe('nurbs.fitSurface', () => {
     const report = unwrap(
       checkSurfaceQuality(
         { surfaces: [{ name: 'fit', surface: fit.surface }] },
-        { maxNet: [8, 6] },
+        { maxNet: [8, 6], fairness: { maxInflections: 0, spike: 0.5, maxRateRatio: 15 } },
       ),
     );
     expect(report.issues.map((i) => i.code)).toContain('surface-density');

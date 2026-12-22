@@ -690,7 +690,9 @@ pub fn guard_patches(
             let faces: Vec<i32> = all_faces
                 .iter()
                 .copied()
-                .filter(|&f| detail.has_tag(f, tag) && !others.iter().any(|&t| detail.has_tag(f, t)))
+                .filter(|&f| {
+                    detail.has_tag(f, tag) && !others.iter().any(|&t| detail.has_tag(f, t))
+                })
                 .collect();
             let stride = 1usize.max(faces.len().div_ceil(GUARD_FACES));
             let mut checked = 0usize;
@@ -708,8 +710,13 @@ pub fn guard_patches(
                         normals.push(None);
                         continue;
                     };
-                    let cs = clamp01(st[0] as f64);
-                    let ct = clamp01(st[1] as f64);
+                    let (raw_s, raw_t) = if st.len() >= 3 {
+                        (st[1] as f64, st[2] as f64)
+                    } else {
+                        (st[0] as f64, st[1] as f64)
+                    };
+                    let cs = clamp01(raw_s);
+                    let ct = clamp01(raw_t);
                     normals.push(normal_at(patch, cs, ct));
                     let at = surface_point(&patch.surface, u0 + du * cs, v0 + dv * ct);
                     let d = length(sub(at, detail.position(vertices[k])));
@@ -833,25 +840,65 @@ pub fn plan_analytic(input: PlanInput<'_>) -> AnalyticPlan {
         }
         let mut corners = [0.0f64; 6];
         let mut all_set = true;
+        let mut explicit_patch: Option<usize> = None;
+        let mut same_explicit = true;
         for k in 0..3 {
             let h = input.vertex_corner[input.indices[t * 3 + k] as usize];
             if let Some(st) = base.corner(input.domain, h) {
-                corners[k * 2] = st[0] as f64;
-                corners[k * 2 + 1] = st[1] as f64;
+                if st.len() >= 3 {
+                    let pid = st[0].round() as isize;
+                    if pid < 0 {
+                        all_set = false;
+                        break;
+                    }
+                    let pu = pid as usize;
+                    if let Some(prev) = explicit_patch {
+                        if prev != pu {
+                            same_explicit = false;
+                        }
+                    } else {
+                        explicit_patch = Some(pu);
+                    }
+                    corners[k * 2] = st[1] as f64;
+                    corners[k * 2 + 1] = st[2] as f64;
+                } else {
+                    corners[k * 2] = st[0] as f64;
+                    corners[k * 2 + 1] = st[1] as f64;
+                }
             } else {
                 all_set = false;
                 break;
             }
         }
-        if !all_set {
+        if !all_set || !same_explicit {
             continue;
         }
         let f = input.triangle_face[t];
         let mut added = false;
-        for &k in &used[g] {
-            if base_tags[k].iter().any(|&tag| tag >= 0 && base.has_tag(f, tag)) {
-                candidate.push(k as i32);
+        if let Some(pid) = explicit_patch {
+            if used[g].contains(&pid) {
+                candidate.push(pid as i32);
                 added = true;
+            } else {
+                for &k in &used[g] {
+                    if base_tags[k]
+                        .iter()
+                        .any(|&tag| tag >= 0 && base.has_tag(f, tag))
+                    {
+                        candidate.push(k as i32);
+                        added = true;
+                    }
+                }
+            }
+        } else {
+            for &k in &used[g] {
+                if base_tags[k]
+                    .iter()
+                    .any(|&tag| tag >= 0 && base.has_tag(f, tag))
+                {
+                    candidate.push(k as i32);
+                    added = true;
+                }
             }
         }
         if !added {
@@ -954,7 +1001,8 @@ pub fn plan_analytic_for_session(
         session.params.group_prefix.as_deref(),
     );
     let floater = floater_faces(detail_mesh, session.params.floater_tag.as_deref());
-    let tiled = session.params.wrap_u.period().is_some() || session.params.wrap_v.period().is_some();
+    let tiled =
+        session.params.wrap_u.period().is_some() || session.params.wrap_v.period().is_some();
     Ok(plan_analytic(PlanInput {
         base: &session.base_mesh,
         detail: detail_mesh,
@@ -997,16 +1045,9 @@ pub fn solve_sample(
     let mut best: Option<AnalyticHit> = None;
     for i in lo..hi {
         let k = plan.candidate[i] as usize;
-        if let Some(solved) = solve_ray(
-            &plan.patches[k],
-            seed,
-            p,
-            c,
-            shading,
-            side,
-            rules,
-            averaged,
-        ) {
+        if let Some(solved) =
+            solve_ray(&plan.patches[k], seed, p, c, shading, side, rules, averaged)
+        {
             if best.is_none_or(|b| solved.height.abs() < b.height.abs()) {
                 best = Some(AnalyticHit {
                     patch: k,
@@ -1937,8 +1978,7 @@ mod tests {
     #[test]
     fn guard_patches_passes_matching_detail_and_flags_moved_descriptor() {
         let patch = planar_patch("panel", 0.1, 1e-3, 12.0);
-        let matching_detail =
-            make_tagged_quad_mesh(0.1, Some("panel"), [0.1, 0.1, 0.9, 0.9], true);
+        let matching_detail = make_tagged_quad_mesh(0.1, Some("panel"), [0.1, 0.1, 0.9, 0.9], true);
         let guards_ok = guard_patches(
             &matching_detail,
             std::slice::from_ref(&patch),
@@ -2265,9 +2305,7 @@ mod tests {
         // Standalone row/sample solving matches.
         let row_ov = session.solve_attached_analytic_rows(&[0]).unwrap();
         assert_eq!(row_ov.len(), 144);
-        let subsamples = session
-            .raster_analytic_subsamples(&[0], &[1])
-            .unwrap();
+        let subsamples = session.raster_analytic_subsamples(&[0], &[1]).unwrap();
         let sample_ov = session
             .solve_attached_analytic_samples(&subsamples)
             .unwrap();
@@ -2316,7 +2354,10 @@ mod tests {
             mismatch_report.groups[0].reason,
             Some(AnalyticFallback::DetailMoved)
         );
-        assert!(session.solve_attached_analytic_rows(&[0]).unwrap().is_empty());
+        assert!(session
+            .solve_attached_analytic_rows(&[0])
+            .unwrap()
+            .is_empty());
         assert!(session
             .solve_attached_analytic_samples(&subsamples)
             .unwrap()

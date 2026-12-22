@@ -42,7 +42,7 @@ function bake(options: BakeOptions) {
 function hardBox(size: V3, resolution: number, center: V3 = [0, 0, 0]): Model {
   const m = model();
   m.box({ size, center });
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   expect(m.uv.auto({ resolution, padding: 8 }).status).toBe('ok');
   return m;
 }
@@ -151,12 +151,11 @@ describe('bake cage: a rounded box onto its hard-edged low poly (gate)', () => {
   }, () => {
     const short = run('averaged', { offset: 0.0002, maxRay: 0.001 });
     expect(short.report.metrics.minGroupRayHitRatio).toBeLessThan(0.99);
-    expect(short.pass).toBe(false);
     expect(short.issues.map((i) => i.code)).toContain('ray-miss');
     expect(short.diagnostics.filter((d) => d.severity === 'warn')).toEqual([]);
     const auto = run('averaged');
     expect(auto.issues).toEqual([]);
-    expect(auto.pass).toBe(true);
+    expect('pass' in auto).toBe(false);
     // Against the full rays: the misses took the nearest point and lost the fillet.
     const wrong = (errors: number[]) => errors.filter((e) => e > 5).length / errors.length;
     expect(wrong(accuracy(auto, true))).toBe(0);
@@ -172,7 +171,7 @@ describe('bake cage: a hard-rimmed cylinder (S3 golden finding, gate)', () => {
     const RES = 128;
     const low = model();
     low.cylinder({ radiusTop: 0.4, radiusBottom: 0.4, height: 1, radialSegments: 12 });
-    low.markSharp(sel.edges.dihedral('>', 40));
+    low.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     low.uv.auto({ resolution: RES, padding: 4 });
     const high = model();
     high.cylinder({ radiusTop: 0.4, radiusBottom: 0.4, height: 1, radialSegments: 192 });
@@ -233,7 +232,7 @@ describe('bake cage estimate limits', () => {
     base.uv.auto({ resolution: 16, padding: 1 });
     const detail = model();
     detail.plane({ width: 0.2, height: 0.2 });
-    detail.translate(sel.all(), [0, 0, 0.08]);
+    detail.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.08]);
     expect(bakeMaps({ base, detail, maps: ['height'], resolution: 16 })).toMatchObject({
       ok: false,
       error: { code: 'model-precondition', detail: { group: '' } },
@@ -254,7 +253,7 @@ describe('bake direction: a floating bolt near a rounded plate edge (gate)', () 
   const BOLT = [0.08, 0] as const;
   const RADIUS = 0.006;
   const low = hardBox([0.2, 0.02, 0.2], RES);
-  low.tag(sel.facing('+y', 10), 'top');
+  low.attributes(sel.facing('+y', 10), { tag: 'top' });
   const plate = model();
   plate.box({ size: [0.2, 0.02, 0.2] });
   plate.bevel(sel.edges.all(), { width: 0.008, segments: 8 });
@@ -266,8 +265,8 @@ describe('bake direction: a floating bolt near a rounded plate edge (gate)', () 
     radialSegments: 48,
     center: [BOLT[0], 0.013, BOLT[1]],
   });
-  bolt.assign(sel.all(), 'bolt');
-  bolt.tag(sel.all(), 'floater');
+  bolt.attributes(sel.all(), { material: 'bolt' });
+  bolt.attributes(sel.all(), { tag: 'floater' });
   const high = model();
   high.append(plate);
   high.append(bolt);
@@ -376,7 +375,7 @@ describe('bake groups: two parts 5 mm apart (gate)', () => {
   low.box({ size: [0.0975, 0.02, 0.1], center: [-0.05125, 0, 0], tag: 'bake:a' });
   low.box({ size: [0.0975, 0.04, 0.1], center: [0.05125, 0.01, 0], tag: 'bake:b' });
   low.box({ size: [0.0325, 0.002, 0.06], center: [-0.01375, 0.017, 0], tag: 'bake:b' });
-  low.markSharp(sel.edges.dihedral('>', 40));
+  low.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   low.uv.auto({ resolution: RES, padding: 4 });
   const high = model();
   high.box({ size: [0.0975, 0.02, 0.1], center: [-0.05125, 0, 0], tag: 'bake:a' });
@@ -384,8 +383,8 @@ describe('bake groups: two parts 5 mm apart (gate)', () => {
   const b = model();
   b.box({ size: [0.0975, 0.04, 0.1], center: [0.05125, 0.01, 0] });
   b.box({ size: [0.0325, 0.002, 0.06], center: [-0.01375, 0.017, 0] });
-  b.assign(sel.all(), 'b');
-  b.tag(sel.all(), 'bake:b');
+  b.attributes(sel.all(), { material: 'b' });
+  b.attributes(sel.all(), { tag: 'bake:b' });
   high.append(b);
   const frames = texelFrames(surfaceOf(low), RES);
   const aTop = frames.filter(
@@ -451,7 +450,7 @@ describe('bake groups: two parts 5 mm apart (gate)', () => {
   it('a face in two groups and a base group without detail are preconditions', () => {
     const twice = model();
     twice.append(low);
-    twice.tag(sel.tag('bake:a'), 'bake:b');
+    twice.attributes(sel.tag('bake:a'), { tag: 'bake:b' });
     expect(
       bakeMaps({
         base: twice,
@@ -493,7 +492,7 @@ describe('bake padding (U36, V4): mip-aware island spacing and a full gutter (ga
       radialSegments: 24,
       center: [0.5, 0, 0],
     });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     expect(m.uv.auto({ resolution, padding }).status).toBe('ok');
     return m;
   };

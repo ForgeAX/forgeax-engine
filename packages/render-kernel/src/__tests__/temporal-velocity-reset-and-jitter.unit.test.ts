@@ -9,7 +9,7 @@ import type {
   KernelStandardCameraInput,
   KernelStandardPipelineFrame,
 } from '@forgeax/engine-shader/kernel-srp';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';
 import { ok } from '../errors.js';
@@ -20,6 +20,7 @@ import type {
   MutableKernelPipelineTargets,
 } from '../graph/types.js';
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
+import { KernelSrpFeatureSuite } from '../index.js';
 import {
   createSceneVelocityKernelFeature,
   SCENE_VELOCITY_EXTRA_KEY,
@@ -280,6 +281,133 @@ describe('Single-varying clipDelta scene velocity (V2P-P0-3, VTX-P0-5)', () => {
     expect(moving[1]).toBeCloseTo(0.025, 6);
   });
 
+  it('tests stationary cluster reentry against depth without restoring its velocity history', () => {
+    const { assets } = createRecordingAssets();
+    const vel = createSceneVelocityKernelFeature(assets).unwrap();
+    vel.setActive(true);
+    vel.setEmitCoverage(false);
+    const model = makeIdentityMat4();
+    const items = Array.from({ length: 6 }, (_, objectId) => ({
+      objectId,
+      vertexBuf: 10 as BufferId,
+      vertexCount: 3,
+      indexBuf: undefined,
+      indexCount: 3,
+      isUint32: true,
+      currModel: model,
+      prevModel: model,
+      writeVelocity: objectId === 2,
+      motionValid: objectId !== 3,
+      reactive: objectId === 4 ? 1 : 0,
+      hasPixelAnimation: objectId === 5,
+    }));
+    vel.setDraws(items);
+    const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+    const sc = builder.createTexture('color', { format: 'rgba16float' }).unwrap();
+    const sd = builder.createTexture('depth', { format: 'depth32float' }).unwrap();
+    const out = builder.importSurface('surface', { format: 'bgra8unorm' }).unwrap();
+    const targets = makeTargets(sc, sd, out, { extras: { 'cluster-lod-occlusion-depth': sd } });
+    vel.feature.install(builder, targets).unwrap();
+    const compiled = builder.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    const candidates: number[][] = [];
+    const frame = {
+      width: 64,
+      height: 64,
+      compositeOnly: false,
+      camera: makeBaseCamera(),
+      clusterLodMainPlan: {
+        active: true,
+        draws: items.map(({ objectId }) => ({
+          objectId,
+          cutChanged: objectId !== 0,
+          selectedIndexBuffer: 11,
+          fallbackIndexBuffer: 12,
+          drawPairBuffer: 13,
+          selectedDrawByteOffset: objectId * 40,
+          fallbackDrawByteOffset: objectId * 40 + 20,
+        })),
+        occlusion: {
+          prepare(...args: unknown[]) {
+            const rows = args[4] as { item: (typeof items)[number] }[];
+            for (const { item } of rows) {
+              candidates.push([
+                item.objectId,
+                Number(item.motionValid),
+                Number(item.writeVelocity),
+              ]);
+            }
+          },
+          main() {},
+        },
+      },
+    } as unknown as KernelStandardPipelineFrame;
+    compiled.record(new FrameRecorder(), frame);
+    expect(candidates).toEqual([
+      [0, 1, 0],
+      [1, 0, 1],
+    ]);
+    vel.dispose();
+  });
+
+  it('uses the retained member cut, skips a frustum reject and draws only the unsupported member directly', () => {
+    const { assets } = createRecordingAssets();
+    const vel = createSceneVelocityKernelFeature(assets).unwrap();
+    vel.setActive(true);
+    vel.setEmitCoverage(false);
+    const model = makeIdentityMat4();
+    vel.setDraws(
+      [51, 17, 8].map((objectId) => ({
+        objectId,
+        vertexBuf: 10 as BufferId,
+        vertexCount: 12,
+        indexBuf: 9 as BufferId,
+        indexCount: objectId * 3,
+        isUint32: true,
+        currModel: model,
+        prevModel: model,
+        writeVelocity: false,
+        motionValid: true,
+        reactive: 0,
+      })),
+    );
+    const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+    const color = builder.createTexture('color', { format: 'rgba16float' }).unwrap();
+    const depth = builder.createTexture('depth', { format: 'depth32float' }).unwrap();
+    const out = builder.importSurface('surface', { format: 'bgra8unorm' }).unwrap();
+    vel.feature.install(builder, makeTargets(color, depth, out)).unwrap();
+    const graph = builder.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    const recorder = new FrameRecorder();
+    const direct = vi.spyOn(recorder, 'rhiDrawIndexed');
+    const indirect = vi.spyOn(recorder, 'rhiDrawIndirect');
+    graph.record(recorder, {
+      width: 64,
+      height: 64,
+      compositeOnly: false,
+      camera: makeBaseCamera(),
+      clusterLodMainPlan: {
+        active: true,
+        frustumCulledObjectIds: [17],
+        draws: [
+          {
+            objectId: 51,
+            cutChanged: false,
+            selectedIndexBuffer: 11,
+            fallbackIndexBuffer: 12,
+            drawPairBuffer: 13,
+            selectedDrawByteOffset: 80,
+            fallbackDrawByteOffset: 100,
+          },
+        ],
+      },
+    } as unknown as KernelStandardPipelineFrame);
+    expect(direct.mock.calls.map(([count]) => count)).toEqual([24]);
+    expect(indirect.mock.calls).toEqual([
+      [13, 80, true],
+      [13, 100, true],
+    ]);
+    vel.dispose();
+  });
+
   it('lazily compiles instanced, skinned (storage vs WebGL2 uniform), and masked shaders on demand', () => {
     const runWithCompute = (supportsCompute: boolean) => {
       const { assets, registeredShaders } = createRecordingAssets();
@@ -467,7 +595,7 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
     }
   });
 
-  it('binds secondary-reactivity and ssrSecondaryReactivity alias into tsr-translucent-response and tsr-reconstruct', () => {
+  it('binds secondary-reactivity directly into tsr-reconstruct without duplicate post-reject translucent-response and composes translucency pre-rejection', () => {
     for (const extraKey of ['secondary-reactivity', 'ssrSecondaryReactivity']) {
       const { assets, registeredShaders } = createRecordingAssets();
       const tsr = createTsrKernelFeature(assets, { supportsCompute: true }).unwrap();
@@ -486,8 +614,11 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
       const secTex = builder
         .importTexture('sec-react-src', { format: 'r8unorm' }, () => 77 as TextureId)
         .unwrap();
+      const sepTransTex = builder
+        .importTexture('sep-trans-src', { format: 'rgba16float' }, () => 78 as TextureId)
+        .unwrap();
       const targets = makeTargets(sceneColor, sceneDepth, outputTarget, {
-        extras: { [extraKey]: secTex },
+        extras: { [extraKey]: secTex, tsrSeparateTranslucency: sepTransTex },
       });
 
       expect(tsr.opaqueFeature.install(builder, targets).ok).toBe(true);
@@ -498,17 +629,24 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
         .inspect();
 
       const secResource = info.resources.find((r) => r.name === 'sec-react-src');
-      const transPass = info.passes.find((p) => p.name === 'tsr-translucent-response');
+      const sepTransResource = info.resources.find((r) => r.name === 'sep-trans-src');
+      const retiredPostPass = info.passes.find((p) => p.name === 'tsr-translucent-response');
+      const composePass = info.passes.find((p) => p.name === 'tsr-compose-translucency');
+      const rejectPass = info.passes.find((p) => p.name === 'tsr-reject');
       const reconPass = info.passes.find((p) => p.name === 'tsr-reconstruct');
-      expect(transPass).toBeDefined();
+      expect(retiredPostPass).toBeUndefined();
+      expect(composePass).toBeDefined();
+      expect(rejectPass).toBeDefined();
       expect(reconPass).toBeDefined();
+      expect((composePass?.index ?? 999) < (rejectPass?.index ?? 0)).toBe(true);
       expect(secResource).toBeDefined();
-      expect(secResource?.firstPass).toBeLessThanOrEqual(transPass?.index ?? -1);
+      expect(sepTransResource).toBeDefined();
       expect(secResource?.lastPass).toBeGreaterThanOrEqual(reconPass?.index ?? 999);
-      const transShader = [...registeredShaders.values()].find((s) =>
-        (s.label ?? '').includes('translucentResponse'),
+      expect(sepTransResource?.firstPass).toBeLessThanOrEqual(composePass?.index ?? -1);
+      const reconShader = [...registeredShaders.values()].find((s) =>
+        (s.label ?? '').includes('reconstructFull'),
       );
-      expect(transShader?.code).toContain('@binding(8) var secondaryReactivityTex');
+      expect(reconShader?.code).toContain('var secondary: texture_2d<f32>');
       tsr.dispose();
     }
   });
@@ -567,6 +705,51 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
       expect(res.error.code).toBe('kernel-capability-unsupported');
     }
     expect(registeredShaders.size).toBe(0);
+  });
+
+  it('publishes the effective TSR view bias without leaking it to TAA or overriding the camera', () => {
+    const suite = new KernelSrpFeatureSuite(
+      { listFeatures: () => [{ name: 'kernel.taa', enabled: true }] } as never,
+      {} as never,
+      {} as never,
+      'rgba16float',
+      'rgba8unorm',
+    );
+    const cam = makeBaseCamera();
+    const prepare = (
+      tsrActive: boolean,
+      width: number,
+      renderScale: number,
+      camera = cam,
+      fixedSceneScale = false,
+    ) =>
+      suite.applyTemporalAndDof({
+        cam: camera,
+        viewCam: camera,
+        width,
+        height: 1080,
+        renderScale,
+        fixedSceneScale,
+        tsrActive,
+        visActive: false,
+        isComp: false,
+        temporalJitterFrame: 2,
+      });
+    expect(prepare(true, 3840, 0.5).surfaceMipBias).toBe(-1.296875);
+    expect(cam.surfaceMipBias).toBeUndefined();
+    expect(prepare(true, 3840, 1).surfaceMipBias).toBe(-0.296875);
+    expect(prepare(true, 100, 0.5).surfaceMipBias).toBe(temporalMaterialTextureMipBias(48 / 100));
+    expect(prepare(true, 3840, 0.504).surfaceMipBias).toBe(-1.296875);
+    expect(prepare(true, 100, 0.5, cam, true).surfaceMipBias).toBe(-1.296875);
+    for (const surfaceMipBias of [0, 0.25]) {
+      expect(prepare(true, 3840, 0.5, makeBaseCamera({ surfaceMipBias })).surfaceMipBias).toBe(
+        surfaceMipBias,
+      );
+    }
+    suite.taaFeatureActive = true;
+    expect(prepare(false, 3840, 0.5).surfaceMipBias).toBeUndefined();
+    suite.taaFeatureActive = false;
+    expect(prepare(false, 3840, 0.5)).toBe(cam);
   });
 
   it('keeps applyTsrJitterToCamera strictly zero-allocation across frames and computes exact temporal mip bias', () => {

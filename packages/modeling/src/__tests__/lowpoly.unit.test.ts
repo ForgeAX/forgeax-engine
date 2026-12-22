@@ -3,6 +3,7 @@ import { encodeSnapshot } from '../fxem';
 import { faceNormal, facesVolume } from '../geom';
 import { EDGE_SHARP } from '../mesh';
 import { type Model, model } from '../model';
+import { buildLowpoly } from '../recipes/index';
 
 import { sel } from '../selectors';
 
@@ -90,7 +91,9 @@ function unmarkedHardEdges(m: Model, degrees: number): number {
 describe('lowpoly', () => {
   it('the flush hub unions exactly: the failing plate retries against the finished shell', () => {
     const m = hubPlates();
-    expect(m.lowpoly(undefined, { targetFaces: 300, union: { mode: 'exact' } }).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, { targetFaces: 300, union: { mode: 'exact' } }).status).toBe(
+      'ok',
+    );
     const info = lowpolyInfo(m);
     expect(info).toMatchObject({ union: 'exact', fallback: false });
     expect(info.parts).toBe(7);
@@ -103,8 +106,11 @@ describe('lowpoly', () => {
   it('voxel mode rebuilds the whole set; the hub keeps one closed component', () => {
     const auto = hubPlates();
     expect(
-      auto.lowpoly(undefined, { targetFaces: 300, union: VOXEL, tags: { groupPrefix: 'low' } })
-        .status,
+      buildLowpoly(auto, undefined, {
+        targetFaces: 300,
+        union: VOXEL,
+        tags: { groupPrefix: 'low' },
+      }).status,
     ).toBe('ok');
     const info = lowpolyInfo(auto);
     expect(info).toMatchObject({ union: 'voxel', fallback: false });
@@ -121,11 +127,13 @@ describe('lowpoly', () => {
     m.box({ size: [1, 1, 1], tag: 'a' });
     m.box({ size: [1, 1, 1], center: [1, 1, 0], tag: 'edge' });
     m.box({ size: [1, 1, 1], center: [6, 0, 0], tag: 'far' });
-    m.assign(sel.tag('far'), 'steel');
-    m.assign(sel.tag('edge'), 'paint');
+    m.attributes(sel.tag('far'), { material: 'steel' });
+    m.attributes(sel.tag('edge'), { material: 'paint' });
     const steel = m.editMesh.materialNames.indexOf('steel');
     const edgeFaces = m.count(sel.tag('edge'));
-    expect(m.lowpoly(undefined, { targetFaces: 200, union: { voxelSize: 0.1 } }).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, { targetFaces: 200, union: { voxelSize: 0.1 } }).status).toBe(
+      'ok',
+    );
     const info = lowpolyInfo(m);
     expect(info).toMatchObject({
       union: 'mixed',
@@ -145,7 +153,7 @@ describe('lowpoly', () => {
     const kept = m.editMesh.faces().filter((f) => m.editMesh.fMaterial[f] === steel);
     expect(kept.length).toBeGreaterThan(0);
     expect(info.components as unknown[]).toHaveLength(2);
-    expect(m.lowpoly(undefined, { targetFaces: 200, union: { mode: 'exact' } }).status).toBe(
+    expect(buildLowpoly(m, undefined, { targetFaces: 200, union: { mode: 'exact' } }).status).toBe(
       'failed',
     );
   });
@@ -153,16 +161,16 @@ describe('lowpoly', () => {
   it('defaults the voxel size to the thinnest part and tiles QEM fans before pairing', () => {
     // Two voxels across the 0.1 m plates; longest / 64 (19 mm) took about 15 s here.
     const auto = hubPlates();
-    expect(auto.lowpoly(undefined, { targetFaces: 300, union: { mode: 'voxel' } }).status).toBe(
-      'ok',
-    );
+    expect(
+      buildLowpoly(auto, undefined, { targetFaces: 300, union: { mode: 'voxel' } }).status,
+    ).toBe('ok');
     const info = lowpolyInfo(auto);
     expect(info.voxelSize).toBeCloseTo(0.05, 12);
     expect(meshVolume(auto)).toBeCloseTo(1.694, 9);
     // Without the Delaunay tiling pass the QEM fans leave 11 to 13 valence-7+ poles.
     expect(info.highValence).toBeLessThanOrEqual(1);
     const grid = hubPlates();
-    expect(grid.lowpoly(undefined, { targetFaces: 300, union: VOXEL }).status).toBe('ok');
+    expect(buildLowpoly(grid, undefined, { targetFaces: 300, union: VOXEL }).status).toBe('ok');
     const g = lowpolyInfo(grid);
     expect(g.highValence).toBeLessThanOrEqual(1);
     expect(g.quadAreaRatio).toBeGreaterThan(0.95);
@@ -171,7 +179,7 @@ describe('lowpoly', () => {
   it('signs the deviation of a simplified sphere as the analytic sphere does', () => {
     const m = model();
     m.sphere({ radius: 0.5, widthSegments: 32, heightSegments: 16 });
-    expect(m.lowpoly(undefined, { targetFaces: 60 }).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, { targetFaces: 60 }).status).toBe('ok');
     const signed = lowpolyInfo(m).signed as Record<'inside' | 'outside', { max: number }>;
     // Oracle: |p| - 0.5 at the same samples; the 32 x 16 shell is within 5 mm of the sphere.
     const mesh = m.editMesh;
@@ -196,7 +204,7 @@ describe('lowpoly', () => {
 
   it('the voxel fallback reports the labels, materials and corners it drops (AS-02-T2)', () => {
     const m = hubPlates();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const rail = mesh.nameIndex(mesh.labelNames, 'rail');
     const steel = mesh.nameIndex(mesh.materialNames, 'steel');
     const hub = mesh.tagIndex('hub', false);
@@ -216,7 +224,8 @@ describe('lowpoly', () => {
         }
       }
     }
-    expect(m.lowpoly(undefined, { targetFaces: 300, union: VOXEL }).status).toBe('ok');
+    m.importMesh(mesh).unwrap();
+    expect(buildLowpoly(m, undefined, { targetFaces: 300, union: VOXEL }).status).toBe('ok');
     const info = lowpolyInfo(m);
     expect(info).toMatchObject({ union: 'voxel', fallback: false });
     expect(info.lost).toEqual({
@@ -234,7 +243,7 @@ describe('lowpoly', () => {
 
   it('a voxel union of plain parts reports an empty loss; the exact union has none', () => {
     const plain = hubPlates();
-    expect(plain.lowpoly(undefined, { targetFaces: 300, union: VOXEL }).status).toBe('ok');
+    expect(buildLowpoly(plain, undefined, { targetFaces: 300, union: VOXEL }).status).toBe('ok');
     expect(lowpolyInfo(plain).lost).toEqual({
       labels: {},
       materials: {},
@@ -246,7 +255,7 @@ describe('lowpoly', () => {
     const exact = model();
     exact.box({ size: [1, 1, 1], tag: 'a' });
     exact.box({ size: [1, 1, 1], center: [0.5, 0.3, 0.2], tag: 'b' });
-    expect(exact.lowpoly(undefined, { targetFaces: 100 }).status).toBe('ok');
+    expect(buildLowpoly(exact, undefined, { targetFaces: 100 }).status).toBe('ok');
     const info = lowpolyInfo(exact);
     expect(info.union).toBe('exact');
     expect(info).not.toHaveProperty('lost');
@@ -255,7 +264,7 @@ describe('lowpoly', () => {
   it('falsifier: an inside-out part is a precondition failure, never a fallback', () => {
     const m = hubPlates();
     m.flip(sel.tag('plate0p'));
-    const r = m.lowpoly(undefined, { targetFaces: 300, union: VOXEL });
+    const r = buildLowpoly(m, undefined, { targetFaces: 300, union: VOXEL });
     expect(r.status).toBe('failed');
     expect(r.error?.code).toBe('model-precondition');
     expect(r.error?.detail?.volume).toBeLessThan(0);
@@ -263,7 +272,7 @@ describe('lowpoly', () => {
 
   it('the result is mostly planar quads and keeps every hard edge sharp', () => {
     const m = hubPlates();
-    expect(m.lowpoly(undefined, { targetFaces: 300, union: VOXEL }).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, { targetFaces: 300, union: VOXEL }).status).toBe('ok');
     const info = lowpolyInfo(m);
     expect(info.quadAreaRatio as number).toBeGreaterThanOrEqual(0.85);
     expect(info.planarityP99 as number).toBeLessThanOrEqual(0.02);
@@ -275,10 +284,77 @@ describe('lowpoly', () => {
 
   it('exact union path: flush full-face plates join into one quad box shell', () => {
     const m = hubPlates(1, 0);
-    expect(m.lowpoly(undefined, { targetFaces: 300 }).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, { targetFaces: 300 }).status).toBe('ok');
     const info = lowpolyInfo(m);
-    expect(info).toMatchObject({ union: 'exact', fallback: false, pass: true, issues: [] });
+    expect(info).toMatchObject({ union: 'exact', fallback: false, issues: [] });
+    expect('pass' in info).toBe(false);
     expect(meshVolume(m)).toBeCloseTo(1.6, 9);
+  });
+
+  it('reports only measured facts without pass or empirical warnings across sphere budgets and silhouette views', () => {
+    const views: {
+      eye: [number, number, number];
+      target: [number, number, number];
+      up: [number, number, number];
+      fovY: number;
+    }[] = [
+      { eye: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fovY: 40 },
+      { eye: [2, 0, 0], target: [0, 0, 0], up: [0, 1, 0], fovY: 40 },
+    ];
+    const runSphere = (targetFaces: number, withSilhouette: boolean) => {
+      const m = model();
+      try {
+        m.sphere({ radius: 0.5, widthSegments: 32, heightSegments: 16 });
+        const rep = buildLowpoly(m, undefined, {
+          targetFaces,
+          ...(withSilhouette ? { silhouette: { views } } : {}),
+        });
+        expect(rep.status).toBe('ok');
+        const info = lowpolyInfo(m);
+        expect('pass' in info).toBe(false);
+        const issues = info.issues as { code: string }[];
+        for (const issue of issues) {
+          expect(['not-closed', 'over-budget']).toContain(issue.code);
+        }
+        expect(typeof info.tris).toBe('number');
+        expect(typeof info.hausdorff).toBe('number');
+        expect(typeof info.hausdorffMean).toBe('number');
+        expect(typeof info.quadAreaRatio).toBe('number');
+        expect(typeof info.planarityP99).toBe('number');
+        expect(typeof info.highValence).toBe('number');
+        expect(info.components).toHaveLength(1);
+        if (withSilhouette) {
+          const iou = info.iou as number[];
+          expect(Array.isArray(iou)).toBe(true);
+          expect(iou).toHaveLength(views.length);
+          for (const v of iou) {
+            expect(v).toBeGreaterThan(0);
+            expect(v).toBeLessThanOrEqual(1);
+          }
+        } else {
+          expect('iou' in info).toBe(false);
+        }
+        return { info, snap: encodeSnapshot(m.editMesh) };
+      } finally {
+        m.dispose();
+      }
+    };
+
+    const coarsePlain = runSphere(60, false);
+    const finePlain = runSphere(240, false);
+    const coarseSil = runSphere(60, true);
+    const fineSil = runSphere(240, true);
+
+    expect(coarsePlain.info.tris as number).toBeLessThanOrEqual(60);
+    expect(finePlain.info.tris as number).toBeGreaterThan(coarsePlain.info.tris as number);
+    expect(coarsePlain.info.hausdorff as number).toBeGreaterThan(
+      finePlain.info.hausdorff as number,
+    );
+    expect(Math.min(...(fineSil.info.iou as number[]))).toBeGreaterThan(
+      Math.min(...(coarseSil.info.iou as number[])),
+    );
+    // Geometry remains deterministic across repeated identical invocations.
+    expect(Buffer.from(coarsePlain.snap).equals(Buffer.from(runSphere(60, false).snap))).toBe(true);
   });
 
   it('tags one group per output component and maps it to its source parts', () => {
@@ -286,9 +362,9 @@ describe('lowpoly', () => {
     m.box({ size: [1, 1, 1], tag: 'a' });
     m.box({ size: [1, 1, 1], center: [0.5, 0.5, 0.5], tag: 'b' });
     m.box({ size: [1, 1, 1], center: [4, 0, 0], tag: 'c' });
-    expect(m.lowpoly(undefined, { targetFaces: 200, tags: { groupPrefix: 'g' } }).status).toBe(
-      'ok',
-    );
+    expect(
+      buildLowpoly(m, undefined, { targetFaces: 200, tags: { groupPrefix: 'g' } }).status,
+    ).toBe('ok');
     const info = lowpolyInfo(m);
     expect(info.parts).toBe(3);
     const components = info.components as { tag: string; sources: string[] }[];
@@ -306,7 +382,7 @@ describe('lowpoly', () => {
   it('is deterministic', () => {
     const run = () => {
       const m = hubPlates();
-      m.lowpoly(undefined, { targetFaces: 300, union: VOXEL, tags: { groupPrefix: 'low' } });
+      buildLowpoly(m, undefined, { targetFaces: 300, union: VOXEL, tags: { groupPrefix: 'low' } });
       return encodeSnapshot(m.editMesh);
     };
     expect(Buffer.from(run()).equals(Buffer.from(run()))).toBe(true);
@@ -319,7 +395,7 @@ describe('lowpoly', () => {
       { targetFaces: 100, tags: { groupPrefix: '' } },
     ]) {
       const m = hubPlates(1, 0);
-      expect(m.lowpoly(undefined, options).error?.code).toBe('model-invalid-argument');
+      expect(buildLowpoly(m, undefined, options).error?.code).toBe('model-invalid-argument');
     }
   });
 });
@@ -331,7 +407,7 @@ describe('lowpoly slivers (C-410 Phase-2 gap)', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'a' });
     m.box({ size: [1, 3, 1], center: [0.3, 0, 0.0015], tag: 'b' });
-    const r = m.lowpoly(sel.all(), {
+    const r = buildLowpoly(m, sel.all(), {
       targetFaces: 100000,
       quads: false,
       ...(slivers === undefined ? {} : { slivers }),
@@ -391,7 +467,7 @@ describe('lowpoly slivers (C-410 Phase-2 gap)', () => {
     for (const slivers of [0, -1, Number.NaN]) {
       const bad = model();
       bad.box({ size: [1, 1, 1] });
-      expect(bad.lowpoly(sel.all(), { targetFaces: 100, slivers }).error?.code).toBe(
+      expect(buildLowpoly(bad, sel.all(), { targetFaces: 100, slivers }).error?.code).toBe(
         'model-invalid-argument',
       );
     }

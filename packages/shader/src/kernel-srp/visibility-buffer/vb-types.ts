@@ -42,6 +42,14 @@ export interface VisibilityBufferRequiredLimits extends VisibilityRequiredStageL
   readonly meshSliceBufferBytes: number;
 }
 
+export interface VisibilityBufferFallbackTrigger {
+  readonly objectId: number;
+  readonly sceneRow: number;
+  readonly meshId: MeshId;
+  readonly submeshIndex: number;
+  readonly materialId: MaterialId;
+}
+
 export interface VisibilityBufferFrameDiagnostics {
   readonly view: string;
   readonly requested: boolean;
@@ -53,6 +61,7 @@ export interface VisibilityBufferFrameDiagnostics {
   readonly reason?: string | undefined;
   readonly detail?: string | undefined;
   readonly rejection?: VisibilityMaterialRejection | undefined;
+  readonly trigger?: VisibilityBufferFallbackTrigger | undefined;
   readonly requiredLimits: VisibilityBufferRequiredLimits;
   readonly actualLimits: VisibilityBufferActualLimits;
   readonly drawRowCount: number;
@@ -88,6 +97,7 @@ export interface VisibilityBufferInspectionBuffers {
 
 export interface PreparedVisibilityRasterDraw {
   readonly drawRowIndex: number;
+  readonly instanceRow?: number | undefined;
   readonly binIndex: number;
   readonly meshId: MeshId;
   readonly vertexStrideBytes: number;

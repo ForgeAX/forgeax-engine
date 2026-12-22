@@ -26,18 +26,22 @@ flowchart LR
 
 ## Entry points
 
+[Procedural and hard-surface modeling](features/procedural-modeling.md) covers primitive builders, editable meshes and finished mesh statistics.
+
 | Import | Purpose | Maturity | Reference |
 |:--|:--|:--|:--|
-| `@forgeax/engine/modeling` (`.`) | Editable polygon sessions: `model()`, selectors, operators, `finish` to a `MeshAsset`. Start here for game assets. | Default surface; the operator set is the one in the reference map | [operations](reference/operations.md) |
-| `@forgeax/engine/modeling/quad` (`./quad`) | Constrained cross fields and quad remeshing of triangle `EditMesh` input. | Opt-in; exported from its own subpath and not wired into the default `.` surface | [knowledge/notes/design-L3-quad-remesh.md](knowledge/notes/design-L3-quad-remesh.md), [knowledge/notes/design-qf7-guide-curves.md](knowledge/notes/design-qf7-guide-curves.md) |
-
-Deep paths into `src/brep/` are private numeric kernels and not a public contract.
+| `@forgeax/engine/modeling` (`.`) | Editable polygon sessions: `model()`, selectors, operators, `finish` to a `MeshAsset`, lightweight `assetStats`, and `batchMeshDeliveryParts`. Start here for game assets. | Default surface; the operator set is the one in the reference map | [operations](reference/operations.md) |
+| `@forgeax/engine/modeling/bake` (`./bake`) | High-to-low texture baking (`bakeMaps`, `bakeMapsWithGpu`, `bakeCorrespond`, `evaluateBakeMaps`), surface composition, and procedural PBR texture/material generators. | Opt-in build-time baking & texturing subpath | [uv-bake](reference/uv-bake.md), [materials](reference/materials.md) |
+| `@forgeax/engine/modeling/surface` (`./surface`) | NURBS curves/surfaces, patch layouts, continuity analysis, and fairing helpers. | Opt-in NURBS surface subpath | [surfaces](reference/surfaces.md) |
+| `@forgeax/engine/modeling/quad` (`./quad`) | Triangle pairing with edge constraints, provenance and quality measurements. | Opt-in; exported from its own subpath and not wired into the default `.` surface | [triangle pairing](reference/voxels-remesh.md#pair-triangles-into-quads) |
+| `@forgeax/engine/modeling/recipes` (`./recipes`) | Procedural geometry recipes, low-level snapshot/edit helpers, and drawing/measurement utilities. | Opt-in recipes & utilities subpath | [detail](reference/detail.md), [drawings](reference/drawings.md) |
+| `@forgeax/engine/modeling/tools` (`./tools`) | Worker-isolated inspection, validation, diff, bake, and image comparison tools (`createModelingTools`). | Node authoring & CLI tools subpath | [tools](reference/tools.md) |
 
 ## Smallest useful example
 
 ```ts
-import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { model, sel } from '@forgeax/engine/modeling';
+import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 
 export default definePack({
   schemaVersion: '2.0.0',
@@ -47,12 +51,18 @@ export default definePack({
     const m = model();
     m.box({ size: [0.42, 0.3, 0.36], tag: 'shell' });
     m.inset(sel.tag('shell').and(sel.facing('+z', 10)).largest().one(), {
-      thickness: 0.02, region: 'merged', label: 'visor',
+      thickness: 0.02,
+      region: 'merged',
+      label: 'visor',
     });
-    m.extrude(sel.createdBy('visor', 'inner'), { distance: -p.depth, region: 'merged', label: 'visor-depth' });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.extrude(sel.createdBy('visor', 'inner'), {
+      distance: -p.depth,
+      region: 'merged',
+      label: 'visor-depth',
+    });
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     m.uv.project({ mode: 'box', scale: 0.5 });
-    m.assign(sel.createdBy('visor-depth', 'top'), 'glow');
+    m.attributes(sel.createdBy('visor-depth', 'top'), { material: 'glow' });
     return m.finish({ key: 'helmet', normals: { mode: 'weighted' } });
   },
 });
@@ -60,8 +70,7 @@ export default definePack({
 
 ## Modeling kernel initialization
 
-`box`, `plane`, `polygon`, `loopCut`, `flip`, `orient`, `markRole`, `markFloat`, `markSeam`, `markSharp`,
-`markCrease` and `uv.project` use a single Rust implementation through WASM. Remaining
+`box`, `plane`, `polygon`, `loopCut`, `flip`, `orient` and `uv.project` use Rust through WASM. Remaining
 operators still honor their existing backend selection.
 
 Node authoring and ScriptablePack Workers load the packaged WASM on the first
@@ -118,7 +127,7 @@ remain tied to the captured surface after source mesh edits.
 
 | Source | Defined by | Selector |
 |:--|:--|:--|
-| Tag | author (`tag` option or `m.tag`) | `sel.tag('shell')`; new faces inherit their source face's tags |
+| Tag | author (`tag` option or `m.attributes`) | `sel.tag('shell')`; new faces inherit their source face's tags |
 | Role | an operation with an explicit `label` | `sel.createdBy('visor', 'inner')`; faces an unlabeled operation creates (walls, rims, caps, strips) have no role |
 | Geometry | evaluated on every call | `facing`, `extreme`, `inBox`, `side`, `near`, `largest`, `smallest`, `thin` |
 | Topology | evaluated on every call | faces: `grow`, `shrink`, `connected`, `boundary`, `toEdges(include)`, `toVerts(include)`; edges: `loop`, `ring`, `toFaces` |
@@ -126,7 +135,7 @@ remain tied to the captured surface after source mesh edits.
 
 A labeled call overwrites the role of every face it produces or moves; an unlabeled
 call never adds role identity. Faces keep their role when they are only moved, cut into
-pieces (`loopCut`, `bisect`, `split`, `triangulate`, the target side of a boolean) or
+pieces (`loopCut`, `cutPlane`, `split`, `triangulate`, the target side of a boolean) or
 copied (`mirror`, `duplicate` without `label`, `append`), so `createdBy` keeps pointing at
 the same surface.
 
@@ -148,27 +157,26 @@ Load only the file a task needs; each holds the full contract of its capability.
 |:--|:--|:--|
 | Operation table, primitives, region operators, shell, cutting, cleanup, `lift`, `applyDraft` | [operations](reference/operations.md) | [crate](examples/crate/), [shaping](examples/shaping/) |
 | Booleans and mesh repair | [booleans](reference/booleans.md) | [panel](examples/panel/) |
-| Sweep, loft, array, `pipeNetwork`, subdivision, creases, deformers, ARAP | [sweep-deform](reference/sweep-deform.md) | [limit-cage](examples/limit-cage/), [pipe-bend](examples/pipe-bend/), [forearm](examples/forearm/) |
-| NURBS curves and surfaces, rail and two-rail sweeps, offsets, 2D regions, patch networks, fairing, surface deviation and quality, section highlights, edge flow | [surfaces](reference/surfaces.md) | [patch-network](examples/patch-network/) |
+| Sweep, loft, array, `buildPipeNetwork`, subdivision, creases, deformers, ARAP | [sweep-deform](reference/sweep-deform.md) | [limit-cage](examples/limit-cage/), [pipe-bend](examples/pipe-bend/), [forearm](examples/forearm/) |
+| NURBS curves and surfaces, rail and two-rail sweeps, offsets, 2D regions, patch networks, fairing, surface quality, section highlights, edge flow | [surfaces](reference/surfaces.md) | [patch-network](examples/patch-network/) |
 | Constraint sketches: `sketch.solve` with `coincident`, `horizontal`, `vertical`, `parallel`, `perpendicular`, `angle`, `distance`, `radius`, `tangent`, `equal`, `fix`; `dof` report | [sketch](reference/sketch.md) | [sketch-bracket](examples/sketch-bracket/) |
-| Bevel (per-edge width lists), fillets and blends, support loops, panel lines, shut lines, mechanical recipes including body fasteners, wheels, tyres and cables | [detail](reference/detail.md) | [bracket](examples/bracket/), [blend-corner](examples/blend-corner/) |
+| Bevel (per-edge width lists), fillets and blends, support loops, panel lines, shut lines, project hardware examples | [detail](reference/detail.md) | [bracket](examples/bracket/), [blend-corner](examples/blend-corner/) |
 | Shrinkwrap, layers, strands (hair cards), spherize, soft selection, knife | [artist-editing](reference/artist-editing.md) | [tunic](examples/tunic/) |
 | Voxels, simplification, low poly, remeshing | [voxels-remesh](reference/voxels-remesh.md) | [joint-boot](examples/joint-boot/) |
 | UV projection, unwrap, pack, automatic UVs, trim sheets, baking, bake checks and thin-hole (grille) cutouts | [uv-bake](reference/uv-bake.md) | [wheel-uv](examples/wheel-uv/), [armor-bake](examples/armor-bake/), [thin-vent](examples/thin-vent/) |
 | Procedural materials, textures, text, delivery mips; surface composition from baked maps, masks and layers (`composeSurface`) | [materials](reference/materials.md) | [body-panels](examples/body-panels/) |
 | Rigs, joints, limits, mimic, poses, paths, interference, skin weights | [rig](reference/rig.md) | [transforming-limb](examples/transforming-limb/) |
-| Design drawings, contours, three-view blockouts, hidden lines, exploded views | [drawings](reference/drawings.md) | [body-blockout](examples/body-blockout/) |
-| Validation, effect assertions, determinism, journal and regeneration checks, surface deviation, gate evidence | [validation](reference/validation.md) | [feature-bracket](examples/feature-bracket/) |
+| Design drawings, contours and three-view blockouts | [drawings](reference/drawings.md) | [body-blockout](examples/body-blockout/) |
+| Validation, effect assertions, determinism, journal and regeneration checks, gate evidence | [validation](reference/validation.md) | [feature-bracket](examples/feature-bracket/) |
 | Export normals, `finish`, performance tiers, `MeshJob` cooking, reuse across Packs | [export](reference/export.md) | [joint-boot](examples/joint-boot/) |
-| Delivery: `deliverAsset` to a budgeted quad output (LODs, bake, atlas, byte budget) | [game-asset-pipeline](knowledge/game-asset-pipeline.md); types and refusals in `src/deliver.ts` | [crate](examples/crate/) |
-| The whole tool set at a glance: 122 tools with state (done or not), API, a drawing and a real render each | [tool-library](reference/tool-library.md) | [crate](examples/crate/) |
-| `forgeax model *` commands, inspection, overlays, budgets | [tools](reference/tools.md) | [crate](examples/crate/) |
-| Holding a render to a reference image: compare, feature microscope, turntable gate, correction-loop stop rule, level-by-part acceptance table | [tools](reference/tools.md) and [validation](reference/validation.md#visual-feedback-against-a-reference-image) | [crate](examples/crate/) |
+| Static mesh batching: `batchMeshDeliveryParts` across finished `MeshAsset` parts | [game-asset-pipeline](knowledge/game-asset-pipeline.md); types in `src/mesh-delivery.ts` | [crate](examples/crate/) |
+| `forgeax model *` commands, inspection, overlays, finished-mesh facts | [tools](reference/tools.md) | [crate](examples/crate/) |
+| Holding a render to a reference image: objective comparison (`model.compare`) and orthographic reference extraction (`model.reference`) | [tools](reference/tools.md) and [validation](reference/validation.md#visual-feedback-against-a-reference-image) | [crate](examples/crate/) |
 
 ## Knowledge map
 
-`knowledge/` carries modeling know-how written for this kernel: what to look at, the trade-offs, the thresholds
-the tools enforce and how to recover from their failure codes. Open the topic a task needs.
+`knowledge/` carries modeling know-how written for this kernel: what to look at, what the tools measure and
+how to recover from errors. Open the topic a task needs.
 
 | Read this when | File |
 |:--|:--|
@@ -186,23 +194,6 @@ the tools enforce and how to recover from their failure codes. Open the topic a 
 | Placing UV cuts on a low-poly mesh | [uv-cuts-lowpoly](knowledge/uv-cuts-lowpoly.md) |
 | Baking maps and laying out UVs | [baking-uv](knowledge/baking-uv.md) |
 | Meeting watertight and tolerance requirements | [watertight-tolerance](knowledge/watertight-tolerance.md) |
-| Building Chinese timber structures: fen units, brackets, joints, roofs | [timber-construction](knowledge/timber-construction.md) |
-| Using the `dougong` and `timberJoint` recipes | [timber-members](knowledge/timber-members.md) |
-
-`knowledge/notes/` holds process records and design notes for specific lanes: the decisions, measured
-evidence and status of work that is merged or paused. Read them for the history of a feature, not as the
-current contract; the reference files and the code are authoritative.
-
-| Read this when | File |
-|:--|:--|
-| Tracing the L3 quad-remesh lane and its gate results | [STATUS-L3](knowledge/notes/STATUS-L3.md) |
-| Reviewing the L3 quad-remesh design | [design-L3-quad-remesh](knowledge/notes/design-L3-quad-remesh.md) |
-| Reviewing the quad feature constraint research | [research-quad-feature-constraints](knowledge/notes/research-quad-feature-constraints.md) |
-| Reviewing the M-QF6 thin-G1 scope | [design-qf6-thin-g1-scope](knowledge/notes/design-qf6-thin-g1-scope.md) |
-| Reviewing the M-QF7 guide curves as constraints | [design-qf7-guide-curves](knowledge/notes/design-qf7-guide-curves.md) |
-| Reviewing the trimmed-face split-3 blossom fallback | [design-qf-split3-fallback](knowledge/notes/design-qf-split3-fallback.md) |
-| Wiring NURBS SSI branches into the boolean | [nurbs-boolean-wiring](knowledge/notes/nurbs-boolean-wiring.md) |
-| Handling approximate NURBS boundary coincidence | [brep-nurbs-boundary-coincidence](knowledge/notes/brep-nurbs-boundary-coincidence.md) |
 
 Exact option types and defaults are the TSDoc on each options interface in `src/` (built
 into `dist/*.d.ts`); exact command flags are `forgeax help model <command>`. Examples,
@@ -215,10 +206,10 @@ smallest first, with what each teaches: [examples/README.md](examples/README.md)
 - The first failure poisons the session: later operations report `skipped` and
   `finish()` returns that first cause with `detail.site = { op, opIndex, label? }`.
 - `m.try(body)` copies the mesh once and rolls back when `body` fails. Cancellation and
-  an exceeded budget are not rolled back: they end the build (design 7.2).
+  an exceeded budget are not rolled back: they end the build.
 - `m.count(selector)` and `m.bounds(selector)` are the read-only places a selection
   is evaluated. Once poisoned, `count` is 0, `bounds`, `meshQuality`, `limit`,
-  `auditVisibility`, `seamVisibility` and `shutLines` return the first failure instead of
+  `auditVisibility`, `seamVisibility` and `measureShutLines` return the first failure instead of
   stale numbers, and `validate()` reports one `session-poisoned` error (detail `cause`,
   and `opIndex` when recorded) with the partial mesh's counts, runs no other check and
   records each code as left out with reason `session-poisoned`.
@@ -235,29 +226,17 @@ smallest first, with what each teaches: [examples/README.md](examples/README.md)
 `model-precondition`, `model-degenerate`, `model-op-no-effect`, `model-solver-diverged`,
 `model-work-budget`, `model-capability-unavailable`, `model-partial`, `model-cancelled`.
 
-## Package scripts and measured runtimes
+## Check a change
 
-| Script | Runs | Measured (lane, 2 workers) |
-|:--|:--|:--|
-| `pnpm test` | Vitest suite | not re-measured here |
-| `pnpm check:falsifiers` | Falsifier registry: every judging check has a row or a named pending entry, each row must go green on its pass input and red on its fail input | suite 38 tests, a few seconds |
-| `pnpm quad-eval` | Quad-mesh evaluation over all cases | about 5 s (all cases) |
-| `pnpm mutation <set>` | Mutation run over `scripts/mutation/sets/<set>.json`; with no argument it prints the 22 set names | `e1-corpus-a9` 2 m 18 s; `l1-nurbs-trim` skipped at once; the full 402-mutation run is not measured |
+Run these commands from `packages/modeling` with the workspace dependencies built.
 
-Mutation anchors drift: some sets no longer match their source text exactly once. The
-measured drift and the one surviving mutation are recorded in `knowledge/notes/`; a
-`SKIPPED` status means the anchor did not match, not that the mutant was killed.
-
-### Paired Engine CI
-
-Modeling PRs normally validate against Engine `main`. To avoid bidirectional
-merge deadlocks when `@forgeax/modeling-kernel` adds new exports or methods,
-keep `packages/modeling` compilable against Engine `main` by routing newly added
-kernel capabilities through `src/kernel-capabilities.ts` (structural types plus
-runtime feature detection with a TypeScript fallback or explicit
-`model-capability-unavailable` error). Only declare `Engine-Revision: <full commit SHA>`
-when a change genuinely cannot compile or test against Engine `main`, and omit
-it once Engine `main` contains the paired inputs.
+| Command | What it checks |
+|:--|:--|
+| `pnpm build` | Rebuild the package before running examples, tools or Workers. |
+| `pnpm test` | Test the operators and executable examples. |
+| `pnpm check:falsifiers` | Run the paired positive and negative cases. |
+| `pnpm bench:assets` | Rebuild example assets and write measured output counts to `.scratch/asset-bench/results.json`. |
+| `pnpm mutation <set>` | Change one source expression at a time and run its tests. This command edits files in place, so use a disposable checkout. Use a file name from `scripts/mutation/sets/` without the extension. |
 
 ## Not in this version
 

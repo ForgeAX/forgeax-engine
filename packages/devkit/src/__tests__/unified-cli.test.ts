@@ -405,6 +405,7 @@ describe('unified CLI', () => {
     const nodes = (immediate.value as { readonly nodes: readonly { readonly name: string }[] })
       .nodes;
     expect(nodes.map(({ name }) => name)).toEqual([
+      'api',
       'asset',
       'backend',
       'dev',

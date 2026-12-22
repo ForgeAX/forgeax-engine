@@ -1,4 +1,5 @@
-import { bakeMaps, thinHoleCheck } from '@forgeax/engine-modeling';
+import { bakeMaps } from '@forgeax/engine-modeling/bake';
+import { thinHoleCheck } from '@forgeax/engine-modeling/recipes';
 import { definePackageId, executePackBuild } from '@forgeax/engine-pack/source';
 import { describe, expect, it } from 'vitest';
 import { buildVent, VENT_DEFAULTS } from '../vent';

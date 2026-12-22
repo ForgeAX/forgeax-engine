@@ -85,10 +85,13 @@ export interface KernelMeshDesc {
   readonly label?: string;
 }
 
+/** Native-only storage image. R64Uint has no portable GPUTextureFormat equivalent. */
+export const TEXTURE_FORMAT_R64_UINT = 43;
+
 export interface KernelTextureDesc {
   readonly width: number;
   readonly height: number;
-  readonly format: TextureFormatCode;
+  readonly format: TextureFormatCode | typeof TEXTURE_FORMAT_R64_UINT;
   readonly usage?: number;
   readonly mipLevelCount?: number;
   readonly arrayLayerCount?: number;
@@ -221,11 +224,13 @@ export interface KernelBindGroupLayoutEntry {
     readonly viewDimension?: GPUTextureViewDimension;
     readonly multisampled?: boolean;
   };
-  readonly storageTexture?: {
-    readonly access?: GPUStorageTextureAccess;
-    readonly format: GPUTextureFormat;
-    readonly viewDimension?: GPUTextureViewDimension;
-  };
+  readonly storageTexture?:
+    | {
+        readonly access?: GPUStorageTextureAccess;
+        readonly format: GPUTextureFormat;
+        readonly viewDimension?: GPUTextureViewDimension;
+      }
+    | { readonly access: 'atomic'; readonly format: 'r64uint'; readonly viewDimension?: '2d' };
 }
 
 export interface KernelShaderProgramDesc {
@@ -363,6 +368,9 @@ export interface KernelCullSummary {
 }
 
 export interface FrameSubmitReceipt {
+  /** Queue acknowledgement only. The compatibility status reports admission,
+   * not executed draws. The native flush barrier reports deferred failures. */
+  readonly queued?: true;
   readonly frameId: number;
   readonly sceneRevision: number;
   readonly status: 'ready' | 'pending-pipelines' | 'failed';
@@ -466,6 +474,32 @@ export interface KernelSceneCulling {
   indirectDrawsBytes(): number;
 }
 
+export type KernelFrameReadbackUnavailableReason =
+  | 'none'
+  | 'missing-handle-api'
+  | 'missing-buffer-handle'
+  | 'create-failed'
+  | 'kernel-disposed';
+
+export interface KernelFrameReadbackPoolStats {
+  readonly maxSlots: number;
+  readonly totalSlots: number;
+  readonly availableSlots: number;
+  readonly stagedInFrameSlots: number;
+  readonly pendingMapSlots: number;
+  readonly mappedUnconsumedSlots: number;
+  readonly retiringSlots: number;
+  readonly residentBytes: number;
+  readonly peakInFlightSlots: number;
+  readonly buffersCreated: number;
+  readonly buffersDestroyed: number;
+  readonly mapAsyncCalls: number;
+  readonly saturatedDrops: number;
+  readonly allocationFailures?: number | undefined;
+  readonly capabilityAvailable?: boolean | undefined;
+  readonly unavailableReason?: KernelFrameReadbackUnavailableReason | undefined;
+}
+
 export interface KernelAssetApi extends KernelOwnedAssetApi {
   readonly sceneLighting?: KernelSceneLighting;
   readonly sceneCulling?: KernelSceneCulling;
@@ -516,7 +550,10 @@ export interface KernelAssetApi extends KernelOwnedAssetApi {
   getSceneRowToObjectId?(): ArrayLike<number>;
   getHzbController?(): KernelHzbController | undefined;
   resetVisibleSurfaceHzb?(): void;
-  discardReadbackTicket?(ticketId: number): void;
+  discardReadbackTicket?(
+    ticketId: number,
+    options?: { readonly retireSlot?: boolean | undefined },
+  ): void;
   updateMaterialParams?(id: MaterialId, paramBytes: Uint8Array): Result<void, KernelError>;
 
   /** Uploads GPU skeletal joint palette matrices (64B mat4 per slot) for skinned 4-BGL meshes. */
@@ -547,6 +584,18 @@ export interface KernelAssetApi extends KernelOwnedAssetApi {
   beginReadBuffer?(id: BufferId, size: number): number | undefined;
   /** Non-blockingly polls a ticket from `beginReadBuffer`; returns bytes when ready or `undefined` while pending. */
   pollReadBuffer?(ticketId: number): Uint8Array | undefined;
+  /** Schedules an in-frame buffer copy into a bounded pooled `MAP_READ` slot (0 extra `queue.submit`). */
+  scheduleFrameReadBuffer?(id: BufferId, size: number): number | undefined;
+  /** Abandons an uncommitted in-frame readback ticket when frame submission is skipped or fails. */
+  abandonStagedFrameReadBuffer?(ticketId: number): void;
+  /** Releases only idle/available pooled `MAP_READ` buffers without touching any active consumer's slots. */
+  trimIdleFrameReadbackPool?(): void;
+  /** Releases idle pooled `MAP_READ` buffers and marks any pending-map slots for retirement on settle. */
+  releaseFrameReadbackPool?(): void;
+  /** Reads exact slot-state and resident-byte diagnostics for the in-frame readback pool. */
+  getFrameReadbackPoolStats?(): KernelFrameReadbackPoolStats;
+  /** Configures bounded in-frame readback pool capacity (`0` disables in-frame pooling). */
+  configureFrameReadbackPool?(options: { readonly maxSlots?: number | undefined }): void;
   /** The browser `GPUDevice` of a kernel that owns a WebGPU device. */
   nativeGpuDevice?(): GPUDevice | undefined;
   /**
@@ -714,6 +763,12 @@ export interface RenderKernelExecutionTarget {
   readonly supportsCompute?: boolean | (() => boolean);
   /** Whether this backend supports the fixed 4-BGL storage-buffer scene layout (`LAYOUT_FAMILY_SCENE_4BGL`). */
   readonly supportsScene4Bgl?: boolean | (() => boolean);
+  /** Prefer separate opaque programs for materials without physical layers. */
+  readonly prefersSpecializedOpaquePbr?: boolean;
+  /** The current device enabled WGSL shader-f16. */
+  readonly supportsShaderF16?: boolean;
+  /** False only for known empty scene probe and planar bindings. Unknown keeps the full path. */
+  readonly hasSceneReflectionBindings?: boolean | undefined;
   /** Whether this backend carries forward-extras bindings (`17..=21`: HZB, SSR history, SSAO mask, probes). */
   readonly supportsForwardExtras?: boolean | (() => boolean);
   /** Whether this backend carries extended-lighting bindings (`8..=13, 15`: light functions, cookies, IES, cloud shadow). */
@@ -729,6 +784,8 @@ export interface RenderKernelExecutionTarget {
   readonly rgba16floatRenderable?: boolean | (() => boolean);
   readonly rgba32floatRenderable?: boolean | (() => boolean);
   readonly supportsPrimitiveIndex?: boolean | (() => boolean);
+  /** The active native device can atomically update one packed depth and identity word. */
+  readonly supportsTextureAtomic64?: boolean;
   readonly maxColorAttachments?: number | (() => number);
   readonly maxColorAttachmentBytesPerSample?: number | (() => number);
   deviceLimits?(): Readonly<Record<string, number>> | undefined;
@@ -1105,6 +1162,8 @@ export interface KernelGraphRasterPassDesc<Frame> {
   readonly reads?: readonly KernelGraphTextureRef[];
   readonly bufferReads?: readonly KernelGraphBufferHandle[];
   readonly when?: (frame: Frame) => boolean;
+  /** A pure frame predicate may run before preceding batch members prepare or encode. */
+  readonly allowEarlyWhen?: boolean;
   /** Optional pre-pass hook for defining `BindingSet`s and writing frame uniforms before `beginRenderPass`. */
   readonly prepare?: (frame: Frame, resources: KernelGraphFrameResources) => void;
   readonly encode: (
@@ -1264,6 +1323,8 @@ export interface KernelGraphRasterBatchInfo {
   readonly last: number;
   readonly name: string;
   readonly names: readonly string[];
+  /** GPU label when the final, optional color draw is skipped. */
+  readonly nameWithoutTail?: string;
   readonly colorAttachments: readonly KernelGraphColorAttachmentInfo[];
   readonly depthAttachment?: KernelGraphDepthAttachmentInfo | undefined;
 }
@@ -1331,6 +1392,8 @@ export interface KernelPipelineTargets {
   readonly sceneScale?: number;
   /** Aligned render-domain extent when `sceneScale < 1` (matches `render-extent.ts` 8-px alignment). */
   readonly sceneExtent?: { readonly width: number; readonly height: number };
+  /** Output surface extent known at graph compilation time when available. */
+  readonly surfaceExtent?: { readonly width: number; readonly height: number } | undefined;
   /** True when the compiled graph includes post-opaque transparent draws. */
   readonly hasTransparent?: boolean | undefined;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
@@ -1359,6 +1422,7 @@ export interface MutableKernelPipelineTargets extends KernelPipelineTargets {
   hdrFormat?: GPUTextureFormat | undefined;
   readonly sceneScale?: number;
   readonly sceneExtent?: { readonly width: number; readonly height: number };
+  readonly surfaceExtent?: { readonly width: number; readonly height: number } | undefined;
   readonly extras: Record<string, KernelGraphTextureHandle>;
   readonly extraBuffers: Record<string, KernelGraphBufferHandle>;
   readonly extraBufferResolvers: Record<string, () => BufferId>;
@@ -1380,6 +1444,16 @@ export interface KernelRenderFeature<Frame> {
   readonly after?: readonly string[];
   /** When explicitly `false`, this feature is skipped during graph compilation. */
   readonly enabled?: boolean;
+  /** Optional structural cache key suffix evaluated before graph cache lookup. */
+  readonly topologyKey?:
+    | ((topology: {
+        readonly surfaceWidth?: number | undefined;
+        readonly surfaceHeight?: number | undefined;
+        readonly renderScale?: number | undefined;
+        readonly fixedSceneScale?: boolean | undefined;
+        readonly hasTransparent?: boolean | undefined;
+      }) => string)
+    | undefined;
   /**
    * When true on a `before-present` feature, the feature consumes an unblitted `targets.currentColor`
    * directly into `targets.outputTarget` (e.g. TBDR fused 3D upscale + native UI), allowing the
@@ -1406,10 +1480,22 @@ export interface KernelRenderFeature<Frame> {
     readonly getReadStateBuffer: () => BufferId;
     readonly getMode: (cameraAutoMode?: string) => string;
   };
+  /** Optional submission-batch scope hooks for features managing an internal history pool. */
+  onBeginSubmissionScope?(): number;
+  onCommitSubmissionScope?(epochs: ReadonlySet<number>): void;
+  onDiscardSubmissionScope?(epochs: ReadonlySet<number>): void;
   install(
     builder: KernelRenderGraphBuilderLike<Frame>,
     targets: KernelPipelineTargets,
   ): Result<void, KernelError>;
+  /** Optional lifecycle hook invoked only after a prepared frame is admitted by kernel submission. */
+  readonly onFrameSubmitted?: () => void;
+  /** Optional lifecycle hook invoked when a prepared frame is aborted or rejected before submission. */
+  readonly onFrameDiscarded?: () => void;
+  readonly getOpaqueIndirectOwnership?: () => {
+    readonly diffuse: boolean;
+    readonly specular: boolean;
+  };
 }
 
 export interface KernelRenderPipeline<Frame> {

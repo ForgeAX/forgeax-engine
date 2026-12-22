@@ -1,4 +1,5 @@
-import { type Point2, resolveCurveSpec } from '@forgeax/engine-modeling';
+import type { Point2 } from '@forgeax/engine-modeling';
+import { resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
 
 /**
  * The C-100 S2 draft body outlines C-106 is fit to (meters, Y up, nose +Z, wheelbase center

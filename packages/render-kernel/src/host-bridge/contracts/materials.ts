@@ -15,10 +15,7 @@ type U1 = 'displacementBias' | 'displacementMode' | 'triplanar' | 'normalMapSpac
 type U2 = 'flatShading' | 'directMultiscattering' | 'profileShapeMm' | 'scatterMask';
 type AuthParam = U0 | U1 | U2 | 'textureScroll';
 type TransParam = 'transmission' | 'ior' | 'thickness' | 'attenuationColor' | 'attenuationDistance';
-const TRIPLANAR_UNSUPPORTED =
-  'bumpTexture,displacementTexture,specularTexture,specularColorTexture,transmissionTexture,thicknessTexture,clearcoatTexture,clearcoatRoughnessTexture,clearcoatNormalTexture,anisotropyTexture,sheenColorTexture,sheenRoughnessTexture,iridescenceTexture,iridescenceThicknessTexture,diffuseTransmissionTexture,diffuseTransmissionColorTexture'.split(
-    ',',
-  );
+const TRIPLANAR_UNSUPPORTED = ['bumpTexture', 'displacementTexture'] as const;
 const HINTS: Partial<Record<AuthParam, string>> = {
   profileShapeMm: 'set profileShapeMm to three finite RGB support radii in [0, 12] millimetres',
   scatterMask: 'set scatterMask to a finite number in [0, 1]',
@@ -283,6 +280,7 @@ interface StandardOpts {
 /** Built-in Standard authoring surface with engine-owned parameter defaults. */
 export interface DefaultStandardOptions extends StandardOpts {
   readonly surfaceModule?: never;
+  readonly surfaceWgsl?: never;
   readonly parameters?: never;
   readonly values?: never;
 }
@@ -300,19 +298,34 @@ type CustomForbidden =
       | 'skinned'
     >
   | 'clothWeight';
-export type CustomStandardSurfaceOptions = { readonly [K in CustomForbidden]?: never } & ({
+type CustomStandardSurfaceFor<Allow extends CustomForbidden = never> = {
+  readonly [K in Exclude<CustomForbidden, Allow>]?: never;
+} & {
   readonly [K in 'alphaClip' | 'skinned' | 'planarReflection' | 'forwardOnly']?: boolean;
 } & {
-  readonly surfaceModule: string;
-  readonly parameters: readonly T.MaterialParameter[];
-  readonly values: Readonly<Record<string, T.MaterialValue>>;
+  readonly surfaceModule?: string;
+  readonly surfaceWgsl?: string;
+  readonly parameters?: readonly T.MaterialParameter[];
+  readonly values?: Readonly<Record<string, T.MaterialValue>>;
   readonly sceneDepth?: T.MaterialSceneDepth;
   readonly staticSwitches?: T.MaterialStaticSwitches;
   readonly colorSpace?: T.MaterialColorSpace;
   readonly renderState?: T.MaterialRenderState;
   readonly queue?: number;
-});
-export type StandardOptions = DefaultStandardOptions | CustomStandardSurfaceOptions;
+};
+type CustomStandardSurfaceBase = CustomStandardSurfaceFor;
+export type CustomStandardSurfaceOptions = CustomStandardSurfaceBase;
+type StandardCustomInputFor<Allow extends CustomForbidden = never> =
+  | (CustomStandardSurfaceFor<Allow> & {
+      readonly surfaceModule: string;
+      readonly parameters: readonly T.MaterialParameter[];
+      readonly values: Readonly<Record<string, T.MaterialValue>>;
+    })
+  | (CustomStandardSurfaceFor<Allow> & {
+      readonly surfaceWgsl: string;
+    });
+type StandardCustomInput = StandardCustomInputFor;
+export type StandardOptions = DefaultStandardOptions | StandardCustomInput;
 const PHYS_GROUPS = [
   [
     'clearcoat,clearcoatRoughness,clearcoatNormalScale',
@@ -344,7 +357,7 @@ const DIRECT_KEYS =
   'metallicChannel,roughnessChannel,clearcoat,clearcoatRoughness,clearcoatTexture,clearcoatRoughnessTexture,clearcoatNormalTexture,clearcoatNormalScale,anisotropyStrength,anisotropyRotation,anisotropyTexture,sheenRoughness,sheenColorTexture,sheenRoughnessTexture,diffuseTransmission,diffuseTransmissionTexture,diffuseTransmissionColorTexture,iridescence,iridescenceIor,iridescenceThicknessMinimum,iridescenceThicknessMaximum,iridescenceTexture,iridescenceThicknessTexture,emissiveIntensity,emissiveTexture,baseColorTexture,metallicRoughnessTexture,metallicTexture,roughnessTexture,alphaTexture,alphaChannel,normalTexture,bumpTexture,bumpScale,displacementTexture,occlusionTexture,specularTexture,specularColorTexture,alphaCutoff,transmissionTexture,thicknessTexture,attenuationDistance'.split(
     ',',
   ) as (keyof DefaultStandardOptions)[];
-function stdParams(cs: T.MaterialColorSpace, o: StandardOpts): readonly T.MaterialParameter[] {
+function standardDeclarations(o: StandardOpts): Set<string> {
   const names = new Set(
     'baseColor,metallic,roughness,profileShapeMm,scatterMask,metallicChannel,roughnessChannel,aoChannel,extraChannel,emissive,emissiveIntensity,occlusionStrength,alphaCutoff,alphaHash,shadowAlphaMode,alphaMode,alphaToCoverage,normalScale,bumpScale,displacementScale,displacementBias,displacementMode,specular,specularColor,triplanarSpace,triplanarScale,triplanarSharpness,normalMapSpace,ior'.split(
       ',',
@@ -365,6 +378,12 @@ function stdParams(cs: T.MaterialColorSpace, o: StandardOpts): readonly T.Materi
     if (p.type === 'texture2d' && o[p.name as keyof StandardOpts] !== undefined) names.add(p.name);
   if (o.displacementMode === 'parallax' && o.displacementTexture !== undefined)
     names.add(STANDARD_PARALLAX_HEIGHT_PAIR.host);
+  return names;
+}
+function stdParams(
+  cs: T.MaterialColorSpace,
+  names: ReadonlySet<string>,
+): readonly T.MaterialParameter[] {
   const schema = [
     ...T.STANDARD_MATERIAL_PARAM_SCHEMA.filter((e) => !e.type.startsWith('texture')),
     ...T.STANDARD_MATERIAL_PARAM_SCHEMA.filter((e) => e.type.startsWith('texture')),
@@ -544,19 +563,49 @@ const lightFunctionPreview = (o?: {
     queue: T.RenderQueue.Transparent,
   });
 type PassName = 'forward' | 'deferred' | 'shadow-caster';
-function projectPasses(o: {
+type SurfacePassOptions = {
   readonly sceneDepth?: T.MaterialSceneDepth | undefined;
   readonly forwardOnly?: boolean | undefined;
   readonly surfaceModule: string;
+  readonly surfaceWgsl?: string | undefined;
   readonly renderState?: T.MaterialRenderState | undefined;
   readonly queue?: number | undefined;
   readonly skinned?: boolean | undefined;
   readonly layerPlan?: ReturnType<typeof T.deriveStandardLayerPlan> | undefined;
-}): [T.MaterialPass, ...T.MaterialPass[]] {
+};
+function hashInlineSurfaceWgsl(source: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((ch + i) & 0xffff), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+function passState(nm: PassName, o: SurfacePassOptions) {
+  const rs = o.renderState ?? {},
+    tags = ((rs as Record<string, unknown>).tags ?? {}) as Record<string, string>;
+  const lm = nm === 'shadow-caster' ? 'ShadowCaster' : nm === 'forward' ? 'Forward' : 'Deferred';
+  return {
+    ...(nm === 'shadow-caster' ? shadowCasterRenderState(rs) : rs),
+    tags:
+      o.surfaceModule === DEFAULT_STANDARD_SURFACE_MODULE
+        ? { LightMode: lm, ...tags }
+        : {
+            ...tags,
+            LightMode: lm,
+            SurfaceModule: o.surfaceModule,
+            SurfaceKind: 'standard',
+            GeometryVariant: o.skinned ? 'skinned' : 'rigid',
+            LightingLane: 'direct',
+            ...(o.surfaceWgsl !== undefined ? { SurfaceWgsl: o.surfaceWgsl } : {}),
+          },
+    ...(o.queue !== undefined && { queue: o.queue }),
+  };
+}
+function projectPasses(o: SurfacePassOptions): [T.MaterialPass, ...T.MaterialPass[]] {
   const mk = (nm: PassName): T.MaterialPass => {
-    const rs = o.renderState ?? {},
-      tags = ((rs as Record<string, unknown>).tags ?? {}) as Record<string, string>;
-    const lm = nm === 'shadow-caster' ? 'ShadowCaster' : nm === 'forward' ? 'Forward' : 'Deferred';
     return {
       name: nm,
       program: {
@@ -574,21 +623,7 @@ function projectPasses(o: {
         }),
         moduleSlots: { surface: o.surfaceModule },
       },
-      renderState: {
-        ...(nm === 'shadow-caster' ? shadowCasterRenderState(rs) : rs),
-        tags:
-          o.surfaceModule === DEFAULT_STANDARD_SURFACE_MODULE
-            ? { LightMode: lm, ...tags }
-            : {
-                ...tags,
-                LightMode: lm,
-                SurfaceModule: o.surfaceModule,
-                SurfaceKind: 'standard',
-                GeometryVariant: o.skinned ? 'skinned' : 'rigid',
-                LightingLane: 'direct',
-              },
-        ...(o.queue !== undefined && { queue: o.queue }),
-      },
+      renderState: passState(nm, o),
     };
   };
   if (o.sceneDepth !== undefined) {
@@ -722,6 +757,103 @@ function buildBaseStdValues(
     attenuationColor: [...attCol],
   };
 }
+interface StandardDefinition {
+  readonly parameters: WeakRef<readonly T.MaterialParameter[]>;
+  readonly declaredNames: ReadonlySet<string>;
+  readonly layerPlan: ReturnType<typeof T.deriveStandardLayerPlan>;
+  readonly passes: (T.MaterialPassList | undefined)[];
+}
+
+// A flat asset holds its parameter array directly. Let that array own the
+// definition lifetime without retaining any instance, texture or device.
+const standardDefinitions = new Map<string, StandardDefinition>();
+const retiredDefinitions = new FinalizationRegistry<string>((key) => {
+  // An older generation can retire after a new one was issued for this key.
+  if (standardDefinitions.get(key)?.parameters.deref() === undefined)
+    standardDefinitions.delete(key);
+});
+
+function standardInstance(
+  opts: DefaultStandardOptions,
+  values: Record<string, T.MaterialValue>,
+  transmissive: boolean,
+): T.MaterialRootAsset {
+  const declarations = standardDeclarations(opts);
+  const switches = opts.staticSwitches;
+  const fields = [...declarations].join(',');
+  const key = switches === undefined ? fields : `${fields}|${T.canonicalJson(switches)}`;
+  let definition = standardDefinitions.get(key);
+  let parameters = definition?.parameters.deref();
+  if (definition === undefined || parameters === undefined) {
+    // Defaults may be borrowed arrays from the shared engine schema.
+    parameters = T.freezeJson(
+      T.standardSurfaceParameters(stdParams('linear', declarations)).map((field) =>
+        Array.isArray(field.default) ? { ...field, default: [...field.default] } : field,
+      ),
+    );
+    definition = {
+      parameters: new WeakRef(parameters),
+      declaredNames: new Set(parameters.map((parameter) => parameter.name)),
+      layerPlan: T.deriveStandardLayerPlan(
+        parameters,
+        undefined,
+        T.standardMaterialStaticSwitches(switches),
+      ),
+      passes: [],
+    };
+    standardDefinitions.set(key, definition);
+    retiredDefinitions.register(parameters, key);
+  }
+  for (const name of Object.keys(values)) {
+    if (!definition.declaredNames.has(name)) delete values[name];
+  }
+
+  // Only four built-in combinations. Arbitrary raster overrides stay on
+  // their instance and never enter the shared definition or its key.
+  const variant = (opts.skinned === true ? 1 : 0) | (transmissive ? 2 : 0);
+  let passes = definition.passes[variant];
+  if (passes === undefined) {
+    passes = projectPasses({
+      surfaceModule: DEFAULT_STANDARD_SURFACE_MODULE,
+      renderState: transmissive ? { depthWriteEnabled: false } : undefined,
+      queue: transmissive ? 3002 : undefined,
+      skinned: opts.skinned,
+      // Transmission reads opaque color in the post-backdrop transparent pass (queue 3002).
+      forwardOnly: transmissive,
+      layerPlan: definition.layerPlan,
+    });
+    definition.passes[variant] = T.freezeJson(passes);
+  }
+  if (opts.renderState !== undefined || opts.queue !== undefined) {
+    const state = transmissive
+      ? { depthWriteEnabled: false, ...opts.renderState }
+      : opts.renderState;
+    const effectiveQueue = opts.queue ?? (transmissive ? 3002 : undefined);
+    const result: T.MaterialPass[] = [];
+    for (const pass of passes) {
+      if (pass.name === 'deferred' && state?.blend !== undefined) continue;
+      result.push({
+        ...pass,
+        renderState: passState(pass.name as PassName, {
+          surfaceModule: DEFAULT_STANDARD_SURFACE_MODULE,
+          renderState: state,
+          queue: effectiveQueue,
+        }),
+      });
+    }
+    passes = result as [T.MaterialPass, ...T.MaterialPass[]];
+  }
+  return {
+    kind: 'material',
+    domain: 'surface',
+    colorSpace: 'linear',
+    ...(switches === undefined ? {} : { staticSwitches: switches }),
+    passes,
+    parameters,
+    values,
+  };
+}
+
 function stdDefault(o: DefaultStandardOptions): T.MaterialRootAsset {
   if (
     o.directMultiscattering !== undefined &&
@@ -742,34 +874,7 @@ function stdDefault(o: DefaultStandardOptions): T.MaterialRootAsset {
   validateStdTriplanarAndTrans(o, trans, ior, thick, attCol);
   const values = buildBaseStdValues(o, shape, mask, occ, trans, ior, thick, attCol);
   populateStdExtraValues(values, o);
-  const parameters = T.standardSurfaceParameters(stdParams('linear', o));
-  const decl = new Set(parameters.map((p) => p.name));
-  for (const k of Object.keys(values)) if (!decl.has(k)) delete values[k];
-  const layerPlan = T.deriveStandardLayerPlan(
-    parameters,
-    undefined,
-    T.standardMaterialStaticSwitches(o.staticSwitches),
-  );
-  const rawPasses = projectPasses({
-    surfaceModule: DEFAULT_STANDARD_SURFACE_MODULE,
-    renderState: trans > 0 ? { depthWriteEnabled: false, ...o.renderState } : o.renderState,
-    queue: o.queue,
-    skinned: o.skinned,
-    layerPlan,
-  });
-  const passes = (trans > 0 ? rawPasses.filter((p) => p.name !== 'deferred') : rawPasses) as [
-    T.MaterialPass,
-    ...T.MaterialPass[],
-  ];
-  return definedProps({
-    kind: 'material' as const,
-    domain: 'surface' as const,
-    colorSpace: 'linear' as const,
-    staticSwitches: o.staticSwitches,
-    passes,
-    parameters,
-    values,
-  });
+  return standardInstance(o, values, trans > 0);
 }
 function stdCustom(o: CustomStandardSurfaceOptions): T.MaterialRootAsset {
   if (
@@ -782,21 +887,37 @@ function stdCustom(o: CustomStandardSurfaceOptions): T.MaterialRootAsset {
       'conflict',
       'staticSwitches.alphaClipping',
     );
+  const surfaceWgsl = o.surfaceWgsl;
+  if (
+    surfaceWgsl !== undefined &&
+    (typeof surfaceWgsl !== 'string' || surfaceWgsl.trim().length === 0)
+  ) {
+    throw new Error('Materials.standard: surfaceWgsl must be a non-empty WGSL string');
+  }
+  const surfaceModule =
+    o.surfaceModule ??
+    (surfaceWgsl !== undefined ? `inline::surface_${hashInlineSurfaceWgsl(surfaceWgsl)}` : '');
+  if (surfaceModule.length === 0) {
+    throw new Error('Materials.standard: custom surface requires surfaceModule or surfaceWgsl');
+  }
+  const authoredParams = o.parameters ?? [];
+  const authoredValues = o.values ?? {};
   const sw: T.MaterialStaticSwitches = {
     ...o.staticSwitches,
     alphaClipping: o.alphaClip ?? o.staticSwitches?.alphaClipping ?? false,
     alphaHash: o.staticSwitches?.alphaHash ?? false,
   };
   const layerPlan = T.deriveStandardLayerPlan(
-    o.parameters.filter((p) => p.optional !== true),
+    authoredParams.filter((p) => p.optional !== true),
     undefined,
     T.standardMaterialStaticSwitches(sw),
   );
   const planar = o.planarReflection === true;
-  if (planar && o.parameters.some((p) => p.name === 'planarReflection'))
+  if (planar && authoredParams.some((p) => p.name === 'planarReflection'))
     throw new Error("Materials.standard: 'planarReflection' is engine-owned");
   const passes = projectPasses({
-    surfaceModule: o.surfaceModule,
+    surfaceModule,
+    surfaceWgsl,
     sceneDepth: o.sceneDepth,
     forwardOnly: o.forwardOnly,
     renderState: o.renderState,
@@ -806,8 +927,8 @@ function stdCustom(o: CustomStandardSurfaceOptions): T.MaterialRootAsset {
   });
   const parameters = T.standardSurfaceParameters(
     planar
-      ? [...o.parameters, { name: 'planarReflection', type: 'u32', default: 1, optional: true }]
-      : o.parameters,
+      ? [...authoredParams, { name: 'planarReflection', type: 'u32', default: 1, optional: true }]
+      : authoredParams,
   );
   return definedProps({
     kind: 'material' as const,
@@ -816,7 +937,7 @@ function stdCustom(o: CustomStandardSurfaceOptions): T.MaterialRootAsset {
     colorSpace: o.colorSpace === 'srgb' ? undefined : o.colorSpace,
     passes,
     parameters,
-    values: planar ? { ...o.values, planarReflection: 1 } : o.values,
+    values: planar ? { ...authoredValues, planarReflection: 1 } : authoredValues,
   });
 }
 export function standard(options: StandardOptions): T.MaterialRootAsset {
@@ -826,7 +947,9 @@ export function standard(options: StandardOptions): T.MaterialRootAsset {
     options.staticSwitches?.hair
   )
     throw new Error('Materials.standard: select specialized model through Materials.surface');
-  return options.surfaceModule === undefined ? stdDefault(options) : stdCustom(options);
+  return hasCustomSurface(options)
+    ? stdCustom(options as CustomStandardSurfaceOptions)
+    : stdDefault(options as DefaultStandardOptions);
 }
 type SurfSw = Omit<
   T.MaterialStaticSwitches,
@@ -845,13 +968,15 @@ type SurfSw = Omit<
     >
   >;
 type NoCoat = Partial<Record<Extract<keyof StandardOpts, `clearcoat${string}`>, never>>;
-type LitSurf<Own extends keyof T.MaterialStaticSwitches = never> = (
-  | DefaultStandardOptions
-  | CustomStandardSurfaceOptions
-) & { readonly staticSwitches?: SurfSw & Partial<Record<Own, never>> };
+type LitSurf<
+  Own extends keyof T.MaterialStaticSwitches = never,
+  AllowCustom extends CustomForbidden = never,
+> = (DefaultStandardOptions | StandardCustomInputFor<AllowCustom>) & {
+  readonly staticSwitches?: SurfSw & Partial<Record<Own, never>>;
+};
 type CustPick = Pick<
-  CustomStandardSurfaceOptions,
-  'surfaceModule' | 'parameters' | 'values' | 'forwardOnly'
+  CustomStandardSurfaceBase,
+  'surfaceModule' | 'surfaceWgsl' | 'parameters' | 'values' | 'forwardOnly'
 >;
 export type SurfaceMaterialOptions =
   | ({
@@ -883,36 +1008,62 @@ export type SurfaceMaterialOptions =
         >
       | CustPick
     ))
-  | (({ readonly [K in 'surfaceCoverage' | 'coatingOpacity' | 'queue']?: number } & {
-      readonly renderState?: Pick<T.MaterialRenderState, 'cullMode' | 'fog' | 'depthCompare'>;
+  | ({
       readonly shadingModel: 'thin-translucent';
+      /**
+       * Geometric pane coverage mask in `[0, 1]` (default `1.0`), matching UE 5.9
+       * `ThinTranslucent` `SurfaceCoverage`. Keep at `1.0` for solid glass panes so
+       * physical Fresnel specular reflections stay at full strength; lowering it fades
+       * the entire pane (reflections + transmission) toward empty air.
+       */
+      readonly surfaceCoverage?: number;
+      /**
+       * Opaque surface-layer opacity in `[0, 1]` (default `0.0`), matching UE 5.9
+       * `ThinTranslucent` `Opacity` (frost, dust, painted film over the glass).
+       */
+      readonly coatingOpacity?: number;
+      /** Linear RGB transmission color through the thin glass slab (default `[0.5, 0.5, 0.5]`). */
       readonly transmittanceColor?: readonly [number, number, number];
-    }) &
-      (
-        | Partial<
-            Pick<
-              DefaultStandardOptions,
-              | 'baseColor'
-              | 'roughness'
-              | 'ior'
-              | 'normalTexture'
-              | 'normalScale'
-              | 'emissive'
-              | 'surfaceModule'
-            >
+      readonly queue?: number;
+      readonly renderState?: Pick<T.MaterialRenderState, 'cullMode' | 'fog' | 'depthCompare'>;
+    } & (
+      | Partial<
+          Pick<
+            DefaultStandardOptions,
+            | 'baseColor'
+            | 'roughness'
+            | 'ior'
+            | 'normalTexture'
+            | 'normalScale'
+            | 'emissive'
+            | 'surfaceModule'
+            | 'surfaceWgsl'
           >
-        | CustPick
-      ))
+        >
+      | CustPick
+    ))
   | ({ readonly shadingModel: 'unlit'; readonly baseColor: MaterialColorInput4 } & UnlitOpts)
   | ({ readonly shadingModel: 'default-lit' } & LitSurf & NoCoat)
-  | ({ readonly shadingModel: 'clear-coat' } & LitSurf)
+  | ({
+      readonly shadingModel: 'clear-coat';
+      readonly clearcoat?: number;
+      readonly clearcoatRoughness?: number;
+    } & LitSurf<never, 'clearcoat' | 'clearcoatRoughness'>)
   | ({
       readonly shadingModel: 'two-sided-foliage';
+      readonly diffuseTransmission?: number;
+      readonly diffuseTransmissionColor?: MaterialColorInput3;
       readonly renderState?: T.MaterialRenderState & { readonly cullMode?: 'none' };
-    } & LitSurf<'diffuseTransmission'> &
+    } & LitSurf<'diffuseTransmission', 'diffuseTransmission' | 'diffuseTransmissionColor'> &
       NoCoat)
   | (({ readonly [K in 'profileShapeMm' | 'scatterMask']?: never } & {
-      readonly shadingModel: 'subsurface' | 'preintegrated-skin';
+      readonly shadingModel: 'subsurface';
+      readonly subsurfaceColor?: MaterialColorInput3;
+      readonly subsurfaceOpacity?: number;
+    }) &
+      LitSurf<'subsurfaceDiffusion'>)
+  | (({ readonly [K in 'profileShapeMm' | 'scatterMask']?: never } & {
+      readonly shadingModel: 'preintegrated-skin';
       readonly subsurfaceColor?: MaterialColorInput3;
       readonly subsurfaceOpacity?: number;
     }) &
@@ -926,7 +1077,13 @@ export type SurfaceMaterialOptions =
       readonly profileShapeMm?: never;
     } & LitSurf<'subsurfaceDiffusion'> &
       NoCoat)
-  | ({ readonly shadingModel: 'cloth'; readonly clothWeight?: number } & LitSurf<'sheen'> & NoCoat);
+  | ({
+      readonly shadingModel: 'cloth';
+      readonly clothWeight?: number;
+      readonly sheenColor?: MaterialColorInput3;
+      readonly sheenRoughness?: number;
+    } & LitSurf<'sheen', 'clothWeight' | 'sheenColor' | 'sheenRoughness'> &
+      NoCoat);
 export type ShadingModel = SurfaceMaterialOptions['shadingModel'];
 function modParams(
   auth: readonly T.MaterialParameter[],
@@ -952,13 +1109,16 @@ const withInputs = (
   parameters: modParams(root.parameters ?? [], inp, m),
   values: { ...root.values, ...inp },
 });
+const hasCustomSurface = (
+  o: object & { readonly surfaceModule?: string; readonly surfaceWgsl?: string },
+): boolean => o.surfaceModule !== undefined || o.surfaceWgsl !== undefined;
 const buildSurf = (
-  o: object & { readonly surfaceModule?: string },
+  o: object & { readonly surfaceModule?: string; readonly surfaceWgsl?: string },
   extra: Record<string, unknown>,
   defOvr?: Record<string, unknown>,
   custOvr?: Partial<CustomStandardSurfaceOptions>,
 ): T.MaterialRootAsset =>
-  o.surfaceModule !== undefined
+  hasCustomSurface(o)
     ? stdCustom({ ...(o as CustomStandardSurfaceOptions), ...extra, ...custOvr })
     : stdDefault({ ...defOvr, ...(o as DefaultStandardOptions), ...extra });
 const PHYS_MODELS = {
@@ -998,6 +1158,7 @@ function buildThinTranslucentSurface(
     o,
     {
       queue: q,
+      ...(hasCustomSurface(o) ? { staticSwitches: { thinTranslucent: true } } : {}),
       renderState: {
         ...o.renderState,
         depthWriteEnabled: false,
@@ -1024,6 +1185,41 @@ function buildThinTranslucentSurface(
   };
 }
 
+function buildSubsurfaceProfileSurface(
+  o: Extract<SurfaceMaterialOptions, { readonly shadingModel: 'subsurface-profile' }>,
+): T.MaterialRootAsset {
+  const shape = T.subsurfaceProfileShape(T.DEFAULT_SKIN_PROFILE);
+  if (!shape) throw new Error('invalid skin profile');
+  const inp = { profileShapeMm: shape, scatterMask: o.scatterMask ?? 1 };
+  chkSubsurface(inp.profileShapeMm, inp.scatterMask);
+  const root = buildSurf(
+    o,
+    { staticSwitches: { ...o.staticSwitches, subsurfaceDiffusion: true } },
+    { ...inp, metallic: 0 },
+    !hasCustomSurface(o)
+      ? undefined
+      : {
+          parameters: modParams(
+            (o as CustomStandardSurfaceOptions).parameters ?? [],
+            inp,
+            'subsurface-profile',
+          ),
+          values: { ...(o as CustomStandardSurfaceOptions).values, ...inp },
+        },
+  );
+  return {
+    ...root,
+    ...(o.profile !== undefined && { subsurfaceProfile: o.profile }),
+    ...(o.scatterMaskTexture !== undefined && {
+      parameters: [
+        ...(root.parameters ?? []),
+        { name: 'scatterMaskTexture', type: 'texture' as const },
+      ],
+      values: { ...root.values, scatterMaskTexture: o.scatterMaskTexture },
+    }),
+  };
+}
+
 function buildSubsurfaceFamilySurface(
   o: Extract<
     SurfaceMaterialOptions,
@@ -1031,32 +1227,7 @@ function buildSubsurfaceFamilySurface(
   >,
 ): T.MaterialRootAsset {
   if (o.shadingModel === 'subsurface-profile') {
-    const shape = T.subsurfaceProfileShape(T.DEFAULT_SKIN_PROFILE);
-    if (!shape) throw new Error('invalid skin profile');
-    const inp = { profileShapeMm: shape, scatterMask: o.scatterMask ?? 1 };
-    chkSubsurface(inp.profileShapeMm, inp.scatterMask);
-    const root = buildSurf(
-      o,
-      { staticSwitches: { ...o.staticSwitches, subsurfaceDiffusion: true } },
-      { ...inp, metallic: 0 },
-      o.surfaceModule === undefined
-        ? undefined
-        : {
-            parameters: modParams(o.parameters, inp, 'subsurface-profile'),
-            values: { ...o.values, ...inp },
-          },
-    );
-    return {
-      ...root,
-      ...(o.profile !== undefined && { subsurfaceProfile: o.profile }),
-      ...(o.scatterMaskTexture !== undefined && {
-        parameters: [
-          ...(root.parameters ?? []),
-          { name: 'scatterMaskTexture', type: 'texture' as const },
-        ],
-        values: { ...root.values, scatterMaskTexture: o.scatterMaskTexture },
-      }),
-    };
+    return buildSubsurfaceProfileSurface(o);
   }
   if (
     o.profileShapeMm !== undefined ||
@@ -1069,25 +1240,56 @@ function buildSubsurfaceFamilySurface(
     subsurfaceOpacity: o.subsurfaceOpacity ?? (o.shadingModel === 'preintegrated-skin' ? 0.35 : 1),
   };
   chkUnit(inp.subsurfaceOpacity, 'Materials.surface: invalid subsurfaceOpacity');
+  const hasClearcoatInput =
+    o.shadingModel === 'subsurface' && Object.keys(o).some((k) => k.startsWith('clearcoat'));
   const sw = {
     ...o.staticSwitches,
     subsurfaceDiffusion: false,
     ...(o.shadingModel === 'preintegrated-skin'
       ? { preintegratedSkin: true }
       : { subsurface: true }),
+    ...(hasClearcoatInput ? { clearcoat: true } : {}),
   };
   const root = buildSurf(
     o,
     { staticSwitches: sw },
     undefined,
-    o.surfaceModule === undefined
+    !hasCustomSurface(o)
       ? undefined
       : {
-          parameters: modParams(o.parameters, inp, o.shadingModel),
-          values: { ...inp, ...o.values },
+          parameters: modParams(
+            (o as CustomStandardSurfaceOptions).parameters ?? [],
+            inp,
+            o.shadingModel,
+          ),
+          values: { ...inp, ...(o as CustomStandardSurfaceOptions).values },
         },
   );
-  return o.surfaceModule === undefined ? withInputs(root, inp, o.shadingModel) : root;
+  return !hasCustomSurface(o) ? withInputs(root, inp, o.shadingModel) : root;
+}
+
+function customPhysicalLayerValues(
+  o: Extract<
+    SurfaceMaterialOptions,
+    { readonly shadingModel: 'clear-coat' | 'two-sided-foliage' | 'cloth' }
+  >,
+  defs: Readonly<Record<string, T.MaterialValue>>,
+): Record<string, T.MaterialValue> {
+  const out: Record<string, T.MaterialValue> = { ...defs };
+  if (o.shadingModel === 'clear-coat') {
+    if (o.clearcoat !== undefined) out.clearcoat = o.clearcoat;
+    if (o.clearcoatRoughness !== undefined) out.clearcoatRoughness = o.clearcoatRoughness;
+  } else if (o.shadingModel === 'two-sided-foliage') {
+    if (o.diffuseTransmission !== undefined) out.diffuseTransmission = o.diffuseTransmission;
+    if (o.diffuseTransmissionColor !== undefined) {
+      out.diffuseTransmissionColor = toLinColor(o.diffuseTransmissionColor, 3);
+    }
+  } else {
+    if (o.clothWeight !== undefined) out.clothWeight = o.clothWeight;
+    if (o.sheenColor !== undefined) out.sheenColor = toLinColor(o.sheenColor, 3);
+    if (o.sheenRoughness !== undefined) out.sheenRoughness = o.sheenRoughness;
+  }
+  return out;
 }
 
 function buildPhysicalLayerSurface(
@@ -1114,7 +1316,7 @@ function buildPhysicalLayerSurface(
       ? { renderState: { ...o.renderState, cullMode: 'none' as const } }
       : o.renderState && { renderState: o.renderState }),
   };
-  if (o.surfaceModule === undefined) {
+  if (!hasCustomSurface(o)) {
     const root = stdDefault({ ...defs, ...o, ...st } as DefaultStandardOptions);
     return o.shadingModel === 'cloth'
       ? withInputs(
@@ -1124,11 +1326,13 @@ function buildPhysicalLayerSurface(
         )
       : root;
   }
+  const mergedVals = customPhysicalLayerValues(o, defs);
+  const custom = o as unknown as CustomStandardSurfaceOptions;
   return stdCustom({
-    ...o,
+    ...custom,
     ...st,
-    parameters: modParams(o.parameters, defs, o.shadingModel),
-    values: { ...defs, ...o.values },
+    parameters: modParams(custom.parameters ?? [], defs, o.shadingModel),
+    values: { ...mergedVals, ...custom.values },
   });
 }
 
@@ -1147,7 +1351,11 @@ function validateSurfaceSwitches(o: SurfaceMaterialOptions): void {
         throw new Error(`Materials.surface: select ${k} through shadingModel`);
     }
   }
-  if (o.shadingModel !== 'clear-coat' && Object.keys(o).some((k) => k.startsWith('clearcoat')))
+  if (
+    o.shadingModel !== 'clear-coat' &&
+    o.shadingModel !== 'subsurface' &&
+    Object.keys(o).some((k) => k.startsWith('clearcoat'))
+  )
     throw new Error("Materials.surface: clearcoat inputs require shadingModel 'clear-coat'");
 }
 
@@ -1260,9 +1468,10 @@ function decal(o: DecalOptions): T.MaterialRootAsset {
     kind: 'material',
     domain: 'decal',
     colorSpace: 'linear',
-    parameters: stdParams('linear', { ...o, baseColor: o.baseColor ?? [1, 1, 1, 1] }).filter((p) =>
-      Object.hasOwn(values, p.name),
-    ),
+    parameters: stdParams(
+      'linear',
+      standardDeclarations({ ...o, baseColor: o.baseColor ?? [1, 1, 1, 1] }),
+    ).filter((p) => Object.hasOwn(values, p.name)),
     values,
   };
   T.assertMaterialAsset(mat, 'Materials.decal');

@@ -33,11 +33,12 @@ import {
 import type { Continuity, NurbsCurve, NurbsSurface, PatchSide } from './nurbs';
 import type { Point2 } from './primitives';
 import type { Coverage, Issue } from './report';
+import { getExportedVertexDomain } from './rust-mesh-export';
 
 /**
  * Surface-quality views: zebra stripes, Gaussian and mean curvature
  * shading and curvature combs. Values come from the exact NURBS patch where a render
- * vertex still lies on one (found through its uv1 normalized patch coordinates), else
+ * vertex still lies on one (using its normalized patch coordinates), else
  * from a quadric fitted to the vertex's mesh neighbourhood around its smoothed normal.
  */
 export interface SurfaceField {
@@ -73,8 +74,12 @@ export function coloredMesh(colored: ColoredTriangles): Result<MeshAsset, Modeli
 export interface SurfaceFieldOptions {
   /** Largest distance between a render vertex and its patch point to count as exact (default 2e-5 m). */
   readonly tolerance?: number;
-  /** MeshAsset attribute holding the normalized patch domain (default `uv1`; BK56 may move it to `uv2`..`uv7`). */
-  readonly domain?: 'uv1' | 'uv2' | 'uv3' | 'uv4' | 'uv5' | 'uv6' | 'uv7';
+  /**
+   * Defaults to the export's local patch data. Across a worker boundary, pass the
+   * exported sidecar.vertexDomain ([patchId, u, v] per vertex). Name a texture
+   * channel only when the source deliberately stores patch parameters there.
+   */
+  readonly domain?: Float32Array | 'uv1' | 'uv2' | 'uv3' | 'uv4' | 'uv5' | 'uv6' | 'uv7';
 }
 
 function invalid(expected: string, detail: Record<string, unknown>): ModelingError {
@@ -117,7 +122,7 @@ function meshTriangles(mesh: MeshAsset): Result<Uint32Array, ModelingError> {
 }
 
 /**
- * Normals and curvatures of every render vertex. Exact where the vertex's uv1 maps to a
+ * Normals and curvatures of every render vertex. Exact where its patch parameters map to a
  * point of one of `surfaces` within `tolerance` (normals then follow the mesh side);
  * elsewhere the mesh normal and a quadric fit over the vertex's one-ring (two-ring when
  * the one-ring has fewer than five vertices), with vertices welded by position and
@@ -139,9 +144,24 @@ export function surfaceField(
     mesh.attributes.normal instanceof Float32Array && mesh.attributes.normal.length === count * 3
       ? mesh.attributes.normal
       : undefined;
-  const carrier = mesh.attributes[options.domain ?? 'uv1'];
-  const domainUv =
-    carrier instanceof Float32Array && carrier.length === count * 2 ? carrier : undefined;
+  const domain = options.domain ?? getExportedVertexDomain(mesh);
+  let domainUv: Float32Array | undefined;
+  if (typeof domain === 'string') {
+    const carrier = mesh.attributes[domain];
+    if (!(carrier instanceof Float32Array) || carrier.length !== count * 2)
+      return err(invalid('the named patch channel holds one UV pair per vertex', { domain }));
+    domainUv = carrier;
+  } else if (domain !== undefined) {
+    if (!(domain instanceof Float32Array) || domain.length !== count * 3)
+      return err(
+        invalid('vertexDomain holds one patch id and UV pair per vertex', { vertices: count }),
+      );
+    domainUv = new Float32Array(count * 2);
+    for (let i = 0; i < count; i++) {
+      domainUv[i * 2] = domain[i * 3 + 1] as number;
+      domainUv[i * 2 + 1] = domain[i * 3 + 2] as number;
+    }
+  }
   return unwrapFf(
     rustFfSurfaceField(
       {
@@ -633,22 +653,21 @@ export interface FeatureLine {
 export interface FairnessOptions {
   /** Curvature samples along each curve (default 256, 16 to 4096). */
   readonly samples?: number;
-  /** Inflections allowed per curve (default 0). */
+  /** Optional cap on undeclared inflections per curve (unset by default: measured without failing). */
   readonly maxInflections?: number;
   /**
    * A curvature spike is a local peak that rises above both neighbouring valleys by
    * more than `spike` times the curve's median curvature (at least 1 / length) and is
    * narrower than a fifth of the curve, or one of three or more maxima that each stand
-   * that far above their troughs, which is a ripple of any wavelength (default 0.5).
+   * that far above their troughs, which is a ripple of any wavelength. Measured at 0.5
+   * when omitted; fails `pass` only when explicitly set.
    */
   readonly spike?: number;
-  /** Largest curvature rate |dk/ds|, 1/m^2 (per scene; default none). */
+  /** Largest curvature rate |dk/ds|, 1/m^2 (unset by default: measured without failing). */
   readonly maxCurvatureRate?: number;
   /**
-   * Largest rate ratio |dk/ds| x length / max curvature, dimensionless (default 15): a
-   * quarter ellipse of axis ratio 3.3 reaches 8, a fair arc under 1, a densely
-   * interpolated noisy trace over 50. Near-straight curves (max curvature x length below
-   * 0.05, a sagitta of about a hundredth of the length) count as straight (ratio 0).
+   * Optional cap on rate ratio |dk/ds| x length / max curvature, dimensionless (unset by default:
+   * measured without failing). Near-straight curves (max curvature x length below 0.05) report ratio 0.
    */
   readonly maxRateRatio?: number;
 }
@@ -676,7 +695,7 @@ export interface SurfaceQualityOptions {
    * 'trim' edges along a trim loop.
    */
   readonly classes?: Partial<Readonly<Record<EdgeClass, EdgeLimits>>>;
-  /** Continuity a shared edge must reach unless a feature line on it says otherwise (default G1). */
+  /** Optional continuity a shared edge must reach unless a feature line or transition says otherwise (unset by default: measured without failing). */
   readonly continuity?: Continuity;
   /** Sides closer than this are adjacent and get measured (default 1e-3 m, at least 10 x position). */
   readonly adjacency?: number;
@@ -690,8 +709,8 @@ export interface SurfaceQualityOptions {
   /** Samples per patch side (default 16, 2 to 256). */
   readonly samples?: number;
   /**
-   * Control net limit: [longer direction, shorter direction] (default [8, 6]); a blend
-   * transition's net is judged across only (its shorter direction).
+   * Optional control net limit: [longer direction, shorter direction] (unset by default: no
+   * automatic density cap); when specified, a blend transition's net is checked across only.
    */
   readonly maxNet?: readonly [number, number];
   readonly fairness?: FairnessOptions;
@@ -709,7 +728,8 @@ export interface SurfaceDensity {
   readonly name: string;
   /** Control points along u and v. */
   readonly net: readonly [number, number];
-  readonly pass: boolean;
+  /** Present only when `maxNet` was explicitly requested; omitted when unbounded. */
+  readonly pass?: boolean;
 }
 
 /** Where the largest deviation of one measure occurs: side parameter (normalized) and point. */
@@ -735,16 +755,17 @@ export interface ContinuityEdge {
   readonly gap: Worst;
   readonly angle: Worst;
   readonly curvature: Worst;
-  /** Largest jump of the cross-edge curvature rate (1/m^2), measured where the edge is G2. */
-  readonly rate: Worst;
+  /** Largest jump of the cross-edge curvature rate (1/m^2), measured where the edge is G2 or whenever an explicit rate / rateRatio limit is requested; omitted when unmeasured. */
+  readonly rate?: Worst;
   readonly class: EdgeClass;
   readonly achieved: Continuity | 'none';
-  readonly required: Continuity;
+  readonly required?: Continuity;
   /** The feature line that sets `required`, when one runs along the edge. */
   readonly feature?: string;
   /** True when that feature line declares a designed break (G0). */
   readonly designedBreak: boolean;
-  readonly pass: boolean;
+  /** Present only when a continuity requirement or explicit metric limit applies; omitted for measurement-only calls. */
+  readonly pass?: boolean;
 }
 
 export interface CurvePlace {
@@ -768,7 +789,8 @@ export interface CurveFairness {
   readonly curvatureRate: number;
   readonly rateRatio: number;
   readonly rateAt: CurvePlace;
-  readonly pass: boolean;
+  /** Present only when at least one explicit fairness limit was requested; omitted for measurement-only calls. */
+  readonly pass?: boolean;
 }
 
 export type SurfaceQualityCode =
@@ -782,7 +804,8 @@ export type SurfaceQualityCode =
   | 'nothing-checked';
 
 export interface SurfaceQualityReport {
-  readonly pass: boolean;
+  /** Present only when at least one checkable constraint (or empty-input `nothing-checked`) applies; omitted for measurement-only calls. */
+  readonly pass?: boolean;
   readonly thresholds: {
     readonly position: number;
     readonly angle: number;
@@ -790,14 +813,14 @@ export interface SurfaceQualityReport {
     readonly curvature?: number;
     readonly rate: number;
     readonly classes: Partial<Readonly<Record<EdgeClass, EdgeLimits>>>;
-    readonly continuity: Continuity;
+    readonly continuity?: Continuity;
     readonly adjacency: number;
     readonly reach: number;
-    readonly maxNet: readonly [number, number];
-    readonly maxInflections: number;
-    readonly spike: number;
+    readonly maxNet?: readonly [number, number];
+    readonly maxInflections?: number;
+    readonly spike?: number;
     readonly maxCurvatureRate?: number;
-    readonly maxRateRatio: number;
+    readonly maxRateRatio?: number;
   };
   readonly surfaces: readonly SurfaceDensity[];
   readonly edges: readonly ContinuityEdge[];

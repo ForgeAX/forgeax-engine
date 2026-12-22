@@ -1,4 +1,5 @@
 import { type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { attachDrawing, intersectThreeView, scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import { BOARD, LANDMARK, outlineDrawing, part } from './reference.ts';
 
 /**
@@ -67,7 +68,7 @@ const DRESS_CENTER_X = 0.005;
 export function buildHair(): Model {
   const m = model();
   // The back view sees the whole hair width (the front shows the face notch).
-  m.threeView(outlineDrawing({ back: 'hair', right: 'hair' }), ['back', 'right'], { label: 'hair', material: 'hair' });
+  intersectThreeView(m, outlineDrawing({ back: 'hair', right: 'hair' }), ['back', 'right'], { label: 'hair', material: 'hair' });
   return m;
 }
 
@@ -77,8 +78,8 @@ export function buildHead(): Model {
   const front = -part('right', 'face').bounds[0];
   const radii: Tuple3 = [face.size[0] / 2, (lm('crown') - lm('chin')) / 2 - 0.004, 0.13];
   m.sphere({ radius: 1, widthSegments: 16, heightSegments: 12, tag: 'head', material: 'skin' });
-  m.scale(sel.tag('head'), radii);
-  m.translate(sel.tag('head'), [face.center[0], lm('chin') + radii[1] + 0.002, front - radii[2]]);
+  m.transform(sel.tag('head'), scaleMatrix(radii));
+  m.transform(sel.tag('head'), [1, 0, 0, face.center[0], 0, 1, 0, lm('chin') + radii[1] + 0.002, 0, 0, 1, front - radii[2]]);
   return m;
 }
 
@@ -159,13 +160,13 @@ export function buildLeg(side: 'l' | 'r'): Model {
 
 export function buildShoe(side: 'l' | 'r'): Model {
   const m = model();
-  m.threeView(outlineDrawing({ front: `shoe-${side}`, right: 'shoes' }, 0.003), ['front', 'right'], { label: `shoe-${side}`, material: 'shoe' });
+  intersectThreeView(m, outlineDrawing({ front: `shoe-${side}`, right: 'shoes' }, 0.003), ['front', 'right'], { label: `shoe-${side}`, material: 'shoe' });
   return m;
 }
 
 export function buildTail(): Model {
   const m = model();
-  m.threeView(outlineDrawing({ front: 'tail', right: 'tail' }), ['front', 'right'], { label: 'tail', material: 'navy' });
+  intersectThreeView(m, outlineDrawing({ front: 'tail', right: 'tail' }), ['front', 'right'], { label: 'tail', material: 'navy' });
   return m;
 }
 
@@ -219,13 +220,13 @@ export function buildBlockout(
   checkpoints: Readonly<Record<string, string>> = PART_CHECKPOINTS,
 ): Model {
   const m = model();
-  m.drawing(BOARD);
+  attachDrawing(m, BOARD);
   for (const [name, build] of parts) {
     m.append(build(), { label: name, tag: name });
     const point = checkpoints[name];
     if (point !== undefined) m.checkpoint(point);
   }
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 1 });
   return m;
 }

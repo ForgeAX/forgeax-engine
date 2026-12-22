@@ -16,7 +16,7 @@ fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
 fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   var parameters: VfxParameters;
   _ = parameters.intensity;
-  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let life = saturate((*particle).age / (*particle).lifetime);
   let enter = smoothstep(0.0, 0.12, life);
   let leave = 1.0 - smoothstep(0.85, 1.0, life);
   let pulse = 0.94 + sin(life * 18.849556) * 0.06;

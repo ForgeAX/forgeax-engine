@@ -51,7 +51,8 @@ export type CornerChannelName =
   | 'uv5'
   | 'uv6'
   | 'uv7'
-  | 'color';
+  | 'color'
+  | 'domain';
 
 export const CORNER_CHANNEL_DIMENSIONS: Readonly<Record<CornerChannelName, number>> = {
   uv0: 2,
@@ -63,6 +64,7 @@ export const CORNER_CHANNEL_DIMENSIONS: Readonly<Record<CornerChannelName, numbe
   uv6: 2,
   uv7: 2,
   color: 4,
+  domain: 3,
 };
 
 type FaceAttributes = Pick<
@@ -103,6 +105,16 @@ interface CornerChannel {
   readonly dim: number;
   values: Float32Array;
   set: Uint8Array;
+}
+
+/** The next unused surface id follows the largest id present, including noncontiguous ids. */
+export function nextPatchId(domain: CornerChannel | undefined, halfHighWater: number): number {
+  if (domain === undefined) return 0;
+  let next = 0;
+  for (let h = 0; h < halfHighWater; h++) {
+    if (domain.set[h]) next = Math.max(next, Math.round(domain.values[h * domain.dim] ?? 0) + 1);
+  }
+  return next;
 }
 
 const ALIVE = 0x80000000;
@@ -186,6 +198,7 @@ export class EditMesh {
   fFlags = new Uint8Array(0);
   fTags = new Uint32Array(0);
   tagWords = 1;
+  patchCount = 0;
 
   readonly channels = new Map<CornerChannelName, CornerChannel>();
   readonly tagNames: string[] = [];
@@ -549,6 +562,7 @@ export class EditMesh {
     copy.fFlags = this.fFlags.slice();
     copy.fTags = this.fTags.slice();
     copy.tagWords = this.tagWords;
+    copy.patchCount = this.patchCount;
     for (const [name, channel] of this.channels) {
       copy.channels.set(name, {
         dim: channel.dim,
@@ -590,6 +604,7 @@ export class EditMesh {
     keepEdgesAndCorners = true,
   ): { mesh: EditMesh; vertexMap: Int32Array; faceMap: Int32Array } {
     const out = new EditMesh();
+    out.patchCount = this.patchCount;
     const labels = new Int32Array(this.labelNames.length);
     const roles = new Int32Array(this.roleNames.length);
     const materials = new Int32Array(this.materialNames.length);

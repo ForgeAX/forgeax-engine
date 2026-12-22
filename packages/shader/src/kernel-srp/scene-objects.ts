@@ -10,7 +10,10 @@ import {
   OBJ_FLAG_CAST_SHADOW,
   OBJ_FLAG_FRUSTUM_CULLED,
   OBJ_FLAG_MASKED,
+  OBJ_FLAG_RAY_TRACING_FAR_FIELD,
   OBJ_FLAG_RECEIVE_SHADOW,
+  OBJ_FLAG_RT_ONLY,
+  OBJ_FLAG_SKIP_RT,
   OBJ_FLAG_STATIC,
   OBJ_FLAG_TRANSPARENT,
   OBJ_FLAG_VISIBLE,
@@ -39,6 +42,12 @@ export interface KernelSceneObjectInput {
   /** Optional mobility hint (`'static'` admits the caster to the persistent static shadow layer). */
   readonly mobility?: 'static' | 'dynamic' | undefined;
   readonly lodFade?: number | undefined;
+  /** UE 5.9.0 `ERayTracingSceneLayer::FarField` opt-in for distant coarse landscape/architecture proxies. */
+  readonly rayTracingFarField?: boolean | undefined;
+  /** Exclude this raster row from ray tracing and Surface Cache (e.g. discrete raster LOD slots). */
+  readonly skipRayTracing?: boolean | undefined;
+  /** Admit this row only to ray tracing and Surface Cache (paired with `visible: false`). */
+  readonly rayTracingOnly?: boolean | undefined;
   /** Optional unsigned 16-bit render-order priority (`[0, 65535]`, defaults to `entityId & 0xffff`). */
   readonly renderOrder?: number | undefined;
 }
@@ -57,7 +66,10 @@ export function sceneObjectFlags(
     (obj.frustumCulled !== false ? OBJ_FLAG_FRUSTUM_CULLED : 0) |
     (transparent ? OBJ_FLAG_TRANSPARENT : 0) |
     (masked || (obj.lodFade !== undefined && obj.lodFade !== 0) ? OBJ_FLAG_MASKED : 0) |
-    (isStatic ? OBJ_FLAG_STATIC : 0)
+    (isStatic ? OBJ_FLAG_STATIC : 0) |
+    (obj.rayTracingFarField === true ? OBJ_FLAG_RAY_TRACING_FAR_FIELD : 0) |
+    (obj.skipRayTracing === true ? OBJ_FLAG_SKIP_RT : 0) |
+    (obj.rayTracingOnly === true ? OBJ_FLAG_RT_ONLY : 0)
   );
 }
 
@@ -820,7 +832,7 @@ export class KernelSceneObjects {
 
   private count(row: SceneObjectRecord, sign: number): void {
     if ((row.objFlags & VISIBLE_TRANSPARENT) === VISIBLE_TRANSPARENT) this.transparent += sign;
-    if (row.skinned) this.skinned += sign;
+    if (row.skinned && (row.objFlags & OBJ_FLAG_RT_ONLY) === 0) this.skinned += sign;
     if ((row.objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER) {
       if ((row.objFlags & OBJ_FLAG_STATIC) !== 0) this.staticShadowCasters += sign;
       else this.dynamicShadowCasters += sign;

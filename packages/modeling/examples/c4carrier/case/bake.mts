@@ -7,7 +7,7 @@ import { execSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PNG } from 'pngjs';
-import { bakeMapsParallel } from '@forgeax/engine-modeling';
+import { bakeMapsParallel } from '@forgeax/engine-modeling/bake';
 import { bakeWorkers } from '@forgeax/engine-modeling/tools';
 import { bakeSettings } from '../asset.ts';
 
@@ -37,8 +37,8 @@ const out = {
   command: `node examples/c4carrier/case/bake.mts ${outDir} ${N} ${SPP} ${RAYS} ${WORKERS}`,
   commit: execSync('git rev-parse HEAD', { cwd: new URL('.', import.meta.url).pathname }).toString().trim(),
   resolution: N, samples: SPP, aoRays: RAYS, workers: WORKERS, ms, settings,
-  pass: B.pass, issues: B.issues, provenance: B.provenance, report: B.report, diagnostics: B.diagnostics,
+  issues: B.issues, provenance: B.provenance, report: B.report, diagnostics: B.diagnostics,
 };
 writeFileSync(join(outDir, 'bake.json'), JSON.stringify(out, null, 1));
 const m = (B.report as { metrics?: Record<string, unknown> }).metrics ?? {};
-console.log('ms', ms, 'covered', m.covered, 'rayHits', m.rayHits, 'nearest', m.nearest, 'hardEdges', m.hardEdges, 'pass', B.pass, 'issues', JSON.stringify(B.issues).slice(0, 800));
+console.log('ms', ms, 'covered', m.covered, 'rayHits', m.rayHits, 'nearest', m.nearest, 'hardEdges', m.hardEdges, 'issues', JSON.stringify(B.issues).slice(0, 800));

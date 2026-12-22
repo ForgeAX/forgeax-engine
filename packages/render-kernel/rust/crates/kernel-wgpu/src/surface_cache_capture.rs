@@ -8,7 +8,8 @@ use super::executor_types::{
     BINDING_KIND_SCENE_SC_ALBEDO_ATLAS, BINDING_KIND_SCENE_SC_CARDS,
     BINDING_KIND_SCENE_SC_CARD_PAGES, BINDING_KIND_SCENE_SC_DEPTH_ATLAS,
     BINDING_KIND_SCENE_SC_DIRECT_ATLAS, BINDING_KIND_SCENE_SC_DIRECT_STORAGE,
-    BINDING_KIND_SCENE_SC_EMISSIVE_ATLAS, BINDING_KIND_SCENE_SC_FINAL_ATLAS,
+    BINDING_KIND_SCENE_SC_EMISSIVE_ATLAS, BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED,
+    BINDING_KIND_SCENE_SC_FEEDBACK_RAW, BINDING_KIND_SCENE_SC_FINAL_ATLAS,
     BINDING_KIND_SCENE_SC_FINAL_STORAGE, BINDING_KIND_SCENE_SC_INDIRECT_ATLAS,
     BINDING_KIND_SCENE_SC_INDIRECT_STORAGE, BINDING_KIND_SCENE_SC_MESH_CARDS,
     BINDING_KIND_SCENE_SC_NORMAL_ATLAS, BINDING_KIND_SCENE_SC_PAGE_STATE,
@@ -58,6 +59,12 @@ struct FsOut {
   @location(3) emissive_out: vec4<f32>,
 };
 
+struct FsLightingOut {
+  @location(0) direct_out: vec4<f32>,
+  @location(1) indirect_out: vec4<f32>,
+  @location(2) final_out: vec4<f32>,
+};
+
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {
   let q = s_quads[ii];
@@ -97,6 +104,25 @@ fn fs_main(in: VsOut) -> FsOut {
   out.albedo_out = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(albedo.rgb, 1.0), valid);
   out.normal_out = select(vec4<f32>(0.5, 0.5, 0.0, 0.0), vec4<f32>(normal.xy, 0.0, 0.0), valid);
   out.emissive_out = select(
+    vec4<f32>(0.0, 0.0, 0.0, 0.0),
+    vec4<f32>(max(emissive.rgb, vec3<f32>(0.0)), 1.0),
+    valid,
+  );
+  return out;
+}
+
+@fragment
+fn fs_copy_lighting(in: VsOut) -> FsLightingOut {
+  let lo = vec2<i32>(in.src_bounds.xy);
+  let hi = max(lo, vec2<i32>(in.src_bounds.zw) - vec2<i32>(1, 1));
+  let coord = clamp(vec2<i32>(floor(in.src_px)), lo, hi);
+  let normal = textureLoad(t_cap_normal, coord, 0);
+  let emissive = textureLoad(t_cap_emissive, coord, 0);
+  let valid = normal.w > 0.5;
+  var out: FsLightingOut;
+  out.direct_out = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  out.indirect_out = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  out.final_out = select(
     vec4<f32>(0.0, 0.0, 0.0, 0.0),
     vec4<f32>(max(emissive.rgb, vec3<f32>(0.0)), 1.0),
     valid,
@@ -230,6 +256,11 @@ fn build_card_capture_view_uniform(
         ((cap.capture_rect.w & 0xFFFF) | ((cap.capture_rect.h & 0xFFFF) << 16)) as u32;
     f[180] = f32::from_bits(KERNEL_VIEW_FLAG_IS_ORTHO);
     f[181] = f32::from_bits(viewport_packed);
+    // frame_time_viewport (f[500..504]) carries elapsed_seconds & capture rect dimensions.
+    f[500] = cap.elapsed_seconds;
+    f[501] = cap.elapsed_seconds;
+    f[502] = cap.capture_rect.w as f32;
+    f[503] = cap.capture_rect.h as f32;
     // translated_world_origin (f[504..508]) stays [0,0,0,0] so world positions stay unshifted.
     let mut out = [0u8; VIEW_UNIFORM_SLOT_STRIDE as usize];
     for (i, val) in f.iter().enumerate() {
@@ -357,6 +388,22 @@ impl WgpuKernelExecutor {
                         resource: b.as_entire_binding(),
                     })
             }
+            BINDING_KIND_SCENE_SC_FEEDBACK_RAW => {
+                self.surface_cache
+                    .feedback_raw_buffer()
+                    .map(|b| wgpu::BindGroupEntry {
+                        binding: slot,
+                        resource: b.as_entire_binding(),
+                    })
+            }
+            BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED => {
+                self.surface_cache
+                    .feedback_compacted_buffer()
+                    .map(|b| wgpu::BindGroupEntry {
+                        binding: slot,
+                        resource: b.as_entire_binding(),
+                    })
+            }
             _ => None,
         }
     }
@@ -364,7 +411,11 @@ impl WgpuKernelExecutor {
     /// Ensures the `LumenCardCopyPS` render pipeline and transient capture buffers are ready,
     /// then encodes `kernel.sc.card_capture` (512x512 Reverse-Z ortho MRT) followed by
     /// `kernel.sc.card_copy` (1:1 texel copy into persistent `sc_depth/albedo/normal/emissive`).
-    pub(super) fn encode_surface_cache_captures(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn encode_surface_cache_captures(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        deferred_buffers: &mut Vec<wgpu::Buffer>,
+    ) {
         if self.surface_cache.pending_captures().is_empty() {
             return;
         }
@@ -432,7 +483,12 @@ impl WgpuKernelExecutor {
         for (k, cap) in captures.iter().enumerate() {
             let ubo = build_card_capture_view_uniform(cap);
             view_bytes[k * view_stride..(k + 1) * view_stride].copy_from_slice(&ubo);
-            row_bytes.extend_from_slice(&cap.scene_row.to_le_bytes());
+            let object_row = match cap.batch_offset {
+                None => cap.scene_row,
+                Some(offset) => self.scene_4bgl.as_ref().unwrap().batch_object_row(offset)
+                    .expect("a scheduled member must have a synchronized GPU object row"),
+            };
+            row_bytes.extend_from_slice(&object_row.to_le_bytes());
 
             // Destination NDC rect inside persistent atlas (x left->right, y bottom->top).
             let dx0 = (cap.physical_rect.x as f32 * inv_atlas) * 2.0 - 1.0;
@@ -463,7 +519,6 @@ impl WgpuKernelExecutor {
         let bgl_instances = &self.scene_4bgl.as_ref().unwrap().bgl_instances;
         let device = &self.device;
         let queue = &self.queue;
-        let mut deferred = self.frame_batch.deferred_buffers_mut();
 
         if let Some(ref mut atlases) = self.surface_cache.atlases {
             // Ensure copy pipeline & BGL exist.
@@ -578,8 +633,51 @@ impl WgpuKernelExecutor {
                     multiview_mask: None,
                     cache: None,
                 });
+                let lighting_pipeline =
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("kernel.sc.copy_lighting.pso"),
+                        layout: Some(&pl),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs_main"),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            buffers: &[],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("fs_copy_lighting"),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            targets: &[
+                                Some(wgpu::ColorTargetState {
+                                    format: wgpu::TextureFormat::Rgba16Float,
+                                    blend: None,
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                }),
+                                Some(wgpu::ColorTargetState {
+                                    format: wgpu::TextureFormat::Rgba16Float,
+                                    blend: None,
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                }),
+                                Some(wgpu::ColorTargetState {
+                                    format: wgpu::TextureFormat::Rgba16Float,
+                                    blend: None,
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                }),
+                            ],
+                        }),
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            cull_mode: None,
+                            ..Default::default()
+                        },
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
                 atlases.copy_bgl = Some(copy_bgl);
                 atlases.copy_pipeline = Some(pipeline);
+                atlases.copy_lighting_pipeline = Some(lighting_pipeline);
             }
 
             // Grow & upload capture_view_buf (UNIFORM with dynamic offset stride 2048B).
@@ -612,11 +710,7 @@ impl WgpuKernelExecutor {
                     }],
                 });
                 if let Some(old) = atlases.capture_view_buf.replace(buf) {
-                    if let Some(list) = deferred.as_deref_mut() {
-                        list.push(old);
-                    } else {
-                        old.destroy();
-                    }
+                    deferred_buffers.push(old);
                 }
                 atlases.capture_view_bg = Some(bg);
             }
@@ -650,11 +744,7 @@ impl WgpuKernelExecutor {
                     }],
                 });
                 if let Some(old) = atlases.capture_rows_buf.replace(buf) {
-                    if let Some(list) = deferred.as_deref_mut() {
-                        list.push(old);
-                    } else {
-                        old.destroy();
-                    }
+                    deferred_buffers.push(old);
                 }
                 atlases.capture_rows_bg = Some(bg);
             }
@@ -708,11 +798,7 @@ impl WgpuKernelExecutor {
                     ],
                 });
                 if let Some(old) = atlases.copy_quads_buf.replace(buf) {
-                    if let Some(list) = deferred.as_deref_mut() {
-                        list.push(old);
-                    } else {
-                        old.destroy();
-                    }
+                    deferred_buffers.push(old);
                 }
                 atlases.copy_quads_bg = Some(bg);
             }
@@ -960,6 +1046,58 @@ impl WgpuKernelExecutor {
             rpass.set_pipeline(copy_pso);
             rpass.set_bind_group(0, copy_bg, &[]);
             rpass.draw(0..6, 0..captures.len() as u32);
+        }
+
+        // 5. Pass 2b: `kernel.sc.card_copy_lighting` (UE `CopyCardCaptureLightingToAtlasPS`) —
+        //    clear direct/indirect and seed final=emissive ONLY on newly allocated physical slots.
+        //    In-place material recaptures (`is_recapture == true`) keep existing direct/indirect
+        //    lighting (`bResampleLastLighting`) so `LumenCardCombineLightingCS` immediately
+        //    recomputes `(E_direct + E_indirect) * (new_albedo / PI) + new_emissive` with zero flicker.
+        let new_capture_count = captures.iter().take_while(|c| !c.is_recapture).count() as u32;
+        if new_capture_count > 0 {
+            if let (Some(ref copy_lit_pso), Some(ref copy_bg)) =
+                (&atlases.copy_lighting_pipeline, &atlases.copy_quads_bg)
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("kernel.sc.card_copy_lighting"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &atlases.direct_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &atlases.indirect_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &atlases.final_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(copy_lit_pso);
+                rpass.set_bind_group(0, copy_bg, &[]);
+                rpass.draw(0..6, 0..new_capture_count);
+            }
         }
     }
 

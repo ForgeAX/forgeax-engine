@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
 import { STRIP_TUNING } from '../model-rust-ops';
+import { buildPipeNetwork } from '../recipes/index';
 import { JOINTS } from './weld-joints';
 import { sectionDeviations, spine, spineDeviations } from './weld-measure';
 
@@ -40,7 +41,7 @@ const KNOWN_FAIL: Record<string, readonly string[]> = {
 function weld(name: string, rho: number, ring: number, segments = 4) {
   const { end, ...net } = JOINTS[name] as NonNullable<(typeof JOINTS)[string]>;
   const m = model();
-  const report = m.pipeNetwork({
+  const report = buildPipeNetwork(m, {
     radius: R,
     ...net,
     ringSegments: ring,

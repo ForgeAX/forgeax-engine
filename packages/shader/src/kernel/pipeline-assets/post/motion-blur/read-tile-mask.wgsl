@@ -31,7 +31,7 @@ fn linearize_reverse_z(device_z: f32) -> f32 {
     return 1e6;
   }
   if (u_mb.depth_params.z > 0.5) {
-    return mix(u_mb.depth_params.y, u_mb.depth_params.x, clamp(device_z, 0.0, 1.0));
+    return mix(u_mb.depth_params.y, u_mb.depth_params.x, saturate(device_z));
   }
   return u_mb.depth_params.x / max(device_z + u_mb.depth_params.y, 1e-6);
 }

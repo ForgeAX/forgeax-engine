@@ -387,7 +387,7 @@ describe('Geometry runtime decoder', () => {
             bytes: field.bytes,
             descriptor: {
               ...descriptor,
-              assetCodec: { ...field.assetCodec, profile: 'sampled-visibility/5' },
+              assetCodec: { ...field.assetCodec, profile: 'geometric/5' },
             },
           },
         })

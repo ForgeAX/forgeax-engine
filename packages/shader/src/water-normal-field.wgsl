@@ -42,5 +42,5 @@ fn normalField(@builtin(position) position: vec4<f32>) -> @location(0) f32 {
     // Slight trochoidal sharpening on capillary crests without lattice edges:
     height += amp * (sin(phase) + 0.18 * sin(2.0 * phase + 0.6));
   }
-  return clamp(height, 0.0, 1.0);
+  return saturate(height);
 }

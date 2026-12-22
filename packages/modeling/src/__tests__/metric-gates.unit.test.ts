@@ -1,4 +1,4 @@
-import { bakeMaps } from '@forgeax/engine-modeling';
+import { bakeMaps } from '@forgeax/engine-modeling/bake';
 import { describe, expect, it } from 'vitest';
 import {
   type ColorImage,
@@ -8,7 +8,6 @@ import {
   shimmer,
   ssim,
 } from '../tools/image-metrics';
-import { flip } from './helpers/flip';
 import { goldenCase, goldenReport } from './helpers/golden';
 
 const solid = (w: number, h: number, v: number): ColorImage =>
@@ -40,14 +39,7 @@ describe('image metrics refuse vacuous input', () => {
     const bad = { width: 16, height: 16, rgb: new Float32Array(16 * 16 * 3).fill(Number.NaN) };
     expect(() => ssim(a, bad)).toThrow(RangeError);
     expect(() => imageDeltaE(a, bad)).toThrow(RangeError);
-    expect(() => flip(a, bad)).toThrow(RangeError);
     expect(() => shimmer([a, bad])).toThrow(RangeError);
-  });
-
-  it('flip needs a finite positive ppd', () => {
-    for (const ppd of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1e9])
-      expect(() => flip(a, b, { ppd })).toThrow(RangeError);
-    expect(flip(a, b, { ppd: 40 }).mean).toBeGreaterThan(0.1);
   });
 
   it('colorImage rejects a buffer shorter than width * height * 4', () => {

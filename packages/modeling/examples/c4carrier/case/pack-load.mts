@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decodeMeshBinary, unpackMeshBin } from '@forgeax/engine-geometry';
 import { buildScriptablePackWorklist, createScriptablePackProductCache, createStandardAssetOutputProducerRegistry } from '@forgeax/engine-import';
-import { lodTopologyReport } from '@forgeax/engine-modeling';
+import { lodTopologyReport } from '@forgeax/engine-modeling/recipes';
 import { AssetGuid } from '@forgeax/engine-pack/source';
 import { inventoryScriptablePackSource, loadScriptablePack } from '@forgeax/engine-pack/source-node';
 import { createTurretCooker, lodKeys, materialKey, meshKey, textureKey, TURRET, TURRET_LODS } from '../turret-job.ts';

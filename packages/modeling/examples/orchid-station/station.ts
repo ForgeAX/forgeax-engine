@@ -1,3 +1,4 @@
+import { scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import { type Model, type Tuple3, sel } from '@forgeax/engine-modeling';
 
 const ring = Array.from({ length: 10 }, (_, i) => {
@@ -150,7 +151,7 @@ export function cabinet(m: Model) {
     tag: 'dial',
     material: 'earth',
   });
-  m.scale(sel.tag('dial'), [1, 1, 0.13], dial);
+  m.transform(sel.tag('dial'), scaleMatrix([1, 1, 0.13], dial), { pivot: dial });
   for (let i = 0; i < 9; i++) {
     const a = Math.PI * (0.15 + i * 0.0875),
       c = Math.cos(a),
@@ -331,6 +332,6 @@ export function specimens(m: Model, blooms: number) {
       tag,
       material: 'pollen',
     });
-    m.scale(sel.tag(tag), [0.7, 1.16, 0.79], bud);
+    m.transform(sel.tag(tag), scaleMatrix([0.7, 1.16, 0.79], bud), { pivot: bud });
   }
 }

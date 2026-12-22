@@ -1,7 +1,7 @@
 #define_import_path forgeax_view::standard_output_v2
 
 // Native Grade / Final output. The V1 TonemapParams ABI remains independent.
-#import forgeax_view::common::{FullscreenOutput, fullscreen_triangle, ditherUnorm8}
+#import forgeax_view::common::{FullscreenOutput, fullscreen_triangle, ditherNoise, ditherUnorm8}
 #import forgeax_view::output_encoding::{toOutputGamut}
 #import forgeax_view::tone_mapping::{mapTone}
 #import forgeax_view::smaa_blend::{smaaBlend}
@@ -14,7 +14,7 @@ struct StandardOutputV2Params {
   whiteBalanceG: vec4<f32>,
   whiteBalanceB: vec4<f32>,
   fringeLut: vec4<f32>, // red/green lens scales, start offset, LUT strength
-  bloom: vec4<f32>, // intensity, radius, reserved, premultiplied color
+  bloom: vec4<f32>, // intensity, radius, quantization step, premultiplied color
   vignette: vec4<f32>, // intensity, radius, softness, reserved
   vignetteColor: vec4<f32>,
   finish: vec4<f32>, // grain intensity, grain size, sharpen, elapsed seconds
@@ -89,14 +89,14 @@ fn gradeScene(scene: vec3<f32>, bloom: vec3<f32>) -> vec3<f32> {
 
 fn gradeSource(scene: vec4<f32>, bloom: vec3<f32>) -> vec3<f32> {
   if (output.bloom.w == 0.0) { return gradeScene(scene.rgb, bloom); }
-  let a = clamp(scene.a, 0.0, 1.0);
+  let a = saturate(scene.a);
   if (a <= 0.0) { return vec3<f32>(0.0); }
   return gradeScene(scene.rgb / a, bloom);
 }
 
 fn gradeLut(color: vec3<f32>) -> vec3<f32> {
   let size = f32(textureDimensions(outputLut).x);
-  let encoded = encodeSrgb(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+  let encoded = encodeSrgb(saturate(color));
   let uvw = encoded * ((size - 1.0) / size) + 0.5 / size;
   let mapped = decodeSrgb(textureSampleLevel(outputLut, outputLutSampler, uvw, 0.0).rgb);
   return mix(color, mapped, output.fringeLut.w);
@@ -128,69 +128,80 @@ fn finishNoise(color: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
 }
 
 fn finishGrade(color: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f32> {
-  let distance = length((input.uv - 0.5) * 2.0);
-  let vignette = smoothstep(output.vignette.y,
-    output.vignette.y + max(output.vignette.z, 0.0001), distance) * output.vignette.x;
-  let linear = mix(color, output.vignetteColor.rgb, vignette);
+  var linear = color;
+  if (output.vignette.x != 0.0) {
+    let distance = length((input.uv - 0.5) * 2.0);
+    let vignette = smoothstep(output.vignette.y,
+      output.vignette.y + max(output.vignette.z, 0.0001), distance) * output.vignette.x;
+    linear = mix(color, output.vignetteColor.rgb, vignette);
+  }
   if (output.policy.y != 0u) { return vec4<f32>(linear, alpha); }
   return encodeGrade(linear, alpha, input);
 }
 
 fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f32> {
-  var encoded = vec4<f32>(clamp(encodeSrgb(toOutputGamut(linear, output.policy.x)), vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+  var encoded = vec4<f32>(saturate(encodeSrgb(toOutputGamut(linear, output.policy.x))), alpha);
   if (output.policy.z == DITHER_AT_ENCODING) {
     let dithered = ditherUnorm8(encoded.rgb, input.position.xy);
     if (output.bloom.w != 0.0) {
-      return vec4<f32>(clamp(dithered, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
+      return vec4<f32>(saturate(dithered) * alpha, alpha);
     }
     return vec4<f32>(dithered, encoded.a);
+  }
+  // Preserve sub-code values until the UNORM store. The inverse triangular
+  // CDF gives one signed code of support and a shared offset for neutral RGB.
+  if (output.policy.z == DITHER_AT_FINISH && output.bloom.z > 0.0 &&
+      output.bloom.w == 0.0 && output.finish.x == 0.0) {
+    let u = 2.0 * ditherNoise(input.position.xy) - 1.0;
+    let noise = sign(u) * (1.0 - sqrt(saturate(1.0 - abs(u))));
+    return vec4<f32>(encoded.rgb + noise * output.bloom.z, alpha);
   }
   let hasFinishNoise = output.finish.x > 0.0 || output.policy.z == DITHER_AT_FINISH;
   if (output.policy.w != 0u && (output.bloom.w == 0.0 || hasFinishNoise)) {
     // Match the UNORM8 store/load boundary on GLSL ES 3.00 as well.
     if (output.bloom.w != 0.0) {
-      let pm = floor(clamp(vec4<f32>(encoded.rgb * alpha, alpha), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0;
+      let pm = floor(saturate(vec4<f32>(encoded.rgb * alpha, alpha)) * 255.0 + 0.5) / 255.0;
       if (pm.a <= 0.0) { return vec4<f32>(0.0); }
-      let straight = clamp(pm.rgb / pm.a, vec3<f32>(0.0), vec3<f32>(1.0));
-      return vec4<f32>(clamp(finishNoise(straight, input.position.xy), vec3<f32>(0.0), vec3<f32>(1.0)) * pm.a, pm.a);
+      let straight = saturate(pm.rgb / pm.a);
+      return vec4<f32>(saturate(finishNoise(straight, input.position.xy)) * pm.a, pm.a);
     }
-    encoded = floor(clamp(encoded, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0;
+    encoded = floor(saturate(encoded) * 255.0 + 0.5) / 255.0;
     encoded = vec4<f32>(finishNoise(encoded.rgb, input.position.xy), encoded.a);
   }
   if (output.bloom.w != 0.0) {
-    return vec4<f32>(clamp(encoded.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
+    return vec4<f32>(saturate(encoded.rgb) * alpha, alpha);
   }
   return encoded;
 }
 
 @fragment fn fs_encode(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let linear = textureSampleLevel(source, sourceSampler, input.uv, 0.0);
-  return encodeGrade(linear.rgb, clamp(linear.a, 0.0, 1.0), input);
+  return encodeGrade(linear.rgb, saturate(linear.a), input);
 }
 
 @fragment fn fs_smaa_encode(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let linear = smaaBlend(source, secondaryImage, vec2<i32>(input.position.xy));
-  return encodeGrade(linear.rgb, clamp(linear.a, 0.0, 1.0), input);
+  return encodeGrade(linear.rgb, saturate(linear.a), input);
 }
 
 @fragment fn fs_grade(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeSource(scene, vec3<f32>(0.0)), clamp(scene.a, 0.0, 1.0), input);
+  return finishGrade(gradeSource(scene, vec3<f32>(0.0)), saturate(scene.a), input);
 }
 
 @fragment fn fs_grade_lut(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeLut(gradeSource(scene, vec3<f32>(0.0))), clamp(scene.a, 0.0, 1.0), input);
+  return finishGrade(gradeLut(gradeSource(scene, vec3<f32>(0.0))), saturate(scene.a), input);
 }
 
 @fragment fn fs_grade_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeSource(scene, sampleBloom(input.uv)), clamp(scene.a, 0.0, 1.0), input);
+  return finishGrade(gradeSource(scene, sampleBloom(input.uv)), saturate(scene.a), input);
 }
 
 @fragment fn fs_grade_lut_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeLut(gradeSource(scene, sampleBloom(input.uv))), clamp(scene.a, 0.0, 1.0), input);
+  return finishGrade(gradeLut(gradeSource(scene, sampleBloom(input.uv))), saturate(scene.a), input);
 }
 
 fn filterEncoded(uv: vec2<f32>, fxaa: bool) -> vec4<f32> {
@@ -202,8 +213,9 @@ fn filterEncoded(uv: vec2<f32>, fxaa: bool) -> vec4<f32> {
   let sw = textureSampleLevel(source, sourceSampler, uv + texel * vec2<f32>(-1.0, 1.0), 0.0).rgb;
   let se = textureSampleLevel(source, sourceSampler, uv + texel * vec2<f32>(1.0, 1.0), 0.0).rgb;
   let light = vec4<f32>(luma(nw), luma(ne), luma(sw), luma(se));
-  let minimum = min(luma(center.rgb), min(min(light.x, light.y), min(light.z, light.w)));
-  let maximum = max(luma(center.rgb), max(max(light.x, light.y), max(light.z, light.w)));
+  let centerLight = luma(center.rgb);
+  let minimum = min(centerLight, min(min(light.x, light.y), min(light.z, light.w)));
+  let maximum = max(centerLight, max(max(light.x, light.y), max(light.z, light.w)));
   let contrast = maximum - minimum;
   var color = center.rgb;
   if (fxaa && contrast > max(0.0312, maximum * 0.10)) {
@@ -218,18 +230,21 @@ fn filterEncoded(uv: vec2<f32>, fxaa: bool) -> vec4<f32> {
     let b = a * 0.5 + 0.25 * (
       textureSampleLevel(source, sourceSampler, uv - direction * 0.5, 0.0).rgb
       + textureSampleLevel(source, sourceSampler, uv + direction * 0.5, 0.0).rgb);
-    color = select(b, a, luma(b) < minimum || luma(b) > maximum);
+    let filteredLight = luma(b);
+    color = select(b, a, filteredLight < minimum || filteredLight > maximum);
   }
-  color += (center.rgb - (nw + ne + sw + se) * 0.25) * output.finish.z
-    * (1.0 - smoothstep(0.04, 0.22, contrast));
+  if (output.finish.z != 0.0) {
+    color += (center.rgb - (nw + ne + sw + se) * 0.25) * output.finish.z
+      * (1.0 - smoothstep(0.04, 0.22, contrast));
+  }
   return vec4<f32>(color, center.a);
 }
 
 fn finishEncoded(color: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
   if (output.bloom.w == 0.0) { return vec4<f32>(finishNoise(color.rgb, position), color.a); }
   if (color.a <= 0.0) { return vec4<f32>(0.0); }
-  let straight = clamp(color.rgb / color.a, vec3<f32>(0.0), vec3<f32>(1.0));
-  return vec4<f32>(clamp(finishNoise(straight, position), vec3<f32>(0.0), vec3<f32>(1.0)) * color.a, color.a);
+  let straight = saturate(color.rgb / color.a);
+  return vec4<f32>(saturate(finishNoise(straight, position)) * color.a, color.a);
 }
 
 @fragment fn fs_final(input: FullscreenOutput) -> @location(0) vec4<f32> {
@@ -238,4 +253,14 @@ fn finishEncoded(color: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
 
 @fragment fn fs_final_fxaa(input: FullscreenOutput) -> @location(0) vec4<f32> {
   return finishEncoded(filterEncoded(input.uv, true), input.position.xy);
+}
+
+// FXAA and sharpen use the scene texel grid. Noise belongs to the display grid.
+@fragment fn fs_scene_fxaa(input: FullscreenOutput) -> @location(0) vec4<f32> {
+  return filterEncoded(input.uv, true);
+}
+
+@fragment fn fs_spatial_finish(input: FullscreenOutput) -> @location(0) vec4<f32> {
+  let color = textureSampleLevel(source, sourceSampler, input.uv, 0.0);
+  return finishEncoded(color, input.position.xy);
 }

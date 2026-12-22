@@ -11,8 +11,15 @@ import {
   prepareMeshData,
   type VertexLayoutProjection,
 } from '@forgeax/engine-geometry';
+import type { ClusterLodFallbackSubmesh } from '@forgeax/engine-pack';
 import { err, type MeshAsset, ok, type Result, sha256 } from '@forgeax/engine-types';
 import { computePositionAabb } from './bounding-spheres.js';
+import {
+  isConnectedSurface,
+  isolatedScanFaces,
+  type ScanJunctions,
+  scanJunctions,
+} from './scan-junctions.js';
 import {
   type BoundingSphere,
   type ClusterLodBuildRefusal,
@@ -334,11 +341,17 @@ function fallbackTangentForNormal(nx: number, ny: number, nz: number): [number, 
 export interface AnalyzedTopologyDomain {
   readonly pool: HierarchyVertexPool;
   readonly sourceIndices: Uint32Array;
+  readonly sourceTriMaterials: Uint16Array;
+  readonly materialSlots: readonly number[];
+  readonly fallbackSubmeshes: readonly ClusterLodFallbackSubmesh[];
   readonly triangleCount: number;
+  readonly junctions?: ScanJunctions;
+  readonly isolated?: ReadonlySet<number>;
   readonly twinHalfEdge: Int32Array;
   readonly hardHalfEdges: Uint8Array;
   readonly openBoundaryEdgeCount: number;
   readonly hardAttributeEdgeCount: number;
+  readonly crossMaterialEdgeCount: number;
   readonly boundsMin: readonly [number, number, number];
   readonly boundsMax: readonly [number, number, number];
   readonly boundsSphere: BoundingSphere;
@@ -349,6 +362,7 @@ export interface AnalyzedTopologyDomain {
 function validateMeshAdmission(
   mesh: MeshAsset,
   sourceKey: string,
+  allowMultiMaterial: boolean,
 ): Result<void, ClusterLodBuildRefusal> {
   if (
     mesh.attributes.skinIndex !== undefined ||
@@ -363,41 +377,51 @@ function validateMeshAdmission(
       ),
     );
   }
-  if (mesh.submeshes.length !== 1 || mesh.materialSlots.length > 1) {
+  if (!allowMultiMaterial && (mesh.submeshes.length !== 1 || mesh.materialSlots.length > 1)) {
     return err(
       makeClusterLodRefusal(
         'cluster-lod-multi-material-unsupported',
         sourceKey,
-        'multi-submesh or multi-material meshes stay on the ordinary mesh path in v1',
+        'multi-submesh or multi-material meshes stay on the ordinary mesh path when allowMultiMaterial is false',
         { submeshCount: mesh.submeshes.length, materialSlotCount: mesh.materialSlots.length },
       ),
     );
   }
-  const sub = mesh.submeshes[0];
-  if (
-    sub === undefined ||
-    sub.topology !== 'triangle-list' ||
-    sub.indexCount < 3 ||
-    sub.indexCount % 3 !== 0
-  ) {
+  if (mesh.submeshes.length < 1 || mesh.submeshes.length > 0xffff) {
     return err(
       makeClusterLodRefusal(
         'cluster-lod-invalid-input',
         sourceKey,
-        'source mesh requires a non-empty triangle-list submesh',
+        'source mesh requires at least one triangle-list submesh',
       ),
     );
+  }
+  for (let s = 0; s < mesh.submeshes.length; s++) {
+    if (!isValidClusterLodSubmesh(mesh.submeshes[s], s, mesh.materialSlots.length)) {
+      const slot = mesh.submeshes[s]?.materialSlot ?? s;
+      return err(
+        makeClusterLodRefusal(
+          'cluster-lod-invalid-input',
+          sourceKey,
+          `invalid submesh[${s}] topology, index range, or materialSlot (${String(slot)})`,
+        ),
+      );
+    }
   }
   return ok(undefined);
 }
 
-function canonicalF32Bits(value: number): number {
-  const f = Math.fround(value);
-  if (Object.is(f, -0) || f === 0) return 0;
-  const buf = new ArrayBuffer(4);
-  const dv = new DataView(buf);
-  dv.setFloat32(0, f, true);
-  return dv.getUint32(0, true);
+function isValidClusterLodSubmesh(
+  sub: MeshAsset['submeshes'][number] | undefined,
+  submeshIndex: number,
+  declaredMaterialSlotCount: number,
+): boolean {
+  if (sub === undefined || sub.topology !== 'triangle-list') return false;
+  if (!Number.isInteger(sub.indexOffset) || sub.indexOffset < 0) return false;
+  if (sub.indexCount < 3 || sub.indexCount % 3 !== 0) return false;
+  const slot = sub.materialSlot ?? submeshIndex;
+  if (!Number.isInteger(slot) || slot < 0 || slot > 0xffff) return false;
+  return declaredMaterialSlotCount === 0 || slot < declaredMaterialSlotCount;
 }
 
 function buildPositionClasses(
@@ -408,6 +432,7 @@ function buildPositionClasses(
   readonly posCoords: number[];
 } {
   const keyToPos = new Map<string, number>();
+  const bits = new Uint32Array(positions.buffer, positions.byteOffset, positions.length);
   const posOfVertex = new Array<number>(vertexCount);
   const posCoords: number[] = [];
 
@@ -415,7 +440,7 @@ function buildPositionClasses(
     const x = Math.fround(positions[v * 3] as number);
     const y = Math.fround(positions[v * 3 + 1] as number);
     const z = Math.fround(positions[v * 3 + 2] as number);
-    const key = `${canonicalF32Bits(x)}:${canonicalF32Bits(y)}:${canonicalF32Bits(z)}`;
+    const key = `${x === 0 ? 0 : bits[v * 3]}:${y === 0 ? 0 : bits[v * 3 + 1]}:${z === 0 ? 0 : bits[v * 3 + 2]}`;
     let p = keyToPos.get(key);
     if (p === undefined) {
       p = posCoords.length / 3;
@@ -431,7 +456,13 @@ function extractVertexPool(
   mesh: MeshAsset,
   sourceKey: string,
 ): Result<
-  { readonly pool: HierarchyVertexPool; readonly indices: Uint32Array },
+  {
+    readonly pool: HierarchyVertexPool;
+    readonly indices: Uint32Array;
+    readonly sourceTriMaterials: Uint16Array;
+    readonly materialSlots: readonly number[];
+    readonly fallbackSubmeshes: readonly ClusterLodFallbackSubmesh[];
+  },
   ClusterLodBuildRefusal
 > {
   const prepared = prepareMeshData(mesh, sourceKey);
@@ -463,19 +494,51 @@ function extractVertexPool(
     );
   }
 
-  const sub = mesh.submeshes[0] as (typeof mesh.submeshes)[number];
-  const rawIndices =
-    mesh.indices === undefined
-      ? Uint32Array.from({ length: vertexCount }, (_, i) => i)
-      : Uint32Array.from(mesh.indices.subarray(sub.indexOffset, sub.indexOffset + sub.indexCount));
-  if (rawIndices.length !== sub.indexCount) {
-    return err(
-      makeClusterLodRefusal(
-        'cluster-lod-invalid-input',
-        sourceKey,
-        'submesh index slice out of bounds',
-      ),
-    );
+  let totalIndexCount = 0;
+  for (const sub of mesh.submeshes) totalIndexCount += sub.indexCount;
+  const rawIndices = new Uint32Array(totalIndexCount);
+  const sourceTriMaterials = new Uint16Array(totalIndexCount / 3);
+  const materialSlots: number[] = [];
+  const fallbackSubmeshes: ClusterLodFallbackSubmesh[] = [];
+  let indexWrite = 0;
+  for (let s = 0; s < mesh.submeshes.length; s++) {
+    const sub = mesh.submeshes[s] as (typeof mesh.submeshes)[number];
+    const slot = sub.materialSlot ?? s;
+    if (mesh.indices === undefined) {
+      if (sub.indexOffset + sub.indexCount > vertexCount) {
+        return err(
+          makeClusterLodRefusal(
+            'cluster-lod-invalid-input',
+            sourceKey,
+            'non-indexed submesh slice exceeds vertexCount',
+          ),
+        );
+      }
+      for (let i = 0; i < sub.indexCount; i++) rawIndices[indexWrite + i] = sub.indexOffset + i;
+    } else {
+      if (sub.indexOffset + sub.indexCount > mesh.indices.length) {
+        return err(
+          makeClusterLodRefusal(
+            'cluster-lod-invalid-input',
+            sourceKey,
+            'submesh index slice out of bounds',
+          ),
+        );
+      }
+      for (let i = 0; i < sub.indexCount; i++) {
+        rawIndices[indexWrite + i] = mesh.indices[sub.indexOffset + i] as number;
+      }
+    }
+    const firstTri = indexWrite / 3;
+    const triSpan = sub.indexCount / 3;
+    for (let t = 0; t < triSpan; t++) sourceTriMaterials[firstTri + t] = s;
+    materialSlots.push(slot);
+    fallbackSubmeshes.push({
+      firstIndex: indexWrite,
+      indexCount: sub.indexCount,
+      materialSlot: slot,
+    });
+    indexWrite += sub.indexCount;
   }
   for (let i = 0; i < rawIndices.length; i++) {
     if ((rawIndices[i] as number) >= vertexCount) {
@@ -513,7 +576,7 @@ function extractVertexPool(
     posCoords,
   });
 
-  return ok({ pool, indices: rawIndices });
+  return ok({ pool, indices: rawIndices, sourceTriMaterials, materialSlots, fallbackSubmeshes });
 }
 
 function extractExtraFloatChannels(
@@ -597,8 +660,12 @@ function computeFaceNormals(
   return ok(faceNormals);
 }
 
-function edgeKey(a: number, b: number, stride: number): number {
-  return a * stride + b;
+function nextCorner(edge: number): number {
+  return edge % 3 === 2 ? edge - 2 : edge + 1;
+}
+
+function attachedPair(a: number, b: number, junctions?: ScanJunctions): boolean {
+  return junctions?.reversedTriangles.get(Math.floor(a / 3)) === Math.floor(b / 3);
 }
 
 function buildHalfEdgeTwins(
@@ -607,68 +674,62 @@ function buildHalfEdgeTwins(
   indices: Uint32Array,
   faceNormals: Float64Array,
   sourceKey: string,
+  locked?: Uint8Array,
+  junctions?: ScanJunctions,
 ): Result<Int32Array, ClusterLodBuildRefusal> {
-  const triCount = indices.length / 3;
-  const directedMap = new Map<number, number>();
-  const undirectedCounts = new Map<number, number>();
-  const faceTriplets = new Set<string>();
-
-  for (let t = 0; t < triCount; t++) {
-    const p0 = posOfVertex[indices[t * 3] as number] as number;
-    const p1 = posOfVertex[indices[t * 3 + 1] as number] as number;
-    const p2 = posOfVertex[indices[t * 3 + 2] as number] as number;
-    const sorted = [p0, p1, p2].sort((a, b) => a - b).join(':');
-    if (faceTriplets.has(sorted)) {
-      return err(
-        makeClusterLodRefusal(
-          'cluster-lod-contacting-thin-sheets',
-          sourceKey,
-          `coincident triangle pair detected on position triplet (${sorted})`,
-          { triangle: t },
-        ),
-      );
+  // One chain per hash bucket. Retain matched edges to detect a third face.
+  // Compare the actual endpoint and third position ids, never just the hash.
+  const head = new Int32Array(indices.length).fill(-1);
+  const next = new Int32Array(indices.length);
+  const twin = new Int32Array(indices.length).fill(-1);
+  const at = (edge: number) => posOfVertex[indices[edge] as number] as number;
+  for (let he = 0; he < indices.length; he++) {
+    const direct = junctions?.direct.get(he);
+    if (direct !== undefined) {
+      twin[he] = direct;
+      continue;
     }
-    faceTriplets.add(sorted);
-
-    const ps = [p0, p1, p2];
-    for (let e = 0; e < 3; e++) {
-      const u = ps[e] as number;
-      const v = ps[(e + 1) % 3] as number;
-      const dKey = edgeKey(u, v, posCount);
-      if (directedMap.has(dKey)) {
+    const u = at(he),
+      v = at(nextCorner(he));
+    const bucket = (Math.min(u, v) * posCount + Math.max(u, v)) % head.length;
+    for (let other = head[bucket] as number; other >= 0; other = next[other] as number) {
+      const x = at(other),
+        y = at(nextCorner(other));
+      if (!((u === x && v === y) || (u === y && v === x))) continue;
+      const triangle = Math.floor(he / 3);
+      if (
+        at(nextCorner(nextCorner(he))) === at(nextCorner(nextCorner(other))) &&
+        !attachedPair(he, other, junctions)
+      ) {
+        return err(
+          makeClusterLodRefusal(
+            'cluster-lod-contacting-thin-sheets',
+            sourceKey,
+            'coincident triangle pair on identical position classes',
+            { triangle },
+          ),
+        );
+      }
+      if (u === x || twin[other] !== -1) {
         return err(
           makeClusterLodRefusal(
             'cluster-lod-non-manifold-edge',
             sourceKey,
-            `duplicate directed half-edge (${u} -> ${v})`,
-            { triangle: t },
+            'duplicate directed half-edge or more than two incident faces',
+            { triangle },
           ),
         );
       }
-      directedMap.set(dKey, t * 3 + e);
-      const uKey = edgeKey(Math.min(u, v), Math.max(u, v), posCount);
-      const nextCount = (undirectedCounts.get(uKey) ?? 0) + 1;
-      if (nextCount > 2) {
-        return err(
-          makeClusterLodRefusal(
-            'cluster-lod-non-manifold-edge',
-            sourceKey,
-            `non-manifold edge shared by ${nextCount} triangles`,
-            { triangle: t },
-          ),
-        );
-      }
-      undirectedCounts.set(uKey, nextCount);
+      twin[he] = other;
+      twin[other] = he;
+      break;
     }
+    next[he] = head[bucket] as number;
+    head[bucket] = he;
   }
-
-  const twin = new Int32Array(triCount * 3).fill(-1);
-  for (const [dKey, he] of directedMap) {
-    const u = Math.floor(dKey / posCount);
-    const v = dKey - u * posCount;
-    const rev = directedMap.get(edgeKey(v, u, posCount));
-    if (rev !== undefined) {
-      twin[he] = rev;
+  for (let he = 0; he < twin.length; he++) {
+    const rev = twin[he] as number;
+    if (rev >= 0 && !junctions?.opposite.has(he) && !attachedPair(he, rev, junctions)) {
       const tA = Math.floor(he / 3);
       const tB = Math.floor(rev / 3);
       const dot =
@@ -676,11 +737,18 @@ function buildHalfEdgeTwins(
         (faceNormals[tA * 3 + 1] as number) * (faceNormals[tB * 3 + 1] as number) +
         (faceNormals[tA * 3 + 2] as number) * (faceNormals[tB * 3 + 2] as number);
       if (dot < -0.9995) {
+        // Preserve both triangles of a sharp fold in the scan path.
+        // Exactly flat backtracking faces still fail the ordinary guard.
+        if (locked && dot > -1) {
+          for (let k = 0; k < 3; k++)
+            locked[posOfVertex[indices[tA * 3 + k] as number] as number] = 1;
+          continue;
+        }
         return err(
           makeClusterLodRefusal(
             'cluster-lod-contacting-thin-sheets',
             sourceKey,
-            `zero-thickness 180-degree folded sheet across shared edge (${u}, ${v})`,
+            `zero-thickness 180-degree folded sheet across shared edge (${at(he)}, ${at(nextCorner(he))})`,
             { triangleA: tA, triangleB: tB },
           ),
         );
@@ -696,6 +764,7 @@ function validateVertexUmbrellas(
   indices: Uint32Array,
   twin: Int32Array,
   sourceKey: string,
+  junctions?: ScanJunctions,
 ): Result<void, ClusterLodBuildRefusal> {
   const triCount = indices.length / 3;
   const incidentByPos: number[][] = Array.from({ length: posCount }, () => []);
@@ -709,7 +778,7 @@ function validateVertexUmbrellas(
   for (let p = 0; p < posCount; p++) {
     const tris = incidentByPos[p] as number[];
     if (tris.length <= 1) continue;
-    if (!isSingleManifoldFan(p, tris, posOfVertex, indices, twin)) {
+    if (!isSingleManifoldFan(p, tris, posOfVertex, indices, twin, junctions)) {
       return err(
         makeClusterLodRefusal(
           'cluster-lod-non-manifold-vertex',
@@ -729,6 +798,7 @@ function isSingleManifoldFan(
   posOfVertex: readonly number[],
   indices: Uint32Array,
   twin: Int32Array,
+  junctions?: ScanJunctions,
 ): boolean {
   const triSet = new Set<number>(tris);
   const visited = new Set<number>([tris[0] as number]);
@@ -752,10 +822,14 @@ function isSingleManifoldFan(
       if (u !== p && v !== p) continue;
       const tw = twin[curr * 3 + e] as number;
       if (tw < 0) continue;
-      const nb = Math.floor(tw / 3);
-      if (triSet.has(nb) && !visited.has(nb)) {
-        visited.add(nb);
-        queue.push(nb);
+      const peers = junctions?.opposite.get(curr * 3 + e);
+      for (let iPeer = 0; iPeer < (peers?.length ?? 1); iPeer++) {
+        const adj = peers?.[iPeer] ?? tw;
+        const nb = Math.floor(adj / 3);
+        if (triSet.has(nb) && !visited.has(nb)) {
+          visited.add(nb);
+          queue.push(nb);
+        }
       }
     }
   }
@@ -953,23 +1027,50 @@ function sharesAnyPos(
   );
 }
 
+// Mirrored UV islands also constrain collapses when they share vertex indices.
+function uvOrientation(indices: Uint32Array, uv: readonly number[]): Uint8Array {
+  const orientation = new Uint8Array(indices.length / 3);
+  for (let t = 0; t < orientation.length; t++) {
+    const a = 2 * (indices[t * 3] as number),
+      b = 2 * (indices[t * 3 + 1] as number),
+      c = 2 * (indices[t * 3 + 2] as number);
+    const x = uv[a] as number,
+      y = uv[a + 1] as number;
+    orientation[t] = Number(
+      ((uv[b] as number) - x) * ((uv[c + 1] as number) - y) <
+        ((uv[b + 1] as number) - y) * ((uv[c] as number) - x),
+    );
+  }
+  return orientation;
+}
+
 function classifyBoundaryAndHardEdges(
   pool: HierarchyVertexPool,
   indices: Uint32Array,
+  sourceTriMaterials: Uint16Array,
   twin: Int32Array,
+  locked?: Uint8Array,
 ): {
   readonly hardHalfEdges: Uint8Array;
   readonly openBoundaryEdgeCount: number;
   readonly hardAttributeEdgeCount: number;
+  readonly crossMaterialEdgeCount: number;
 } {
+  const uv = locked && pool.extraChannels.find((c) => c.key === 'uv');
+  const orientation = uv && uvOrientation(indices, uv.values);
   const heCount = indices.length;
   const hardHalfEdges = new Uint8Array(heCount);
   let openBoundaryEdgeCount = 0;
   let hardPairs = 0;
+  let crossMaterialPairs = 0;
 
   for (let he = 0; he < heCount; he++) {
     const tw = twin[he] as number;
     if (tw < 0) {
+      if (locked) {
+        locked[pool.posOfVertex[indices[he] as number] as number] = 1;
+        locked[pool.posOfVertex[indices[nextCorner(he)] as number] as number] = 1;
+      }
       openBoundaryEdgeCount += 1;
       continue;
     }
@@ -983,41 +1084,93 @@ function classifyBoundaryAndHardEdges(
     const vB0 = indices[tB * 3 + eB] as number;
     const vB1 = indices[tB * 3 + ((eB + 1) % 3)] as number;
 
-    if (!pool.areWedgesCompatible(vA0, vB1) || !pool.areWedgesCompatible(vA1, vB0)) {
+    // A split at only one endpoint still constrains the entire edge.
+    const protectedSplit =
+      locked && (vA0 !== vB1 || vA1 !== vB0 || orientation?.[tA] !== orientation?.[tB]);
+    if (protectedSplit) {
+      locked[pool.posOfVertex[vA0] as number] = 1;
+      locked[pool.posOfVertex[vA1] as number] = 1;
+    }
+    const isCrossMat = (sourceTriMaterials[tA] ?? 0) !== (sourceTriMaterials[tB] ?? 0);
+    if (isCrossMat && he < tw) crossMaterialPairs += 1;
+
+    if (
+      protectedSplit ||
+      isCrossMat ||
+      !pool.areWedgesCompatible(vA0, vB1) ||
+      !pool.areWedgesCompatible(vA1, vB0)
+    ) {
       hardHalfEdges[he] = 1;
       if (he < tw) hardPairs += 1;
     }
   }
-  return { hardHalfEdges, openBoundaryEdgeCount, hardAttributeEdgeCount: hardPairs };
+  return {
+    hardHalfEdges,
+    openBoundaryEdgeCount,
+    hardAttributeEdgeCount: hardPairs,
+    crossMaterialEdgeCount: crossMaterialPairs,
+  };
 }
 
-function computeSourceGeometryDigest(pool: HierarchyVertexPool, indices: Uint32Array): string {
+function computeSourceGeometryDigest(
+  pool: HierarchyVertexPool,
+  indices: Uint32Array,
+  fallbackSubmeshes: readonly ClusterLodFallbackSubmesh[],
+): string {
   const snap = pool.snapshot();
   const idxBytes = new Uint8Array(indices.buffer, indices.byteOffset, indices.byteLength);
-  return `sha256:${sha256([`stride:${snap.vertexStrideBytes}:mask:${snap.attributeMask}:`, snap.vertexBytes, idxBytes])}`;
+  if (fallbackSubmeshes.length === 1 && fallbackSubmeshes[0]?.materialSlot === 0) {
+    return `sha256:${sha256([`stride:${snap.vertexStrideBytes}:mask:${snap.attributeMask}:`, snap.vertexBytes, idxBytes])}`;
+  }
+  const subKey = fallbackSubmeshes
+    .map((s) => `${s.firstIndex}:${s.indexCount}:${s.materialSlot}`)
+    .join(',');
+  return `sha256:${sha256([`stride:${snap.vertexStrideBytes}:mask:${snap.attributeMask}:subs:${subKey}:`, snap.vertexBytes, idxBytes])}`;
 }
 
 export function analyzeTopologyDomain(
   mesh: MeshAsset,
   sourceKey: string,
+  allowMultiMaterial = true,
 ): Result<AnalyzedTopologyDomain, ClusterLodBuildRefusal> {
-  const adm = validateMeshAdmission(mesh, sourceKey);
+  return analyzeDomain(mesh, sourceKey, allowMultiMaterial);
+}
+
+export type ScanBoundary = 'closed' | 'lock-open' | 'keep-isolated';
+
+export function analyzeDomain(
+  mesh: MeshAsset,
+  sourceKey: string,
+  allowMultiMaterial: boolean,
+  scanBoundary?: ScanBoundary,
+): Result<AnalyzedTopologyDomain & { readonly scanLocks?: Uint8Array }, ClusterLodBuildRefusal> {
+  const adm = validateMeshAdmission(mesh, sourceKey, allowMultiMaterial);
   if (!adm.ok) return adm;
 
   const extracted = extractVertexPool(mesh, sourceKey);
   if (!extracted.ok) return extracted;
-  const { pool, indices } = extracted.value;
+  const { pool, indices, sourceTriMaterials, materialSlots, fallbackSubmeshes } = extracted.value;
 
   const normalsRes = computeFaceNormals(pool.posCoords, pool.posOfVertex, indices, sourceKey);
   if (!normalsRes.ok) return normalsRes;
 
-  const twinRes = buildHalfEdgeTwins(
-    pool.positionClassCount,
-    pool.posOfVertex,
-    indices,
-    normalsRes.value,
-    sourceKey,
-  );
+  const scanLocks = scanBoundary ? new Uint8Array(pool.positionClassCount) : undefined;
+  const match = (junctions?: ScanJunctions) =>
+    buildHalfEdgeTwins(
+      pool.positionClassCount,
+      pool.posOfVertex,
+      indices,
+      normalsRes.value,
+      sourceKey,
+      scanLocks,
+      junctions,
+    );
+  const strict = match();
+  const junctions =
+    !strict.ok && scanBoundary !== 'closed' && scanLocks
+      ? scanJunctions(indices, pool.posOfVertex, scanLocks)
+      : undefined;
+  const twinRes = junctions ? match(junctions) : strict;
   if (!twinRes.ok) return twinRes;
 
   const umbRes = validateVertexUmbrellas(
@@ -1026,23 +1179,51 @@ export function analyzeTopologyDomain(
     indices,
     twinRes.value,
     sourceKey,
+    junctions,
   );
   if (!umbRes.ok) return umbRes;
 
   const basePositions = Float32Array.from(pool.positions);
   const aabb = computePositionAabb(basePositions, pool.baseVertexCount);
 
-  const sheetRes = detectDisconnectedContactingSheets(
-    pool.posCoords,
-    pool.posOfVertex,
+  const isolated = scanBoundary === 'keep-isolated' ? isolatedScanFaces(twinRes.value) : undefined;
+  if (scanLocks) {
+    if (scanBoundary === 'closed' && twinRes.value.includes(-1)) {
+      return err(
+        makeClusterLodRefusal(
+          'cluster-lod-invalid-input',
+          sourceKey,
+          'closed scan contains an open boundary',
+        ),
+      );
+    }
+    if (!isConnectedSurface(twinRes.value, junctions, isolated)) {
+      return err(
+        makeClusterLodRefusal(
+          'cluster-lod-invalid-input',
+          sourceKey,
+          'scan requires a single connected manifold surface',
+        ),
+      );
+    }
+  } else {
+    const sheetRes = detectDisconnectedContactingSheets(
+      pool.posCoords,
+      pool.posOfVertex,
+      indices,
+      normalsRes.value,
+      aabb.diagonal,
+      sourceKey,
+    );
+    if (!sheetRes.ok) return sheetRes;
+  }
+  const edgeStats = classifyBoundaryAndHardEdges(
+    pool,
     indices,
-    normalsRes.value,
-    aabb.diagonal,
-    sourceKey,
+    sourceTriMaterials,
+    twinRes.value,
+    scanLocks,
   );
-  if (!sheetRes.ok) return sheetRes;
-
-  const edgeStats = classifyBoundaryAndHardEdges(pool, indices, twinRes.value);
   const cx = Math.fround(0.5 * (aabb.min[0] + aabb.max[0]));
   const cy = Math.fround(0.5 * (aabb.min[1] + aabb.max[1]));
   const cz = Math.fround(0.5 * (aabb.min[2] + aabb.max[2]));
@@ -1051,15 +1232,22 @@ export function analyzeTopologyDomain(
   return ok({
     pool,
     sourceIndices: indices,
+    sourceTriMaterials,
+    materialSlots,
+    fallbackSubmeshes,
     triangleCount: indices.length / 3,
+    ...(junctions ? { junctions } : {}),
+    ...(isolated ? { isolated } : {}),
     twinHalfEdge: twinRes.value,
     hardHalfEdges: edgeStats.hardHalfEdges,
     openBoundaryEdgeCount: edgeStats.openBoundaryEdgeCount,
     hardAttributeEdgeCount: edgeStats.hardAttributeEdgeCount,
+    crossMaterialEdgeCount: edgeStats.crossMaterialEdgeCount,
     boundsMin: aabb.min,
     boundsMax: aabb.max,
     boundsSphere: [cx, cy, cz, cr],
     diagonal: aabb.diagonal,
-    sourceGeometryDigest: computeSourceGeometryDigest(pool, indices),
+    ...(scanLocks ? { scanLocks } : {}),
+    sourceGeometryDigest: computeSourceGeometryDigest(pool, indices, fallbackSubmeshes),
   });
 }

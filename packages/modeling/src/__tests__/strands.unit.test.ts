@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { faceCentroid, length, sub, type Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import { isClosed } from '../ops';
+import { growStrands } from '../recipes/index';
 import { sel } from '../selectors';
 
 function scalp(): Model {
@@ -20,7 +21,7 @@ const clump: Tuple3[] = [
 describe('strands (hair cards / strand array, B11c G2)', () => {
   it('grows count strands from a scalp region, each tagged, closed with the head', () => {
     const m = scalp();
-    const r = m.strands(cap(), { count: 12, path: clump, comb: [0, 0, -1], label: 'hair' });
+    const r = growStrands(m, cap(), { count: 12, path: clump, comb: [0, 0, -1], label: 'hair' });
     expect(r.status, JSON.stringify(r.error)).toBe('ok');
     expect(r.roles.tip).toBe(12);
     for (let i = 0; i < 12; i++) expect(m.count(sel.tag(`strand:${i}`))).toBeGreaterThan(0);
@@ -36,7 +37,7 @@ describe('strands (hair cards / strand array, B11c G2)', () => {
   it('roots spread evenly; variation is seeded and deterministic', () => {
     const build = (seed: number) => {
       const m = scalp();
-      m.strands(cap(), {
+      growStrands(m, cap(), {
         count: 8,
         path: clump,
         comb: [0, 0, -1],
@@ -48,7 +49,7 @@ describe('strands (hair cards / strand array, B11c G2)', () => {
     expect(build(3)).toEqual(build(3));
     expect(build(3)).not.toEqual(build(4));
     const m = scalp();
-    m.strands(cap(), { count: 6, path: clump, comb: [0, 0, -1], label: 'hair' });
+    growStrands(m, cap(), { count: 6, path: clump, comb: [0, 0, -1], label: 'hair' });
     const tips = sel
       .createdBy('hair', 'tip')
       .evaluate(m.editMesh)
@@ -63,8 +64,13 @@ describe('strands (hair cards / strand array, B11c G2)', () => {
   it('rootFaces groups faces per strand; bad options and a small region are rejected', () => {
     const m = scalp();
     expect(
-      m.strands(cap(), { count: 4, rootFaces: 3, path: clump, comb: [0, 0, -1], label: 'hair' })
-        .roles.tip,
+      growStrands(m, cap(), {
+        count: 4,
+        rootFaces: 3,
+        path: clump,
+        comb: [0, 0, -1],
+        label: 'hair',
+      }).roles.tip,
     ).toBe(12);
     for (const options of [
       { count: 0, path: clump, comb: [0, 0, 1] as Tuple3 },
@@ -79,14 +85,14 @@ describe('strands (hair cards / strand array, B11c G2)', () => {
       { count: 1000, path: clump, comb: [0, 0, 1] as Tuple3 },
       { count: 2, path: clump, comb: [0, 0, 1] as Tuple3, combFrame: 'up' as 'world' },
     ]) {
-      expect(scalp().strands(cap(), options).error?.code).toBe('model-invalid-argument');
+      expect(growStrands(scalp(), cap(), options).error?.code).toBe('model-invalid-argument');
     }
   });
   it('roots that use up the region grow connected patches', () => {
     for (const rootFaces of [2, 3, 4]) {
       const m = scalp();
       const count = Math.floor(m.count(cap()) / rootFaces);
-      const r = m.strands(cap(), {
+      const r = growStrands(m, cap(), {
         count,
         rootFaces,
         path: clump,
@@ -100,7 +106,7 @@ describe('strands (hair cards / strand array, B11c G2)', () => {
 
   it('a comb within a few degrees of the root normal warns and combs sideways', () => {
     const m = scalp();
-    const r = m.strands(cap(), { count: 12, path: clump, comb: [0, 1, 0], label: 'hair' });
+    const r = growStrands(m, cap(), { count: 12, path: clump, comb: [0, 1, 0], label: 'hair' });
     expect(r.status).toBe('ok');
     expect(r.diagnostics?.some((d) => d.severity === 'warn' && d.message.includes('comb'))).toBe(
       true,
@@ -117,7 +123,7 @@ describe('strands (hair cards / strand array, B11c G2)', () => {
     ];
     const tipHeights = (combFrame: 'surface' | 'world') => {
       const m = scalp();
-      const r = m.strands(cap(), {
+      const r = growStrands(m, cap(), {
         count: 12,
         path: fall,
         comb: [0, -1, 0],
@@ -139,11 +145,16 @@ describe('strands (hair cards / strand array, B11c G2)', () => {
 
   it('reports strands that cross each other, and stays quiet when none do (B11c N1)', () => {
     const clean = scalp();
-    const ok = clean.strands(cap(), { count: 12, path: clump, comb: [0, 0, -1], label: 'hair' });
+    const ok = growStrands(clean, cap(), {
+      count: 12,
+      path: clump,
+      comb: [0, 0, -1],
+      label: 'hair',
+    });
     expect(ok.diagnostics?.some((d) => d.message.includes('cross each other'))).toBe(false);
     // Long strands combed in random directions over a dense set of roots must collide.
     const tangled = scalp();
-    const r = tangled.strands(cap(), {
+    const r = growStrands(tangled, cap(), {
       count: 40,
       path: [
         [0, 0, 0],

@@ -3,7 +3,7 @@
 //
 // The engine has no root `dev` script (each app owns its own `vite` by design).
 // This helper spawns the two processes remote-live needs:
-//   1. the loopback relay (skills/forgeax-engine-cli/scripts/remote-bridge-server.mjs)
+//   1. the loopback relay (scripts/remote/remote-bridge-server.mjs)
 //   2. the chosen app's vite dev server (pnpm --filter <pkg> dev)
 //
 // The page-side bridge is OPT-IN (createApp dials the relay only when
@@ -13,8 +13,8 @@
 // never dials a relay, so it never emits browser WebSocket-failed console noise
 // (which would trip zero-console-error smokes). Once both are up, drive the
 // running browser with:
-//   node skills/forgeax-engine-cli/scripts/remote-live.mjs --health
-//   node skills/forgeax-engine-cli/scripts/remote-live.mjs "world.inspect().entityCount"
+//   node scripts/remote/remote-live.mjs --health
+//   node scripts/remote/remote-live.mjs "world.inspect().entityCount"
 //
 // Usage:
 //   node scripts/dev-live.mjs @forgeax/remote-demo
@@ -30,7 +30,7 @@ import { createOwnedProcessGroupStopper } from '../apps/shared/scripts/rhi-debug
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
-const RELAY = resolve(ROOT, 'skills/forgeax-engine-cli/scripts/remote-bridge-server.mjs');
+const RELAY = resolve(ROOT, 'scripts/remote/remote-bridge-server.mjs');
 
 const pkg = process.argv[2];
 if (!pkg) {

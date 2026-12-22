@@ -822,7 +822,7 @@ async function preparePinnedNpm(run, worktree) {
 async function prepareNativeInputs(run) {
   const native = await prepareWorktree(run, 'native');
   const env = releaseEnvironment();
-  for (const dimension of ['2d', '3d']) {
+  for (const dimension of ['3d']) {
     const verifyArgs = ['scripts/forgeax/build-rapier-native.mjs', dimension, '--verify'];
     let ready = true;
     try {

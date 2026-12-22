@@ -7,7 +7,7 @@ import { type ComponentData, ENTITY_NULL_RAW, type EntityHandle, Time, Update, t
 import { createCylinderGeometry, createSphereGeometry } from '@forgeax/engine/geometry';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
 import { curve3, quat, type Vec3, vec3 } from '@forgeax/engine/math';
-import { studioEnvironment } from '@forgeax/engine-modeling';
+import { studioEnvironment } from '@forgeax/engine-modeling/bake';
 import {
   ANTIALIAS_FXAA,
   BLOOM_ENABLED,

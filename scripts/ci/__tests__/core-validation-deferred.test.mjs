@@ -107,7 +107,11 @@ test('localModelingShowcases stay unique, exist on disk, and exclude WIP maid-wh
     localModelingShowcases.length,
     'localModelingShowcases must not contain duplicates',
   );
+  for (const file of dailyModelingStressFiles) {
+    if (existsSync('packages/modeling/package.json')) assert.ok(existsSync(file), file);
+  }
   for (const file of localModelingShowcases) {
+    assert.ok(!modelingDeferred.some((row) => row.file === file), file);
     assert.ok(
       file.startsWith('packages/modeling/examples/'),
       `localModelingShowcases must only defer authored examples, never core src/** tests: ${file}`,
@@ -165,13 +169,18 @@ test('localModelingShowcases stay unique, exist on disk, and exclude WIP maid-wh
       );
     }
     for (const coreAlgorithmTest of [
+      'packages/modeling/examples/maid-whale/__tests__/g7-materials.unit.test.ts',
+      'packages/modeling/examples/transforming-limb/__tests__/limb.engine.integration.test.ts',
+      'packages/modeling/examples/joint-boot/__tests__/boot.import.integration.test.ts',
+      'packages/modeling/src/__tests__/s1-path-and-fixtures.unit.test.ts',
+      'packages/modeling/src/__tests__/s1-tessellate-and-domain.unit.test.ts',
+      'packages/modeling/src/__tests__/s2-mesh-delivery.unit.test.ts',
       'packages/modeling/src/__tests__/ops.unit.test.ts',
       'packages/modeling/src/__tests__/repair.unit.test.ts',
-      'packages/modeling/src/brep/__tests__/brep-ops.unit.test.ts',
       'packages/modeling/src/quad/__tests__/quad-remesh.unit.test.ts',
     ]) {
       assert.ok(
-        !partitioned[0].excludes.includes(coreAlgorithmTest),
+        partitioned.every((group) => !group.excludes.includes(coreAlgorithmTest)),
         `Core modeling algorithm test must never be excluded in Nightly: ${coreAlgorithmTest}`,
       );
     }

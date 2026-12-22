@@ -32,7 +32,7 @@ describe('scene temporal varyings', () => {
     expect(source).toContain('fn unpackSceneTemporalV1');
     expect(source).toContain('motionUv = packed.xy');
     expect(source).toContain('exp2(packed.z) - 1.0');
-    expect(source).toContain('reactive = clamp(packed.w');
+    expect(source).toContain('reactive = saturate(packed.w');
     expect(source).toContain('packed.z < 0.0');
     expect(source).toContain('SCENE_DATA_TEMPORAL_V1_CLEAR');
     expect(source).toContain('rgba16float');

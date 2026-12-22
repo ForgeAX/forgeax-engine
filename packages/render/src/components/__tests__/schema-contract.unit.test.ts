@@ -6,7 +6,7 @@ describe('canonical render schema owners', () => {
     expect(MeshFilter.fields.assetHandle.type).toBe('asset<mesh>');
     expect(DirectionalLight.fields.direction.type).toBe('array<f32, 3>');
     expect(DirectionalLight.fields.shadowFilter.type).toBe('enum');
-    expect(DirectionalLight.fields.shadowFilter.default).toBe(6);
+    expect(DirectionalLight.fields.shadowFilter.default).toBe(255);
     expect(DirectionalLight.fields.shadowFilter.labels).toEqual({
       pcf1: 1,
       pcf3: 2,
@@ -15,6 +15,8 @@ describe('canonical render schema owners', () => {
       pcssHigh: 5,
       pcfVogel: 6,
       pcfSoft: 7,
+      pcfMobile3: 8,
+      auto: 255,
     });
     expect(DirectionalLight.fields.shadowAngularRadius.default).toBeCloseTo(0.00465, 8);
     expect(DirectionalLight.fields.maxPenumbraTexels.default).toBe(32);

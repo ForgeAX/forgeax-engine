@@ -661,9 +661,11 @@ export async function createWorkerExecutionApp(
   // never enter this bounded roster, even if the GPU stops returning credit.
   const pendingRenderFrames: number[] = [];
   let renderPipelineCapacity = renderPipelineCapacityOf(
-    options.appOptions.startup?.settings.execution?.renderPipelineCapacity ??
-      options.appOptions.startup?.rendering.profile.quality?.renderPipelineCapacity ??
-      executionOptions.diagnostics?.renderPipelineCapacity,
+    executionOptions.diagnostics?.renderPipelineCapacity,
+    session.ready.startup ?? options.appOptions.startup,
+    session.ready.startup && session.ready.startup.revision !== options.appOptions.startup?.revision
+      ? 'apply'
+      : 'startup',
   );
   type AdmissionMessage =
     | Extract<
@@ -1635,9 +1637,9 @@ export async function createWorkerExecutionApp(
       }
       if (result.ok) {
         renderPipelineCapacity = renderPipelineCapacityOf(
-          plan.settings.execution?.renderPipelineCapacity ??
-            plan.rendering.profile.quality?.renderPipelineCapacity ??
-            executionOptions.diagnostics?.renderPipelineCapacity,
+          executionOptions.diagnostics?.renderPipelineCapacity,
+          plan,
+          'apply',
         );
       }
       return result;

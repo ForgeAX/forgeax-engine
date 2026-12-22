@@ -3,9 +3,14 @@ import type {
   KernelStandardPipelineFrame,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
+  addLocalExposurePasses,
   addMotionBlurPass,
   EMPTY_MOTION_BLUR_HANDLES,
+  type KernelStandardGraphTopology,
+  LocalExposureResources,
   linearizeMotionBlurReverseZ,
+  localExposureActive,
+  localExposureRoute,
   MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32,
   MOTION_BLUR_UBO_FLOATS,
   MotionBlurResources,
@@ -27,7 +32,7 @@ import type {
   KernelOwnedAssetApi,
   KernelShaderProgramDesc,
 } from '../contract.js';
-import { ok } from '../errors.js';
+import { kernelErr, ok } from '../errors.js';
 import { createPipelineTargets, KernelRenderGraphBuilder } from '../graph/builder.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { BufferId, SamplerId, ShaderProgramId, TextureOrTempId } from '../handles.js';
@@ -79,13 +84,13 @@ function createMockAssets(): MockAssetsHarness {
   }[] = [];
 
   const assets: KernelOwnedAssetApi = {
-    registerShaderProgram(desc) {
+    registerShaderProgram(desc: KernelShaderProgramDesc) {
       const id = nextId++ as ShaderProgramId;
       shaders.push({ id, desc });
       return ok(id);
     },
     destroyShaderProgram() {},
-    createBuffer(desc, initialData) {
+    createBuffer(desc: KernelBufferDesc, initialData?: Uint8Array) {
       const id = nextId++ as BufferId;
       const copy =
         initialData !== undefined
@@ -99,7 +104,7 @@ function createMockAssets(): MockAssetsHarness {
       buffers.push({ id, desc, initialBytes: copy });
       return ok(id);
     },
-    writeBuffer(id, offset, data) {
+    writeBuffer(id: BufferId, offset: number, data: Uint8Array) {
       bufferWrites.push({ id, offset, length: data.byteLength });
       return ok(undefined);
     },
@@ -810,6 +815,198 @@ describe('Stream C2: Camera Post Effects Stage Alignment & Active State', () => 
     post.setEffects([]);
     expect(post.hasActiveEffects()).toBe(false);
     post.dispose();
+    ae.dispose();
+  });
+});
+
+describe('Bilateral local exposure', () => {
+  const settings = {
+    highlightContrastScale: 0.8,
+    shadowContrastScale: 0.8,
+    detailStrength: 1,
+    blurredLuminanceBlend: 0.6,
+    blurredLuminanceKernelSizePercent: 50,
+    middleGreyBias: 0,
+  };
+  it('keeps the original graph key on disable and changes it at the horizontal blur transition', () => {
+    const harness = createMockAssets();
+    const resources = new LocalExposureResources(harness.assets);
+    const host = {
+      supportsCompute: true,
+      supportsScene4Bgl: true,
+      float16Filterable: true,
+      r16floatRenderable: true,
+      rgba16floatRenderable: true,
+    } as Parameters<typeof resources.prepareGraph>[1];
+    const base = {
+      topology: { surfaceWidth: 3840, surfaceHeight: 2160 } as KernelStandardGraphTopology,
+      topoKey: 'test',
+    };
+    const frame = makeStandardFrame();
+    const prepare = (localExposure: KernelStandardCameraInput['localExposure']) =>
+      resources.prepareGraph(
+        base,
+        host,
+        { ...frame, camera: { ...frame.camera, localExposure } } as Parameters<
+          typeof resources.prepareGraph
+        >[2],
+        [],
+        'rgba16float',
+      );
+    expect(prepare(undefined)).toBe(base);
+    expect(harness.buffers).toHaveLength(0);
+    expect(prepare(settings).topology.localExposure).toBe('fast');
+    const fast = prepare(settings);
+    const full = prepare({ ...settings, blurredLuminanceKernelSizePercent: 10 });
+    expect(full.topology.localExposure).toBe('full');
+    expect(full.topoKey).not.toBe(fast.topoKey);
+    expect(prepare(undefined)).toBe(base);
+    expect(resources.status).toBe('off');
+    expect(resources.active).toBeUndefined();
+    resources.dispose();
+  });
+  it('rolls back a rejected shader and can recover without stale handles', () => {
+    const harness = createMockAssets();
+    const released: number[] = [];
+    let reject = true;
+    const resources = new LocalExposureResources({
+      ...harness.assets,
+      registerShaderProgram(desc) {
+        if (reject && desc.fragmentEntryPoint === 'setup_log')
+          return kernelErr(
+            'kernel-shader-compile-failed',
+            'local-exposure',
+            'log luminance program',
+            'test rejection',
+          );
+        return harness.assets.registerShaderProgram(desc);
+      },
+      destroyShaderProgram(id) {
+        released.push(id);
+        return ok(undefined);
+      },
+      destroyBuffer(id) {
+        released.push(id);
+        return ok(undefined);
+      },
+    });
+    expect(resources.prepare(256, 128).ok).toBe(false);
+    expect(released).toEqual([...harness.shaders.map((s) => s.id), harness.buffers[0]?.id]);
+    reject = false;
+    const recovered = resources.prepare(256, 128).unwrap();
+    expect(released).not.toContain(recovered.grid);
+    resources.dispose();
+    resources.dispose();
+    expect(new Set(released).size).toBe(released.length);
+    expect(released).toHaveLength(9);
+  });
+  it('keeps the engine baseline neutral and allocates a single resizable 32-bin grid on demand', () => {
+    const harness = createMockAssets();
+    const resources = new LocalExposureResources(harness.assets);
+    expect(localExposureActive(undefined)).toBe(false);
+    expect(
+      localExposureActive({
+        ...settings,
+        highlightContrastScale: 1,
+        shadowContrastScale: 1,
+        middleGreyBias: 2,
+      }),
+    ).toBe(false);
+    expect(localExposureActive({ ...settings, shadowContrastScale: NaN })).toBe(false);
+    expect(harness.buffers).toHaveLength(0);
+    expect(localExposureActive(settings)).toBe(true);
+    const handles = resources.prepare(3840, 2160).unwrap();
+    expect(harness.buffers[0]?.desc.size).toBe(30 * 17 * 32 * 8);
+    expect(resources.prepare(960, 540).unwrap()).toBe(handles);
+    expect(resources.prepare(3841, 2160).unwrap().grid).not.toBe(handles.grid);
+    expect(harness.shaders).toHaveLength(5);
+    resources.dispose();
+  });
+  it('reports unsupported device and target routing separately from neutral settings', () => {
+    const host = {
+      supportsCompute: true,
+      supportsScene4Bgl: true,
+      float16Filterable: true,
+      r16floatRenderable: true,
+      rgba16floatRenderable: true,
+    };
+    expect(localExposureRoute(settings, host, 'rgba16float', true)).toBe('bilateral');
+    expect(localExposureRoute(undefined, host, 'rgba16float', true)).toBe('off');
+    expect(localExposureRoute(settings, host, 'rgba8unorm', true)).toBe('unsupported-target');
+    expect(localExposureRoute(settings, host, 'rgba16float', false)).toBe('unsupported-target');
+    for (const key of Object.keys(host))
+      expect(localExposureRoute(settings, { ...host, [key]: false }, 'rgba16float', true)).toBe(
+        'unsupported-device',
+      );
+  });
+  it.each([
+    false,
+    true,
+  ])('records real pass dependencies without overwriting shared HDR or metering input (bloom %s)', (bloomEnabled) => {
+    const harness = createMockAssets();
+    const width = 259,
+      height = 131;
+    const resources = new LocalExposureResources(harness.assets);
+    const localExposure = resources.prepare(width, height).unwrap();
+    const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+    const sceneColor = builder
+      .importTexture(
+        'scene-color',
+        { format: 'rgba16float', width, height },
+        () => 99 as TextureOrTempId,
+      )
+      .unwrap();
+    const half = builder
+      .importTexture(
+        'post-scene-color-half',
+        { format: 'rgba16float', width: 130, height: 66 },
+        () => 98 as TextureOrTempId,
+      )
+      .unwrap();
+    const targets = createPipelineTargets({
+      sceneColor,
+      outputTarget: builder.importSurface('surface', { format: 'rgba8unorm' }).unwrap(),
+      extras: { 'post-scene-color-half': half },
+    });
+    const ae = createAutoExposureKernelFeature(harness.assets, {
+      mode: 'ue-eye-adaptation',
+    }).unwrap();
+    ae.feature.install(builder, targets).unwrap();
+    const result = addLocalExposurePasses(
+      builder,
+      {
+        surfaceWidth: width,
+        surfaceHeight: height,
+        localExposure: 'full',
+        bloomEnabled,
+      } as KernelStandardGraphTopology,
+      targets,
+      half,
+    ).unwrap();
+    expect(targets.currentColor).toEqual(sceneColor);
+    expect(result.scene).not.toEqual(sceneColor);
+    expect(result.bloom === half).toBe(!bloomEnabled);
+    const graph = builder.compile({ surfaceSize: { width, height } }).unwrap();
+    const names = graph.inspect().passes.map((p) => p.name);
+    expect(names.includes('local-exposure-bloom')).toBe(bloomEnabled);
+    expect(names.indexOf('local-exposure-scene')).toBeGreaterThan(
+      names.indexOf('local-exposure-blur-y'),
+    );
+    const recorder = new FrameRecorder();
+    const frame = makeStandardFrame({
+      width,
+      height,
+      localExposure,
+      camera: { ...makeStandardFrame().camera, localExposure: settings },
+    });
+    graph.record(recorder, frame);
+    const passes = decodeRecordedCommands(recorder.commandSlice).computePasses;
+    expect(
+      passes
+        .flatMap((p) => p.dispatches)
+        .find((d) => d.shader === localExposure.shaders.build_grid),
+    ).toMatchObject({ x: 3, y: 2, z: 1 });
+    resources.dispose();
     ae.dispose();
   });
 });

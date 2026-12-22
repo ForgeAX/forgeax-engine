@@ -1831,7 +1831,7 @@ export function isTwoPassDoubleSideTransparent(material: GenericMaterialBlendLik
 }
 
 export const NORMAL_MATERIAL_SURFACE_WGSL =
-  'let norm_vn = normalize((u_view.view_mat * vec4<f32>(n, 0.0)).xyz); let norm_srgb = clamp(norm_vn * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0)); base = pow((norm_srgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)) / max(u_view.camera_pos_exposure.w, 1e-4); alpha = clamp(u_mat.albedo.a * in.tint.a, 0.0, 1.0);';
+  'let norm_vn = normalize((u_view.view_mat * vec4<f32>(n, 0.0)).xyz); let norm_srgb = saturate(norm_vn * 0.5 + vec3<f32>(0.5)); base = pow((norm_srgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)) / max(u_view.camera_pos_exposure.w, 1e-4); alpha = saturate(u_mat.albedo.a * in.tint.a);';
 
 export const SHADOW_DEPTH_STENCIL_DESC: KernelDepthStencilDesc = {
   format: 'depth32float',
@@ -2141,6 +2141,13 @@ export function buildBaseStandardMaterialInput(
     fog: record.fog !== false,
     toneMapped: material.toneMapped !== false,
     vertexColors: material.vertexColors === true,
+    // Point billboards are expanded to triangles but still carry inline colors.
+    // Native points and lines likewise have only the interleaved vertex buffer.
+    interleavedVertexColors:
+      material.vertexColors === true &&
+      (topology !== 'triangle-list' || record.isPointsMaterial === true)
+        ? true
+        : undefined,
     flatShading: record.flatShading === true || missingNormals,
     premultipliedAlpha: material.premultipliedAlpha === true,
     additive: material.blending === BLEND_ADDITIVE,
@@ -2722,6 +2729,7 @@ import type {
 import { buildKernel4BglCustomShadowWgsl, buildKernel4BglCustomSurfaceWgsl } from './index.js';
 import {
   COMPACT_WGSL_FLAG_NO_TRANSPARENT_AERIAL,
+  COMPACT_WGSL_FLAG_STANDARD_PBR_ONLY,
   type CompiledKernelSurfacePlan,
   expandPersistedWgslBundle,
   type PersistedWgslSurfaceBundle,
@@ -3268,6 +3276,7 @@ export function registerCompiledSurfaceShaders<TTex>(
   registerGBuffer = false,
 ): {
   readonly customShaderKey: string | undefined;
+  readonly customStandardPbrOnly?: true;
   readonly customShadowShaderKey: string | undefined;
   readonly customGBufferShaderKey: string | undefined;
 } {
@@ -3301,7 +3310,14 @@ export function registerCompiledSurfaceShaders<TTex>(
     registerGBuffer && !skinned
       ? registerCompiledGBufferShader(target, registeredKeys, plan, cullMode, stencil)
       : undefined;
-  return { customShaderKey, customShadowShaderKey, customGBufferShaderKey };
+  // The same persisted recipe selects the shader's MaterialUniform layout on cold and hydrated draws.
+  const standardOnly = ((plan.compact?.flags ?? 0) & COMPACT_WGSL_FLAG_STANDARD_PBR_ONLY) !== 0;
+  return {
+    customShaderKey,
+    customShadowShaderKey,
+    customGBufferShaderKey,
+    ...(standardOnly && customShaderKey !== undefined ? { customStandardPbrOnly: true } : {}),
+  };
 }
 
 const PREWARM_OPAQUE_BLEND: ResolvedMaterialBlend = { blendKey: 'opaque', usesBlending: false };
@@ -3558,6 +3574,7 @@ export interface MaterialFinalizeAttachments {
   readonly hasCompiledSurfacePlan?: boolean | undefined;
   readonly customShaders: {
     readonly customShaderKey: string | undefined;
+    readonly customStandardPbrOnly?: true;
     readonly customShadowShaderKey: string | undefined;
     readonly customGBufferShaderKey: string | undefined;
   };

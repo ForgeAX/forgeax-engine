@@ -188,6 +188,7 @@ describe('1-Pass Forward LDR direct-to-swapchain graph', () => {
       rg16floatRenderable: false,
       shadowMapSize: 1024,
       internalShadowCastersRevision: 1,
+      capturePendingVirtualShadowBounds: () => {},
       staticShadowBudgetBytes: 0,
       objects: {
         staticShadowCasters: 0,

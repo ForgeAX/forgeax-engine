@@ -1,16 +1,8 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import { invalidArgument, type ModelingError } from './errors';
-import type { Issue } from './report';
-import type {
-  JointRecord,
-  MotionCode,
-  MotionReport,
-  MotionReportOptions,
-  PosePath,
-  Rig,
-} from './rig';
+import type { JointRecord, MotionReport, MotionReportOptions, PosePath, Rig } from './rig';
 
-/** @internal Evaluate group movement intervals, concurrency, and holds along a PosePath. */
+/** @internal Evaluate objective group movement intervals, concurrency, and holds along a PosePath. */
 export function rigMotionReport(
   r: Rig,
   path: PosePath,
@@ -72,24 +64,11 @@ export function rigMotionReport(
   let calm = 0;
   for (const m of moving) if (groups.filter(([g], k) => main.has(g) && m[k]).length <= 1) calm++;
   const concurrency = frames === 0 ? 1 : calm / frames;
-  const minHold = options.hold ?? 8;
   const readPoints = (options.readPoints ?? []).map((point) => {
     let held = 0;
     for (let k = Math.ceil(point.at * fps - 1e-9); k < frames && quiet(k); k++) held++;
     return { phase: point.phase, at: point.at, held };
   });
-  const issues: Issue<MotionCode>[] = [];
-  if (concurrency < 0.9) {
-    issues.push({ code: 'concurrent', severity: 'warn', detail: { concurrency, threshold: 0.9 } });
-  }
-  const short = readPoints.filter((point) => point.held < minHold);
-  if (short.length > 0) {
-    issues.push({
-      code: 'short-hold',
-      severity: 'warn',
-      detail: { readPoints: short, hold: minHold },
-    });
-  }
   return ok({
     fps,
     frames,
@@ -99,6 +78,5 @@ export function rigMotionReport(
     concurrency,
     holds: intervals(quiet),
     readPoints,
-    issues,
   });
 }

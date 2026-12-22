@@ -9,7 +9,7 @@
   out.normal_packed = vec2<u32>(_g_out.normal_roughness.x, _g_out.normal_roughness.y | (__FX_TPL_2__));
   out.specular_packed = _g_out.dielectric_specular;
   out.albedo_packed = _g_out.albedo_metallic;
-  let _fol_ctx_y = pack_rgba8_unorm_u32(vec4<f32>(sqrt(clamp(diff_trans_color, vec3<f32>(0.0), vec3<f32>(1.0))), 0.0));
+  let _fol_ctx_y = pack_rgba8_unorm_u32(vec4<f32>(sqrt(saturate(diff_trans_color)), 0.0));
   out.context_packed = vec2<u32>(
     _g_out.lighting_context.x | _skip_fog_bit,
     __FX_TPL_3__,

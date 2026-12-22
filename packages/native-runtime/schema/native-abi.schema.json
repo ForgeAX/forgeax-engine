@@ -472,6 +472,25 @@
       "returns": "u32"
     },
     {
+      "name": "kernel_set_mesh_external_vertex_buffer",
+      "workerSafe": false,
+      "params": [
+        {
+          "name": "kernel",
+          "type": "u64"
+        },
+        {
+          "name": "id",
+          "type": "u32"
+        },
+        {
+          "name": "buffer_id",
+          "type": "u32"
+        }
+      ],
+      "returns": "void"
+    },
+    {
       "name": "kernel_update_mesh_vertices",
       "workerSafe": false,
       "params": [
@@ -946,6 +965,56 @@
         {
           "name": "uniform_bytes",
           "type": "bytes"
+        }
+      ],
+      "returns": "str"
+    },
+    {
+      "name": "kernel_enqueue_frame",
+      "workerSafe": false,
+      "params": [
+        {
+          "name": "kernel",
+          "type": "u64"
+        },
+        {
+          "name": "frame_id",
+          "type": "u64"
+        },
+        {
+          "name": "width",
+          "type": "u32"
+        },
+        {
+          "name": "height",
+          "type": "u32"
+        },
+        {
+          "name": "culls_bytes",
+          "type": "bytes"
+        },
+        {
+          "name": "cmd_bytes",
+          "type": "bytes"
+        },
+        {
+          "name": "uniform_bytes",
+          "type": "bytes"
+        }
+      ],
+      "returns": "void"
+    },
+    {
+      "name": "kernel_finish_frame_json",
+      "workerSafe": false,
+      "params": [
+        {
+          "name": "kernel",
+          "type": "u64"
+        },
+        {
+          "name": "wait",
+          "type": "bool"
         }
       ],
       "returns": "str"

@@ -67,7 +67,7 @@ fn oit_apply_fog(hdr_in : vec3<f32>, world_pos : vec3<f32>, exposure : f32) -> v
   let falloff = max(u_oit.fog_params1.y, 0.0);
   let f_near = u_oit.fog_params1.z;
   let f_far = max(u_oit.fog_params1.w, f_near + 0.001);
-  let max_op = clamp(u_oit.fog_params2.x, 0.0, 1.0);
+  let max_op = saturate(u_oit.fog_params2.x);
   var fog_f = 0.0;
   if (fog_mode == 1u) {
     let h_scale = exp(-max(world_pos.y, 0.0) * falloff);
@@ -76,10 +76,10 @@ fn oit_apply_fog(hdr_in : vec3<f32>, world_pos : vec3<f32>, exposure : f32) -> v
     let dd = dist * density;
     fog_f = 1.0 - exp(-(dd * dd));
   } else {
-    let t = clamp((dist - f_near) / (f_far - f_near), 0.0, 1.0);
+    let t = saturate((dist - f_near) / (f_far - f_near));
     fog_f = t * t * (3.0 - 2.0 * t);
   }
-  fog_f = clamp(fog_f, 0.0, 1.0) * max_op;
+  fog_f = saturate(fog_f) * max_op;
   let fog_hdr = u_oit.fog_params0.rgb * exposure;
   return mix(hdr_in, fog_hdr, fog_f);
 }
@@ -147,7 +147,7 @@ fn oit_eval_pbr(
 
 @fragment
 fn fs_oit(in : VsOut, @builtin(front_facing) front_facing : bool) -> OitOutput {
-  let a = clamp(in.color.a, 0.0, 1.0);
+  let a = saturate(in.color.a);
   if (!(a > 1e-4) || u_oit.fog_params2.z < 0.5) {
     discard;
   }
@@ -162,7 +162,7 @@ fn fs_oit(in : VsOut, @builtin(front_facing) front_facing : bool) -> OitOutput {
       in.color.rgb,
       in.world_pos,
       in.normal_metal.xyz,
-      clamp(in.normal_metal.w, 0.0, 1.0),
+      saturate(in.normal_metal.w),
       in.roughness,
       in.emissive_mode.xyz,
       front_facing,

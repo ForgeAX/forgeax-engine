@@ -43,7 +43,6 @@ describe('FXM1 ModelingProtocolClient (WASM + Native Extension SPI transport)', 
       .meshStats();
 
     const receipt = client.exec(batch);
-    expect(receipt.sessionHandle).toBe(0n);
     expect(receipt.faceCount).toBeGreaterThanOrEqual(120);
     expect(receipt.vertexCount).toBeGreaterThanOrEqual(100);
     expect(receipt.blobs.length).toBe(3);
@@ -93,7 +92,7 @@ describe('FXM1 ModelingProtocolClient (WASM + Native Extension SPI transport)', 
     }
   });
 
-  it('supports retained sessions and auto-selects NativeExtensionRegistry when forgeax.modeling is mounted', () => {
+  it('runs multi-op standalone batches, auto-selects NativeExtensionRegistry, and rejects removed session wire requests', () => {
     const wasmTransport = createWasmModelingProtocolTransport();
     let nativeCalls = 0;
     const mockRegistry: NativeExtensionRegistryLike = {
@@ -116,18 +115,38 @@ describe('FXM1 ModelingProtocolClient (WASM + Native Extension SPI transport)', 
     const client = createModelingProtocolClient({ registry: mockRegistry });
     expect(client.transport.kind).toBe('native-extension');
 
-    const h = client.createSession();
-    expect(h).not.toBe(0n);
-    const receipt = client.exec(
-      new Fxm1BatchBuilder(h)
-        .box({ size: [1, 1, 1] })
-        .uvProject()
+    // Box + plane in one batch yields 7 faces; two independent batches yield 6 and 1 faces.
+    const combined = client.exec(
+      new Fxm1BatchBuilder()
+        .box({ size: [1, 2, 3] })
+        .plane({ width: 1, height: 1, center: [3, 0, 0] })
         .exportFxem(),
     );
-    expect(receipt.sessionHandle).toBe(h);
-    expect(receipt.faceCount).toBe(6);
-    expect(client.destroySession(h)).toBe(true);
+    expect(combined.faceCount).toBe(7);
+    expect(client.exec(new Fxm1BatchBuilder().box({ size: [1, 2, 3] })).faceCount).toBe(6);
+    expect(client.exec(new Fxm1BatchBuilder().plane({ width: 1, height: 1 })).faceCount).toBe(1);
     expect(nativeCalls).toBe(3);
+
+    // Removed cross-batch session RPCs, fxm1.reset, and legacy non-zero FXM1 session handles fail closed.
+    const rawTransport = client.transport as unknown as {
+      invoke(method: string, payload?: Uint8Array): Uint8Array;
+    };
+    expect('createSession' in client).toBe(false);
+    expect('destroySession' in client).toBe(false);
+    expect('reset' in client).toBe(false);
+    expect(() => rawTransport.invoke('session.create')).toThrow(/unknown modeling protocol method/);
+    expect(() => rawTransport.invoke('session.destroy', new Uint8Array(8))).toThrow(
+      /unknown modeling protocol method/,
+    );
+    expect(() => rawTransport.invoke('fxm1.reset')).toThrow(/unknown modeling protocol method/);
+    const legacyNonZeroBatch = new Fxm1BatchBuilder().box({ size: [1, 1, 1] }).finish();
+    new DataView(
+      legacyNonZeroBatch.buffer,
+      legacyNonZeroBatch.byteOffset,
+      legacyNonZeroBatch.byteLength,
+    ).setBigUint64(8, 1n, true);
+    expect(() => client.exec(legacyNonZeroBatch)).toThrow(/removed|session_handle == 0/);
+    expect(() => client.execParallel([legacyNonZeroBatch])).toThrow(/removed|session_handle == 0/);
 
     // Ensure decodeFxm1Receipt rejects corrupt magic cleanly.
     expect(() => decodeFxm1Receipt(new Uint8Array(28))).toThrow(/Invalid FXR1/);

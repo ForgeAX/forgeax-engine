@@ -31,10 +31,10 @@ fn toOutputGamut(linearSrgb : vec3<f32>, gamut : u32) -> vec3<f32> {
 // inside P3; each output-gamut channel is clipped to [0, 1] independently.
 fn clampToOutputGamut(linearSrgb : vec3<f32>, gamut : u32) -> vec3<f32> {
   if (gamut == OUTPUT_GAMUT_DISPLAY_P3) {
-    let p3 = clamp(LINEAR_SRGB_TO_LINEAR_DISPLAY_P3 * linearSrgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let p3 = saturate(LINEAR_SRGB_TO_LINEAR_DISPLAY_P3 * linearSrgb);
     return LINEAR_DISPLAY_P3_TO_LINEAR_SRGB * p3;
   }
-  return clamp(linearSrgb, vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate(linearSrgb);
 }
 
 // Convert linear-LDR Rec.709 RGB once into the output gamut, apply the sRGB

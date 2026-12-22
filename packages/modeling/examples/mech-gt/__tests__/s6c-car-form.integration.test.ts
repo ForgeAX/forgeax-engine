@@ -1,4 +1,5 @@
-import { type Model, model, sel, TriangleBvh } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { TriangleBvh } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { buildAssembly } from '../s7-assembly';
 import { buildS6c } from '../s6c-assembly';
@@ -19,7 +20,7 @@ function only(src: Model, tag: string): Model {
 /** Smallest distance from any vertex of `a` to the surface of `b`, both ways. */
 function clearance(a: Model, b: Model): number {
   const bvh = (m: Model) => {
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot();
     const p: number[] = [];
     const t: number[] = [];
     for (const f of mesh.faces()) {
@@ -30,7 +31,10 @@ function clearance(a: Model, b: Model): number {
     }
     return new TriangleBvh(p, t);
   };
-  const one = (from: Model, to: TriangleBvh) => Math.min(...from.editMesh.vertices().map((v) => Math.sqrt(to.nearest(from.editMesh.position(v))?.distanceSquared ?? Infinity)));
+  const one = (from: Model, to: TriangleBvh) => {
+    const mesh = from.readSnapshot();
+    return Math.min(...mesh.vertices().map((v) => Math.sqrt(to.nearest(mesh.position(v))?.distanceSquared ?? Infinity)));
+  };
   return Math.min(one(a, bvh(b)), one(b, bvh(a)));
 }
 

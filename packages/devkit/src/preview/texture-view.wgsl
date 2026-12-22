@@ -103,7 +103,7 @@ fn environmentUv(direction: vec3<f32>) -> vec2<f32> {
     let entry = max(max(near.x, near.y), near.z);
     let exit = min(min(far.x, far.y), far.z);
     inside = inside && exit >= entry;
-    let point = clamp(origin + direction * entry, vec3<f32>(0.0), vec3<f32>(1.0));
+    let point = saturate(origin + direction * entry);
     uv = point.xy;
     layer = i32(round(point.z * (depth - 1.0)));
   }

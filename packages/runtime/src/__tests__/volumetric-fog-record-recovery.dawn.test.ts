@@ -104,7 +104,9 @@ function expectedVolumeResourceFacts(densityAsset: TextureAsset) {
     Math.ceil(VOLUME_FIXTURE_SURFACE.height / VOLUME_RESOLVED_XY_PACKING);
   const scratchBytes = froxelWidth * froxelHeight * froxelDepth * VOLUME_FROXEL_BYTES_PER_TEXEL;
   const currentBytes = resolvedPixelCount * VOLUME_RESOLVED_BYTES_PER_PIXEL;
-  const historyBytes = currentBytes * VOLUME_HISTORY_SLOT_COUNT;
+  const historyBytes =
+    (currentBytes + resolvedPixelCount * Float32Array.BYTES_PER_ELEMENT) *
+    VOLUME_HISTORY_SLOT_COUNT;
   const bufferBytes =
     VOLUME_PARAMETER_BLOCK_COUNT * VOLUME_PARAMETER_VEC4_COUNT * VOLUME_PARAMETER_VEC4_BYTES;
   return {

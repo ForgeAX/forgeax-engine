@@ -96,7 +96,6 @@ describe('Lumen HWRT feature topology on the standard kernel graph', () => {
     lumenRes.value.setParams({
       giEnabled: true,
       mode: 'irradiance-field',
-      hardwareRayQuery: true,
       reflectionsEnabled: false,
       giIntensity: 1.5,
       raysPerProbe: 4,

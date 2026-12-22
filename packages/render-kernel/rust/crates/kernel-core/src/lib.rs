@@ -1291,6 +1291,23 @@ mod tests {
 
     #[test]
     fn op_set_instances_batches_without_row_explosion() {
+        check_instance_batch(false, false, 1);
+    }
+
+    #[test]
+    fn bounded_batch_preserves_per_view_visibility_inputs() {
+        for tag in [crate::pso::PASS_TAG_FORWARD_OPAQUE, crate::pso::PASS_TAG_SHADOW_DEPTH,
+                    crate::pso::PASS_TAG_DEPTH_PREPASS, crate::pso::PASS_TAG_GBUFFER] {
+            check_instance_batch(true, true, tag);
+        }
+    }
+
+    #[test]
+    fn disabled_frustum_keeps_direct_batch_with_valid_bounds() {
+        check_instance_batch(true, false, crate::pso::PASS_TAG_FORWARD_OPAQUE);
+    }
+
+    fn check_instance_batch(bounded: bool, culling: bool, tag: u8) {
         use crate::scene::{
             BATCH_INSTANCE_BIT, INSTANCE_FLAG_HAS_COLORS, INSTANCE_FLAG_WRITE_INDEX,
             OP_SET_INSTANCES,
@@ -1331,7 +1348,7 @@ mod tests {
             push_u32(&mut payload, 1); // submesh_start=0, submesh_count=1
             push_u32(&mut payload, mat);
             push_u32(&mut payload, 1); // layer_mask
-            push_u32(&mut payload, OBJ_FLAG_VISIBLE | OBJ_FLAG_CAST_SHADOW);
+            push_u32(&mut payload, OBJ_FLAG_VISIBLE | OBJ_FLAG_CAST_SHADOW | if culling { crate::scene::OBJ_FLAG_FRUSTUM_CULLED } else { 0 });
             push_u32(&mut payload, 0); // skin_slot
             push_u32(&mut payload, 2000 << 16); // queue=2000
             for &v in &[-10.0f32, -10.0, -10.0, 10.0, 10.0, 10.0] {
@@ -1339,8 +1356,8 @@ mod tests {
             }
         }
         // Op 2: OP_SET_INSTANCES for object 100 with 500 local matrices + RGB colors.
-        let flags = INSTANCE_FLAG_HAS_COLORS | INSTANCE_FLAG_WRITE_INDEX;
-        let batch_bytes = 16 + (inst_count as usize) * 64 + (inst_count as usize) * 12;
+        let flags = INSTANCE_FLAG_HAS_COLORS | INSTANCE_FLAG_WRITE_INDEX | if bounded { crate::scene::INSTANCE_FLAG_MEMBER_BOUNDS } else { 0 };
+        let batch_bytes = 16 + (inst_count as usize) * 64 + (inst_count as usize) * 12 + if bounded { 24 } else { 0 };
         push_u32(&mut payload, (OP_SET_INSTANCES as u32) | ((flags as u32) << 16));
         push_u32(&mut payload, batch_bytes as u32);
         push_u32(&mut payload, 100);
@@ -1362,6 +1379,10 @@ mod tests {
             push_f32(&mut payload, 0.3);
         }
 
+        let bounds = [-1.0f32, -2.0, -3.0, 1.0, 2.0, 3.0];
+        if bounded {
+            for v in bounds { push_f32(&mut payload, v); }
+        }
         let mut delta = Vec::with_capacity(SCENE_DELTA_HEADER_BYTES + payload.len());
         push_u32(&mut delta, SCENE_DELTA_MAGIC);
         push_u32(&mut delta, SCENE_DELTA_VERSION);
@@ -1405,7 +1426,7 @@ mod tests {
         cmds.extend_from_slice(&[crate::pso::SURFACE_SWAPCHAIN_HANDLE, 0, 0, 0, 0, 0, 0, 0]);
         cmds.push(cmd_header(CMD_DRAW_RENDERERS, 11));
         cmds.push(cull_id); // cull_id
-        cmds.push((1u32 << 16) | 1); // layer=1, queue range packed below
+        cmds.push((1u32 << 16) | tag as u32); // instancing enabled
         cmds.push((2000u32 << 16) | 2000);
         cmds.push(((SORT_MATERIAL_PSO as u32) << 16) | (DRAW_FLAG_INSTANCING as u32));
         cmds.push(0); // view_uniform_off
@@ -1431,6 +1452,11 @@ mod tests {
                 && core.resolved_phys_cmds[c + 2] == inst_count
                 && core.resolved_phys_cmds[c + 5] == (BATCH_INSTANCE_BIT | 0)
             {
+                assert_eq!(len, if bounded && culling { 36 } else { 6 });
+                if bounded && culling {
+                    assert_eq!(core.resolved_phys_cmds[c+6..c+12], bounds.map(f32::to_bits));
+                    assert_eq!(core.resolved_phys_cmds[c+12..c+36], crate::cull::extract_frustum_planes(&identity_vp).into_iter().flatten().map(f32::to_bits).collect::<Vec<_>>());
+                }
                 found_batch_draw = true;
             }
             c += len;
@@ -2295,5 +2321,147 @@ mod tests {
         assert!((core.scene.transforms[row][13] - 8.0).abs() < 1e-5);
         assert!((core.scene.transforms[row][14] - 10.0).abs() < 1e-5);
         assert!((core.scene.skin_joints[0][12] - 16.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn op_set_instances_custom_data_randoms_and_op_set_instance_payload_lifecycle() {
+        use crate::scene::{
+            DELTA_FLAG_BASELINE, INSTANCE_FLAG_HAS_COLORS, INSTANCE_FLAG_HAS_CUSTOM_DATA,
+            INSTANCE_FLAG_HAS_RANDOMS, OBJ_FLAG_VISIBLE, OP_REMOVE_OBJECTS, OP_SET_INSTANCES,
+            OP_SET_INSTANCE_PAYLOAD, OP_UPSERT_OBJECTS, SCENE_DELTA_HEADER_BYTES,
+            SCENE_DELTA_MAGIC, SCENE_DELTA_VERSION, SubmeshRange,
+        };
+
+        let mut core = RenderKernelCore::new();
+        let mesh = core
+            .register_mesh(MeshMeta {
+                vertex_layout_id: 1,
+                index_count: 6,
+                vertex_count: 4,
+                is_uint32_index: false,
+                topology: 0,
+                submeshes: vec![SubmeshRange {
+                    first_index: 0,
+                    index_count: 6,
+                    base_vertex: 0,
+                    first_vertex: 0,
+                    vertex_count: 4,
+                }],
+            })
+            .unwrap();
+        let mat = core
+            .register_material(MaterialMeta {
+                shader_program_id: 1,
+                layout_family_id: 2,
+                render_state_bits: 0,
+                variant_flags: 0,
+                queue: 2000,
+                param_bytes: Vec::new(),
+                param_dirty: false,
+                dynamic_tex_refs: Vec::new(),
+                bind_group_generation: 0,
+            })
+            .unwrap();
+
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |buf: &mut Vec<u8>, v: f32| buf.extend_from_slice(&v.to_le_bytes());
+        let mut payload = Vec::new();
+        // Upsert 2 objects: 100 (batched) and 200 (single-row payload)
+        push_u32(&mut payload, OP_UPSERT_OBJECTS as u32);
+        push_u32(&mut payload, 2);
+        for oid in [100u32, 200u32] {
+            push_u32(&mut payload, oid);
+            push_u32(&mut payload, mesh);
+            push_u32(&mut payload, 1);
+            push_u32(&mut payload, mat);
+            push_u32(&mut payload, 1);
+            push_u32(&mut payload, OBJ_FLAG_VISIBLE);
+            push_u32(&mut payload, 0);
+            push_u32(&mut payload, 2000 << 16);
+            for v in [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+                push_f32(&mut payload, v);
+            }
+        }
+        // OP_SET_INSTANCES for oid=100 with 2 instances, colors, 3 custom floats/inst, and randoms
+        let inst_flags =
+            INSTANCE_FLAG_HAS_COLORS | INSTANCE_FLAG_HAS_CUSTOM_DATA | INSTANCE_FLAG_HAS_RANDOMS;
+        let inst_bytes = 16 + 2 * 64 + 2 * 12 + (4 + 2 * 3 * 4) + 2 * 4;
+        push_u32(&mut payload, (OP_SET_INSTANCES as u32) | ((inst_flags as u32) << 16));
+        push_u32(&mut payload, inst_bytes as u32);
+        push_u32(&mut payload, 100);
+        push_u32(&mut payload, 2);
+        push_f32(&mut payload, 0.0);
+        push_f32(&mut payload, 0.0);
+        for _ in 0..2 {
+            for &v in &[
+                1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ] {
+                push_f32(&mut payload, v);
+            }
+        }
+        for &c in &[1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            push_f32(&mut payload, c);
+        }
+        push_u32(&mut payload, 3);
+        for &d in &[10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0] {
+            push_f32(&mut payload, d);
+        }
+        for &r in &[0.125f32, 0.875] {
+            push_f32(&mut payload, r);
+        }
+        // OP_SET_INSTANCE_PAYLOAD for oid=200 with random=0.42 and 2 custom floats
+        let p_bytes = 4 + 12 + 8;
+        push_u32(&mut payload, OP_SET_INSTANCE_PAYLOAD as u32);
+        push_u32(&mut payload, p_bytes as u32);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, 200);
+        push_f32(&mut payload, 0.42);
+        push_u32(&mut payload, 2);
+        push_f32(&mut payload, 7.5);
+        push_f32(&mut payload, 9.25);
+
+        let mut delta = Vec::with_capacity(SCENE_DELTA_HEADER_BYTES + payload.len());
+        push_u32(&mut delta, SCENE_DELTA_MAGIC);
+        push_u32(&mut delta, SCENE_DELTA_VERSION);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 0);
+        push_u32(&mut delta, DELTA_FLAG_BASELINE);
+        push_u32(&mut delta, 3);
+        push_u32(&mut delta, payload.len() as u32);
+        delta.extend_from_slice(&[0u8; 32]);
+        delta.extend_from_slice(&payload);
+
+        core.commit_scene_delta(&delta).unwrap();
+        assert!(core.scene.instance_payload_dirty);
+        let batch = &core.scene.instance_batches[&100];
+        assert_eq!(batch.num_custom_data_floats, 3);
+        assert_eq!(batch.custom_data, vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        assert_eq!(batch.randoms, vec![0.125, 0.875]);
+        let obj_payload = &core.scene.object_instance_payloads[&200];
+        assert!((obj_payload.random_id - 0.42).abs() < 1e-6);
+        assert_eq!(obj_payload.custom_data, vec![7.5, 9.25]);
+
+        // Removing oid=100 swap-removes oid=200 to row 0 and marks instance_payload_dirty.
+        core.scene.instance_payload_dirty = false;
+        let mut rm_payload = Vec::new();
+        push_u32(&mut rm_payload, OP_REMOVE_OBJECTS as u32);
+        push_u32(&mut rm_payload, 1);
+        push_u32(&mut rm_payload, 100);
+        let mut rm_delta = Vec::with_capacity(SCENE_DELTA_HEADER_BYTES + rm_payload.len());
+        push_u32(&mut rm_delta, SCENE_DELTA_MAGIC);
+        push_u32(&mut rm_delta, SCENE_DELTA_VERSION);
+        push_u32(&mut rm_delta, 1);
+        push_u32(&mut rm_delta, 2);
+        push_u32(&mut rm_delta, 1);
+        push_u32(&mut rm_delta, 0);
+        push_u32(&mut rm_delta, 1);
+        push_u32(&mut rm_delta, rm_payload.len() as u32);
+        rm_delta.extend_from_slice(&[0u8; 32]);
+        rm_delta.extend_from_slice(&rm_payload);
+        core.commit_scene_delta(&rm_delta).unwrap();
+        assert!(core.scene.instance_payload_dirty);
+        assert!(!core.scene.instance_batches.contains_key(&100));
+        assert!(core.scene.object_instance_payloads.contains_key(&200));
     }
 }

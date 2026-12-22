@@ -30,11 +30,11 @@ fn field(p: vec3f) -> vec4f {
     shader = /* wgsl */ `
 fn lobe(height: f32, center: f32, below: f32, above: f32, peak: f32) -> f32 {
   let distance = (height-center)/select(above,below,height<center);
-  return clamp(peak-0.27*(length(vec2f(distance,0.12))-0.12),0.0,1.0);
+  return saturate(peak-0.27*(length(vec2f(distance,0.12))-0.12));
 }
 fn field(p: vec3f) -> vec4f {
   let weight = smoothstep(0.018,0.31,p.y)*(1.0-smoothstep(0.955,0.995,p.y));
-  let growth = clamp(p.y/0.91,0.0,1.0);
+  let growth = saturate(p.y/0.91);
   let lift = sqrt(growth);
   let taper = weight*smoothstep(0.013,0.051,p.x)*(1.0-smoothstep(0.84,0.955,p.x));
   return taper*vec4f(

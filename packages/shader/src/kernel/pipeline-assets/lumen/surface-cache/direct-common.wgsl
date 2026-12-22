@@ -1,7 +1,9 @@
 // Shared UE 5.8.1 LumenSceneDirectLighting & Combine data structures and analytic lighting math.
 
-const SC_MAX_LIGHTS_PER_TILE: u32 = 8u;
-const SC_SHADOW_DS_WORDS_PER_TILE: u32 = 2u; // 64 shadow-casting lights per 8x8 physical tile
+const SC_MAX_LIGHTS_PER_TILE_DEFAULT: u32 = 8u;
+const SC_MAX_LIGHTS_PER_TILE_CAP: u32 = 32u;
+// UE 5.9.0 `LUMEN_CARD_TILE_SHADOW_DOWNSAMPLE_FACTOR_DWORDS = 8` (256 lights per 8x8 tile).
+const SC_SHADOW_DS_WORDS_PER_TILE: u32 = 8u;
 const SC_PAGE_FLAG_JUST_CAPTURED: u32 = 1u;
 const SC_PAGE_FLAG_LIGHT_DIRTY: u32 = 2u;
 const SC_PAGE_FLAG_UNCAPTURED: u32 = 4u;
@@ -52,6 +54,12 @@ struct ScDirectUniforms {
   pre_view_translation: vec4<f32>,
   // 6 world-space camera frustum planes (nx, ny, nz, d) for UE 2x in-frustum priority boost
   frustum_planes: array<vec4<f32>, 6>,
+  // rgb = ground solar transmittance for atmosphere sun light, w = max_lights_per_tile (pow2 1..32, default 8)
+  solar_transmittance: vec4<f32>,
+  // x = atmosphere sun light index (0xffffffff if none), y = global_lighting_epoch (u16), z = local_change_sc_frame, w = local_rad_sweep_sc_frame
+  solar_meta: vec4<u32>,
+  // xyz = affected local-light dirty world sphere center, w = radius (<= 0 when none)
+  local_dirty_sphere: vec4<f32>,
 };
 
 struct ScUpdateContext {
@@ -172,13 +180,13 @@ fn sc_eval_distance_atten(d_sq: f32, inv_range_sq: f32, decay: f32) -> f32 {
     return dist_atten;
   }
   let r2 = d_sq * inv_range_sq;
-  let win = clamp(1.0 - r2 * r2, 0.0, 1.0);
+  let win = saturate(1.0 - r2 * r2);
   return dist_atten * win * win;
 }
 
 fn sc_eval_spot_cone(inner_cos: f32, outer_cos: f32, cos_theta: f32) -> f32 {
   let inv_span = 1.0 / max(inner_cos - outer_cos, 1e-4);
-  let t = clamp((cos_theta - outer_cos) * inv_span, 0.0, 1.0);
+  let t = saturate((cos_theta - outer_cos) * inv_span);
   return t * t;
 }
 
@@ -191,15 +199,54 @@ struct ScLightEval {
   casts_shadow: bool,
 };
 
+fn sc_light_solar_scale(
+  light_idx: u32,
+  light_kind: u32,
+  sun_light_idx: u32,
+  solar_trans: vec3<f32>,
+) -> vec3<f32> {
+  if (light_kind == 0u && sun_light_idx != 0xffffffffu && light_idx == sun_light_idx) {
+    return solar_trans;
+  }
+  return vec3<f32>(1.0);
+}
+
+fn sc_light_cast_shadow(light: SceneLightGpu) -> bool {
+  return (light.flags_meta.y & 1u) != 0u;
+}
+
+fn sc_max_lights_per_tile(u: ScDirectUniforms) -> u32 {
+  let raw = u32(max(u.solar_transmittance.w, 0.0) + 0.5);
+  return select(SC_MAX_LIGHTS_PER_TILE_DEFAULT, clamp(raw, 1u, SC_MAX_LIGHTS_PER_TILE_CAP), raw > 0u);
+}
+
+fn sc_light_indirect_scale(light: SceneLightGpu) -> f32 {
+  if ((light.flags_meta.y & 2u) == 0u) {
+    return 1.0;
+  }
+  return max(unpack2x16float(light.flags_meta.y).y, 0.0);
+}
+
 fn sc_eval_light_irradiance(
   light: SceneLightGpu,
+  light_idx: u32,
   world_pos: vec3<f32>,
   world_n: vec3<f32>,
   pre_view_translation: vec3<f32>,
+  sun_light_idx: u32,
+  solar_trans: vec3<f32>,
 ) -> ScLightEval {
   var out = ScLightEval(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, false);
+  let indirect_scale = sc_light_indirect_scale(light);
+  if (indirect_scale <= 1e-6) {
+    return out;
+  }
+  let casts_shadow = sc_light_cast_shadow(light);
   let kind = light.flags_meta.x;
-  let lcol = light.color_outer_cos.rgb * light.direction_intensity.w;
+  let lcol =
+    light.color_outer_cos.rgb *
+    (light.direction_intensity.w * indirect_scale) *
+    sc_light_solar_scale(light_idx, kind, sun_light_idx, solar_trans);
   if (max(lcol.r, max(lcol.g, lcol.b)) <= 1e-6) {
     return out;
   }
@@ -215,7 +262,7 @@ fn sc_eval_light_irradiance(
     out.irradiance = lcol * ndl;
     out.ray_dir = l;
     out.ray_dist = 200.0;
-    out.casts_shadow = true;
+    out.casts_shadow = casts_shadow;
     return out;
   }
 
@@ -257,7 +304,7 @@ fn sc_eval_light_irradiance(
     out.irradiance = lcol * (solid_angle * ndl);
     out.ray_dir = l;
     out.ray_dist = max(dist - 0.02, 0.01);
-    out.casts_shadow = true;
+    out.casts_shadow = casts_shadow;
     return out;
   }
 
@@ -289,7 +336,7 @@ fn sc_eval_light_irradiance(
   out.irradiance = lcol * (atten * ndl);
   out.ray_dir = l;
   out.ray_dist = max(dist - 0.02, 0.01);
-  out.casts_shadow = true;
+  out.casts_shadow = casts_shadow;
   return out;
 }
 

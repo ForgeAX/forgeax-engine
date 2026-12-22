@@ -1,4 +1,4 @@
-import type { Drawing, DrawingItem } from '@forgeax/engine-modeling';
+import type { Drawing, DrawingItem } from '@forgeax/engine-modeling/recipes';
 import PLAN from './facet-plan.json' with { type: 'json' };
 import { TRUNK } from './body.ts';
 import { BANGS } from './hair.ts';

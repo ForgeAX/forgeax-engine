@@ -3,7 +3,10 @@
 // Every compute stage stays strictly <= 8 storage buffers (WebGPU default limit).
 
 import type { KernelBindGroupLayoutEntry } from '../kernel-interfaces.js';
-import { CLUSTER_LOD_WGSL_COMMON_HELPERS } from './cluster-lod-wgsl.js';
+import {
+  CLUSTER_LOD_WGSL_COMMON_HELPERS,
+  WGSL_CLUSTER_MATERIAL_SPAN_HELPER,
+} from './cluster-lod-wgsl.js';
 
 const GPU_STAGE_COMPUTE = 0x4;
 
@@ -167,8 +170,10 @@ ${WGSL_TRAVERSAL_STRUCTS}
 @group(0) @binding(7) var<storage, read_write> s_trav_counters: array<ClusterLodTraverseCountersAtomic>;
 @group(0) @binding(8) var<storage, read_write> s_visible_records: array<ClusterLodVisibleRecord>;
 
-var<workgroup> wg_curr: array<u32, 512>;
-var<workgroup> wg_next: array<u32, 512>;
+// Pop one wave at a time. The median-split binary tree has at most 32
+// splits for u32 cluster counts. Each split can defer at most 64 siblings.
+const STACK_CAPACITY = 64u * 33u;
+var<workgroup> wg_stack: array<u32, STACK_CAPACITY>;
 var<workgroup> wg_curr_count: u32;
 var<workgroup> wg_next_count: atomic<u32>;
 var<workgroup> wg_overflow: atomic<u32>;
@@ -194,7 +199,7 @@ fn cs_cluster_lod_traverse(
       atomicStore(&s_trav_counters[inst].failedOrOverflow, 0u);
       atomicStore(&s_trav_counters[inst].visibleRecords, 0u);
     }
-    wg_curr[0] = 0u;
+    wg_stack[0] = 0u;
     wg_curr_count = select(0u, 1u, valid_inst && node_count > 0u);
     atomicStore(&wg_overflow, 0u);
     wg_overflow_uniform = 0u;
@@ -215,7 +220,8 @@ fn cs_cluster_lod_traverse(
     1.0,
     override_scale > 0.0,
   );
-  let base = inst * u_batch.decisionStrideU32;
+  let leader = select(inst, (mode_bits >> 19u) & 0x1FFFu, (mode_bits & 4u) != 0u);
+  let base = leader * u_batch.decisionStrideU32;
   let decision_limit = min(base + u_batch.decisionStrideU32, arrayLength(&s_accept));
   let max_slot = u_batch.groupCount + 1u;
   let vis_stride = u_frustum.metaU.z;
@@ -226,15 +232,17 @@ fn cs_cluster_lod_traverse(
     if (cur_cnt == 0u) {
       break;
     }
+    let retained = cur_cnt - min(cur_cnt, 64u);
+    let node_idx = wg_stack[min(retained + lid, cur_cnt - 1u)];
     if (lid == 0u) {
-      atomicStore(&wg_next_count, 0u);
+      atomicStore(&wg_next_count, retained);
     }
+    // All lanes must finish reading the popped slots before children reuse them.
     workgroupBarrier();
 
     var local_visited: u32 = 0u;
     var local_candidates: u32 = 0u;
-    for (var q_idx = lid; q_idx < cur_cnt; q_idx = q_idx + 64u) {
-      let node_idx = wg_curr[q_idx];
+    for (var q_idx = retained + lid; q_idx < cur_cnt; q_idx = q_idx + 64u) {
       if (node_idx >= node_count) {
         continue;
       }
@@ -271,16 +279,16 @@ fn cs_cluster_lod_traverse(
       if (node.childMeta.z == 0u) {
         if (node.childMeta.x < node_count) {
           let dst_l = atomicAdd(&wg_next_count, 1u);
-          if (dst_l < 512u) {
-            wg_next[dst_l] = node.childMeta.x;
+          if (dst_l < STACK_CAPACITY) {
+            wg_stack[dst_l] = node.childMeta.x;
           } else {
             atomicStore(&wg_overflow, 1u);
           }
         }
         if (node.childMeta.y < node_count) {
           let dst_r = atomicAdd(&wg_next_count, 1u);
-          if (dst_r < 512u) {
-            wg_next[dst_r] = node.childMeta.y;
+          if (dst_r < STACK_CAPACITY) {
+            wg_stack[dst_r] = node.childMeta.y;
           } else {
             atomicStore(&wg_overflow, 1u);
           }
@@ -355,18 +363,13 @@ fn cs_cluster_lod_traverse(
         atomicStore(&s_trav_counters[inst].visibleRecords, 0u);
         wg_curr_count = 0u;
       } else {
-        wg_curr_count = min(atomicLoad(&wg_next_count), 512u);
+        wg_curr_count = min(atomicLoad(&wg_next_count), STACK_CAPACITY);
       }
     }
     let ov_u = workgroupUniformLoad(&wg_overflow_uniform);
     if (ov_u != 0u) {
       break;
     }
-    let next_cnt = workgroupUniformLoad(&wg_curr_count);
-    for (var cp = lid; cp < next_cnt; cp = cp + 64u) {
-      wg_curr[cp] = wg_next[cp];
-    }
-    workgroupBarrier();
   }
 }
 `;
@@ -398,6 +401,7 @@ ${WGSL_TRAVERSAL_STRUCTS}
 @group(0) @binding(6) var<storage, read_write> s_counters: array<ClusterLodCountersAtomic>;
 @group(0) @binding(7) var<storage, read_write> s_dst_indices: array<u32>;
 @group(0) @binding(8) var<storage, read_write> s_debug_tris: array<vec4<u32>>;
+${WGSL_CLUSTER_MATERIAL_SPAN_HELPER}
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_cluster_lod_emit_visible(
@@ -432,7 +436,12 @@ fn cs_cluster_lod_emit_visible(
   }
   let rec = s_visible_records[rec_idx];
   let sel = s_select_params[inst];
-  let count = rec.indexCount;
+  let span = resolveClusterMaterialSpan(rec.cid, sel.lodParamsU.y, rec.firstIndex, rec.indexCount);
+  let src_first = span.x;
+  let count = span.y;
+  if (count == 0u) {
+    return;
+  }
   let local_first = atomicAdd(&s_counters[inst].used, count);
   let cap = min(sel.drawParamsU.x, u_batch.outputStrideU32);
   let out_base = inst * u_batch.outputStrideU32;
@@ -440,7 +449,7 @@ fn cs_cluster_lod_emit_visible(
     local_first > cap ||
     count > cap - local_first ||
     out_base + local_first + count > arrayLength(&s_dst_indices) ||
-    rec.firstIndex + count > arrayLength(&s_src_indices)
+    src_first + count > arrayLength(&s_src_indices)
   ) {
     atomicStore(&s_counters[inst].failed, 1u);
     return;
@@ -448,10 +457,10 @@ fn cs_cluster_lod_emit_visible(
   atomicAdd(&s_counters[inst].emittedClusters, 1u);
   atomicAdd(&s_counters[inst].emittedTris, count / 3u);
   for (var i = 0u; i < count; i = i + 1u) {
-    s_dst_indices[out_base + local_first + i] = s_src_indices[rec.firstIndex + i];
+    s_dst_indices[out_base + local_first + i] = s_src_indices[src_first + i];
   }
 
-  if (u_batch.emitDebugMeta != 0u && sel.drawParamsU.z != 0u) {
+  if (u_batch.emitDebugMeta != 0u && (sel.drawParamsU.z & 1u) != 0u) {
     let mode_bits = sel.lodParamsU.y;
     let is_ortho = (mode_bits & 1u) != 0u;
     let zero_based_lvl = (mode_bits & 2u) != 0u;
@@ -481,7 +490,7 @@ fn cs_cluster_lod_emit_visible(
       );
       let raw_ratio = select(
         1.0,
-        clamp((k * gp.error) / max(sc.x, 1e-12), 0.0, 1.0),
+        saturate((k * gp.error) / max(sc.x, 1e-12)),
         sc.x > 1e-12,
       );
       err_ratio = 0.22 + 0.78 * raw_ratio;
@@ -489,12 +498,15 @@ fn cs_cluster_lod_emit_visible(
     let dbg_base = inst * u_batch.debugTriStride;
     let tri_base = local_first / 3u;
     let tri_count = count / 3u;
+    let first_tri = (src_first - rec.firstIndex) / 3u;
     let tri_meta = vec4<u32>(rec.cid + 1u, producer, lod_level, bitcast<u32>(err_ratio));
     for (var t = 0u; t < tri_count; t = t + 1u) {
       let local_tri = tri_base + t;
       let dst_tri = dbg_base + local_tri;
       if (local_tri < u_batch.debugTriStride && dst_tri < arrayLength(&s_debug_tris)) {
-        s_debug_tris[dst_tri] = tri_meta;
+        // Keep the cluster-local index across material slices and atomic output reservations.
+        let level_and_tri = (tri_meta.z & 0xFFFFu) | ((first_tri + t) << 16u);
+        s_debug_tris[dst_tri] = vec4<u32>(tri_meta.xy, level_and_tri, tri_meta.w);
       }
     }
   }
@@ -563,8 +575,8 @@ fn isClusterOccludedByReverseZHzb(
   if (maxNdc.x < -1.0 || minNdc.x > 1.0 || maxNdc.y < -1.0 || minNdc.y > 1.0) {
     return false;
   }
-  let uvMin = clamp(vec2<f32>(minNdc.x * 0.5 + 0.5, 0.5 - maxNdc.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-  let uvMax = clamp(vec2<f32>(maxNdc.x * 0.5 + 0.5, 0.5 - minNdc.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uvMin = saturate(vec2<f32>(minNdc.x * 0.5 + 0.5, 0.5 - maxNdc.y * 0.5));
+  let uvMax = saturate(vec2<f32>(maxNdc.x * 0.5 + 0.5, 0.5 - minNdc.y * 0.5));
   let rectPx = max((uvMax - uvMin) * vec2<f32>(pyrW, pyrH), vec2<f32>(1.0));
   let maxDim = max(rectPx.x, rectPx.y);
   let mipF = ceil(log2(maxDim));

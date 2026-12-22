@@ -2156,24 +2156,24 @@ fn supports_compute_and_scene_4bgl_caps_accuracy_on_limited_devices() {
         None
     ));
 
-    // Stage-specific WebGPU compatibility limits: vertex needs >= 3 SSBOs, fragment needs >= 5.
+    // Stage-specific WebGPU compatibility limits: vertex needs >= 4 SSBOs, fragment needs >= 6.
     assert!(!WgpuKernelExecutor::supports_scene_4bgl_for_caps(
         Some(wgpu::DownlevelFlags::all()),
         &default_limits,
-        Some(2),
+        Some(3),
         Some(8)
     ));
     assert!(WgpuKernelExecutor::supports_scene_4bgl_for_caps(
         Some(wgpu::DownlevelFlags::all()),
         &default_limits,
-        Some(3),
-        Some(5)
+        Some(4),
+        Some(6)
     ));
     assert!(!WgpuKernelExecutor::supports_scene_4bgl_for_caps(
         Some(wgpu::DownlevelFlags::all()),
         &default_limits,
         Some(8),
-        Some(4)
+        Some(5)
     ));
 }
 
@@ -2208,6 +2208,7 @@ struct ViewSkylightScreenShadow {
 
 @group(2) @binding(0) var<storage, read> s_objects: array<vec4<f32>>;
 @group(2) @binding(1) var<storage, read> s_lights: array<vec4<f32>>;
+@group(2) @binding(4) var<storage, read> s_skin_joints: array<mat4x4<f32>>;
 @group(2) @binding(6) var s_env_cube: sampler;
 @group(2) @binding(12) var<storage, read> s_light_modifiers: array<vec4<f32>>;
 @group(2) @binding(13) var s_light_modifier: sampler;
@@ -2220,7 +2221,7 @@ struct ViewSkylightScreenShadow {
 fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
   var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
   let _r = s_instance_rows[0u];
-  let _o = s_objects[0u].x + u_view[0u].x + u_mat.x;
+  let _o = s_objects[0u].x + u_view[0u].x + u_mat.x + s_skin_joints[0u][0].x;
   return vec4<f32>(p[vid] + vec2<f32>(_o * 0.0, 0.0), 0.5, 1.0);
 }
 

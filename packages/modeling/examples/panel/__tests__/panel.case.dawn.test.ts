@@ -1,11 +1,12 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling';
 import { createModelingTools } from '@forgeax/engine-modeling/tools';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
-import { attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';
+import { booleanKind, attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';
 import {
   CASE_FOV,
   createCaseRenderer,
@@ -66,7 +67,7 @@ const walls = STABLE.slice(0, 3).reduce<FaceSelector>(
 function slotted(m: Model, slots: readonly [FaceSelector, string][]) {
   const view = model();
   view.append(m.snapshot());
-  for (const [selector, slot] of slots) if (view.count(selector) > 0) view.assign(selector, slot);
+  for (const [selector, slot] of slots) if (view.count(selector) > 0) view.attributes(selector, { material: slot });
   view.uv.project({ mode: 'box', scale: 0.1 });
   const out = view.toMesh({ normals: { mode: 'weighted' } });
   if (!out.ok) throw out.error;
@@ -128,7 +129,7 @@ describe('C-011 case evidence on the real renderer (Dawn)', () => {
       // The lights come from above, so the underside is shown on a copy turned over.
       const underside = model();
       underside.append(panel.snapshot());
-      underside.rotate(sel.all(), 'x', 180);
+      underside.transform(sel.all(), rotateMatrix('x', 180));
       const at = async (
         view: ReturnType<typeof frameModel>,
         mesh: Parameters<typeof r.render>[0],
@@ -176,7 +177,7 @@ describe('C-011 case evidence on the real renderer (Dawn)', () => {
       writeFileSync(join(OUT, 'validate.json'), `${JSON.stringify(report.value, null, 2)}\n`);
       const inspection = panel.inspect();
       const booleans = steps.filter((s) =>
-        ['union', 'difference', 'intersection', 'splitBy'].includes(s.entry.op),
+        s.entry.op === 'boolean',
       );
       const history = {
         case: 'C-011',
@@ -198,7 +199,7 @@ describe('C-011 case evidence on the real renderer (Dawn)', () => {
         steps: steps.map((step, i) => historyStep(step, i + 1)),
         jobs: booleans.map((step) => {
           const info = step.entry.diagnostics?.find((d) => d.severity === 'info');
-          return { line: step.line, op: step.entry.op, label: step.entry.label, ...info?.detail };
+          return { line: step.line, op: booleanKind(step.entry), label: step.entry.label, ...info?.detail };
         }),
         final: {
           verts: inspection.vertices,

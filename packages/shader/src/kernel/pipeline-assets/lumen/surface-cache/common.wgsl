@@ -194,7 +194,7 @@ fn sample_lumen_card_surface(
   if (raw_query_depth < -0.1 || raw_query_depth > 1.1) {
     return res;
   }
-  let query_depth = clamp(raw_query_depth, 0.0, 1.0);
+  let query_depth = saturate(raw_query_depth);
   let card_depth_range = 2.0 * local_ext.z;
   let depth_bias = max(0.10, card.mc_extent_texel.w * 2.0) + select(0.0, 0.50, mostly_two_sided);
 
@@ -202,7 +202,7 @@ fn sample_lumen_card_surface(
   let max_i = min_i + vec2<i32>(scale_px) - vec2<i32>(1, 1);
   let f = atlas_px - vec2<f32>(0.5);
   let base_i = vec2<i32>(floor(f));
-  let frac = clamp(fract(f), vec2<f32>(0.0), vec2<f32>(1.0));
+  let frac = saturate(fract(f));
 
   var alb_acc = vec3<f32>(0.0);
   var nrm_acc = vec3<f32>(0.0);

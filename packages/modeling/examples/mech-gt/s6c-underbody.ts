@@ -1,4 +1,5 @@
 import type { Result } from '@forgeax/engine-types';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { type ModelingError, type Point2, sel } from '@forgeax/engine-modeling';
 import type { StencilSpec } from './s6b-paint.ts';
 import { by, chaikin, type DetailPart, detailSession, ellipse, finishDetail, ranged, roundedRect, stencilOn } from './s6c-kit.ts';
@@ -45,7 +46,7 @@ export function floorPanel(o: FloorPanelOptions): Result<DetailPart, ModelingErr
   const t = 0.004;
   const [w, l] = [o.width / 2, o.length / 2];
   m.extrudePolygon({ points: roundedRect(o.width, o.length, 0.04, 4), depth: t, label: piece('plate'), material: 'carbon' });
-  m.rotate(by(`${o.name}-plate`), 'x', 90);
+  m.transform(by(`${o.name}-plate`), rotateMatrix('x', 90));
   m.bevel(by(`${o.name}-plate`).and(sel.facing('+y', 5)).boundary(), { width: 0.0012, segments: 1, label: piece('edge') });
   // Fasteners: button heads proud of the road face (+Y), 25 mm in from the edges.
   const heads: [number, number][] = [];
@@ -56,7 +57,7 @@ export function floorPanel(o: FloorPanelOptions): Result<DetailPart, ModelingErr
   for (const x of [-w * 0.5, 0, w * 0.5]) heads.push([x, -l + 0.025], [x, l - 0.025]);
   for (const [k, [x, z]] of heads.entries()) {
     m.revolve({ points: [[0, 0.0005], [0.0075, 0.0005], [0.0072, 0.0015], [0.0055, 0.003], [0, 0.0035]], segments: 16, label: piece(`fastener-${k}`), material: 'steel' });
-    m.translate(by(`${o.name}-fastener-${k}`), [x, 0, z]);
+    m.transform(by(`${o.name}-fastener-${k}`), [1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, z]);
   }
   // Guide channels: rib pairs along the flow.
   for (let c = 0; c < channels; c++) {
@@ -72,16 +73,16 @@ export function floorPanel(o: FloorPanelOptions): Result<DetailPart, ModelingErr
     const label = piece(`strake-${s}`);
     const side: Point2[] = chaikin([[0, 0.0005], [o.length * 0.33, 0.0005], [o.length * 0.2, 0.014], [0, 0.035]], 1);
     m.extrudePolygon({ points: side.map(([f, h]): Point2 => [-(l - 0.06 - f), h]), depth: 0.006, label, material: 'carbon' });
-    m.rotate(by(label), 'y', 90);
-    m.translate(by(label), [x - 0.003, 0, 0]);
+    m.transform(by(label), rotateMatrix('y', 90));
+    m.transform(by(label), [1, 0, 0, x - 0.003, 0, 1, 0, 0, 0, 0, 1, 0]);
   }
   // Vortex generators: small angled blades across the leading edge.
   for (let v = 0; v < vortex; v++) {
     const x = (v - (vortex - 1) / 2) * (o.width / (vortex + 1));
     const label = piece(`vortex-${v}`);
     m.extrudePolygon({ points: [[0, 0.0005], [0.06, 0.0005], [0.06, 0.018]], depth: 0.003, label, material: 'carbon' });
-    m.rotate(by(label), 'y', 90 + (v % 2 === 0 ? 15 : -15));
-    m.translate(by(label), [x, 0, -l + 0.15]);
+    m.transform(by(label), rotateMatrix('y', 90 + (v % 2 === 0 ? 15 : -15)));
+    m.transform(by(label), [1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, -l + 0.15]);
   }
   // Stencil along the flow at the panel's middle, its width running with the flow.
   if (o.stencil !== undefined) stencilOn(m, o.stencil, [0, 0, 0], [0, 1, 0], [0, 0, 1], piece('stencil'));
@@ -103,14 +104,14 @@ export function towCover(o: TowCoverOptions): Result<DetailPart, ModelingError> 
   const { m, piece, pieces } = detailSession(o.name);
   const outline = ellipse(width / 2, width * 0.36, 28);
   m.extrudePolygon({ points: outline, depth: 0.003, label: piece('cap'), material: 'paint' });
-  m.rotate(by(`${o.name}-cap`), 'x', -90);
-  m.translate(by(`${o.name}-cap`), [0, 0.0005, 0]);
+  m.transform(by(`${o.name}-cap`), rotateMatrix('x', -90));
+  m.transform(by(`${o.name}-cap`), [1, 0, 0, 0, 0, 1, 0, 0.0005, 0, 0, 1, 0]);
   m.bevel(by(`${o.name}-cap`).and(sel.facing('+y', 5)).boundary(), { width: 0.0008, segments: 1, label: piece('cap-edge') });
   m.extrudePolygon({ points: roundedRect(0.012, 0.004, 0.0015, 1), depth: 0.0012, label: piece('notch'), material: 'trim' });
-  m.rotate(by(`${o.name}-notch`), 'x', -90);
-  m.translate(by(`${o.name}-notch`), [width / 2 - 0.012, 0.0036, 0]);
+  m.transform(by(`${o.name}-notch`), rotateMatrix('x', -90));
+  m.transform(by(`${o.name}-notch`), [1, 0, 0, width / 2 - 0.012, 0, 1, 0, 0.0036, 0, 0, 1, 0]);
   m.extrudePolygon({ points: roundedRect(0.008, 0.016, 0.002, 1), depth: 0.002, label: piece('tab'), material: 'trim' });
-  m.rotate(by(`${o.name}-tab`), 'x', -90);
-  m.translate(by(`${o.name}-tab`), [-width / 2 - 0.0045, 0.0005, 0]);
+  m.transform(by(`${o.name}-tab`), rotateMatrix('x', -90));
+  m.transform(by(`${o.name}-tab`), [1, 0, 0, -width / 2 - 0.0045, 0, 1, 0, 0.0005, 0, 0, 1, 0]);
   return finishDetail(o.name, m, pieces, { width });
 }

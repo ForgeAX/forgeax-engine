@@ -125,7 +125,7 @@ fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var lane = 0u; lane < 4u; lane = lane + 1u) {
     let x = gid.x * 4u + lane;
     if (x < extent.x) {
-      let v = clamp(volumeValue(vec3<u32>(x, gid.y, gid.z), extent), 0.0, 1.0);
+      let v = saturate(volumeValue(vec3<u32>(x, gid.y, gid.z), extent));
       word = word | (u32(round(v * 255.0)) << (lane * 8u));
     }
   }
@@ -147,7 +147,7 @@ fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
   let extent = generatorExtent.xyz;
   let wordsPerRow = generatorExtent.w;
   if (gid.x >= extent.x || gid.y >= extent.y || gid.z >= extent.z) { return; }
-  let v = clamp(volumeValue(gid, extent), vec4<f32>(0.0), vec4<f32>(1.0));
+  let v = saturate(volumeValue(gid, extent));
   let q = vec4<u32>(round(v * 255.0));
   generatorVolume[(gid.z * extent.y + gid.y) * wordsPerRow + gid.x] =
     q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
@@ -367,7 +367,9 @@ describe('CAP-P0-2: EcsSceneSource real supportsCompute propagation', () => {
         const fallback = mockAssets.registeredShaders.find((s) =>
           s.label?.endsWith('.raster-fallback'),
         );
-        expect(fallback?.code).toContain('vec4<f32>(0.0), vec4<f32>(1.0)');
+        expect(fallback?.code).toContain(
+          'return saturate(volumeValue(vec3<u32>(x, y, u_slice.slice), u_slice.extent));',
+        );
       }
       ecsSource.dispose();
     }
@@ -517,5 +519,79 @@ describe('CAP-P0-8: createCloudKernelFeature lazy MSAA depth shader registration
 
     created.dispose();
     historyPool.dispose();
+  });
+});
+
+describe('Asset bridge under fixed snapshot pressure', () => {
+  it('uploads the mesh and full texture and binds the material without pinning its closure', () => {
+    const assets = new AssetRegistry({ limits: { maxBytes: 30 * 1024 } });
+    const world = new World({ assets });
+    const data = new Uint8Array(64 * 64 * 4).fill(173);
+    const texture = assets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 64, height: 64 } },
+        format: 'rgba8unorm-srgb',
+        data,
+        colorSpace: 'srgb',
+        mips: { kind: 'generate' },
+      })
+      .unwrap();
+    const material = assets
+      .create(Materials.standard({ baseColor: [1, 1, 1, 1], baseColorTexture: texture }))
+      .unwrap();
+    const mesh = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+    for (const handle of [material, texture]) {
+      expect(assets.snapshot(handle)).toMatchObject({
+        ok: false,
+        error: { code: 'asset-budget-exceeded' },
+      });
+    }
+    const { source, materials } = createStubSceneSource();
+    const upload = vi.spyOn(source, 'ensureTexture');
+    const geometry = vi.spyOn(source, 'ensureMesh');
+    const sync = new EcsAssetSync(source);
+    sync.ensureMesh(world, mesh);
+    expect(geometry).toHaveBeenCalledTimes(1);
+    expect(sync.ensureMaterial(world, material)).toBe(true);
+    expect(materials.get(Number(material))?.baseColorTextureKey).toBe(Number(texture));
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(upload.mock.calls[0]?.[0]).toMatchObject({ width: 64, height: 64, data, srgb: true });
+    sync.clear();
+
+    for (let i = 0; i < 3; i++) {
+      world
+        .spawn(
+          { component: Transform, data: {} },
+          { component: MeshFilter, data: { assetHandle: mesh } },
+          { component: MeshRenderer, data: { materials: [material] } },
+        )
+        .unwrap();
+    }
+    const scene = new EcsSceneSource(source);
+    scene.sync(world).unwrap();
+    expect(scene.lastSyncStats.upserts).toBe(3);
+    scene.sync(world).unwrap();
+    expect(upload).toHaveBeenCalledTimes(2);
+    const pixel = Uint8Array.of(9, 8, 7, 6);
+    assets
+      .writeRange(texture, {
+        origin: { x: 0, y: 0 },
+        size: { width: 1, height: 1 },
+        data: pixel,
+      })
+      .unwrap();
+    scene.sync(world).unwrap();
+    expect(upload).toHaveBeenCalledTimes(3);
+    expect(upload.mock.calls[1]?.[0].data).toEqual(data);
+    const changed = data.slice();
+    changed.set(pixel);
+    expect(upload.mock.calls[2]?.[0].data).toEqual(changed);
+    expect(materials.get(Number(material))?.baseColorTextureKey).toBe(Number(texture));
+    expect(assets.snapshot(material)).toMatchObject({
+      ok: false,
+      error: { code: 'asset-budget-exceeded' },
+    });
+    scene.dispose();
   });
 });

@@ -33,3 +33,4 @@ __FX_TPL_1__
 @group(2) @binding(25) var t_ltc_ggx: texture_2d<f32>;
 @group(2) @binding(26) var t_planar_reflection: texture_2d<f32>;
 @group(2) @binding(27) var<uniform> u_planar_reflection: PlanarReflectionUniform;
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;

@@ -1,12 +1,9 @@
-// C-404 engraving / incisions: V-groove panel lines (kernel panelLine -> mesh bake into a TRIM strip),
-// the stencil code "F-01" engraved 1 mm (ANALYTIC stamp: kernel textRegion -> coverage -> height
-// field -> normal + height-field AO, no high mesh needed; compared against a mesh bake of the real
-// engraved geometry) and diamond knurling on a cylinder grip (ANALYTIC periodic height field, a
-// TILEABLE texture wrapped 5x around the grip; compared against a mesh bake of kernel pyramids).
-// usage (cwd packages/modeling): tsx examples/tg-cases/c404.mts <outRoot> [spp=4]
 import { readFileSync } from 'node:fs';
+import { arrayGeometry, cutPanelLine, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
-import { coverage, model, sel, textRegion } from '@forgeax/engine-modeling';
+import { coverage } from '@forgeax/engine-modeling/bake';
+import { model, sel } from '@forgeax/engine-modeling';
+import { textRegion } from '@forgeax/engine-modeling/recipes';
 import { PNG } from 'pngjs';
 import { aoFromHeightField, bakeModule, bakeTile, type Dump, fromModel, grid, History, merge, meshBytes, type Module, normalFromHeightField, replicate, save, type Scene, srgb8, translate, tris, verts, wrapCylinder, writeMaps, writeMesh } from './lib.mts';
 
@@ -26,7 +23,7 @@ const aoMae = (a: Uint8Array, b: Uint8Array) => { let s = 0; for (let i = 0; i <
 let t0 = performance.now();
 const gm = model();
 gm.plane({ width: TX, height: 0.04, heightSegments: 2, center: [TX / 2, 0.02, 0], material: 'paint', tag: 'g' });
-gm.panelLine({ faces: sel.all(), point: [0, 0.02, 0], normal: [0, 1, 0] }, { width: 0.003, depth: 0.0015, profile: 'v', label: 'groove' });
+cutPanelLine(gm, { faces: sel.all(), point: [0, 0.02, 0], normal: [0, 1, 0] }, { width: 0.003, depth: 0.0015, profile: 'v', label: 'groove' });
 const grooveTile = fromModel(gm, 'groove', { mode: 'autoSmooth', angle: 30 });
 hist.step({ op: 'kernel: panel line strip', summary: 'plane 320 x 40 mm, panelLine by plane (V profile, 3 mm wide, 1.5 mm deep) along x', stats: `${tris(grooveTile)} tris`, ms: Math.round(performance.now() - t0), kernel: History.journal(gm) });
 const grooveMod: Module = { name: 'groove', tile: grooveTile, tx: TX, ty: 0.04, w: 512, h: 64, z0: 0, distance: 0.003, aoDistance: 0.004, periodic: 'x', spp: SPP, pbr: { paint: PBR.paint } };
@@ -53,7 +50,7 @@ tm.extrudePolygon({ points: [[0, 0], [RW, 0], [RW, RH], [0, RH]], holes: region.
 region.forEach((s, i) => (s.holes ?? []).forEach((h, j) => tm.extrudePolygon({ points: h, depth: DEPTH, label: `island${i}-${j}`, tag: 'tp', material: 'paint' })));
 tm.delete(sel.createdBy('plate', 'bottom'));
 for (let i = 0; i < region.length; i++) for (let j = 0; j < (region[i]!.holes ?? []).length; j++) tm.delete(sel.createdBy(`island${i}-${j}`, 'bottom'));
-tm.translate(sel.tag('tp'), [0, 0, -DEPTH]);
+tm.transform(sel.tag('tp'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -DEPTH]);
 tm.plane({ width: RW, height: RH, center: [RW / 2, RH / 2, -DEPTH], material: 'bare', tag: 'floor' });
 const textTile = fromModel(tm, 'text', { mode: 'autoSmooth', angle: 30 });
 hist.step({ op: 'kernel: engraved stencil geometry', summary: 'extrudePolygon plate (1 mm) with the letter outlines as holes, letter counters as islands, floor plane (bare metal) 1 mm below', stats: `${tris(textTile)} tris`, ms: Math.round(performance.now() - t0), kernel: History.journal(tm) });
@@ -79,10 +76,10 @@ t0 = performance.now();
 const km = model();
 km.cone({ radius: RK, height: HK, radialSegments: 4, material: 'knurl', tag: 'k' });
 km.delete(sel.tag('k').and(sel.facing('-y', 5)));
-km.rotate(sel.tag('k'), 'x', 90, [0, 0, 0]);
-km.translate(sel.tag('k'), [0, 0, HK / 2]);
-km.array(sel.tag('k'), { linear: { count: 8, offset: [2 * RK, 0, 0] } });
-km.array(sel.all(), { linear: { count: 8, offset: [0, 2 * RK, 0] } });
+km.transform(sel.tag('k'), rotateMatrix('x', 90, [0, 0, 0]), { pivot: [0, 0, 0] });
+km.transform(sel.tag('k'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, HK / 2]);
+arrayGeometry(km, sel.tag('k'), { linear: { count: 8, offset: [2 * RK, 0, 0] } });
+arrayGeometry(km, sel.all(), { linear: { count: 8, offset: [0, 2 * RK, 0] } });
 km.append(km.snapshot(), { translate: [RK, RK, 0] });
 const knurlTile = translate(fromModel(km, 'knurl', { mode: 'autoSmooth', angle: 30 }), [0, 0, -HK / 2]);
 hist.step({ op: 'kernel: knurl pyramids', summary: 'cone with 4 radial segments (a diamond pyramid, base deleted), rotated to +Z, array 8 x 8, appended to itself shifted by half a lattice step = 128 pyramids per 32 mm tile', stats: `${tris(knurlTile)} tris / tile`, ms: Math.round(performance.now() - t0), kernel: History.journal(km) });

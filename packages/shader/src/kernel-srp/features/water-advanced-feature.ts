@@ -527,12 +527,7 @@ export function createWaterAdvancedKernelFeature(
       ? {}
       : {
           after: ['kernel.oit', 'kernel.vfx'],
-          before: [
-            'kernel.volumetric-fog',
-            'kernel.depth-of-field',
-            'standard-light-shafts',
-            'kernel.debug-draw',
-          ],
+          before: ['kernel.volumetric-fog', 'kernel.depth-of-field', 'kernel.debug-draw'],
         }),
     enabled: options.enabled ?? true,
     install(builder, targets) {

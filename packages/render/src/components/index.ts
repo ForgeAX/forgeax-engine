@@ -3,7 +3,8 @@ import {
   CUBE_CAMERA_UPDATE_ONCE,
   DepthOfFieldQualityValue,
   DepthOfFieldSideValue,
-  DirectionalShadowFilterValue,
+  DIRECTIONAL_LIGHT_SHAFT_DEFAULTS,
+  DirectionalShadowFilterChoice,
   FogModeValue,
   LIGHTING_CHANNELS_DEFAULT,
   LineCapValue,
@@ -29,9 +30,7 @@ export {
   FogModeValue,
   type LensEffectsSnapshot,
   type LensFlareSnapshot,
-  LIGHT_SHAFTS_BOUNDS,
   LIGHTING_CHANNELS_DEFAULT,
-  type LightShaftsSnapshot,
   type LineCap,
   LineCapValue,
   type LineWidthUnits,
@@ -50,7 +49,6 @@ export {
   type RenderTargetEnvironmentSource,
   resolveLensEffects,
   resolveLensFlare,
-  resolveLightShafts,
   validateChannelMask,
   validateRectAreaLightData,
 } from '@forgeax/engine-render-kernel';
@@ -123,9 +121,23 @@ export const DirectionalLight = defineComponent('DirectionalLight', {
   lightingChannels: { type: 'f64', default: LIGHTING_CHANNELS_DEFAULT },
   direction: { type: 'array<f32, 3>' },
   color: cvec3(1, 1, 1),
+  useTemperature: cbool(false),
+  temperature: cf32(6500),
   perPixelAtmosphereTransmittance: cbool(false),
   intensity: cf32(1),
+  indirectLightingIntensity: cf32(1),
   castShadow: cbool(false),
+  lightShaftOcclusion: cbool(DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.lightShaftOcclusion),
+  occlusionMaskDarkness: cf32(DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.occlusionMaskDarkness),
+  occlusionDepthRange: cf32(DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.occlusionDepthRange),
+  lightShaftBloom: cbool(DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.lightShaftBloom),
+  bloomScale: cf32(DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.bloomScale),
+  bloomThreshold: cf32(DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.bloomThreshold),
+  bloomMaxBrightness: cf32(DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.bloomMaxBrightness),
+  bloomTint: cvec3(...DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.bloomTint),
+  lightShaftOverrideDirection: cvec3(
+    ...DIRECTIONAL_LIGHT_SHAFT_DEFAULTS.lightShaftOverrideDirection,
+  ),
   cascadeCount: cf32(3),
   splitLambda: cf32(0.5),
   cascadeBlend: cf32(0.2),
@@ -139,8 +151,8 @@ export const DirectionalLight = defineComponent('DirectionalLight', {
   shadowDistance: cf32(200),
   shadowFilter: {
     type: 'enum',
-    default: DirectionalShadowFilterValue.pcfVogel,
-    labels: DirectionalShadowFilterValue,
+    default: DirectionalShadowFilterChoice.auto,
+    labels: DirectionalShadowFilterChoice,
   },
   shadowAngularRadius: cf32(0.00465),
   maxPenumbraTexels: cf32(32),
@@ -158,6 +170,7 @@ export type DirectionalShadowQuality =
   | { readonly kind: 'pcf'; readonly kernel: 1 | 3 | 5 }
   | { readonly kind: 'pcf-vogel' }
   | { readonly kind: 'pcf-soft' }
+  | { readonly kind: 'pcf-mobile-3' }
   | (Readonly<Record<'angularRadiusRadians' | 'maxPenumbraTexels', number>> & {
       readonly kind: 'pcss';
       readonly preset: 'medium' | 'high';
@@ -205,16 +218,6 @@ export const LensFlare = defineComponent('LensFlare', {
   ghostScales: { type: 'array<f32, 8>', default: DEFAULT_GHOST_SCALES },
 });
 export type LensFlareData = ShapeOf<SchemaOf<typeof LensFlare>>;
-export const LightShafts = defineComponent('LightShafts', {
-  intensity: cf32(2),
-  threshold: cf32(0.1),
-  maxBrightness: cf32(1),
-  falloffRadius: cf32(0.6),
-  occlusionDepthRange: cf32(1000),
-  samples: cu32(16),
-  tint: cvec3(1, 1, 1),
-});
-export type LightShaftsData = ShapeOf<SchemaOf<typeof LightShafts>>;
 export const Lines = defineComponent('Lines', {
   width: cf32(1),
   widthUnits: { type: 'enum', default: LineWidthUnitsValue.pixels, labels: LineWidthUnitsValue },
@@ -239,11 +242,22 @@ export const MeshFilter = defineComponent('MeshFilter', {
 export const MeshRenderer = defineComponent('MeshRenderer', {
   renderLayers: { type: 'f64', default: 1 },
   frustumCulled: cbool(true),
+  rayTracingFarField: cbool(false),
+  rayTracingMinLod: { type: 'u32', default: 0 },
   lightingChannels: { type: 'f64', default: LIGHTING_CHANNELS_DEFAULT },
   tint: { type: 'array<f32, 4>', default: new Float32Array([1, 1, 1, 1]) },
   materials: { type: 'array<asset<material>>', default: [] },
   preparePipelines: cbool(false),
 });
+export const LocalExposure = defineComponent('LocalExposure', {
+  highlightContrastScale: cf32(1),
+  shadowContrastScale: cf32(1),
+  detailStrength: cf32(1),
+  blurredLuminanceBlend: cf32(0.6),
+  blurredLuminanceKernelSizePercent: cf32(50),
+  middleGreyBias: cf32(0),
+});
+export type LocalExposureData = ShapeOf<SchemaOf<typeof LocalExposure>>;
 export const MotionBlur = defineComponent('MotionBlur', {
   shutterAngle: cf32(180),
   maxRadiusPixels: cf32(32),
@@ -255,7 +269,11 @@ export const PlanarReflection = defineComponent('PlanarReflection', {
   normal: cvec3(0, 1, 0),
   distance: cf32(0),
   clipBias: cf32(0.001),
-  distortion: cf32(0),
+  // UE 5.9 UPlanarReflectionComponent::NormalDistortionStrength = 500 cm (5.0 m).
+  distortion: cf32(5.0),
+  // UE 5.9 UPlanarReflectionComponent::PrefilterRoughness = 0.01, PrefilterRoughnessDistance = 10000 cm (100 m).
+  prefilterRoughness: cf32(0.01),
+  prefilterRoughnessDistance: cf32(100),
   distanceFadeStartM: cf32(0.6),
   distanceFadeEndM: cf32(1),
   angleFadeStartDegrees: cf32(20),
@@ -263,7 +281,7 @@ export const PlanarReflection = defineComponent('PlanarReflection', {
   captureCullMask: cu32(0xffffffff),
   captureExtraFovDegrees: cf32(0),
   resolutionScale: cf32(1),
-  generateMipmaps: cbool(false),
+  generateMipmaps: cbool(true),
   updateIntervalFrames: cu32(1),
   requestVersion: cu32(0),
 });
@@ -288,7 +306,10 @@ export const PointLightShadow = defineComponent('PointLightShadow', {
 export const PointLight = defineComponent('PointLight', {
   lightingChannels: { type: 'f64', default: LIGHTING_CHANNELS_DEFAULT },
   color: cvec3(1, 1, 1),
+  useTemperature: cbool(false),
+  temperature: cf32(6500),
   intensity: cf32(1),
+  indirectLightingIntensity: cf32(1),
   range: cf32(Number.POSITIVE_INFINITY),
   decay: { type: 'f64', default: 2 },
   iesProfile: { type: 'asset<ies-profile>' },
@@ -317,7 +338,10 @@ export const ProjectedDecal = defineComponent('ProjectedDecal', {
 export const RectAreaLight = defineComponent('RectAreaLight', {
   lightingChannels: { type: 'f64', default: LIGHTING_CHANNELS_DEFAULT },
   color: cvec3(1, 1, 1),
+  useTemperature: cbool(false),
+  temperature: cf32(6500),
   intensity: cf32(1),
+  indirectLightingIntensity: cf32(1),
   width: cf32(10),
   height: cf32(10),
   range: cf32(Number.POSITIVE_INFINITY),
@@ -372,7 +396,10 @@ export const SpotLight = defineComponent('SpotLight', {
   lightingChannels: { type: 'f64', default: LIGHTING_CHANNELS_DEFAULT },
   direction: { type: 'array<f32, 3>' },
   color: cvec3(1, 1, 1),
+  useTemperature: cbool(false),
+  temperature: cf32(6500),
   intensity: cf32(1),
+  indirectLightingIntensity: cf32(1),
   range: cf32(Number.POSITIVE_INFINITY),
   decay: { type: 'f64', default: 2 },
   innerConeDeg: cf32(0),
@@ -381,6 +408,8 @@ export const SpotLight = defineComponent('SpotLight', {
   cookie: { type: 'asset<texture>' },
   rollDeg: cf32(0),
   castShadow: cbool(false),
+  /** Also allow this spot's shadow map to occlude explicitly linked fog. */
+  castVolumetricShadow: cbool(false),
   shadowMapAspect: cf32(1),
   shadowCasterChannels: { type: 'f64', default: 0xffffffff },
   staticShadowCache: cbool(false),

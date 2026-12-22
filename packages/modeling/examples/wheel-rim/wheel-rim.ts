@@ -1,4 +1,5 @@
 import { type FaceSelector, type Model, model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { arrayGeometry, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { CAR } from '../mech-gt/proportions.ts';
 
@@ -209,11 +210,11 @@ export function buildWheelRim(
   // difference; the window rims on the spoke face are then chamfered.
   const cut = session('windows');
   cut.extrudePolygon({ points: windowOutline(p), depth: yo + FLANGE + 0.02 - (p.offset + 0.004), label: 'window' });
-  cut.rotate(sel.all(), 'x', -90);
-  cut.translate(sel.all(), [0, p.offset + 0.004, 0]);
+  cut.transform(sel.all(), rotateMatrix('x', -90));
+  cut.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, p.offset + 0.004, 0, 0, 1, 0]);
   cut.bevel(sel.edges.parallel('y').and(sel.edges.dihedral('>', 30)), { width: 0.008, segments: 4, label: 'window-corner' });
-  cut.array(sel.all(), { radial: { count: p.spokes, axis: 'y' }, label: 'window-array' });
-  d.difference(cut, { label: 'windows', tag: 'windows', material: 'painted' });
+  arrayGeometry(cut, sel.all(), { radial: { count: p.spokes, axis: 'y' }, label: 'window-array' });
+  d.boolean('difference', cut, { label: 'windows', tag: 'windows', material: 'painted' });
   d.bevel(sel.createdBy('windows', 'cutB').boundary().and(sel.facing('+y').toEdges('touching')), { width: 0.003, segments: 1, label: 'window-chamfer' });
   d.checkpoint('spokes');
 
@@ -222,18 +223,18 @@ export function buildWheelRim(
   // lies on a facet edge.
   const seats = session('seats');
   seats.cylinder({ radiusTop: LUG_SEAT, radiusBottom: LUG_SEAT, height: hubFront - p.offset - 0.012, radialSegments: 24, center: [0, (hubFront + p.offset) / 2 + 0.014, PCD / 2], label: 'seat' });
-  seats.rotate(sel.all(), 'y', 180 / 24, [0, 0, PCD / 2]);
+  seats.transform(sel.all(), rotateMatrix('y', 180 / 24, [0, 0, PCD / 2]), { pivot: [0, 0, PCD / 2] });
   const lugs = session('lugs');
   lugs.cylinder({ radiusTop: LUG_HOLE, radiusBottom: LUG_HOLE, height: hubFront - p.offset + 0.02, radialSegments: 24, center: [0, (hubFront + p.offset) / 2, PCD / 2], label: 'bit' });
-  lugs.rotate(sel.all(), 'y', 180 / 24, [0, 0, PCD / 2]);
-  seats.array(sel.all(), { radial: { count: LUGS, axis: 'y' }, label: 'seat-array' });
-  lugs.array(sel.all(), { radial: { count: LUGS, axis: 'y' }, label: 'lug-array' });
-  d.difference(seats, { label: 'lug-seats', tag: 'hub', material: 'bore' });
-  d.difference(lugs, { label: 'lugs', tag: 'hub', material: 'bore' });
+  lugs.transform(sel.all(), rotateMatrix('y', 180 / 24, [0, 0, PCD / 2]), { pivot: [0, 0, PCD / 2] });
+  arrayGeometry(seats, sel.all(), { radial: { count: LUGS, axis: 'y' }, label: 'seat-array' });
+  arrayGeometry(lugs, sel.all(), { radial: { count: LUGS, axis: 'y' }, label: 'lug-array' });
+  d.boolean('difference', seats, { label: 'lug-seats', tag: 'hub', material: 'bore' });
+  d.boolean('difference', lugs, { label: 'lugs', tag: 'hub', material: 'bore' });
   const bore = session('bore');
   bore.cylinder({ radiusTop: BORE, radiusBottom: BORE, height: hubFront - p.offset + 0.02, radialSegments: 48, center: [0, (hubFront + p.offset) / 2, 0], label: 'bit' });
-  bore.rotate(sel.all(), 'y', 180 / 48);
-  d.difference(bore, { label: 'bore', tag: 'hub', material: 'bore' });
+  bore.transform(sel.all(), rotateMatrix('y', 180 / 48));
+  d.boolean('difference', bore, { label: 'bore', tag: 'hub', material: 'bore' });
   d.checkpoint('hub');
 
   // Barrel: the rim section revolved about the axle, the outboard lip rounded, and the
@@ -242,21 +243,21 @@ export function buildWheelRim(
   m.revolve({ points: barrelProfile(p), segments: n, label: 'barrel', tag: 'barrel', material: 'barrel' });
   m.bevel(lip.toEdges('touching').and(flangeTop.toEdges('touching')), { width: 0.003, segments: 3, label: 'lip-round' });
   m.checkpoint('barrel');
-  m.union(d);
+  m.boolean('union', d);
   m.checkpoint('assembled');
 
   // Valve stem: a radial hole through the drop center well, centred in the first window.
   const valve = session('valve');
   valve.cylinder({ radiusTop: VALVE_HOLE, radiusBottom: VALVE_HOLE, height: 0.04, radialSegments: 16, label: 'stem' });
-  valve.rotate(sel.all(), 'y', 180 / 16);
-  valve.rotate(sel.all(), 'x', 90);
-  valve.translate(sel.all(), [0, VALVE_Y, r - WELL]);
-  valve.rotate(sel.all(), 'y', step / 2);
-  m.difference(valve, { label: 'valve', tag: 'valve', material: 'bore' });
+  valve.transform(sel.all(), rotateMatrix('y', 180 / 16));
+  valve.transform(sel.all(), rotateMatrix('x', 90));
+  valve.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, VALVE_Y, 0, 0, 1, r - WELL]);
+  valve.transform(sel.all(), rotateMatrix('y', step / 2));
+  m.boolean('difference', valve, { label: 'valve', tag: 'valve', material: 'bore' });
 
   // Finish: crisp creases and a machined lip; cylindrical UVs about the axle.
-  m.markSharp(sel.edges.dihedral('>', 35));
-  m.assign(lip.or(sel.createdBy('lip-round')), 'machined');
+  m.attributes(sel.edges.dihedral('>', 35), { sharp: true });
+  m.attributes(lip.or(sel.createdBy('lip-round')), { material: 'machined' });
   m.uv.project({ mode: 'cylinder', axis: 'y', scale: 0.1 });
   return m;
 }

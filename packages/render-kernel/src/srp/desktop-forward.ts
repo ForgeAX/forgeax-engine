@@ -11,10 +11,12 @@ import {
   addOpaqueScenePass,
   addUnifiedDepthPrepass,
   addUnifiedDepthPrepassRetest,
+  addVirtualShadowMapPasses,
   ensureSharedViewHzb,
   forwardOpaqueFogSplit,
   type KernelStandardGraphTopology,
   type KernelStandardPrepassMode,
+  resolveForwardVisibility,
   type StandardGraphTargets,
   shouldPreservePreOpaqueAtmosphereSky,
   tryAddForwardHdrpScreenSsaoPass,
@@ -53,7 +55,6 @@ import {
 } from './stages/common-passes.js';
 import {
   allocateDesktopForwardTargets,
-  hasActiveStageFeature,
   type KernelStandardPipelineRuntimeDeps,
   resolveGraphPrepassPlan,
   resolveInternalSceneSizeDesc,
@@ -159,7 +160,6 @@ function resolveForwardGeometryPrepassFlags(
   topology: KernelStandardGraphTopology,
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
   allocated: StandardGraphTargets,
-  isMsaa: boolean,
 ): {
   readonly prepassMode: KernelStandardPrepassMode;
   readonly forwardScreenShadow:
@@ -174,31 +174,10 @@ function resolveForwardGeometryPrepassFlags(
     allocated.forwardShadowMask !== undefined && topology.forwardScreenShadow !== undefined
       ? { mask: allocated.forwardShadowMask, neutral: topology.forwardScreenShadow.neutral }
       : undefined;
-  const hasPreOpaqueDepthConsumer =
-    forwardScreenShadow !== undefined ||
-    topology.forwardScreenShadow !== undefined ||
-    allocated.contactMask !== undefined ||
-    allocated.forwardHzb !== undefined ||
-    allocated.forwardSsaoMask !== undefined;
-  const hasAfterOpaqueVisible =
-    !isMsaa && hasActiveStageFeature(features, ['after-opaque-visible']);
-  const hasOcclusionRetest = hasAfterOpaqueVisible && !hasPreOpaqueDepthConsumer;
-  const prepassOcclusionRetest =
-    hasAfterOpaqueVisible && hasPreOpaqueDepthConsumer && prepassMode === 'single-sample';
-  const forwardTwoPhaseHzb =
-    !hasOcclusionRetest &&
-    !hasPreOpaqueDepthConsumer &&
-    topology.opaqueHzbTwoPhase === true &&
-    !isMsaa &&
-    topology.supportsScene4Bgl &&
-    topology.directTargetOutput !== true &&
-    topology.hasExternalDepthTarget !== true;
   return {
     prepassMode,
     forwardScreenShadow,
-    hasOcclusionRetest,
-    prepassOcclusionRetest,
-    forwardTwoPhaseHzb,
+    ...resolveForwardVisibility(topology, features, prepassMode),
   };
 }
 
@@ -402,14 +381,17 @@ function addForwardPreOpaqueScreenSubphase(
   {
     readonly forwardHzb: KernelGraphTextureHandle | undefined;
     readonly forwardScreenSurface: KernelGraphTextureHandle | undefined;
+    readonly projectedSun?: KernelGraphTextureHandle | undefined;
   },
   KernelError
 > {
   let forwardHzb: KernelGraphTextureHandle | undefined;
-  const routeAAo =
-    topology.forwardScreenRoute === 'route-a' &&
+  // Projection and contact shadows sample scene depth directly. Only screen
+  // AO and inline reflections need this phase to build the shared pyramid.
+  const screenAo =
+    (topology.forwardScreenRoute === 'route-a' || topology.forwardScreenRoute === 'route-b') &&
     (topology.aoEnabled === true || topology.forwardFullDepthSsao === true);
-  if (topology.forwardInlineSsr === true || topology.forwardScreenRoute === 'route-b' || routeAAo) {
+  if (topology.forwardInlineSsr === true || screenAo) {
     const hzbRes = ensureSharedViewHzb(
       builder,
       topology,
@@ -422,7 +404,22 @@ function addForwardPreOpaqueScreenSubphase(
     forwardHzb = hzbRes.value.texture;
   }
 
+  let projectedSun: KernelGraphTextureHandle | undefined;
+  if (topology.virtualShadowMap) {
+    const projection = addVirtualShadowMapPasses(
+      builder,
+      true,
+      screenDepth,
+      undefined,
+      undefined,
+      resolveInternalSceneSizeDesc(topology),
+      allocated.targets,
+    );
+    if (!projection.ok) return projection;
+    projectedSun = projection.value;
+  }
   const screenSurfaceRes = addForwardScreenSurfacePhase(builder, {
+    directionalVisibility: projectedSun,
     topology,
     targets: allocated.targets,
     depthSource: screenDepth,
@@ -484,7 +481,7 @@ function addForwardPreOpaqueScreenSubphase(
     );
     if (!projRes.ok) return projRes;
   }
-  return ok({ forwardHzb, forwardScreenSurface });
+  return ok({ forwardHzb, forwardScreenSurface, projectedSun });
 }
 
 function resolveForwardScreenShadowMask(
@@ -497,6 +494,7 @@ function resolveForwardScreenShadowMask(
 ): KernelGraphTextureHandle | undefined {
   if (
     topology.forwardScreenShadow === undefined ||
+    topology.forwardScreenShadow.sceneReceiver === true ||
     !topology.supportsScene4Bgl ||
     topology.deferredPath === true ||
     topology.forwardScreenRoute === 'route-b' ||
@@ -524,6 +522,7 @@ function addForwardOpaqueAndLegacyAoSubphase(
   forwardTwoPhaseHzb: boolean,
   screenDepth: KernelGraphTextureHandle,
   forwardHzb: KernelGraphTextureHandle | undefined,
+  projectedSun: KernelGraphTextureHandle | undefined,
   forwardScreenSurface: KernelGraphTextureHandle | undefined,
   forwardScreenShadow:
     | { readonly mask: KernelGraphTextureHandle; readonly neutral: boolean }
@@ -564,7 +563,7 @@ function addForwardOpaqueAndLegacyAoSubphase(
       topology.hasExternalDepthTarget === true,
       isMsaa,
       topology.hasStencil === true,
-      forwardScreenSurface ?? allocated.contactMask,
+      forwardScreenSurface ?? projectedSun ?? allocated.contactMask,
       allocated.targets.extras['light-function-atlas'],
       depthSeeded,
       forwardHzb,
@@ -590,6 +589,9 @@ function addForwardOpaqueAndLegacyAoSubphase(
         allocated.gbuffer,
         topology.compactGbuffer === true,
         !splitUnfoggedOpaque,
+        topology.forwardScreenRoute === 'route-b' && deps?.projectedDecalHandle?.supported
+          ? forwardScreenSurface
+          : undefined,
       );
       if (!gbufRes.ok) return gbufRes;
     }
@@ -638,7 +640,7 @@ function addForwardGeometryLane(
     hasOcclusionRetest,
     prepassOcclusionRetest,
     forwardTwoPhaseHzb,
-  } = resolveForwardGeometryPrepassFlags(topology, features, allocated, isMsaa);
+  } = resolveForwardGeometryPrepassFlags(topology, features, allocated);
 
   const prepassRes = addForwardDepthPrepassSubphase(
     builder,
@@ -697,6 +699,7 @@ function addForwardGeometryLane(
     forwardTwoPhaseHzb,
     screenDepth,
     forwardHzb,
+    preScreenRes.value.projectedSun,
     forwardScreenSurface,
     forwardScreenShadow,
     deps,
@@ -732,6 +735,13 @@ export function createDesktopForwardKernelPipeline(
       const allocRes = allocateDesktopForwardTargets(builder, fwdTopo, features, deps);
       if (!allocRes.ok) return allocRes;
       const allocated = allocRes.value;
+      if (
+        fwdTopo.clusterLodTwoPass &&
+        !fwdTopo.hasExternalDepthTarget &&
+        !fwdTopo.visibilityBuffer
+      ) {
+        allocated.targets.setExtra?.('cluster-lod-occlusion-depth', allocated.mainDepth);
+      }
       const isMsaa = allocated.msaaColor !== undefined;
       const compositeOnly = fwdTopo.compositeOnly === true;
       const opaqueResolve = isMsaa ? allocated.resolveColorTargets : undefined;

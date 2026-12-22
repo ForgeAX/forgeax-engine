@@ -46,7 +46,7 @@ fn standardRefraction(n : vec3<f32>, v : vec3<f32>, viewDot : f32, ior : f32,
 #endif
   );
   let dielectric = environmentScatteringFromDfg(ab, vec3<f32>(dielectricF0), 1.0);
-  let fresnel = clamp(dielectric.single.x + dielectric.multi.x, 0.0, 1.0);
+  let fresnel = saturate(dielectric.single.x + dielectric.multi.x);
   // Total internal reflection has no transmitted energy.
   let energy = select(0.0, factor * (1.0 - metallic) * (1.0 - fresnel), lengthSquared > 1e-6);
   return StandardRefraction(direction, lengthSquared, energy);
@@ -90,7 +90,7 @@ fn sampleStandardTransmissionBackdrop(backdrop : texture_2d<f32>, backdropSample
     all(exitUv <= vec2<f32>(1.0 - guardBand));
   let uv = select(screenUv, exitUv, ray.lengthSquared > 1e-6 && inside);
   let lod = clamp(roughness * roughness * maxLod, 0.0, maxLod);
-  return textureSampleLevel(backdrop, backdropSampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), lod).rgb;
+  return textureSampleLevel(backdrop, backdropSampler, saturate(uv), lod).rgb;
 }
 #endif
 

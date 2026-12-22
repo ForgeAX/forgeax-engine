@@ -1,5 +1,6 @@
 import { GTAO_SLICE_INTEGRAL_WGSL } from '../embedded-wgsl.js';
 import {
+  buildForwardSsaoUpsampleWgsl,
   DEPTH_PYRAMID_SEED_MSAA_COMPUTE_WGSL,
   HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL,
   SSR_COMPOSE_WGSL,
@@ -77,6 +78,26 @@ function buildScreenSsaoFullDepthWgsl(): string {
 }
 
 export const HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL = buildScreenSsaoFullDepthWgsl();
+
+// The scaled pass shares reconstruction, sampling and response with full-size SSAO.
+export type ForwardSsaoHzbEncoding = 'view' | 'device';
+
+export function buildScaledForwardSsaoWgsl(encoding: ForwardSsaoHzbEncoding = 'view'): string {
+  // Inline SSR shares a reverse-Z pyramid. Only its taps need unprojection.
+  // The center and packed bilateral weights stay in positive view distance.
+  const source =
+    encoding === 'device'
+      ? HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL.replace(
+          'let delta = screenSsaoPositionAtDistance(uv, distance) - center;',
+          'let delta = screenSsaoPosition(uv, distance) - center;',
+        )
+      : HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL;
+  return `${source}\n${PIPELINE_WGSL_ASSETS['ao/hdrp/fs-ssao-scaled-depth']}`;
+}
+
+export function buildScaledForwardSsaoResolveWgsl(): string {
+  return buildForwardSsaoUpsampleWgsl(PIPELINE_WGSL_ASSETS['ao/hdrp/fs-ssao-upsample']);
+}
 
 const GTAO_FULLSCREEN_VS = PIPELINE_WGSL_ASSETS['ao/gtao/fullscreen-vs'];
 

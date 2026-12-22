@@ -7,6 +7,7 @@
 // 3. Combined Cluster LOD + Compact Deferred Visibility Buffer (primitive-index & manual-index) parity.
 // 4. All 9 Cluster LOD & Visibility Buffer ViewportOutputMode debug visualizations (zero overhead in 'lit').
 
+import { Buffer } from 'node:buffer';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
@@ -23,6 +24,7 @@ import {
 import { Camera, perspective } from '../../components/camera';
 import {
   DirectionalLight,
+  Instances,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -842,18 +844,20 @@ describe.skipIf(SKIP_DAWN)(
         for (const spec of ALL_MODES) {
           const insp = host.setViewportOutputMode(spec.mode);
           expect(insp.effectiveMode).toBe(spec.mode);
-          host
-            .renderWorld(world, {
-              width: W,
-              height: H,
-              renderPath: spec.renderPath,
-              ...(spec.visibilityBuffer ? { compactGbuffer: true, visibilityBuffer: true } : {}),
-              clusterLod: clusterLodCfg,
-              deltaSeconds: 1 / 60,
-              elapsedSeconds: 2 / 60,
-              readbackTicketId: ++ticket,
-            })
-            .unwrap();
+          const renderMode = (gpuTraversalMode: 'flat' | 'hierarchy-frustum' = 'flat') =>
+            host
+              .renderWorld(world, {
+                width: W,
+                height: H,
+                renderPath: spec.renderPath,
+                ...(spec.visibilityBuffer ? { compactGbuffer: true, visibilityBuffer: true } : {}),
+                clusterLod: { ...clusterLodCfg, gpuTraversalMode },
+                deltaSeconds: 1 / 60,
+                elapsedSeconds: 2 / 60,
+                readbackTicketId: ++ticket,
+              })
+              .unwrap();
+          renderMode();
           const passes = host.getExecutedPassNames();
           expect(passes).toContain('viewport-output-cluster-visibility');
           if (spec.mode.startsWith('cluster-lod-')) {
@@ -861,6 +865,15 @@ describe.skipIf(SKIP_DAWN)(
             expect(host.getClusterLodDiagnostics()?.fallbackCount).toBe(0);
           }
           const img = (await host.readbackTicket(ticket)).unwrap();
+          if (spec.mode === 'visibility-triangles' || spec.mode === 'visibility-overview') {
+            // Atomic cluster emission may permute the index stream at a fixed camera.
+            renderMode(spec.mode === 'visibility-overview' ? 'hierarchy-frustum' : 'flat');
+            const repeat = (await host.readbackTicket(ticket)).unwrap();
+            expect(Buffer.compare(img.pixels, repeat.pixels), spec.mode).toBe(0);
+          }
+          if (spec.visibilityBuffer) {
+            expect(passes).not.toContain('cluster-lod-debug-raster');
+          }
           maybeSavePng(spec.filename, W, H, img.pixels);
           pixelsByMode.set(spec.mode, img.pixels);
           const stats = summarizeRgbaPixels(img.pixels, W, H);
@@ -931,6 +944,173 @@ describe.skipIf(SKIP_DAWN)(
           .unwrap();
         expect(host.getExecutedPassNames()).not.toContain('cluster-lod-debug-raster');
         expect(host.getExecutedPassNames()).not.toContain('viewport-output-cluster-visibility');
+
+        // The bridge is the only material with R > G > B. The floor and props
+        // cannot satisfy this check when the bridge only writes depth.
+        expect(host.setViewportOutputMode('base-color').effectiveMode).toBe('base-color');
+        for (const clusterLod of [
+          clusterLodCfg,
+          { ...clusterLodCfg, outputCapacityOverride: 12 },
+          clusterLodCfg,
+        ]) {
+          host
+            .renderWorld(world, {
+              width: W,
+              height: H,
+              renderPath: 'forward',
+              mrtGBuffer: true,
+              clusterLod,
+              deltaSeconds: 1 / 60,
+              elapsedSeconds: 5 / 60,
+              readbackTicketId: ++ticket,
+            })
+            .unwrap();
+          const { pixels } = (await host.readbackTicket(ticket)).unwrap();
+          expect(host.getExecutedPassNames()).toContain('standard-gbuffer');
+          expect(host.getClusterLodDiagnostics()?.active).toBe(true);
+          expect(
+            pixels.some(
+              (red, i) =>
+                i % 4 === 0 &&
+                red > (pixels[i + 1] ?? 0) &&
+                (pixels[i + 1] ?? 0) > (pixels[i + 2] ?? 0),
+            ),
+          ).toBe(true);
+        }
+      } finally {
+        host.dispose();
+        kernel.dispose();
+      }
+    }, 60_000);
+    it('matches independent transforms through the explicit instance partition threshold', async () => {
+      const kernel = await createOwnedHeadlessKernel();
+      const host = KernelRenderHost.create(kernel, {
+        headless: true,
+        outputFormat: 'rgba8unorm',
+      }).unwrap();
+      const assets = new AssetRegistry();
+      const world = new World({ assets });
+      try {
+        const base = createCurvedIrregularBridgeMesh({
+          length: 2,
+          width: 1,
+          archHeight: 0.12,
+          curveAmplitude: 0.14,
+          reliefAmplitude: 0.02,
+          spanSegments: 32,
+          crossSegments: 8,
+        });
+        const mesh = assets
+          .create({
+            ...base,
+            clusterLod: buildClusterLod(base, { maxClusterTriangles: 64 }).unwrap().bytes,
+          })
+          .unwrap();
+        const material = assets
+          .create(Materials.standard({ baseColor: [0.9, 0.4, 0.1, 1] }))
+          .unwrap();
+        const eye = [0, 10, 6] as const;
+        world
+          .spawn(
+            {
+              component: Transform,
+              data: { pos: Float32Array.from(eye), quat: lookAtQuat(eye, [0, 0, 0]) },
+            },
+            {
+              component: Camera,
+              data: {
+                ...perspective({ fov: 1, aspect: 2, near: 0.1, far: 100 }),
+                clearColor: Float32Array.of(0, 0, 0, 1),
+              },
+            },
+          )
+          .unwrap();
+        world
+          .spawn({
+            component: DirectionalLight,
+            data: { direction: Float32Array.of(0, -1, 0), intensity: 3, castShadow: false },
+          })
+          .unwrap();
+        const filter = { component: MeshFilter, data: { assetHandle: mesh } };
+        const renderer = { component: MeshRenderer, data: { materials: [material] } };
+        const transforms = new Float32Array(33 * 16);
+        const controls = [];
+        for (let i = 0; i < 33; i++) {
+          const x = i === 32 ? 100 : ((i % 8) - 3.5) * 1.6;
+          const z = (Math.floor(i / 8) - 1.5) * 2.5;
+          const sx = i === 0 ? 1.25 : 1;
+          transforms.set([sx, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, z, 1], i * 16);
+          if (i < 32)
+            controls.push(
+              world
+                .spawn(
+                  {
+                    component: Transform,
+                    data: { pos: Float32Array.of(x, 0, z), scale: Float32Array.of(sx, 1, 1) },
+                  },
+                  filter,
+                  renderer,
+                )
+                .unwrap(),
+            );
+        }
+        let ticket = 9500;
+        const draw = async (expected = 31) => {
+          host
+            .renderWorld(world, {
+              width: 256,
+              height: 128,
+              renderPath: 'forward',
+              mrtGBuffer: true,
+              clusterLod: { enabled: true, gpuTraversalMode: 'hierarchy-frustum' },
+              deltaSeconds: 1 / 60,
+              elapsedSeconds: 1,
+              readbackTicketId: ++ticket,
+            })
+            .unwrap();
+          const { pixels } = (await host.readbackTicket(ticket)).unwrap();
+          const draws = host.renderer.getClusterLodMainDraws();
+          // One non-uniform member stays on the ordinary path.
+          expect(draws).toHaveLength(expected);
+          expect(new Set(draws.map((d) => d.objectId)).size).toBe(expected);
+          if (expected > 0) expect(pixels.some((r, i) => i % 4 === 0 && r > 0)).toBe(true);
+          return Buffer.from(pixels);
+        };
+        const reference = await draw();
+        const fallback = controls.shift();
+        if (fallback === undefined) throw new Error('Missing non-uniform member');
+        world.despawn(fallback).unwrap();
+        const uniformOnly = await draw();
+        expect(uniformOnly.equals(reference)).toBe(false);
+        for (const entity of controls) world.despawn(entity).unwrap();
+        const empty = await draw(0);
+        const single = world.spawn({ component: Transform, data: {} }, filter, renderer).unwrap();
+        const parentOnly = await draw(1);
+        expect(parentOnly.equals(empty)).toBe(false);
+        world.despawn(single).unwrap();
+        const batch = world
+          .spawn({ component: Transform, data: {} }, filter, renderer, {
+            component: Instances,
+            data: { transforms },
+          })
+          .unwrap();
+        for (const size of [33, 32, 33]) {
+          world.set(batch, Instances, { transforms: transforms.slice(0, size * 16) }).unwrap();
+          expect((await draw()).equals(reference)).toBe(true);
+        }
+        world.set(batch, Instances, { transforms: transforms.slice(16) }).unwrap();
+        expect((await draw()).equals(uniformOnly)).toBe(true);
+        const moved = transforms.slice();
+        moved[32 * 16 + 12] = 0;
+        moved[32 * 16 + 14] = 0;
+        world.set(batch, Instances, { transforms: moved }).unwrap();
+        expect((await draw(32)).equals(reference)).toBe(false);
+        world.set(batch, Instances, { transforms: new Float32Array(0) }).unwrap();
+        expect((await draw(0)).equals(empty)).toBe(true);
+        world.removeComponent(batch, Instances).unwrap();
+        expect((await draw(1)).equals(parentOnly)).toBe(true);
+        world.addComponent(batch, { component: Instances, data: { transforms } }).unwrap();
+        expect((await draw()).equals(reference)).toBe(true);
       } finally {
         host.dispose();
         kernel.dispose();
@@ -1232,6 +1412,10 @@ describe.skipIf(SKIP_DAWN)(
             expect(stats.nonFinite, `${mode} nonFinite`).toBe(0);
             expect(stats.nonDark, `${mode} coverage`).toBeGreaterThan(W * H * 0.18);
             expect(stats.distinctBuckets, `${mode} buckets`).toBeGreaterThanOrEqual(8);
+            if (mode === 'visibility-triangles') {
+              const unsplit = await renderLit({ renderPath: 'deferred', vb: true, manual: true });
+              expectNearBitExact(img.pixels, unsplit.pixels, 'triangle IDs across batch splits');
+            }
             if (mode === 'cluster-lod-levels') {
               expect(countFallbackMagenta(img.pixels), `${mode} zero fallback magenta`).toBe(0);
             }

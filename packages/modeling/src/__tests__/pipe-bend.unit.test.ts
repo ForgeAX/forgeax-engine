@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { add, cross, dot, length, normalize, scale, sub, type Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import { buildPipeNetwork } from '../recipes/index';
 import { regen } from '../regen';
 import { faceSizes } from './contract';
 
@@ -46,7 +47,7 @@ const U = chain([
 
 function build(path: Path, bend: object | null = { radius: BEND }, extra: object = {}) {
   const m = model();
-  const report = m.pipeNetwork({
+  const report = buildPipeNetwork(m, {
     nodes: path.nodes,
     edges: path.edges,
     radius: R,
@@ -285,7 +286,7 @@ describe('pipeNetwork bend', () => {
   it('keeps labels, roles and per-label counts when the size changes (regen, B27)', () => {
     const job = (k: number) => {
       const m = model();
-      m.pipeNetwork({
+      buildPipeNetwork(m, {
         nodes: S3D.nodes.map((p) => scale(p, k)),
         edges: S3D.edges,
         radius: R * k,

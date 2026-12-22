@@ -7,6 +7,18 @@ const parsedNamespace = PackageId.parse(SURFACE_EVIDENCE_PACKAGE_ID);
 if (!parsedNamespace.ok) throw new Error('surface evidence packageId is invalid');
 export const SURFACE_EVIDENCE_PACKAGE_NAMESPACE = parsedNamespace.value;
 
+// The Preview fixtures exercise both custom Surface adapters independently of
+// how the game template shades its sphere.
+export const RUSTED_IRON_EVIDENCE = {
+  base: 'material/rusted-iron-custom-base',
+  physical: 'material/rusted-iron-custom-physical',
+  module: 'preview::rusted_iron_surface',
+  sources: [
+    'apps/preview/assets/surface-standard-evidence.pack.ts',
+    'apps/preview/assets/shaders/rusted-iron-surface.wgsl',
+  ],
+} as const;
+
 export const WATER_R0_RECIPE_PACKAGE_ID = '01a1d65d-c6aa-7861-8018-efe0e3b473e3';
 export const WATER_R0_TERRAIN_PACKAGE_ID = '01a1d659-3cab-7d64-9aa1-11061ff197bf';
 

@@ -98,7 +98,7 @@ fn classifyUeExposureColor(
   // scene luminance so dimly lit interiors still drive eye adaptation (UE PostProcessHistogram).
   if (!finite(luminance) || luminance <= 0.0) { return 0u; }
   let range = max(bounds.y - bounds.x, 1e-4);
-  let position = clamp((log2(luminance) - bounds.x) / range, 0.0, 1.0) * f32(UE_HISTOGRAM_SIZE - 1u);
+  let position = saturate((log2(luminance) - bounds.x) / range) * f32(UE_HISTOGRAM_SIZE - 1u);
   let low = u32(position);
   let highWeight = u32(fract(position) * f32(scale));
   return UE_SAMPLE_BIT | (highWeight << 8u) | low;

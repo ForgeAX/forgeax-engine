@@ -31,7 +31,9 @@ for (const [name, target] of [['engine', join(checkout, 'packages/engine')], ['v
  try { await symlink(target, join(root, 'node_modules/@forgeax', name)); } catch (error) { if (error.code !== 'EEXIST') throw error; }
 }
 // Game projects import modeling through the Engine facade; the source is otherwise the case file.
-const facade = text => text.replaceAll("'@forgeax/engine-modeling'", "'@forgeax/engine/modeling'").replaceAll("'@forgeax/engine-pack/source'", "'@forgeax/engine/pack/source'");
+const facade = text => text
+  .replace(/(['"])@forgeax\/engine-modeling(?=[/'"])/g, '$1@forgeax/engine/modeling')
+  .replaceAll("'@forgeax/engine-pack/source'", "'@forgeax/engine/pack/source'");
 for (const file of ['wheel-rim/wheel-rim.pack.ts', 'wheel-rim/wheel-rim.ts', 'mech-gt/proportions.ts', 'mech-gt/joints.json']) {
  await mkdir(dirname(join(root, 'assets', file)), { recursive: true });
  await writeFile(join(root, 'assets', file), facade(await readFile(join(examples, file), 'utf8')));

@@ -140,6 +140,23 @@ describe('createKernelCompatRenderer (Wave 2 View/App compat adapter on Dawn Web
       expect(renderer.getViewportOutput?.().effectiveMode).toBe('lit');
       expect(renderer.setViewportOutput?.('lit').ok).toBe(true);
 
+      // An explicit second camera must supply both the pose and the projection.
+      const otherCamera = world
+        .spawn(
+          { component: Transform, data: { pos: [2, 0, 6] } },
+          { component: Camera, data: perspective({ fov: Math.PI / 2, aspect: 1, far: 320 }) },
+        )
+        .unwrap();
+      const next = renderer
+        .draw({ source: lease, camera: { entityKey: otherCamera }, sampleTimeSeconds: 0.032 })
+        .unwrap();
+      expect((await next.completed).ok).toBe(true);
+      expect(next.displayMapping?.camera?.far).toBe(320);
+      expect(next.displayMapping?.camera?.viewMatrix[12]).toBeCloseTo(-2);
+      expect(next.displayMapping?.camera?.projectionMatrix[0]).toBeCloseTo(1);
+      expect(receipt.displayMapping?.camera?.viewMatrix[12]).toBeCloseTo(0);
+      expect(receipt.displayMapping?.camera?.projectionMatrix[0]).toBeCloseTo(Math.sqrt(3));
+
       unsub();
       lease.dispose();
     } finally {

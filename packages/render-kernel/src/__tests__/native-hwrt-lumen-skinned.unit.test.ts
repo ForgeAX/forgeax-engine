@@ -472,7 +472,6 @@ describe('Native RenderKernel Lumen HWRT Skinned Mesh Dynamic BLAS', () => {
         mode: 'screen-probe',
         giEnabled: true,
         reflectionsEnabled: true,
-        hardwareRayQuery: true,
         raysPerProbe: 4,
         giIntensity: 1.0,
         reflectionsIntensity: 1.0,
@@ -614,7 +613,8 @@ describe('Native RenderKernel Lumen HWRT Skinned Mesh Dynamic BLAS', () => {
         expect(giLeftA.r).toBeGreaterThan(giRightA.r * 1.4 + 4);
 
         // Pose B: animate bone to RIGHT (x = +1.6) — reflection & GI must jump to right half!
-        const imgRight = renderPose(1.6, 10);
+        // Run 20 frames so UE 5.9.0 temporalAlpha = 0.1 GI history settles after the step teleport.
+        const imgRight = renderPose(1.6, 20);
         const mirrorLeftB = measureRoiRgb(imgRight, width, 6, 26, 4, 20);
         const mirrorRightB = measureRoiRgb(imgRight, width, 38, 58, 4, 20);
         const giLeftB = measureRoiRgb(imgRight, width, 6, 26, 28, 44);
@@ -648,7 +648,6 @@ describe('Native RenderKernel Lumen HWRT Skinned Mesh Dynamic BLAS', () => {
       mode: 'screen-probe',
       giEnabled: false,
       reflectionsEnabled: true,
-      hardwareRayQuery: true,
       raysPerProbe: 2,
       reflectionsIntensity: 1.0,
       maxDistance: 24,
@@ -734,7 +733,7 @@ describe('Native RenderKernel Lumen HWRT Skinned Mesh Dynamic BLAS', () => {
               direction: [0, -0.8, 0.6] as const,
               color: [1.0, 1.0, 1.0] as const,
               intensity: 5.0,
-              castShadow: false,
+              castShadow: true,
             },
           ],
           ambientColor: [0, 0, 0] as const,
@@ -786,7 +785,6 @@ describe('Native RenderKernel Lumen HWRT Skinned Mesh Dynamic BLAS', () => {
       mode: 'screen-probe',
       giEnabled: false,
       reflectionsEnabled: true,
-      hardwareRayQuery: true,
       raysPerProbe: 2,
       reflectionsIntensity: 1.0,
       maxDistance: 24,
@@ -902,7 +900,6 @@ describe('Native RenderKernel Lumen HWRT Skinned Mesh Dynamic BLAS', () => {
       mode: 'screen-probe',
       giEnabled: true,
       reflectionsEnabled: true,
-      hardwareRayQuery: true,
       raysPerProbe: 2,
       reflectionsIntensity: 1.0,
       maxDistance: 24,
@@ -1052,7 +1049,6 @@ describe('Native RenderKernel Lumen HWRT Skinned Mesh Dynamic BLAS', () => {
       mode: 'screen-probe',
       giEnabled: true,
       reflectionsEnabled: true,
-      hardwareRayQuery: true,
       raysPerProbe: 2,
       maxDistance: 24,
     }).unwrap();

@@ -8,6 +8,7 @@ import {
   addOpaqueScenePass,
   addTransparentScenePass,
   buildForwardDepthPrepassCustomWgsl,
+  FALLBACK_SCENE_CLUSTER_OFFSET,
   FALLBACK_SCENE_UBO_FLOATS,
   packFallbackSceneUniform,
   WGSL_FORWARD_DEPTH_POSITION_ONLY,
@@ -49,7 +50,7 @@ import {
 import { createDepthPyramidKernelFeature } from '../pipeline/features/depth-pyramid-feature.js';
 import { createFroxelVolumetricFogFeature } from '../pipeline/features/froxel-volumetric-fog-feature.js';
 import { createGtaoKernelFeature } from '../pipeline/features/gtao-feature.js';
-import { createLightShaftsKernelFeature } from '../pipeline/features/light-shafts-feature.js';
+import { createLightShaftBloomKernelFeature } from '../pipeline/features/light-shafts-feature.js';
 import {
   buildKernel4BglCustomSurfaceWgsl,
   WGSL_KERNEL_4BGL_PBR,
@@ -400,6 +401,7 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
       },
       {
         id: 3,
+        lightingChannels: 4,
         kind: 'spot',
         position: [0, 4, 0],
         direction: [0, -1, 0],
@@ -434,14 +436,25 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
         lights,
       },
       undefined,
+      {
+        hasShadow: false,
+        hasContactMask: false,
+        shadowMapSize: 0,
+        spotShadowSlots: [{ lightIndex: 2, slot: 1 }],
+      },
     );
-    // Light slots start at float 136 with stride 16 floats; slot+12 = kindCode, slot+3 = range.
-    expect(ubo[136 + 0 * 16 + 12]).toBe(3); // rect -> kind 3 (NOT 0 directional!)
-    expect(ubo[136 + 0 * 16 + 3]).toBe(0); // rect half-width does not clamp attenuation range
-    expect(ubo[136 + 1 * 16 + 12]).toBe(1); // point
-    expect(ubo[136 + 1 * 16 + 3]).toBe(12);
-    expect(ubo[136 + 2 * 16 + 12]).toBe(2); // spot
-    expect(ubo[136 + 3 * 16 + 12]).toBe(0); // directional
+    // The direct UBO groups directionals first, then locals in source order.
+    const words = new Uint32Array(ubo.buffer);
+    expect(words[FALLBACK_SCENE_CLUSTER_OFFSET + 19]).toBe(1);
+    expect(ubo[136 + 12]).toBe(0); // directional
+    expect(ubo[136 + 16 + 12]).toBe(3); // rect
+    expect(ubo[136 + 16 + 3]).toBe(0); // half-width does not clamp attenuation
+    expect(ubo[136 + 2 * 16 + 12]).toBe(1); // point
+    expect(ubo[136 + 2 * 16 + 3]).toBe(12);
+    expect(ubo[136 + 3 * 16 + 12]).toBe(2); // spot
+    const spotMeta = 136 + 32 * 16 + 3 * 4;
+    expect(words[spotMeta]).toBe(4);
+    expect(words[spotMeta + 1]).toBe(2); // original spot row 2, atlas slot 1 + 1
 
     // 2. WebGL2 clustered fallback texture (`cluster-lighting.ts`)
     const cluster = new KernelClusterLightingBuilder();
@@ -478,7 +491,7 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
     const pyramid = createDepthPyramidKernelFeature(rec.assets, {
       supportsMsaaDepth: false,
     }).unwrap();
-    const shafts = createLightShaftsKernelFeature(rec.assets, {
+    const shafts = createLightShaftBloomKernelFeature(rec.assets, {
       supportsMsaaDepth: false,
       enabled: true,
     }).unwrap();
@@ -487,7 +500,7 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
     const lazyRec = createRecordingAssets({ rejectMsaaDepthShader: true });
     const lazyGtao = createGtaoKernelFeature(lazyRec.assets).unwrap();
     const lazyPyramid = createDepthPyramidKernelFeature(lazyRec.assets).unwrap();
-    const lazyShafts = createLightShaftsKernelFeature(lazyRec.assets).unwrap();
+    const lazyShafts = createLightShaftBloomKernelFeature(lazyRec.assets).unwrap();
 
     try {
       expect(rec.shaders.some((s) => s.desc.code.includes('texture_depth_multisampled_2d'))).toBe(
@@ -498,7 +511,21 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
       ).toBe(false);
 
       // Install and record a 4x MSAA frame with `supportsScene4Bgl: false` (WebGL2) — still 0 MSAA depth shaders!
-      shafts.setParams({ active: true, towardSun: [0, 0.5, -0.8], lightIntensity: 1 });
+      shafts.setParams({
+        lights: [
+          {
+            lightEntityId: 1,
+            direction: [0, 0, 1],
+            bloomTint: [1, 1, 1],
+            bloomScale: 0.2,
+            bloomThreshold: 0,
+            bloomMaxBrightness: 100,
+            occlusionDepthRange: 1000,
+          },
+        ],
+        manualExposure: 1,
+        autoExposureActive: false,
+      });
       const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       const sceneColor = builder.createTexture('scene-color', { format: 'rgba16float' }).unwrap();
       const sceneDepth = builder

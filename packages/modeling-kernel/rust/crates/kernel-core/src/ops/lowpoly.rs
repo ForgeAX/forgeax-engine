@@ -10,7 +10,7 @@
 //!   - Full QEM simplify (`remesh_job`), Delaunay tiling cleanup, quad pairing (`cleanup_quads_report`),
 //!     two-pass sliver clearing (`cleanup_slivers_report`), and full auto-UV (`chart_full` + `unwrap_full` + `pack_full`)
 //!   - Two-sided unsigned & one-sided signed `surface_deviation`
-//!   - Quality gates, `LowpolyIssueCode` diagnostics, and verbatim `LowpolyReport` JSON serialization.
+//!   - Factual `LowpolyReport` JSON serialization and verifiable `LowpolyIssueCode` (`not-closed`, `over-budget`) diagnostics.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -233,8 +233,6 @@ pub fn lowpoly_faces(
 // Full-contract `lowpoly_full` types & constants (parity with `packages/modeling/src/lowpoly.ts`)
 // ============================================================================================
 
-const MIN_QUAD_RATIO: f64 = 0.85;
-const MAX_DEVIATION: f64 = 0.02;
 const TILING_ERROR: f64 = 1e-4;
 const SIMPLIFY_RELATIVE_DEVIATION: f64 = 0.02;
 const DEFAULT_WORK_BUDGET: f64 = 50_000_000.0;
@@ -383,11 +381,6 @@ impl LowpolyUnionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LowpolyIssueCode {
     NotClosed,
-    Deviation,
-    Silhouette,
-    QuadRatio,
-    Valence,
-    Planarity,
     OverBudget,
 }
 
@@ -395,11 +388,6 @@ impl LowpolyIssueCode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotClosed => "not-closed",
-            Self::Deviation => "deviation",
-            Self::Silhouette => "silhouette",
-            Self::QuadRatio => "quad-ratio",
-            Self::Valence => "valence",
-            Self::Planarity => "planarity",
             Self::OverBudget => "over-budget",
         }
     }
@@ -536,7 +524,6 @@ impl LowpolyDiagnostic {
 #[derive(Debug, Clone)]
 pub struct LowpolyFullReport {
     pub face_count: usize,
-    pub pass: bool,
     pub issues: Vec<LowpolyIssue>,
     pub union: LowpolyUnionKind,
     pub fallback: bool,
@@ -566,7 +553,6 @@ impl LowpolyFullReport {
         let part_vols_json: Vec<String> = self.part_volumes.iter().map(|&v| fmt_f64(v)).collect();
         let comps_json: Vec<String> = self.components.iter().map(|c| c.to_json()).collect();
         let mut fields = vec![
-            format!("\"pass\":{}", self.pass),
             format!("\"issues\":[{}]", issues_json.join(",")),
             format!("\"union\":{}", json_escape(self.union.as_str())),
             format!("\"fallback\":{}", self.fallback),
@@ -3062,7 +3048,6 @@ pub fn lowpoly_full(
     let work_soup = extract_tri_soup(&work, None);
     let deviation = surface_deviation(&shell_soup.pos, &shell_soup.tris, &work_soup.pos, &work_soup.tris);
 
-    let max_planarity = options.quads.map_or(0.02, |q| q.max_planarity);
     let mut issues = Vec::new();
     let mut warn_issue = |code: LowpolyIssueCode, detail_json: String| {
         issues.push(LowpolyIssue { code, severity: "warn", detail_json });
@@ -3071,20 +3056,6 @@ pub fn lowpoly_full(
         if !g.closed || !(g.volume > 0.0) {
             warn_issue(LowpolyIssueCode::NotClosed, format!("{{\"component\":{k},\"volume\":{}}}", fmt_f64(g.volume)));
         }
-    }
-    if deviation.distance.max > MAX_DEVIATION * scale {
-        warn_issue(LowpolyIssueCode::Deviation, format!("{{\"hausdorff\":{},\"limit\":{}}}", fmt_f64(deviation.distance.max), fmt_f64(MAX_DEVIATION * scale)));
-    }
-    if options.quads.is_some() {
-        if quality.quad_area_ratio < MIN_QUAD_RATIO {
-            warn_issue(LowpolyIssueCode::QuadRatio, format!("{{\"quadAreaRatio\":{},\"limit\":{}}}", fmt_f64(quality.quad_area_ratio), fmt_f64(MIN_QUAD_RATIO)));
-        }
-        if quality.planarity_p99 > max_planarity {
-            warn_issue(LowpolyIssueCode::Planarity, format!("{{\"planarityP99\":{},\"limit\":{}}}", fmt_f64(quality.planarity_p99), fmt_f64(max_planarity)));
-        }
-    }
-    if quality.high_valence > 0 {
-        warn_issue(LowpolyIssueCode::Valence, format!("{{\"highValence\":{}}}", quality.high_valence));
     }
     if tris > target_faces {
         warn_issue(LowpolyIssueCode::OverBudget, format!("{{\"tris\":{tris},\"targetFaces\":{target_faces}}}"));
@@ -3098,7 +3069,6 @@ pub fn lowpoly_full(
 
     let mut report = LowpolyFullReport {
         face_count: work.face_count(),
-        pass: issues.is_empty(),
         issues,
         union: union_outcome.union,
         fallback: union_outcome.union != LowpolyUnionKind::Exact && union_outcome.exact_error.is_some(),
@@ -3191,7 +3161,6 @@ mod tests {
         let rep = lowpoly_full(&mut mesh, &faces, &opts).unwrap();
         assert_eq!(rep.union, LowpolyUnionKind::None);
         assert!(!rep.fallback);
-        assert!(rep.pass);
         assert!(rep.issues.is_empty());
         assert_eq!(rep.parts, 1);
         assert_eq!(rep.components.len(), 1);
@@ -3201,7 +3170,7 @@ mod tests {
         assert!((rep.components[0].volume - 2.0).abs() < 1e-9);
         assert!(rep.deviation.distance.max < 1e-9);
         let json = rep.to_json();
-        assert!(json.contains("\"pass\":true"));
+        assert!(!json.contains("\"pass\":"));
         assert!(json.contains("\"union\":\"none\""));
         assert!(json.contains("\"tag\":\"low0\""));
         assert!(json.contains("\"signed\":{\"inside\":"));
@@ -3234,7 +3203,9 @@ mod tests {
         let rep2 = lowpoly_full(&mut flush, &f_faces, &LowpolyFullOptions { target_faces: 300, ..Default::default() }).unwrap();
         assert_eq!(rep2.union, LowpolyUnionKind::Exact);
         assert!(!rep2.fallback);
-        assert!(rep2.pass, "issues: {:?}", rep2.issues);
+        assert!(rep2.issues.is_empty(), "issues: {:?}", rep2.issues);
+        assert!(rep2.components[0].closed);
+        assert!(rep2.tris <= 300);
         assert!((faces_volume(&flush, &flush.faces()) - 1.6).abs() < 1e-6);
     }
 
@@ -3486,6 +3457,11 @@ mod tests {
         assert!(srep.deviation.signed.inside.max > 0.01);
         assert!(srep.deviation.signed.outside.max > 0.01);
         assert!(srep.simplify_json.contains("\"quadric\":\"volume\""));
+        assert!(srep.issues.iter().all(|i| matches!(i.code, LowpolyIssueCode::NotClosed | LowpolyIssueCode::OverBudget)));
+        let sjson = srep.to_json();
+        assert!(!sjson.contains("\"pass\":"));
+        assert!(sjson.contains("\"hausdorff\":"));
+        assert!(sjson.contains("\"quadAreaRatio\":"));
 
         // Stepped boxes sliver pass (C-410).
         let mut stepped = EditMesh::new();

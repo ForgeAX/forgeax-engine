@@ -1,4 +1,4 @@
-import type { CurveSpec, Drawing } from '@forgeax/engine-modeling';
+import type { CurveSpec, Drawing } from '@forgeax/engine-modeling/recipes';
 import data from './reference.json' with { type: 'json' };
 
 /**

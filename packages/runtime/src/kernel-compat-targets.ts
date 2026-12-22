@@ -179,6 +179,16 @@ export interface PreparedCompatTargetFrame {
   commit(frameId: number, deviceGeneration: number): void;
 }
 
+// No offscreen camera can resolve without a backing target. Keep the display-only plan
+// immutable and independent of the World, frame number, and canvas size.
+const EMPTY_TARGET_FRAME: PreparedCompatTargetFrame = Object.freeze({
+  offscreenPasses: Object.freeze([]),
+  cameraViewSnapshotPasses: Object.freeze([]),
+  snapshotCopies: Object.freeze([]),
+  extraReadbacks: Object.freeze([]),
+  commit() {},
+});
+
 export function inspectWorldCameraViews(
   world: World | undefined,
   canvasWidth: number,
@@ -1303,12 +1313,12 @@ export class KernelCompatTargetRegistry {
     allocateTicketId: () => number,
     frameId: number,
   ): OffscreenTargetCameraPass[] {
-    const offscreenCameras =
-      world !== undefined ? findWorldOffscreenTargetCameras(world, this.entries) : [];
+    if (this.entries.size === 0 || world === undefined) return [];
+    const offscreenCameras = findWorldOffscreenTargetCameras(world, this.entries);
     const offscreenPasses: OffscreenTargetCameraPass[] = [];
     const excludedByTarget = new Map<RenderTarget, ReadonlySet<EntityHandle> | undefined>();
     for (const cam of offscreenCameras) {
-      if (world !== undefined && !excludedByTarget.has(cam.target)) {
+      if (!excludedByTarget.has(cam.target)) {
         excludedByTarget.set(
           cam.target,
           collectFeedbackExcludedEntities(world, cam.target, this.sourceKeyToTarget),
@@ -1419,6 +1429,7 @@ export class KernelCompatTargetRegistry {
     readonly snapshotCopies: PreparedCompatTargetFrame['snapshotCopies'];
     readonly cameraViewSnapshotPasses: readonly CameraViewSnapshotPass[];
   } {
+    if (snapshots.length === 0) return EMPTY_TARGET_FRAME;
     const views = inspectWorldCameraViews(world, sourceWidth, sourceHeight);
     const viewByKey = new Map(views.map((v) => [v.entityKey, v] as const));
     const hasCompositeViews = views.length > 0;
@@ -1546,6 +1557,9 @@ export class KernelCompatTargetRegistry {
     allocateTicketId: () => number,
     frameId = 1,
   ): PreparedCompatTargetFrame {
+    if (this.entries.size === 0 && !this.armedReadbacks.length && !this.armedSnapshots.length) {
+      return EMPTY_TARGET_FRAME;
+    }
     const readbacks = this.armedReadbacks.splice(0, this.armedReadbacks.length);
     const snapshots = this.armedSnapshots.splice(0, this.armedSnapshots.length);
     const consumedReadbacks = new Set<ArmedReadbackEntry>();

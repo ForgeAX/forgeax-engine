@@ -32,5 +32,5 @@ fn waterRippleHeight(@builtin(position) position: vec4<f32>) -> @location(0) f32
     let micro1 = (periodic_fbm(p, vec2<i32>(8, 8), 3u, 193u) - 0.5) * 0.34;
     let micro2 = (periodic_fbm(uv, vec2<i32>(16, 16), 2u, 331u) - 0.5) * 0.14;
 
-    return clamp(0.5 + (w1 + w2 + w3 + w4 + w5) * 0.42 + micro1 + micro2, 0.0, 1.0);
+    return saturate(0.5 + (w1 + w2 + w3 + w4 + w5) * 0.42 + micro1 + micro2);
 }

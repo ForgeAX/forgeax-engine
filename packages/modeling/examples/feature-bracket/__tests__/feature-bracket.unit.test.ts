@@ -1,5 +1,7 @@
 import { fileURLToPath } from 'node:url';
-import { regen, Selector, sel } from '@forgeax/engine-modeling';
+import { regen } from '@forgeax/engine-modeling/recipes';
+import { customSelector } from '@forgeax/engine-modeling/recipes';
+import { sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
 import { buildFeatureBracket, FEATURE_BRACKET_SETS } from '../body';
@@ -28,7 +30,7 @@ describe('C-123 feature bracket', () => {
     const indexed = (p: (typeof FEATURE_BRACKET_SETS)[number]) => {
       const m = buildFeatureBracket(p);
       const top = 20;
-      const byIndex = new Selector('face', `faceId(${top})`, (mesh) =>
+      const byIndex = customSelector('face', `faceId(${top})`, (mesh) =>
         mesh.faces().filter((f) => f === top),
       );
       m.extrude(byIndex.one(), { distance: 0.001, region: 'merged', label: 'by-index' });
@@ -45,7 +47,7 @@ describe('C-123 feature bracket', () => {
     const results = [40, 41, 42, 43].map((id) => {
       const indexed = (p: (typeof FEATURE_BRACKET_SETS)[number]) => {
         const m = buildFeatureBracket(p);
-        const byIndex = new Selector('face', `faceId(${id})`, (mesh) =>
+        const byIndex = customSelector('face', `faceId(${id})`, (mesh) =>
           mesh.faces().filter((f) => f === id),
         );
         m.extrude(byIndex.one(), { distance: 0.001, region: 'merged', label: 'by-index' });
@@ -61,7 +63,7 @@ describe('C-123 feature bracket', () => {
     const swapped = (p: (typeof FEATURE_BRACKET_SETS)[number]) => {
       const m = buildFeatureBracket(p);
       const flip = p === FEATURE_BRACKET_SETS[1];
-      const pick = new Selector('face', 'pocket-wall', (mesh) =>
+      const pick = customSelector('face', 'pocket-wall', (mesh) =>
         sel
           .createdBy('pocket-cut', 'side')
           .and(sel.facing(flip ? '-x' : '+x'))

@@ -108,8 +108,15 @@ impl FrameUploadStaging {
         });
     }
 
-    /// Resets the per-batch fallback staging cursor after the batch submits or aborts.
+    /// Resets the per-batch fallback staging cursor after the batch submits.
     pub fn reset_batch(&mut self) {
+        self.batch_fallback_offset = 0;
+    }
+
+    /// Discards any un-encoded staged writes and resets the per-batch cursor on abnormal batch
+    /// abort without issuing GPU writes (authoritative scene caches are invalidated instead).
+    pub fn discard_batch(&mut self) {
+        self.reset_pending();
         self.batch_fallback_offset = 0;
     }
 

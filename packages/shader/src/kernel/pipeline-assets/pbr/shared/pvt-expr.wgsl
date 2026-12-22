@@ -25,8 +25,8 @@ fn __FX_TPL_2__(hdr_in: vec3<f32>, world_pos: vec3<f32>, is_additive: bool) -> v
   }
   let rd = to_surface / dist;
   let dist_km = dist * 0.001 * ap_scale;
-  let bottom_r = max(__FX_TPL_5__.atmo_aerial[2].x, 1.0);
-  let top_r = bottom_r + max(__FX_TPL_6__.atmo_aerial[2].y, 0.1);
+  let bottom_r = __FX_TPL_5__.atmo_aerial[2].x;
+  let top_r = bottom_r + __FX_TPL_6__.atmo_aerial[2].y;
   let pvt = __FX_TPL_7__;
   var origin = (cam - pvt) * 0.001 + vec3<f32>(0.0, bottom_r, 0.0);
   let orig_len = length(origin);
@@ -34,7 +34,7 @@ fn __FX_TPL_2__(hdr_in: vec3<f32>, world_pos: vec3<f32>, is_additive: bool) -> v
     origin = select(vec3<f32>(0.0, bottom_r + 0.001, 0.0), origin * ((bottom_r + 0.001) / orig_len), orig_len > 1e-4);
   }
   let sun_dir = normalize(__FX_TPL_8__.atmo_aerial[0].xyz);
-  let sun_int = max(__FX_TPL_9__.atmo_aerial[0].w, 0.0);
+  let sun_int = __FX_TPL_9__.atmo_aerial[0].w;
   let light_col = __FX_TPL_10__.atmo_aerial[1].rgb * sun_int;
   let sky_irradiance = select(
     vec3<f32>(dot(light_col, vec3<f32>(0.2126, 0.7152, 0.0722))),
@@ -43,23 +43,23 @@ fn __FX_TPL_2__(hdr_in: vec3<f32>, world_pos: vec3<f32>, is_additive: bool) -> v
   );
   let mu = dot(rd, sun_dir);
   let pr = 3.0 * (1.0 + mu * mu) / (16.0 * 3.141592654);
-  let g = clamp(__FX_TPL_11__.atmo_aerial[1].w, -0.95, 0.95);
+  let g = __FX_TPL_11__.atmo_aerial[1].w;
   let g2 = g * g;
   let denom = max(1.0 + g2 - 2.0 * g * mu, 1e-4);
   let pm = (1.0 - g2) / (4.0 * 3.141592654 * denom * sqrt(denom));
-  let ms = max(__FX_TPL_12__.atmo_aerial[2].w, 0.0);
+  let ms = __FX_TPL_12__.atmo_aerial[2].w;
   let ray_b = __FX_TPL_13__.atmo_aerial[3].xyz;
-  let hr = max(__FX_TPL_14__.atmo_aerial[3].w, 1e-3);
+  let hr = __FX_TPL_14__.atmo_aerial[3].w;
   let mie_s = __FX_TPL_15__.atmo_aerial[4].x;
   let mie_a = __FX_TPL_16__.atmo_aerial[4].y;
-  let hm = max(__FX_TPL_17__.atmo_aerial[4].z, 1e-3);
+  let hm = __FX_TPL_17__.atmo_aerial[4].z;
   let exp_s = __FX_TPL_18__.atmo_aerial[4].w;
   let oz_b = __FX_TPL_19__.atmo_aerial[5].xyz;
   let oz_h = __FX_TPL_20__.atmo_aerial[5].w;
-  let oz_w = max(__FX_TPL_21__.atmo_aerial[6].x, 1e-3);
+  let oz_w = __FX_TPL_21__.atmo_aerial[6].x;
 
-  let steps = select(4u, u32(__FX_TPL_22__.atmo_aerial[6].z), __FX_TPL_23__.atmo_aerial[6].z > 0.5);
-  let sun_steps = select(6u, u32(__FX_TPL_24__.atmo_aerial[6].w), __FX_TPL_25__.atmo_aerial[6].w > 0.5);
+  let steps = select(4u, u32(__FX_TPL_22__.atmo_aerial[6].z), __FX_TPL_23__.atmo_aerial[6].y < 0.0 && __FX_TPL_23__.atmo_aerial[6].z > 0.5);
+  let sun_steps = select(6u, u32(__FX_TPL_24__.atmo_aerial[6].w), __FX_TPL_25__.atmo_aerial[6].y < 0.0 && __FX_TPL_25__.atmo_aerial[6].w > 0.5);
   let ds = dist_km / f32(steps);
   var transmittance = vec3<f32>(1.0);
   var inscatter = vec3<f32>(0.0);

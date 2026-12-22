@@ -1,4 +1,5 @@
-import { type Drawing, type DrawingItem, type EditMesh, type Model, ORTHO_VIEWS, silhouetteIoU, toView } from '@forgeax/engine-modeling';
+import { type Drawing, type DrawingItem, type EditMesh, ORTHO_VIEWS, silhouetteIoU, toView } from '@forgeax/engine-modeling/recipes';
+import type { Model } from '@forgeax/engine-modeling';
 import PLAN from '../facet-plan.json' with { type: 'json' };
 import { PLAN_UNITS, type PlanUnit, planFaces } from '../plan-units.ts';
 import { BOARD, LANDMARK, outline, type PartExtent, REF, type SheetView, SHEET_VIEWS, silhouette, spans } from '../reference.ts';

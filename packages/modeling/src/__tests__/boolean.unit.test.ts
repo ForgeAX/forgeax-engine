@@ -15,6 +15,7 @@ import { decodeSnapshot } from '../fxem';
 import { meshVolume, type Tuple3 } from '../geom';
 import { EDGE_SHARP } from '../mesh';
 import { type Model, model, type OpReport } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 /** Volume of an n-sided prism inscribed in a circle of radius r. */
@@ -67,7 +68,7 @@ function expectContract(m: Model, report: OpReport, volume: number): void {
 describe('boolean operators: job contract on the TS baseline', () => {
   it('difference drills through holes with cutB roles and maximal n-gons', () => {
     const m = plate();
-    const r = m.difference(drills(3), { label: 'drill', tag: 'holes' });
+    const r = m.boolean('difference', drills(3), { label: 'drill', tag: 'holes' });
     expectContract(m, r, 0.4 * 0.02 * 0.25 - 3 * prism(16, 0.01, 0.02));
     expect(r.roles).toEqual({ cutB: 16 * 3 });
     expect(m.count(sel.createdBy('drill', 'cutB'))).toBe(48);
@@ -85,7 +86,7 @@ describe('boolean operators: job contract on the TS baseline', () => {
     const m = plate();
     const roles = () => m.inspect().labels.find((l) => l.label === 'plate')?.roles;
     const before = roles() as Record<string, number>;
-    m.difference(drills(3), { label: 'drill' });
+    m.boolean('difference', drills(3), { label: 'drill' });
     // Top and bottom are cut into two n-gons each; every piece keeps its (label, role).
     const after = roles() as Record<string, number>;
     expect(Object.keys(after).sort()).toEqual(Object.keys(before).sort());
@@ -96,7 +97,7 @@ describe('boolean operators: job contract on the TS baseline', () => {
     // A second labelled cut through the drill walls keeps theirs as well.
     const slot = model();
     slot.box({ size: [0.3, 0.05, 0.004], center: [0, 0, 0.06] });
-    m.difference(slot, { label: 'slot' });
+    m.boolean('difference', slot, { label: 'slot' });
     const all = sel.createdBy('plate').or(sel.createdBy('drill', 'cutB'));
     expect(m.count(sel.createdBy('slot', 'cutB'))).toBeGreaterThan(0);
     expect(m.count(sel.createdBy('drill', 'cutB'))).toBeGreaterThan(0);
@@ -105,8 +106,8 @@ describe('boolean operators: job contract on the TS baseline', () => {
 
   it('marks the cut curve sharp and keeps the target edge intent', () => {
     const m = plate();
-    m.markSharp(sel.edges.dihedral('>', 45));
-    m.difference(drills(1));
+    m.attributes(sel.edges.dihedral('>', 45), { sharp: true });
+    m.boolean('difference', drills(1));
     const mesh = m.editMesh;
     const sharp = mesh.edges().filter((e) => ((mesh.eFlags[e] as number) & EDGE_SHARP) !== 0);
     // 12 box edges (four of them split where the cut lines through the hole on the top and
@@ -122,11 +123,15 @@ describe('boolean operators: job contract on the TS baseline', () => {
     };
     const overlap = 0.05 * 0.02 * 0.05;
     const union = plate();
-    expectContract(union, union.union(block(), { label: 'add' }), 0.002 + 0.001 - overlap);
+    expectContract(
+      union,
+      union.boolean('union', block(), { label: 'add' }),
+      0.002 + 0.001 - overlap,
+    );
     const both = plate();
-    expectContract(both, both.intersection(block(), { label: 'keep' }), overlap);
+    expectContract(both, both.boolean('intersection', block(), { label: 'keep' }), overlap);
     const split = plate();
-    const r = split.splitBy(block(), { label: 'cut' });
+    const r = split.boolean('split', block(), { label: 'cut' });
     expectContract(split, r, 0.002);
     expect(split.count(sel.createdBy('cut', 'piece'))).toBe(6);
     expect(split.validate().closed).toBe(true);
@@ -141,7 +146,7 @@ describe('boolean operators: job contract on the TS baseline', () => {
       radialSegments: 12,
       label: 'tool',
     });
-    const r = m.difference(sel.createdBy('tool'), { label: 'bore' });
+    const r = m.boolean('difference', sel.createdBy('tool'), { label: 'bore' });
     expectContract(m, r, 0.002 - prism(12, 0.02, 0.02));
     expect(m.count(sel.createdBy('tool'))).toBe(0);
   });
@@ -168,12 +173,12 @@ describe('boolean operators: job contract on the TS baseline', () => {
         radialSegments: 16,
         label: `spoke-${i}`,
       });
-      cutters.rotate(sel.createdBy(`spoke-${i}`), 'z', 90);
-      cutters.translate(sel.createdBy(`spoke-${i}`), [0.23, 0, 0]);
-      cutters.rotate(sel.createdBy(`spoke-${i}`), 'y', i * 60 + 3);
+      cutters.transform(sel.createdBy(`spoke-${i}`), rotateMatrix('z', 90));
+      cutters.transform(sel.createdBy(`spoke-${i}`), [1, 0, 0, 0.23, 0, 1, 0, 0, 0, 0, 1, 0]);
+      cutters.transform(sel.createdBy(`spoke-${i}`), rotateMatrix('y', i * 60 + 3));
     }
     const before = rim.validate().volume;
-    const r = rim.difference(cutters, { label: 'vent' });
+    const r = rim.boolean('difference', cutters, { label: 'vent' });
     expect(r.status, r.error?.message).toBe('ok');
     const v = rim.validate();
     expect(v.closed).toBe(true);
@@ -185,7 +190,7 @@ describe('boolean operators: job contract on the TS baseline', () => {
   it('maps target corner values by barycentric position and reports operand faces without them', () => {
     const m = plate();
     m.uv.project({ mode: 'box', scale: 0.1 });
-    const r = m.difference(drills(1));
+    const r = m.boolean('difference', drills(1));
     expect(r.status).toBe('ok');
     expect(r.diagnostics?.some((d) => d.severity === 'warn' && /uv0/.test(d.message))).toBe(true);
     const mesh = m.editMesh;
@@ -209,7 +214,7 @@ describe('boolean operators: job contract on the TS baseline', () => {
 
   it('applies material to operand faces and leaves origins alone without a label', () => {
     const m = plate();
-    m.difference(drills(1), { material: 'bore' });
+    m.boolean('difference', drills(1), { material: 'bore' });
     expect(m.count(sel.material('bore'))).toBe(16);
     expect(m.count(sel.createdBy('plate'))).toBe(m.inspect().faces - 16);
   });
@@ -220,7 +225,7 @@ describe('boolean operators: coplanar and touching inputs', () => {
     const m = plate();
     const pocket = model();
     pocket.box({ size: [0.1, 0.012, 0.08], center: [0, 0.004, 0] });
-    expectContract(m, m.difference(pocket), 0.002 - 0.1 * 0.012 * 0.08);
+    expectContract(m, m.boolean('difference', pocket), 0.002 - 0.1 * 0.012 * 0.08);
     const exact = model();
     exact.cylinder({
       radiusTop: 0.01,
@@ -229,7 +234,11 @@ describe('boolean operators: coplanar and touching inputs', () => {
       radialSegments: 8,
       center: [0.15, 0, 0.08],
     });
-    expectContract(m, m.difference(exact), 0.002 - 0.1 * 0.012 * 0.08 - prism(8, 0.01, 0.02));
+    expectContract(
+      m,
+      m.boolean('difference', exact),
+      0.002 - 0.1 * 0.012 * 0.08 - prism(8, 0.01, 0.02),
+    );
   });
 
   it('boxes sharing a face union into one closed solid; cleanup.planar merges the seams', () => {
@@ -237,7 +246,7 @@ describe('boolean operators: coplanar and touching inputs', () => {
     m.box({ size: [1, 1, 1], center: [0, 0, 0] });
     const other = model();
     other.box({ size: [1, 1, 1], center: [1, 0, 0] });
-    const r = m.union(other);
+    const r = m.boolean('union', other);
     expectContract(m, r, 2);
     expect(m.inspect().faces).toBe(10);
     expect(m.cleanup.planar().status).toBe('ok');
@@ -249,12 +258,12 @@ describe('boolean operators: coplanar and touching inputs', () => {
     a.box({ size: [1, 1, 1] });
     const b = model();
     b.box({ size: [1, 1, 1] });
-    expectContract(a, a.union(b), 1);
+    expectContract(a, a.boolean('union', b), 1);
     const c = model();
     c.box({ size: [1, 1, 1] });
     const d = model();
     d.box({ size: [1, 1, 1] });
-    const r = c.intersection(d);
+    const r = c.boolean('intersection', d);
     expectContract(c, r, 1);
   });
 
@@ -264,10 +273,10 @@ describe('boolean operators: coplanar and touching inputs', () => {
       m.box({ size: [1, 1, 1] });
       const tool = model();
       tool.box({ size: [size, size, size] });
-      expect(m.difference(tool).error?.code).toBe('model-degenerate');
+      expect(m.boolean('difference', tool).error?.code).toBe('model-degenerate');
       const s = model();
       s.box({ size: [1, 1, 1] });
-      expect(s.splitBy(tool).error?.code).toBe('model-degenerate');
+      expect(s.boolean('split', tool).error?.code).toBe('model-degenerate');
     }
   });
 
@@ -275,14 +284,14 @@ describe('boolean operators: coplanar and touching inputs', () => {
     const m = plate();
     const lid = model();
     lid.box({ size: [0.1, 0.01, 0.1], center: [0, 0.015, 0] });
-    const r = m.difference(lid);
+    const r = m.boolean('difference', lid);
     expect(r.error?.code).toBe('model-op-no-effect');
     const apart = plate();
     const far = model();
     far.box({ size: [0.1, 0.1, 0.1], center: [5, 0, 0] });
-    expect(apart.intersection(far).error?.code).toBe('model-op-no-effect');
+    expect(apart.boolean('intersection', far).error?.code).toBe('model-op-no-effect');
     const split = plate();
-    expect(split.splitBy(far).error?.code).toBe('model-op-no-effect');
+    expect(split.boolean('split', far).error?.code).toBe('model-op-no-effect');
   });
 
   it('boxes touching along one edge are partial (non-manifold), with a location', () => {
@@ -290,7 +299,7 @@ describe('boolean operators: coplanar and touching inputs', () => {
     a.box({ size: [1, 1, 1] });
     const b = model();
     b.box({ size: [1, 1, 1], center: [1, 1, 0] });
-    const r = a.union(b);
+    const r = a.boolean('union', b);
     expect(r.error?.code).toBe('model-partial');
     const locations = r.error?.detail?.locations as { reason: string; position: Tuple3 }[];
     expect(locations.length).toBeGreaterThan(0);
@@ -301,7 +310,7 @@ describe('boolean operators: coplanar and touching inputs', () => {
     // 'accept' never commits an open result as ok (review B-5): the target stays as it was.
     const c = model();
     c.box({ size: [1, 1, 1] });
-    const accepted = c.union(b, { onPartial: 'accept' });
+    const accepted = c.boolean('union', b, { onPartial: 'accept' });
     expect(accepted.status).toBe('failed');
     expect(accepted.error?.code).toBe('model-partial');
     expect(accepted.error?.expected).toMatch(/closed/);
@@ -311,7 +320,7 @@ describe('boolean operators: coplanar and touching inputs', () => {
     const d = model();
     d.box({ size: [1, 1, 1] });
     const faces = d.editMesh.faceCount;
-    d.union(b, { onPartial: 'accept' });
+    d.boolean('union', b, { onPartial: 'accept' });
     expect(d.editMesh.faceCount).toBe(faces);
   });
 
@@ -330,7 +339,7 @@ describe('boolean operators: coplanar and touching inputs', () => {
       center: [0.3, 0.1, 0],
     });
     const before = meshVolume(m.editMesh);
-    const r = m.difference(tool, { label: 'cut' });
+    const r = m.boolean('difference', tool, { label: 'cut' });
     expect(r.status).toBe('ok');
     const mesh = m.editMesh;
     const top: number[] = [];
@@ -351,7 +360,7 @@ describe('boolean operators: preconditions, policy, budget', () => {
     const sheet = model();
     sheet.plane({ width: 1, height: 1 });
     const before = m.snapshot();
-    const r = m.difference(sheet);
+    const r = m.boolean('difference', sheet);
     expect(r.error?.code).toBe('model-precondition');
     expect(r.error?.hint).toMatch(/fillHoles/);
     expect(m.editMesh.faceCount).toBe(6);
@@ -361,23 +370,23 @@ describe('boolean operators: preconditions, policy, budget', () => {
     open.box({ size: [1, 1, 1] });
     open.delete(sel.facing('+y'));
     const target = plate();
-    expect(target.union(open).error?.code).toBe('model-precondition');
+    expect(target.boolean('union', open).error?.code).toBe('model-precondition');
     const inverted = model();
     inverted.box({ size: [1, 1, 1] });
     inverted.flip(sel.all());
-    expect(plate().union(inverted).error?.code).toBe('model-precondition');
+    expect(plate().boolean('union', inverted).error?.code).toBe('model-precondition');
   });
 
   it("compute: 'native' without a native backend is model-capability-unavailable", () => {
     const m = plate();
-    const r = m.difference(drills(1), { compute: 'native' });
+    const r = m.boolean('difference', drills(1), { compute: 'native' });
     expect(r.error?.code).toBe('model-capability-unavailable');
     expect(r.error?.hint).toMatch(/toolchain install modeling/);
     const session = model({ compute: 'native' });
     plate(session);
-    expect(session.union(drills(1)).error?.code).toBe('model-capability-unavailable');
+    expect(session.boolean('union', drills(1)).error?.code).toBe('model-capability-unavailable');
     const auto = plate(model({ compute: 'auto' }));
-    expect(job(auto.difference(drills(1))).backend).toBe('ts');
+    expect(job(auto.boolean('difference', drills(1))).backend).toBe('ts');
   });
 
   it('an injected native backend is chosen by auto, and its broken output is caught as partial', () => {
@@ -398,7 +407,7 @@ describe('boolean operators: preconditions, policy, budget', () => {
       },
     };
     const m = plate(model({ native: broken }));
-    const r = m.difference(drills(1));
+    const r = m.boolean('difference', drills(1));
     expect(r.error?.code).toBe('model-partial');
     const locations = r.error?.detail?.locations as { reason: string }[];
     expect(locations.some((l) => l.reason === 'unmapped-face')).toBe(true);
@@ -408,11 +417,12 @@ describe('boolean operators: preconditions, policy, budget', () => {
       run: () => err(modelingError('model-degenerate', 'the native tool accepts the input', {})),
     };
     const f = plate(model({ native: failing }));
-    const failed = f.difference(drills(1), { compute: 'native' });
+    const failed = f.boolean('difference', drills(1), { compute: 'native' });
     expect(failed.error?.code).toBe('model-degenerate');
     expect(failed.error?.detail?.backendIdentity).toBe('fake-native@0');
     expect(
-      job(plate(model({ native: failing })).difference(drills(1), { compute: 'ts' })).backend,
+      job(plate(model({ native: failing })).boolean('difference', drills(1), { compute: 'ts' }))
+        .backend,
     ).toBe('ts');
   });
 
@@ -430,7 +440,7 @@ describe('boolean operators: preconditions, policy, budget', () => {
     const m = plate(model({ native: growing }));
     const big = model();
     big.box({ size: [0.2, 0.2, 0.2] });
-    const r = m.difference(big);
+    const r = m.boolean('difference', big);
     expect(r.error?.code).toBe('model-partial');
     expect((r.error?.detail?.locations as { reason: string }[]).map((l) => l.reason)).toContain(
       'volume',
@@ -439,7 +449,7 @@ describe('boolean operators: preconditions, policy, budget', () => {
 
   it('work budget and cancellation end the job', () => {
     const m = plate(model({ budget: { work: 50 } }));
-    const r = m.difference(drills(2));
+    const r = m.boolean('difference', drills(2));
     expect(r.error?.code).toBe('model-work-budget');
     expect(r.error?.hint).toMatch(/native/);
     let reads = 0;
@@ -451,7 +461,7 @@ describe('boolean operators: preconditions, policy, budget', () => {
     };
     const c = plate(model({ signal }));
     reads = 0;
-    expect(c.difference(drills(4)).error?.code).toBe('model-cancelled');
+    expect(c.boolean('difference', drills(4)).error?.code).toBe('model-cancelled');
   });
 });
 
@@ -460,7 +470,7 @@ describe('compute jobs: determinism and cache identity', () => {
     const build = () => {
       const m = plate();
       m.uv.project({ mode: 'box', scale: 0.1 });
-      m.difference(drills(3, 12), { label: 'drill' });
+      m.boolean('difference', drills(3, 12), { label: 'drill' });
       const boss = model();
       boss.cylinder({
         radiusTop: 0.03,
@@ -469,7 +479,7 @@ describe('compute jobs: determinism and cache identity', () => {
         radialSegments: 20,
         center: [0, 0.02, -0.05],
       });
-      m.union(boss, { label: 'boss' });
+      m.boolean('union', boss, { label: 'boss' });
       return m;
     };
     const a = build();

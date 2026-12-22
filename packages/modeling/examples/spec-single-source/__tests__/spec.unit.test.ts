@@ -1,4 +1,5 @@
 import { model, sel } from '@forgeax/engine-modeling';
+import { attachDrawing } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { buildLeg, legDrawing, shin, thigh } from '../body.ts';
 import { LEG, legSpec } from '../spec.ts';
@@ -12,7 +13,7 @@ function span(m: ReturnType<typeof buildLeg>, tag: string): [number, number] {
 
 /** Drawing findings only: the thigh and shin touch at the knee, which validate reports as info. */
 const drawingIssues = (m: ReturnType<typeof buildLeg>) =>
-  m.validate({ drawing: true }).issues.filter((i) => i.code === 'drawing');
+  m.validate({ drawing: { minIoU: 0.93 } }).issues.filter((i) => i.code === 'drawing');
 
 describe('spec as the single source', () => {
   it('builds both parts from the spec and the drawing check passes', () => {
@@ -43,7 +44,7 @@ describe('spec as the single source', () => {
 
   it('flags parts that were not built from the spec the drawing reads', () => {
     const m = model();
-    m.drawing(legDrawing(legSpec({ ...LEG, length: 1.2 })));
+    attachDrawing(m, legDrawing(legSpec({ ...LEG, length: 1.2 })));
     thigh(m, legSpec(LEG));
     shin(m, legSpec(LEG));
     const found = drawingIssues(m);

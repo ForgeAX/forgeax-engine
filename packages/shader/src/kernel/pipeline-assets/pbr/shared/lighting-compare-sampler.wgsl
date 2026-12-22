@@ -9,7 +9,7 @@
     let off = vec2<f32>(pt.x * rot.x - pt.y * rot.y, pt.x * rot.y + pt.y * rot.x) * texel;
     let tap_uv = clamp(atlas_uv + off, tile_min_uv, tile_max_uv);
     let plane_dz = dot(grad, (tap_uv - atlas_uv) * inv_rect);
-    let tap_d = clamp(base_depth + max(0.0, plane_dz), 0.0, 1.0);
+    let tap_d = saturate(base_depth + max(0.0, plane_dz));
     sum_v = sum_v + __FX_TPL_1__(t_shadow, s_shadow, tap_uv, tap_d);
   }
   return vec2<f32>(sum_v * 0.2, select(0.0, 1.0, in_bounds));

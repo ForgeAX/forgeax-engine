@@ -4,9 +4,13 @@ import type { InstancesData } from '@forgeax/engine-render';
 import { describe, expectTypeOf, it } from 'vitest';
 
 describe('InstancesData shape (AC-06 ECS-managed array<f32> form)', () => {
-  it('InstancesData carries a readonly transforms: Float32Array field', () => {
+  it('InstancesData carries a readonly transforms: Float32Array field and optional UE 5.9 per-instance fields', () => {
     expectTypeOf<InstancesData>().toEqualTypeOf<{
       readonly transforms: Float32Array;
+      readonly colors?: Float32Array;
+      readonly numCustomDataFloats?: number;
+      readonly customData?: Float32Array;
+      readonly randomSeed?: number;
     }>();
   });
 

@@ -100,6 +100,8 @@ export const DRAW_FLAG_OCCLUSION_INDIRECT = 1 << 7;
  * and promotes EZPMM (`RENDER_STATE_SEEDED_EQUAL`) materials to `RENDER_STATE_DEPTH_EQUAL`.
  */
 export const DRAW_FLAG_SEEDED_DEPTH = 1 << 8;
+/** Bits 9..15 supply the opted-in opaque fragment pipeline constant. Zero uses the module default. */
+export const DRAW_PASS_VARIANT_SHIFT = 9;
 
 export const BINDING_KIND_TEXTURE = 0;
 export const BINDING_KIND_DYNAMIC_TEXTURE = 1;
@@ -141,6 +143,10 @@ export const BINDING_KIND_MESH_VB = 36;
 export const BINDING_KIND_MESH_IB = 37;
 export const BINDING_KIND_MATERIAL_SLOT = 38;
 export const BINDING_KIND_SCENE_OBJECTS = 39;
+export const BINDING_KIND_SCENE_SC_FEEDBACK_RAW = 40;
+export const BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED = 41;
+export const BINDING_KIND_SCENE_FAR_FIELD_TLAS = 42;
+export const BINDING_KIND_SCENE_FAR_FIELD_RT_INSTANCES = 43;
 
 export const BINDING_TEX_ASPECT_ALL = 0;
 export const BINDING_TEX_ASPECT_DEPTH_ONLY = 1;
@@ -452,6 +458,26 @@ export class BindingSetBuilder {
   /** Binds the engine-owned per-8x8-tile 64-light shadow downsample bitmask (`array<vec2<u32>>`, rw). */
   bindSceneScTileShadowDs(slot: number): this {
     return this.push(slot, BINDING_KIND_SCENE_SC_TILE_SHADOW_DS, 0, 0);
+  }
+
+  /** Binds the engine-owned UE 5.9 Surface Cache raw GPU feedback ring (`array<atomic<u32>>`, rw). */
+  bindSceneScFeedbackRaw(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_SC_FEEDBACK_RAW, 0, 0);
+  }
+
+  /** Binds the engine-owned UE 5.9 Surface Cache compacted GPU feedback buffer (`array<atomic<u32>>`, rw). */
+  bindSceneScFeedbackCompacted(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED, 0, 0);
+  }
+
+  /** Binds the engine-owned UE 5.9 `ERayTracingSceneLayer::FarField` dedicated TLAS. */
+  bindSceneFarFieldTlas(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_FAR_FIELD_TLAS, 0, 0);
+  }
+
+  /** Binds the engine-owned UE 5.9 `ERayTracingSceneLayer::FarField` `SceneRtInstance` buffer. */
+  bindSceneFarFieldRtInstances(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_FAR_FIELD_RT_INSTANCES, 0, 0);
   }
 
   /** Binds the engine-owned `SceneLightGpu` storage buffer (`array<SceneLightGpu>`). */

@@ -156,6 +156,7 @@ export type KernelAssetBridgeTarget = Pick<
     Pick<
       KernelSceneSource,
       | 'assetApi'
+      | 'removeCustomShader'
       | 'supportsScene4Bgl'
       | 'supportsSplitVertexStreams'
       | 'updateMeshVertices'
@@ -1805,7 +1806,7 @@ export class KernelRetainedAssetBridge<
         else this.sharedTriMeshes.set(posKey, [committed]);
       }
     }
-    return committed;
+    return committed ?? existing;
   }
 
   private commitGeometryVariant(
@@ -1817,7 +1818,6 @@ export class KernelRetainedAssetBridge<
     options: PackGeometryStreamsOptions,
     versionSig: string,
   ): RetainedRuntimeGeometryEntry | undefined {
-    if (existing) this.releaseMeshEntry(existing);
     const key = `three-geo-${this.nextId++}`;
     const indexLen = packed.indices?.length ?? 0;
     const entry = this.registerMeshEntry(
@@ -1842,10 +1842,12 @@ export class KernelRetainedAssetBridge<
       Boolean(packed.splitVertexData),
       versionSig,
     );
-    if (!entry) return existing;
+    // Keep the bound revision live if the backend rejects its replacement.
+    if (!entry) return undefined;
     entry.refCount = 1;
-    this.fireGeometryUploadCallbacks(geom);
     this.bindGeometryVariantEntry(geom, variantKey, byVariant, entry);
+    if (existing) this.releaseMeshEntry(existing);
+    this.fireGeometryUploadCallbacks(geom);
     return entry;
   }
 
@@ -3916,6 +3918,13 @@ export class KernelRetainedAssetBridge<
     Boolean(tex && (this.rTex.has(tex) || this.extTex.has(tex) || this.envMap.has(tex)));
 
   hasUploadedGeometry = (geom?: TGeom | null): boolean => Boolean(geom && this.rGeo.has(geom));
+
+  trimUnusedShaderPrograms(): void {
+    if (this.rMat.size !== 0 || !this.kt?.removeCustomShader) return;
+    for (const key of this.shds) this.kt.removeCustomShader(key);
+    this.shds.clear();
+    this.prewarmedTemplates.clear();
+  }
 
   dispose(): void {
     this.revalOpts.geometry = undefined;

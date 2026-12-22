@@ -75,6 +75,38 @@ const SKIP_RHI = process.argv.includes('--skip-rhi');
 
 mkdirSync(OUT_DIR, { recursive: true });
 
+if (SCENE === 'alpine') {
+  const { runAlpineS01Benchmark } = await import('./lib/alpine-s01-harness.mjs');
+  const alpineMode = MODE === 'verify' || MODE === 'correctness' ? 'correctness' : 'performance';
+  const protocol =
+    MODE === 'ab' || MODE === 'abba' ? 'abba' : (parseFlag('--protocol=', 'aa') ?? 'aa');
+  const out = await runAlpineS01Benchmark({
+    siteDir: parseFlag('--alpine-site-dir=', 'dist'),
+    outDir: OUT_DIR,
+    mode: alpineMode,
+    executionThread: parseFlag('--thread=', 'main'),
+    streamingMode: parseFlag('--streaming=', 'live-streaming'),
+    ...(parseFlag('--route=', 'still') === 'tour' ? { trajectory: { startT: 0, endT: 40 } } : {}),
+    protocol,
+    t: Number(parseFlag('--t=', '8')),
+    warmup: WARMUP,
+    frames: FRAMES,
+    width: Number(parseFlag('--width=', '1600')),
+    height: Number(parseFlag('--height=', '900')),
+  });
+  console.log(
+    JSON.stringify({
+      ok: out.valid,
+      mode: out.mode,
+      protocol: out.protocol,
+      outPath: out.outPath,
+      summary: out.result?.calibrationSummary,
+    }),
+  );
+  if (!out.valid) process.exitCode = 1;
+  process.exit(0);
+}
+
 function readGitBuildId() {
   let base = 'unknown-build';
   let isDirty = false;

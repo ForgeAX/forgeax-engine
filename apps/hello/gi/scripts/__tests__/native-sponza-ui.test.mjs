@@ -11,7 +11,7 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
   const preview = await createNativeSponzaUi({ width: 1600, height: 900, scaleFactor: 2 },
     (command, source) => commands.push({ command, source }), error => errors.push(error));
   try {
-    const update = { mode: 'irradiance-field', automatic: true, ev: 0, giState: 'ready', exposureState: 'gpu-resident', hardwareRayTracing: true, traversal: 'ray-query' };
+    const update = { mode: 'irradiance-field', automatic: true, ev: 0, giState: 'ready', exposureState: 'gpu-resident', traversal: 'ray-query' };
     preview.update(update);
     const first = preview.rendererUi.paint(0);
     assert.ok(first, 'actual WASM must prepare visible GPU UI');
@@ -22,7 +22,6 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
     assert.equal(snapshot['irradiance-field'].selected, 'true');
     assert.equal(snapshot.off.selected, 'false');
     assert.equal(snapshot['toggle-exposure'].selected, 'true');
-    assert.equal(snapshot['toggle-hardware'].selected, 'true');
     assert.match(preview.ui.document.getElementById('traversal').textContent, /Hardware Ray Query/);
     for (const [id, { rect }] of Object.entries(snapshot)) {
       assert.ok(rect.width > 0 && rect.height > 0, `${id} must have a real hit rectangle`);
@@ -35,7 +34,7 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
         { kind: 'pointer-up', button: 'left', x, y }], preview.ui.input, 2);
       assert.deepEqual(commands.at(-1), { command: id, source: 'button' });
     }
-    assert.equal(commands.length, 8);
+    assert.equal(commands.length, 7);
     const off = snapshot.off.rect;
     const x = (off.x + off.width / 2) * 2;
     const y = (off.y + off.height / 2) * 2;
@@ -43,7 +42,7 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
       { kind: 'pointer-down', button: 'right', x, y }]) {
       consumeNativePointerEvents({}, [{ kind: 'pointer-down', button: 'left', x, y }, cancellation,
         { kind: 'pointer-up', button: 'left', x, y }], preview.ui.input, 2);
-      assert.equal(commands.length, 8, `${cancellation.kind} must revoke a partially pressed UI button`);
+      assert.equal(commands.length, 7, `${cancellation.kind} must revoke a partially pressed UI button`);
     }
     preview.update({ ...update, mode: 'off', automatic: false, ev: 0.5, exposureState: 'manual' });
     assert.equal(preview.snapshot().off.selected, 'true');
@@ -56,9 +55,6 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
     preview.ui.resize(1920, 1080, 1.5);
     assert.ok(preview.rendererUi.paint(2000));
     assert.deepEqual(errors, []);
-    preview.update({ ...update, hardwareRayTracing: false, traversal: 'global-sdf', traversalFallback: 'hardware-ray-query-disabled' });
-    assert.equal(preview.snapshot()['toggle-hardware'].selected, 'false');
-    assert.match(preview.ui.document.getElementById('traversal').textContent, /Software Global SDF/);
     const fallbackGi = inspectNativeSponzaGi({
       requestedMode: 'lumen-hwrt',
       effectiveMode: 'off',
@@ -71,7 +67,6 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
       ...update,
       mode: 'screen-probe',
       giState: fallbackGi.state,
-      hardwareRayTracing: false,
       traversal: fallbackGi.traversal,
       traversalFallback: fallbackGi.traversalFallback,
     });
@@ -89,7 +84,6 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
       ...update,
       mode: 'screen-probe',
       giState: activeGi.state,
-      hardwareRayTracing: true,
       traversal: activeGi.traversal,
       traversalFallback: activeGi.traversalFallback,
     });

@@ -1,5 +1,6 @@
-import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
+import { bounds } from './bounds';
 import parts from '../parts.json' with { type: 'json' };
 import { carTable, TRANSFORM } from '../pose';
 import { MECH } from '../proportions';
@@ -8,16 +9,6 @@ import { buildS5Chassis, COMPARTMENTS, CORNERS, INTERNAL } from '../s5-chassis';
 import { buildS5Joints } from '../s5-joints';
 
 /** C-100 stage S5: the internal mechanics inside the S3 panels, and recipe mechanisms on every joint. */
-function points(m: Model, faces: FaceSelector): number[][] {
-  return faces.toVerts('touching').evaluate(m.editMesh).map((v) => m.editMesh.position(v as number));
-}
-
-function center(m: Model, faces: FaceSelector): number[] {
-  const p = points(m, faces);
-  expect(p.length).toBeGreaterThan(0);
-  return [0, 1, 2].map((k) => (Math.min(...p.map((q) => q[k] as number)) + Math.max(...p.map((q) => q[k] as number))) / 2);
-}
-
 /** Faces S5 adds to a wheel part: brake discs and hubs. */
 const INTERNAL_FACES = sel.material('disc').or(sel.material('hub'));
 
@@ -42,10 +33,12 @@ describe('C-100 S5 car form: mechanics inside the S3 panels', () => {
     const inBox = (p: number[]) => boxes.some(([lo, hi]) => [0, 1, 2].every((k) => (p[k] as number) >= (lo[k] as number) - 1e-6 && (p[k] as number) <= (hi[k] as number) + 1e-6));
     const inWell = (p: number[]) =>
       CORNERS.some((c) => Math.sign(p[0] as number) === Math.sign(c.x) && Math.hypot((p[1] as number) - c.r, (p[2] as number) - c.z) <= c.r + 0.035 + 1e-6 && Math.abs(p[0] as number) >= Math.abs(c.x) - c.w / 2 - 0.035 - 1e-6);
+    const mesh = m.readSnapshot();
     for (const tag of INTERNAL) {
       expect([tag, ids.has(tag)]).toEqual([tag, true]);
       const internal = sel.tag(tag).minus(sel.material('paint').or(sel.material('glass')).or(sel.material('trim')).or(sel.material('intake')).or(sel.material('cavity')));
-      const outside = points(m, internal).filter((p) => !inBox(p) && !inWell(p));
+      const vertices = internal.toVerts('touching').evaluate(mesh);
+      const outside = vertices.map((v) => mesh.position(v)).filter((p) => !inBox(p) && !inWell(p));
       expect([tag, outside.length]).toEqual([tag, 0]);
     }
   });
@@ -56,8 +49,8 @@ describe('C-100 S5 car form: mechanics inside the S3 panels', () => {
     expect(labels.filter((l) => /-damper-barrel$/.test(l))).toHaveLength(4);
     expect(m.inspect().tags.filter((t) => /-spring$/.test(t))).toHaveLength(4);
     for (const gear of ['gear-drive', 'gear-driven']) expect(m.count(sel.tag(gear))).toBeGreaterThan(0);
-    const a = center(m, sel.tag('gear-drive'));
-    const b = center(m, sel.tag('gear-driven'));
+    const a = bounds(m, sel.tag('gear-drive')).center;
+    const b = bounds(m, sel.tag('gear-driven')).center;
     expect(Math.abs((a[2] as number) - (b[2] as number))).toBeCloseTo(0.0015 + 0.06 + 0.04, 3);
   });
 });
@@ -81,7 +74,7 @@ describe('C-100 S5 mech form: a recipe mechanism on every movable joint', () => 
         continue;
       }
       expect(m.count(sel.tag(`${j.name}-mechanism`))).toBeGreaterThan(0);
-      const c = h?.kind === 'revolute' ? center(m, sel.createdBy(`${j.name}-clevis`).or(sel.createdBy(`${j.name}-fork`))) : center(m, sel.tag(`${j.name}-mechanism`));
+      const c = h?.kind === 'revolute' ? bounds(m, sel.createdBy(`${j.name}-clevis`).or(sel.createdBy(`${j.name}-fork`))).center : bounds(m, sel.tag(`${j.name}-mechanism`)).center;
       for (const k of [0, 1, 2]) expect([j.name, Math.abs((c[k] as number) - (j.position[k] as number)) < 0.02]).toEqual([j.name, true]);
       if (h?.kind === 'spherical') expect(m.count(sel.tag(`${j.name}-bearing`))).toBeGreaterThan(0);
       if (h?.kind === 'universal') expect(m.count(sel.createdBy(`${j.name}-cross`, 'cutB'))).toBeGreaterThan(0);
@@ -104,7 +97,7 @@ describe('C-100 S5 mech form: a recipe mechanism on every movable joint', () => 
       actuators++;
       expect(count).toBeGreaterThan(0);
       // Over the car-form (telescoped shut) length of the bone, from the parent.
-      const c = center(m, sel.tag(`${j.name}-actuator`));
+      const c = bounds(m, sel.tag(`${j.name}-actuator`)).center;
       const end = [0, 1, 2].map((k) => (from[k] as number) + ((shut.get(j.name) as readonly number[])[k] as number) - ((shut.get(j.parent as string) as readonly number[])[k] as number));
       const mid = [0, 1, 2].map((k) => ((from[k] as number) + (end[k] as number)) / 2);
       expect(Math.hypot(...[0, 1, 2].map((k) => (c[k] as number) - (mid[k] as number)))).toBeLessThan(0.16);

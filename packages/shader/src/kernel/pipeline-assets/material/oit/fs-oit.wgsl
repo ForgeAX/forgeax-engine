@@ -27,7 +27,7 @@ fn vs_main(
   o.world_pos = wp.xyz;
   o.uv = uv;
   let has_vcolor = tangent.w > 1.5;
-  let v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
+  let v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
   o.v_color = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), vec4<f32>(tangent.xyz, v_alpha), has_vcolor);
   return o;
 }
@@ -46,10 +46,10 @@ fn shade_uniform_unlit_oit(in: VsOut) -> vec4<f32> {
     discard;
   }
   let mat_uv = fb_transform_uv(in.uv);
-  let mat_flags = u32(max(u_draw.pbr_params.w, 0.0) + 0.5);
+  let mat_flags = u32(u_draw.pbr_params.w + 0.5);
   let flip_y = (mat_flags & 16u) != 0u;
   let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), flip_y);
-  let mip_bias = clamp(u_scene.shadow_pcss_params.w, -16.0, 15.99);
+  let mip_bias = u_scene.shadow_pcss_params.w;
   let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, mip_bias);
   let occ_tex_raw = sample_material_tex_biased(t_occlusion, s_albedo, sample_uv, mip_bias);
   let alpha_ch = (mat_flags >> 16u) & 3u;
@@ -61,7 +61,7 @@ fn shade_uniform_unlit_oit(in: VsOut) -> vec4<f32> {
   let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_col = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let base = tex.rgb * u_draw.albedo.rgb * v_col.rgb;
-  let alpha = clamp(eff_tex_a * u_draw.albedo.a * v_col.a, 0.0, 1.0);
+  let alpha = saturate(eff_tex_a * u_draw.albedo.a * v_col.a);
   if ((mat_flags & 2u) != 0u && alpha <= u_draw.pbr_params.z) {
     discard;
   }

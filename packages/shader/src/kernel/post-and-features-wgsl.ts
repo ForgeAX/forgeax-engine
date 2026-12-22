@@ -16,6 +16,7 @@ import {
   HZB_OCCLUSION_DOWNSAMPLE_WGSL,
   HZB_OCCLUSION_MIP0_WGSL,
   PIPELINE_WGSL_ASSETS,
+  preprocessWgslDefines,
   SCENE_TEMPORAL_WGSL,
   STANDARD_GBUFFER_WGSL,
   STANDARD_OUTPUT_V2_ENTRY_POINTS,
@@ -38,16 +39,30 @@ import {
 // --- Analytic Fog ---
 export const ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL =
   PIPELINE_WGSL_ASSETS['atmosphere/analytic-fog/reverse-z-linear-depth'];
-const ANALYTIC_FOG_VIEW_AND_MATH_WGSL = PIPELINE_WGSL_ASSETS[
+const ANALYTIC_FOG_VIEW_AND_MATH_TEMPLATE = PIPELINE_WGSL_ASSETS[
   'atmosphere/analytic-fog/view-and-math'
 ].replaceAll('__FX_TPL_0__', String(ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL));
+const ANALYTIC_FOG_VIEW_AND_MATH_WGSL = preprocessWgslDefines(
+  ANALYTIC_FOG_VIEW_AND_MATH_TEMPLATE,
+  new Set(),
+);
+const ANALYTIC_FOG_VIEW_AND_MATH_OCCLUSION_WGSL = preprocessWgslDefines(
+  ANALYTIC_FOG_VIEW_AND_MATH_TEMPLATE,
+  new Set(['LIGHT_SHAFT_OCCLUSION']),
+);
 export const ANALYTIC_FOG_1X_WGSL = PIPELINE_WGSL_ASSETS['atmosphere/analytic-fog/1-x'].replaceAll(
   '__FX_TPL_0__',
-  String(ANALYTIC_FOG_VIEW_AND_MATH_WGSL),
+  ANALYTIC_FOG_VIEW_AND_MATH_WGSL,
 );
 export const ANALYTIC_FOG_MSAA_WGSL = PIPELINE_WGSL_ASSETS[
   'atmosphere/analytic-fog/msaa'
-].replaceAll('__FX_TPL_0__', String(ANALYTIC_FOG_VIEW_AND_MATH_WGSL));
+].replaceAll('__FX_TPL_0__', ANALYTIC_FOG_VIEW_AND_MATH_WGSL);
+export const ANALYTIC_FOG_1X_OCCLUSION_WGSL = PIPELINE_WGSL_ASSETS[
+  'atmosphere/analytic-fog/1-x'
+].replaceAll('__FX_TPL_0__', ANALYTIC_FOG_VIEW_AND_MATH_OCCLUSION_WGSL);
+export const ANALYTIC_FOG_MSAA_OCCLUSION_WGSL = PIPELINE_WGSL_ASSETS[
+  'atmosphere/analytic-fog/msaa'
+].replaceAll('__FX_TPL_0__', ANALYTIC_FOG_VIEW_AND_MATH_OCCLUSION_WGSL);
 
 // --- Bloom Kernels ---
 export const WGSL_KERNEL_BLOOM_PREFILTER = PIPELINE_WGSL_ASSETS['post/bloom/prefilter']
@@ -479,6 +494,14 @@ export const WGSL_LUMEN_SC_COMBINE = PIPELINE_WGSL_ASSETS['lumen/surface-cache/c
   scDirectCommon,
 );
 
+export const WGSL_LUMEN_SC_FEEDBACK_COMPACT = PIPELINE_WGSL_ASSETS[
+  'lumen/surface-cache/feedback-compact'
+].replaceAll('__FX_TPL_0__', scDirectCommon);
+
+export const WGSL_LUMEN_WORLD_LIGHT_GRID_INJECT = PIPELINE_WGSL_ASSETS[
+  'lumen/common/world-light-grid-inject'
+].replaceAll('__FX_TPL_0__', String(LUMEN_SHARED_COMMON_WGSL));
+
 export const WGSL_LUMEN_SC_RAD_TRACE = PIPELINE_WGSL_ASSETS['lumen/surface-cache/radiosity-trace']
   .replaceAll('__FX_TPL_0__', String(LUMEN_SHARED_COMMON_WGSL))
   .replaceAll('__FX_TPL_1__', String(LUMEN_SURFACE_CACHE_FINAL_SAMPLING_WGSL));
@@ -528,9 +551,64 @@ export const WGSL_LUMEN_RC_PROBE_OFFSET = PIPELINE_WGSL_ASSETS[
   'lumen/radiance-cache/probe-offset'
 ].replaceAll('__FX_TPL_0__', String(LUMEN_SHARED_COMMON_WGSL));
 
+export const RT_CUSTOM_HIT_SHARED_WGSL = /* wgsl */ `
+const RT_CUSTOM_MAX_BINS: u32 = 64u;
+const RT_CUSTOM_LUT_OFFSET: u32 = 128u;
+const RT_CUSTOM_BIN_NONE: u32 = 0xffffffffu;
+
+struct RtCustomHitRecord {
+  origin_hit_t: vec4<f32>,
+  rd_cone: vec4<f32>,
+  meta0: vec4<u32>,
+  target_info: vec4<u32>,
+  throughput_hitd: vec4<f32>,
+  accum_rad_maxd: vec4<f32>,
+};
+
+struct RtEvalSurface {
+  albedo_roughness: vec4<f32>,
+  emissive_metallic: vec4<f32>,
+  normal_flags: vec4<u32>,
+  subsurface: vec4<f32>,
+};
+`;
+
+export const RT_CUSTOM_HIT_ENQUEUE_HELPER_WGSL = /* wgsl */ `
+fn rt_lookup_custom_bin(mat_id: u32) -> u32 {
+  let lut_len = atomicLoad(&s_custom_ctrl[3]);
+  if (mat_id >= lut_len) {
+    return RT_CUSTOM_BIN_NONE;
+  }
+  let idx = RT_CUSTOM_LUT_OFFSET + mat_id;
+  if (idx >= arrayLength(&s_custom_ctrl)) {
+    return RT_CUSTOM_BIN_NONE;
+  }
+  let bin = atomicLoad(&s_custom_ctrl[idx]);
+  let num_bins = min(atomicLoad(&s_custom_ctrl[2]), RT_CUSTOM_MAX_BINS);
+  return select(RT_CUSTOM_BIN_NONE, bin, bin < num_bins);
+}
+
+fn rt_enqueue_custom_hit(bin_id: u32, rec: RtCustomHitRecord) -> bool {
+  let max_hits = min(atomicLoad(&s_custom_ctrl[1]), arrayLength(&s_custom_hits));
+  if (max_hits == 0u || bin_id >= RT_CUSTOM_MAX_BINS) {
+    return false;
+  }
+  let slot = atomicAdd(&s_custom_ctrl[0], 1u);
+  if (slot >= max_hits) {
+    return false;
+  }
+  s_custom_hits[slot] = rec;
+  atomicAdd(&s_custom_ctrl[4u + bin_id], 1u);
+  return true;
+}
+`;
+
 export const WGSL_LUMEN_RC_TRACE = PIPELINE_WGSL_ASSETS['lumen/radiance-cache/trace']
-  .replaceAll('__FX_TPL_0__', String(LUMEN_SHARED_COMMON_WGSL))
-  .replaceAll('__FX_TPL_1__', String(LUMEN_RT_HELPERS_WGSL));
+  .replaceAll('__FX_TPL_0__', `${String(LUMEN_SHARED_COMMON_WGSL)}\n${RT_CUSTOM_HIT_SHARED_WGSL}`)
+  .replaceAll(
+    '__FX_TPL_1__',
+    `${String(LUMEN_RT_HELPERS_WGSL)}\n${RT_CUSTOM_HIT_ENQUEUE_HELPER_WGSL}`,
+  );
 
 export const WGSL_LUMEN_RC_FILTER = PIPELINE_WGSL_ASSETS['lumen/radiance-cache/filter'].replaceAll(
   '__FX_TPL_0__',
@@ -574,6 +652,10 @@ export const WGSL_LUMEN_HZB_BUILD = PIPELINE_WGSL_ASSETS['lumen/screen-probe/hzb
   LUMEN_COMMON_WGSL,
 );
 
+export const WGSL_LUMEN_DEFERRED_GBUF_UNPACK = PIPELINE_WGSL_ASSETS[
+  'lumen/screen-probe/deferred-gbuf-unpack'
+].replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL);
+
 export const WGSL_LUMEN_SHORT_RANGE_AO = PIPELINE_WGSL_ASSETS[
   'lumen/screen-probe/short-range-ao'
 ].replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL);
@@ -600,8 +682,11 @@ export const WGSL_LUMEN_SP_SETUP_INDIRECT = PIPELINE_WGSL_ASSETS[
 ].replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL);
 
 export const WGSL_LUMEN_SP_TRACE_HWRT = PIPELINE_WGSL_ASSETS['lumen/screen-probe/trace-hwrt']
-  .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)
-  .replaceAll('__FX_TPL_1__', String(LUMEN_RT_HELPERS_WGSL));
+  .replaceAll('__FX_TPL_0__', `${LUMEN_COMMON_WGSL}\n${RT_CUSTOM_HIT_SHARED_WGSL}`)
+  .replaceAll(
+    '__FX_TPL_1__',
+    `${String(LUMEN_RT_HELPERS_WGSL)}\n${RT_CUSTOM_HIT_ENQUEUE_HELPER_WGSL}`,
+  );
 
 export const WGSL_LUMEN_SP_COMPOSITE_OCT = PIPELINE_WGSL_ASSETS[
   'lumen/screen-probe/composite-oct'
@@ -631,8 +716,11 @@ export const WGSL_LUMEN_REFL_TRACE_V2 = PIPELINE_WGSL_ASSETS['lumen/screen-probe
   .replaceAll('__FX_TPL_2__', String(LUMEN_RC_SAMPLING_WGSL));
 
 export const WGSL_LUMEN_REFL_TRACE_HWRT = PIPELINE_WGSL_ASSETS['lumen/screen-probe/refl-trace-hwrt']
-  .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)
-  .replaceAll('__FX_TPL_1__', String(LUMEN_RT_HELPERS_WGSL))
+  .replaceAll('__FX_TPL_0__', `${LUMEN_COMMON_WGSL}\n${RT_CUSTOM_HIT_SHARED_WGSL}`)
+  .replaceAll(
+    '__FX_TPL_1__',
+    `${String(LUMEN_RT_HELPERS_WGSL)}\n${RT_CUSTOM_HIT_ENQUEUE_HELPER_WGSL}`,
+  )
   .replaceAll('__FX_TPL_2__', String(GGX_VNDF_WGSL));
 
 export const WGSL_LUMEN_REFL_RESOLVE = PIPELINE_WGSL_ASSETS[
@@ -701,6 +789,8 @@ export function buildOcclusionCullWgsl(mode: 'test' | 'draw' | 'retest'): string
 }
 
 // --- Planar Reflection ---
+export const PLANAR_DEPTH_PREFILTER_WGSL =
+  PIPELINE_WGSL_ASSETS['reflections/planar/depth-prefilter'];
 export const PLANAR_MIP_DOWNSAMPLE_WGSL = PIPELINE_WGSL_ASSETS['reflections/planar/mip-downsample'];
 
 // --- Projected Decal ---

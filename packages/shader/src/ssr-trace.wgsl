@@ -63,7 +63,7 @@ fn ssrSourceReactivity(pixel : vec2<i32>) -> f32 {
   if (!isFinite(speed) || !isFinite(temporal.z) || temporal.z < 0.0 || !isFinite(temporal.w)) {
     return 1.0;
   }
-  return clamp(max(speed * 64.0, temporal.w), 0.0, 1.0);
+  return saturate(max(speed * 64.0, temporal.w));
 }
 
 // Reject motion from a different layer. In particular, SLW may have

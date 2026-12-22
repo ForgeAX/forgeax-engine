@@ -734,10 +734,28 @@ fn refine_direction(patch: &mut Patch, along: ParamAxis, criteria: &Criteria) ->
             *changed = true;
             let m = (a + b) * 0.5;
             split_rec(
-                patch, along, across, list_len, criteria, a, m, depth + 1, out, changed,
+                patch,
+                along,
+                across,
+                list_len,
+                criteria,
+                a,
+                m,
+                depth + 1,
+                out,
+                changed,
             );
             split_rec(
-                patch, along, across, list_len, criteria, m, b, depth + 1, out, changed,
+                patch,
+                along,
+                across,
+                list_len,
+                criteria,
+                m,
+                b,
+                depth + 1,
+                out,
+                changed,
             );
             return;
         }
@@ -777,7 +795,13 @@ fn refine_cells(patch: &mut Patch, criteria: &Criteria) -> bool {
         }
     }
     let node = |i: usize, j: usize| nodes[i * nt + j];
-    let mid = |a: P3, b: P3| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5];
+    let mid = |a: P3, b: P3| {
+        [
+            (a[0] + b[0]) * 0.5,
+            (a[1] + b[1]) * 0.5,
+            (a[2] + b[2]) * 0.5,
+        ]
+    };
     for i in 0..ns.saturating_sub(1) {
         for j in 0..nt.saturating_sub(1) {
             let (c, su, sv) = partials(
@@ -1225,12 +1249,7 @@ fn tag_support(mesh: &mut EditMesh, patches: &[Patch], before: &BTreeSet<i32>) {
         let Some(support) = &patch.spec.support else {
             continue;
         };
-        let reach = support
-            .offsets
-            .iter()
-            .copied()
-            .fold(0.0_f64, f64::max)
-            * 1.01;
+        let reach = support.offsets.iter().copied().fold(0.0_f64, f64::max) * 1.01;
         for &side in &support.sides {
             let fixed = if matches!(side, PatchSide::U0 | PatchSide::V0) {
                 0.0
@@ -1495,7 +1514,15 @@ fn ring_loop(
         }
         false
     };
-    let sign_f = |v: f64| if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 };
+    let sign_f = |v: f64| {
+        if v > 0.0 {
+            1
+        } else if v < 0.0 {
+            -1
+        } else {
+            0
+        }
+    };
     if !inside || sign_f(area2(&o)) != sign_f(area2(&b)) || crosses() {
         return Err(failed_precondition(
             "the trim ring stays inside the patch and does not fold over",
@@ -1591,9 +1618,8 @@ fn clip_to_domain(trim: &Region2) -> Result<Region2, BevelError> {
             x
         }
     };
-    let snap_ring = |r: &[Point2]| -> Vec<Point2> {
-        r.iter().map(|p| [snap(p[0]), snap(p[1])]).collect()
-    };
+    let snap_ring =
+        |r: &[Point2]| -> Vec<Point2> { r.iter().map(|p| [snap(p[0]), snap(p[1])]).collect() };
     Ok(cut
         .iter()
         .map(|shape| Shape2 {
@@ -1679,12 +1705,7 @@ fn cut_patch(
         let depth = if seams.hosts_trim_seam(index, k) {
             0.0
         } else {
-            patch
-                .spec
-                .trims
-                .get(k)
-                .and_then(|t| t.ring)
-                .unwrap_or(ring)
+            patch.spec.trims.get(k).and_then(|t| t.ring).unwrap_or(ring)
         };
         if !(depth.is_finite() && depth >= 0.0) {
             return Err(fail(invalid_arg(
@@ -1774,8 +1795,8 @@ fn cut_patch(
                 if rest.is_empty() {
                     break;
                 }
-                let inside = region_binary(RegionOp::Intersection, &rest, &imprints[k].0)
-                    .map_err(fail)?;
+                let inside =
+                    region_binary(RegionOp::Intersection, &rest, &imprints[k].0).map_err(fail)?;
                 let outside =
                     region_binary(RegionOp::Difference, &rest, &imprints[k].0).map_err(fail)?;
                 labelled.push((inside, k as isize));
@@ -1953,6 +1974,7 @@ fn emit_patch(
     mesh: &mut EditMesh,
     patches: &[Patch],
     index: usize,
+    patch_id: u32,
     cut: &Cut,
     splits: &SideSplits,
     seams: &mut SeamTable,
@@ -2090,16 +2112,16 @@ fn emit_patch(
             Some(im) => im.role.as_deref().unwrap_or("imprint"),
             None => role,
         };
-        let faces = add_attributed_faces(mesh, &group.loops, group_attr, group_role).map_err(
-            |e| {
-                let mut err = with_detail_kv(BevelError::from_kernel(e), &format!("\"patch\":{index}"));
+        let faces =
+            add_attributed_faces(mesh, &group.loops, group_attr, group_role).map_err(|e| {
+                let mut err =
+                    with_detail_kv(BevelError::from_kernel(e), &format!("\"patch\":{index}"));
                 err.hint = Some(
                     "adjacent patches must agree in orientation: set flip on one of them"
                         .to_string(),
                 );
                 err
-            },
-        )?;
+            })?;
         *counts.entry(group_role.to_string()).or_insert(0) += faces.len();
 
         let imprint_tag = match imprint.and_then(|im| im.tag.as_deref()) {
@@ -2145,9 +2167,9 @@ fn emit_patch(
                     &[(st[0] * cut.lu) as f32, (st[1] * cut.lv) as f32],
                 );
                 mesh.set_corner(
-                    CornerChannelKind::Uv1,
+                    CornerChannelKind::Domain,
                     h,
-                    &[st[0] as f32, st[1] as f32],
+                    &[patch_id as f32, st[0] as f32, st[1] as f32],
                 );
             }
         }
@@ -2166,7 +2188,10 @@ pub fn append_surface(
     options: &SurfaceOptions,
 ) -> Result<AppendSurfaceResult, BevelError> {
     if options.patches.is_empty() {
-        return Err(invalid_arg("patches has at least one patch", "{}".to_string()));
+        return Err(invalid_arg(
+            "patches has at least one patch",
+            "{}".to_string(),
+        ));
     }
     let tolerance = options.tolerance;
     let chord = options.chord.unwrap_or(0.001);
@@ -2431,6 +2456,7 @@ pub fn append_surface(
         NonPlanarMode::Keep => f64::INFINITY,
         NonPlanarMode::Split => tolerance * 5.0,
     };
+    let base_patch = mesh.domain_patch_count();
     let mut split_quads = 0usize;
     let mut pinched = 0usize;
     for index in 0..patches.len() {
@@ -2438,6 +2464,7 @@ pub fn append_surface(
             mesh,
             &patches,
             index,
+            base_patch + index as u32,
             &cuts[index],
             &splits[index],
             &mut seams,
@@ -2450,6 +2477,7 @@ pub fn append_surface(
         pinched += pi;
     }
 
+    mesh.patch_count = base_patch + patches.len() as u32;
     let report = seams.report(&patches, &names, &welder);
     if !report.is_empty() {
         diagnostics.push(SurfaceDiagnostic {
@@ -2581,7 +2609,11 @@ fn walk_across(patch: &Patch, start: Point2, tangent: P3, side: f64, distance: f
         let along = unit3(sub3(prev, scale3(n, pn)));
         let q = to_domain(su, sv, along);
         let l = norm3(add3(scale3(su, q[0]), scale3(sv, q[1])));
-        let dir2 = if l > 0.0 { [q[0] / l, q[1] / l] } else { [0.0, 0.0] };
+        let dir2 = if l > 0.0 {
+            [q[0] / l, q[1] / l]
+        } else {
+            [0.0, 0.0]
+        };
         (dir2, along)
     };
     for _ in 0..STEPS {
@@ -3090,10 +3122,7 @@ pub fn split_along(
     let lv = arc_length(&whole, ParamAxis::T);
     for (end_name, s) in [("start", samples[0]), ("end", *samples.last().unwrap())] {
         let [x, y] = s.uv;
-        let away = (x * lu)
-            .min((1.0 - x) * lu)
-            .min(y * lv)
-            .min((1.0 - y) * lv);
+        let away = (x * lu).min((1.0 - x) * lu).min(y * lv).min((1.0 - y) * lv);
         if away > tolerance.max(1e-6) {
             return Err(failed_precondition(
                 "the cut runs from patch boundary to patch boundary",
@@ -3384,7 +3413,8 @@ mod tests {
         let mut max_u1 = 0.0_f32;
         for h in mesh.face_halves(f) {
             let uv0 = mesh.corner(CornerChannelKind::Uv0, h).unwrap();
-            let uv1 = mesh.corner(CornerChannelKind::Uv1, h).unwrap();
+            let dom = mesh.corner(CornerChannelKind::Domain, h).unwrap();
+            let uv1 = &[dom[1], dom[2]];
             max_u0 = max_u0.max(uv0[0]);
             max_u1 = max_u1.max(uv1[0]);
         }
@@ -3470,7 +3500,10 @@ mod tests {
             }
         }
         assert!((area - 0.75).abs() < 1e-6, "trimmed area={area}");
-        assert!(trim_flagged > 0, "expected FACE_SURFACE_TRIM faces around hole");
+        assert!(
+            trim_flagged > 0,
+            "expected FACE_SURFACE_TRIM faces around hole"
+        );
     }
 
     #[test]
@@ -3519,7 +3552,10 @@ mod tests {
                 emblem_area += a;
             }
         }
-        assert!((emblem_area - 1.0).abs() < 1e-6, "emblem_area={emblem_area}");
+        assert!(
+            (emblem_area - 1.0).abs() < 1e-6,
+            "emblem_area={emblem_area}"
+        );
         assert!((total_area - 4.0).abs() < 1e-6, "total_area={total_area}");
     }
 
@@ -3668,7 +3704,11 @@ mod tests {
         )
         .unwrap();
         let mut mesh_v = EditMesh::new();
-        append_surface(&mut mesh_v, &SurfaceOptions::new(vec![split_v.a, split_v.b])).unwrap();
+        append_surface(
+            &mut mesh_v,
+            &SurfaceOptions::new(vec![split_v.a, split_v.b]),
+        )
+        .unwrap();
         let area_v: f64 = mesh_v
             .faces()
             .into_iter()
@@ -3760,10 +3800,24 @@ mod tests {
         let trim_tag = mesh.find_tag_index("trim");
         assert!(sup_tag >= 0);
         assert!(trim_tag >= 0);
-        let sup_count = mesh.faces().into_iter().filter(|&f| mesh.has_tag(f, sup_tag)).count();
-        let trim_count = mesh.faces().into_iter().filter(|&f| mesh.has_tag(f, trim_tag)).count();
-        assert!(sup_count >= 4, "expected ring + side support faces, got {sup_count}");
-        assert!(trim_count >= 4, "expected trim ring faces, got {trim_count}");
+        let sup_count = mesh
+            .faces()
+            .into_iter()
+            .filter(|&f| mesh.has_tag(f, sup_tag))
+            .count();
+        let trim_count = mesh
+            .faces()
+            .into_iter()
+            .filter(|&f| mesh.has_tag(f, trim_tag))
+            .count();
+        assert!(
+            sup_count >= 4,
+            "expected ring + side support faces, got {sup_count}"
+        );
+        assert!(
+            trim_count >= 4,
+            "expected trim ring faces, got {trim_count}"
+        );
 
         // Total area = 4.0 - (0.6 * 0.6) = 3.64
         let total_area: f64 = mesh

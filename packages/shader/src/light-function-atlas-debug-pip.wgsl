@@ -68,12 +68,12 @@ fn fs_main(in : LightFunctionPipVertexOutput) -> @location(0) vec4<f32> {
   }
 
   var color = select(
-    clamp(linearColor, vec3<f32>(0.0), vec3<f32>(1.0)),
-    clamp(pipLinearToSrgb(linearColor), vec3<f32>(0.0), vec3<f32>(1.0)),
+    saturate(linearColor),
+    saturate(pipLinearToSrgb(linearColor)),
     pipParams.gridFormat.w > 0.5,
   );
 
-  let gridOpacity = clamp(pipParams.gridFormat.z, 0.0, 1.0);
+  let gridOpacity = saturate(pipParams.gridFormat.z);
   if (gridOpacity > 0.0) {
     let edge = max(pipParams.gridFormat.x, 1.0);
     let cellCoord = in.uv * edge;

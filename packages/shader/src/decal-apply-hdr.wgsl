@@ -129,9 +129,9 @@ fn fs_main(in: VsOut) -> DecalSurfaceOutput {
   base_n = select(reconstruct_n(dp, d_dims, depth), base_n / base_n_len, base_n_len > 1e-4);
   let base_albedo = textureLoad(t_gbuf_diffuse, gp, 0).rgb;
   let mr = textureLoad(t_gbuf_mr, gp, 0);
-  let base_metallic = clamp(mr.r, 0.0, 1.0);
+  let base_metallic = saturate(mr.r);
   let base_roughness = clamp(mr.g, 0.04, 1.0);
-  let base_ao = clamp(mr.b, 0.0, 1.0);
+  let base_ao = saturate(mr.b);
 #else
   let base_n = reconstruct_n(dp, d_dims, depth);
   let base_metallic = 0.0;
@@ -155,7 +155,7 @@ fn fs_main(in: VsOut) -> DecalSurfaceOutput {
     let base_kd = pbr_dielectric_kd(base_f0, 1.0, vec3<f32>(0.0), 0.0, base_vdoth);
     base_diff_factor = base_diff_factor + base_kd * (base_li / PI);
   }
-  let base_albedo = clamp((base_col.rgb - base_spec) / max(base_diff_factor, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0));
+  let base_albedo = saturate((base_col.rgb - base_spec) / max(base_diff_factor, vec3<f32>(1e-4)));
 #endif
 
   let final_albedo = dec_c.rgb + base_albedo * (1.0 - dec_c.a);

@@ -1,5 +1,5 @@
 
-      if (atten > 0.0 && in.obj_meta.x != 0u && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
+      if (atten > 0.0 && in.obj_meta.x != 0u && (light.flags_meta.y & 1u) != 0u && u_view.light_meta.y != 0u) {
         // Reconstruct pixel-center world position from clip depth to match depth-projected
         // screen shadow passes and avoid 4-bit subpixel vertex-snapping drift on software rasterizers.
         let _sh_vp = vec2<f32>(f32(u_view.view_flags.y & 0xffffu), f32((u_view.view_flags.y >> 16u) & 0xffffu));
@@ -13,7 +13,7 @@
         if (kind == 1u) {
           let p_cast = point_shadow_for(i);
           if (p_cast.x >= 0.0) {
-            let p_sh_int = clamp(extra.z, 0.0, 1.0);
+            let p_sh_int = saturate(extra.z);
             let p_near = max(p_cast.z, 0.02);
             let p_far = max(p_cast.w, p_near + 0.5);
             let p_has_bias = light.direction_intensity.z > 0.5;

@@ -219,25 +219,13 @@ const isolatedCoverageFileSets = [
     // Run 41703381180 crossed the unchanged 30 s fractional-sharpness oracle
     // while ordinary coverage children shared its lane. Run 41959265373 also
     // crossed the unchanged 30 s near-coil case under the 16-way Modeling load.
-    // Run 46131584275 also reached 80.8 s in the 60 s wrapped-cable case.
-    // Reserve the complete isolated cable file (57.5 s) beside both sweep owners.
     project: '@forgeax/engine-modeling',
     files: [
       'packages/modeling/src/__tests__/subd-crease.unit.test.ts',
       'packages/modeling/src/__tests__/sweep.unit.test.ts',
-      'packages/modeling/src/__tests__/recipe-cable.unit.test.ts',
-      // The tube/plate march crossed its 60 s limit in a parallel coverage child.
-      'packages/modeling/src/brep/__tests__/ssi/nurbs-nurbs.unit.test.ts',
     ],
-    // The daily perf step owns the analytic hook. Full coverage instruments it
-    // beside the serial geometry cases under its original 120-second limits.
-    fullModelingFiles: [
-      'packages/modeling/src/brep/__tests__/ssi/intersect-nurbs-analytic-hook.unit.test.ts',
-      'packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts',
-      'packages/modeling/src/brep/__tests__/ssi/ssi-nurbs-analytic.unit.test.ts',
-      // The hood-linkage example overlapped the entire E1 corpus in run 46250969658.
-      'packages/modeling/src/brep/__tests__/e1/e1-corpus.unit.test.ts',
-    ],
+    // Full coverage instruments the serial motion stress test beside the sweep owners.
+    fullModelingFiles: ['packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts'],
     receiptLabel: 'packages/modeling/src/__tests__/subd-crease.unit.test.ts',
     weight: 60,
     reservationWeight: 245,

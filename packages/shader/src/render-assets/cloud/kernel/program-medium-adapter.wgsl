@@ -21,6 +21,6 @@ fn evaluate_reference_medium(
   if controls.extinctionPerMeter >= 0.0 && extinction > 0.0 {
     extinction = controls.extinctionPerMeter;
   }
-  return MediumSample(extinction, clamp(authored.albedo, vec3f(0.0), vec3f(1.0)),
-    max(authored.emissivePerMeter, vec3f(0.0)), clamp(authored.materialAO, 0.0, 1.0));
+  return MediumSample(extinction, saturate(authored.albedo),
+    max(authored.emissivePerMeter, vec3f(0.0)), saturate(authored.materialAO));
 }

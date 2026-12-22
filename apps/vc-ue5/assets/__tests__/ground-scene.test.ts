@@ -26,6 +26,7 @@ describe('formal ground Scene', () => {
     const asset = scene();
     assert.equal(asset.kind, 'scene');
     assert.deepEqual(Object.keys(asset.entities), GROUND_ENTITY_KEYS);
+    assert.deepEqual(asset.entities.skylight.components.Skylight, { intensity: 1 });
     const camera = asset.entities.camera.components;
     assert.deepEqual(camera.Transform.pos, REFERENCE_EYE);
     assert.equal(camera.Camera.fov, REFERENCE_VERTICAL_FOV);

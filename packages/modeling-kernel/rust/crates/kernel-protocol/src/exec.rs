@@ -23,16 +23,15 @@ use forgeax_modeling_kernel::uv::{
 };
 
 use crate::wire::*;
-use crate::ProtocolRuntime;
 
-pub struct SessionState {
-    pub mesh: EditMesh,
-    pub sel_faces: Vec<i32>,
-    pub sel_edges: Vec<i32>,
+struct BatchState {
+    mesh: EditMesh,
+    sel_faces: Vec<i32>,
+    sel_edges: Vec<i32>,
 }
 
-impl SessionState {
-    pub fn new() -> Self {
+impl BatchState {
+    fn new() -> Self {
         Self {
             mesh: EditMesh::new(),
             sel_faces: Vec::new(),
@@ -62,12 +61,6 @@ impl SessionState {
                 .filter(|&e| self.mesh.is_edge_alive(e))
                 .collect()
         }
-    }
-}
-
-impl Default for SessionState {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -108,7 +101,7 @@ fn region_mode(id: u8) -> Result<RegionMode, KernelError> {
 }
 
 fn apply_op(
-    session: &mut SessionState,
+    session: &mut BatchState,
     opcode: u16,
     payload: &[u8],
     blobs: &mut Vec<(u32, Vec<u8>)>,
@@ -500,18 +493,14 @@ fn apply_op(
     Ok(())
 }
 
-fn encode_receipt(
-    session_handle: u64,
-    session: &SessionState,
-    blobs: &[(u32, Vec<u8>)],
-) -> Vec<u8> {
+fn encode_receipt(batch: &BatchState, blobs: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let payload_bytes: usize = blobs.iter().map(|(_, b)| 8 + b.len()).sum();
     let mut w = BinWriter::with_capacity(28 + payload_bytes);
     w.push_u32(FXR1_MAGIC);
     w.push_u32(FXM1_VERSION);
-    w.push_u64(session_handle);
-    w.push_u32(session.mesh.face_count() as u32);
-    w.push_u32(session.mesh.vertex_count() as u32);
+    w.push_u64(0);
+    w.push_u32(batch.mesh.face_count() as u32);
+    w.push_u32(batch.mesh.vertex_count() as u32);
     w.push_u32(blobs.len() as u32);
     for (kind, bytes) in blobs {
         w.push_u32(*kind);
@@ -521,8 +510,9 @@ fn encode_receipt(
     w.finish()
 }
 
-/// Execute an ephemeral (`session_handle == 0`) `FXM1` batch without touching any shared runtime.
-pub fn exec_fxm1_ephemeral(payload: &[u8]) -> Result<Vec<u8>, KernelError> {
+/// Execute a standalone (`session_handle == 0`) `FXM1` command batch without retaining
+/// cross-batch session state. Legacy non-zero session handles fail closed.
+pub fn exec_fxm1(payload: &[u8]) -> Result<Vec<u8>, KernelError> {
     let mut r = BinReader::new(payload);
     let magic = r.read_u32()?;
     if magic != FXM1_MAGIC {
@@ -536,56 +526,20 @@ pub fn exec_fxm1_ephemeral(payload: &[u8]) -> Result<Vec<u8>, KernelError> {
     if session_handle != 0 {
         return Err(KernelError::precondition(
             "session_handle",
-            "parallel or ephemeral FXM1 batches must use session_handle == 0",
+            "FXM1 cross-batch sessions were removed; pass session_handle == 0 for standalone batch execution",
         ));
     }
     let op_count = r.read_u32()?;
-    let mut session = SessionState::new();
+    let mut batch = BatchState::new();
     let mut blobs = Vec::new();
     for _ in 0..op_count {
         let opcode = r.read_u16()?;
         let _flags = r.read_u16()?;
         let op_len = r.read_u32()? as usize;
         let op_payload = r.read_bytes(op_len)?;
-        apply_op(&mut session, opcode, op_payload, &mut blobs)?;
+        apply_op(&mut batch, opcode, op_payload, &mut blobs)?;
     }
-    Ok(encode_receipt(0, &session, &blobs))
-}
-
-/// Execute an `FXM1` batch on either an ephemeral (`0`) or retained session handle.
-pub fn exec_fxm1(rt: &mut ProtocolRuntime, payload: &[u8]) -> Result<Vec<u8>, KernelError> {
-    let mut r = BinReader::new(payload);
-    let magic = r.read_u32()?;
-    if magic != FXM1_MAGIC {
-        return Err(malformed("magic", "expected FXM1 magic"));
-    }
-    let version = r.read_u32()?;
-    if version != FXM1_VERSION {
-        return Err(malformed("version", "unsupported FXM1 version"));
-    }
-    let session_handle = r.read_u64()?;
-    let op_count = r.read_u32()?;
-
-    let mut ephemeral = if session_handle == 0 {
-        Some(SessionState::new())
-    } else {
-        None
-    };
-
-    let session = match ephemeral.as_mut() {
-        Some(s) => s,
-        None => rt.session_mut(session_handle)?,
-    };
-
-    let mut blobs = Vec::new();
-    for _ in 0..op_count {
-        let opcode = r.read_u16()?;
-        let _flags = r.read_u16()?;
-        let op_len = r.read_u32()? as usize;
-        let op_payload = r.read_bytes(op_len)?;
-        apply_op(session, opcode, op_payload, &mut blobs)?;
-    }
-    Ok(encode_receipt(session_handle, session, &blobs))
+    Ok(encode_receipt(&batch, &blobs))
 }
 
 /// Execute `N` independent ephemeral `FXM1` batches (`FXP1` envelope).
@@ -627,7 +581,7 @@ pub fn exec_fxm1_parallel(payload: &[u8]) -> Result<Vec<u8>, KernelError> {
 fn run_batches_parallel(batches: &[&[u8]]) -> Result<Vec<Vec<u8>>, KernelError> {
     let mut out = Vec::with_capacity(batches.len());
     for batch in batches {
-        out.push(exec_fxm1_ephemeral(batch)?);
+        out.push(exec_fxm1(batch)?);
     }
     Ok(out)
 }
@@ -636,14 +590,14 @@ fn run_batches_parallel(batches: &[&[u8]]) -> Result<Vec<Vec<u8>>, KernelError> 
 fn run_batches_parallel(batches: &[&[u8]]) -> Result<Vec<Vec<u8>>, KernelError> {
     let n = batches.len();
     if n <= 1 {
-        return batches.iter().map(|b| exec_fxm1_ephemeral(b)).collect();
+        return batches.iter().map(|b| exec_fxm1(b)).collect();
     }
     let max_threads = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(1)
         .min(n);
     if max_threads <= 1 {
-        return batches.iter().map(|b| exec_fxm1_ephemeral(b)).collect();
+        return batches.iter().map(|b| exec_fxm1(b)).collect();
     }
 
     let chunk_size = n.div_ceil(max_threads);
@@ -654,7 +608,7 @@ fn run_batches_parallel(batches: &[&[u8]]) -> Result<Vec<Vec<u8>>, KernelError> 
                 scope.spawn(move || {
                     let mut local = Vec::with_capacity(chunk.len());
                     for batch in chunk {
-                        local.push(exec_fxm1_ephemeral(batch)?);
+                        local.push(exec_fxm1(batch)?);
                     }
                     Ok(local)
                 })

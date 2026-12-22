@@ -407,3 +407,16 @@ it('stops reference decoding once a dynamic loader already requires every docume
   await truncate(bulk, 17_336_057_855);
   expect(await readLiveProjectInputs(root)).not.toBe(withDocument);
 });
+
+it('treats binary capture tapes (.rhitape) and archives as opaque without UTF-8 reference decoding', async () => {
+  const root = await fixture();
+  await writeFile(join(root, 'forge.json'), '{}');
+  const tape = join(root, 'frame.rhitape');
+  await writeFile(tape, '');
+  // A sparse >2GB capture tape would fail with ERR_FS_FILE_TOO_LARGE if decoded as UTF-8.
+  await truncate(tape, 17_336_057_856);
+  const first = await readLiveProjectInputs(root);
+  expect(await readLiveProjectInputs(root)).toBe(first);
+  await truncate(tape, 17_336_057_855);
+  expect(await readLiveProjectInputs(root)).not.toBe(first);
+});

@@ -58,7 +58,7 @@ export function noiseTables(legacyGradient: boolean) {
     },
     dawnCells(seed: number, x: number, y: number, z: number) {
       const start = cellOffsets(seed, x * y * z, false);
-      return (point: string) => `clamp(worley(${point}, vec3i(${x}, ${y}, ${z}), ${start}u, false), 0.0, 1.0)`;
+      return (point: string) => `saturate(worley(${point}, vec3i(${x}, ${y}, ${z}), ${start}u, false))`;
     },
     data() {
       const result = new Uint32Array(Math.max(1, offset));
@@ -196,7 +196,7 @@ fn bake(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x + ${size}u*(id.y + ${size}u*id.z);
   let uv = (vec3f(id)+0.5)/${size}.0;
   let sample = ${stage === 'reconstruct' ? 'reconstruct' : 'field'}(uv);
-  let value = ${format !== 'rgba16float' || clampHalf ? 'clamp(sample, vec4f(0), vec4f(1))' : 'sample'};
+  let value = ${format !== 'rgba16float' || clampHalf ? 'saturate(sample)' : 'sample'};
   ${pack}
 }`;
 }

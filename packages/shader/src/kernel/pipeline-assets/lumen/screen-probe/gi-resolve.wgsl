@@ -106,10 +106,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let px = vec2<i32>(gid.xy);
   let mode_code = u32(u_lumen.gi_params.z + 0.5);
+  let refl_on = u_lumen.refl_params.z > 0.5;
+  let refl_hist_valid = u_lumen.refl_params.z > 1.5;
   if (mode_code == 0u) {
     textureStore(out_gi, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
     textureStore(out_gi_geom, px, vec4<f32>(0.0));
-    textureStore(out_rough_spec, px, vec4<f32>(0.0));
+    if (refl_on) {
+      textureStore(out_rough_spec, px, vec4<f32>(0.0));
+    }
     return;
   }
 
@@ -121,7 +125,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (depth <= 0.0) {
     textureStore(out_gi, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
     textureStore(out_gi_geom, px, vec4<f32>(0.0));
-    textureStore(out_rough_spec, px, vec4<f32>(0.0));
+    if (refl_on) {
+      textureStore(out_rough_spec, px, vec4<f32>(0.0));
+    }
     return;
   }
 
@@ -130,7 +136,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (dot(raw_n, raw_n) < 1e-4) {
     textureStore(out_gi, px, vec4<f32>(0.0, 0.0, 0.0, 1.0));
     textureStore(out_gi_geom, px, vec4<f32>(0.0));
-    textureStore(out_rough_spec, px, vec4<f32>(0.0));
+    if (refl_on) {
+      textureStore(out_rough_spec, px, vec4<f32>(0.0));
+    }
     return;
   }
   let wn = lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
@@ -148,9 +156,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
   let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
   let roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
-  let refl_on = u_lumen.refl_params.z > 0.5;
   let max_rough = max(u_lumen.refl_params.y, 0.08);
-  let want_rough_spec = mode_code == 2u && refl_on && roughness > max(max_rough - 0.12, 0.04) && roughness < 0.85;
+  let want_rough_spec =
+    refl_on &&
+    roughness < 0.85 &&
+    roughness > max(max_rough - 0.12, 0.04);
 
   var curr_irr = vec3<f32>(0.0);
   var curr_rough_spec = vec3<f32>(0.0);
@@ -163,7 +173,38 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (mode_code == 1u) {
     let rc = sample_rc_irradiance_field(wp, wn, eval_n, u_lumen);
     curr_irr = rc.rgb * pre_exp;
-    curr_rough_spec = curr_irr;
+    if (want_rough_spec) {
+      // UE 5.9.0 LumenIrradianceFieldInterpolation.ush:154-159,408-434:
+      // Evaluate directional rough specular from RadianceCacheFinalRadianceAtlas up to
+      // MaxRoughnessToEvaluateRoughSpecular = 0.8, blended smoothly into diffuse irradiance.
+      let onb = lumen_onb(wn);
+      let v_local = vec3<f32>(dot(view_dir, onb[0]), dot(view_dir, onb[1]), max(ndv, 0.01));
+      let r_eff = max(roughness, 0.20);
+      let a2 = r_eff * r_eff;
+      let frame_u = u32(u_lumen.screen_frame.z);
+      let bn_base = lumen_upsample_blue_noise(px + vec2<i32>(37, 13), frame_u);
+      var spec_tm = vec3<f32>(0.0);
+      for (var s_i = 0u; s_i < 4u; s_i = s_i + 1u) {
+        let h2 = fract(bn_base + lumen_hammersley(s_i, 4u));
+        let h_loc = sample_ggx_vndf(v_local, a2, vec2<f32>(h2.x * 0.9, h2.y));
+        let h_w = normalize(onb * h_loc);
+        var rd_s = reflect(-view_dir, h_w);
+        if (dot(rd_s, wn) <= 0.02) {
+          rd_s = normalize(mix(reflect(-view_dir, wn), wn, 0.25));
+        }
+        rd_s = normalize(rd_s);
+        let stoch_s = vec3<f32>(h2.x, h2.y, fract(h2.x * 1.6180339 + h2.y * 2.7182818));
+        let rc_s = sample_rc_radiance_parallax(wp, wn, rd_s, stoch_s, u_lumen);
+        let tap_rad = select(curr_irr, rc_s.rgb * pre_exp, rc_s.a > 0.0005);
+        let sg_vis = bent_normal_sg_visibility(rd_s, wn, bent_n, short_ao);
+        spec_tm += lumen_tonemap_lighting(tap_rad * sg_vis);
+      }
+      let dir_spec = lumen_inverse_tonemap_lighting(spec_tm * 0.25);
+      let diffuse_lerp = saturate((roughness - 0.70) / 0.10);
+      curr_rough_spec = lumen_clamp_ray_intensity(mix(dir_spec, curr_irr, diffuse_lerp), 20.0);
+    } else {
+      curr_rough_spec = curr_irr;
+    }
   } else {
     let grid_w = i32(u_lumen.probe_grid.x + 0.5);
     let grid_h = i32(u_lumen.probe_grid.y + 0.5);
@@ -362,7 +403,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let curr_fast_update = clamp((raw_fast - 0.2) / 0.8, 0.0, MAX_FAST_UPDATE_MODE);
   var new_num_frames = 0.0;
 
-  if (u_lumen.refl_params.w > 0.5) {
+  let global_reset = u_lumen.pre_exposure.w >= 0.99;
+  let global_fast = select(clamp(u_lumen.pre_exposure.w, 0.0, MAX_FAST_UPDATE_MODE), 0.0, global_reset);
+  let local_fast_amt = clamp(u_lumen.rc_origin0.w, 0.0, MAX_FAST_UPDATE_MODE);
+  let in_local_dirty =
+    local_fast_amt > 0.0 &&
+    u_lumen.local_dirty_sphere.w > 0.0 &&
+    length(wp - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
+  let local_fast = select(0.0, local_fast_amt, in_local_dirty);
+
+  if (u_lumen.refl_params.w > 0.5 && !global_reset) {
     let reproj = lumen_reproject_pixel(depth_uv, depth, t_scene_velocity, u_lumen);
     if (reproj.valid) {
       let expected_prev_dist = max(length(wp - u_lumen.prev_cam_pos.xyz), 0.1);
@@ -394,9 +444,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
           }
           let h_gi_raw = textureLoad(t_gi_hist, hp, 0);
-          let h_spec_raw = textureLoad(t_rough_spec_hist, hp, 0);
           h_sum += vec4<f32>(min(h_gi_raw.rgb * prev_pre_exp_corr, vec3<f32>(65000.0)), h_gi_raw.a) * bilin_w;
-          h_spec_sum += vec4<f32>(min(h_spec_raw.rgb * prev_pre_exp_corr, vec3<f32>(65000.0)), h_spec_raw.a) * bilin_w;
+          if (refl_hist_valid) {
+            let h_spec_raw = textureLoad(t_rough_spec_hist, hp, 0);
+            h_spec_sum += vec4<f32>(min(h_spec_raw.rgb * prev_pre_exp_corr, vec3<f32>(65000.0)), h_spec_raw.a) * bilin_w;
+          }
           h_frames += lumen_unpack_gi_frames(pg.w) * bilin_w;
           // UE 5.8.1: bilinear WeightedAverage for prev FastUpdateMode (eliminates 2x2 max() wave).
           h_fast_sum += lumen_unpack_gi_fast(pg.w) * bilin_w;
@@ -405,9 +457,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
       if (h_w_sum > 1e-4) {
         let hist = h_sum / h_w_sum;
-        let hist_spec = h_spec_sum / h_w_sum;
         let h_prev_fast = min(h_fast_sum / h_w_sum, MAX_FAST_UPDATE_MODE);
-        let fast_update_mode_amount = max(curr_fast_update, h_prev_fast);
+        let fast_update_mode_amount = max(max(curr_fast_update, h_prev_fast), max(global_fast, local_fast));
         new_num_frames = min((h_frames / h_w_sum) + 1.0, GI_MAX_FRAMES_ACCUMULATED);
         new_num_frames = min(new_num_frames, (1.0 - fast_update_mode_amount) * GI_MAX_FRAMES_ACCUMULATED);
         let alpha = select(
@@ -417,12 +468,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         // UE 5.9.0 LumenScreenProbeGatherTemporal.usf:530-534: accumulate ShortRangeAO alongside Diffuse & RoughSpecular GI.
         out_val = vec4<f32>(mix(hist.rgb, curr_irr, alpha), mix(hist.a, short_ao, alpha));
-        out_spec_val = vec4<f32>(mix(hist_spec.rgb, curr_rough_spec, alpha), 1.0);
+        if (refl_hist_valid) {
+          let hist_spec = h_spec_sum / h_w_sum;
+          out_spec_val = vec4<f32>(mix(hist_spec.rgb, curr_rough_spec, alpha), 1.0);
+        }
       }
     }
   }
   let q_rnd = lumen_ign(vec2<f32>(px), u_lumen.screen_frame.z + 29.0);
   textureStore(out_gi, px, vec4<f32>(lumen_quantize_fp16(out_val.rgb, q_rnd), out_val.a));
   textureStore(out_gi_geom, px, vec4<f32>(oct_encode(wn), cam_dist_now, lumen_pack_gi_frames_fast(new_num_frames, curr_fast_update)));
-  textureStore(out_rough_spec, px, vec4<f32>(lumen_quantize_fp16(out_spec_val.rgb, q_rnd), out_spec_val.a));
+  if (refl_on) {
+    textureStore(out_rough_spec, px, vec4<f32>(lumen_quantize_fp16(out_spec_val.rgb, q_rnd), out_spec_val.a));
+  }
 }

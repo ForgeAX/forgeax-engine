@@ -9,21 +9,16 @@ import type {
 import { buildKernel4BglCustomSurfaceWgsl } from '@forgeax/engine-render-kernel';
 import {
   createMaterialProgramArtifactReceipt,
-  PLANAR_REFLECTION_WGSL,
   RENDER_WGSL_ASSETS,
   retainMaterialRuntimeArtifact,
 } from '@forgeax/engine-shader';
+import { KERNEL_PLANAR_REFLECTION_FUNCS_WGSL } from '@forgeax/engine-shader/kernel-srp';
 import {
   deriveMaterialDynamicInputLayout,
   type MaterialAsset,
   type MaterialDynamicInputSchema,
 } from '@forgeax/engine-types';
 
-const PLANAR_FUNCS_START = PLANAR_REFLECTION_WGSL.indexOf('const PLANAR_GLOSSY_MAX_TAPS');
-const STRIPPED_PLANAR_REFLECTION_WGSL =
-  PLANAR_FUNCS_START >= 0
-    ? PLANAR_REFLECTION_WGSL.slice(PLANAR_FUNCS_START).trim()
-    : PLANAR_REFLECTION_WGSL.replace(/^\s*#define_import_path\s+[^\n]*\n?/, '');
 export const MEDIUM_OPAQUE_DEPTH_BINDING = 10;
 export const MEDIUM_DYN_RECORDS_BINDING = 11;
 export const MEDIUM_FRAME_UNIFORM_BINDING = 12;
@@ -217,8 +212,8 @@ export function buildSingleLayerMedium4BglOptions(input: {
     ? ',\n    in.pos,\n    _slm_center_dist,\n    _slm_center_valid'
     : '';
   const v2PostWgsl = input.isV2
-    ? `  _slm_trans_col = mix(_slm_trans_col + _slm_out.transmissionEmission, _slm_out.transmissionTint, clamp(_slm_out.transmissionTintWeight, 0.0, 1.0));
-  _slm_fresnel = _slm_fresnel * clamp(_slm_out.reflectionStrength, 0.0, 1.0);
+    ? `  _slm_trans_col = mix(_slm_trans_col + _slm_out.transmissionEmission, _slm_out.transmissionTint, saturate(_slm_out.transmissionTintWeight));
+  _slm_fresnel = _slm_fresnel * saturate(_slm_out.reflectionStrength);
   let _slm_foam_light = _slm_med_diffuse + (0.5 * max(dot(_slm_n, _slm_light_dir), 0.0) + 0.3) * _slm_sun_col;
   let _slm_foam_tint = _slm_out.foamColor * _slm_foam_light;
   let _slm_foam_col = mix(_slm_trans_col, _slm_foam_tint, _slm_foam_cov);
@@ -263,7 +258,7 @@ export function buildSingleLayerMedium4BglOptions(input: {
   let _slm_bg_dim = max(vec2<f32>(_slm_bg_dim_i), vec2<f32>(1.0, 1.0));
   let _slm_depth_dim_i = vec2<i32>(textureDimensions(t_opaque_depth, 0));
   let _slm_depth_dim = max(vec2<f32>(_slm_depth_dim_i), vec2<f32>(1.0, 1.0));
-  let _slm_center_uv = clamp(in.pos.xy / _slm_bg_dim, vec2<f32>(0.0), vec2<f32>(1.0));
+  let _slm_center_uv = saturate(in.pos.xy / _slm_bg_dim);
   let _slm_center_px = clamp(vec2<i32>(floor(in.pos.xy)), vec2<i32>(0), _slm_bg_dim_i - vec2<i32>(1));
   let _slm_center_dpx = clamp(vec2<i32>(floor(_slm_center_uv * _slm_depth_dim)), vec2<i32>(0), _slm_depth_dim_i - vec2<i32>(1));
   let _slm_center_d = textureLoad(t_opaque_depth, _slm_center_dpx, 0);
@@ -308,7 +303,7 @@ export function buildSingleLayerMedium4BglOptions(input: {
   let _slm_n = select(_slm_raw_n, -_slm_raw_n, !is_front);
   let _slm_ior = max(_slm_out.ior, 1.0001);
   let _slm_rough = clamp(_slm_out.roughness, 0.04, 1.0);
-  let _slm_foam_cov = clamp(_slm_out.foam, 0.0, 1.0);
+  let _slm_foam_cov = saturate(_slm_out.foam);
   let _slm_sky_miss = clamp(select(_SLM_SKY_MISS_DISTANCE, _slm_out.maxDistanceMeters, _slm_out.maxDistanceMeters > 0.0 && _slm_out.maxDistanceMeters < 1e30), 0.001, 100000.0);
   let _slm_refr_dir = refract(-_slm_view, _slm_n, 1.0 / _slm_ior);
   let _slm_travel = select(_slm_n, normalize(_slm_refr_dir), length(_slm_refr_dir) > 1e-6);
@@ -316,7 +311,7 @@ export function buildSingleLayerMedium4BglOptions(input: {
   if (_slm_center_valid) {
     _slm_distort = _slm_travel.xy * clamp(min(_slm_center_dist, _slm_sky_miss) * 0.01, 0.0, 0.08);
   }
-  let _slm_sample_uv = clamp(_slm_center_uv + _slm_distort, vec2<f32>(0.0), vec2<f32>(1.0));
+  let _slm_sample_uv = saturate(_slm_center_uv + _slm_distort);
   let _slm_sample_px = clamp(vec2<i32>(floor(_slm_sample_uv * _slm_bg_dim)), vec2<i32>(0), _slm_bg_dim_i - vec2<i32>(1));
   let _slm_sample_dpx = clamp(vec2<i32>(floor(_slm_sample_uv * _slm_depth_dim)), vec2<i32>(0), _slm_depth_dim_i - vec2<i32>(1));
   let _slm_sample_d = textureLoad(t_opaque_depth, _slm_sample_dpx, 0);
@@ -365,7 +360,7 @@ export function buildSingleLayerMedium4BglOptions(input: {
     _slm_single_scatter_integral(_slm_sigma_s.z, _slm_sigma_t.z, _slm_path_len),
   ) * _slm_phase;
   let _slm_sky_i = max(u_view.sky_color_intensity.w, 0.0);
-  let _slm_hemi = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, clamp(0.5 + 0.5 * dot(_slm_n, vec3<f32>(0.0, 1.0, 0.0)), 0.0, 1.0));
+  let _slm_hemi = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, saturate(0.5 + 0.5 * dot(_slm_n, vec3<f32>(0.0, 1.0, 0.0))));
   var _slm_med_diffuse = _slm_hemi * _slm_sky_i;
   let _p_eval = eval_view_light_probes(in.world_pos, _slm_n);
   if (_p_eval.w > 0.0) {
@@ -395,7 +390,7 @@ export function buildSingleLayerMedium4BglOptions(input: {
   let _slm_reflection = _slm_planar.rgb + _slm_sky_refl * (1.0 - _slm_planar.a);
 ${v2PostWgsl}
   base = max(_slm_shaded, vec3<f32>(0.0));
-  alpha = clamp(_slm_out.coverage, 0.0, 1.0);
+  alpha = saturate(_slm_out.coverage);
 `;
   return {
     skinned: false,
@@ -405,7 +400,7 @@ ${v2PostWgsl}
     extraGroup1BindingsWgsl: combinedExtraBindings,
     extraVaryings: [{ name: 'medium_obj_idx', type: 'u32', interpolate: 'flat' }],
     vsExtraVaryingsWgsl: '  out.medium_obj_idx = u32(max(obj.params1.w, 0.0) + 0.5);',
-    helperWgsl: `${STRIPPED_PLANAR_REFLECTION_WGSL}\n${preamble}\n${MEDIUM_OPTICAL_HELPERS_WGSL}\n${input.helperBodyWgsl}`,
+    helperWgsl: `${KERNEL_PLANAR_REFLECTION_FUNCS_WGSL}\n${preamble}\n${MEDIUM_OPTICAL_HELPERS_WGSL}\n${input.helperBodyWgsl}`,
     fsSurfaceWgsl,
   };
 }

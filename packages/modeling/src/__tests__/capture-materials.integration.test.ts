@@ -15,7 +15,8 @@ const PACK = (
   withMaterials: boolean,
 ) => `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { AssetGuid } from '@forgeax/engine-pack/source';
-import { model, sel, textureFrom } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling';
+import { textureFrom } from '@forgeax/engine-modeling/bake';
 import { Materials } from '@forgeax/engine-render';
 export default definePack({
   schemaVersion: '2.0.0',
@@ -27,7 +28,7 @@ export default definePack({
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'shell' });
     m.uv.project({ mode: 'box', scale: 1 });
-    m.assign(sel.tag('shell'), slot);
+    m.attributes(sel.tag('shell'), { material: slot });
     const out = m.finish({ key: 'crate' });
     if (!out.ok || ${withMaterials ? 'false' : 'true'}) return out;
     const green = textureFrom(4, 4, () => [0, 1, 0, 1], { colorSpace: 'srgb' });

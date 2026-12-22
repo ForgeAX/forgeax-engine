@@ -11,6 +11,8 @@ import type {
 } from '@forgeax/engine-render';
 import {
   migrateSavedAmbientOcclusion,
+  mobileQualityRecommendation,
+  mobileSceneShortSide,
   RENDERING_REQUIREMENT_KEYS,
   renderingRequirementsOf,
   renderProfileForQuality,
@@ -84,6 +86,11 @@ export interface HostDeviceFacts {
   readonly platform: 'ios' | 'android' | 'macos' | 'windows' | 'linux' | 'unknown';
   readonly runtime?: 'browser' | 'wechat' | 'native';
   readonly model?: string;
+  /** Optional observations. Missing hardware information never implies a slow device. */
+  readonly memoryGiB?: number;
+  readonly logicalCores?: number;
+  readonly gpuFamily?: string;
+  readonly graphicsBackend?: 'webgpu' | 'webgl2' | 'vulkan' | 'metal' | 'gles';
 }
 
 /** Domain-owned constructor options, without native objects or callbacks. */
@@ -346,6 +353,10 @@ const settingsRule: Rule = {
 const matchRule: Rule = {
   platform: ['ios', 'android', 'macos', 'windows', 'linux', 'unknown'],
   model: 'string',
+  memoryGiB: 'positive',
+  logicalCores: 'integer',
+  gpuFamily: 'string',
+  graphicsBackend: ['webgpu', 'webgl2', 'vulkan', 'metal', 'gles'],
   runtime: ['browser', 'wechat', 'native'],
 };
 const selectionRule: Rule = {
@@ -559,6 +570,13 @@ function collectProfiles(
         : profile,
     ]),
   );
+  if (facts.platform === 'android' || facts.platform === 'ios') {
+    const id = facts.platform === 'ios' ? 'IOS' : 'Android';
+    const profile = profiles.get(id);
+    if (profile && mobileQualityRecommendation(facts) !== 'standard') {
+      profiles.set(id, { ...profile, defaults: { preset: 'low' } });
+    }
+  }
   const added = new Set<string>();
   for (const profile of definitions) {
     if (added.has(profile.id) || (profiles.has(profile.id) && !profile.override))
@@ -657,6 +675,39 @@ function resolveQuality(
   return { requestedGroups, effectiveGroups, preset, constraints };
 }
 
+function validateDeviceFacts(facts: HostDeviceFacts): void {
+  if (
+    !['ios', 'android', 'macos', 'windows', 'linux', 'unknown'].includes(facts.platform) ||
+    (facts.runtime !== undefined && !['browser', 'wechat', 'native'].includes(facts.runtime)) ||
+    (facts.memoryGiB !== undefined &&
+      (!Number.isFinite(facts.memoryGiB) || facts.memoryGiB <= 0)) ||
+    (facts.logicalCores !== undefined &&
+      (!Number.isSafeInteger(facts.logicalCores) || facts.logicalCores <= 0)) ||
+    (facts.gpuFamily !== undefined && typeof facts.gpuFamily !== 'string') ||
+    (facts.graphicsBackend !== undefined &&
+      !['webgpu', 'webgl2', 'vulkan', 'metal', 'gles'].includes(facts.graphicsBackend)) ||
+    (facts.model !== undefined && (typeof facts.model !== 'string' || facts.model.length === 0))
+  )
+    invalid('facts', 'Host observations must use the declared platform and runtime vocabulary');
+}
+
+function selectStartupQuality(
+  project: QualitySelection | undefined,
+  saved: QualitySelection | undefined,
+) {
+  const useSaved = saved !== undefined && project?.base.kind !== 'preset';
+  if (useSaved) validateQualitySelection(ownConfigurationData(saved));
+  const selection = ownConfigurationData(
+    useSaved
+      ? project?.groups === undefined
+        ? saved
+        : { ...saved, groups: { ...saved.groups, ...project.groups } }
+      : (project ?? { base: { kind: 'device-default' } }),
+  ) as QualitySelection;
+  validateQualitySelection(selection);
+  return { selection, useSaved };
+}
+
 /** Pure device/quality composition; no native object, environment read or global state. */
 export function resolveEngineStartup(
   input: unknown,
@@ -667,15 +718,12 @@ export function resolveEngineStartup(
   try {
     if (!Number.isSafeInteger(revision) || revision < 1)
       invalid('revision', 'a positive safe integer is required');
-    if (
-      !['ios', 'android', 'macos', 'windows', 'linux', 'unknown'].includes(facts.platform) ||
-      (facts.runtime !== undefined && !['browser', 'wechat', 'native'].includes(facts.runtime)) ||
-      (facts.model !== undefined && (typeof facts.model !== 'string' || facts.model.length === 0))
-    )
-      invalid('facts', 'Host observations must use the declared platform and runtime vocabulary');
+    validateDeviceFacts(facts);
     const definition = ownEngineConfiguration(input);
     const profiles = collectProfiles(definition.deviceProfiles ?? [], facts);
     const id = selectProfile(profiles, facts, definition.deviceProfile);
+    const mobile =
+      (facts.platform === 'android' || facts.platform === 'ios') && facts.runtime !== 'wechat';
     const chain = profileChain(id, profiles);
     const sources: Record<string, string> = {};
     let settings: EngineSettings = {};
@@ -685,16 +733,13 @@ export function resolveEngineStartup(
     }
     settings = mergeConfiguration(settings, definition.settings);
     recordSources(definition.settings, 'project', sources);
-    const selection = ownConfigurationData(
-      saved ?? definition.quality ?? { base: { kind: 'device-default' } },
-    ) as QualitySelection;
-    validateQualitySelection(selection);
-    const quality = resolveQuality(
-      chain,
-      selection,
-      saved === undefined ? 'project' : 'user',
-      sources,
-    );
+    const project = definition.quality;
+    const { selection, useSaved } = selectStartupQuality(project, saved);
+    const quality = resolveQuality(chain, selection, useSaved ? 'user' : 'project', sources);
+    if (useSaved && project?.groups) {
+      for (const group of Object.keys(project.groups))
+        sources[`quality.${group}`] = 'project-group';
+    }
     return ok(
       freezeConfiguration({
         schemaVersion: 1,
@@ -706,9 +751,15 @@ export function resolveEngineStartup(
         rendering: {
           profile: {
             ...renderProfileForQuality(
-              settings.rendering?.profile ?? renderProfileForRequirements(settings.rendering ?? {}),
+              settings.rendering?.profile ??
+                renderProfileForRequirements(settings.rendering ?? {}, mobile),
               quality.effectiveGroups,
               settings.rendering?.qualityLimits,
+              mobile
+                ? (settings.rendering?.view?.maxRenderShortSide ??
+                    mobileSceneShortSide(quality.effectiveGroups.resolution))
+                : undefined,
+              mobile,
             ),
             configurationRevision: revision,
           },

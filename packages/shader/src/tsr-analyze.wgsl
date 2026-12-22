@@ -11,13 +11,39 @@
 @group(0) @binding(10) var historyOutput: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var moireOutput: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var decimateOutput: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(19) var<storage, read> prevAtomics: array<u32>;
+@group(0) @binding(20) var<storage, read_write> reprojectionField: array<vec4<u32>>;
 
-// 800 bytes of workgroup memory: 10x10 dilated motion tile for velocity-edge walk.
 var<workgroup> analyzeDilatedMotionTile: array<vec2<f32>, 100>;
 
 fn tsrAnalyzeDilatedMotion(p: vec2<i32>, origin: vec2<i32>) -> vec2<f32> {
   let local = p - origin;
   return analyzeDilatedMotionTile[u32(local.y * 10 + local.x)];
+}
+
+fn tsrAnalyzeHasAtomics() -> bool {
+  let vp = max(vec2<u32>(params.inputSize), vec2<u32>(1u));
+  return arrayLength(&prevAtomics) >= 128u && arrayLength(&reprojectionField) >= vp.x * vp.y;
+}
+
+fn tsrAnalyzeLoadPrevAtomic(pixelPos: vec2<u32>, slice: u32, inputExtent: vec2<u32>) -> u32 {
+  let viewportMax = max(vec2<u32>(params.inputSize), vec2<u32>(1u));
+  if (any(pixelPos >= viewportMax) || !tsrIsPrevAtomicBufferPixel(pixelPos, inputExtent)) { return 0u; }
+  let idx = tsrPrevAtomicBufferIndex(pixelPos, slice, inputExtent);
+  let cap = arrayLength(&prevAtomics);
+  if (idx >= cap) { return 0u; }
+  return prevAtomics[idx];
+}
+
+fn tsrAnalyzeLoadRf(idx: u32) -> vec4<u32> {
+  if (idx >= arrayLength(&reprojectionField)) { return vec4<u32>(0u); }
+  return reprojectionField[idx];
+}
+
+fn tsrAnalyzeStoreRf(idx: u32, word: vec4<u32>) {
+  if (idx < arrayLength(&reprojectionField)) {
+    reprojectionField[idx] = word;
+  }
 }
 
 @compute @workgroup_size(8, 8)
@@ -26,7 +52,6 @@ fn tsr_analyze(@builtin(global_invocation_id) id: vec3<u32>,
   let inputExtent = vec2<i32>(params.inputSize);
   let maxIn = inputExtent - vec2<i32>(1);
 
-  // Unrolled 10x10 = 100 dilated motion tile load (2 slots max, zero integer division).
   let dilatedOrigin = vec2<i32>(group.xy * 8u) - vec2<i32>(1);
   let dy0 = (lane * 6554u) >> 16u;
   let dx0 = lane - dy0 * 10u;

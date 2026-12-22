@@ -28,7 +28,7 @@ export function referenceGpuRecipe(role: CloudTextureRole, values: CloudTextureV
         const centerY = [0.52, 0.46, 0.5][channel]!;
         return `${density}
   let envelope${channel} = 1.0-1.1*length(sin(3.14159265359*(q.xy-vec2f(${centerX},${centerY}))));
-  let lane${channel} = clamp(0.5+${f(values.maskContrast)}*(smoothstep(0.0,0.9,envelope${channel}+0.35*(density${channel}-0.5))-0.5),0.0,1.0);`;
+  let lane${channel} = saturate(0.5+${f(values.maskContrast)}*(smoothstep(0.0,0.9,envelope${channel}+0.35*(density${channel}-0.5))-0.5));`;
       }
       const threshold = 0.69 - values.patternCoverage * 0.48 + [0.015, -0.045, -0.025, -0.025][channel]!;
       return `${density}\n  let lane${channel} = smoothstep(${f(threshold)},${f(threshold + (channel === 2 ? 0.5 : 0.37))},density${channel});`;

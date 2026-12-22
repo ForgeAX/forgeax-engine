@@ -196,6 +196,11 @@ it.each([
     await draw();
     (await recorder.frameBoundary()).unwrap();
     const inspection = renderer.inspect();
+    expect(inspection.renderScene).toBeDefined();
+    expect(renderer.inspect({ fields: ['temporal'] })).not.toHaveProperty('renderScene');
+    expect(renderer.inspect({ fields: ['renderScene'] }).renderScene).toEqual(
+      inspection.renderScene,
+    );
     const stageFacts = JSON.stringify({
       output: inspection.output,
       passes: inspection.perFramePassNames,
@@ -304,9 +309,10 @@ it.each([
         const height = attachment.height ?? 0;
         const pixel = (x: number) =>
           Math.floor((32.5 * height) / 64) * width + Math.floor(((x + 0.5) * width) / 64);
-        if (attachment.format === 'r32uint') {
+        if (attachment.format === 'r32uint' || attachment.format === 'rg32uint') {
+          const stride = attachment.format === 'rg32uint' ? 8 : 4;
           expect({ width, height }).toEqual({ width: 64 * scale, height: 64 * scale });
-          return (x: number) => bytes.getUint32(pixel(x) * 4, true);
+          return (x: number) => bytes.getUint32(pixel(x) * stride, true);
         }
         expect({ width, height }).toEqual({ width: 64, height: 64 });
         return (x: number, channel: number) =>

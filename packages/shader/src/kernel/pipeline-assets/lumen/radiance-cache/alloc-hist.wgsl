@@ -10,12 +10,26 @@ __FX_TPL_0__
 @group(0) @binding(3) var<storage, read> rc_free_list: array<u32>;
 @group(0) @binding(4) var<storage, read_write> rc_ctrl: array<atomic<i32>>;
 
-fn rc_priority_bucket(last_traced: u32, frame_num: u32, clipmap: u32) -> u32 {
+fn rc_priority_bucket(
+  last_traced: u32,
+  frame_num: u32,
+  clipmap: u32,
+  stale_global: bool,
+  stale_local: bool,
+  local_jump: bool,
+) -> u32 {
   if (last_traced == RC_FRAME_NEVER_TRACED) {
     return 0u;
   }
+  if (stale_global || (stale_local && local_jump)) {
+    return 1u;
+  }
+  // UE 5.9.0 LumenRadianceCacheUpdate.usf:280-284: preserve strict age / (clipmap + 1) LRU
+  // ordering across buckets 1..15 during smooth local-light motion without flat-bucket collapse
+  // or 1/4-res downsampling.
   let age = max(select(1u, frame_num - last_traced, frame_num > last_traced), 1u);
-  let weighted = max(age / (clipmap + 1u), 1u);
+  let boosted_age = select(age, age * 8u, stale_local);
+  let weighted = max(boosted_age / (clipmap + 1u), 1u);
   let l2 = min(firstLeadingBit(weighted), 14u);
   return clamp(15u - l2, 1u, 15u);
 }
@@ -84,8 +98,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   if (entry < max_probes) {
-    let last_traced = rc_meta[entry].frames.y;
-    let bucket = rc_priority_bucket(last_traced, frame_num, clipmap);
+    let m = rc_meta[entry];
+    let last_traced = m.frames.y;
+    let rc_epoch = u_rc.params5.x;
+    let local_rc_frame = u_rc.params5.y;
+    var stale_local = false;
+    if (local_rc_frame != 0u && last_traced < local_rc_frame && u_rc.local_dirty_sphere.w > 0.0) {
+      let spacing = u_rc.clipmap_origin[clipmap].w;
+      let probe_center = (vec3<f32>(m.world_cell_level.xyz) + vec3<f32>(0.5)) * spacing;
+      stale_local = length(probe_center - u_rc.local_dirty_sphere.xyz) <= u_rc.local_dirty_sphere.w + spacing * 2.0;
+    }
+    let stale_global = (rc_epoch != 0u) && (m.reserved.y != rc_epoch);
+    let local_jump = u_rc.params5.z != 0u;
+    let bucket = rc_priority_bucket(last_traced, frame_num, clipmap, stale_global, stale_local, local_jump);
     atomicAdd(&rc_ctrl[16u + bucket], 1);
   }
 }

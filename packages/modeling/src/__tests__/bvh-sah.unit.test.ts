@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { TriangleBvh } from '../compute/bvh';
 import { model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 /**
@@ -28,12 +29,12 @@ function scene(): { positions: Float32Array; indices: Uint32Array } {
       center: [-0.17 + i * 0.03, 0.05, 0],
     });
   }
+  const mesh = m.readSnapshot();
   const positions: number[] = [];
-  for (const f of m.editMesh.faces()) {
-    const vs = m.editMesh.faceVertices(f);
+  for (const f of mesh.faces()) {
+    const vs = mesh.faceVertices(f);
     for (let k = 1; k + 1 < vs.length; k++) {
-      for (const v of [vs[0], vs[k], vs[k + 1]] as number[])
-        positions.push(...m.editMesh.position(v));
+      for (const v of [vs[0], vs[k], vs[k + 1]] as number[]) positions.push(...mesh.position(v));
     }
   }
   return {
@@ -105,7 +106,7 @@ describe('TriangleBvh SAH on faceted shapes: on- and off-surface queries (gate)'
   function faceted() {
     const m = model();
     m.box({ size: [0.4, 0.3, 0.3] });
-    m.rotate(sel.all(), 'y', 17);
+    m.transform(sel.all(), rotateMatrix('y', 17));
     const sphere = model();
     sphere.sphere({ radius: 0.2, widthSegments: 32, heightSegments: 24, center: [0.5, 0, 0] });
     m.append(sphere);

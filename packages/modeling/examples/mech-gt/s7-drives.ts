@@ -1,4 +1,5 @@
 import { type Angles, type JointSpec, type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { localGear, localHydraulicCylinder, localRack } from '../local-hardware.ts';
 import { carFormFrames, rotation } from './pose.ts';
 import { MECH } from './proportions.ts';
@@ -75,8 +76,8 @@ function minimalRotation(a: V3, b: V3): Rows3 {
 export function orient(m: Model, faces: ReturnType<typeof sel.all>, y: V3, z: V3, origin: V3): void {
   const x = cross(y, z);
   const e = eulerOf([[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]);
-  for (const axis of ['x', 'y', 'z'] as const) if (e[axis] !== 0) m.rotate(faces, axis, e[axis]);
-  m.translate(faces, [...origin]);
+  for (const axis of ['x', 'y', 'z'] as const) if (e[axis] !== 0) m.transform(faces, rotateMatrix(axis, e[axis]));
+  m.transform(faces, translateMatrix([...origin]));
 }
 
 const TABLE = new Map(MECH.joints.map((j) => [j.name, j]));
@@ -204,11 +205,11 @@ export function cylinder(m: Model, name: string, carrier: string, driven: string
   const closed = fixedLength(size.bore) + size.stroke;
   const c = localHydraulicCylinder({ bore: size.bore, rod: size.bore * 0.55, stroke: size.stroke, extension: (d0 - closed) / size.stroke, segments: 16, name });
   m.append(c.model, { tag: name });
-  m.translate(sel.tag(name), scale(c.anchors.baseEye as V3, -1) as [number, number, number]);
+  m.transform(sel.tag(name), translateMatrix(scale(c.anchors.baseEye as V3, -1) as [number, number, number]));
   const y = unit(sub(eye, base));
   orient(m, sel.tag(name), y, across(pinAxis, y), base);
-  m.tag(sel.tag(name).and(sel.createdBy(`${name}-barrel`).or(sel.createdBy(`${name}-eye`))), `s7:${name}-barrel`);
-  m.tag(sel.tag(name).and(sel.createdBy(`${name}-rod`).or(sel.createdBy(`${name}-rod-eye`))), `s7:${name}-rod`);
+  m.attributes(sel.tag(name).and(sel.createdBy(`${name}-barrel`).or(sel.createdBy(`${name}-eye`))), { tag: `s7:${name}-barrel` });
+  m.attributes(sel.tag(name).and(sel.createdBy(`${name}-rod`).or(sel.createdBy(`${name}-rod-eye`))), { tag: `s7:${name}-rod` });
   const rod = `${name}-rod`;
   const pad = ([lo, hi]: readonly [number, number]): [number, number] => [lo - 1, hi + 1];
   return {
@@ -255,7 +256,7 @@ export function gearPair(m: Model, name: string, carrier: string, driven: string
   m.append(wheel.model, { tag: `s7:gear-${name}` });
   orient(m, sel.tag(`s7:gear-${name}`), cross(a, dir), a, center);
   m.append(pinion.model, { tag: `s7:pinion-${name}` });
-  m.rotate(sel.tag(`s7:pinion-${name}`), 'z', 180 - 180 / GEAR.pinion);
+  m.transform(sel.tag(`s7:pinion-${name}`), rotateMatrix('z', 180 - 180 / GEAR.pinion));
   const at = add(center, scale(dir, distance));
   orient(m, sel.tag(`s7:pinion-${name}`), cross(a, dir), a, at);
   const ratio = -GEAR.wheel / GEAR.pinion;
@@ -321,10 +322,10 @@ export function rackPinion(m: Model, name: string, carrier: string, driven: stri
   const gap = 1.5 * pitch;
   const center = add(start, scale(y, r));
   m.append(rack.model, { tag: `s7:rack-${name}` });
-  m.translate(sel.tag(`s7:rack-${name}`), [-gap, 0, 0]);
+  m.transform(sel.tag(`s7:rack-${name}`), [1, 0, 0, -gap, 0, 1, 0, 0, 0, 0, 1, 0]);
   orient(m, sel.tag(`s7:rack-${name}`), y, z, start);
   m.append(pinion.model, { tag: `s7:pinion-${name}` });
-  m.rotate(sel.tag(`s7:pinion-${name}`), 'z', -90);
+  m.transform(sel.tag(`s7:pinion-${name}`), rotateMatrix('z', -90));
   orient(m, sel.tag(`s7:pinion-${name}`), y, z, center);
   const turn = (Math.abs(travel) / r) * (180 / Math.PI) + 1;
   return {

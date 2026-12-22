@@ -12,7 +12,7 @@ import {
   addKernelDeferredSsrPasses,
   addOpaqueScenePass,
   addVirtualShadowMapDebugViewportPass,
-  addVirtualShadowMapDeferredPasses,
+  addVirtualShadowMapPasses,
   addVisibilityBufferGBufferPasses,
   type DeferredGBufferTargets,
   ensureSharedViewHzb,
@@ -514,13 +514,14 @@ function addDeferredGeometryLane(
     allocated.targets.extras.deferredAoWritten !== undefined
       ? effectiveDgbuf
       : { ...effectiveDgbuf, screenAo: undefined };
-  const vsmRes = addVirtualShadowMapDeferredPasses(
+  const vsmRes = addVirtualShadowMapPasses(
     builder,
     topology.virtualShadowMap === true,
     allocated.mainDepth,
     litDgbuf,
     allocated.contactMask,
-    topology.renderScale,
+    resolveInternalSceneSizeDesc(topology),
+    allocated.targets,
   );
   if (!vsmRes.ok) return vsmRes;
   const litRes = addDeferredLightingPass(

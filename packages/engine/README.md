@@ -78,11 +78,18 @@ before removing a recorded edge.
 `--write --accept-increase`; a name may have only one recorded owner entry.
 
 The focused `@forgeax/engine-*` packages remain physical ownership units.
-The official npm tarball includes their complete locked runtime dependency graph
-through standard `bundledDependencies`, with unpatched, single-version third-party
-platform leaves pinned as optional registry dependencies. Installation never needs separately
-published focused-package versions. Generated ESM facades retain focused imports;
-shipping one tarball does not eagerly import every capability into a game.
+The official npm tarball bundles every internal `@forgeax/*` owner, patched
+dependency, and script-bearing package through standard `bundledDependencies`,
+while keeping unpatched, single-version third-party registry packages as exact
+`dependencies` / `optionalDependencies`. Installation never needs separately
+published focused-package versions. Because third-party dependencies are
+resolved by the package manager at install time, always install the `.tgz` with
+`npm` or `pnpm` (for example `npm install -g ./forgeax-engine-<version>.tgz` or
+`npm install --prefix <dir> ./forgeax-engine-<version>.tgz`) rather than
+extracting the archive and invoking `dist/bin/forgeax.mjs` directly or running
+`npm install` inside the extracted folder. Generated ESM facades retain focused
+imports; shipping one tarball does not eagerly import every capability into a
+game.
 The cross-platform npm archive bundles portable JS and WASM payloads rather than
 OS-specific Node-API `.node` addons; Node desktop RenderKernel probes
 (`@forgeax/engine/render-kernel/native`) resolve `forgeax-native.<platform>-<arch>.node`

@@ -162,6 +162,7 @@ function normalizeWaterZoneInput(raw: Readonly<Record<string, unknown>>): Record
     {
       tileSizeM,
       farMaterialGuid: raw.farExtentM !== undefined ? WaterContent.materials.far : undefined,
+      farWaterLevelM: raw.farOwnerBodyGuid !== undefined ? 0 : undefined,
       tessellationFactor: 6,
       lodScale: 1,
     },

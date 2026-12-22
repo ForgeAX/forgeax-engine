@@ -1,3 +1,4 @@
+import { addSupportLoops, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { type Model, model, sel } from '@forgeax/engine-modeling';
 
 /**
@@ -8,8 +9,8 @@ import { type Model, model, sel } from '@forgeax/engine-modeling';
 export function buildCrease(support: boolean): Model {
   const panel = model();
   panel.plane({ width: 0.4, height: 0.3, widthSegments: 8, heightSegments: 6 });
-  panel.rotate(sel.inBox([-1, 0.001, -1], [1, 1, 1], { by: 'centroid' }), 'x', 40);
-  if (support) panel.supportLoops(sel.edges.dihedral('>', 20), { offset: [0.002, 0.005] });
+  panel.transform(sel.inBox([-1, 0.001, -1], [1, 1, 1], { by: 'centroid' }), rotateMatrix('x', 40));
+  if (support) addSupportLoops(panel, sel.edges.dihedral('>', 20), { offset: [0.002, 0.005] });
   panel.subdivide(undefined, { levels: 2 });
   panel.uv.project({ mode: 'box', scale: 1 });
   return panel;

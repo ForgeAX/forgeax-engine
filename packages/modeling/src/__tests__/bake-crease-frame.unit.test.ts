@@ -20,19 +20,22 @@ function kinked() {
   m.plane({ width: 0.2, height: 0.2, widthSegments: 2, heightSegments: 1 });
   for (const v of m.editMesh.vertices()) {
     const [x, y, z] = m.editMesh.position(v);
-    m.editMesh.setPosition(v, x, y, z + SLOPE * Math.abs(x));
+    m.editSnapshot(m.readSnapshot(), (__draft) => {
+      __draft.setPosition(v, x, y, z + SLOPE * Math.abs(x));
+    }).unwrap();
   }
   return m;
 }
 
 function planarUv(m: ReturnType<typeof kinked>) {
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot().clone();
   for (const f of mesh.faces()) {
     for (const h of mesh.faceHalves(f)) {
       const [x, y] = mesh.position(mesh.hVert[h] as number);
       mesh.setCorner('uv0', h, [x / 0.2 + 0.5, y / 0.2 + 0.5]);
     }
   }
+  m.importMesh(mesh).unwrap();
 }
 
 describe('crease frame: hard detail on a smooth low-poly (invariant)', () => {

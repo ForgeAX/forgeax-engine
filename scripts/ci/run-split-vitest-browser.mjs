@@ -25,6 +25,7 @@ const defaultGroupConcurrency = 1;
 const maxGroupConcurrency = 3;
 const browserGroupTimeoutMs = 300_000;
 const directLightBrowserGroupTimeoutMs = 420_000;
+const executionModeEquivalenceBrowserGroupTimeoutMs = 420_000;
 const previewBrowserGroupTimeoutMs = 420_000;
 const surfaceProvenanceBrowserGroupTimeoutMs = 360_000;
 const generatedLodBrowserGroupTimeoutMs = 630_000;
@@ -673,13 +674,15 @@ function browserGroupBudget(group, surfaceProvenance, startedAt) {
     ? instancingStaticBrowserGroupTimeoutMs
     : group.includes(directLightBrowserFile)
       ? directLightBrowserGroupTimeoutMs
-      : surfaceProvenance
-        ? surfaceProvenanceBrowserGroupTimeoutMs
-        : group.includes(generatedLodBrowserFile)
-          ? generatedLodBrowserGroupTimeoutMs
-          : group.some((file) => file.startsWith('apps/preview/'))
-            ? previewBrowserGroupTimeoutMs
-            : browserGroupTimeoutMs;
+      : group.includes(executionModeEquivalenceBrowserFile)
+        ? executionModeEquivalenceBrowserGroupTimeoutMs
+        : surfaceProvenance
+          ? surfaceProvenanceBrowserGroupTimeoutMs
+          : group.includes(generatedLodBrowserFile)
+            ? generatedLodBrowserGroupTimeoutMs
+            : group.some((file) => file.startsWith('apps/preview/'))
+              ? previewBrowserGroupTimeoutMs
+              : browserGroupTimeoutMs;
   return startedAt === undefined
     ? budget
     : Math.max(1, budget - Math.ceil(performance.now() - startedAt));
@@ -732,7 +735,8 @@ export async function runGroup({
     FORGEAX_BROWSER_CROSS_ORIGIN_ISOLATED: group.some(
       (file) =>
         file === 'packages/app/__tests__/worker-policy.browser.test.ts' ||
-        file === 'packages/app/__tests__/engine-worker-asset-loss.browser.test.ts',
+        file === 'packages/app/__tests__/engine-worker-asset-loss.browser.test.ts' ||
+        file === executionModeEquivalenceBrowserFile,
     )
       ? '1'
       : '0',

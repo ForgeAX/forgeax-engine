@@ -145,15 +145,11 @@ test('the automated Dawn matrix leaves the complete transmission partitions with
 
 test('Engine Coverage retains geometry publication and leaves internal kernel matrices with Modeling', () => {
   const excluded = new Set(coreDeferredCoverageFiles(core));
-  for (const file of [
-    'packages/modeling/src/brep/__tests__/ssi/ssi-nurbs-analytic.unit.test.ts',
-    'packages/modeling/src/quad/__tests__/integer-flow.unit.test.ts',
-  ]) {
+  for (const file of ['packages/modeling/src/quad/__tests__/integer-flow.unit.test.ts']) {
     assert.ok(excluded.has(file), file);
     assert.ok(!coreDeferredCoverageFiles({}).includes(file), file);
   }
   for (const file of [
-    'packages/modeling/src/brep/__tests__/tessellate.unit.test.ts',
     'packages/modeling/src/quad/__tests__/quad-subpath-api.unit.test.ts',
     ...dailyModelingStressFiles,
     ...modelingDeferred.map(({ retained }) => retained),
@@ -333,7 +329,7 @@ test('coverage core compacts only reviewed Modeling showcases and uses fresh par
   }
   for (const file of [
     'src/__tests__/bevel-spike.unit.test.ts',
-    'src/__tests__/pin-joint.unit.test.ts',
+    'src/__tests__/pipe-weld-joints.unit.test.ts',
     'src/__tests__/highlight-joints.unit.test.ts',
     'examples/patch-network/__tests__/patch-network.unit.test.ts',
   ]) {

@@ -16,6 +16,7 @@ __FX_TPL_1__
 @group(1) @binding(2) var s_albedo: sampler;
 @group(1) @binding(6) var t_occlusion: texture_2d<f32>;__FX_TPL_2__
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;__FX_TPL_3__
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 
 __FX_TPL_4____FX_TPL_5__
@@ -52,7 +53,7 @@ __FX_TPL_12__  let world_pos = model_mat * vec4<f32>(local_pos, 1.0);
   out.alpha_mul = select(1.0, obj.params0.a, obj.params0.w > 0.0);
   out.world_pos = world_pos.xyz;
   out.local_pos = local_pos;
-  out.v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
+  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
   return out;
 }
 
@@ -71,7 +72,7 @@ fn fs_shadow(in: ShadowCustomVsOut) {
   );
   let eff_tex_a = select(tex_a, tex_a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.alpha_mul * v_a, 0.0, 1.0);
+  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.alpha_mul * v_a);
   let ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
   let ah_t = alphaHashThreshold(in.local_pos, ah_deriv);
   if (u_view.clip_meta.x > 0.5) {

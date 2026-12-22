@@ -8,7 +8,7 @@ fn shadow_dir_point_compare(
 ) -> f32 {
   let center_px = vec2<f32>(texel_coord) + vec2<f32>(0.5);
   let plane_dz = dot(grad_px, center_px - origin_px);
-  let ref_d = clamp(depth + max(0.0, plane_dz), 0.0, 1.0);
+  let ref_d = saturate(depth + max(0.0, plane_dz));
   let stored = textureLoad(t_shadow_csm, texel_coord, layer, 0);
   return select(0.0, 1.0, ref_d > stored || stored <= 0.0);
 }

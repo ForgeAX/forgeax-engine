@@ -133,7 +133,11 @@ function evaluateSignalLayerColor(
     return [speedNorm, jMag, rec.velocity.hasDilateOffset ? 0.9 : gray * 0.3];
   }
   if (layer === 'thin-geometry-mask') {
-    return tintOverlay(gray, [1.0, 1.0, 0.15], Math.min(1, rec.antiFlicker.thinGeometryRelaxation));
+    if (rec.stage235?.fieldProvenance.thinGeometry === 'missing') {
+      return [0.9, 0.1, 0.9];
+    }
+    const w = rec.stage235?.historyRelaxationWeight ?? rec.antiFlicker.thinGeometryRelaxation;
+    return tintOverlay(gray, [1.0, 1.0, 0.15], Math.min(1, w));
   }
   if (layer === 'reference-diff') {
     return tintOverlay(

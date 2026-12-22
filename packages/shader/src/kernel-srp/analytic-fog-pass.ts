@@ -1,11 +1,3 @@
-import {
-  ANALYTIC_FOG_1X_WGSL,
-  ANALYTIC_FOG_MSAA_WGSL,
-  ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL,
-} from '../kernel/index.js';
-
-export { ANALYTIC_FOG_1X_WGSL, ANALYTIC_FOG_MSAA_WGSL, ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL };
-
 // Dedicated Post-Opaque, Pre-Cloud/Pre-Transparent Opaque Fog Pass (`addOpaqueFogPasses`):
 //   - Restores `9f09ae2490~1:packages/render/src/pipeline/analytic-fog-pass.ts` and
 //     `7122a08ab8~1:packages/shader/src/analytic-fog.wgsl` on `KernelRenderGraph`
@@ -20,7 +12,20 @@ export { ANALYTIC_FOG_1X_WGSL, ANALYTIC_FOG_MSAA_WGSL, ANALYTIC_FOG_REVERSE_Z_LI
 //   - Exports `forwardOpaqueFogSplit` (`main` -> `addOpaqueFogPasses` -> `main-unfogged`) and
 //     infinite Reverse-Z safe depth linearizer (`DTL-P0-6`).
 
-import { ATMOSPHERE_COMPOSE_MSAA_WGSL, ATMOSPHERE_COMPOSE_WGSL } from '../atmosphere-source.js';
+import {
+  ATMOSPHERE_COMPOSE_MSAA_OCCLUSION_WGSL,
+  ATMOSPHERE_COMPOSE_MSAA_WGSL,
+  ATMOSPHERE_COMPOSE_OCCLUSION_WGSL,
+  ATMOSPHERE_COMPOSE_WGSL,
+} from '../atmosphere-source.js';
+import {
+  ANALYTIC_FOG_1X_OCCLUSION_WGSL,
+  ANALYTIC_FOG_1X_WGSL,
+  ANALYTIC_FOG_MSAA_OCCLUSION_WGSL,
+  ANALYTIC_FOG_MSAA_WGSL,
+  ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL,
+} from '../kernel/index.js';
+import { createAtmosphereCompositionBindings } from './atmosphere-composition-bindings.js';
 import { extractProjectionNearFar } from './depth-pyramid.js';
 import {
   ATMOSPHERE_COMPOSITION_PASS_NAME,
@@ -28,12 +33,13 @@ import {
   type KernelGraphAtmosphereBundle,
   readGraphAtmosphereBundle,
 } from './features/atmosphere-sky-feature.js';
+import { LIGHT_SHAFT_OCCLUSION_EXTRA_KEY } from './features/light-shafts-feature.js';
+import { packFogExclusion } from './height-fog-range.js';
 import type {
   KernelAssetApi,
   KernelColorTargetDesc,
   KernelGraphColorAttachment,
   KernelGraphTextureHandle,
-  KernelGraphTextureRef,
   KernelPipelineTargets,
   KernelRenderFeature,
   KernelRenderFeatureStage,
@@ -44,6 +50,8 @@ import { type KernelError, ok, type Result } from './kernel-primitives.js';
 import { kernelMat4Invert } from './math.js';
 import type { KernelStandardPipelineFrame } from './types.js';
 
+export { ANALYTIC_FOG_1X_WGSL, ANALYTIC_FOG_MSAA_WGSL, ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL };
+
 export const OPAQUE_FOG_FEATURE_NAME = 'kernel.opaque-fog';
 const ANALYTIC_FOG_STAGE_LABEL = 'analytic-fog';
 
@@ -53,6 +61,8 @@ export const ANALYTIC_FOG_POST_PROCESS_ID = 'forgeax.analytic-fog';
 
 /** Canonical `struct View` size matching `@forgeax/engine-shader` `common.wgsl` (1408 B). */
 const VIEW_UNIFORM_FLOATS = 352;
+const VIEW_FOG_SUN_SCATTER_FLOAT = 324;
+const VIEW_PRE_EXPOSURE_FLOAT = 327;
 
 /** Premultiplied alpha blend for standalone `analytic-fog`: `out = fog.rgb + dst.rgb * (1 - fog.a)`. */
 export const ANALYTIC_FOG_BLEND_STATE: GPUBlendState = Object.freeze({
@@ -193,7 +203,7 @@ function packAnalyticFogProjection(
   frame: KernelStandardPipelineFrame,
   invVpScratch: Float32Array,
 ): void {
-  const vp = frame.camera.unjitteredViewProj ?? frame.camera.viewProj;
+  const vp = frame.camera.viewProj;
   if (vp.length >= 16) {
     out.set(vp.subarray(0, 16), 0);
     kernelMat4Invert(vp, invVpScratch);
@@ -248,6 +258,7 @@ function packAnalyticFogMedium(out: Float32Array, frame: KernelStandardPipelineF
     out[291] = frame.elapsedSeconds ?? 0;
     out[320] = fog.skyOpacity ?? 1;
     out[321] = 0;
+    out[VIEW_FOG_SUN_SCATTER_FLOAT] = Math.max(0, fog.sunScatter ?? 0);
   }
   out[351] = frame.camera.fogStartsAtMirror === true ? 1 : 0;
 }
@@ -280,7 +291,7 @@ export function packAnalyticFogViewUniform(
   out[27] = frame.height;
 
   packAnalyticFogMedium(out, frame);
-  out[327] =
+  out[VIEW_PRE_EXPOSURE_FLOAT] =
     frame.preExposure !== undefined && Number.isFinite(frame.preExposure) && frame.preExposure > 0
       ? frame.preExposure
       : 1.0;
@@ -288,12 +299,17 @@ export function packAnalyticFogViewUniform(
 
 /** Lazy shader cache shared across `addAnalyticFogPass` and `addOpaqueFogPasses`. */
 export interface OpaqueFogShaderCache {
-  getAnalyticFogShader(format: GPUTextureFormat, sampleCount: 1 | 4): ShaderProgramId | undefined;
+  getAnalyticFogShader(
+    format: GPUTextureFormat,
+    sampleCount: 1 | 4,
+    hasLightShaftOcclusion?: boolean,
+  ): ShaderProgramId | undefined;
   getAtmosphereComposeShader(
     kind: 'extinction' | 'inscatter' | 'fast',
     format: GPUTextureFormat,
     supportsCompute: boolean,
     sampleCount: 1 | 4,
+    hasLightShaftOcclusion?: boolean,
   ): ShaderProgramId | undefined;
   dispose(): void;
 }
@@ -331,11 +347,17 @@ function registerCachedShader(
 export function createOpaqueFogShaderCache(assets: KernelAssetApi): OpaqueFogShaderCache {
   const cache = new Map<string, ShaderProgramId>();
   return {
-    getAnalyticFogShader(format, sampleCount) {
+    getAnalyticFogShader(format, sampleCount, occ = false) {
       const msaa = sampleCount === 4;
-      const key = `af:${format}:${sampleCount}`;
+      const key = `af:${format}:${sampleCount}:${occ}`;
       return registerCachedShader(assets, cache, key, {
-        code: msaa ? ANALYTIC_FOG_MSAA_WGSL : ANALYTIC_FOG_1X_WGSL,
+        code: occ
+          ? msaa
+            ? ANALYTIC_FOG_MSAA_OCCLUSION_WGSL
+            : ANALYTIC_FOG_1X_OCCLUSION_WGSL
+          : msaa
+            ? ANALYTIC_FOG_MSAA_WGSL
+            : ANALYTIC_FOG_1X_WGSL,
         vertexEntryPoint: 'vs_main',
         fragmentEntryPoint: msaa ? 'fs_msaa' : 'fs_main',
         colorTargets: [{ format, blendState: ANALYTIC_FOG_BLEND_STATE }],
@@ -343,9 +365,16 @@ export function createOpaqueFogShaderCache(assets: KernelAssetApi): OpaqueFogSha
         label: msaa ? 'forgeax::analytic-fog-msaa' : 'forgeax::analytic-fog',
       });
     },
-    getAtmosphereComposeShader(kind, format, supportsCompute, sampleCount) {
+    getAtmosphereComposeShader(
+      kind,
+      format,
+      supportsCompute,
+      sampleCount,
+      hasLightShaftOcclusion = false,
+    ) {
+      const occ = hasLightShaftOcclusion && kind !== 'extinction';
       const msaa = sampleCount === 4;
-      const key = `ac:${kind}:${format}:${supportsCompute ? 1 : 0}:${sampleCount}`;
+      const key = `ac:${occ}:${kind}:${format}:${supportsCompute ? 1 : 0}:${sampleCount}`;
       const entry =
         kind === 'fast'
           ? supportsCompute
@@ -365,7 +394,13 @@ export function createOpaqueFogShaderCache(assets: KernelAssetApi): OpaqueFogSha
             ? ATMOSPHERE_EXTINCTION_BLEND_STATE
             : ATMOSPHERE_INSCATTER_BLEND_STATE;
       return registerCachedShader(assets, cache, key, {
-        code: msaa ? ATMOSPHERE_COMPOSE_MSAA_WGSL : ATMOSPHERE_COMPOSE_WGSL,
+        code: occ
+          ? msaa
+            ? ATMOSPHERE_COMPOSE_MSAA_OCCLUSION_WGSL
+            : ATMOSPHERE_COMPOSE_OCCLUSION_WGSL
+          : msaa
+            ? ATMOSPHERE_COMPOSE_MSAA_WGSL
+            : ATMOSPHERE_COMPOSE_WGSL,
         vertexEntryPoint: 'atmosphere_compose_vs',
         fragmentEntryPoint: entry,
         colorTargets: [{ format, blendState }],
@@ -383,6 +418,7 @@ export function createOpaqueFogShaderCache(assets: KernelAssetApi): OpaqueFogSha
 }
 
 export interface AddAnalyticFogPassInput {
+  readonly targets?: KernelPipelineTargets | undefined;
   readonly shaders: OpaqueFogShaderCache;
   readonly color: KernelGraphTextureHandle;
   /** Optional single-sample resolve target when fogging 4x MSAA color right before resolve. */
@@ -406,6 +442,7 @@ export function addAnalyticFogPass(
 ): Result<void, KernelError> {
   const sampleCount: 1 | 4 = input.sampleCount === 4 ? 4 : 1;
   const resolveTarget = sampleCount === 4 ? input.resolveTarget : undefined;
+  const occ = input.targets?.extras?.[LIGHT_SHAFT_OCCLUSION_EXTRA_KEY];
   const depthBinding = sampleCount === 4 ? 2 : 1;
   const depthView = builder.view(input.depth, { aspect: 'depth-only' });
   const uboF32 = new Float32Array(VIEW_UNIFORM_FLOATS);
@@ -420,94 +457,34 @@ export function addAnalyticFogPass(
     storeOp: resolveTarget !== undefined ? 'auto' : 'store',
   };
 
+  const active = (frame: KernelStandardPipelineFrame) => {
+    if (input.when !== undefined && !input.when(frame)) return false;
+    return frame.fog !== undefined && frame.fog.mode !== 'none';
+  };
   return builder.addRasterPass(input.passName ?? ANALYTIC_FOG_STAGE_LABEL, {
-    when: (frame) => {
-      if (input.when !== undefined && !input.when(frame)) return false;
-      return frame.fog !== undefined && frame.fog.mode !== 'none';
-    },
-    reads: [depthView],
+    when: active,
+    reads: occ ? [depthView, occ] : [depthView],
     colorAttachments: [attachment],
     prepare(frame, res) {
       packAnalyticFogViewUniform(uboF32, frame, invVpScratch);
+      packFogExclusion(uboF32, frame, input.targets);
       const slice = res.writeUniform(uboBytes);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, slice.offset, slice.length);
       res.bindTexture(b, depthBinding, depthView);
+      if (occ) {
+        res.bindTexture(b, 3, occ);
+        b.bindSampler(4, frame.postSampler);
+      }
       bg = b.finish();
     },
-    encode(pass) {
+    encode(pass, frame) {
+      if (!active(frame)) return;
       if (bg === 0) return;
-      const sh = input.shaders.getAnalyticFogShader(input.color.format, sampleCount);
+      const sh = input.shaders.getAnalyticFogShader(input.color.format, sampleCount, !!occ);
       if (sh !== undefined) pass.drawFullscreen(sh, bg as BindingSetId);
     },
   });
-}
-
-function collectAtmosphereCompositionReads(
-  depthView: KernelGraphTextureRef,
-  atmosphere: KernelGraphAtmosphereBundle,
-): KernelGraphTextureRef[] {
-  const optional = atmosphere.supportsCompute
-    ? [atmosphere.aerialPerspective, atmosphere.aerialTransmittance, atmosphere.aerialFast]
-    : [atmosphere.packedMedium, atmosphere.packedAerial, atmosphere.packedAerialFast];
-  return [
-    depthView,
-    atmosphere.transmittance,
-    atmosphere.multipleScattering,
-    atmosphere.distantSkyLight,
-    ...optional.filter((h): h is KernelGraphTextureHandle => h !== undefined),
-  ];
-}
-
-function bindAtmosphereComposition(
-  frame: KernelStandardPipelineFrame,
-  res: Parameters<
-    NonNullable<
-      Parameters<
-        KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
-      >[1]['prepare']
-    >
-  >[1],
-  depthView: KernelGraphTextureRef,
-  atmosphere: KernelGraphAtmosphereBundle,
-  uboF32: Float32Array,
-  uboBytes: Uint8Array,
-): number {
-  atmosphere.packViewUniform(uboF32, frame, { ownsOpaqueFog: true });
-  const slice = res.writeUniform(uboBytes);
-  const b = res.beginBindingSet();
-  b.bindUniformSlice(0, slice.offset, slice.length);
-  res.bindTexture(b, 1, depthView);
-  const isFast = atmosphere.isFastAerialPerspective();
-  if (atmosphere.supportsCompute) {
-    if (isFast && atmosphere.aerialFast !== undefined) {
-      res.bindTexture(b, 4, atmosphere.aerialFast);
-      res.bindTexture(b, 6, atmosphere.distantSkyLight);
-      b.bindSampler(7, frame.postSampler);
-    } else if (
-      atmosphere.aerialPerspective !== undefined &&
-      atmosphere.aerialTransmittance !== undefined
-    ) {
-      res.bindTexture(b, 2, atmosphere.transmittance);
-      res.bindTexture(b, 3, atmosphere.multipleScattering);
-      res.bindTexture(b, 4, atmosphere.aerialPerspective);
-      res.bindTexture(b, 5, atmosphere.aerialTransmittance);
-      res.bindTexture(b, 6, atmosphere.distantSkyLight);
-      b.bindSampler(7, frame.postSampler);
-    }
-    return b.finish();
-  }
-  if (isFast && atmosphere.packedAerialFast !== undefined) {
-    res.bindTexture(b, 6, atmosphere.distantSkyLight);
-    res.bindTexture(b, 8, atmosphere.packedAerialFast);
-  } else if (atmosphere.packedAerial !== undefined) {
-    res.bindTexture(b, 2, atmosphere.transmittance);
-    res.bindTexture(b, 3, atmosphere.multipleScattering);
-    res.bindTexture(b, 6, atmosphere.distantSkyLight);
-    b.bindSampler(7, frame.postSampler);
-    res.bindTexture(b, 8, atmosphere.packedAerial);
-  }
-  return b.finish();
 }
 
 export interface AddOpaqueFogPassesInput {
@@ -548,10 +525,10 @@ export function addOpaqueFogPasses(
     const sampleCount: 1 | 4 = input.sampleCount === 4 ? 4 : 1;
     const resolveTarget = sampleCount === 4 ? input.resolveTarget : undefined;
     const depthView = builder.view(input.depth, { aspect: 'depth-only' });
-    const reads = collectAtmosphereCompositionReads(depthView, atmosphere);
+    const occ = input.targets?.extras?.[LIGHT_SHAFT_OCCLUSION_EXTRA_KEY];
+    const bindings = createAtmosphereCompositionBindings(depthView, atmosphere, occ);
     const uboF32 = new Float32Array(VIEW_UNIFORM_FLOATS);
     const uboBytes = new Uint8Array(uboF32.buffer);
-    let bg = 0;
 
     input.targets?.setExtra?.(ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_KEY, input.color);
 
@@ -562,32 +539,53 @@ export function addOpaqueFogPasses(
       storeOp: resolveTarget !== undefined ? 'auto' : 'store',
     };
 
+    const active = (frame: KernelStandardPipelineFrame) => {
+      if (input.when !== undefined && !input.when(frame)) return false;
+      return (
+        atmosphere.hasAerialPerspective() || (frame.fog !== undefined && frame.fog.mode !== 'none')
+      );
+    };
     return builder.addRasterPass(ATMOSPHERE_OPAQUE_COMPOSITION_PASS_NAME, {
-      when: (frame) => {
-        if (input.when !== undefined && !input.when(frame)) return false;
-        return (
-          atmosphere.hasAerialPerspective() ||
-          (frame.fog !== undefined && frame.fog.mode !== 'none')
-        );
-      },
-      reads,
+      when: active,
+      reads: bindings.reads,
       colorAttachments: [attachment],
       prepare(frame, res) {
-        bg = bindAtmosphereComposition(frame, res, depthView, atmosphere, uboF32, uboBytes);
+        atmosphere.packViewUniform(uboF32, frame, { ownsOpaqueFog: true });
+        packFogExclusion(uboF32, frame, input.targets);
+        bindings.prepare(frame, res, uboBytes, atmosphere.isFastAerialPerspective());
       },
-      encode(pass) {
-        if (bg === 0) return;
+      encode(pass, frame) {
+        if (!active(frame)) return;
+        if (bindings.scatterBg === 0) return;
         const fmt = input.color.format;
         const sc = atmosphere.supportsCompute;
         if (atmosphere.isFastAerialPerspective()) {
-          const fastSh = input.shaders.getAtmosphereComposeShader('fast', fmt, sc, sampleCount);
-          if (fastSh !== undefined) pass.drawFullscreen(fastSh, bg as BindingSetId);
+          const fastSh = input.shaders.getAtmosphereComposeShader(
+            'fast',
+            fmt,
+            sc,
+            sampleCount,
+            !!occ,
+          );
+          if (fastSh !== undefined) pass.drawFullscreen(fastSh, bindings.scatterBg);
           return;
         }
-        const extSh = input.shaders.getAtmosphereComposeShader('extinction', fmt, sc, sampleCount);
-        const inscSh = input.shaders.getAtmosphereComposeShader('inscatter', fmt, sc, sampleCount);
-        if (extSh !== undefined) pass.drawFullscreen(extSh, bg as BindingSetId);
-        if (inscSh !== undefined) pass.drawFullscreen(inscSh, bg as BindingSetId);
+        const extSh = input.shaders.getAtmosphereComposeShader(
+          'extinction',
+          fmt,
+          sc,
+          sampleCount,
+          false,
+        );
+        const inscSh = input.shaders.getAtmosphereComposeShader(
+          'inscatter',
+          fmt,
+          sc,
+          sampleCount,
+          !!occ,
+        );
+        if (extSh !== undefined) pass.drawFullscreen(extSh, bindings.extBg);
+        if (inscSh !== undefined) pass.drawFullscreen(inscSh, bindings.scatterBg);
       },
     });
   }
@@ -600,6 +598,7 @@ export function addOpaqueFogPasses(
   // `analytic-fog` never composes atmosphere aerial perspective and must not suppress `aerialFeature`.
   input.targets?.setExtra?.(ANALYTIC_FOG_HANDLED_EXTRA_SLOT, input.color);
   return addAnalyticFogPass(builder, {
+    targets: input.targets,
     shaders: input.shaders,
     color: input.color,
     resolveTarget: input.resolveTarget,

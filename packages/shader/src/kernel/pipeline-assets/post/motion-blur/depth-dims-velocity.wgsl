@@ -9,8 +9,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let camera_moving = u_mb.params.w > 0.5;
   let span_uv = vec2<f32>(16.0) * u_mb.screen.zw;
   let half_span = span_uv * 0.5;
-  let uv_min = clamp(in.uv - half_span, vec2<f32>(0.0), vec2<f32>(1.0));
-  let uv_max = clamp(in.uv + half_span, vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv_min = saturate(in.uv - half_span);
+  let uv_max = saturate(in.uv + half_span);
   let corner_mask =
     read_tile_mask(uv_min) |
     read_tile_mask(vec2<f32>(uv_max.x, uv_min.y)) |
@@ -26,10 +26,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let origin_uv = in.uv - half_span + step_uv * 0.5;
   for (var sy: i32 = 0; sy < 4; sy = sy + 1) {
     for (var sx: i32 = 0; sx < 4; sx = sx + 1) {
-      let suv = clamp(
+      let suv = saturate(
         origin_uv + vec2<f32>(f32(sx), f32(sy)) * step_uv,
-        vec2<f32>(0.0),
-        vec2<f32>(1.0),
       );
       let s_mask = read_tile_mask(suv);
       if (s_mask == 0u && !camera_moving) {

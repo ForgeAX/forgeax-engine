@@ -5,3 +5,4 @@ coverage/
 .isolation-*/
 .forgeax/
 examples/.perturb-*/
+.scratch/

@@ -4,6 +4,7 @@ import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import type { ValidateOptions, ValidationCode } from '../model-validation';
 import { type NurbsCurve, nurbs } from '../nurbs';
+import { attachDrawing } from '../recipes/index';
 import { sel } from '../selectors';
 import { expectConserved, expectFalsifiable } from './fixtures/falsifiable';
 
@@ -69,31 +70,35 @@ const sheetDrawing: Drawing = {
 
 const FALSIFIERS: Readonly<Record<ValidationCode, Input>> = {
   'topology-loop': corrupt((m) => {
-    const h = m.editMesh.fHalf[m.editMesh.faces()[0] as number] as number;
-    m.editMesh.hPrev[m.editMesh.hNext[h] as number] = m.editMesh.hNext[h] as number;
+    const views = m.store.views();
+    const h = views.fHalf[0] as number;
+    views.hPrev[views.hNext[h] as number] = views.hNext[h] as number;
   }),
   'topology-twin': corrupt((m) => {
-    const h = m.editMesh.fHalf[m.editMesh.faces()[0] as number] as number;
-    m.editMesh.hVert[h ^ 1] = m.editMesh.addVertex(9, 9, 9);
+    const spare = m.store.addVertex(9, 9, 9);
+    const views = m.store.views();
+    const h = views.fHalf[0] as number;
+    views.hVert[h ^ 1] = spare;
   }),
   'topology-dead-reference': corrupt((m) => {
-    m.editMesh.removeVertex(m.editMesh.faceVertices(m.editMesh.faces()[0] as number)[0] as number);
+    const v = m.editMesh.faceVertices(m.editMesh.faces()[0] as number)[0] as number;
+    m.store.removeVertex(v);
   }),
   'face-degenerate': corrupt((m) => {
     const loop = m.editMesh.faceVertices(m.editMesh.faces()[0] as number);
-    for (const v of loop) m.editMesh.setPosition(v, 0, 0, 0);
+    for (const v of loop) m.store.setPosition(v, 0, 0, 0);
   }),
   'face-nonplanar': corrupt((m) => {
     const v = m.editMesh.faceVertices(m.editMesh.faces()[0] as number)[0] as number;
     const [x, y, z] = m.editMesh.position(v);
-    m.editMesh.setPosition(v, x + 0.2, y + 0.2, z + 0.2);
+    m.store.setPosition(v, x + 0.2, y + 0.2, z + 0.2);
   }),
   'mesh-open': { build: gridPlane },
   'session-poisoned': {
     build: () => {
       const m = model();
       m.box({ size: [1, 1, 1], label: 'a' });
-      m.tag(sel.createdBy('missing'), 'x');
+      m.attributes(sel.createdBy('missing'), { tag: 'x' });
       return m;
     },
   },
@@ -192,7 +197,7 @@ const FALSIFIERS: Readonly<Record<ValidationCode, Input>> = {
     options: { minThickness: 0.005 },
   },
   'isolated-vertex': corrupt((m) => {
-    m.editMesh.addVertex(5, 5, 5);
+    m.store.addVertex(5, 5, 5);
   }),
   'uv-missing': {
     build: () => {
@@ -234,7 +239,7 @@ const FALSIFIERS: Readonly<Record<ValidationCode, Input>> = {
       });
       return m;
     },
-    options: { surfaceQuality: true },
+    options: { surfaceQuality: { fairness: { maxInflections: 0 } } },
   },
   'edge-flow': {
     build: () => {
@@ -251,7 +256,7 @@ const FALSIFIERS: Readonly<Record<ValidationCode, Input>> = {
       });
       return m;
     },
-    options: { edgeFlow: true },
+    options: { edgeFlow: { coverage: 0.98 } },
   },
   'mesh-quality': { build: clean, options: { quality: [{ part: 'missing' }] } },
   'patch-layout': {
@@ -262,14 +267,10 @@ const FALSIFIERS: Readonly<Record<ValidationCode, Input>> = {
     },
     options: { layout: true },
   },
-  'shut-line': {
-    build: clean,
-    options: { shutLines: { table: [{ id: 'X', parts: ['ghost-1', 'ghost-2'] }] } },
-  },
   bake: {
     build: () => {
       const m = gridPlane();
-      m.markSharp(sel.side([0, 0, 0], [1, 0, 0], { by: 'centroid' }).boundary());
+      m.attributes(sel.side([0, 0, 0], [1, 0, 0], { by: 'centroid' }).boundary(), { sharp: true });
       return m;
     },
     options: { bake: true },
@@ -286,7 +287,7 @@ const FALSIFIERS: Readonly<Record<ValidationCode, Input>> = {
   drawing: {
     build: () => {
       const m = clean();
-      expect(m.drawing(sheetDrawing).status).toBe('ok');
+      expect(attachDrawing(m, sheetDrawing).status).toBe('ok');
       return m;
     },
     options: { drawing: true },
@@ -318,7 +319,6 @@ describe('validate coverage (B32 PR B)', () => {
         'mesh-quality',
         'patch-layout',
         'shell-overlap',
-        'shut-line',
         'surface',
         'surface-quality',
         'texel-density',
@@ -332,25 +332,17 @@ describe('validate coverage (B32 PR B)', () => {
     const m = clean();
     const report = m.validate({
       quality: [{ part: 'ghost' }],
-      shutLines: {
-        table: [
-          { id: 'A', parts: ['ghost-1', 'ghost-2'] },
-          { id: 'B', parts: ['ghost-3', 'ghost-4'] },
-        ],
-      },
       contacts: [{ parts: ['x', 'y'] }],
     });
     expectConserved(report.coverage, {
       'topology-loop': 6,
       'face-nonplanar': 6,
       'mesh-quality': 1,
-      'shut-line': 2,
       'designed-contact': 1,
       'thin-wall': 1,
     });
     const gate = report.coverage.unchecked.find((u) => u.code === 'mesh-quality');
     expect(gate).toMatchObject({ reason: 'missing-input', subjects: 1, sample: ['ghost'] });
-    expect(report.coverage.checked.find((c) => c.code === 'shut-line')).toBeUndefined();
   });
 
   it('a mesh with no faces checks nothing and never passes', () => {

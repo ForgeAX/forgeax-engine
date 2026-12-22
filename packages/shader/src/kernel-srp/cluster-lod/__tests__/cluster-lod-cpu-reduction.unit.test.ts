@@ -3,7 +3,11 @@ import type { KernelAssetApi, RenderKernelExecutionTarget } from '../../kernel-i
 import type { BufferId, MaterialId, MeshId, ShaderProgramId } from '../../kernel-primitives.js';
 import { ok } from '../../kernel-primitives.js';
 import { OBJ_FLAG_VISIBLE } from '../../scene-delta.js';
-import { ClusterLodController } from '../cluster-lod-controller.js';
+import { ClusterLodController, validateClusterLodAssetTables } from '../cluster-lod-controller.js';
+import {
+  buildClusterLodHierarchy,
+  evaluateClusterLodHierarchyFilterCpu,
+} from '../cluster-lod-hierarchy.js';
 import {
   CLUSTER_LOD_CLUSTER_STRIDE_BYTES,
   CLUSTER_LOD_GROUP_STRIDE_BYTES,
@@ -178,6 +182,7 @@ describe('ClusterLodController 1B CPU cut reduction (T02 motion history & T03 ti
                   skinned: false,
                   world,
                   offset: 0,
+                  submeshStart: 0,
                   localBoundsMin: [-2, -2, -12],
                   localBoundsMax: [2, 2, 12],
                 }
@@ -348,6 +353,7 @@ describe('ClusterLodController 1B CPU cut reduction (T02 motion history & T03 ti
                   skinned: false,
                   world,
                   offset: 0,
+                  submeshStart: 0,
                   localBoundsMin: [-2, -2, -12],
                   localBoundsMax: [2, 2, 12],
                 }
@@ -381,4 +387,69 @@ describe('ClusterLodController 1B CPU cut reduction (T02 motion history & T03 ti
     expect(ctrl.diagnostics?.counterSource).toBe('tier-proxy-estimate');
     expect(assetRec?.tierProxy).toBeDefined();
   });
+});
+
+it.each([
+  { z: 9, error: 1 },
+  { z: 0, error: 12 },
+])('keeps siblings when a prerequisite fails at z=$z and error=$error', ({ z, error }) => {
+  const seed = makeTwoLevelBridgeTables();
+  const groupsBytes = new Uint8Array(2 * CLUSTER_LOD_GROUP_STRIDE_BYTES);
+  const groups = new DataView(groupsBytes.buffer);
+  for (let i = 0; i < 2; i++) {
+    const offset = i * CLUSTER_LOD_GROUP_STRIDE_BYTES;
+    groups.setFloat32(offset + 8, i === 0 ? z : 0, true);
+    groups.setFloat32(offset + 12, 1, true);
+    groups.setFloat32(offset + 16, i === 0 ? error : 2, true);
+    groups.setUint32(offset + 20, i, true);
+    groups.setUint32(offset + 24, i === 0 ? 1 : 62, true);
+    groups.setUint32(offset + 28, i, true);
+  }
+  const clustersBytes = new Uint8Array(64 * CLUSTER_LOD_CLUSTER_STRIDE_BYTES);
+  const clusters = new DataView(clustersBytes.buffer);
+  for (let i = 0; i < 64; i++) {
+    const offset = i * CLUSTER_LOD_CLUSTER_STRIDE_BYTES;
+    clusters.setUint32(offset, i === 1 ? 1 : i === 63 ? 2 : 0, true);
+    clusters.setUint32(offset + 4, i === 0 ? 1 : i === 63 ? 3 : 2, true);
+    clusters.setUint32(offset + 8, i * 3, true);
+    clusters.setUint32(offset + 12, 3, true);
+    clusters.setFloat32(offset + 24, i === 0 ? z : 0, true);
+    clusters.setFloat32(offset + 28, 1, true);
+  }
+  const inputs = Uint32Array.from({ length: 63 }, (_, i) => i);
+  const tables = {
+    ...seed,
+    groupCount: 2,
+    levelCount: 2,
+    levelsBytes: new Uint8Array(new Uint32Array([0, 1, 1, 1]).buffer),
+    groupsBytes,
+    clusterCount: 64,
+    clustersBytes,
+    inputCount: inputs.length,
+    inputsBytes: new Uint8Array(inputs.buffer),
+    indices: new Uint32Array(64 * 3),
+    fallbackIndices: new Uint32Array(62 * 3),
+  };
+  expect(validateClusterLodAssetTables(tables).ok).toBe(true);
+  const hierarchy = buildClusterLodHierarchy(tables, [
+    [0, 1],
+    [1, 1],
+  ]);
+  // Group 1 fails through its first input (near eye or larger error),
+  // even though its own error alone permits replacement.
+  const result = evaluateClusterLodHierarchyFilterCpu({
+    tables,
+    hierarchy,
+    accept: new Uint8Array([1, 0, 0, 0]),
+    world: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+    camOrigin: [0, 0, 10],
+    camForward: [0, 0, -1],
+    uniformScale: 1,
+    near: 0.1,
+    isOrthographic: false,
+    viewLodScale: 1,
+  });
+  expect(result.visibleClusterIds.slice().sort((a, b) => a - b)).toEqual(
+    Array.from(inputs).filter((id) => id !== 1),
+  );
 });

@@ -130,20 +130,36 @@ mod tests {
             assert!(err.to_string().contains("without feature 'rhi-debug'"));
         }
         #[cfg(feature = "rhi-debug")]
-        {
+        for frame_id in [1, 2] {
+            use forgeax_rhi_tape_recorder::codec::{TAPE_MAGIC, TAPE_PREAMBLE_BYTES};
             let cap_id = rt.arm_rhi_capture(r#"{"frames":1}"#.to_owned()).unwrap();
             assert!(cap_id >= 1);
             assert!(rt.take_rhi_capture(cap_id).unwrap().is_none());
-            // Empty frame batch triggers 0->1->0 frame capture scope and finalizes `.rhitape` v7.
-            rt.begin_frame(1, 16, 16).unwrap();
-            let _ = rt.submit_frame_sync(vec![], vec![]).unwrap();
+            let receipt = if frame_id == 1 {
+                rt.begin_frame(frame_id, 16, 16).unwrap();
+                rt.submit_frame_sync(vec![], vec![]).unwrap()
+            } else {
+                rt.enqueue_frame(frame_id, 16, 16, vec![], vec![], vec![])
+                    .unwrap();
+                rt.finish_frame(true).unwrap().unwrap()
+            };
+            assert_eq!(receipt.frame_id, frame_id);
             let bytes = rt
                 .take_rhi_capture(cap_id)
                 .unwrap()
                 .expect("completed .rhitape bytes");
-            assert_eq!(&bytes[..7], b"RHITAPE");
-            let ver = u32::from_le_bytes(bytes[7..11].try_into().unwrap());
-            assert_eq!(ver, 7);
+            assert_eq!(&bytes[..TAPE_MAGIC.len()], TAPE_MAGIC);
+            let json_len = u32::from_le_bytes(bytes[7..11].try_into().unwrap()) as usize;
+            let payload_len = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
+            let end = TAPE_PREAMBLE_BYTES + json_len;
+            assert_eq!(bytes.len(), end + payload_len);
+            let index: serde_json::Value =
+                serde_json::from_slice(&bytes[TAPE_PREAMBLE_BYTES..end]).unwrap();
+            let events = index["events"].as_array().unwrap();
+            assert_eq!(index["header"]["eventCount"], events.len());
+            let marks: Vec<_> = events.iter().filter(|e| e["kind"] == "frameMark").collect();
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0]["frameIdx"], 0);
         }
 
         // Measure 500 steady-state CPU frame batch scopes + buffer writes on executor.

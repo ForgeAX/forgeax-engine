@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { compareDecodedRgb, validateMotionBlurTrace } from '../smoke-browser-observations.mjs';
+import { compareDecodedRgb, isTaaControlFrame, validateMotionBlurTrace } from '../smoke-browser-observations.mjs';
 
 const script = readFileSync(fileURLToPath(new URL('../smoke-browser.mjs', import.meta.url)), 'utf8');
 const dawnScript = readFileSync(fileURLToPath(new URL('../smoke-dawn.mjs', import.meta.url)), 'utf8');
@@ -31,12 +31,16 @@ test('feature observation uses the App browser signal instead of the Renderer ev
   assert.doesNotMatch(mainScript, /event\.kind === 'frame-submitted'[\s\S]*observeSubmittedReceipt/);
 });
 
-test('hello-taa passes the scoped dev catalog before App assembly starts', () => {
-  assert.match(mainScript, /const runtimeDevBinding = import\.meta\.env\.DEV \? runtimeBinding : undefined/);
-  assert.match(mainScript, /assetRuntimeBinding: runtimeDevBinding/);
-  assert.match(mainScript, /createRuntimeAssetImportTransport\(runtimeDevBinding\)/);
-  assert.match(mainScript, /if \(runtimeDevBinding === undefined\) configureRuntimeAssetCatalog\(assets, runtimeBinding\);/);
-  assert.doesNotMatch(mainScript, /^configureRuntimeAssetCatalog\(assets, runtimeBinding\);$/m);
+test('hello-taa shares the app binding with the import transport and catalog before loading assets', () => {
+  const start = mainScript.indexOf('await createApp(');
+  const assembled = mainScript.indexOf('const app = created.value');
+  const catalog = mainScript.indexOf('configureRuntimeAssetCatalog(assets, runtimeBinding)');
+  const firstLoad = mainScript.indexOf('await assets.load(');
+  assert.ok(start >= 0 && start < assembled && assembled < catalog && catalog < firstLoad);
+  const options = mainScript.slice(start, assembled);
+  assert.match(options, /assetRuntimeBinding: runtimeBinding/);
+  assert.match(options, /createRuntimeAssetImportTransport\(runtimeBinding\)/);
+  assert.doesNotMatch(mainScript, /configurePackIndex\(/);
 });
 
 test('feature observations use the explicit timing off state', () => {
@@ -68,6 +72,33 @@ test('browser smoke exercises the TAA-only and fixed TAAU controls', () => {
   assert.match(script, /toggleTrace: \{/);
   assert.match(mainScript, /const dynamicResolutionToggle = document\.querySelector/);
   assert.match(mainScript, /const taaToggle = document\.querySelector/);
+});
+
+test('TAAU restore waits for a newer frame that actually consumed valid history', () => {
+  const priming = { status: 'first-frame', historyValid: true, historyAttempt: 'priming', epoch: 0 };
+  const stable = { status: 'stable', historyValid: true, historyAttempt: 'accepted', epoch: 0 };
+  const fixed = {
+    frame: { frameId: 62 },
+    antialias: 'taa',
+    taa: { enabled: true },
+    dynamicResolution: { enabled: true, coverageProducer: true, internal: { width: 172, height: 96 } },
+    temporal: stable,
+  };
+  const ready = (state) => isTaaControlFrame(state, 60, 'taau');
+  const first = { ...fixed, frame: 61, temporal: priming };
+  assert.equal([{ ...fixed, frame: 60 }, first, fixed].find(ready), fixed);
+  assert.equal([first, { ...first, frame: 62 }].some(ready), false);
+  assert.equal(ready({ ...fixed, temporal: { ...stable, historyAttempt: 'priming' } }), false);
+  assert.equal(ready({ ...fixed, temporal: { ...stable, historyValid: false } }), false);
+  assert.equal(ready({ ...fixed, dynamicResolution: { ...fixed.dynamicResolution, coverageProducer: false } }), false);
+  assert.equal(ready({ ...fixed, dynamicResolution: { ...fixed.dynamicResolution, internal: null } }), false);
+  const surface = { ...fixed, dynamicResolution: { enabled: false, internal: null } };
+  assert.equal(ready(surface), false);
+  assert.equal(isTaaControlFrame({ ...surface, temporal: priming }, 60, 'taa'), false);
+  assert.equal(isTaaControlFrame(surface, 60, 'taa'), true);
+  const off = { ...surface, antialias: 'none', taa: { enabled: false } };
+  assert.equal(isTaaControlFrame(off, 60, 'off'), false);
+  assert.equal(isTaaControlFrame({ ...off, temporal: { status: 'off', historyValid: false, historyAttempt: 'idle' } }, 60, 'off'), true);
 });
 
 test('CI falsifier browser carrier lowers its viewport and opts into the app profile', () => {

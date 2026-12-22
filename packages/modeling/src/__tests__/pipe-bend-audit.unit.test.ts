@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { add, dot, length, normalize, scale, sub, type Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import { buildPipeNetwork } from '../recipes/index';
 import { regen } from '../regen';
 import { sel } from '../selectors';
 
@@ -28,7 +29,7 @@ function build(
   ],
 ) {
   const m = model();
-  const report = m.pipeNetwork({
+  const report = buildPipeNetwork(m, {
     nodes,
     edges,
     radius: R,
@@ -200,7 +201,7 @@ describe('pipeNetwork bend', () => {
     it('names the pipeNetwork step when the turn crosses the default 2 degree threshold', () => {
       const job = (turn: number) => {
         const m = model();
-        m.pipeNetwork({
+        buildPipeNetwork(m, {
           nodes: corner(turn, 1),
           edges: [
             [0, 1],

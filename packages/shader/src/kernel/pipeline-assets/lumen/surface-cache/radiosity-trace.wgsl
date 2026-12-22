@@ -26,6 +26,9 @@ struct ScDirectUniforms {
   tuning: vec4<f32>,
   pre_view_translation: vec4<f32>,
   frustum_planes: array<vec4<f32>, 6>,
+  solar_transmittance: vec4<f32>,
+  solar_meta: vec4<u32>,
+  local_dirty_sphere: vec4<f32>,
 };
 
 struct ScCardTile {

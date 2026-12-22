@@ -1,6 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createSphereGeometry } from '@forgeax/engine-geometry';
+import { textureContribution } from '@forgeax/engine-image';
 import {
   createNativeRenderKernel,
   isNativeRenderKernelAvailable,
@@ -37,20 +38,19 @@ describe('KernelRenderHost Wave 6 parity (ViewportOutput, 2D Sprites, Custom WGS
       const assets = new AssetRegistry();
       const world = new World({ assets });
       const sphere = assets.create(createSphereGeometry(1, 24, 16).unwrap()).unwrap();
-      const mat = assets
-        .create(
-          Materials.standard({
-            baseColor: [0.9, 0.1, 0.1, 1],
-            metallic: 0.85,
-            roughness: 0.25,
-          }),
+      const surface = {
+        baseColor: [0.9, 0.1, 0.1, 1] as const,
+        metallic: 0.85,
+        roughness: 0.25,
+      };
+      const mat = assets.create(Materials.standard(surface)).unwrap();
+      const nearSphere = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 0, 0], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
+          { component: MeshFilter, data: { assetHandle: sphere } },
+          { component: MeshRenderer, data: { materials: [mat] } },
         )
         .unwrap();
-      world.spawn(
-        { component: Transform, data: { pos: [0, 0, 0], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
-        { component: MeshFilter, data: { assetHandle: sphere } },
-        { component: MeshRenderer, data: { materials: [mat] } },
-      );
       // Secondary far sphere outside the near sphere's silhouette (x=119 vs near sphere edge x=112)
       // to verify Reverse-Z depth monotonicity (near bright, far darker).
       world.spawn(
@@ -169,6 +169,37 @@ describe('KernelRenderHost Wave 6 parity (ViewportOutput, 2D Sprites, Custom WGS
       // Capture manual-exposure lighting-only baseline before enabling AutoExposure.
       const loManualPx = await renderMode('lighting-only', 616);
       const [loManualR] = samplePixel(loManualPx, 128, 64, 64);
+
+      // The direct light has no ambient term. Changing material AO alone
+      // must not mask the already shaded color in the lighting preview.
+      assets.installDecoder(textureContribution.kind, textureContribution.decoder);
+      const texture = assets
+        .create({
+          kind: 'texture',
+          shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+          format: 'rgba8unorm',
+          mips: { kind: 'generate' },
+          data: new Uint8Array([0, 0, 0, 255]),
+          colorSpace: 'linear',
+        })
+        .unwrap();
+      const occluded = assets
+        .create(
+          Materials.standard({
+            ...surface,
+            occlusionTexture: { texture },
+          }),
+        )
+        .unwrap();
+      const openAo = await renderMode('material-ao', 622);
+      expect(samplePixel(openAo, 128, 64, 64)[0]).toBe(255);
+      world.set(nearSphere, MeshRenderer, { materials: [occluded] }).unwrap();
+      const materialAo = await renderMode('material-ao', 620);
+      expect(samplePixel(materialAo, 128, 64, 64)[0]).toBe(0);
+      const direct = await renderMode('lighting-only', 621);
+      expect(loManualR).toBeGreaterThan(0);
+      expect(samplePixel(direct, 128, 64, 64)[0]).toBe(loManualR);
+      world.set(nearSphere, MeshRenderer, { materials: [mat] }).unwrap();
 
       // Move camera horizontally and verify velocity visualizer shows motion on the sphere.
       world.set(cameraEnt, Transform, {

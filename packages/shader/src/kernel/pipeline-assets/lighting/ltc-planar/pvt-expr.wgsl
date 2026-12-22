@@ -10,11 +10,13 @@ fn __FX_TPL_0___sphere_hit(p: vec3<f32>, d: vec3<f32>, r: f32) -> vec2<f32> {
 }
 
 fn __FX_TPL_1__(world_pos: vec3<f32>, to_sun: vec3<f32>) -> vec3<f32> {
-  if (__FX_TPL_2__.atmo_aerial[2].z <= 0.0) {
+  if (__FX_TPL_2__.atmo_aerial[2].x <= 0.0) {
     return vec3<f32>(1.0);
   }
-  let bottom_r = max(__FX_TPL_3__.atmo_aerial[2].x, 1.0);
-  let top_r = bottom_r + max(__FX_TPL_4__.atmo_aerial[2].y, 0.1);
+  let ground = __FX_TPL_2__.atmo_aerial[6].yzw;
+  if (__FX_SIMPLE_VIEW__ || ground.x >= 0.0) { return ground; }
+  let bottom_r = __FX_TPL_3__.atmo_aerial[2].x;
+  let top_r = bottom_r + __FX_TPL_4__.atmo_aerial[2].y;
   let pvt = __FX_TPL_5__;
   var origin = (world_pos - pvt) * 0.001 + vec3<f32>(0.0, bottom_r, 0.0);
   let orig_len = length(origin);
@@ -34,13 +36,13 @@ fn __FX_TPL_1__(world_pos: vec3<f32>, to_sun: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(1.0);
   }
   let ray_b = __FX_TPL_8__.atmo_aerial[3].xyz;
-  let hr = max(__FX_TPL_9__.atmo_aerial[3].w, 1e-3);
+  let hr = __FX_TPL_9__.atmo_aerial[3].w;
   let mie_ext = __FX_TPL_10__.atmo_aerial[4].x + __FX_TPL_11__.atmo_aerial[4].y;
-  let hm = max(__FX_TPL_12__.atmo_aerial[4].z, 1e-3);
+  let hm = __FX_TPL_12__.atmo_aerial[4].z;
   let oz_b = __FX_TPL_13__.atmo_aerial[5].xyz;
   let oz_h = __FX_TPL_14__.atmo_aerial[5].w;
-  let oz_w = max(__FX_TPL_15__.atmo_aerial[6].x, 1e-3);
-  let sun_steps = select(6u, u32(__FX_TPL_16__.atmo_aerial[6].w), __FX_TPL_17__.atmo_aerial[6].w > 0.5);
+  let oz_w = __FX_TPL_15__.atmo_aerial[6].x;
+  let sun_steps = select(16u, u32(__FX_TPL_16__.atmo_aerial[6].w), __FX_TPL_17__.atmo_aerial[6].w > 0.5);
   let s_start = max(t_hit.x, 0.0);
   let s_len = max(t_hit.y - s_start, 0.0);
   let s_ds = s_len / f32(sun_steps);

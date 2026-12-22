@@ -39,7 +39,6 @@ import {
   Camera,
   DepthOfField,
   DirectionalLight,
-  LightShafts,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -122,6 +121,27 @@ function makeCheckerTexture(
   } as unknown as TextureAsset;
 }
 
+type WorkerRenderer = ReturnType<typeof createKernelPublishedRendererAdapter>['renderer'];
+
+async function readWorkerDisplay(
+  renderer: WorkerRenderer,
+  frame: Parameters<WorkerRenderer['observe']>[0],
+): Promise<Uint8Array> {
+  const completed = await frame.completed;
+  if (!completed.ok) {
+    throw new Error(`worker frame completion failed: ${completed.error.message}`);
+  }
+  const obsRes = await renderer.observe(frame, { include: ['final-display'] });
+  if (!obsRes.ok) {
+    throw new Error(`observe failed: ${obsRes.error.message}`);
+  }
+  const displayObs = obsRes.value.observations?.find((o) => o.domain === 'final-display');
+  if (displayObs === undefined || !(displayObs.bytes instanceof Uint8Array)) {
+    throw new Error('display observation missing bytes');
+  }
+  return displayObs.bytes;
+}
+
 async function renderWorldThroughWorkerBridgeDetailed(
   sourceWorld: World,
   sourceAssets: AssetRegistry,
@@ -129,6 +149,7 @@ async function renderWorldThroughWorkerBridgeDetailed(
     readonly width?: number;
     readonly height?: number;
     readonly frames?: number;
+    readonly checkReplica?: (world: World) => void;
     readonly renderPath?: 'forward' | 'deferred';
     readonly features?: readonly RenderFeature<unknown>[];
   } = {},
@@ -160,6 +181,7 @@ async function renderWorldThroughWorkerBridgeDetailed(
   });
   if (!hostRes.ok) throw new Error(`createKernelCompatRenderer failed: ${hostRes.error.message}`);
   const baseHost = hostRes.value;
+  const attach = opts.checkReplica && vi.spyOn(baseHost.renderer, 'attach');
   const adapter = createKernelPublishedRendererAdapter({
     baseRenderer: baseHost.renderer,
     assets: workerAssets,
@@ -167,6 +189,8 @@ async function renderWorldThroughWorkerBridgeDetailed(
     ...(features.length > 0 ? { features } : {}),
     water: appWater,
   });
+  const replica = attach?.mock.calls[0]?.[0];
+  attach?.mockRestore();
   const publisher = createRenderPublisher(sourceWorld, sourceAssets, identity, undefined, features);
 
   try {
@@ -182,7 +206,9 @@ async function renderWorldThroughWorkerBridgeDetailed(
       const candidate = candidateRes.value;
       const message = candidate.message;
       candidate.accept();
-      adapter.renderer.requestObservation(['final-display']).unwrap();
+      const armed = adapter.renderer.requestObservation?.(['final-display']);
+      if (!armed) throw new Error('Worker renderer observation is unavailable');
+      if (!armed.ok) throw armed.error;
       const drawnRes = adapter.renderer.draw({
         publication: message,
         onFeatureSourceSubmitted: (id, feedback) => {
@@ -192,21 +218,13 @@ async function renderWorldThroughWorkerBridgeDetailed(
       if (!drawnRes.ok) {
         throw new Error(`adapter.renderer.draw failed: ${drawnRes.error.message}`);
       }
-      const completed = await drawnRes.value.completed;
-      if (!completed.ok) {
-        throw new Error(`worker frame completion failed: ${completed.error.message}`);
-      }
-      const obsRes = await adapter.renderer.observe(drawnRes.value, { include: ['final-display'] });
-      if (!obsRes.ok) {
-        throw new Error(`observe failed: ${obsRes.error.message}`);
-      }
-      const displayObs = obsRes.value.observations?.find((o) => o.domain === 'final-display');
-      if (displayObs === undefined || !(displayObs.bytes instanceof Uint8Array)) {
-        throw new Error('display observation missing bytes');
-      }
-      lastBytes = displayObs.bytes;
+      lastBytes = await readWorkerDisplay(adapter.renderer, drawnRes.value);
     }
     const inspection = adapter.renderer.inspect();
+    if (opts.checkReplica) {
+      if (!replica) throw new Error('Worker renderer did not attach a replica');
+      opts.checkReplica(replica);
+    }
     if (lastBytes === undefined) {
       throw new Error('Expected at least one final-display pixel buffer');
     }
@@ -661,7 +679,7 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
     expect(b / n).toBeGreaterThan((g / n) * 1.35);
   }, 60_000);
 
-  it('bridges Atmosphere, VolumetricFog, GTAO, SSR, DepthOfField, LightShafts, AutoExposure, and TSR through Worker bridge on Metal GPU', async () => {
+  it('bridges Atmosphere, VolumetricFog, GTAO, SSR, DepthOfField, directional shafts, AutoExposure, and TSR through Worker bridge on Metal GPU', async () => {
     const assets = new AssetRegistry();
     assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const world = new World({ assets });
@@ -685,6 +703,16 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
         component: DirectionalLight,
         data: {
           direction: new Float32Array([0.15, -0.35, -0.92]),
+          // The real sun is behind the camera. Both passes require the published override.
+          lightShaftOverrideDirection: [0.15, -0.25, 0.92],
+          lightShaftOcclusion: true,
+          occlusionMaskDarkness: 0.25,
+          occlusionDepthRange: 80,
+          lightShaftBloom: true,
+          bloomScale: 1.5,
+          bloomThreshold: 0.1,
+          bloomMaxBrightness: 8,
+          bloomTint: [1, 0.6, 0.3],
           color: new Float32Array([1, 0.95, 0.85]),
           intensity: 4.0,
           castShadow: false,
@@ -736,13 +764,31 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
           data: { maxDistance: 20, thickness: 0.1, maxRoughness: 0.6 },
         },
         { component: DepthOfField, data: { focusDistance: 6, fStop: 2.8, maxRadiusPixels: 8 } },
-        { component: LightShafts, data: { intensity: 1.5, falloffRadius: 0.65, samples: 12 } },
       )
       .unwrap();
     propagateTransforms(world);
 
     const { bytes, inspection } = await renderWorldThroughWorkerBridgeDetailed(world, assets, {
       frames: 2,
+      checkReplica(replica) {
+        const [row] = replica.query({ read: [DirectionalLight] }).unwrap();
+        if (!row) throw new Error('Missing published directional light');
+        const received = row.get(DirectionalLight);
+        const source = world.get(sunEnt, DirectionalLight).unwrap();
+        for (const field of [
+          'lightShaftOcclusion',
+          'occlusionMaskDarkness',
+          'occlusionDepthRange',
+          'lightShaftBloom',
+          'bloomScale',
+          'bloomThreshold',
+          'bloomMaxBrightness',
+          'bloomTint',
+          'lightShaftOverrideDirection',
+        ] as const) {
+          expect(received[field], field).toEqual(source[field]);
+        }
+      },
     });
     const passes =
       (inspection as unknown as { readonly perFramePassNames?: readonly string[] })
@@ -752,7 +798,17 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
     expect(passes.some((p) => p.includes('ssr'))).toBe(true);
     expect(passes.some((p) => p.includes('auto-exposure'))).toBe(true);
     expect(passes.some((p) => p.includes('tsr'))).toBe(true);
-    expect(passes.some((p) => p.includes('light-shaft'))).toBe(true);
+    expect(passes).toContain('light-shaft-occlusion-blur-2');
+    expect(passes).toContain('light-shaft-bloom-apply');
+    expect(inspection).toMatchObject({
+      lightShafts: {
+        occlusion: {
+          status: 'active',
+          consumers: { atmosphere: true, volumetricFog: true },
+        },
+        bloom: { status: 'active', activeLightCount: 1, exposureSource: 'auto' },
+      },
+    });
     expect(passes.some((p) => p.includes('volume-inject') || p.includes('volume-integrate'))).toBe(
       true,
     );
@@ -904,8 +960,19 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
       decalRedDominance,
       `base=[${baseline.bytes[centerIdx]},${baseline.bytes[centerIdx + 1]},${baseline.bytes[centerIdx + 2]}] decal=[${withDecal.bytes[centerIdx]},${withDecal.bytes[centerIdx + 1]},${withDecal.bytes[centerIdx + 2]}] passes=${JSON.stringify(passes)}`,
     ).toBeGreaterThan(baseRedDominance + 40);
-    expect(passes.some((p) => p.includes('decal-project'))).toBe(true);
-    expect(passes.some((p) => p.includes('decal-apply'))).toBe(true);
+    const baselinePasses =
+      (baseline.inspection as unknown as { readonly perFramePassNames?: readonly string[] })
+        .perFramePassNames ?? [];
+    expect(baselinePasses).toContain('standard-forward-opaque');
+    expect(baselinePasses).not.toContain('decal-project');
+    expect(passes.filter((p) => p === 'decal-project')).toHaveLength(1);
+    expect(passes.filter((p) => p === 'forward-screen-compose')).toHaveLength(1);
+    const projection = passes.indexOf('decal-project');
+    const compose = passes.indexOf('forward-screen-compose');
+    expect(projection).toBeGreaterThanOrEqual(0);
+    expect(compose).toBeGreaterThan(projection);
+    expect(passes.indexOf('standard-forward-opaque')).toBeGreaterThan(compose);
+    expect(passes).not.toContain('decal-apply');
     expect(passes.some((p) => p.includes('oit'))).toBe(true);
 
     // Deferred Subsurface Diffusion through Worker bridge (separate from ReflectionProbe per contract)

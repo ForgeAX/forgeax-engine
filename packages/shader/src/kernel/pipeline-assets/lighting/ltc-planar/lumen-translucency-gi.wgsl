@@ -17,5 +17,5 @@ fn kernel_sample_lumen_translucency_gi(world_pos: vec3<f32>, cam_pos: vec3<f32>)
   let s1 = textureSampleLevel(t_ssao_mask, s_env_cube, uv1, 0.0);
   let blended = mix(s0, s1, tz);
   let fade = smoothstep(0.0, 0.08, edge);
-  return vec4<f32>(max(blended.rgb, vec3<f32>(0.0)), clamp(blended.a * fade, 0.0, 1.0));
+  return vec4<f32>(max(blended.rgb, vec3<f32>(0.0)), saturate(blended.a * fade));
 }

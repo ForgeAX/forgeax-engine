@@ -35,6 +35,7 @@ __FX_TPL_3__
 @group(2) @binding(25) var t_ltc_ggx: texture_2d<f32>;
 @group(2) @binding(26) var t_planar_reflection: texture_2d<f32>;
 @group(2) @binding(27) var<uniform> u_planar_reflection: PlanarReflectionUniform;
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 
 __FX_TPL_7__
@@ -63,9 +64,6 @@ fn __FX_TPL_27__(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(
 __FX_TPL_28__
 __FX_TPL_29__
 __FX_TPL_30__
-  if ((mat_flags & 8u) != 0u) {
-    return finalize_forward_output((base + emissive) * u_view.camera_pos_exposure.w, alpha, in.world_pos, in.pos.xy, mat_flags, true);
-  }
 __FX_TPL_31__
 __FX_TPL_32__
 }

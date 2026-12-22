@@ -454,7 +454,7 @@ export async function compilePluginAuthoringCandidate(options: {
 export function pluginRuntimeProjection(
   projectRoot?: string,
   sourceInputs?: ReadonlyMap<string, string>,
-): Plugin {
+): Plugin & { updateSourceInputs(next: ReadonlyMap<string, string>): void } {
   const canonicalPath = (path: string): string => {
     const absolute = resolve(filesystemPathKey(path));
     try {
@@ -463,9 +463,10 @@ export function pluginRuntimeProjection(
       return absolute;
     }
   };
+  let activeSourceInputs = sourceInputs;
   const canonicalProjectRoot = projectRoot === undefined ? undefined : canonicalPath(projectRoot);
   const canonicalSourceInputs =
-    sourceInputs === undefined ? undefined : new Map<string, string | undefined>();
+    activeSourceInputs === undefined ? undefined : new Map<string, string | undefined>();
   function captureSource(path: string, digest: string): void {
     if (!canonicalSourceInputs) return;
     const canonical = canonicalPath(path);
@@ -475,19 +476,19 @@ export function pluginRuntimeProjection(
       canonicalSourceInputs.has(canonical) && previous !== digest ? undefined : digest,
     );
   }
-  for (const [path, digest] of sourceInputs ?? []) captureSource(path, digest);
-  let observedSourceInputCount = sourceInputs?.size ?? 0;
+  for (const [path, digest] of activeSourceInputs ?? []) captureSource(path, digest);
+  let observedSourceInputCount = activeSourceInputs?.size ?? 0;
   let sourceInputsFrozen = false;
   function refreshSourceInputAdditions(): void {
     if (
-      !sourceInputs ||
+      !activeSourceInputs ||
       !canonicalSourceInputs ||
       sourceInputsFrozen ||
-      sourceInputs.size === observedSourceInputCount
+      activeSourceInputs.size === observedSourceInputCount
     )
       return;
-    for (const [path, digest] of sourceInputs) captureSource(path, digest);
-    observedSourceInputCount = sourceInputs.size;
+    for (const [path, digest] of activeSourceInputs) captureSource(path, digest);
+    observedSourceInputCount = activeSourceInputs.size;
   }
   function assertSource(path: string, source: string | Uint8Array): void {
     if (!canonicalSourceInputs) return;
@@ -503,6 +504,14 @@ export function pluginRuntimeProjection(
   return {
     name: 'forgeax:plugin-runtime-projection',
     enforce: 'pre',
+    updateSourceInputs(next: ReadonlyMap<string, string>): void {
+      activeSourceInputs = next;
+      if (!canonicalSourceInputs) return;
+      canonicalSourceInputs.clear();
+      for (const [path, digest] of next) captureSource(path, digest);
+      observedSourceInputCount = next.size;
+      sourceInputsFrozen = false;
+    },
     resolveId(id) {
       if (id.startsWith(exportPrefix)) return `\0${id}`;
       if (id.startsWith(`\0${exportPrefix}`)) return id;
@@ -621,9 +630,14 @@ export interface PluginProgramBuildOptions {
   readonly pack: PluginPack;
 }
 
-export function pluginProgramsBuild(
-  options: PluginProgramBuildOptions,
-): Plugin & { prepare(): Promise<void> } {
+export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin & {
+  prepare(): Promise<void>;
+  refreshInPlace(
+    nextInventory: PluginSourceInventory,
+    changedPaths: readonly string[],
+    beforeCapture?: (inventory: PluginSourceInventory) => void,
+  ): Promise<void>;
+} {
   const modulePrefix = options.namespace ? `${prefix}${options.namespace}/` : prefix;
   let command: 'build' | 'serve' = 'build';
   const projections = new Map<string, unknown>();
@@ -632,6 +646,7 @@ export function pluginProgramsBuild(
     ? `.programs-${encodeURIComponent(options.namespace)}.json`
     : '.programs.json';
   let engineIdentity = '';
+  let cachedDevEngineIdentity: string | undefined;
   let facades: ReadonlySet<string> = new Set();
   let runtimeFacades: ReadonlySet<string> = new Set();
   let session = '';
@@ -641,6 +656,13 @@ export function pluginProgramsBuild(
     | (Awaited<ReturnType<typeof captureDevPluginPrograms>> & { inventory: PluginSourceInventory })
     | undefined;
   let preparePrograms: (() => Promise<void>) | undefined;
+  let refreshDevPrograms:
+    | ((
+        nextInventory: PluginSourceInventory,
+        changedPaths: readonly string[],
+        beforeCapture?: (inventory: PluginSourceInventory) => void,
+      ) => Promise<void>)
+    | undefined;
   let preparation: Promise<void> | undefined;
   const discoverTools = (inventory: PluginSourceInventory) =>
     options.tools ?? discoverProjectTools(options.projectRoot, { inventory });
@@ -673,6 +695,10 @@ export function pluginProgramsBuild(
       preparation ??= preparePrograms?.() ?? Promise.resolve();
       await preparation;
     },
+    async refreshInPlace(nextInventory, changedPaths, beforeCapture) {
+      if (!refreshDevPrograms) return;
+      await refreshDevPrograms(nextInventory, changedPaths, beforeCapture);
+    },
     name: 'forgeax:plugin-programs',
     enforce: 'pre',
     options(input) {
@@ -689,6 +715,7 @@ export function pluginProgramsBuild(
         sessionModules.clear();
         preparation = undefined;
         preparePrograms = undefined;
+        refreshDevPrograms = undefined;
       }
     },
     configResolved(config) {
@@ -755,7 +782,10 @@ export function pluginProgramsBuild(
     async configureServer(server) {
       try {
         const base = server.config.base;
+        let bypassFrozen = false;
+        let wrappedEnvironment = false;
         const frozenSource = (url: string) => {
+          if (bypassFrozen) return undefined;
           let local = url.startsWith(base) ? `/${url.slice(base.length)}` : url;
           if (local.startsWith('\0') || local.startsWith('virtual:'))
             local = `/@id/${local.replace('\0', '__x00__')}`;
@@ -793,14 +823,16 @@ export function pluginProgramsBuild(
           response.end(source);
         });
         if (!hasRoots) return;
-        preparePrograms = async () => {
-          const environment = server.environments.client;
-          if (!environment) throw new TypeError('plugin capture requires a client environment');
+        const ensureEnvironmentWrapped = (
+          environment: NonNullable<typeof server.environments.client>,
+        ) => {
+          if (wrappedEnvironment) return;
+          wrappedEnvironment = true;
           const transform = environment.transformRequest.bind(environment);
           const warmup = environment.warmupRequest.bind(environment);
-          environment.transformRequest = async (url, ...options) => {
+          environment.transformRequest = async (url, ...transformOptions) => {
             const code = frozenSource(url);
-            return code === undefined ? transform(url, ...options) : { code, map: null };
+            return code === undefined ? transform(url, ...transformOptions) : { code, map: null };
           };
           // These bytes already completed Vite's final transform. Repeating warmup
           // could read a broken candidate or invoke a foreign producer under an alias.
@@ -808,8 +840,56 @@ export function pluginProgramsBuild(
             if (frozenSource(url) === undefined) await warmup(url);
           };
           markDevProgramResources(environment.plugins);
-          await options.pack.ready();
-          const inventory = await options.inventory();
+        };
+        const invalidateForRefresh = (
+          environment: NonNullable<typeof server.environments.client>,
+          changedPaths: readonly string[],
+        ) => {
+          const timestamp = Date.now();
+          const generatedPrefixes = new Set<string>([`${normalizePath(server.config.root)}/`]);
+          try {
+            generatedPrefixes.add(`${normalizePath(realpathSync.native(server.config.root))}/`);
+          } catch {}
+          const staleIds = new Set<string>([...(dev?.moduleIds ?? []), ...sessionModules]);
+          const seen = new Set<string>();
+          const invalidateNode = (
+            node: ReturnType<typeof environment.moduleGraph.getModuleById>,
+          ) => {
+            if (!node) return;
+            const key = node.id ?? node.url;
+            if (seen.has(key)) return;
+            seen.add(key);
+            environment.moduleGraph.invalidateModule(node, undefined, timestamp, true);
+            for (const importer of node.importers) invalidateNode(importer);
+          };
+          for (const file of changedPaths) {
+            for (const node of environment.moduleGraph.getModulesByFile(file) ?? [])
+              invalidateNode(node);
+          }
+          for (const [id, node] of environment.moduleGraph.idToModuleMap) {
+            const cleanId = withDevProgramSession(id, null);
+            const normalizedFile = node.file ? normalizePath(node.file) : undefined;
+            const inGenerated =
+              normalizedFile !== undefined &&
+              [...generatedPrefixes].some((prefix) => normalizedFile.startsWith(prefix));
+            if (
+              staleIds.has(cleanId) ||
+              staleIds.has(id) ||
+              id.includes(devProgramSessionQuery) ||
+              id.includes('html-proxy') ||
+              cleanId.startsWith(`\0${modulePrefix}`) ||
+              cleanId.startsWith(`\0${exportPrefix}`) ||
+              inGenerated
+            )
+              invalidateNode(node);
+          }
+        };
+        const captureIntoSession = async (
+          environment: NonNullable<typeof server.environments.client>,
+          inventory: PluginSourceInventory,
+          targetSession: string,
+          beforeCapture?: (inventory: PluginSourceInventory) => void,
+        ) => {
           const selections = new Map<string, string>();
           await captureSelectionInputs(
             inventory,
@@ -818,34 +898,85 @@ export function pluginProgramsBuild(
             (key, location) =>
               selections.set(key, `/@id/__x00__${exportModule(location.module, location.export)}`),
           );
-          const engineManifest = await environment.pluginContainer.resolveId(
-            '@forgeax/engine/package.json',
-          );
-          if (!engineManifest || engineManifest.external)
-            throw new Error('Engine manifest unavailable from the Vite host');
-          dev = {
-            ...(await captureDevPluginPrograms(
+          beforeCapture?.(inventory);
+          if (cachedDevEngineIdentity === undefined) {
+            const engineManifest = await environment.pluginContainer.resolveId(
+              '@forgeax/engine/package.json',
+            );
+            if (!engineManifest || engineManifest.external)
+              throw new Error('Engine manifest unavailable from the Vite host');
+            cachedDevEngineIdentity = await runtimeProgramIdentity(engineManifest.id);
+          }
+          bypassFrozen = true;
+          let captured: Awaited<ReturnType<typeof captureDevPluginPrograms>>;
+          try {
+            captured = await captureDevPluginPrograms(
               server,
               selections,
-              await runtimeProgramIdentity(engineManifest.id),
-              session,
-            )),
+              cachedDevEngineIdentity,
+              targetSession,
+            );
+          } finally {
+            bypassFrozen = false;
+          }
+          assertPluginProgramGraphInputs(
+            options.projectRoot,
             inventory,
-          };
-          assertPluginProgramGraphInputs(options.projectRoot, inventory, dev.moduleIds, (id) => {
-            const node = environment.moduleGraph.getModuleById(id);
-            return node
-              ? {
-                  importedIds: [...node.importedModules].flatMap((dependency) =>
-                    dependency.id ? [dependency.id] : [],
-                  ),
-                  dynamicallyImportedIds: [],
-                }
-              : null;
-          });
-          for (const id of dev.moduleIds) sessionModules.add(id);
+            captured.moduleIds,
+            (id) => {
+              const node = environment.moduleGraph.getModuleById(id);
+              return node
+                ? {
+                    importedIds: [...node.importedModules].flatMap((dependency) =>
+                      dependency.id ? [dependency.id] : [],
+                    ),
+                    dynamicallyImportedIds: [],
+                  }
+                : null;
+            },
+          );
           await assertPluginSourceInputs(inventory, options.projectRoot);
-          server.watcher.add([...inventory.sourceInputs.keys()]);
+          return { ...captured, inventory };
+        };
+        preparePrograms = async () => {
+          const environment = server.environments.client;
+          if (!environment) throw new TypeError('plugin capture requires a client environment');
+          ensureEnvironmentWrapped(environment);
+          await options.pack.ready();
+          const inventory = await options.inventory();
+          dev = await captureIntoSession(environment, inventory, session);
+          for (const id of dev.moduleIds) sessionModules.add(id);
+          server.watcher?.add([...inventory.sourceInputs.keys()]);
+        };
+        refreshDevPrograms = async (nextInventory, changedPaths, beforeCapture) => {
+          const environment = server.environments.client;
+          if (!environment) throw new TypeError('plugin capture requires a client environment');
+          ensureEnvironmentWrapped(environment);
+          const previousSession = session;
+          const previousDev = dev;
+          const previousSessionModules = new Set(sessionModules);
+          const nextSession = randomUUID();
+          invalidateForRefresh(environment, changedPaths);
+          session = nextSession;
+          sessionModules.clear();
+          try {
+            const nextDev = await captureIntoSession(
+              environment,
+              nextInventory,
+              nextSession,
+              beforeCapture,
+            );
+            previousDev?.inventory.sourceSnapshot.releaseResolvers();
+            dev = nextDev;
+            for (const id of nextDev.moduleIds) sessionModules.add(id);
+            server.watcher?.add([...nextInventory.sourceInputs.keys()]);
+          } catch (cause) {
+            session = previousSession;
+            dev = previousDev;
+            sessionModules.clear();
+            for (const id of previousSessionModules) sessionModules.add(id);
+            throw cause;
+          }
         };
         if (!options.deferPreparation) {
           preparation ??= preparePrograms();

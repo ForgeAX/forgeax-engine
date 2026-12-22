@@ -64,7 +64,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var out_cov = 0.0;
   if (w_sum > 1e-4) {
     out_irr = (irr_sum / w_sum) * max(u_lumen.gi_params.x, 0.0);
-    out_cov = clamp(max_cov, 0.0, 1.0);
+    out_cov = saturate(max_cov);
   }
   out_irr = select(vec3<f32>(0.0), min(out_irr, vec3<f32>(65000.0)), out_irr >= vec3<f32>(0.0));
   textureStore(out_translucency_gi, px, vec4<f32>(out_irr, out_cov));

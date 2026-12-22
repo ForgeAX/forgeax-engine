@@ -864,6 +864,20 @@ export class KernelRetainedSceneSync<
     });
   }
 
+  private instanceBatchChanged(
+    mesh: InstancedNodeLike,
+    state: RetainedObjectTrackState<TObj, TGeo, TMat>,
+  ): boolean {
+    // Attribute versions are local to the attribute. A replacement often starts at zero.
+    return (
+      state.instCount !== mesh.count ||
+      state.instMatrixAttribute !== mesh.instanceMatrix ||
+      state.instMatVer !== mesh.instanceMatrix.version ||
+      state.instColorAttribute !== (mesh.instanceColor ?? undefined) ||
+      state.instColVer !== mesh.instanceColor?.version
+    );
+  }
+
   private syncInstancedMeshBatch(
     instMesh: InstancedNodeLike,
     state: RetainedObjectTrackState<TObj, TGeo, TMat>,
@@ -872,27 +886,22 @@ export class KernelRetainedSceneSync<
     parentMatrixDirty: boolean,
     acc: RetainedSyncAccumulator<TObj, TGeo, TMat, TSortItem>,
   ): void {
-    const colVer = instMesh.instanceColor?.version ?? -1;
-    if (
-      state.instCount === instMesh.count &&
-      state.instMatVer === instMesh.instanceMatrix.version &&
-      state.instColVer === colVer
-    ) {
-      return;
-    }
     if (state.instCount !== undefined && instMesh.count < state.instCount) {
       acc.instRemoved += state.instCount - instMesh.count;
     }
     if (
       !parentMatrixDirty &&
       state.instMatVer !== undefined &&
-      state.instMatVer !== instMesh.instanceMatrix.version
+      (state.instMatrixAttribute !== instMesh.instanceMatrix ||
+        state.instMatVer !== instMesh.instanceMatrix.version)
     ) {
       acc.dirtyTransforms += 1;
     }
     state.instCount = instMesh.count;
     state.instMatVer = instMesh.instanceMatrix.version;
-    state.instColVer = colVer;
+    state.instMatrixAttribute = instMesh.instanceMatrix;
+    state.instColorAttribute = instMesh.instanceColor ?? undefined;
+    state.instColVer = instMesh.instanceColor?.version;
     buildInstancedBatchInputs(
       state.rows,
       instMesh.count,
@@ -926,6 +935,8 @@ export class KernelRetainedSceneSync<
         });
       }
       state.instCount = undefined;
+      state.instMatrixAttribute = undefined;
+      state.instColorAttribute = undefined;
       state.instMatVer = undefined;
       state.instColVer = undefined;
     }
@@ -1338,7 +1349,12 @@ export class KernelRetainedSceneSync<
       acc,
     );
     if (reconciled.shadowBumped) this.shadowRev += 1;
-    if (instMesh && !isMorphedInstanced && src.supportsScene4Bgl) {
+    if (
+      instMesh &&
+      !isMorphedInstanced &&
+      src.supportsScene4Bgl &&
+      this.instanceBatchChanged(instMesh, state)
+    ) {
       this.syncInstancedMeshBatch(instMesh, state, paramZ, cast, reconciled.anyMatrixDirty, acc);
     }
     this.updateSingleMeshFastTrackCache(
@@ -1503,7 +1519,7 @@ export class KernelRetainedSceneSync<
       state.fastFrustum = obj.frustumCulled !== false;
       state.fastMask = acc.opts.overrideLayerMask ?? (obj.layers.mask >>> 0) & 0xbfff_ffff;
       state.lastSyncedWorldVer = acc.fuseMatrices
-        ? this.transformCache.getVisitedWorldVer(
+        ? this.transformCache.getTrackedWorldVer(
             obj as unknown as TransformPropagatableNodeLike,
             this.epoch,
           )
@@ -1776,11 +1792,7 @@ export class KernelRetainedSceneSync<
     if (fastKind === 1) {
       instMesh = obj as unknown as InstancedNodeLike;
       liveMul = Math.max(1, instMesh.count);
-      const colVer = instMesh.instanceColor?.version ?? -1;
-      const instDirty =
-        state.instCount !== instMesh.count ||
-        state.instMatVer !== instMesh.instanceMatrix.version ||
-        state.instColVer !== colVer;
+      const instDirty = this.instanceBatchChanged(instMesh, state);
       if (instDirty) {
         const resolvedBounds = this.resolveInstancedBoundsFast(instMesh, geo);
         boundsMin = resolvedBounds.boundsMin;
@@ -1789,8 +1801,7 @@ export class KernelRetainedSceneSync<
         boundsMin = row.boundsMin;
         boundsMax = row.boundsMax;
       }
-      if (row.paramZ !== paramZ) state.instMatVer = undefined;
-      needInstSync = instDirty || state.instMatVer === undefined;
+      needInstSync = instDirty || row.paramZ !== paramZ;
     } else if (fastKind === 2) {
       if (this.trySkipOffFrustumFastSkinnedMesh(obj, state, row, rawGeo, matrixDirty, acc)) {
         return;
@@ -2016,6 +2027,11 @@ export class KernelRetainedSceneSync<
     const row = state.rows[0] as NonNullable<(typeof state.rows)[0]>;
     const elements = obj.matrixWorld.elements;
     const slot = row.slabSlot;
+    worldVer = this.transformCache.getTrackedWorldVer(
+      obj as unknown as TransformPropagatableNodeLike,
+      this.epoch,
+      worldVer,
+    );
     let matrixDirty = false;
     if (!(acc.fuseMatrices && worldVer !== 0 && state.lastSyncedWorldVer === worldVer)) {
       matrixDirty =
@@ -3162,6 +3178,11 @@ export class KernelRetainedSceneSync<
       );
     }
     this.liveStates.length = 0;
+    this.lastScene = undefined;
+    this.upsertByOidScratch.clear();
+    this.seenSkeletonsScratch.clear();
+    this.skinSlotsScratch.clear();
+    this.deferredSkinnedScratch.length = 0;
     this.overflowTracked.clear();
     this.staticTreeById.length = 0;
     this.overflowStaticTrees.clear();

@@ -37,7 +37,8 @@ ForgeAX 是面向 AI Agent 的 TypeScript 3D 游戏引擎。减少局部改动�
 - 仅使用 ESM TypeScript，遵循 `tsconfig.base.json` 的严格选项。通过 schema 声明组件、资源和事件。预期失败返回结构化 `Result`；封闭错误码联合与可辨识详情由源码所属模块维护，并进行穷尽处理。
 - 运行时模块使用显式 Host 输入和 Engine 所有的诊断，不从打包器元数据或隐式进程环境推断开发模式。工具和平台适配器负责提供这些输入。交付前运行 `pnpm check:runtime-boundaries` 及其构建产物对应检查。
 - 源码和 Agent 指引使用英文。遵循 Biome、包命名规则及 `packages/runtime/README.md` 的命名约定。避免冗余包装、状态副本和兼容路径；传输协议与错误码兼容性遵循已记录的版本边界。
-- **Skill 维护（`skills/`）：** 面向游戏消费者的 skill 保持精炼、纯事实的 API 与契约参考——只说明公开入口、准确单位/默认值/边界、内置资产、失败与诊断边界，并链接到 CI 验证过的可运行示例（`packages/engine/examples/`）。不写美术风格引导、场景搭建套路、写死的调参配方、内部 pass 讲解，也不用长篇文字清单代替类型、默认值或运行时诊断就能直接约束的规则。保持 `SKILL.md` 与 `SKILL.zh-CN.md` 同步，并通过 `pnpm skills:check` 与 `node scripts/forgeax/check-engine-examples.mjs`。
+- **Skill 维护（`skills/`）：** 面向游戏消费者的引擎 skill 收敛为**唯一入口**（`skills/forgeax-engine-authoring`），由生成的特性树目录、单特性文档与 API 索引支撑，不再新增并行的专题消费者 skill。`skills/` 下其余目录均为引擎内部维护/压测/排查 skill，通过 `CONSUMER_EXCLUDED_SKILLS` 排除在消费者包之外。保持 skill 精炼纯事实，不写审美引导，保持 `SKILL.md` 与 `SKILL.zh-CN.md` 同步，并通过 `pnpm skills:check` 与 `node scripts/forgeax/check-engine-examples.mjs`。
+- **特性树与包文档治理（`schemas/engine-features.json`、`packages/*/README.md`）：** 所有 `packages/*/README.md`（含 `README.zh-CN.md`）必须严格控制在 **400 行以内**（`pnpm check:package-readmes`），仅作为包级门面（职责、边界、公开入口与本包特性索引）。引擎全部包与特性及其父子层次关系必须在 `schemas/engine-features.json`（遵循 `schemas/engine-features.schema.json`）中数据化声明：**`packages/*` 下每个工作区包必须 1 对 1 对应特性树中的一个非叶节点（`"package": "<pkg>"`，至少包含一个子特性）**，每个叶子特性必须有对应的独立说明文档 `packages/<owner>/features/<slug>.md`（不超过 300 行，包含 `Overview`、`Minimal Usage`、`Parameters & Defaults`、`Limits & Diagnostics` 四节）。内部实现包标记 `"audience": "internal"`，从而让 CI 强制 100% 包覆盖的同时保持消费者 `feature-catalog.md` 聚焦游戏能力。凡新增、拆分、改名或下线包或特性，必须在同一次改动中同步更新 `schemas/engine-features.json` 及对应特性文档，并通过 `pnpm check:feature-tree`。
 - 测试放在最近的所属模块 `__tests__/` 中。运行器专用文件名和 `bench/*.bench.ts` 遵循[测试布局规则](scripts/check-test-layout.mjs)。对可复现的问题，在相同路径先复现失败，修复所属模块后再通过相关检查。
 - 在所属 manifest、版本策略和锁文件中修复漏洞，不修改安装产物或缓存；通过全新消费者验证。保持 `pnpm-lock.yaml` 和 `bun.lock` 同步；这些输入变化时运行 `pnpm sync:check` 和渠道对齐检查。
 
@@ -46,7 +47,7 @@ ForgeAX 是面向 AI Agent 的 TypeScript 3D 游戏引擎。减少局部改动�
 > [!IMPORTANT]
 > 被阻塞的必需检查仍属于未验证。保留失败记录，尝试受支持的恢复方式，并报告缺失的证据。不得用更弱的 mock 或 CPU 结果替代运行时、像素、GPU、浏览器或设备验收。
 
-- 渲染特性开发与调试可结合读代码、对照参考实现、运行截图与截帧分析。**[RHI Debug](skills/forgeax-engine-rhi-debug/SKILL.zh-CN.md)** 是引擎内置的轻量、AI 友好 GPU 截帧与读回工具（`rhi summary --passes`、`rhi inspect`、`rhi read`、`rhi timing`）：只要出现画面异常（反射/折射断裂、噪点白点、光照或后处理异常、深度/分辨率或绑定失配）或需要多 pass 归因与改动前后 GPU 耗时对比，先捕获实际帧核对逐 pass 绑定和中间输出，再修改着色器，不要只凭截图和代码猜测下手。明确的启动、资产或 schema 错误交给其所属模块。
+- 渲染特性开发与调试可结合读代码、对照参考实现、运行截图与截帧分析。**[RHI Debug](packages/rhi-debug/features/rhi-frame-debug.md)** 是引擎内置的轻量、AI 友好 GPU 截帧与读回工具（`rhi summary --passes`、`rhi inspect`、`rhi read`、`rhi timing`）：只要出现画面异常（反射/折射断裂、噪点白点、光照或后处理异常、深度/分辨率或绑定失配）或需要多 pass 归因与改动前后 GPU 耗时对比，先捕获实际帧核对逐 pass 绑定和中间输出，再修改着色器，不要只凭截图和代码猜测下手。明确的启动、资产或 schema 错误交给其所属模块。
 - 基础初始化、`pnpm build:engine` 和 CPU 测试不需要 Dawn 工具链。Engine、RHI 或 hello 变更保留维护中的 **60 个已完成帧**核心冒烟测试、`pnpm test:browser` 和 `pnpm test:dawn`；浏览器路径失败需要浏览器证据。更长的持续测试需明确选择。参见 [CI 操作](scripts/ci/README.md)及 `scripts/ci/dawn-smoke-roster.json`。
 - 启动 Chromium 必须设置 `chromiumSandbox: true`；修复无特权运行器，不要传递禁用沙箱的参数。连接运行器时使用用户提供的准确 SSH 端点，不猜测嵌套容器。
 - CI 在自托管 Linux 运行器池上采用精简的单次构建扇出流水线，PR 执行目标控制在 15 分钟内（排队时间单独报告）。推送修复前在本地用相关 `pnpm ci:focus` 检查验证。不得直接推送 main。CI 变化需更新 [CI 操作指南](scripts/ci/README.md) 和受影响的技能路由。
@@ -58,9 +59,9 @@ ForgeAX 是面向 AI Agent 的 TypeScript 3D 游戏引擎。减少局部改动�
 | 任务 | 契约 |
 |:--|:--|
 | 包所有权或生命周期变化 | 从[引擎架构](README.zh-CN.md#architecture)定位模块，再读所属包的 README、公开导出和调用方 |
-| 资产创作与发布 | [资产权威 schema](schemas/asset-authority.schema.json)、Pack README 和[资产技能](skills/forgeax-engine-assets/SKILL.zh-CN.md) |
+| 资产创作与发布 | [资产权威 schema](schemas/asset-authority.schema.json)、Pack README 和[Pack 与 AssetRegistry 特性文档](packages/pack/features/pack-pipeline.md) |
 | Engine 打包与 npm 发布 | [发布契约](packages/engine/RELEASING.md)。晋升只消费已封存的 Candidate 字节，保留原始版本和来源 |
 | 公开 Engine 源码 | 带有 `.forgeax-public-distribution` 的源码不依赖私有资产或子模块。保留已检入的 WASM 载荷和 `pnpm build:engine` 构建路径。见[源码构建](README.zh-CN.md#get-started) |
 | View 与工具集成 | [View 源码准备](scripts/ci/prepare-view-checkout.mjs)使用固定的 gitlink。运行时包不依赖 View 或 React |
-| 游戏与 CLI 工作 | [CLI 技能](skills/forgeax-engine-cli/SKILL.zh-CN.md)；`forgeax` 是公开入口，必需模板以 Engine 安装目录之外的目录为目标 |
+| 游戏与 CLI 工作 | [DevKit CLI 特性文档](packages/devkit/features/devkit-cli-workflow.md)；`forgeax` 是公开入口，必需模板以 Engine 安装目录之外的目录为目标 |
 | 构建设置、命令与测试命名 | [快速开始](README.zh-CN.md#get-started)、[工作区命令](package.json)、[测试布局](scripts/check-test-layout.mjs)和 [CI 指南](scripts/ci/README.md) |

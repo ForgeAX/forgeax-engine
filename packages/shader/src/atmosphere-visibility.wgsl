@@ -61,10 +61,10 @@ fn atmosphere_visibility_sample(v:View, m:AtmosphereMedium, p:vec3<f32>, depth:t
       visibility*=cloud_shadow_receiver_beer_factor(cloud,uv,depthMeters,farMeters,strength);
     } else if all(uv>=vec2<f32>(0.0)) && all(uv<=vec2<f32>(1.0)) {
       let column=cloud_shadow_map_load_rgba(cloud,uv,false);
-      var factor=clamp(column.r,0.0,1.0);
+      var factor=saturate(column.r);
       if v.cloudShadowRight.w>0.0 && column.r<1.0 {
         let height=(world.y-v.cloudShadowOrigin.w)/v.cloudShadowRight.w;
-        let remaining=clamp((column.b-height)/max(column.b-column.g,0.0001),0.0,1.0);
+        let remaining=saturate((column.b-height)/max(column.b-column.g,0.0001));
         factor=exp(-max(column.a,0.0)*remaining);
       }
       visibility*=factor;

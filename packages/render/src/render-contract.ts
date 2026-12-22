@@ -64,6 +64,7 @@ export {
   type IblBindingInspection,
   type InstanceCollectionInspection,
   type LightInspection,
+  type LightShaftsInspection,
   type LodOcclusionInspection,
   type LodOcclusionReceiptObservation,
   type MeshMaterialBindingObservation,
@@ -100,11 +101,9 @@ export {
   type TransparencyInspection,
   type VolumeTimingObservation,
 } from '@forgeax/engine-render-kernel';
-
 export type AutoExposureInspection = K.RenderAutoExposureInspection;
 export type DynamicGeometryPrepareInput = K.DynamicGeometryPrepareInput<World>;
 export type RenderWorldLease = RenderReadLease;
-
 export type CameraSnapshot = K.CameraSnapshotCore & {
   readonly world: Float32Array;
   readonly position: Vec3;
@@ -115,7 +114,6 @@ export type CameraSnapshot = K.CameraSnapshotCore & {
   readonly ambientOcclusion?: AmbientOcclusionData;
   readonly screenSpaceReflection?: ScreenSpaceReflectionData;
 };
-
 export interface FrameDrawCommonOptions {
   readonly sampleTimeSeconds?: number;
   readonly targetWrite?: K.RenderTargetWrite;
@@ -125,13 +123,18 @@ export interface FrameDrawCommonOptions {
   readonly geometryObservation?: true;
   readonly geometryLane?: 'automatic' | 'direct';
 }
-
 export interface RenderInspectionOptions<
   K extends keyof RenderInspection = keyof RenderInspection,
 > {
   readonly fields?: readonly K[];
+  readonly receipt?:
+    | {
+        readonly frameId: number;
+        readonly deviceGeneration: number;
+        readonly graphGeneration?: number | undefined;
+      }
+    | undefined;
 }
-
 export interface Renderer {
   captureRenderTargetEnvironment(
     target: K.RenderTarget,
@@ -232,6 +235,7 @@ export interface Renderer {
     mode: K.ViewportOutputMode,
   ) => K.RenderResult<K.ViewportOutputInspection, K.RenderError>;
   getViewportOutput?: () => K.ViewportOutputInspection;
+  readonly clusterLodStreaming?: import('./kernel/ecs-cluster-lod-streaming').EcsClusterLodStreamingController;
   state(): K.RendererState;
   currentDeviceGeneration?: () => number;
   bounds(world: World | RenderPublicationIdentity, entity: number): RenderSceneBounds | undefined;
@@ -253,7 +257,6 @@ export interface Renderer {
   recover(): Promise<K.RenderResult<void, K.RenderError>>;
   dispose(): Promise<K.RenderResult<void, K.RenderError>>;
 }
-
 export type RendererEvent =
   | (Readonly<Record<'previous' | 'current', K.RendererState>> & { readonly kind: 'state-changed' })
   | { readonly kind: 'error'; readonly error: K.RenderError }
@@ -262,7 +265,6 @@ export type RendererEvent =
       readonly graphGeneration?: number;
       readonly receipt: FrameReceipt;
     });
-
 export type FrameReceipt = K.FrameReceiptCore<
   SubmittedEditorAssistanceFrame,
   ProfileFrameToken,
@@ -273,7 +275,6 @@ export type RenderFrameInput = (
   | { readonly source: null; readonly camera?: never }
 ) &
   FrameDrawCommonOptions & { readonly fixedStep?: number };
-
 export type MaterialDrawObservation = Readonly<
   Record<'entityKey' | 'submeshIndex' | 'materialHandle', number>
 > & {
@@ -289,16 +290,13 @@ export type MaterialDrawObservation = Readonly<
   readonly worldIdentity: string;
   readonly sourceRevision?: number;
 };
-
 export type DrawObservation = K.DrawObservationCore<MaterialDrawObservation>;
 export type FrameReceiptObservation = K.FrameReceiptObservationCore<MaterialDrawObservation>;
-
 export type RenderInspection = K.RenderInspectionCore<
   ReturnType<ShaderRegistry['programTemplateInspection']>,
   RhiCaps,
   WaterRenderGraphInspection
 >;
-
 export interface RenderTargetEnvironmentCapture {
   readonly prepareFace: (
     layer: number,
@@ -306,13 +304,11 @@ export interface RenderTargetEnvironmentCapture {
   readonly onFaceSubmitted?: (layer: number, receipt: FrameReceipt) => void;
   readonly blurSigma?: number | undefined;
 }
-
 export type RenderTargetEnvironmentFace = Omit<
   Extract<RenderFrameInput, { source: RenderWorldLease }>,
   'targetWrite'
 > &
   Pick<K.RenderTargetWrite, 'clearColor' | 'clearDepth' | 'clearStencil'>;
-
 export interface ReceivedWorldSystems {
   reconcile(): void;
   dispose(): Promise<void> | undefined;
@@ -321,7 +317,6 @@ export type InstallReceivedWorldSystems = (
   world: import('@forgeax/engine-ecs').World,
   assets: import('@forgeax/engine-assets-runtime').AssetRegistry,
 ) => ReceivedWorldSystems;
-
 export type RendererOptions = K.RendererOptionsCore<
   TaskExecutor,
   UiPaintSource,

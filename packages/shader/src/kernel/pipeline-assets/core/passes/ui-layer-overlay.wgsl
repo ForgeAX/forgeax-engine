@@ -35,7 +35,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r = min(radius, min(half_size.x, half_size.y));
     let q = abs(p) - (half_size - vec2<f32>(r));
     let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
-    let mask = clamp(0.5 - dist, 0.0, 1.0);
+    let mask = saturate(0.5 - dist);
     alpha = alpha * mask;
   }
   if (alpha <= 0.0001) {

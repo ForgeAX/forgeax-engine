@@ -1,4 +1,5 @@
-import { model, sel, subdivisionLimit } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling';
+import { subdivisionLimit } from '@forgeax/engine-modeling/surface';
 import { describe, expect, it } from 'vitest';
 import { recordingSessions } from '../../case/record';
 import { buildLimitCage, LIMIT_CAGE } from '../body';

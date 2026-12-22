@@ -1,7 +1,5 @@
 
-fn lightingChannelsMatch(light_mask: u32, receiver_mask: u32) -> bool {
-  return (light_mask & receiver_mask) != 0u;
-}
+__FX_CHANNELS_MATCH__
 
 const SHADOW_VOGEL_OFFSETS = array<vec2<f32>, 5>(
   vec2<f32>(0.3162277660, 0.0000000000),
@@ -40,7 +38,7 @@ fn shadow_biased_receiver_depth(
   depth_bias: f32,
   ndotl: f32,
 ) -> f32 {
-  return receiver_depth + max(normal_bias * (1.0 - clamp(ndotl, 0.0, 1.0)), depth_bias);
+  return receiver_depth + max(normal_bias * (1.0 - saturate(ndotl)), depth_bias);
 }
 
 fn shadow_vogel_rotation(pixel: vec2<f32>) -> vec2<f32> {
@@ -49,56 +47,7 @@ fn shadow_vogel_rotation(pixel: vec2<f32>) -> vec2<f32> {
   return vec2<f32>(cos(angle), sin(angle));
 }
 
-// Signed view-space Z depth (-viewZ) for CSM cascade selection (DTL-P0-6),
-// falling back to radial distance only when view_mat is zeroed.
-fn shadow_view_depth(world_pos: vec3<f32>, fallback_dist: f32) -> f32 {
-  let vz_row = vec3<f32>(u_view.view_mat[0].z, u_view.view_mat[1].z, u_view.view_mat[2].z);
-  if (dot(vz_row, vz_row) < 1e-6) {
-    return fallback_dist;
-  }
-  let view_z = (u_view.view_mat * vec4<f32>(world_pos, 1.0)).z;
-  return max(-view_z, 0.0);
-}
-
-fn pick_cascade_layer(view_depth: f32, count: u32) -> u32 {
-  var layer: u32 = count - 1u;
-  if (count > 1u) {
-    if (view_depth < u_view.cascade_splits.x) {
-      layer = 0u;
-    } else if (count > 2u && view_depth < u_view.cascade_splits.y) {
-      layer = 1u;
-    } else if (count > 3u && view_depth < u_view.cascade_splits.z) {
-      layer = 2u;
-    }
-  }
-  return layer;
-}
-
-// Isidoro 2006 receiver-plane depth gradient (d_ndc_z / d_layer_uv) in Reverse-Z [1, 0].
-fn calc_receiver_plane_gradient(cascade_idx: u32, n: vec3<f32>) -> vec2<f32> {
-  let m = u_view.cascade_vp[cascade_idx];
-  let r0 = vec3<f32>(m[0].x, m[1].x, m[2].x);
-  let r1 = vec3<f32>(m[0].y, m[1].y, m[2].y);
-  let r2 = vec3<f32>(m[0].z, m[1].z, m[2].z);
-  let sx = length(r0);
-  let sy = length(r1);
-  let sz = length(r2);
-  if (!(sx > 1e-6 && sy > 1e-6 && sz > 1e-6)) {
-    return vec2<f32>(0.0);
-  }
-  let nz = dot(r2, n) / sz;
-  let num = vec2<f32>(
-    -2.0 * dot(r0, n) * sz / (sx * sx),
-    2.0 * dot(r1, n) * sz / (sy * sy),
-  );
-  let denom = max(abs(nz), length(vec3<f32>(num, nz)) * 0.0872665);
-  if (!(denom > 1e-6)) {
-    return vec2<f32>(0.0);
-  }
-  return num * select(-1.0, 1.0, nz >= 0.0) / denom;
-}
-
-__FX_TPL_3__
+__FX_TPL_6__
 
 fn decode_light_shadow_params(extra: vec4<f32>) -> vec3<f32> {
   if (extra.z < -0.5) {
@@ -107,70 +56,10 @@ fn decode_light_shadow_params(extra: vec4<f32>) -> vec3<f32> {
     let nbias = f32(packed >> 9u) * 0.0001;
     return vec3<f32>(sh_int, extra.w, nbias);
   }
-  return vec3<f32>(clamp(extra.z, 0.0, 1.0), u_view.ground_color_bias.w, u_view.clip_meta.y);
+  return vec3<f32>(saturate(extra.z), u_view.ground_color_bias.w, u_view.clip_meta.y);
 }
 
-fn sample_cascade_pcf(
-  cascade_idx: u32,
-  world_pos: vec3<f32>,
-  n: vec3<f32>,
-  pixel_xy: vec2<f32>,
-  is_directional: bool,
-  depth_bias: f32,
-  normal_bias: f32,
-) -> vec2<f32> {
-  let render_flags = u_view.view_flags.x;
-  let raw_profile = render_flags & 0xfu;
-  let filter_profile = select(raw_profile, 6u, raw_profile == 0u);
-  let projected_receiver = is_directional && (render_flags & 2048u) != 0u && filter_profile == 6u;
-  let effective_normal_bias = select(normal_bias, 0.0, projected_receiver);
-  let shadow_clip = u_view.cascade_vp[cascade_idx] * vec4<f32>(world_pos + n * effective_normal_bias, 1.0);
-  let shadow_ndc = shadow_clip.xyz / max(shadow_clip.w, 1e-5);
-  let tile_uv = vec2<f32>(shadow_ndc.x * 0.5 + 0.5, 0.5 - shadow_ndc.y * 0.5);
-  let in_bounds = tile_uv.x >= 0.002 && tile_uv.x <= 0.998 &&
-    tile_uv.y >= 0.002 && tile_uv.y <= 0.998 &&
-    shadow_ndc.z >= 0.0 && shadow_ndc.z <= 1.0;
-  let layer = i32(cascade_idx);
-  let dims_px = max(vec2<f32>(textureDimensions(t_shadow_csm, 0)), vec2<f32>(1.0));
-  let texel = vec2<f32>(1.0) / dims_px;
-  let tile_min_uv = texel * 0.5;
-  let tile_max_uv = vec2<f32>(1.0) - texel * 0.5;
-  let layer_uv = clamp(tile_uv, tile_min_uv, tile_max_uv);
-  if (!is_directional) {
-    let base_d = clamp(shadow_ndc.z + max(depth_bias, 0.0), 0.0, 1.0);
-    let c_off_x = vec2<f32>(texel.x, 0.0);
-    let c_off_y = vec2<f32>(0.0, texel.y);
-    var s_sum = shadow_sample_compare_2d_array(t_shadow_csm, layer_uv, layer, base_d);
-    s_sum = s_sum + shadow_sample_compare_2d_array(t_shadow_csm, clamp(layer_uv + c_off_x, tile_min_uv, tile_max_uv), layer, base_d);
-    s_sum = s_sum + shadow_sample_compare_2d_array(t_shadow_csm, clamp(layer_uv - c_off_x, tile_min_uv, tile_max_uv), layer, base_d);
-    s_sum = s_sum + shadow_sample_compare_2d_array(t_shadow_csm, clamp(layer_uv + c_off_y, tile_min_uv, tile_max_uv), layer, base_d);
-    s_sum = s_sum + shadow_sample_compare_2d_array(t_shadow_csm, clamp(layer_uv - c_off_y, tile_min_uv, tile_max_uv), layer, base_d);
-    return vec2<f32>(s_sum * 0.2, select(0.0, 1.0, in_bounds));
-  }
-  let use_plane_grad = (render_flags & 16u) == 0u && !projected_receiver;
-  let grad = select(vec2<f32>(0.0), calc_receiver_plane_gradient(cascade_idx, n), use_plane_grad);
-  let grad_px = grad / dims_px;
-  let origin_px = layer_uv * dims_px;
-  let m_sh = u_view.cascade_vp[cascade_idx];
-  let r0_sh = vec3<f32>(m_sh[0].x, m_sh[1].x, m_sh[2].x);
-  let r2_sh = vec3<f32>(m_sh[0].z, m_sh[1].z, m_sh[2].z);
-  let sx_sh = max(length(r0_sh), 1e-6);
-  let sz_sh = max(length(r2_sh), 1e-6);
-  let world_texel = (2.0 / sx_sh) / dims_px.x;
-  let depth_span = 1.0 / sz_sh;
-  let abs_nz_sh = abs(dot(r2_sh, n)) / sz_sh;
-  let caster_bias = directionalShadowCasterBias(abs_nz_sh, world_texel, depth_span);
-  let normal_sep = select(
-    0.0,
-    effective_normal_bias * sz_sh / max(abs_nz_sh, 1e-4),
-    abs_nz_sh > 1e-4 && effective_normal_bias > 0.0,
-  );
-  let bias_overlap = select(0.0, min(caster_bias, normal_sep), use_plane_grad);
-  // Reverse-Z positive receiver bias: adding bias moves receiver closer to light (depth -> 1.0).
-  let depth_ref = shadow_biased_receiver_depth(shadow_ndc.z, 0.0, max(depth_bias, 0.0), abs_nz_sh);
-  let base_depth = clamp(depth_ref - bias_overlap, 0.0, 1.0);
-__FX_TPL_4__
-}
+__FX_TPL_7__
 
 // Perspective Isidoro 2006 receiver-plane depth gradient (d_ndc_z / d_layer_uv) in Reverse-Z [1, 0].
 fn calc_spot_receiver_plane_gradient(
@@ -240,10 +129,8 @@ fn sample_spot_shadow_pcf(
   let slope_sep = max(2.0 * texel_dz, (0.75 + 0.75 * ue_slope) * texel_dz + 0.00015 * (1.0 + ue_slope));
   let normal_sep = select(0.0, normal_bias * nz_scale, normal_bias > 0.0);
   let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);
-  let base_depth = clamp(
+  let base_depth = saturate(
     shadow_biased_receiver_depth(shadow_ndc.z, 0.0, max(depth_bias, 0.0), nol) + receiver_slope_bias,
-    0.0,
-    1.0,
   );
   let rot = shadow_vogel_rotation(pixel_xy);
   var sum = 0.0;
@@ -251,7 +138,7 @@ fn sample_spot_shadow_pcf(
     let pt = SHADOW_VOGEL_OFFSETS[vi];
     let off = vec2<f32>(pt.x * rot.x - pt.y * rot.y, pt.x * rot.y + pt.y * rot.x) * texel;
     let tap_uv = clamp(layer_uv + off, min_uv, max_uv);
-    let tap_d = clamp(base_depth + max(0.0, dot(grad, tap_uv - layer_uv)), 0.0, 1.0);
+    let tap_d = saturate(base_depth + max(0.0, dot(grad, tap_uv - layer_uv)));
     sum = sum + shadow_sample_compare_2d_array(t_shadow_spot, tap_uv, layer, tap_d);
   }
   return vec2<f32>(sum * 0.2, select(0.0, 1.0, in_bounds));
@@ -259,74 +146,7 @@ fn sample_spot_shadow_pcf(
 
 __FX_TPL_5__
 
-fn eval_dir_shadow_unified(
-  world_pos: vec3<f32>,
-  n: vec3<f32>,
-  cam_dist: f32,
-  pixel_xy: vec2<f32>,
-  is_primary: bool,
-  fixed_slot: u32,
-  depth_bias: f32,
-  normal_bias: f32,
-) -> f32 {
-  if (u_view.light_meta.y == 0u) {
-    return 1.0;
-  }
-  let view_depth = shadow_view_depth(world_pos, cam_dist);
-  var chosen: u32 = fixed_slot;
-  var cascade_count: u32 = 1u;
-  var want_blend = false;
-  var blend_start = 0.0;
-  var split_dist = 1.0;
-  if (is_primary) {
-    cascade_count = max(1u, min(u_view.light_meta.w, 4u));
-    chosen = pick_cascade_layer(view_depth, cascade_count);
-    let blend_frac = clamp(u_view.cascade_splits.w, 0.0, 0.5);
-    var prev_dist = 0.0;
-    split_dist = u_view.cascade_splits.x;
-    if (chosen == 1u) {
-      prev_dist = u_view.cascade_splits.x;
-      split_dist = u_view.cascade_splits.y;
-    } else if (chosen == 2u) {
-      prev_dist = u_view.cascade_splits.y;
-      split_dist = u_view.cascade_splits.z;
-    }
-    let span = max(split_dist - prev_dist, 1e-4);
-    blend_start = split_dist - span * blend_frac;
-    want_blend = blend_frac > 0.001 && chosen + 1u < cascade_count && view_depth > blend_start && view_depth <= split_dist;
-  }
-  var s0 = vec2<f32>(1.0, 0.0);
-  var s1 = vec2<f32>(1.0, 0.0);
-  var need_second = false;
-  for (var pass_i: u32 = 0u; pass_i < 2u; pass_i = pass_i + 1u) {
-    if (pass_i == 1u && !need_second) {
-      break;
-    }
-    let sp = sample_cascade_pcf(
-      chosen + pass_i, world_pos, n, pixel_xy, true, depth_bias, normal_bias,
-    );
-    if (pass_i == 0u) {
-      s0 = sp;
-      need_second = is_primary && chosen + 1u < cascade_count && (want_blend || s0.y <= 0.5);
-    } else {
-      s1 = sp;
-    }
-  }
-  if (s0.y > 0.5) {
-    if (want_blend && s1.y > 0.5) {
-      let t = smoothstep(blend_start, split_dist, view_depth);
-      return mix(s0.x, s1.x, t);
-    }
-    return s0.x;
-  }
-  return select(1.0, s1.x, is_primary && s1.y > 0.5);
-}
-
-fn eval_shadow(world_pos: vec3<f32>, n: vec3<f32>, cam_dist: f32, pixel_xy: vec2<f32>) -> f32 {
-  return eval_dir_shadow_unified(
-    world_pos, n, cam_dist, pixel_xy, true, 0u, u_view.ground_color_bias.w, u_view.clip_meta.y,
-  );
-}
+__FX_TPL_8__
 
 // Cube shadow of one light: [cube layer 0..3 (or -1), base slot, near, far].
 fn point_shadow_for(light_idx: u32) -> vec4<f32> {

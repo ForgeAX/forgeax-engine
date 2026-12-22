@@ -54,13 +54,13 @@ fn brdfLutBake_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   // (256x256 per plan D-10 / AC-06). pos.x / pos.y are framebuffer pixel
   // coordinates in [0.5, BRDF_LUT_SIZE - 0.5].
   let denom = f32(BRDF_LUT_SIZE);
-  let NdotV = clamp(pos.x / denom, 0.0, 1.0);
-  let roughness = clamp(pos.y / denom, 0.0, 1.0);
+  let NdotV = saturate(pos.x / denom);
+  let roughness = saturate(pos.y / denom);
   let alpha = roughness * roughness;
 
   // Reconstruct V from NdotV in canonical frame: N = (0, 0, 1).
   let V = vec3<f32>(
-    sqrt(clamp(1.0 - NdotV * NdotV, 0.0, 1.0)),
+    sqrt(saturate(1.0 - NdotV * NdotV)),
     0.0,
     NdotV,
   );

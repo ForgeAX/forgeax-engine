@@ -19,8 +19,8 @@ test('CI prepares actual native Rapier declarations before a cold package typech
       join(root, 'scripts/forgeax/build-rapier-native.mjs'),
     );
     const sources = [];
-    for (const dimension of ['2d', '3d']) {
-      const owner = `packages/physics-rapier${dimension}`;
+    {
+      const owner = 'packages/physics-rapier3d';
       mkdirSync(join(root, owner, 'src'), { recursive: true });
       cpSync(join(repository, owner, 'package.json'), join(root, owner, 'package.json'));
       symlinkSync(
@@ -30,15 +30,13 @@ test('CI prepares actual native Rapier declarations before a cold package typech
       );
       for (const name of ['native.ts', 'wasm-browser.ts'])
         cpSync(join(repository, owner, 'src', name), join(root, owner, 'src', name));
-      if (dimension === '3d') {
-        const nativeTest = join(owner, 'src/__tests__/contact-point-velocity.native.rs');
-        mkdirSync(join(root, owner, 'src/__tests__'), { recursive: true });
-        cpSync(join(repository, nativeTest), join(root, nativeTest));
-        for (const directory of ['scripts', 'patches'])
-          cpSync(join(repository, owner, directory), join(root, owner, directory), {
-            recursive: true,
-          });
-      }
+      const nativeTest = join(owner, 'src/__tests__/contact-point-velocity.native.rs');
+      mkdirSync(join(root, owner, 'src/__tests__'), { recursive: true });
+      cpSync(join(repository, nativeTest), join(root, nativeTest));
+      for (const directory of ['scripts', 'patches'])
+        cpSync(join(repository, owner, directory), join(root, owner, directory), {
+          recursive: true,
+        });
       sources.push(join(owner, 'src/native.ts'));
     }
     const run = (command, args) =>
@@ -66,7 +64,8 @@ test('CI prepares actual native Rapier declarations before a cold package typech
     const start = workflow.indexOf(name);
     assert.ok(start >= 0, 'the cold typecheck must acquire its generated native inputs');
     assert.ok(
-      start < workflow.indexOf('      - name: Emit package declarations for prepared inputs\n'),
+      start <
+        workflow.indexOf('      - name: Emit declarations & build shared app inputs in parallel\n'),
     );
     const sourcePreparation = workflow.indexOf('      - name: Prepare current Rapier WASM\n');
     assert.ok(sourcePreparation >= 0 && sourcePreparation < start);
@@ -74,14 +73,13 @@ test('CI prepares actual native Rapier declarations before a cold package typech
       workflow.slice(sourcePreparation, start),
       /uses: \.\/\.github\/actions\/prepare-rapier-wasm/,
     );
-    // CI restores both source-keyed publications before the native declarations
+    // CI restores the source-keyed 3D publication before the native declarations
     // step. Exercise that real cache admission with the complete recipe closure.
-    for (const dimension of ['2d', '3d'])
-      cpSync(
-        join(repository, `packages/physics-rapier${dimension}/pkg`),
-        join(root, `packages/physics-rapier${dimension}/pkg`),
-        { recursive: true },
-      );
+    cpSync(
+      join(repository, 'packages/physics-rapier3d/pkg'),
+      join(root, 'packages/physics-rapier3d/pkg'),
+      { recursive: true },
+    );
     const action = readFileSync(
       join(repository, '.github/actions/prepare-rapier-wasm/fallback/action.yml'),
       'utf8',
@@ -99,12 +97,7 @@ test('CI prepares actual native Rapier declarations before a cold package typech
     const admitted = run('bash', ['-e', '-c', verification]);
     assert.equal(admitted.status, 0, admitted.stdout + admitted.stderr);
     const step = workflow.slice(start).split('\n      - name: ')[0];
-    const command = step
-      .split('        run: |\n')[1]
-      .split('\n')
-      .filter((line) => line.startsWith('          '))
-      .map((line) => line.slice(10))
-      .join('\n');
+    const command = step.split('        run: ')[1].trim();
     const prepared = run('bash', ['-e', '-c', command]);
     assert.equal(prepared.status, 0, prepared.stdout + prepared.stderr);
     const green = typecheck();

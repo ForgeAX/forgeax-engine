@@ -2,11 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { sin } from '../dmath';
 import { meshVolume } from '../geom';
 import { model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { rig } from '../rig';
 import { sel } from '../selectors';
-import { specOf, threadRadii, threadReach, threadSweep } from '../threads';
+import { threadRadii, threadReach, threadSweep } from '../threads';
+import { m8 } from './fixtures/thread';
 
-const m8 = specOf('M8');
 const top = sel.facing('+y');
 const SEGMENTS = 24;
 
@@ -15,7 +16,7 @@ function lowerPlate(geometry: 'cosmetic' | 'modeled' | undefined, depth: number 
   m.box({ size: [0.04, 0.02, 0.04], center: [0, -0.01, 0], label: 'lower' });
   const r = m.hole(sel.createdBy('lower').and(top), {
     kind: 'tapped',
-    thread: 'M8',
+    thread: m8,
     depth,
     centers: [[0, 0]],
     ...(geometry === undefined ? {} : { threadGeometry: geometry }),
@@ -128,7 +129,7 @@ describe('modeled M8 bolt in its modeled tapped hole', () => {
       label: 'ridge',
       tag: 'bolt',
     });
-    b.union(ridge, { label: 'thread', tag: 'bolt' });
+    b.boolean('union', ridge, { label: 'thread', tag: 'bolt' });
     return b;
   }
 
@@ -136,7 +137,7 @@ describe('modeled M8 bolt in its modeled tapped hole', () => {
     const { m, r } = lowerPlate('modeled', 'through');
     expect(r.status).toBe('ok');
     const bolt = modeledBolt(seat + 0.012);
-    if (degrees !== 0) bolt.rotate(sel.all(), 'y', degrees);
+    if (degrees !== 0) bolt.transform(sel.all(), rotateMatrix('y', degrees));
     expect(m.append(bolt, { translate: [0, seat, 0] }).status).toBe('ok');
     const r2 = rig(m, { joints: [{ name: 'root', parent: null, position: [0, 0, 0] }] });
     r2.bindRigid(sel.all(), 'root', { part: 'lower' });

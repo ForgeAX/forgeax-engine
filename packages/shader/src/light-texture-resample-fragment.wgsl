@@ -35,6 +35,6 @@ fn light_texture_resample_fragment(@builtin(position) position : vec4<f32>) -> R
   }
   var output : ResampleFragmentOutput;
   output.floating = value;
-  output.normalized = clamp(value, vec4<f32>(0.0), vec4<f32>(1.0));
+  output.normalized = saturate(value);
   return output;
 }

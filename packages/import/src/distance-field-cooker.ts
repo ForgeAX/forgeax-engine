@@ -1,9 +1,7 @@
 import {
   buildMeshDistanceField,
-  buildVisibilityDistanceField,
   encodeMeshDistanceField,
   MESH_GEOMETRIC_DISTANCE_FIELD_CODEC,
-  MESH_VISIBILITY_DISTANCE_FIELD_CODEC,
   type MeshDistanceFieldDescriptor,
   meshDistanceFieldSource,
   validateMeshDistanceFieldAttachment,
@@ -26,7 +24,6 @@ export interface MeshDistanceFieldProduct {
 
 function distanceFieldProduct(
   sectionSidedness: readonly (0 | 1)[],
-  geometric: boolean,
   body: Pick<ImportedArtifactBody, 'mediaType' | 'bytes'>,
 ): MeshDistanceFieldProduct {
   return {
@@ -34,9 +31,7 @@ function distanceFieldProduct(
     artifacts: {
       'distance-field.bin': {
         ...body,
-        assetCodec: geometric
-          ? MESH_GEOMETRIC_DISTANCE_FIELD_CODEC
-          : MESH_VISIBILITY_DISTANCE_FIELD_CODEC,
+        assetCodec: MESH_GEOMETRIC_DISTANCE_FIELD_CODEC,
       },
     },
   };
@@ -46,27 +41,21 @@ function distanceFieldProduct(
 export async function cookMeshDistanceFieldProduct(
   mesh: MeshAsset,
   meshGuid: string,
-  sampling: number | { readonly resolution: number },
+  sampling: { readonly resolution: number },
   sectionSidedness: readonly (0 | 1)[],
 ): Promise<MeshDistanceFieldProduct> {
   if (!meshGuid) throw new TypeError('distance field requires its source mesh GUID');
-  const geometric = typeof sampling !== 'number';
   const source = unwrapReason(meshDistanceFieldSource(mesh, { sectionSidedness }));
-  if (geometric && !sectionSidedness.every((flag) => flag === sectionSidedness[0]))
+  if (!sectionSidedness.every((flag) => flag === sectionSidedness[0]))
     throw new TypeError('geometric fields require homogeneous signed-solid or two-sided coverage');
   const built = unwrapReason(
-    typeof sampling === 'number'
-      ? await buildVisibilityDistanceField(source.positions, source.indices, {
-          voxelSize: sampling,
-          triangleSidedness: source.triangleSidedness,
-        })
-      : await buildMeshDistanceField(source.positions, source.indices, {
-          resolution: sampling.resolution,
-          twoSided: sectionSidedness[0] === 1,
-        }),
+    await buildMeshDistanceField(source.positions, source.indices, {
+      resolution: sampling.resolution,
+      twoSided: sectionSidedness[0] === 1,
+    }),
   );
   const bytes = unwrapReason(await encodeMeshDistanceField(built));
-  return distanceFieldProduct(sectionSidedness, geometric, {
+  return distanceFieldProduct(sectionSidedness, {
     mediaType: 'application/octet-stream',
     bytes,
   });
@@ -82,7 +71,7 @@ export async function encodeMeshDistanceFieldProduct(
   const { sectionSidedness, artifact: _, ...data } = field;
   unwrapReason(await validateMeshDistanceFieldAttachment(mesh, { sectionSidedness }, data));
   const bytes = unwrapReason(await encodeMeshDistanceField(data));
-  return distanceFieldProduct(sectionSidedness, data.policy.kind !== 'sampled-visibility', {
+  return distanceFieldProduct(sectionSidedness, {
     mediaType: 'application/octet-stream',
     bytes,
   });

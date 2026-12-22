@@ -69,8 +69,8 @@ apps/**/*.tsbuildinfo
 !apps/preview/research-head/albedo.png
 !apps/preview/research-head/normal.png
 
-# Modeling reference renders accompany the tool-library drawings and link checks.
-!packages/modeling/reference/images/tool-library/render/T-*.png
+# The UV guide uses a checker to show stretch on a wheel rim.
+!packages/modeling/reference/images/uv-checker.png
 
 # Generated together from the selected Preview environment source.
 packages/devkit/assets/canonical-kit/sky.hdr

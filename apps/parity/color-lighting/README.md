@@ -212,10 +212,10 @@ flowchart TD
    [error routing](./src/errors.ts), or
    [cross-pipeline audit](./src/integration/__tests__/cross-pipeline-audit.test.ts).
 
-The engine-side recovery entry points are [`forgeax-engine-material`](../../../skills/forgeax-engine-material/SKILL.md),
-[`forgeax-engine-shader`](../../../skills/forgeax-engine-shader/SKILL.md),
-[`forgeax-engine-render-pipeline`](../../../skills/forgeax-engine-render-pipeline/SKILL.md),
-and [`forgeax-engine-rhi-debug`](../../../skills/forgeax-engine-rhi-debug/SKILL.md).
+The engine-side recovery entry points are [`forgeax-engine-material`](../../../packages/render/features/pbr-materials.md),
+[`forgeax-engine-shader`](../../../packages/shader/features/custom-surface-shaders.md),
+[`forgeax-engine-render-pipeline`](../../../packages/render/features/standard-pipeline.md),
+and [`forgeax-engine-rhi-debug`](../../../packages/rhi-debug/features/rhi-frame-debug.md).
 
 ## M5 vertex-color parity lane
 

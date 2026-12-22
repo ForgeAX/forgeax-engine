@@ -24,6 +24,7 @@ interface ProjectServerOptions {
   readonly silent?: boolean;
   readonly forceOptimizeDeps?: boolean;
   readonly viewportDebugView?: boolean;
+  readonly liveManaged?: boolean;
   readonly signal?: AbortSignal;
   readonly abortLabel?: string;
   readonly listen?: boolean;
@@ -53,6 +54,7 @@ async function configureProjectServer(
       ...(options.host === undefined ? {} : { host: options.host }),
       ...(options.generatedRoot === undefined ? {} : { generatedRoot: options.generatedRoot }),
       ...(options.viewportDebugView === true ? { viewportDebugView: true } : {}),
+      ...(options.liveManaged === true ? { liveManaged: true } : {}),
     }),
   );
 }

@@ -1,3 +1,4 @@
+import type { SceneShaderSource } from '../kernel/forward-pass-variant.js';
 // Optional CPU-side asset retention store enabling lossless GPU device-loss recovery
 // for KernelStandardSceneRenderer without imposing memory overhead when disabled.
 
@@ -12,6 +13,7 @@ import type {
 } from './pipeline-types.js';
 
 export interface RetainedCustomShader {
+  readonly source?: SceneShaderSource;
   readonly code: string;
   readonly options: KernelStandardCustomShaderOptions;
 }
@@ -31,7 +33,7 @@ export interface RetainedUiOverlay {
 export interface RecoveryReplayTarget {
   registerCustomShader(
     key: KernelResourceKey,
-    code: string,
+    code: SceneShaderSource,
     options?: KernelStandardCustomShaderOptions,
   ): Result<unknown, KernelError>;
   ensureSampler(key: KernelResourceKey, desc: KernelSamplerDesc): Result<unknown, KernelError>;
@@ -137,7 +139,7 @@ export class KernelStandardRecoveryStore {
     uiOverlayActive: boolean,
   ): Result<void, KernelError> {
     for (const [key, cs] of customShaders) {
-      const r = target.registerCustomShader(key, cs.code, cs.options);
+      const r = target.registerCustomShader(key, cs.source ?? cs.code, cs.options);
       if (!r.ok) return r;
     }
     for (const [key, desc] of this.samplers) {

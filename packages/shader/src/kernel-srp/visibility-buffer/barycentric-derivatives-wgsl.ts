@@ -685,7 +685,7 @@ fn loadVisibilityVertexAttributes(
     rawTangent = readVertexVec4(vWord + 8u);
     hasLegacyPackedColor = rawTangent.w > 1.5;
     if (hasLegacyPackedColor) {
-      let vAlpha = select(1.0, clamp(rawTangent.w - 3.0, 0.0, 1.0), rawTangent.w >= 2.5);
+      let vAlpha = select(1.0, saturate(rawTangent.w - 3.0), rawTangent.w >= 2.5);
       colorRgba = vec4<f32>(rawTangent.xyz, vAlpha);
     }
   }
@@ -907,7 +907,7 @@ fn sample_triplanar_grad_biased(
   sharpness: f32,
   mip_bias: f32,
 ) -> vec4<f32> {
-  let w_raw = pow(max(abs(norm_space), vec3<f32>(1e-4)), vec3<f32>(clamp(sharpness, 0.5, 32.0)));
+  let w_raw = pow(max(abs(norm_space), vec3<f32>(1e-4)), vec3<f32>(sharpness));
   let w = w_raw / max(w_raw.x + w_raw.y + w_raw.z, 1e-5);
   let p = pos_space * scale;
   let dp_dx = dpos_dx_space * scale;

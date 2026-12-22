@@ -1159,9 +1159,13 @@ interface CaptureLaunch {
   readonly browser: Browser;
   readonly page: Page;
   release(): Promise<void>;
+  evict?(): Promise<void>;
 }
 
-type RetainedBrowsers = Map<string, Promise<Browser>>;
+interface RetainedBrowserPool {
+  readonly browsers: Map<string, Promise<Browser>>;
+  readonly autoBackend: Map<string, CaptureBackend>;
+}
 
 async function launchCaptureChromium(launch: LaunchOptions): Promise<Browser> {
   try {
@@ -1179,8 +1183,8 @@ async function launchCaptureChromium(launch: LaunchOptions): Promise<Browser> {
 
 async function retainedBrowser(
   launch: LaunchOptions,
-  retained: RetainedBrowsers,
-): Promise<Browser> {
+  retained: RetainedBrowserPool,
+): Promise<{ readonly key: string; readonly browser: Browser }> {
   const key = JSON.stringify([
     launch.headless,
     launch.args,
@@ -1188,14 +1192,14 @@ async function retainedBrowser(
     launch.env?.LIBGL_ALWAYS_SOFTWARE,
     launch.env?.DISPLAY,
   ]);
-  const existing = await retained.get(key)?.catch(() => undefined);
-  if (existing?.isConnected()) return existing;
+  const existing = await retained.browsers.get(key)?.catch(() => undefined);
+  if (existing?.isConnected()) return { key, browser: existing };
   const launching = launchCaptureChromium(launch);
-  retained.set(key, launching);
+  retained.browsers.set(key, launching);
   launching.catch(() => {
-    if (retained.get(key) === launching) retained.delete(key);
+    if (retained.browsers.get(key) === launching) retained.browsers.delete(key);
   });
-  return launching;
+  return { key, browser: await launching };
 }
 
 async function launchCapturePage(
@@ -1203,7 +1207,7 @@ async function launchCapturePage(
   nativeWindow: boolean,
   width: number,
   height: number,
-  retained?: RetainedBrowsers,
+  retained?: RetainedBrowserPool,
 ): Promise<CaptureLaunch> {
   const contextOptions: BrowserContextOptions = {
     ...(nativeWindow
@@ -1214,13 +1218,23 @@ async function launchCapturePage(
     timezoneId: 'UTC',
   };
   if (retained !== undefined) {
-    const browser = await retainedBrowser(launch, retained);
+    const { key, browser } = await retainedBrowser(launch, retained);
     const context = await browser.newContext(contextOptions);
     const page = await context.newPage().catch(async (cause: unknown) => {
       await context.close().catch(() => undefined);
       throw cause;
     });
-    return { browser, page, release: () => context.close() };
+    return {
+      browser,
+      page,
+      release: () => context.close(),
+      evict: async () => {
+        await context.close().catch(() => undefined);
+        const current = await retained.browsers.get(key)?.catch(() => undefined);
+        if (current === browser) retained.browsers.delete(key);
+        await browser.close().catch(() => undefined);
+      },
+    };
   }
   const browser = await launchCaptureChromium(launch);
   try {
@@ -1489,6 +1503,90 @@ function evaluateCaptureOutcome(args: {
   return { okWithoutUi, ok: okWithoutUi && (!args.requireUi || runtime.domUi.rootChildren > 0) };
 }
 
+async function inspectStartupCoverState(activeRealm: Page | Frame) {
+  return activeRealm
+    .evaluate(() => {
+      const startup = (
+        globalThis as typeof globalThis & {
+          __forgeaxStartup?: { readonly inspect?: () => unknown };
+        }
+      ).__forgeaxStartup?.inspect?.();
+      const canvas = document.querySelector('canvas') as
+        | (HTMLCanvasElement & { readonly forgeaxFrameProgress?: unknown })
+        | null;
+      const cover = document.querySelector('#forgeax-loading') as HTMLElement | null;
+      return {
+        startup: startup ?? null,
+        frameProgress: canvas?.forgeaxFrameProgress ?? null,
+        coverDisplay: cover?.style.display ?? null,
+        coverFading: cover?.getAttribute('data-fading') ?? null,
+      };
+    })
+    .catch(() => undefined);
+}
+
+async function enrichCoverTimeout(
+  activeRealm: Page | Frame,
+  error: unknown,
+  onTimeout?: () => Promise<string | undefined>,
+): Promise<never> {
+  if (error instanceof BrowserCaptureError && error.code === 'browser-capture-timeout') {
+    const savedOutput = await onTimeout?.();
+    const coverState = await inspectStartupCoverState(activeRealm);
+    if (savedOutput !== undefined || coverState !== undefined) {
+      throw new BrowserCaptureError(error.code, error.expected, error.hint, {
+        ...error.detail,
+        ...(savedOutput === undefined ? {} : { output: savedOutput }),
+        ...(coverState === undefined ? {} : { coverState }),
+      });
+    }
+  }
+  throw error;
+}
+
+async function awaitStartupCoverOrFailure(
+  activeRealm: Page | Frame,
+  withinBudget: <T>(condition: string, operation: (remaining: number) => Promise<T>) => Promise<T>,
+  onTimeout?: () => Promise<string | undefined>,
+): Promise<void> {
+  try {
+    await withinBudget('the startup cover to leave', (remaining) =>
+      activeRealm.waitForFunction(
+        () => {
+          const startup = (
+            globalThis as typeof globalThis & {
+              __forgeaxStartup?: { readonly inspect?: () => { readonly phase?: string } };
+            }
+          ).__forgeaxStartup?.inspect?.();
+          if (startup?.phase === 'failed') return true;
+          const fatal = document.querySelector('#forgeax-fatal');
+          if (fatal instanceof HTMLElement && fatal.checkVisibility()) return true;
+          const loading = document.querySelector('#forgeax-loading');
+          if (!(loading instanceof HTMLElement)) return true;
+          return !loading.checkVisibility();
+        },
+        undefined,
+        { timeout: remaining },
+      ),
+    );
+  } catch (error) {
+    await enrichCoverTimeout(activeRealm, error, onTimeout);
+  }
+}
+
+async function awaitStartupCoverHidden(
+  activeRealm: Page | Frame,
+  withinBudget: <T>(condition: string, operation: (remaining: number) => Promise<T>) => Promise<T>,
+): Promise<void> {
+  try {
+    await withinBudget('the startup cover to leave', (remaining) =>
+      activeRealm.locator('#forgeax-loading').waitFor({ state: 'hidden', timeout: remaining }),
+    );
+  } catch (error) {
+    await enrichCoverTimeout(activeRealm, error);
+  }
+}
+
 function isTerminalCapture(
   pixels: CapturePixelWitness,
   runtime: BrowserCaptureRuntimeWitness,
@@ -1566,11 +1664,26 @@ async function executeCaptureCheckpoint(args: {
     )),
     runtime: await withinBudget('runtime diagnostics', () => runtimeWitness(activeRealm, false)),
   });
+  const saveDiagnosticPng = async (pngBytes: Uint8Array) => {
+    await mkdir(dirname(diagnosticOutput), { recursive: true });
+    await writeFile(diagnosticOutput, pngBytes);
+    imageSaved = true;
+    await updateReport();
+  };
+  if (!observe) {
+    await awaitStartupCoverOrFailure(activeRealm, withinBudget, async () => {
+      if (imageSaved) return diagnosticOutput;
+      const fallback = await screenshotCanvasWitness(surface, Date.now() + 5_000, {
+        width,
+        height,
+      }).catch(() => undefined);
+      if (fallback === undefined) return undefined;
+      await saveDiagnosticPng(fallback.png).catch(() => undefined);
+      return imageSaved ? diagnosticOutput : undefined;
+    });
+  }
   let captured = await readFrame();
-  await mkdir(dirname(diagnosticOutput), { recursive: true });
-  await writeFile(diagnosticOutput, captured.png);
-  imageSaved = true;
-  await updateReport();
+  await saveDiagnosticPng(captured.png);
   const waitForRendered = async () => {
     while (
       !observe &&
@@ -1599,10 +1712,7 @@ async function executeCaptureCheckpoint(args: {
   let { png, runtime, pixels } = captured;
   const terminal = isTerminalCapture(pixels, runtime);
   const captureFinal = async () => {
-    if (!observe && !terminal)
-      await withinBudget('the startup cover to leave', (remaining) =>
-        activeRealm.locator('#forgeax-loading').waitFor({ state: 'hidden', timeout: remaining }),
-      );
+    if (!observe && !terminal) await awaitStartupCoverHidden(activeRealm, withinBudget);
     png = await withinBudget('a compositor screenshot', () =>
       captureBrowserExecutionSurface(surface, deadline, { width, height }),
     );
@@ -1831,7 +1941,7 @@ function resolveCaptureUrl(
 async function openBrowserCaptureSession(
   root: string,
   options: BrowserCaptureOpenOptions,
-  retained?: RetainedBrowsers,
+  retained?: RetainedBrowserPool,
 ): Promise<BrowserCaptureSession> {
   const cfg = await resolveCaptureSessionConfig(root, options);
   const {
@@ -1851,6 +1961,7 @@ async function openBrowserCaptureSession(
   let viteHandle: ProjectViteServerHandle | undefined;
   let browser: Browser | undefined;
   let releaseBrowser: (() => Promise<void>) | undefined;
+  let evictBrowser: (() => Promise<void>) | undefined;
   let page: Page | undefined;
   let carrierAttachment: BrowserCarrierAttachment | undefined;
   let carrierFallbackReason: string | undefined;
@@ -1887,7 +1998,16 @@ async function openBrowserCaptureSession(
         retained,
       );
     };
-    const initialLaunchBackend: CaptureBackend = backend === 'software' ? 'software' : 'hardware';
+    const autoBackendKey = JSON.stringify([
+      headless,
+      launchProfile,
+      nativeWindow,
+      browserPath ?? '',
+    ]);
+    const cachedAutoBackend =
+      backend === 'auto' ? retained?.autoBackend.get(autoBackendKey) : undefined;
+    const initialLaunchBackend: CaptureBackend =
+      backend === 'software' || cachedAutoBackend === 'software' ? 'software' : 'hardware';
     if (!borrowsCarrier) {
       earlyLaunch = launch(initialLaunchBackend);
       earlyLaunch.catch(() => undefined);
@@ -1936,6 +2056,7 @@ async function openBrowserCaptureSession(
           browser,
           page,
           release: releaseBrowser,
+          evict: evictBrowser,
         } = await traceDevStartup('browser-launch-wait', () => launching));
       }
       if (page === undefined) throw new Error('browser carrier did not provide a page');
@@ -1958,10 +2079,18 @@ async function openBrowserCaptureSession(
     let runtime = await openPage(initialLaunchBackend);
     let observed = classifyCaptureAdapter(runtime.adapter);
     const initialAdapterError = runtime.adapterError;
-    if (backend === 'auto' && observed !== 'hardware' && carrierAttachment === undefined) {
+    if (
+      backend === 'auto' &&
+      initialLaunchBackend === 'hardware' &&
+      observed !== 'hardware' &&
+      carrierAttachment === undefined
+    ) {
       removePageListeners();
-      await releaseBrowser?.();
-      browser = releaseBrowser = page = undefined;
+      // Evict the unusable hardware browser instead of keeping two Chromium processes resident,
+      // and remember the software fallback so subsequent live reloads skip the hardware probe.
+      await (evictBrowser?.() ?? releaseBrowser?.());
+      browser = releaseBrowser = evictBrowser = page = undefined;
+      retained?.autoBackend.set(autoBackendKey, 'software');
       resetCaptureObservers(observers);
       runtime = await openPage('software');
       observed = classifyCaptureAdapter(runtime.adapter);
@@ -2088,7 +2217,9 @@ export function createBrowserCapture(
   options: { readonly retainBrowser?: boolean } = {},
 ): BrowserCapture {
   const sessions = new Set<BrowserCaptureSession>();
-  const retained: RetainedBrowsers | undefined = options.retainBrowser ? new Map() : undefined;
+  const retained: RetainedBrowserPool | undefined = options.retainBrowser
+    ? { browsers: new Map(), autoBackend: new Map() }
+    : undefined;
   return {
     async open(openOptions) {
       const session = await openBrowserCaptureSession(root, openOptions, retained);
@@ -2098,8 +2229,9 @@ export function createBrowserCapture(
     async close() {
       await Promise.allSettled([...sessions].map((session) => session.close()));
       sessions.clear();
-      const browsers = [...(retained?.values() ?? [])];
-      retained?.clear();
+      const browsers = [...(retained?.browsers.values() ?? [])];
+      retained?.browsers.clear();
+      retained?.autoBackend.clear();
       await Promise.allSettled(browsers.map((launching) => launching.then((b) => b.close())));
     },
   };

@@ -159,46 +159,42 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     });
 
     // Register in completely reversed order matching the real feature contracts:
-    // OIT -> VFX -> WaterAdvanced -> VolFog -> DoF -> LightShafts.
+    // after-transparent: OIT -> VFX -> WaterAdvanced -> VolFog -> Light Shaft Bloom -> DoF.
+    // before-post: TSR -> [MotionBlur] -> AutoExposure.half -> AutoExposure -> DistanceOutline.
     const features: KernelRenderFeature<KernelStandardPipelineFrame>[] = [
-      recordFeature('standard-light-shafts', 'after-transparent', 'pass-light-shafts', undefined, [
+      recordFeature('kernel.depth-of-field', 'after-transparent', 'pass-dof', undefined, [
         'kernel.oit',
         'kernel.vfx',
         'kernel.water-advanced',
         'kernel.volumetric-fog',
-        'kernel.depth-of-field',
+        'kernel.light-shaft-bloom',
       ]),
       recordFeature(
-        'kernel.depth-of-field',
+        'kernel.light-shaft-bloom',
         'after-transparent',
-        'pass-dof',
-        ['standard-light-shafts'],
+        'pass-light-shafts',
+        ['kernel.depth-of-field', 'kernel.debug-draw'],
         ['kernel.oit', 'kernel.vfx', 'kernel.water-advanced', 'kernel.volumetric-fog'],
       ),
       recordFeature(
         'kernel.volumetric-fog',
         'after-transparent',
         'pass-volfog',
-        ['kernel.depth-of-field', 'standard-light-shafts'],
+        ['kernel.depth-of-field'],
         ['kernel.oit', 'kernel.vfx', 'kernel.water-advanced'],
       ),
       recordFeature(
         'kernel.water-advanced',
         'after-transparent',
         'pass-water-adv',
-        ['kernel.volumetric-fog', 'kernel.depth-of-field', 'standard-light-shafts'],
+        ['kernel.volumetric-fog', 'kernel.depth-of-field'],
         ['kernel.oit', 'kernel.vfx'],
       ),
       recordFeature(
         'kernel.vfx',
         'after-transparent',
         'pass-vfx',
-        [
-          'kernel.water-advanced',
-          'kernel.volumetric-fog',
-          'kernel.depth-of-field',
-          'standard-light-shafts',
-        ],
+        ['kernel.water-advanced', 'kernel.volumetric-fog', 'kernel.depth-of-field'],
         ['kernel.oit'],
       ),
       recordFeature('kernel.oit', 'after-transparent', 'pass-oit', [
@@ -206,7 +202,6 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
         'kernel.water-advanced',
         'kernel.volumetric-fog',
         'kernel.depth-of-field',
-        'standard-light-shafts',
       ]),
       // before-post in reverse order
       recordFeature('kernel.outline', 'before-post', 'pass-dist-outline', undefined, [
@@ -245,19 +240,35 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     const passNames = compiled.value.inspect().passes.map((p) => p.name);
     const idx = (n: string) => passNames.indexOf(n);
 
-    // after-transparent: OIT -> VFX -> WaterAdvanced -> VolFog -> DoF -> LightShafts
+    // after-transparent: OIT -> VFX -> WaterAdvanced -> VolFog -> Light Shaft Bloom -> DoF
     expect(idx('pass-oit')).toBeLessThan(idx('pass-vfx'));
     expect(idx('pass-vfx')).toBeLessThan(idx('pass-water-adv'));
     expect(idx('pass-water-adv')).toBeLessThan(idx('pass-volfog'));
-    expect(idx('pass-volfog')).toBeLessThan(idx('pass-dof'));
-    expect(idx('pass-dof')).toBeLessThan(idx('pass-light-shafts'));
+    expect(idx('pass-volfog')).toBeLessThan(idx('pass-light-shafts'));
+    expect(idx('pass-light-shafts')).toBeLessThan(idx('pass-dof'));
 
     // before-post: TSR -> MotionBlur -> AutoExposure.half -> AutoExposure -> DistanceOutline
-    expect(idx('pass-light-shafts')).toBeLessThan(idx('pass-tsr'));
+    expect(idx('pass-dof')).toBeLessThan(idx('pass-tsr'));
     expect(idx('pass-tsr')).toBeLessThan(idx('standard-motion-blur'));
     expect(idx('standard-motion-blur')).toBeLessThan(idx('pass-ae-half'));
     expect(idx('pass-ae-half')).toBeLessThan(idx('pass-ae'));
     expect(idx('pass-ae')).toBeLessThan(idx('pass-dist-outline'));
+
+    // Verify ordering without MotionBlur: DoF -> TSR -> AutoExposure.half -> AutoExposure -> DistanceOutline
+    const noMbCompiled = compileKernelRenderPipeline(
+      createKernelStandardPipeline(baseTopology({ hasMotionBlur: false })),
+      features,
+      { surfaceSize: { width: 128, height: 128 } },
+    );
+    expect(noMbCompiled.ok).toBe(true);
+    if (!noMbCompiled.ok) return;
+    const noMbPasses = noMbCompiled.value.inspect().passes.map((p) => p.name);
+    const noMbIdx = (n: string) => noMbPasses.indexOf(n);
+    expect(noMbPasses).not.toContain('standard-motion-blur');
+    expect(noMbIdx('pass-volfog')).toBeLessThan(noMbIdx('pass-light-shafts'));
+    expect(noMbIdx('pass-light-shafts')).toBeLessThan(noMbIdx('pass-dof'));
+    expect(noMbIdx('pass-dof')).toBeLessThan(noMbIdx('pass-tsr'));
+    expect(noMbIdx('pass-tsr')).toBeLessThan(noMbIdx('pass-ae-half'));
 
     // Detect contradictory cycles cleanly.
     const cyclic = compileKernelRenderPipeline(

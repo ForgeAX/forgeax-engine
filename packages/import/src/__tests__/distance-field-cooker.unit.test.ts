@@ -68,21 +68,3 @@ it('cooks geometric signed and two-sided distance field products and rejects cor
   expect(twoDecoded.policy.kind).toBe('two-sided');
   expect(twoDecoded.quality.negativeSamples).toBe(0);
 });
-
-it('cooks sampled-visibility distance field products and responds to sidedness', async () => {
-  const mesh = makeBoxMesh();
-  const first = await cookMeshDistanceFieldProduct(mesh, 'visibility-mesh', 0.5, [0]);
-  const second = await cookMeshDistanceFieldProduct(mesh, 'visibility-mesh', 0.5, [1]);
-  const decoded = (
-    await decodeMeshDistanceFieldAttachment(
-      mesh,
-      { sectionSidedness: [1] },
-      second.artifacts['distance-field.bin'].bytes,
-    )
-  ).unwrap();
-  expect(decoded.policy.kind).toBe('sampled-visibility');
-  expect(decoded.quality.negativeSamples).toBe(0);
-  expect(second.artifacts['distance-field.bin'].bytes).not.toEqual(
-    first.artifacts['distance-field.bin'].bytes,
-  );
-});

@@ -11,6 +11,7 @@ import type {
   KernelCullParams,
   KernelCullSummary,
   KernelExternalImageSource,
+  KernelFrameReadbackPoolStats,
   KernelGpuDeviceObserver,
   KernelHzbController,
   KernelHzbInfo,
@@ -24,6 +25,7 @@ import type {
   KernelVisibleLightSummary,
   RenderKernelExecutionTarget,
 } from './contract.js';
+import { TEXTURE_FORMAT_R64_UINT } from './contract.js';
 import {
   type DynamicTextureDesc,
   type DynamicTextureUploadSource,
@@ -47,6 +49,10 @@ import {
 } from './pipeline/shared-shaders.js';
 import { SceneDeltaWriter } from './scene-delta.js';
 import { WasmFrameStaging, wrapWasmCall } from './wasm-frame-staging.js';
+import {
+  isPooledFrameReadbackTicket,
+  WasmWgpuFrameReadbackPool,
+} from './wasm-wgpu-frame-readback-pool.js';
 import { type JournaledWasmWgpuKernel, journalWasmWgpuKernel } from './wasm-wgpu-journal';
 import { type MirroredWasmWgpuKernel, mirrorWasmWgpuKernel } from './wasm-wgpu-mirror';
 
@@ -132,6 +138,7 @@ export interface RawWasmWgpuKernel {
     premultipliedAlpha?: boolean | null,
   ): void;
   native_device?(): unknown;
+  native_buffer?(id: number): unknown;
   supports_extended_lighting?(): boolean;
   set_pass_labels?(labels: string[]): void;
   enable_pass_timing?(maxPasses: number, maxFrames: number): boolean;
@@ -493,6 +500,41 @@ export class WasmWgpuRenderKernel
   private sceneLightModulationWgsl: string | undefined;
   private passTimingCapacity = 0;
   private readonly staleTimingTickets: number[] = [];
+  private readonly staleReadBufferTickets: number[] = [];
+  private staleReadBufferDrainPending = false;
+  private readonly frameReadbackPool = new WasmWgpuFrameReadbackPool({
+    hasBufferHandleCapability: () =>
+      !this.disposed &&
+      !this.rawPoisoned &&
+      typeof this.raw.native_buffer === 'function' &&
+      this.raw.native_device?.() !== undefined,
+    createRawBuffer: (size, usage, label) => {
+      const res = wrapWasmCall('WasmWgpuRenderKernel.createReadbackSlot', () =>
+        this.raw.create_buffer(size, usage, null, label),
+      );
+      return res.ok ? res.value : undefined;
+    },
+    getRawBufferHandle: (id) => {
+      if (this.disposed || this.rawPoisoned || typeof this.raw.native_buffer !== 'function') {
+        return undefined;
+      }
+      const res = wrapWasmCall(
+        'WasmWgpuRenderKernel.nativeBuffer',
+        () => this.raw.native_buffer?.(id),
+        id,
+      );
+      return res.ok ? (res.value as GPUBuffer | undefined) : undefined;
+    },
+    destroyRawBuffer: (id) => {
+      this.clearBoundBufferCache(id);
+      wrapWasmCall(
+        'WasmWgpuRenderKernel.destroyReadbackSlot',
+        () => this.raw.destroy_buffer(id),
+        id,
+      );
+    },
+    isKernelAlive: () => !this.disposed && !this.rawPoisoned,
+  });
   private readonly boundLightModifiers = new Uint32Array(4);
   private boundLightFunctionAtlas = 0;
   private boundCloudShadow = 0;
@@ -827,6 +869,21 @@ export class WasmWgpuRenderKernel
       return this.raw.supports_compute() === true;
     }
     return this.raw.supports_scene_4bgl();
+  }
+
+  get hasSceneReflectionBindings(): boolean {
+    return (
+      this.boundReflectionProbePmrem !== 0 ||
+      this.boundReflectionProbeTable !== 0 ||
+      this.boundPlanarReflectionTex !== 0 ||
+      this.boundPlanarReflectionBuf !== 0
+    );
+  }
+
+  get supportsShaderF16(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    const device = this.raw.native_device?.() as GPUDevice | undefined;
+    return device?.features?.has('shader-f16') === true;
   }
 
   supportsScene4Bgl(): boolean {
@@ -1394,10 +1451,53 @@ export class WasmWgpuRenderKernel
                 }),
           }
         : {}),
-      ...(typeof this.raw.discard_readback_ticket === 'function'
+      ...(typeof this.raw.discard_readback_ticket === 'function' ||
+      this.raw.native_device !== undefined
         ? {
-            discardReadbackTicket: (ticketId: number) => {
-              if (!this.disposed && !this.rawPoisoned) this.raw.discard_readback_ticket?.(ticketId);
+            discardReadbackTicket: (
+              ticketId: number,
+              options?: { readonly retireSlot?: boolean | undefined },
+            ) => {
+              if (this.disposed || this.rawPoisoned) return;
+              if (isPooledFrameReadbackTicket(ticketId)) {
+                this.frameReadbackPool.discardTicket(ticketId, options?.retireSlot === true);
+                return;
+              }
+              if (
+                ticketId >>> 0 >= 0x8000_0001 &&
+                typeof this.raw.poll_read_buffer === 'function'
+              ) {
+                // Buffer readbacks start `GPUBuffer.mapAsync()` immediately inside `begin_read_buffer`;
+                // destroying the staging buffer while `mapAsync` is pending triggers a fatal N-API
+                // `AsyncRunner::Reject` crash in `dawn.node`. Retire via `poll_read_buffer` on settlement.
+                this.retireReadBufferTicket(ticketId >>> 0);
+                return;
+              }
+              this.raw.discard_readback_ticket?.(ticketId);
+            },
+          }
+        : {}),
+      ...(this.raw.native_device !== undefined
+        ? {
+            scheduleFrameReadBuffer: (id: BufferId, size: number): number | undefined =>
+              this.disposed || this.rawPoisoned
+                ? undefined
+                : this.frameReadbackPool.scheduleFrameReadBuffer(id, size),
+            abandonStagedFrameReadBuffer: (ticketId: number): void => {
+              this.frameReadbackPool.abandonStagedTicket(ticketId);
+            },
+            trimIdleFrameReadbackPool: (): void => {
+              this.frameReadbackPool.trimIdleSlots();
+            },
+            releaseFrameReadbackPool: (): void => {
+              this.frameReadbackPool.releaseAll(false);
+            },
+            getFrameReadbackPoolStats: (): KernelFrameReadbackPoolStats =>
+              this.frameReadbackPool.stats(),
+            configureFrameReadbackPool: (opts: {
+              readonly maxSlots?: number | undefined;
+            }): void => {
+              this.frameReadbackPool.configure(opts);
             },
           }
         : {}),
@@ -1450,6 +1550,7 @@ export class WasmWgpuRenderKernel
         ? {
             beginReadBuffer: (id: BufferId, size: number): number | undefined => {
               if (this.disposed) return undefined;
+              this.drainStaleReadBufferTickets();
               const ticketRes = wrapWasmCall(
                 'WasmWgpuRenderKernel.beginReadBuffer',
                 () => this.raw.begin_read_buffer?.(id, size),
@@ -1459,6 +1560,9 @@ export class WasmWgpuRenderKernel
             },
             pollReadBuffer: (ticketId: number): Uint8Array | undefined => {
               if (this.disposed) return undefined;
+              if (isPooledFrameReadbackTicket(ticketId)) {
+                return this.frameReadbackPool.pollReadBuffer(ticketId);
+              }
               const polled = wrapWasmCall(
                 'WasmWgpuRenderKernel.pollReadBuffer',
                 () => this.raw.poll_read_buffer?.(ticketId),
@@ -1487,7 +1591,7 @@ export class WasmWgpuRenderKernel
                 if (!polled.ok) return undefined;
                 if (polled.value !== undefined) return polled.value;
                 if (performance.now() > deadline) {
-                  this.raw.discard_readback_ticket?.(ticketId);
+                  this.retireReadBufferTicket(ticketId);
                   return undefined;
                 }
                 await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -1603,6 +1707,14 @@ export class WasmWgpuRenderKernel
       destroyMesh: (id: MeshId) =>
         wrapWasmCall('WasmWgpuRenderKernel.destroyMesh', () => this.raw.destroy_mesh(id), id),
       createTexture: (desc: KernelTextureDesc, initialBytes?: Uint8Array) => {
+        if (desc.format === TEXTURE_FORMAT_R64_UINT) {
+          return kernelErr(
+            'kernel-capability-unsupported',
+            'WasmWgpuRenderKernel.createTexture',
+            'atomic r64uint storage',
+            'native devices only',
+          );
+        }
         const idRes = wrapWasmCall('WasmWgpuRenderKernel.createTexture', () =>
           this.raw.create_texture(
             desc.width,
@@ -1713,6 +1825,18 @@ export class WasmWgpuRenderKernel
         );
       },
       registerShaderProgram: (source: KernelShaderProgramDesc) => {
+        if (
+          source.bindGroupLayouts?.some((group) =>
+            group.some((entry) => entry.storageTexture?.access === 'atomic'),
+          )
+        ) {
+          return kernelErr(
+            'kernel-capability-unsupported',
+            'WasmWgpuRenderKernel.registerShaderProgram',
+            'atomic r64uint storage',
+            'native devices only',
+          );
+        }
         const modulation = this.sceneLightModulationWgsl;
         const desc =
           modulation === undefined
@@ -1974,6 +2098,7 @@ export class WasmWgpuRenderKernel
     const frameId = this.activeFrameId;
     this.activeFrameId = undefined;
     if (this.disposed || this.rawPoisoned) {
+      this.frameReadbackPool.onFrameSubmitFailed();
       return kernelErr(
         'kernel-disposed',
         'WasmWgpuRenderKernel.submitFrame',
@@ -1982,6 +2107,7 @@ export class WasmWgpuRenderKernel
       );
     }
 
+    this.frameReadbackPool.recordStagedCopies(recorder);
     const slice = recorder.commandSlice;
     if (slice.buffer !== this.mem()) {
       const ptr = this.raw.ensure_cmd_buffer(slice.length);
@@ -1990,6 +2116,7 @@ export class WasmWgpuRenderKernel
 
     const fault = this.submitFault?.();
     if (fault !== undefined) {
+      this.frameReadbackPool.onFrameSubmitFailed();
       this.raw.abandon_frame?.();
       return kernelErr(
         'kernel-backend-runtime-error',
@@ -2003,13 +2130,18 @@ export class WasmWgpuRenderKernel
       if (staleTicket !== 0) this.retireTimingTicket(staleTicket);
       this.drainStaleTimingTickets();
     }
+    this.drainStaleReadBufferTickets();
     const submitRes = this.callRaw('WasmWgpuRenderKernel.submitFrame', () => {
       // A host target hands out its current texture per frame; a resize replaces it.
       if (this.hostSurfaceTexture !== undefined)
         this.raw.set_host_surface_texture?.(this.hostSurfaceTexture() ?? null);
       return this.raw.submit_frame_words(slice.length, recorder.uniformDataSlice);
     });
-    if (!submitRes.ok) return submitRes;
+    if (!submitRes.ok) {
+      this.frameReadbackPool.onFrameSubmitFailed();
+      return submitRes;
+    }
+    this.frameReadbackPool.onFrameSubmitted(this.frameBatchDepth > 0);
     this.notifyAfterFrameSubmit();
 
     const rPtr = this.raw.receipt_ptr();
@@ -2178,6 +2310,57 @@ export class WasmWgpuRenderKernel
     }
   }
 
+  private drainStaleReadBufferTickets(): void {
+    if (this.disposed || this.rawPoisoned || this.staleReadBufferTickets.length === 0) return;
+    let write = 0;
+    for (let i = 0; i < this.staleReadBufferTickets.length; i++) {
+      const ticket = this.staleReadBufferTickets[i];
+      if (ticket === undefined || ticket === 0) continue;
+      try {
+        const polled = this.raw.poll_read_buffer?.(ticket);
+        if (polled === undefined) {
+          this.staleReadBufferTickets[write++] = ticket;
+        }
+      } catch {
+        // Ticket already freed or invalid; drop it.
+      }
+    }
+    this.staleReadBufferTickets.length = write;
+    if (write > 0) {
+      this.scheduleStaleReadBufferDrain();
+    }
+  }
+
+  private scheduleStaleReadBufferDrain(): void {
+    if (this.staleReadBufferDrainPending || this.disposed || this.rawPoisoned) return;
+    this.staleReadBufferDrainPending = true;
+    const runDrain = () => {
+      this.staleReadBufferDrainPending = false;
+      this.drainStaleReadBufferTickets();
+    };
+    const device = this.raw.native_device?.() as GPUDevice | undefined;
+    if (device?.queue !== undefined && typeof device.queue.onSubmittedWorkDone === 'function') {
+      void device.queue.onSubmittedWorkDone().then(runDrain, runDrain);
+      return;
+    }
+    setTimeout(runDrain, 0);
+  }
+
+  private retireReadBufferTicket(ticket: number): void {
+    const norm = ticket >>> 0;
+    if (norm === 0 || this.disposed || this.rawPoisoned) return;
+    this.drainStaleReadBufferTickets();
+    try {
+      const polled = this.raw.poll_read_buffer?.(norm);
+      if (polled === undefined) {
+        this.staleReadBufferTickets.push(norm);
+        this.scheduleStaleReadBufferDrain();
+      }
+    } catch {
+      // Ticket already freed or invalid.
+    }
+  }
+
   /**
    * Resolves when the device has finished everything submitted before this call. It also
    * resolves when the kernel is disposed or its device is lost, since nothing more completes.
@@ -2220,6 +2403,7 @@ export class WasmWgpuRenderKernel
   private settleWorkDoneWaiters(): number {
     if (this.disposed || this.rawPoisoned) return 0;
     this.drainStaleTimingTickets();
+    this.drainStaleReadBufferTickets();
     const completed = this.raw.completed_work_serial();
     let settled = 0;
     for (const waiter of this.workDoneWaiters) {
@@ -2322,16 +2506,22 @@ export class WasmWgpuRenderKernel
         this.raw.end_frame_batch?.();
       });
       if (!endRes.ok) {
+        this.frameReadbackPool.onBatchAborted();
         this.frameBatchDepth = 0;
         this.frameBatchSubmitted = false;
         return endRes;
       }
     }
-    this.closeFrameBatch(Math.max(0, this.frameBatchDepth - 1));
+    const nextDepth = Math.max(0, this.frameBatchDepth - 1);
+    this.closeFrameBatch(nextDepth);
+    if (nextDepth === 0) {
+      this.frameReadbackPool.onBatchFlushed();
+    }
     return ok(undefined);
   }
 
   abortFrameBatch(): void {
+    this.frameReadbackPool.onBatchAborted();
     if (!this.disposed && !this.rawPoisoned) {
       try {
         this.raw.abort_frame_batch?.();
@@ -2353,8 +2543,11 @@ export class WasmWgpuRenderKernel
 
   dispose(): void {
     if (this.disposed) return;
+    this.frameReadbackPool.releaseAll(true);
+    this.drainStaleReadBufferTickets();
     this.disposed = true;
     this.staleTimingTickets.length = 0;
+    this.staleReadBufferTickets.length = 0;
     this.releaseSurfaceListeners?.();
     this.releaseOwnedDevice?.();
     this.releaseWorkDoneWaiters();

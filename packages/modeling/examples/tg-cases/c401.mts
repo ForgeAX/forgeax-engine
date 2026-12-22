@@ -1,8 +1,5 @@
-// C-401 ordered point arrays: diamond tread plate + perforated vent plate (hex hole array).
-// High = kernel tiles (one period), harness repeats them into a super-tile and a 3x3 periodic
-// bake neighbourhood; low = one quad per panel with tiling uv. Output: cases/C-401.
-// usage (cwd packages/modeling): tsx examples/tg-cases/c401.mts <outRoot> [N=512] [spp=4] [control=1]
 import { join } from 'node:path';
+import { rotateMatrix, scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import { model, sel } from '@forgeax/engine-modeling';
 import { readFileSync } from 'node:fs';
 import { bakeModule, bakeTile, shiftCompare, shiftedBake, fromModel, grid, History, merge, type Module, planarUv, replicate, save, seam, type Scene, tris, writeMesh, meshBytes } from './lib.mts';
@@ -24,9 +21,9 @@ spots.forEach(([u, v, a], i) => {
   const k = `loz${i}`;
   tread.extrudePolygon({ points: lens, depth: Hb, label: k, tag: k, material: 'steel' });
   tread.delete(sel.createdBy(k, 'bottom'));
-  tread.scale(sel.createdBy(k, 'top'), [0.82, 0.45, 1], [0, 0, Hb]);
-  tread.rotate(sel.tag(k), 'z', a, [0, 0, 0]);
-  tread.translate(sel.tag(k), [u * T, v * T, 0]);
+  tread.transform(sel.createdBy(k, 'top'), scaleMatrix([0.82, 0.45, 1], [0, 0, Hb]), { pivot: [0, 0, Hb] });
+  tread.transform(sel.tag(k), rotateMatrix('z', a, [0, 0, 0]), { pivot: [0, 0, 0] });
+  tread.transform(sel.tag(k), [1, 0, 0, u * T, 0, 1, 0, v * T, 0, 0, 1, 0]);
 });
 const treadPeriod = fromModel(tread, 'tread-period');
 const treadKernelMs = performance.now() - t0;
@@ -42,12 +39,12 @@ for (let j = -1; j <= 1; j++) for (let i = -1; i <= 2; i++) for (const [cx, cy] 
 const vent = model();
 t0 = performance.now();
 vent.extrudePolygon({ points: [[-P, -Ph], [2 * P, -Ph], [2 * P, 2 * Ph], [-P, 2 * Ph]], holes, depth: tP, label: 'perf', tag: 'perf', material: 'paint' });
-vent.translate(sel.tag('perf'), [0, 0, -tP]);
+vent.transform(sel.tag('perf'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -tP]);
 vent.delete(sel.createdBy('perf', 'bottom'));
-vent.planeCut({ point: [0, 0, 0], normal: [1, 0, 0], keep: 'positive' });
-vent.planeCut({ point: [P, 0, 0], normal: [1, 0, 0], keep: 'negative' });
-vent.planeCut({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive' });
-vent.planeCut({ point: [0, Ph, 0], normal: [0, 1, 0], keep: 'negative' });
+vent.cutPlane({ point: [0, 0, 0], normal: [1, 0, 0], keep: 'positive' });
+vent.cutPlane({ point: [P, 0, 0], normal: [1, 0, 0], keep: 'negative' });
+vent.cutPlane({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive' });
+vent.cutPlane({ point: [0, Ph, 0], normal: [0, 1, 0], keep: 'negative' });
 // The bake source is the perforated plate alone: its holes are see-through (opacity), so the
 // height map encodes only the 1.5 mm plate relief and parallax never digs the 8 mm wells. The
 // dark backing stays real geometry in both the high and the low render meshes.

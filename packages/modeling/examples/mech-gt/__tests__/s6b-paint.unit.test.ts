@@ -1,4 +1,5 @@
-import { model, sel, TEXT_CHARACTERS } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling';
+import { TEXT_CHARACTERS } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { GT_SLOTS, GT_STENCILS, gtPaintScheme, type StencilSpec, stencilMaterial, stencilPlate, stencilSlot } from '../s6b-paint';
 

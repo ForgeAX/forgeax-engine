@@ -12,7 +12,7 @@ export function coreValidationFiles(files, environment = process.env) {
   return files.filter((file) => !excluded.has(file));
 }
 
-// Modeling owns the complete B-rep and quad kernel CI. Engine core retains
+// Modeling owns the quad kernel CI. Engine core retains
 // public operators, mesh export and the consumer journeys. Authoring parameter
 // sweeps have a representative here and remain available through full Coverage.
 const modelingCoreWitnesses = new Set([
@@ -24,25 +24,17 @@ const modelingCoreWitnesses = new Set([
     'boolean',
     'boolean-identity',
     'highlight-lines',
-    'recipes',
     'uv-pack',
     'uv-tiles',
   ].map((name) => `packages/modeling/src/__tests__/${name}.unit.test.ts`),
-  'packages/modeling/src/brep/__tests__/barrel.unit.test.ts',
-  'packages/modeling/src/brep/query/__tests__/clearance.unit.test.ts',
-  'packages/modeling/src/brep/__tests__/loft.unit.test.ts',
-  'packages/modeling/src/brep/__tests__/e1e-plate-holes.unit.test.ts',
-  'packages/modeling/src/brep/__tests__/brep-browser-smoke.unit.test.ts',
-  'packages/modeling/src/brep/__tests__/brep-ops.unit.test.ts',
-  'packages/modeling/src/brep/__tests__/serialize.unit.test.ts',
-  'packages/modeling/src/brep/__tests__/tessellate.unit.test.ts',
+  'packages/modeling/examples/maid-whale/__tests__/g7-materials.unit.test.ts',
   'packages/modeling/src/quad/__tests__/quad-subpath-api.unit.test.ts',
   'packages/modeling/src/quad/__tests__/quad-remesh.unit.test.ts',
 ]);
 function modelingCoreOmissions() {
   const files = globSync(
     [
-      'packages/modeling/src/{brep,quad}/**/*.unit.test.ts',
+      'packages/modeling/src/quad/**/*.unit.test.ts',
       'packages/modeling/src/__tests__/{bake*,bevel*,blend*,boolean*,highlight*,pipe-weld*,recipe*,thread-modeled,pin-joint,uv-*,seam-visibility}.unit.test.ts',
       'packages/modeling/examples/**/*.unit.test.ts',
     ],
@@ -100,9 +92,5 @@ export const localModelingShowcases = Object.freeze([
 
 // Keep the original wall-clock limits on high-CPU geometry probes.
 export const dailyModelingStressFiles = Object.freeze([
-  'packages/modeling/src/brep/__tests__/e1/e1-corpus.unit.test.ts',
-  'packages/modeling/src/brep/__tests__/ssi/intersect-nurbs-analytic-hook.unit.test.ts',
   'packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts',
-  'packages/modeling/src/__tests__/recipe-cable.unit.test.ts',
-  'packages/modeling/examples/brep-query/__tests__/query.unit.test.ts',
 ]);

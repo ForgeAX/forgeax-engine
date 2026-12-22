@@ -1,7 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Materials } from '@forgeax/engine-render';
-import type { Asset, AssetHandle, Result } from '@forgeax/engine-types';
-import { describe, expect, it } from 'vitest';
+import { type Asset, type AssetHandle, err, type Result } from '@forgeax/engine-types';
+import { describe, expect, it, vi } from 'vitest';
 import { createReceivedAssetTable } from '../received-asset-table';
 import type { RenderPublication } from '../record';
 
@@ -111,6 +111,80 @@ describe('received asset table', () => {
       readonly values?: Record<string, unknown>;
     };
     expect(updated.values?.baseColor).toEqual([0, 0.5, 1, 1]);
+    table.dispose();
+    assets.dispose();
+  });
+
+  it('admits Wave-E runtime-synthesized standard clearcoat materials with null projection, while refusing uncooked custom static switches', () => {
+    const assets = new AssetRegistry();
+    const table = createReceivedAssetTable({ assets, targetSource: () => undefined });
+    const clearcoat = Materials.standard({
+      baseColor: [1, 1, 1, 1],
+      clearcoat: 1,
+      staticSwitches: { clearcoat: true },
+    }) as unknown as Asset;
+    const uncookedCustom = {
+      ...(Materials.unlit([1, 1, 1, 1]) as unknown as Record<string, unknown>),
+      staticSwitches: { waterWaves: true },
+    } as unknown as Asset;
+
+    table
+      .accept(
+        packet({
+          assets: [
+            { handle: 53, revision: 1, value: clearcoat, materialProjection: null },
+            { handle: 54, revision: 1, value: uncookedCustom, materialProjection: null },
+          ],
+        }),
+      )
+      .unwrap();
+
+    expect(table.handles.get(53)).toBeDefined();
+    expect(table.handles.get(54)).toBeUndefined();
+    expect(table.refused()).toEqual([
+      {
+        sourceHandle: 54,
+        kind: 'material',
+        code: 'material-specialization-not-cooked',
+      },
+    ]);
+    table.dispose();
+    assets.dispose();
+  });
+
+  it('returns an explicit RenderPublicationError when assets.replace fails during asset patch application', () => {
+    const assets = new AssetRegistry();
+    const table = createReceivedAssetTable({ assets, targetSource: () => undefined });
+    const mat = Materials.standard({ baseColor: [1, 1, 1, 1] }) as unknown as Asset;
+    table
+      .accept(
+        packet({
+          assets: [{ handle: 77, revision: 1, value: mat, materialProjection: null }],
+        }),
+      )
+      .unwrap();
+
+    const local = table.handles.get(77) as AssetHandle;
+    expect(local).toBeDefined();
+    vi.spyOn(assets, 'replace').mockReturnValueOnce(
+      err({ message: 'simulated replace validation failure' } as never),
+    );
+
+    const patched = table.accept(
+      packet({
+        assetPatches: [
+          {
+            handle: 77,
+            base: 1,
+            revision: 2,
+            fields: { values: { baseColor: [0.2, 0.4, 0.8, 1] } },
+            removed: [],
+            ranges: [],
+          },
+        ],
+      }),
+    );
+    expect(patched.ok).toBe(false);
     table.dispose();
     assets.dispose();
   });

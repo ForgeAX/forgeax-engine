@@ -44,12 +44,7 @@ test('shipped entrypoints and skills stay self-contained without external Harnes
         /^(?:skills\/|\.\.\/)?(?:forgeax-engine-authoring\/)?references\/(?:api-index|feature-catalog|api\/play)\.md$/.test(
           target,
         ) &&
-        /^(?:templates\/AGENTS|skills\/forgeax-engine-(?:authoring|cli)\/SKILL)/.test(entry)
-      )
-        continue;
-      if (
-        /^skills\/forgeax-engine-cloud-authoring\/SKILL(?:\.zh-CN)?\.md$/.test(entry) &&
-        /^references\/[a-z0-9-]+\.md$/.test(target)
+        /^(?:templates\/AGENTS|skills\/forgeax-engine-authoring\/SKILL)/.test(entry)
       )
         continue;
       assert.fail(`${entry} links to unowned reference path: ${target}`);

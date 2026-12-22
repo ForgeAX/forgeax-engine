@@ -1,3 +1,4 @@
+import { addHwrtDirectionalShadowPasses } from './hwrt-directional-shadow.js';
 import { hasPositiveLightRadiance } from './math.js';
 
 // Wave B Unified Forward Screen Pass (Route A & Route B, #5368), Single Shared Per-View HZB,
@@ -30,7 +31,7 @@ import type { CapsuleShadowRouteBProducer } from './features/capsule-shadow-feat
 import {
   addKernelPreOpaqueScreenSsaoPass,
   type KernelHdrpAoShaders,
-  writeScreenAoCameraMatrices,
+  writeForwardScreenAoUniform,
 } from './features/gtao-feature.js';
 import type { ProjectedDecalKernelFeatureHandle } from './features/projected-decal-feature.js';
 import {
@@ -331,37 +332,6 @@ function packRouteAViewUniform(
   viewOut.set(splitPlanes, 52);
 }
 
-function packRouteASsaoUniform(
-  ssaoOut: Float32Array,
-  invProjScratch: Float32Array,
-  frame: KernelStandardPipelineFrame,
-  width: number,
-  height: number,
-  hzbMipCount: number,
-): void {
-  writeScreenAoCameraMatrices(ssaoOut, frame, width, height, invProjScratch, hzbMipCount);
-  const fwd = frame.forwardAoConfig;
-  const def = frame.deferredAoConfig;
-  const fss = frame.forwardScreenShadow;
-  const phase = frame.temporalActive === true ? (frame.temporalFrameIndex ?? 0) & 7 : 0;
-  ssaoOut[48] = fwd?.intensity ?? def?.intensity ?? fss?.aoIntensity ?? 0.5;
-  ssaoOut[49] = def?.power ?? 2.0;
-  ssaoOut[50] = def?.fadeDistance ?? 80.0;
-  ssaoOut[51] = def?.fadeRadius ?? 50.0;
-  ssaoOut[52] = fwd?.radius ?? def?.radius ?? fss?.aoRadius ?? 2.0;
-  ssaoOut[53] = 0.0;
-  ssaoOut[54] = (fwd?.bias ?? def?.bias ?? 3.0) / 1000.0;
-  ssaoOut[55] = def?.qualityPermutation ?? 3;
-  ssaoOut[56] = 0.6;
-  ssaoOut[57] = 1.7;
-  ssaoOut[58] = 0.01;
-  ssaoOut[59] = 0;
-  ssaoOut[60] = phase * 2.48;
-  ssaoOut[61] = phase * 7.52;
-  ssaoOut[62] = 1.0;
-  ssaoOut[63] = 0;
-}
-
 interface RouteALightsScratch {
   f32: Float32Array;
   u32: Uint32Array;
@@ -620,6 +590,12 @@ function resolveHzbDepthIsMsaa(
   );
 }
 
+function forwardScreenExtent(topology: KernelStandardGraphTopology) {
+  const surfW = Math.max(1, topology.surfaceWidth ?? 1);
+  const surfH = Math.max(1, topology.surfaceHeight ?? 1);
+  return resolveRenderScaledExtent(surfW, surfH, topology.renderScale, topology.fixedSceneScale);
+}
+
 function resolveSharedHzbMipLimit(topology: KernelStandardGraphTopology): number | undefined {
   const ambientOcclusion =
     topology.aoEnabled === true ||
@@ -805,9 +781,7 @@ export function ensureSharedViewHzb(
   if (existing !== undefined && existingPlan !== undefined) {
     return ok(buildHzbViews(builder, existing, existingPlan));
   }
-  const surfW = Math.max(1, topology.surfaceWidth ?? 1);
-  const surfH = Math.max(1, topology.surfaceHeight ?? 1);
-  const scaled = resolveRenderScaledExtent(surfW, surfH, topology.renderScale);
+  const scaled = forwardScreenExtent(topology);
   const mipLimit = resolveSharedHzbMipLimit(topology);
 
   // Forward inline SSR (`kernel_trace_inline_ssr`) reads unpadded full-res raw Reverse-Z device
@@ -846,6 +820,7 @@ export function ensureSharedViewHzb(
 }
 
 export interface ForwardScreenSurfacePhaseInput {
+  readonly directionalVisibility?: KernelGraphTextureHandle | undefined;
   readonly topology: KernelStandardGraphTopology;
   readonly targets: MutableKernelPipelineTargets;
   readonly depthSource: KernelGraphTextureHandle;
@@ -856,15 +831,40 @@ export interface ForwardScreenSurfacePhaseInput {
   readonly deps?: StandardForwardScreenRuntimeDeps | undefined;
 }
 
+function addForwardScreenVisibility(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  input: ForwardScreenSurfacePhaseInput,
+  scaled: { readonly width: number; readonly height: number },
+  hzb: SharedViewHzbResult,
+  shaders: KernelHdrpAoShaders,
+): Result<KernelGraphTextureHandle, KernelError> {
+  const aoDestRes = builder.createTexture('standard-preopaque-ssao', {
+    format: 'r8unorm',
+    width: scaled.width,
+    height: scaled.height,
+  });
+  if (!aoDestRes.ok) return aoDestRes;
+  const aoRes = addKernelPreOpaqueScreenSsaoPass(builder, {
+    mainDepth: input.depthSource,
+    hzb,
+    destination: aoDestRes.value,
+    width: scaled.width,
+    height: scaled.height,
+    shaders,
+    resolutionScale: input.topology.forwardSsaoScale,
+    targets: input.targets,
+  });
+  if (!aoRes.ok) return aoRes;
+  return aoDestRes;
+}
+
 function addRouteBForwardScreenSurface(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   input: ForwardScreenSurfacePhaseInput,
 ): Result<KernelGraphTextureHandle | undefined, KernelError> {
   const { topology, targets, depthSource, deps } = input;
   if (deps?.forwardRouteBShaders === undefined) return ok(undefined);
-  const surfW = Math.max(1, topology.surfaceWidth ?? 1);
-  const surfH = Math.max(1, topology.surfaceHeight ?? 1);
-  const scaled = resolveRenderScaledExtent(surfW, surfH, topology.renderScale);
+  const scaled = forwardScreenExtent(topology);
 
   let decals:
     | import('./features/projected-decal-feature.js').ProjectedDecalChannelHandles
@@ -894,26 +894,27 @@ function addRouteBForwardScreenSurface(
       input.depthIsMsaa,
     );
     if (!hzbRes.ok) return hzbRes;
-    const aoDestRes = builder.createTexture('standard-preopaque-ssao', {
-      format: 'r8unorm',
-      width: scaled.width,
-      height: scaled.height,
-    });
-    if (!aoDestRes.ok) return aoDestRes;
-    const aoRes = addKernelPreOpaqueScreenSsaoPass(builder, {
-      mainDepth: depthSource,
-      hzb: hzbRes.value,
-      destination: aoDestRes.value,
-      width: scaled.width,
-      height: scaled.height,
-      shaders: deps.hdrpAoShaders,
-      targets,
-    });
-    if (!aoRes.ok) return aoRes;
-    aoTex = aoDestRes.value;
+    const ao = addForwardScreenVisibility(builder, input, scaled, hzbRes.value, deps.hdrpAoShaders);
+    if (!ao.ok) return ao;
+    aoTex = ao.value;
   }
 
+  // Keep the same primary visibility producer as the standalone mask path.
+  // The atlas replaces that binding, so feed the filtered visibility into it once.
+  let directionalVisibility = input.directionalVisibility;
+  if (topology.hwrtDirectionalShadow === true) {
+    const mask = builder.createTexture('standard-contact-mask', {
+      format: 'rgba8unorm',
+      width: scaled.width,
+      height: scaled.height,
+    });
+    if (!mask.ok) return mask;
+    const shadow = addHwrtDirectionalShadowPasses(builder, depthSource, mask.value, scaled);
+    if (!shadow.ok) return shadow;
+    directionalVisibility = mask.value;
+  }
   const routeBRes = addForwardScreenData(builder, {
+    directionalVisibility,
     size: scaled,
     depth: depthSource,
     depthSampleCount: depthSource.name === 'standard-scene-depth' ? (topology.sampleCount ?? 1) : 1,
@@ -990,7 +991,7 @@ interface RouteAPrepareConfig {
   readonly admission: Extract<ForwardShadowAdmission, { mode: 'screen' }>;
   readonly routeAShaders: ForwardDirectionalShadowRouteAShaders;
   readonly wantAo: boolean;
-  readonly hasHzb: boolean;
+  readonly aoSource: 0 | 1 | 2;
   readonly hzbMipCount: number;
 }
 
@@ -1154,7 +1155,7 @@ function updateRouteAShadowPacker(
   cascadeBlend: number,
   hasDirectional: boolean,
   hasContact: boolean,
-  hasAo: boolean,
+  aoSource: 0 | 1 | 2,
 ): void {
   const proj = frame.camera.proj;
   if (proj === undefined) return;
@@ -1170,7 +1171,7 @@ function updateRouteAShadowPacker(
   packerInput.hasContact = hasContact;
   packerInput.temporalFrameIndex =
     frame.temporalActive === true ? (frame.temporalFrameIndex ?? 0) : 0;
-  packerInput.aoSource = hasAo ? 1 : 0;
+  packerInput.aoSource = aoSource;
   packer.update(packerInput);
 }
 
@@ -1197,7 +1198,7 @@ function prepareRouteAViewUniforms(
   state: RouteAPrepareState,
   config: RouteAPrepareConfig,
 ): RouteAPrepareState['preparedOut'] {
-  const { admission, routeAShaders, wantAo, hasHzb, hzbMipCount } = config;
+  const { admission, routeAShaders, wantAo, aoSource, hzbMipCount } = config;
   const cfg = frame.forwardScreenShadow;
   const csmVps = frame.csmShadowVps ?? frame.cascadeVps;
   const cascadeCount = Math.max(0, Math.min(4, frame.dirCascadeCount ?? frame.cascadeCount));
@@ -1207,7 +1208,7 @@ function prepareRouteAViewUniforms(
   const hasDirectional = directionalAllowed && cascadeCount > 0 && csmVps.length > 0;
   const hasContact =
     (cfg?.contact === true || admission.contact === true) && contactLight !== undefined;
-  const hasAo = hasHzb && (cfg?.ambientOcclusion === true || wantAo);
+  const hasAo = aoSource !== 0 && (cfg?.ambientOcclusion === true || wantAo);
   const depthBias = finiteNonNegative(dirLight?.shadowBias, 0.00001);
   const cascadeBlend = resolveRouteACascadeBlend(dirLight);
 
@@ -1234,7 +1235,7 @@ function prepareRouteAViewUniforms(
     cascadeBlend,
     state.splitPlanesScratch,
   );
-  packRouteASsaoUniform(
+  writeForwardScreenAoUniform(
     state.ssaoF32,
     state.invProjScratch,
     frame,
@@ -1260,7 +1261,7 @@ function prepareRouteAViewUniforms(
     cascadeBlend,
     hasDirectional,
     hasContact,
-    hasAo,
+    hasAo ? aoSource : 0,
   );
   applyRouteAPunctualLighting(state, frame, plan, routeAShaders);
 
@@ -1294,13 +1295,15 @@ export function addForwardScreenSurfacePhase(
   if (route !== 'route-a' || deps?.forwardRouteAShaders === undefined) {
     return ok(undefined);
   }
-  const surfW = Math.max(1, topology.surfaceWidth ?? 1);
-  const surfH = Math.max(1, topology.surfaceHeight ?? 1);
-  const scaled = resolveRenderScaledExtent(surfW, surfH, topology.renderScale);
+  const scaled = forwardScreenExtent(topology);
   const isNeutral = topology.forwardScreenShadow?.neutral === true;
-  const wantAo = topology.aoEnabled === true || topology.forwardFullDepthSsao === true;
+  const wantAo =
+    topology.aoEnabled === true ||
+    topology.forwardFullDepthSsao === true ||
+    topology.forwardSsaoScale !== undefined;
   const format = topology.forwardScreenShadow?.format ?? (wantAo ? 'rgba8unorm' : 'r8unorm');
   let hzbTex: KernelGraphTextureHandle | undefined;
+  let resolvedAo: KernelGraphTextureHandle | undefined;
   let hzbMipCount = 1;
   if (!isNeutral && (wantAo || format === 'rgba8unorm')) {
     const hzbRes = ensureSharedViewHzb(
@@ -1312,8 +1315,21 @@ export function addForwardScreenSurfacePhase(
       input.depthIsMsaa,
     );
     if (!hzbRes.ok) return hzbRes;
-    hzbTex = hzbRes.value.texture;
-    hzbMipCount = hzbRes.value.plan.mipLevelCount;
+    if (topology.forwardSsaoScale !== undefined && deps.hdrpAoShaders !== undefined) {
+      // Route A reuses binding 16 for either inline HZB or resolved visibility.
+      const ao = addForwardScreenVisibility(
+        builder,
+        input,
+        scaled,
+        hzbRes.value,
+        deps.hdrpAoShaders,
+      );
+      if (!ao.ok) return ao;
+      resolvedAo = ao.value;
+    } else {
+      hzbTex = hzbRes.value.texture;
+      hzbMipCount = hzbRes.value.plan.mipLevelCount;
+    }
   }
   const admission = buildRouteAShadowAdmission(
     topology,
@@ -1329,7 +1345,7 @@ export function addForwardScreenSurfacePhase(
     admission,
     routeAShaders,
     wantAo,
-    hasHzb: hzbTex !== undefined,
+    aoSource: resolvedAo !== undefined ? 2 : hzbTex !== undefined ? 1 : 0,
     hzbMipCount,
   };
   const passRes = addForwardDirectionalShadowRouteAPass(builder, {
@@ -1339,6 +1355,7 @@ export function addForwardScreenSurfacePhase(
     spotShadowMap: input.spotShadowDepth,
     pointShadowMap: input.pointShadowDepth,
     hzbTexture: hzbTex,
+    aoTexture: resolvedAo,
     shadowSampler: deps.defaultShadowSampler ?? (0 as SamplerId),
     shaders: routeAShaders,
     prepareViewUniforms: (frame, packer) => prepareRouteAViewUniforms(frame, packer, state, config),
@@ -1420,7 +1437,7 @@ export function tryAddForwardHdrpScreenSsaoPass(
 ): Result<boolean, KernelError> {
   if (
     compositeOnly ||
-    topology.forwardInlineSsr === true ||
+    (topology.forwardInlineSsr === true && (topology.forwardSsaoScale ?? 1) >= 1) ||
     deps?.hdrpAoShaders === undefined ||
     deps?.depthPyramidShaders === undefined
   ) {
@@ -1435,13 +1452,13 @@ export function tryAddForwardHdrpScreenSsaoPass(
     hzbSourceIsMsaa,
   );
   if (!hzbRes.ok) return hzbRes;
-  const surfW = Math.max(1, topology.surfaceWidth ?? 1);
-  const surfH = Math.max(1, topology.surfaceHeight ?? 1);
-  const scaled = resolveRenderScaledExtent(surfW, surfH, topology.renderScale);
+  const scaled = forwardScreenExtent(topology);
   const ssaoRes = addKernelPreOpaqueScreenSsaoPass(builder, {
     mainDepth: screenDepth,
     hzb: hzbRes.value,
     destination,
+    resolutionScale: topology.forwardSsaoScale,
+    hzbEncoding: shouldUseInlineSsrRawDepthHzb(topology) ? 'device' : 'view',
     width: scaled.width,
     height: scaled.height,
     shaders: deps.hdrpAoShaders,

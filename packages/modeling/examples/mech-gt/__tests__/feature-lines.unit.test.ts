@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { curveFairness, nurbs } from '@forgeax/engine-modeling';
+import { curveFairness, nurbs } from '@forgeax/engine-modeling/surface';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { ARCH_LINES, comb, FEATURE_TABLE, FIT, fitLine, type Span, toleranceOf } from '../feature-lines';

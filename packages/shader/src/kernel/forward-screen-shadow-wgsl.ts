@@ -71,7 +71,10 @@ export function buildForwardScreenShadowReceiverWgsl(
   const fsSurface = custom?.fsSurfaceWgsl ? `\n${custom.fsSurfaceWgsl}\n` : '';
 
   // Build direct lighting loop using screen-space shadow channels and group(0) binding(12) cookie
-  const rawDirectLoop = kernelPbrDirectLighting(false, true, true);
+  const rawDirectLoop = kernelPbrDirectLighting(false, true, true, false, {
+    projectedLocalShadow:
+      PIPELINE_WGSL_ASSETS['shadows/forward-screen/projected-screen-shadow-channel'],
+  });
   // Replace raw directional/contact shadow sampling and add screen-space punctual shadow lookup
   const cleanedDirectLoop = rawDirectLoop
     .replace(
@@ -83,16 +86,12 @@ export function buildForwardScreenShadowReceiverWgsl(
       'atten = dir_shadow;\n        contact_applied = true;',
     )
     .replace(
-      /else if \(\s*in\.obj_meta\.x != 0u &&\s*light\.flags_meta\.y != 0u &&\s*light\.flags_meta\.z > 0u &&\s*u_view\.light_meta\.y != 0u\s*\) \{[\s\S]*?\n {6}\}/,
+      /else if \(\s*in\.obj_meta\.x != 0u &&\s*\(light\.flags_meta\.y & 1u\) != 0u &&\s*light\.flags_meta\.z > 0u &&\s*u_view\.light_meta\.y != 0u\s*\) \{[\s\S]*?\n {6}\}/,
       '',
     )
     .replace(
       /\n {6}if \(!contact_applied\) \{[\s\S]*?\n {6}\}/,
       PIPELINE_WGSL_ASSETS['shadows/forward-screen/build-forward-screen-shadow-receiver'],
-    )
-    .replace(
-      '    if (atten > 0.0) {',
-      PIPELINE_WGSL_ASSETS['shadows/forward-screen/projected-screen-shadow-channel'],
     )
     .replaceAll(
       'kernel_light_modulation(i, light, in.world_pos)',
@@ -100,6 +99,7 @@ export function buildForwardScreenShadowReceiverWgsl(
     );
 
   return PIPELINE_WGSL_ASSETS['shadows/forward-screen/vs-scene-index']
+    .replaceAll('__FX_CHANNELS_MATCH__', PIPELINE_WGSL_ASSETS['pbr/shared/lighting-channels-match'])
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
     .replaceAll('__FX_TPL_1__', String(matStruct))
     .replaceAll('__FX_TPL_2__', String(KERNEL_SCENE_OBJECT))

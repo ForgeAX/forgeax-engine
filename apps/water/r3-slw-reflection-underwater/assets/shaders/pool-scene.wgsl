@@ -66,7 +66,7 @@ fn sphereShadow(point: vec3<f32>, flat: vec3<f32>) -> f32 {
   let dist = dot(dir, -flat);
   let value = 1.0 + (dot(area, area) - 1.0) / max(0.005, 0.05 + dist * 0.025);
   let shadow = 1.0 / (1.0 + exp(-clamp(value, -50.0, 50.0)));
-  return mix(1.0, shadow, clamp(dist * 2.0, 0.0, 1.0));
+  return mix(1.0, shadow, saturate(dist * 2.0));
 }
 
 fn rimShadow(point: vec3<f32>, flat: vec3<f32>) -> f32 {

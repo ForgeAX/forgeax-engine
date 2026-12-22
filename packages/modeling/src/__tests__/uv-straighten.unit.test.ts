@@ -20,7 +20,7 @@ function info(report: OpReport): Info {
 /** Triangulated cols x rows grid panel in the plane z = 0; the bottom edge wobbles by `wobble` meters. */
 function panel(cols: number, rows: number, wobble: number, taper = 0): Model {
   const m = model();
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot().clone();
   const at: number[][] = [];
   for (let j = 0; j <= rows; j++) {
     at.push([]);
@@ -43,6 +43,7 @@ function panel(cols: number, rows: number, wobble: number, taper = 0): Model {
       }
     }
   }
+  m.importMesh(mesh).unwrap();
   m.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
   return m;
 }
@@ -118,12 +119,13 @@ describe('uv.straighten', () => {
 
   it('requires uv0 on every face', () => {
     const m = model();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const f = mesh.addFace([
       mesh.addVertex(0, 0, 0),
       mesh.addVertex(1, 0, 0),
       mesh.addVertex(0, 1, 0),
     ]);
+    m.importMesh(mesh).unwrap();
     if (!f.ok) throw f.error;
     const r = m.uv.straighten();
     expect(r.status).toBe('failed');
@@ -150,7 +152,7 @@ function cornersOf(m: Model): number[][] {
 /** Two walls (z = 0 and x = 0 planes) and a floor, each meter-sized panel with its UV turned by `degrees`. */
 function turnedWalls(degrees: number): Model {
   const m = model();
-  const mesh = m.editMesh;
+  let mesh = m.readSnapshot().clone();
   const quad = (pts: readonly [number, number, number][]) => {
     const ids = pts.map(([x, y, z]) => mesh.addVertex(x, y, z));
     const f = mesh.addFace(ids);
@@ -174,7 +176,9 @@ function turnedWalls(degrees: number): Model {
     [10, 0, 1],
     [8, 0, 1],
   ]);
+  m.importMesh(mesh).unwrap();
   m.uv.unwrap({ method: 'lscm' });
+  mesh = m.readSnapshot().clone();
   const a = (degrees * Math.PI) / 180;
   for (const f of mesh.faces()) {
     for (const h of mesh.faceHalves(f)) {
@@ -185,6 +189,7 @@ function turnedWalls(degrees: number): Model {
       ]);
     }
   }
+  m.importMesh(mesh).unwrap();
   return m;
 }
 

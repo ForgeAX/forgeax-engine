@@ -30,7 +30,7 @@ const reference = old.replace(/fn sampleThreeR184DfgLut\([\s\S]*?\n\}/, `
 @group(0) @binding(2) var referenceFiltering: sampler;
 fn sampleThreeR184DfgLut(roughness: f32, dotNV: f32) -> vec2<f32> {
   return textureSampleLevel(referenceLut, referenceFiltering,
-    clamp(vec2<f32>(roughness, dotNV), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rg;
+    saturate(vec2<f32>(roughness, dotNV)), 0.0).rg;
 }`);
 if (reference === old) throw Error('historical sampling function was not found');
 const shaders = {};

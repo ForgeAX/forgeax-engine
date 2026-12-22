@@ -3,8 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createMeshJobCooker, type MeshJobRequest } from '@forgeax/engine-modeling';
-import { meshJobWorkers } from '@forgeax/engine-modeling/tools';
+import {
+  createMeshJobCooker,
+  type MeshJobRequest,
+  meshJobWorkers,
+} from '@forgeax/engine-modeling/tools';
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import type { ByteCache } from '@forgeax/engine-types';
@@ -80,7 +83,7 @@ async function cook(
     job === 'fixture.fail'
       ? ['mesh/lid']
       : Object.keys((await fixture.build({ depth: 0.04 }, {})).value);
-  const { assetsJobSources } = await import('@forgeax/engine-modeling');
+  const { assetsJobSources } = await import('@forgeax/engine-modeling/tools');
   const sources = await assetsJobSources(fixture, {
     key: 'lid',
     packageId: PACKAGE,

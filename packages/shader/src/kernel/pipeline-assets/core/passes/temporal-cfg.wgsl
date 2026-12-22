@@ -40,7 +40,8 @@ __FX_TPL_19__
   let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
   var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
+  var alpha_cutoff = u_mat.pbr_params.z;
+  var alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a);
   let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
   let flat_cross = cross(dpos_dy, dpos_dx);
   let flat_len = length(flat_cross);
@@ -91,7 +92,8 @@ __FX_TPL_20__
     discard;
   }
   applyLodCoverage(in.pos.xy, bitcast<f32>(in.obj_meta.z));
-  if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
+__FX_TPL_24__
+  if ((mat_flags & 2u) != 0u && alpha <= alpha_cutoff) {
     discard;
   }
   if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
@@ -113,32 +115,28 @@ __FX_TPL_20__
 __FX_TPL_23__
     return out;
   }
-  var roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g, 0.04), normal_spread), 0.04, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  let specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));__FX_TPL_24__
-  let ior = max(u_mat.physical0.w, 1.0);
+__FX_DEFERRED_LIT_INPUTS__
+  let ior = u_mat.physical0.w;
   let ior_r = (ior - 1.0) / (ior + 1.0);
-  let spec_col = max(u_mat.physical3.rgb, vec3<f32>(0.0));
+  let spec_col = u_mat.physical3.rgb;
   var f0_dielectric = min(vec3<f32>(ior_r * ior_r) * spec_col, vec3<f32>(1.0)) * clamp(specular_intensity, 0.0, 2.0);
   if (u_mat.physical3.w > 0.0) {
     let _gir_p = u32(max(u_mat.transmission1.w, 0.0) + 0.5);
     let _gir_ior = select(1.3, 1.0 + f32(_gir_p & 255u) / 255.0, _gir_p != 0u);
     let _gir_max = select(400.0, f32((_gir_p >> 8u) & 255u) * 8.0, _gir_p != 0u);
-    let _gir_base = clamp((_gir_ior - 1.0) / (_gir_ior + 1.0), 0.0, 1.0);
+    let _gir_base = saturate((_gir_ior - 1.0) / (_gir_ior + 1.0));
     let _gir_ph = _gir_max * 0.018;
-    let _gir_film = clamp(vec3<f32>(_gir_base) * vec3<f32>(0.5 + 0.5 * cos(_gir_ph), 0.5 + 0.5 * cos(_gir_ph + 2.0943952), 0.5 + 0.5 * cos(_gir_ph + 4.1887903)), vec3<f32>(0.0), vec3<f32>(1.0));
-    f0_dielectric = clamp(mix(f0_dielectric, _gir_film, clamp(u_mat.physical3.w, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let _gir_film = saturate(vec3<f32>(_gir_base) * vec3<f32>(0.5 + 0.5 * cos(_gir_ph), 0.5 + 0.5 * cos(_gir_ph + 2.0943952), 0.5 + 0.5 * cos(_gir_ph + 4.1887903)));
+    f0_dielectric = saturate(mix(f0_dielectric, _gir_film, saturate(u_mat.physical3.w)));
   }
-  let spec_f90 = clamp(specular_intensity, 0.0, 1.0);
-  let emissive = u_mat.emissive_occ.rgb * emissive_tex;
-  let clearcoat = clamp(u_mat.physical0.x, 0.0, 1.0);
+  let spec_f90 = saturate(specular_intensity);
+  let clearcoat = saturate(u_mat.physical0.x);
   var emissive_out = emissive;
   if (clearcoat > 0.0) {
     let to_cam_e = u_view.camera_pos_exposure.xyz - in.world_pos;
     let v_e = to_cam_e / max(length(to_cam_e), 1e-5);
     let ndotv_e = max(dot(n, v_e), 0.001);
-    let f_cc_e = 0.04 + 0.96 * pow(clamp(1.0 - ndotv_e, 0.0, 1.0), 5.0);
+    let f_cc_e = 0.04 + 0.96 * pow(saturate(1.0 - ndotv_e), 5.0);
     emissive_out = emissive_out * (1.0 - clearcoat * f_cc_e);
   }
   let emissive_raw = emissive_out * u_view.camera_pos_exposure.w;

@@ -422,6 +422,7 @@ describe.skipIf(SKIP_DAWN)(
                 readonly enabled: true;
                 readonly targetPixelsPerEdge?: number;
                 readonly shadowTargetPixelsPerEdge?: number;
+                readonly reuseShadowCuts?: boolean;
               },
           elapsed: number,
         ) => {
@@ -464,12 +465,15 @@ describe.skipIf(SKIP_DAWN)(
             scale: new Float32Array([0.025, 0.025, 0.025]),
           })
           .unwrap();
+        const fineShadows = {
+          enabled: true,
+          targetPixelsPerEdge: 1.5,
+          shadowTargetPixelsPerEdge: 0.35,
+          reuseShadowCuts: true,
+        } as const;
         const pendingB = recorder?.captureFrame();
         if (recorder) (await recorder.frameBoundary()).unwrap();
-        await drawMode(
-          { enabled: true, targetPixelsPerEdge: 1.5, shadowTargetPixelsPerEdge: 0.35 },
-          3 / 60,
-        );
+        await drawMode(fineShadows, 3 / 60);
         await native.queue.onSubmittedWorkDone();
         if (recorder && pendingB && VERIFY_DIR) {
           (await recorder.frameBoundary()).unwrap();
@@ -477,10 +481,7 @@ describe.skipIf(SKIP_DAWN)(
           writeFileSync(join(VERIFY_DIR, 'stage1-mode-B.rhitape'), (await pendingB).unwrap().bytes);
         }
         const diagFine = host.getClusterLodDiagnostics();
-        const imgB = await drawMode(
-          { enabled: true, targetPixelsPerEdge: 1.5, shadowTargetPixelsPerEdge: 0.35 },
-          4 / 60,
-        );
+        const imgB = await drawMode(fineShadows, 4 / 60);
         const diagStationaryCacheHit = host.getClusterLodDiagnostics();
         expect(diagStationaryCacheHit?.views.filter((v) => v.isShadow).length ?? 0).toBe(0);
         expect(diagFine?.active).toBe(true);
@@ -492,6 +493,30 @@ describe.skipIf(SKIP_DAWN)(
         expect(mainViewDiag?.admittedInstances ?? 0).toBe(0);
         expect(csm0FineDiag?.admittedInstances).toBe(2);
         expect(csm0FineDiag?.selectedClusters ?? 0).toBeGreaterThan(0);
+
+        // The atlas can skip a stationary layer entirely. Move the caster and
+        // return it to force two real redraws with the same orthographic cut.
+        const moveCaster = (offset: number) => {
+          world
+            .set(swayBranchEntity, Transform, {
+              pos: new Float32Array([
+                behindTreePos[0] + offset,
+                behindTreePos[1],
+                behindTreePos[2],
+              ]),
+              scale: new Float32Array([0.025, 0.025, 0.025]),
+            })
+            .unwrap();
+        };
+        moveCaster(0.45);
+        const moved = await drawMode(fineShadows, 4 / 60);
+        expect(Buffer.compare(Buffer.from(moved.pixels), Buffer.from(imgB.pixels))).not.toBe(0);
+        moveCaster(0);
+        const repeated = await drawMode(fineShadows, 4 / 60);
+        const shadowHit = host.getClusterLodDiagnostics()?.views.find((v) => v.view === 'csm-0');
+        expect(shadowHit?.reusedShadowBatches).toBeGreaterThan(0);
+        expect(shadowHit?.indexCopyBytes).toBe(0);
+        expect(Buffer.compare(Buffer.from(repeated.pixels), Buffer.from(imgB.pixels))).toBe(0);
 
         // Light-space texel error response: loosening shadowTargetPixelsPerEdge reduces shadow triangles
         world.set(sunEntity, DirectionalLight, { shadowRevision: 2 }).unwrap();

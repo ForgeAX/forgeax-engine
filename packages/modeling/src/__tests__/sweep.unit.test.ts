@@ -4,6 +4,7 @@ import type { Tuple3 } from '../geom';
 import { EDGE_SEAM } from '../mesh';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
+import { arrayGeometry } from '../recipes/index';
 import { sel } from '../selectors';
 import { bounds, expectContract, sharpEdges } from './contract';
 
@@ -699,7 +700,7 @@ describe('array', () => {
 
   it('repeats a selection linearly with per-copy tags and preserved origins', () => {
     const m = bolt();
-    const op = m.array(sel.tag('bolt'), { linear: { count: 3, offset: [0.1, 0, 0] } });
+    const op = arrayGeometry(m, sel.tag('bolt'), { linear: { count: 3, offset: [0.1, 0, 0] } });
     expect(op.roles).toEqual({ copy: 16 });
     expect(m.count(sel.tag('copy:0'))).toBe(8);
     expect(m.count(sel.tag('copy:2'))).toBe(8);
@@ -709,7 +710,7 @@ describe('array', () => {
     if (!b.ok || !original.ok) throw new Error('bounds');
     expect(b.value.min[0]).toBeCloseTo(original.value.min[0] + 0.2, 12);
     const labeled = bolt();
-    labeled.array(sel.all(), { linear: { count: 2, offset: [0, 0, 0.1] }, label: 'row' });
+    arrayGeometry(labeled, sel.all(), { linear: { count: 2, offset: [0, 0, 0.1] }, label: 'row' });
     expect(labeled.count(sel.createdBy('row', 'copy'))).toBe(8);
     expect(labeled.count(sel.tag('row:1'))).toBe(8);
     expect(labeled.count(sel.createdBy('bolt'))).toBe(8);
@@ -718,16 +719,18 @@ describe('array', () => {
 
   it('places copies radially, evenly around a full turn or up to an angle', () => {
     const m = bolt();
-    m.translate(sel.all(), [0.2, 0, 0]);
+    m.transform(sel.all(), [1, 0, 0, 0.2, 0, 1, 0, 0, 0, 0, 1, 0]);
     const before = m.bounds(sel.all());
-    m.array(sel.all(), { radial: { count: 4, axis: 'y' } });
+    arrayGeometry(m, sel.all(), { radial: { count: 4, axis: 'y' } });
     const b = m.bounds(sel.all());
     if (!b.ok || !before.ok) throw new Error('bounds');
     expect(b.value.min[0]).toBeCloseTo(-before.value.max[0], 9);
     expect(b.value.max[2]).toBeCloseTo(before.value.max[0], 9);
     const fan = bolt();
-    fan.translate(sel.all(), [0.2, 0, 0]);
-    fan.array(sel.all(), { radial: { count: 3, axis: [0, 1, 0], angle: 90, center: [0, 0, 0] } });
+    fan.transform(sel.all(), [1, 0, 0, 0.2, 0, 1, 0, 0, 0, 0, 1, 0]);
+    arrayGeometry(fan, sel.all(), {
+      radial: { count: 3, axis: [0, 1, 0], angle: 90, center: [0, 0, 0] },
+    });
     const last = fan.bounds(sel.tag('copy:2'));
     if (!last.ok) throw last.error;
     expect((last.value.min[2] + last.value.max[2]) / 2).toBeCloseTo(-0.2, 9);
@@ -737,7 +740,7 @@ describe('array', () => {
   it('moves copies along a curve, aligned to its frames or only translated', () => {
     const m = model();
     m.box({ size: [0.02, 0.02, 0.06], tag: 'link' });
-    const op = m.array(sel.tag('link'), {
+    const op = arrayGeometry(m, sel.tag('link'), {
       onCurve: { count: 5, path: path.arc({ radius: 1, angle: 180, segments: 32 }) },
     });
     expect(op.roles).toEqual({ moved: 6, copy: 24 });
@@ -753,7 +756,7 @@ describe('array', () => {
     expect(first.value.max[2] - first.value.min[2]).toBeCloseTo(0.02, 2);
     const plain = model();
     plain.box({ size: [0.02, 0.02, 0.06], tag: 'link' });
-    plain.array(sel.all(), {
+    arrayGeometry(plain, sel.all(), {
       onCurve: { count: 5, path: path.arc({ radius: 1, angle: 180, segments: 32 }), align: false },
     });
     const straight = plain.bounds(sel.tag('copy:0'));
@@ -761,14 +764,14 @@ describe('array', () => {
     expect(straight.value.max[2] - straight.value.min[2]).toBeCloseTo(0.06, 6);
     const ring = model();
     ring.box({ size: [0.02, 0.02, 0.06] });
-    ring.array(sel.all(), {
+    arrayGeometry(ring, sel.all(), {
       onCurve: { count: 8, path: path.arc({ radius: 1, angle: 360, segments: 64 }), closed: true },
     });
     expect(ring.poisoned).toBeUndefined();
     expect(ring.validate().issues.filter((i) => i.severity !== 'info')).toEqual([]);
     const attached = model();
     attached.box({ size: [1, 1, 1] });
-    attached.array(sel.facing('+y'), {
+    arrayGeometry(attached, sel.facing('+y'), {
       onCurve: {
         count: 2,
         path: [
@@ -785,18 +788,18 @@ describe('array', () => {
     const part = bolt();
     const m = model();
     m.box({ size: [0.5, 0.02, 0.5], tag: 'plate' });
-    const op = m.array(part, { radial: { count: 5, axis: 'y' }, label: 'studs' });
+    const op = arrayGeometry(m, part, { radial: { count: 5, axis: 'y' }, label: 'studs' });
     expect(op.roles).toEqual({ copy: 40 });
     expect(m.count(sel.tag('bolt'))).toBe(40);
     expect(m.count(sel.tag('studs:4'))).toBe(8);
     expect(m.count(sel.createdBy('studs', 'copy'))).toBe(40);
     const snapshot = model();
-    snapshot.array(part.snapshot(), { linear: { count: 2, offset: [1, 0, 0] } });
+    arrayGeometry(snapshot, part.snapshot(), { linear: { count: 2, offset: [1, 0, 0] } });
     expect(snapshot.count(sel.createdBy('bolt'))).toBe(16);
   });
 
   it('rejects counts below the minimum, missing or mixed modes and zero offsets', () => {
-    const cases: Parameters<Model['array']>[1][] = [
+    const cases: Parameters<typeof arrayGeometry>[2][] = [
       { linear: { count: 1, offset: [1, 0, 0] } },
       { linear: { count: 0, offset: [1, 0, 0] } },
       { radial: { count: 1, axis: 'y' } },
@@ -816,7 +819,7 @@ describe('array', () => {
     ];
     for (const options of cases) {
       const m = bolt();
-      m.array(sel.all(), options);
+      arrayGeometry(m, sel.all(), options);
       expect(m.poisoned?.code, JSON.stringify(options)).toBe('model-invalid-argument');
     }
   });

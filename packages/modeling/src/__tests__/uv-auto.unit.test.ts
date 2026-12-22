@@ -23,7 +23,7 @@ const ATLAS = { resolution: 1024, padding: 4 } as const;
 function sharpBox(): Model {
   const m = model();
   m.box({ size: [1, 1, 1], segments: [3, 3, 3] });
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   return m;
 }
 
@@ -35,13 +35,14 @@ function sphere(): Model {
 
 /** UV islands of the session's uv0 and their overlap / range facts. */
 function layout(m: Model) {
-  const measured = measureUv(m.editMesh);
+  const mesh = m.readSnapshot();
+  const measured = measureUv(mesh);
   if (!measured.ok) throw measured.error;
   const issues = m.validate({ uniqueUv: true }).issues.map((i) => i.code);
   let inside = true;
-  for (const f of m.editMesh.faces()) {
-    for (const h of m.editMesh.faceHalves(f)) {
-      const uv = m.editMesh.corner('uv0', h) as Float32Array;
+  for (const f of mesh.faces()) {
+    for (const h of mesh.faceHalves(f)) {
+      const uv = mesh.corner('uv0', h) as Float32Array;
       if (
         !(
           (uv[0] as number) >= 0 &&
@@ -132,13 +133,13 @@ describe('uv.auto', () => {
       .inBox([-9, -9, -9], [0, 9, 9], { by: 'centroid' })
       .boundary()
       .and(sel.inBox([0, -9, -9], [9, 9, 9], { by: 'centroid' }).boundary());
-    expect(m.markSharp(line).roles).toEqual({ edges: 4 });
+    expect(m.attributes(line, { sharp: true }).roles).toEqual({ edges: 4 });
     const kept = auto(m.uv.auto(ATLAS)).metrics;
     expect(kept.charts).toBe(2);
     expect(crossedEdges(m.editMesh, m.editMesh.faces(), 'uv0', EDGE_SHARP)).toBe(0);
     const free = model();
     free.plane({ width: 2, height: 1, widthSegments: 8, heightSegments: 4 });
-    free.markSharp(line);
+    free.attributes(line, { sharp: true });
     expect(auto(free.uv.auto({ ...ATLAS, respectSharp: false })).metrics.charts).toBe(1);
     expect(crossedEdges(free.editMesh, free.editMesh.faces(), 'uv0', EDGE_SHARP)).toBe(4);
     expect(crossedEdges(free.editMesh, free.editMesh.faces(), 'uv0', EDGE_SEAM)).toBe(0);
@@ -263,7 +264,7 @@ describe('uv.auto', () => {
           .inBox([x - 0.1, y - 0.05, -9], [x, y + 0.05, 9], { by: 'centroid' })
           .boundary()
           .and(sel.inBox([x, y - 0.05, -9], [x + 0.1, y + 0.05, 9], { by: 'centroid' }).boundary());
-        slits += m.markSharp(one).roles?.edges ?? 0;
+        slits += m.attributes(one, { sharp: true }).roles?.edges ?? 0;
       }
     }
     expect(slits).toBe(25);

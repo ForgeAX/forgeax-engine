@@ -37,7 +37,7 @@ import { WATER_INFO_MAX_VELOCITY_M_PER_SEC } from './water-info-kernel-feature.j
 export const WATER_SLW_SHADER_AUTHORITY = 'forgeax::single-layer-water' as const;
 export const WATER_SINGLE_LAYER_AUTHORITATIVE_WGSL = SINGLE_LAYER_WATER_WGSL;
 export const WATER_SLW_MAX_EXCLUSION_OBBS = 4;
-export const WATER_SLW_EXTRA_VEC4_COUNT = 20 + WATER_SLW_MAX_EXCLUSION_OBBS * 3;
+export const WATER_SLW_EXTRA_VEC4_COUNT = 25 + WATER_SLW_MAX_EXCLUSION_OBBS * 3;
 
 export const WATER_MATERIAL_FRAME_BINDINGS = Object.freeze({
   bodyData: 0,

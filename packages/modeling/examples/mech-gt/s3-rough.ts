@@ -1,4 +1,7 @@
-import { type Model, model, resolveCurveSpec, type NurbsCurve, nurbs, type Point2, sel, type SurfacePatch, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, type Point2, sel, type SurfacePatch, type Tuple3 } from '@forgeax/engine-modeling';
+import { resolveCurveSpec } from '@forgeax/engine-modeling/recipes';
+import { type NurbsCurve, nurbs } from '@forgeax/engine-modeling/surface';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { type Angles, carFormFrames, carTable, rotation } from './pose.ts';
 import { hardwareRadius } from './s5-joints.ts';
@@ -615,8 +618,8 @@ function rearFasciaPiece(piece: 'l' | 'center' | 'r'): Model {
   m.loft({ profiles: fasciaProfiles('rear'), match: 'index', label: `rear-fascia-${piece}`, material: 'carbon' });
   const slab = model();
   slab.box({ size: [x1 - x0, 2, 1], center: [(x0 + x1) / 2, 0.6, TAIL + 0.3] });
-  m.intersection(slab, { label: `rear-fascia-${piece}-cut`, material: 'carbon' });
-  m.tag(sel.all(), `part:${part}`);
+  m.boolean('intersection', slab, { label: `rear-fascia-${piece}-cut`, material: 'carbon' });
+  m.attributes(sel.all(), { tag: `part:${part}` });
   return m;
 }
 const FASCIA_MIN = 0.05;
@@ -629,8 +632,8 @@ function intakeWall(sign: 1 | -1): Model {
   const m = model();
   // Drawn in XY as (z, y), extruded along +Z, then turned so the plate lies in a z-y plane.
   m.extrudePolygon({ points: INTAKE.map(([z, y]): Point2 => [z, y]), depth: LINER.wall, label: `intake-wall-${side}`, tag: `part:side-intake-${side}`, material: 'intake' });
-  m.rotate(sel.all(), 'y', -90);
-  m.translate(sel.all(), [sign > 0 ? x : -x + LINER.wall, 0, 0]);
+  m.transform(sel.all(), rotateMatrix('y', -90));
+  m.transform(sel.all(), [1, 0, 0, sign > 0 ? x : -x + LINER.wall, 0, 1, 0, 0, 0, 0, 1, 0]);
   return m;
 }
 
@@ -687,8 +690,8 @@ function wheel(m: Model, part: string, w: (typeof WHEELS)[number]): void {
   const rim = w.rim / 2;
   m.revolve({ points: [[rim, -w.w / 2], [r - 0.02, -w.w / 2], [r, -w.w / 2 + 0.03], [r, w.w / 2 - 0.03], [r - 0.02, w.w / 2], [rim, w.w / 2], [rim, -w.w / 2]], segments: 48, label: `${part}-tire`, tag: part, material: 'tire' });
   m.cylinder({ radiusTop: rim - 0.004, radiusBottom: rim - 0.004, height: w.w * 0.8, radialSegments: 48, label: `${part}-rim`, tag: part, material: 'rim' });
-  m.rotate(sel.tag(part), 'z', 90);
-  m.translate(sel.tag(part), [w.x, r, w.z]);
+  m.transform(sel.tag(part), rotateMatrix('z', 90));
+  m.transform(sel.tag(part), [1, 0, 0, w.x, 0, 1, 0, r, 0, 0, 1, w.z]);
 }
 
 /**
@@ -705,7 +708,7 @@ export function buildS3Car(session: SessionFactory = () => model(), form: PanelF
   for (const [part, patches] of Object.entries(bodyPatches())) {
     panels.surface({ patches, chord: 0.003, angle: 12, label: part, tag: `part:${part}`, material: 'paint' });
   }
-  panels.assign(sel.tag('part:windshield').minus(sel.tag('a-pillar-l')).minus(sel.tag('a-pillar-r')).minus(sel.tag('a-pillar-l-foot')).minus(sel.tag('a-pillar-r-foot')).or(sel.tag('part:door-l-inner')).or(sel.tag('part:door-r-inner')), 'glass');
+  panels.attributes(sel.tag('part:windshield').minus(sel.tag('a-pillar-l')).minus(sel.tag('a-pillar-r')).minus(sel.tag('a-pillar-l-foot')).minus(sel.tag('a-pillar-r-foot')).or(sel.tag('part:door-l-inner')).or(sel.tag('part:door-r-inner')), { material: 'glass' });
   panels.cleanup.slivers(undefined, { width: 0.0002, quiet: true });
   if (form === 'closed') {
     panels.shell(sel.all(), { thickness: WALL, label: 'wall' });
@@ -726,7 +729,7 @@ export function buildS3Car(session: SessionFactory = () => model(), form: PanelF
   }
   m.checkpoint('closures');
   for (const w of WHEELS) wheel(m, `${w.z > 0 ? 'front' : 'rear'}-wheel-${w.x > 0 ? 'l' : 'r'}`, w);
-  for (const w of WHEELS) m.tag(sel.tag(`${w.z > 0 ? 'front' : 'rear'}-wheel-${w.x > 0 ? 'l' : 'r'}`), `part:${w.z > 0 ? 'front' : 'rear'}-wheel-${w.x > 0 ? 'l' : 'r'}`);
+  for (const w of WHEELS) m.attributes(sel.tag(`${w.z > 0 ? 'front' : 'rear'}-wheel-${w.x > 0 ? 'l' : 'r'}`), { tag: `part:${w.z > 0 ? 'front' : 'rear'}-wheel-${w.x > 0 ? 'l' : 'r'}` });
   m.checkpoint('wheels');
   const wheels = sel.tag('front-wheel-l').or(sel.tag('front-wheel-r')).or(sel.tag('rear-wheel-l')).or(sel.tag('rear-wheel-r'));
   m.uv.project({ mode: 'box', scale: 1, faces: wheels });
@@ -848,11 +851,11 @@ export function buildS3Mech(session: SessionFactory = () => model()): Model {
     const frame = frames.get(s.joint);
     if (frame === undefined) throw new Error(s.joint);
     segmentBlock(block, s, toMech(s.stow ?? [0, 0, 0], frame.rotation));
-    block.translate(sel.all(), [-pm[0], -pm[1], -pm[2]]);
-    block.rotate(sel.all(), 'x', frame.rotation.x ?? 0);
-    block.rotate(sel.all(), 'y', frame.rotation.y ?? 0);
-    block.rotate(sel.all(), 'z', frame.rotation.z ?? 0);
-    block.translate(sel.all(), [...frame.position]);
+    block.transform(sel.all(), [1, 0, 0, -pm[0], 0, 1, 0, -pm[1], 0, 0, 1, -pm[2]]);
+    block.transform(sel.all(), rotateMatrix('x', frame.rotation.x ?? 0));
+    block.transform(sel.all(), rotateMatrix('y', frame.rotation.y ?? 0));
+    block.transform(sel.all(), rotateMatrix('z', frame.rotation.z ?? 0));
+    block.transform(sel.all(), translateMatrix([...frame.position]));
     m.append(block);
   }
   m.uv.project({ mode: 'box', scale: 0.5 });

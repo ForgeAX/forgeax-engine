@@ -3,19 +3,21 @@ import { getWorldNativeSlabs } from '@forgeax/engine-ecs/externalization';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import type {
+  BufferId,
   KernelSceneSource,
   KernelStandardRenderObjectInput,
   SceneDeltaWriter,
   SceneInstancedBatchInput,
+  SkinVelBufferApi,
   UpsertObjectInput,
 } from '@forgeax/engine-render-kernel';
-import { ok } from '@forgeax/engine-render-kernel';
+import { kernelErr, ok } from '@forgeax/engine-render-kernel';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { MaterialRevisionCache } from '../bridge/asset-bridge.js';
 import { EcsSceneBridge } from '../bridge/ecs-scene-bridge.js';
 import { createBuiltinCloudFeatureSyncer } from '../cloud/syncer/cloud-sync.js';
-import { Instances, MeshFilter, MeshRenderer } from '../components/index.js';
+import { Instances, MeshFilter, MeshRenderer, ShadowParticipation } from '../components/index.js';
 import { Materials } from '../index.js';
 import { createBuiltinWaterFeatureSyncer } from '../water/kernel-water.js';
 import { testAssets } from './helpers/runtime-assets.js';
@@ -349,7 +351,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     expect([wx, wy, wz]).toEqual([10, 7, -3]);
   });
 
-  it('sub-chunks wide 360-degree 128-instance rings into 8 tight spatial sectors for frustum culling', () => {
+  function instanceRing(clusterMesh = true) {
     const world = new World();
     const records = new Map<
       number,
@@ -362,14 +364,21 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     const idByEntity = new Map<number, number>();
     const batches = new Map<number, SceneInstancedBatchInput>();
     let nextId = 500;
+    const worlds = new Map<number, Float32Array>();
 
     const mockSource = {
       namespace: 'ecs',
+      hasMeshClusterLod: (key: number) => clusterMesh && key === meshHandle,
+      scopeKey: (key: number) => key,
+      getObjectCullMode: () => 'back',
       supportsScene4Bgl: true,
       hasTransparent: false,
       skinnedObjectCount: 0,
       getObjectId: (eid: number) => idByEntity.get(eid),
-      getObjectByObjectId: (oid: number) => records.get(oid),
+      getObjectByObjectId: (oid: number) => {
+        const record = records.get(oid);
+        return record && Object.assign(record, { world: worlds.get(oid), offset: 0 });
+      },
       syncIncremental: (input: {
         upserts?: readonly KernelStandardRenderObjectInput[];
         removedEntityIds?: readonly number[];
@@ -378,6 +387,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
           const oid = idByEntity.get(rid);
           if (oid !== undefined) {
             records.delete(oid);
+            worlds.delete(oid);
             batches.delete(oid);
             idByEntity.delete(rid);
           }
@@ -388,6 +398,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
             oid = nextId++;
             idByEntity.set(u.entityId, oid);
           }
+          worlds.set(oid, new Float32Array(u.worldMatrix));
           records.set(oid, {
             objectId: oid as never,
             meshId: 1 as never,
@@ -445,6 +456,277 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
       .unwrap();
 
     const bridge = new EcsSceneBridge<World>(mockSource, { autoSyncAssets: false });
+    return {
+      bridge,
+      world,
+      records,
+      worlds,
+      batches,
+      count,
+      ringEntity,
+      transforms,
+      meshHandle,
+      matHandle,
+    };
+  }
+
+  it('keeps ordinary instance depth and velocity aligned with all submitted color members', () => {
+    const { bridge, world, batches, count } = instanceRing();
+    bridge.sync(world).unwrap();
+    const draws = bridge.collectVelocityDraws(() => ({
+      meshId: 1,
+      vertexCount: 24,
+      indexCount: 36,
+      isUint32Index: false,
+    }));
+    expect([...batches.values()].reduce((n, batch) => n + batch.instanceCount, 0)).toBe(count);
+    expect(draws.reduce((n, draw) => n + (draw.instanceCount ?? 1), 0)).toBe(count);
+  });
+
+  it('joins cluster depth to each retained color row instead of drawing the whole instance stream', () => {
+    const { bridge, world, ringEntity, transforms, worlds } = instanceRing();
+    let uploads = 0;
+    const api: SkinVelBufferApi = {
+      createBuffer() {
+        return ok(++uploads as BufferId);
+      },
+      writeBuffer: () => ok(undefined),
+      destroyBuffer: () => ok(undefined),
+    };
+    const frame = (enabled: boolean, submit = true) => {
+      bridge.sync(world, { clusterLodEnabled: enabled }).unwrap();
+      const draws = bridge.collectVelocityDraws(
+        () => ({ meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false }),
+        api,
+        true,
+        enabled,
+      );
+      bridge.notifyFrameReceipt(submit ? 'ready' : 'skipped');
+      return draws;
+    };
+    for (const count of [128, 32, 33, 0, 33]) {
+      world.set(ringEntity, Instances, { transforms: transforms.slice(0, count * 16) }).unwrap();
+      const draws = frame(true);
+      expect(draws).toHaveLength(count);
+      for (const [i, draw] of draws.entries()) {
+        const id = Number(bridge.resolveMemberObjectSlot(ringEntity, 0, i));
+        expect(draw.objectId).toBe(id);
+        expect(draw.currModel).toEqual(worlds.get(id));
+        expect(draw.instanceBuf).toBeUndefined();
+      }
+    }
+    const move = (x: number) => {
+      const next = transforms.slice(0, 33 * 16);
+      next[12] = x;
+      world.set(ringEntity, Instances, { transforms: next }).unwrap();
+    };
+    move(100);
+    frame(true, false);
+    move(42);
+    const moved = frame(true);
+    expect(moved[0]?.prevModel[12]).toBe(23);
+    expect(moved[0]?.currModel[12]).toBe(42);
+    expect(moved.filter((item) => item.writeVelocity)).toEqual([moved[0]]);
+    expect(frame(true)[0]?.writeVelocity).toBe(false);
+    expect(uploads).toBe(0);
+    expect(frame(false)).toMatchObject([{ instanceCount: 33 }]);
+    expect(uploads).toBe(1);
+    expect(frame(true)).toHaveLength(33);
+  });
+
+  it.each([
+    { cluster: false, cast: true },
+    { cluster: false, cast: false },
+    { cluster: true, cast: true },
+    { cluster: true, cast: false },
+  ])('preserves velocity across virtual shadow toggles for cluster=$cluster cast=$cast', ({
+    cluster,
+    cast,
+  }) => {
+    const { bridge, world, ringEntity, worlds, batches, count, transforms } = instanceRing(cluster);
+    world.addComponent(ringEntity, { component: ShadowParticipation, data: { cast } }).unwrap();
+    let pairs: Float32Array | undefined;
+    const api: SkinVelBufferApi = {
+      createBuffer(_, bytes) {
+        if (bytes) pairs = new Float32Array(bytes.slice().buffer);
+        return ok(1 as BufferId);
+      },
+      writeBuffer(_, __, bytes) {
+        pairs = new Float32Array(bytes.slice().buffer);
+        return ok(undefined);
+      },
+      destroyBuffer: () => ok(undefined),
+    };
+    let previous = 23;
+    for (const [frame, virtual] of [false, true, false].entries()) {
+      const current = 23 + frame;
+      const next = transforms.slice();
+      next[12] = current;
+      world.set(ringEntity, Instances, { transforms: next }).unwrap();
+      bridge.sync(world, { clusterLodEnabled: true, virtualShadowMapEnabled: virtual }).unwrap();
+      const expanded = cluster || (virtual && cast);
+      expect(worlds.size).toBe(expanded ? count : 8);
+      expect(batches.size).toBe(expanded ? 0 : 8);
+
+      const draws = bridge.collectVelocityDraws(
+        () => ({ meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false }),
+        api,
+        true,
+        true,
+      );
+      if (cluster) {
+        expect(pairs).toBeUndefined();
+        expect(draws).toHaveLength(count);
+        expect(draws[0]?.prevModel[12]).toBe(previous);
+        for (const [i, draw] of draws.entries()) {
+          const id = bridge.resolveMemberObjectSlot(ringEntity, 0, i);
+          expect(draw.objectId).toBe(id);
+          expect(draw.currModel).toEqual(worlds.get(Number(id)));
+        }
+      } else {
+        expect(draws).toMatchObject([{ instanceCount: count, instanceBuf: 1 }]);
+        expect(pairs?.[28]).toBe(previous);
+        for (let i = 0; i < count; i++) {
+          expect(pairs?.slice(i * 32, i * 32 + 16)).toEqual(next.slice(i * 16, i * 16 + 16));
+        }
+      }
+      bridge.notifyFrameReceipt('ready');
+      previous = current;
+    }
+    bridge.dispose();
+  });
+
+  it('tracks velocity by member ordinal across spatial moves and only advances on submission', () => {
+    const { bridge, world, ringEntity, transforms, records } = instanceRing();
+    const buffers = new Map<BufferId, Float32Array>();
+    let next = 0;
+    let writes = 0;
+    let reject = false;
+    const api: SkinVelBufferApi = {
+      createBuffer(desc, bytes) {
+        const id = ++next as BufferId;
+        if (!bytes) throw new Error('Missing initial upload');
+        expect(desc.size).toBe(bytes.byteLength);
+        buffers.set(id, new Float32Array(bytes.slice().buffer));
+        return ok(id);
+      },
+      writeBuffer(id, offset, bytes) {
+        if (reject)
+          return kernelErr('kernel-pass-resource-conflict', 'test', 'writable buffer', 'retry');
+        expect(offset).toBe(0);
+        buffers.set(id, new Float32Array(bytes.slice().buffer));
+        writes++;
+        return ok(undefined);
+      },
+      destroyBuffer(id) {
+        expect(buffers.delete(id)).toBe(true);
+        return ok(undefined);
+      },
+    };
+    const collect = () => {
+      bridge.sync(world).unwrap();
+      return bridge.collectVelocityDraws(
+        () => ({
+          meshId: 1,
+          vertexCount: 24,
+          indexCount: 36,
+          isUint32Index: false,
+        }),
+        api,
+      );
+    };
+    const frame = (count: number, submit = true) => {
+      const draws = collect();
+      expect(draws).toHaveLength(1);
+      const draw = draws[0];
+      if (draw?.instanceBuf === undefined) throw new Error('Missing instance buffer');
+      expect(draw.instanceCount).toBe(count);
+      const pairs = buffers.get(draw.instanceBuf);
+      if (!pairs) throw new Error('Missing instance pairs');
+      expect(pairs.length).toBe(count * 32);
+      bridge.notifyFrameReceipt(submit ? 'ready' : 'skipped');
+      return pairs;
+    };
+    const set = (count: number, x: number) => {
+      transforms[12] = x;
+      world.set(ringEntity, Instances, { transforms: transforms.slice(0, count * 16) }).unwrap();
+    };
+    const first = frame(128);
+    expect(first[12]).toBe(23);
+    expect(first[28]).toBe(23);
+    for (let i = 0; i < 128; i++) {
+      expect(first.slice(i * 32, i * 32 + 16)).toEqual(transforms.slice(i * 16, i * 16 + 16));
+    }
+    frame(128);
+    expect(writes).toBe(0);
+    set(128, -21);
+    expect(frame(128, false)[28]).toBe(23);
+    set(128, -20);
+    const moved = frame(128);
+    expect([moved[12], moved[28]]).toEqual([-20, 23]);
+    expect(frame(128)[28]).toBe(-20);
+    for (const n of [31, 32, 33, 32]) {
+      set(n, n);
+      const pairs = frame(n);
+      expect([pairs[12], pairs[28]]).toEqual([n, n]);
+      expect(buffers.size).toBe(1);
+    }
+    world
+      .set(ringEntity, Transform, { pos: [5, 0, 0], scale: [2, 2, 2], quat: [0, 1, 0, 0] })
+      .unwrap();
+    const rotated = frame(32);
+    expect([rotated[12], rotated[13], rotated[28]]).toEqual([-59, 4, 32]);
+    reject = true;
+    set(32, 2);
+    const fallback = collect();
+    expect(fallback).toHaveLength(32);
+    expect(fallback[0]?.currModel[12]).toBe(1);
+    expect(fallback[0]?.prevModel[12]).toBe(-59);
+    expect(buffers.size).toBe(0);
+    bridge.notifyFrameReceipt('ready');
+    reject = false;
+    set(33, 1);
+    frame(33);
+    set(0, 0);
+    expect(collect()).toHaveLength(0);
+    expect(records.size).toBe(0);
+    bridge.notifyFrameReceipt('ready');
+    expect(buffers.size).toBe(0);
+    set(33, 4);
+    expect(frame(33)[28]).toBe(-3);
+    world.removeComponent(ringEntity, Instances).unwrap();
+    expect(collect()[0]?.instanceBuf).toBeUndefined();
+    bridge.notifyFrameReceipt('ready');
+    expect(buffers.size).toBe(0);
+    world.addComponent(ringEntity, { component: Instances, data: { transforms } }).unwrap();
+    frame(128);
+    bridge.dispose();
+    expect(buffers.size).toBe(0);
+  });
+
+  it('publishes each ordinary caster transform for virtual shadows and restores spatial batches', () => {
+    const { bridge, world, worlds, records, batches, ringEntity, transforms, count } =
+      instanceRing();
+    bridge.sync(world).unwrap();
+    expect(records.size).toBe(8);
+    bridge.sync(world, { virtualShadowMapEnabled: true }).unwrap();
+    expect(records.size).toBe(count);
+    expect(batches.size).toBe(0);
+    for (let i = 0; i < count; i++) {
+      const row = bridge.resolveMemberObjectSlot(ringEntity, 0, i);
+      expect(worlds.get(Number(row))).toEqual(transforms.slice(i * 16, i * 16 + 16));
+    }
+    world.set(ringEntity, Transform, { pos: [2, 0, 0] }).unwrap();
+    bridge.sync(world, { virtualShadowMapEnabled: true }).unwrap();
+    expect(worlds.get(Number(bridge.resolveMemberObjectSlot(ringEntity)))?.[12]).toBe(25);
+    bridge.sync(world).unwrap();
+    expect(records.size).toBe(8);
+    expect(batches.size).toBe(8);
+    bridge.dispose();
+  });
+
+  it('sub-chunks wide 360-degree 128-instance rings into 8 tight spatial sectors for frustum culling', () => {
+    const { bridge, world, records, batches, count, ringEntity, transforms } = instanceRing();
     bridge.sync(world).unwrap();
 
     // Partitioned into 8 spatial 45-degree wedges of 16 instances each (total = 128, 0 row explosion).
@@ -487,6 +769,77 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     expect([...records.keys()].sort()).toEqual(prevIds);
   });
 
+  it('publishes Cluster LOD members independently and retires all spatial batches on mode changes', () => {
+    const {
+      bridge,
+      world,
+      records,
+      worlds,
+      batches,
+      ringEntity,
+      transforms,
+      meshHandle,
+      matHandle,
+    } = instanceRing();
+    const sync = (clusterLodEnabled: boolean) => bridge.sync(world, { clusterLodEnabled }).unwrap();
+    const active = () => [...batches.values()].filter((b) => b.instanceCount > 0);
+    sync(false);
+    expect(active()).toHaveLength(8);
+    for (const size of [128, 32, 33, 31, 0, 128]) {
+      world.set(ringEntity, Instances, { transforms: transforms.slice(0, size * 16) }).unwrap();
+      sync(true);
+      expect(records.size).toBe(size);
+      expect(active()).toHaveLength(0);
+      for (let i = 0; i < size; i++) {
+        const slot = bridge.resolveMemberObjectSlot(ringEntity, 0, i);
+        expect(worlds.get(Number(slot))).toEqual(transforms.slice(i * 16, (i + 1) * 16));
+      }
+    }
+    world.set(ringEntity, Transform, { pos: [5, 0, 0], scale: [2, 2, 2] }).unwrap();
+    sync(true);
+    const first = Number(bridge.resolveMemberObjectSlot(ringEntity));
+    expect(worlds.get(first)?.slice(12, 15)).toEqual(Float32Array.of(51, 4, 0));
+    world
+      .set(ringEntity, Transform, {
+        pos: [5, 0, 0],
+        scale: [2, 2, 2],
+        quat: [0, 1, 0, 0],
+      })
+      .unwrap();
+    sync(true);
+    expect(worlds.get(first)?.slice(12, 15)).toEqual(Float32Array.of(-41, 4, 0));
+    sync(false);
+    expect(active()).toHaveLength(8);
+    sync(true);
+    expect(records.size).toBe(128);
+    expect(active()).toHaveLength(0);
+    world.removeComponent(ringEntity, Instances).unwrap();
+    sync(true);
+    expect(records.size).toBe(1);
+    world.addComponent(ringEntity, { component: Instances, data: { transforms } }).unwrap();
+    sync(true);
+    expect(records.size).toBe(128);
+    world.despawn(ringEntity).unwrap();
+    sync(true);
+    expect(records.size).toBe(0);
+    const other = testAssets(world).create(createPrimitiveMesh('cube').unwrap()).unwrap();
+    const replacement = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: other } },
+        { component: MeshRenderer, data: { materials: [matHandle] } },
+        { component: Instances, data: { transforms } },
+      )
+      .unwrap();
+    sync(true);
+    expect(active()).toHaveLength(8);
+    world.set(replacement, MeshFilter, { assetHandle: meshHandle }).unwrap();
+    sync(true);
+    expect(records.size).toBe(128);
+    expect(active()).toHaveLength(0);
+    bridge.dispose();
+  });
+
   it('propagates NativeSlab transforms for recycled entities (gen >= 1) and same-frame slot reuse without rowId collision', () => {
     const world = new World();
     const assets = testAssets(world);
@@ -495,6 +848,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
 
     const objectByRow = new Map<number, number>();
     const worldByObjectId = new Map<number, Float32Array>();
+    const deferred: boolean[] = [];
     let nextObjId = 1;
     const mockSource = {
       namespace: 'ecs',
@@ -527,7 +881,11 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
         }
         return ok({ hasTransparent: false, skinnedObjectCount: 0 });
       },
-      commitSceneDelta: (cb: (w: SceneDeltaWriter) => void) => {
+      commitSceneDelta: (
+        cb: (w: SceneDeltaWriter) => void,
+        options?: { deferCommit?: boolean },
+      ) => {
+        deferred.push(options?.deferCommit === true);
         cb({
           slabUpsertNodes() {},
           slabFreeSlots() {},
@@ -550,7 +908,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
         { component: MeshRenderer, data: { materials: [matHandle] } },
       )
       .unwrap();
-    bridge.sync(world).unwrap();
+    bridge.sync(world, { deferCommitDelta: true }).unwrap();
 
     // Same-frame despawn + spawn reuses the slot with generation >= 1 (eNum >= 0x0100_0000).
     world.despawn(first).unwrap();
@@ -562,7 +920,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
       )
       .unwrap();
     expect(Number(recycled) >>> 24).toBeGreaterThanOrEqual(1);
-    bridge.sync(world).unwrap();
+    bridge.sync(world, { deferCommitDelta: true }).unwrap();
 
     const recycledRowId = bridge.resolveMemberEntityId(recycled, 0, 0);
     expect(recycledRowId).toBeDefined();
@@ -573,7 +931,11 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     world
       .set(recycled, Transform, { pos: [42, -17, 99], quat: [0, 0, 0, 1], scale: [1, 1, 1] })
       .unwrap();
-    bridge.sync(world).unwrap();
+    bridge.sync(world, { deferCommitDelta: true }).unwrap();
+
+    // Allocations and same-frame identity reuse are committed before slot
+    // retirement. Only the subsequent motion may wait for view preparation.
+    expect(deferred).toEqual([false, false, true]);
 
     const updatedWorld = worldByObjectId.get(recycledObjId as number);
     expect(updatedWorld).toBeDefined();

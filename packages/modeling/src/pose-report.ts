@@ -4,7 +4,6 @@ import { invalidArgument, type ModelingError } from './errors';
 import type { Tuple3 } from './geom';
 import { partDistance } from './interference';
 import type { Point2 } from './primitives';
-import type { Coverage, Issue } from './report';
 import {
   type Clamp,
   finite,
@@ -20,30 +19,6 @@ import {
   type StopReportOptions,
 } from './rig';
 
-/**
- * What a pose report's issues name: `no-contrapposto` (hip and shoulder lines do
- * not counter-tilt 5-15 degrees), `unbalanced` (the centre of mass projects outside the
- * support polygon), `not-grounded` (a foot part stands off or sinks into the ground by more
- * than the contact tolerance), `thin-silhouette` (front silhouette fill below 0.41),
- * `no-negative-space` (the silhouette above the hip line encloses under 4 % background: arms
- * merge into the torso, a box on legs), `straight-line-of-action` (the body's midline stays
- * within 1 % of the height of the straight line from the feet to the top: no C or S),
- * `massless` (open parts carry no mass, so the balance check cannot see them).
- */
-export type PoseCode =
-  | 'no-contrapposto'
-  | 'unbalanced'
-  | 'not-grounded'
-  | 'thin-silhouette'
-  | 'no-negative-space'
-  | 'straight-line-of-action'
-  | 'massless';
-
-/** Negative space below which the upper silhouette reads as one block. */
-export const NEGATIVE_SPACE = 0.04;
-/** Midline deviation (share of the height) below which the line of action is straight. */
-export const LINE_OF_ACTION = 0.01;
-
 export interface PoseReportOptions {
   /** Direction from the subject toward the viewer, in model space (default +z). */
   readonly front?: Tuple3;
@@ -54,7 +29,7 @@ export interface PoseReportOptions {
   /** Left and right hip joints, and left and right shoulder joints (by name). */
   readonly hips?: readonly [string, string];
   readonly shoulders?: readonly [string, string];
-  /** Parts that should stand on the ground. */
+  /** Parts that stand on the ground. */
   readonly feet?: readonly string[];
   /** Ground contact tolerance (m, default 0.005). */
   readonly contact?: number;
@@ -64,13 +39,13 @@ export interface PoseReportOptions {
   readonly limits?: LimitMode;
 }
 
+/** Objective geometric and physical measurements of a posed rig. */
 export interface PoseReport {
   /** Tilt of the left-to-right hip and shoulder lines in the front view (degrees, + up to the left). */
   readonly hips?: number;
   readonly shoulders?: number;
-  /** Shoulder tilt minus hip tilt (degrees): the counter-tilt of a contrapposto. */
+  /** Shoulder tilt minus hip tilt (degrees). */
   readonly counterTilt?: number;
-  readonly contrapposto?: boolean;
   /** Centre of mass and its signed distance inside the support polygon (m, negative outside). */
   readonly centroid: Tuple3;
   readonly support: readonly Point2[];
@@ -94,30 +69,17 @@ export interface PoseReport {
   };
   /**
    * The silhouette's midline (row centres) against the straight line from its bottom to its top
-   * centre: largest deviation as a share of the height, and its shape (`C` to one side, `S`
-   * to both, each beyond 1 % of the height).
+   * centre: largest deviation (plus left and right peak deviations) as a share of the height.
    */
-  readonly lineOfAction: { readonly deviation: number; readonly shape: 'straight' | 'C' | 'S' };
-  /**
-   * Open parts (no volume): left out of the centre of mass, and a `massless` finding, since
-   * the balance check cannot see them.
-   */
+  readonly lineOfAction: {
+    readonly deviation: number;
+    readonly left: number;
+    readonly right: number;
+  };
+  /** Open parts (no volume), excluded from the centre of mass. */
   readonly massless: readonly string[];
   /** Joints held at a limit (only with `limits: 'clamp'`). */
   readonly clamped: readonly Clamp[];
-  /**
-   * What each code looked at. Subjects: the hip and shoulder lines (`no-contrapposto`), the
-   * balance check (`unbalanced`), each named foot (`not-grounded`), the front silhouette
-   * (`thin-silhouette`, `no-negative-space`, `straight-line-of-action`) and every part
-   * (`massless`). A gate an option left out is unchecked as `not-requested` (`contrapposto`
-   * without hips and shoulders, balance and grounding without feet), `missing-input` when only
-   * one of hips and shoulders is given or the parts carry no mass.
-   */
-  readonly coverage: Coverage<PoseCode>;
-  /** No issue and something checked. */
-  readonly pass: boolean;
-  /** What fails (severity `warn`), with the measured values in `detail`. */
-  readonly issues: readonly Issue<PoseCode>[];
 }
 
 /** Convex hull (counter-clockwise) of 2D points, Andrew's monotone chain. */
@@ -208,15 +170,15 @@ export function negativeSpace(r: Raster, above = -Infinity): number {
   return span === 0 ? 0 : gaps / span;
 }
 
-/** The midline's largest deviation from the bottom-to-top line (share of the height) and shape. */
-export function lineOfAction(r: Raster): { deviation: number; shape: 'straight' | 'C' | 'S' } {
+/** The midline's peak deviations from the bottom-to-top line (share of the height). */
+export function lineOfAction(r: Raster): { deviation: number; left: number; right: number } {
   const mids = rowExtents(r).flatMap((row, j) =>
     row === undefined ? [] : [[j, (row.first + row.last) / 2] as const],
   );
   const a = mids[0];
   const b = mids[mids.length - 1];
   if (a === undefined || b === undefined || b[0] === a[0])
-    return { deviation: 0, shape: 'straight' };
+    return { deviation: 0, left: 0, right: 0 };
   let left = 0;
   let right = 0;
   for (const [j, x] of mids) {
@@ -224,13 +186,7 @@ export function lineOfAction(r: Raster): { deviation: number; shape: 'straight' 
     left = Math.max(left, -d);
     right = Math.max(right, d);
   }
-  const shape =
-    left >= LINE_OF_ACTION && right >= LINE_OF_ACTION
-      ? 'S'
-      : left >= LINE_OF_ACTION || right >= LINE_OF_ACTION
-        ? 'C'
-        : 'straight';
-  return { deviation: Math.max(left, right), shape };
+  return { deviation: Math.max(left, right), left, right };
 }
 
 /**

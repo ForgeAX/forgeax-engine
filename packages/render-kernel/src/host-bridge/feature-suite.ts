@@ -14,7 +14,8 @@ import {
   createDepthPyramidKernelFeature,
   createFroxelVolumetricFogFeature,
   createGtaoKernelFeature,
-  createLightShaftsKernelFeature,
+  createLightShaftBloomKernelFeature,
+  createLightShaftOcclusionKernelFeature,
   createLumenHwrtKernelFeature,
   createMorphGeometryKernelFeature,
   createOcclusionCullKernelFeature,
@@ -39,15 +40,19 @@ import {
   type FroxelVolumetricFogFeatureOptions,
   type GtaoKernelFeatureHandle,
   type GtaoKernelFeatureOptions,
+  HostTemporalSubmissionTracker,
   type KernelStandardCameraInput,
   type KernelStandardLightInput,
   type KernelStandardPipelineFrame,
-  type LightShaftsKernelFeatureHandle,
-  type LightShaftsKernelFeatureOptions,
+  type LightShaftBloomKernelFeatureHandle,
+  type LightShaftBloomKernelFeatureOptions,
+  type LightShaftOcclusionKernelFeatureHandle,
+  type LightShaftOcclusionKernelFeatureOptions,
   type LumenHwrtKernelFeatureHandle,
   type LumenHwrtKernelFeatureOptions,
   type MorphGeometryKernelFeatureHandle,
   type MorphGeometryKernelFeatureOptions,
+  normalizeSceneScale,
   type OcclusionCullKernelFeatureHandle,
   type OcclusionCullKernelFeatureOptions,
   type OitCompositeKernelFeatureHandle,
@@ -58,6 +63,8 @@ import {
   type ProjectedDecalKernelFeatureHandle,
   type ProjectedDecalKernelFeatureOptions,
   resolveDofSceneExtent,
+  resolveLightShaftBloomFormat,
+  resolveLightShaftOcclusionFormat,
   resolveRenderScaledExtent,
   type SceneVelocityDrawItem,
   type SceneVelocityKernelFeatureHandle,
@@ -69,6 +76,7 @@ import {
   type TaaKernelFeatureOptions,
   type TsrKernelFeatureHandle,
   type TsrKernelFeatureOptions,
+  temporalMaterialTextureMipBias,
 } from '@forgeax/engine-shader/kernel-srp';
 import type {
   KernelAssetApi,
@@ -80,10 +88,14 @@ import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { TextureId } from '../handles.js';
 import type { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
-import type {
-  CapsuleShadowFallbackReason,
-  CapsuleShadowInspection,
-} from './contracts/camera-and-components.js';
+import {
+  type CapsuleShadowFallbackReason,
+  type CapsuleShadowInspection,
+  type LightShaftsInspection,
+  resolveLightShaftsProfile,
+  type StandardLightShaftsProfile,
+} from './contracts/index.js';
+import type { EcsEnvFrameBinding } from './env-sync.js';
 import { KernelColorLutCache } from './external-texture-sync.js';
 import { resolveKernelCapabilities } from './viewport-output.js';
 
@@ -99,10 +111,28 @@ export type KernelOcclusionStats = Partial<
   >
 > & { readonly tested?: boolean; readonly [k: string]: unknown };
 
+interface TemporalViewParams {
+  readonly cam: KernelStandardCameraInput;
+  readonly viewCam: KernelStandardCameraInput;
+  readonly width: number;
+  readonly height: number;
+  readonly renderScale: number;
+  readonly fixedSceneScale?: boolean | undefined;
+  readonly tsrActive: boolean;
+  readonly visActive: boolean;
+  readonly isComp: boolean;
+  readonly temporalJitterFrame: number;
+  readonly cameraEntity?: unknown;
+  readonly worldAssets?: unknown;
+  readonly motionBlurActive?: boolean;
+  readonly hasCameraPostEffects?: boolean;
+}
+
 export class KernelSrpFeatureSuite {
   readonly ownedFeatureDisposers = new Map<string, () => void>();
   readonly tsrJitterScratch = createTsrCameraJitterScratch();
   historyPool: TemporalHistoryPool | undefined;
+  readonly temporalSubmits = new HostTemporalSubmissionTracker();
   private colorLutCache: KernelColorLutCache | undefined;
   debugDraw: DebugDrawKernelFeatureHandle | undefined;
   atmosphere: AtmosphereSkyKernelFeatureHandle | undefined;
@@ -114,6 +144,9 @@ export class KernelSrpFeatureSuite {
   autoExposure: AutoExposureKernelFeatureHandle | undefined;
   volumetricFog: FroxelVolumetricFogFeatureHandle | undefined;
   dof: DepthOfFieldKernelFeatureHandle | undefined;
+  private shaftProfile: StandardLightShaftsProfile = resolveLightShaftsProfile();
+  private shaftOcclusion: LightShaftOcclusionKernelFeatureHandle | undefined;
+  private shaftBloom: LightShaftBloomKernelFeatureHandle | undefined;
   subsurface: SubsurfaceScatterKernelFeatureHandle | undefined;
   oit: OitCompositeKernelFeatureHandle | undefined;
   sceneVelocity: SceneVelocityKernelFeatureHandle | undefined;
@@ -128,6 +161,7 @@ export class KernelSrpFeatureSuite {
   lumen: LumenHwrtKernelFeatureHandle | undefined;
   lastOcclusionStatistics: KernelOcclusionStats | undefined;
   lumenActive = false;
+  lumenFrameObserved = false;
   projectedDecalEnabled = false;
   readonly gbufferFeatureNames = new Set<string>();
   get requiresGBuffer(): boolean {
@@ -263,34 +297,42 @@ export class KernelSrpFeatureSuite {
     );
   }
   syncPhysicalSkyIbl(
-    envBinding: Record<string, unknown>,
+    envBinding: EcsEnvFrameBinding,
     autoSyncEcsFeatures: boolean,
-    getSkyIbl: (
-      hasEquirect: boolean,
-      lumenActive: boolean,
-    ) => {
-      readonly active: boolean;
-      readonly signature?: string | undefined;
-      readonly intensity: number;
-    },
-  ): Record<string, unknown> {
+    atmosphereSignature: string | undefined,
+    useSh = true,
+  ): EcsEnvFrameBinding {
     if (!autoSyncEcsFeatures || this.atmosphere?.syncIbl === undefined) return envBinding;
-    const hasEq = envBinding.envCubeTextureId !== undefined;
-    const skyIbl = getSkyIbl(hasEq, this.lumenActive);
-    const synced = this.atmosphere.syncIbl(skyIbl.active, skyIbl.signature);
+    const active =
+      envBinding.envCubeSource === 'physical-atmosphere' &&
+      (envBinding.envCubeIntensity ?? 0) > 0 &&
+      atmosphereSignature !== undefined;
+    const tint = envBinding.envCubeTint;
+    const ground = envBinding.envCubeGroundColor;
+    let signature = atmosphereSignature;
+    if (active && signature !== undefined) {
+      if (tint) signature = `${signature}|rgb:${tint[0]},${tint[1]},${tint[2]}`;
+      if (ground) signature = `${signature}|grd:${ground[0]},${ground[1]},${ground[2]}`;
+    }
+    const synced = this.atmosphere.syncIbl(
+      active,
+      signature,
+      useSh && envBinding.envSkySh === undefined,
+    );
+    if (!active || synced.binding === undefined) return envBinding;
     if (synced.needsEnable && this.atmosphere.iblFeature !== undefined) {
       this.renderer.setFeatureEnabled(this.atmosphere.iblFeature.name, true);
     }
-    if (!hasEq && synced.binding !== undefined) {
-      return {
-        envCubeTextureId: synced.binding.textureId,
-        envCubeIntensity: skyIbl.intensity,
-        envCubeMipCount: synced.binding.mipCount,
-        envCubePrefiltered: true,
-        envCubeYInverted: false,
-      };
-    }
-    return envBinding;
+    const diag = envBinding.skylightDiagnostics;
+    return {
+      ...envBinding,
+      envCubeTextureId: synced.binding.textureId,
+      envCubeMipCount: synced.binding.mipCount,
+      ...(synced.binding.skySh === undefined ? {} : { envSkySh: synced.binding.skySh }),
+      envCubePrefiltered: true,
+      envCubeYInverted: false,
+      skylightDiagnostics: diag && { ...diag, status: 'ready' },
+    };
   }
   syncPreOpaqueAoConfig(
     cfg:
@@ -455,16 +497,75 @@ export class KernelSrpFeatureSuite {
       }),
     );
   }
-  enableLightShafts(
-    o?: LightShaftsKernelFeatureOptions,
-  ): Result<LightShaftsKernelFeatureHandle, KernelError> {
-    return this.registerOwned(
-      createLightShaftsKernelFeature(this.assets, {
-        hdrFormat: this.hdrFormat,
+  getLightShaftsProfile(): StandardLightShaftsProfile {
+    return this.shaftProfile;
+  }
+  setLightShaftsProfile(input?: Partial<StandardLightShaftsProfile>): void {
+    this.shaftProfile = resolveLightShaftsProfile(input);
+  }
+  enableLightShaftOcclusion(
+    o?: LightShaftOcclusionKernelFeatureOptions,
+  ): Result<LightShaftOcclusionKernelFeatureHandle, KernelError> {
+    const r = this.registerOwned(
+      createLightShaftOcclusionKernelFeature(this.assets, {
         supportsMsaaDepth: this.renderer.supportsScene4Bgl,
+        r16floatRenderable: this.renderer.r16floatRenderable,
         ...o,
       }),
     );
+    if (r.ok) this.shaftOcclusion = r.value;
+    return r;
+  }
+  enableLightShaftBloom(
+    o?: LightShaftBloomKernelFeatureOptions,
+  ): Result<LightShaftBloomKernelFeatureHandle, KernelError> {
+    const r = this.registerOwned(
+      createLightShaftBloomKernelFeature(this.assets, {
+        supportsMsaaDepth: this.renderer.supportsScene4Bgl,
+        rg11b10ufloatRenderable: this.getCapabilities().rhiCaps.rg11b10ufloatRenderable === true,
+        eyeAdaptationSource: () => this.autoExposure?.getCandidateBufferId(),
+        ...o,
+      }),
+    );
+    if (r.ok) this.shaftBloom = r.value;
+    return r;
+  }
+  inspectLightShafts(graphGeneration: number, deviceGeneration: number): LightShaftsInspection {
+    const profile = this.shaftProfile;
+    const caps = this.getCapabilities().rhiCaps;
+    const occlusionHandle = this.shaftOcclusion;
+    const bloomHandle = this.shaftBloom;
+    const idle = {
+      status: 'skipped' as const,
+      skipReason: profile.enabled ? ('disabled' as const) : ('profile-disabled' as const),
+      extent: { width: 0, height: 0 },
+      passNames: [],
+      estimatedTransientBytes: 0,
+    };
+    const { estimatedTransientBytes: occBytes, ...occlusion } = (profile.enabled
+      ? occlusionHandle?.inspect()
+      : undefined) ?? {
+      ...idle,
+      format: resolveLightShaftOcclusionFormat(this.renderer.r16floatRenderable),
+      lightEntityId: null,
+      consumers: { atmosphere: false, analyticFog: false, volumetricFog: false },
+    };
+    const { estimatedTransientBytes: bloomBytes, ...bloom } = (profile.enabled
+      ? bloomHandle?.inspect()
+      : undefined) ?? {
+      ...idle,
+      format: resolveLightShaftBloomFormat(caps.rg11b10ufloatRenderable === true),
+      activeLightCount: 0,
+      exposureSource: 'manual' as const,
+    };
+    return {
+      profile: { ...profile },
+      occlusion,
+      bloom,
+      estimatedTransientBytes: occBytes + bloomBytes,
+      deviceGeneration,
+      graphGeneration,
+    };
   }
   enableTaa(o?: TaaKernelFeatureOptions): Result<TaaKernelFeatureHandle, KernelError> {
     const r = this.registerOwned(
@@ -511,7 +612,10 @@ export class KernelSrpFeatureSuite {
     return r;
   }
   enableLumenHwrt(o?: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'>) {
-    if (this.lumen) return ok(this.lumen);
+    if (this.lumen) {
+      if (o !== undefined) this.lumen.setParams(o);
+      return ok(this.lumen);
+    }
     const r = this.registerOwned(
       createLumenHwrtKernelFeature(this.assets, {
         name: this.lumenIdentity,
@@ -597,6 +701,11 @@ export class KernelSrpFeatureSuite {
       rgba16floatRenderable: c.rhiCaps.rgba16floatRenderable === true,
       maxColorAttachments: c.rhiCaps.maxColorAttachments,
       maxColorAttachmentBytesPerSample: c.deviceLimits?.maxColorAttachmentBytesPerSample ?? 32,
+      maxStorageBuffersPerShaderStage:
+        c.deviceLimits?.maxStorageBuffersPerShaderStage ?? (c.supportsStorageBuffer ? 8 : 0),
+      maxStorageBufferBindingSize: c.deviceLimits?.maxStorageBufferBindingSize,
+      maxBufferSize: c.deviceLimits?.maxBufferSize,
+      maxTextureDimension2D: c.deviceLimits?.maxTextureDimension2D,
       historyPool: o?.historyPool ?? this.ensureHistoryPool(),
       sceneVelocityProvider: () => this.sceneVelocity,
       eyeAdaptationSource: () => this.autoExposure?.getCandidateBufferId(),
@@ -615,6 +724,8 @@ export class KernelSrpFeatureSuite {
       return r;
     }
     this.tsr = r.value;
+    this.temporalSubmits.trackPool(o?.historyPool, this.historyPool);
+    this.temporalSubmits.trackFeature(r.value.feature);
     if (o?.enabled !== false) this.tsrFeatureActive = true;
     return r;
   }
@@ -649,7 +760,10 @@ export class KernelSrpFeatureSuite {
         if (!enabled && !this.inAutowireSync) this.tsr.releaseHistory();
       }
     }
-    if (name === this.lumenIdentity) this.lumenActive = enabled;
+    if (name === this.lumenIdentity) {
+      this.lumenActive = enabled;
+      this.lumenFrameObserved = false;
+    }
     return this.renderer.setFeatureEnabled(name, enabled);
   }
   uninstallOwned(name: string): boolean {
@@ -657,6 +771,8 @@ export class KernelSrpFeatureSuite {
     if (own) {
       own();
       this.ownedFeatureDisposers.delete(name);
+      if (this.shaftOcclusion?.feature.name === name) this.shaftOcclusion = undefined;
+      if (this.shaftBloom?.feature.name === name) this.shaftBloom = undefined;
       if (this.debugDraw?.feature.name === name) this.debugDraw = undefined;
       if (this.tsr?.feature.name === name) {
         this.renderer.unregisterFeature(this.tsr.opaqueFeature.name);
@@ -672,7 +788,9 @@ export class KernelSrpFeatureSuite {
       if (this.ssr?.feature.name === name) this.ssr = undefined;
       if (this.taa?.feature.name === name) [this.taa, this.taaFeatureActive] = [undefined, false];
       if (this.volumetricFog?.feature.name === name) this.volumetricFog = undefined;
-      if (this.lumen?.feature.name === name) [this.lumen, this.lumenActive] = [undefined, false];
+      if (this.lumen?.feature.name === name) {
+        [this.lumen, this.lumenActive, this.lumenFrameObserved] = [undefined, false, false];
+      }
     }
     return this.renderer.unregisterFeature(name);
   }
@@ -700,7 +818,7 @@ export class KernelSrpFeatureSuite {
   syncVelocityDraws(
     active: boolean,
     drs: boolean,
-    getDraws: () => SceneVelocityDrawItem[],
+    getDraws: (emitMaterialClassification?: boolean) => SceneVelocityDrawItem[],
     gpuDriven = false,
   ): void {
     if (!active) {
@@ -723,9 +841,12 @@ export class KernelSrpFeatureSuite {
       this.renderer.registerFeature(cr.value.feature);
       this.sceneVelocityEnabled = true;
     }
-    const [ch, cov] = [
+    const emitMatClass = this.tsrFeatureActive && this.tsr?.getThinGeometryDetection() === true;
+    const [ch, cov, depthVel, matClass] = [
       this.sceneVelocity.setActive(true),
       this.sceneVelocity.setEmitCoverage(!this.tsrFeatureActive && drs),
+      this.sceneVelocity.setEmitDepthVelocity?.(this.tsrFeatureActive) ?? false,
+      this.sceneVelocity.setEmitMaterialClassification?.(emitMatClass) ?? false,
     ];
     if (!this.sceneVelocityEnabled || ch) {
       this.sceneVelocityEnabled = true;
@@ -735,9 +856,11 @@ export class KernelSrpFeatureSuite {
       this.sceneVelocity?.isActive() ? this.sceneVelocity.getVelocityViewBytes() : undefined,
     );
     const prevReactive = this.sceneVelocity.hasReactiveDraws();
-    this.sceneVelocity.setDraws(getDraws(), gpuDriven);
+    this.sceneVelocity.setDraws(getDraws(emitMatClass), gpuDriven);
     const nextReactive = this.sceneVelocity.hasReactiveDraws();
-    if (cov || prevReactive !== nextReactive) this.renderer.invalidateFeatureGraph();
+    if (cov || depthVel || matClass || prevReactive !== nextReactive) {
+      this.renderer.invalidateFeatureGraph();
+    }
   }
   private syncDofTopology(
     cam: KernelStandardCameraInput,
@@ -774,21 +897,45 @@ export class KernelSrpFeatureSuite {
       this.dofEnabled = false;
     }
   }
-  applyTemporalAndDof(params: {
-    readonly cam: KernelStandardCameraInput;
-    readonly viewCam: KernelStandardCameraInput;
-    readonly width: number;
-    readonly height: number;
-    readonly renderScale: number;
-    readonly tsrActive: boolean;
-    readonly visActive: boolean;
-    readonly isComp: boolean;
-    readonly temporalJitterFrame: number;
-    readonly cameraEntity?: unknown;
-    readonly worldAssets?: unknown;
-    readonly motionBlurActive?: boolean;
-    readonly hasCameraPostEffects?: boolean;
-  }): KernelStandardCameraInput {
+  private prepareTemporalView(
+    cam: KernelStandardCameraInput,
+    params: TemporalViewParams,
+  ): KernelStandardCameraInput {
+    const taaActive =
+      !params.visActive &&
+      !params.tsrActive &&
+      this.taaFeatureActive &&
+      this.renderer.listFeatures().find((f) => f.name === 'kernel.taa')?.enabled === true;
+    if (params.tsrActive || taaActive) {
+      const { width: rw, height: rh } = resolveRenderScaledExtent(
+        params.width,
+        params.height,
+        params.tsrActive
+          ? normalizeSceneScale(params.renderScale, params.fixedSceneScale)
+          : params.renderScale,
+        params.tsrActive && params.fixedSceneScale,
+      );
+      cam = applyTsrJitterToCamera(
+        cam,
+        params.temporalJitterFrame,
+        rw,
+        rh,
+        params.renderScale,
+        params.tsrActive,
+        this.tsrJitterScratch,
+      );
+      // Temporal upscaling uses the rasterized view width, including DRS alignment.
+      // Publish once on the jittered view so material and masked velocity agree.
+      if (params.tsrActive && cam.surfaceMipBias === undefined) {
+        this.tsrJitterScratch.cameraOut.surfaceMipBias = temporalMaterialTextureMipBias(
+          rw / Math.max(1, params.width),
+        );
+      }
+    }
+    return cam;
+  }
+
+  applyTemporalAndDof(params: TemporalViewParams): KernelStandardCameraInput {
     this.colorLutCache ??= new KernelColorLutCache(this.assets);
     let cam = this.colorLutCache.applyToCamera(
       params.cam,
@@ -807,6 +954,7 @@ export class KernelSrpFeatureSuite {
       if (
         this.tsr.setEmitHalfOutput(
           (params.viewCam.bloom?.enabled === true ||
+            params.viewCam.localExposure !== undefined ||
             params.viewCam.autoExposure?.mode === 'ue-eye-adaptation' ||
             params.viewCam.lensFlare !== undefined) &&
             this.renderer.supportsCompute &&
@@ -817,27 +965,7 @@ export class KernelSrpFeatureSuite {
         this.renderer.invalidateFeatureGraph();
       }
     }
-    const taaActive =
-      !params.visActive &&
-      !params.tsrActive &&
-      this.taaFeatureActive &&
-      this.renderer.listFeatures().find((f) => f.name === 'kernel.taa')?.enabled === true;
-    if (params.tsrActive || taaActive) {
-      const { width: rw, height: rh } = resolveRenderScaledExtent(
-        params.width,
-        params.height,
-        params.renderScale,
-      );
-      cam = applyTsrJitterToCamera(
-        cam,
-        params.temporalJitterFrame,
-        rw,
-        rh,
-        params.renderScale,
-        params.tsrActive,
-        this.tsrJitterScratch,
-      );
-    }
+    cam = this.prepareTemporalView(cam, params);
     this.syncDofTopology(
       cam,
       params.width,
@@ -873,8 +1001,12 @@ export class KernelSrpFeatureSuite {
     if (r.ok && this.frameBatchDepth === 0 && this.pendingBatchNotifyStatus !== undefined) {
       const st = this.pendingBatchNotifyStatus;
       this.pendingBatchNotifyStatus = undefined;
+      this.temporalSubmits.commitBatch(this.historyPool);
       onSubmitted(st as never);
-    } else if (!r.ok) this.pendingBatchNotifyStatus = undefined;
+    } else if (!r.ok) {
+      this.pendingBatchNotifyStatus = undefined;
+      this.temporalSubmits.discardBatch(this.historyPool);
+    }
     return r;
   }
   abortFrameBatch(): void {
@@ -885,6 +1017,7 @@ export class KernelSrpFeatureSuite {
       this.batchExecutedPassNames.length,
       this.pendingBatchNotifyStatus,
     ] = [0, false, false, 0, undefined];
+    this.temporalSubmits.discardBatch(this.historyPool);
     this.renderer.abortFrameBatch();
   }
   enableCapsuleShadows(o?: CapsuleShadowKernelFeatureOptions) {
@@ -975,27 +1108,42 @@ export class KernelSrpFeatureSuite {
     status: string,
     executedPasses: readonly string[],
     onSubmitted: (st: never) => void,
+    submitEpochs?: readonly number[],
   ): void {
     this.updatePostSubmitCapsuleShadow();
+    if (this.lumenActive && executedPasses.length > 0) this.lumenFrameObserved = true;
     if (this.frameBatchDepth > 0) {
+      if (submitEpochs) this.temporalSubmits.stageForBatch(submitEpochs);
       for (const p of executedPasses)
         if (!this.batchExecutedPassNames.includes(p)) this.batchExecutedPassNames.push(p);
       this.pendingBatchNotifyStatus = status;
     } else {
       this.batchExecutedPassNames.length = 0;
+      this.temporalSubmits.commitImmediate(this.historyPool, submitEpochs);
       onSubmitted(status as never);
     }
   }
   getGiDiagnostics() {
+    const executedPasses = this.renderer.getExecutedPassNames();
     const activePasses = this.lumenActive
-      ? this.renderer.getExecutedPassNames().filter((p) => p.startsWith('kernel.lumen-hwrt.'))
+      ? executedPasses.filter((p) => p.startsWith('kernel.lumen-hwrt.'))
       : [];
+    const skippedByPipeline =
+      this.lumenActive &&
+      this.lumenFrameObserved &&
+      executedPasses.length > 0 &&
+      activePasses.length === 0;
+    const active = this.lumenActive && !skippedByPipeline;
     return Object.freeze({
       requestedMode: this.giMode,
-      effectiveMode: this.lumenActive ? 'lumen-hwrt' : 'off',
+      effectiveMode: active ? 'lumen-hwrt' : 'off',
       gather: this.giMode === 'off' ? null : (this.giGather ?? 'screen-probe'),
-      fallbackReason: this.lumenActive ? null : (this.giFallbackReason ?? 'disabled-by-config'),
-      active: this.lumenActive,
+      fallbackReason: active
+        ? null
+        : skippedByPipeline
+          ? 'pipeline-missing-gbuffer'
+          : (this.giFallbackReason ?? 'disabled-by-config'),
+      active,
       activePasses,
       ...(this.giInitError ? { error: this.giInitError } : {}),
     });
@@ -1008,6 +1156,7 @@ export class KernelSrpFeatureSuite {
     lumenOpts: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'> | undefined,
   ): Result<LumenHwrtKernelFeatureHandle | undefined, KernelError> {
     [this.giMode, this.giGather, this.giInitError] = [mode, gather ?? 'screen-probe', undefined];
+    this.lumenFrameObserved = false;
     if (mode === 'off') {
       [this.lumenActive, this.giFallbackReason] = [false, 'disabled-by-config'];
       if (this.lumen) this.setFeatureEnabled(this.lumen.feature.name, false);
@@ -1035,8 +1184,7 @@ export class KernelSrpFeatureSuite {
     fields: Record<string, unknown> | undefined,
     explicit: boolean | undefined,
   ): Record<string, unknown> | undefined {
-    const on =
-      explicit ?? (this.lumenActive && this.lumen?.isHardwareRayQueryEnabled?.() !== false);
+    const on = explicit ?? this.lumenActive;
     return on ? { ...fields, hwrtDirectionalShadow: true } : fields;
   }
   dispose(): void {
@@ -1052,6 +1200,8 @@ export class KernelSrpFeatureSuite {
     this.atmosphere = undefined;
     this.morphGeometry = undefined;
     if (this.tsr) this.renderer.unregisterFeature(this.tsr.opaqueFeature.name);
+    this.shaftOcclusion = undefined;
+    this.shaftBloom = undefined;
     [this.tsr, this.autoExposure, this.debugDraw, this.ssr, this.taa, this.volumetricFog] = [
       undefined,
       undefined,

@@ -21,6 +21,9 @@ struct VolumeOutput {
 @group(0) @binding(2) var scene_depth : texture_depth_2d;
 #endif
 @group(0) @binding(3) var<uniform> volume_view : VolumeDepthView;
+#ifdef LIGHT_SHAFT_OCCLUSION
+@group(0) @binding(4) var light_shaft_occlusion: texture_2d<f32>;
+#endif
 // Low quality uses center + one symmetric axis, stratified per output pixel.
 // Four axial neighbors remain supported; standalone/high retain all eight.
 // The fixed spatial pattern has no temporal reconstruction or output history.
@@ -54,10 +57,18 @@ fn volume_vs(@builtin(vertex_index) index : u32) -> VolumeOutput {
   return output;
 }
 
-fn composite_resolved_volume(sample : vec4<f32>) -> vec4<f32> {
-  let transmittance = clamp(sample.a, 0.0, 1.0);
+fn composite_resolved_volume(sample : vec4<f32>, uv : vec2<f32>) -> vec4<f32> {
+  let transmittance = saturate(sample.a);
   let pre_exposure = select(1.0, volume_view._prefix[4].w, volume_view._prefix[4].w > 0.0);
+#ifdef LIGHT_SHAFT_OCCLUSION
+  let occDims = max(vec2<f32>(textureDimensions(light_shaft_occlusion)), vec2<f32>(1.0));
+  let occHalf = vec2<f32>(0.5) / occDims;
+  let occUv = clamp(uv, occHalf, vec2<f32>(1.0) - occHalf);
+  let occ = saturate(textureSampleLevel(light_shaft_occlusion, volume_sampler, occUv, 0.0).r);
+  return vec4<f32>(sample.rgb * pre_exposure * occ, 1.0 - transmittance);
+#else
   return vec4<f32>(sample.rgb * pre_exposure, 1.0 - transmittance);
+#endif
 }
 
 fn linear_scene_depth(uv : vec2<f32>) -> f32 {
@@ -93,7 +104,7 @@ fn vacuum_volume_neighborhood(
   // A vacuum center alone cannot reject an edge: the original reconstruction
   // also sees the eight filtered neighbors, including clamped border samples.
   for (var index = 0u; index < clamp(VOLUME_COMPOSITE_NEIGHBORS, 2u, 8u); index += 1u) {
-    let neighbor_uv = clamp(uv + offsets[index], vec2<f32>(0.0), vec2<f32>(1.0));
+    let neighbor_uv = saturate(uv + offsets[index]);
     let neighbor = textureSampleLevel(resolved_volume, volume_sampler, neighbor_uv, 0.0);
     if (any(neighbor != vacuum)) { return false; }
   }
@@ -246,7 +257,7 @@ fn edge_aware_resolved_volume(uv : vec2<f32>) -> vec4<f32> {
   var total_weight = 4.0;
   let spatial_weights = array<f32, 8>(2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0);
   for (var index = 0u; index < clamp(VOLUME_COMPOSITE_NEIGHBORS, 2u, 8u); index += 1u) {
-    let neighbor_uv = clamp(uv + offsets[index], vec2<f32>(0.0), vec2<f32>(1.0));
+    let neighbor_uv = saturate(uv + offsets[index]);
     let neighbor = textureSampleLevel(
       resolved_volume,
       volume_sampler,
@@ -272,5 +283,5 @@ fn volume_fs(input : VolumeOutput) -> @location(0) vec4<f32> {
   // cumulative far slice therefore applies the full ray integral while the
   // depth test remains owned by the injection path.
   let sample = edge_aware_resolved_volume(input.uv);
-  return composite_resolved_volume(sample);
+  return composite_resolved_volume(sample, input.uv);
 }

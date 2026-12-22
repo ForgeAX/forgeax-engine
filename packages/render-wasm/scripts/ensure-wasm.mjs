@@ -16,13 +16,17 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const PKG = join(SCRIPT_DIR, '..', 'pkg');
 const presenceMarkers = [join(PKG, 'render_wasm.js'), join(PKG, 'provenance.json')];
-const { verifyProvenance } = await import('./provenance.mjs');
+const { verifyArtifactProvenance, verifyProvenance } = await import('./provenance.mjs');
 let ready = false;
 if (presenceMarkers.every(existsSync)) {
   try {
-    const { resolveAsset } = await import('./content-key.mjs');
-    const source = await resolveAsset();
-    await verifyProvenance({ expectedSourceContentKey: `sha256-${source.sha256}` });
+    if (existsSync(join(SCRIPT_DIR, '..', 'Cargo.toml'))) {
+      const { resolveAsset } = await import('./content-key.mjs');
+      const source = await resolveAsset();
+      await verifyProvenance({ expectedSourceContentKey: `sha256-${source.sha256}` });
+    } else {
+      await verifyArtifactProvenance();
+    }
     ready = true;
     process.stdout.write('[render-wasm] pkg/ WASM and provenance already present -- skipping fetch.\n');
     process.exit(0);

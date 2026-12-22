@@ -1,4 +1,4 @@
-import { bakeSources } from '@forgeax/engine-modeling';
+import { bakeSources } from '@forgeax/engine-modeling/bake';
 import { AssetGuid, definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { Materials } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';

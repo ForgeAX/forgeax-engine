@@ -6,7 +6,7 @@
 // physical evaluator body when the clearcoat plan is present.
 fn evaluate_standard_physical_layer() -> StandardPhysicalLayerFacts {
   return StandardPhysicalLayerFacts(
-    clamp(material.clearcoat, 0.0, 1.0),
+    saturate(material.clearcoat),
     clamp(material.clearcoatRoughness, 0.04, 1.0),
   );
 }

@@ -1,6 +1,8 @@
+import { MOBILE_PCF3 } from '../kernel/forward-pass-variant.js';
+import { usesMobileBrdf } from '../kernel/standard-material-slots.js';
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
-import { computeAtmosphereHeightFogContribution } from './atmosphere-height-fog.js';
 import type { KernelClusterFallbackTextureMeta } from './cluster-lighting.js';
+import { partitionForwardLightRows } from './forward-light-rows.js';
 import type { FrameSubmitReceipt } from './kernel-interfaces.js';
 import type { MeshId, SamplerId, TextureId } from './kernel-primitives.js';
 import { hasPositiveLightRadiance, kernelMat4Invert } from './math.js';
@@ -9,8 +11,13 @@ import {
   fogModeToCode,
   KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  materialMipBias,
+  writeFogUniform,
 } from './shared-shaders.js';
-import { packAtmosphereAerialUniform } from './standard-renderer-helpers.js';
+import {
+  mobileCsmInvTransition,
+  packAtmosphereAerialUniform,
+} from './standard-renderer-helpers.js';
 import type {
   KernelResourceKey,
   KernelStandardFrameInput,
@@ -46,6 +53,7 @@ export function buildAsyncExternalReceipt(
   sceneRevision: number,
 ): FrameSubmitReceipt {
   return {
+    queued: true,
     frameId,
     sceneRevision,
     status: 'ready',
@@ -181,33 +189,6 @@ function packFallbackAmbient(
   out[26] = 0.17;
 }
 
-function packFallbackFog(
-  out: Float32Array,
-  fog: KernelStandardFrameInput['fog'],
-  pvt?: readonly [number, number, number],
-  aerial?: KernelStandardFrameInput['atmosphereAerial'],
-): void {
-  const atmoFog =
-    fog?.mode === 'exp' ? computeAtmosphereHeightFogContribution(aerial) : ([0, 0, 0] as const);
-  out[28] = (fog?.color[0] ?? 0) + atmoFog[0];
-  out[29] = (fog?.color[1] ?? 0) + atmoFog[1];
-  out[30] = (fog?.color[2] ?? 0) + atmoFog[2];
-  out[31] = fogModeToCode(fog?.mode);
-  const falloff = fog?.heightFalloff ?? 0;
-  const heightShift =
-    pvt !== undefined && fog?.mode === 'exp' && falloff !== 0
-      ? Math.exp(Math.max(-60, Math.min(60, falloff * pvt[1])))
-      : 1;
-  out[32] = (fog?.density ?? 0.02) * heightShift;
-  out[33] = falloff;
-  out[34] = fog?.near ?? 10;
-  out[35] = fog?.far ?? 100;
-  out[36] = fog?.maxOpacity ?? 1.0;
-  out[37] = 0;
-  out[38] = 0;
-  out[39] = 0;
-}
-
 type RectLightFallbackExtras = KernelStandardLightInput & {
   readonly twoSided?: boolean | undefined;
   readonly rectTwoSided?: boolean | undefined;
@@ -282,17 +263,29 @@ function packFallbackLightChannelRow(
   out[136 + index * 16 + 15] = atlasSlot !== undefined ? (lt.shadowIntensity ?? 1.0) : 0;
 }
 
+const UNIFORM_DIRECTION_ROWS = new Uint32Array(MAX_FALLBACK_LIGHTS);
+const UNIFORM_LOCAL_ROWS = new Uint32Array(MAX_FALLBACK_LIGHTS);
+
 function packFallbackLightRows(
   out: Float32Array,
   lights: readonly KernelStandardLightInput[],
-  lightCount: number,
+  maxLocalLights: number,
   spotShadowSlots: readonly { readonly lightIndex: number; readonly slot: number }[] | undefined,
-): void {
+): number {
   const channelsU32 = new Uint32Array(
     out.buffer,
     out.byteOffset + (136 + MAX_FALLBACK_LIGHTS * 16) * 4,
     MAX_FALLBACK_LIGHTS * 4,
   );
+  // The uniform table has a fixed row budget. Reserve the primary before
+  // admitting locals, even when its scene index is beyond that budget.
+  const localLimit = Math.min(MAX_FALLBACK_LIGHTS, Math.max(0, Math.floor(maxLocalLights)));
+  const dirCount = Math.min(
+    MAX_FALLBACK_LIGHTS,
+    partitionForwardLightRows(lights, UNIFORM_DIRECTION_ROWS, UNIFORM_LOCAL_ROWS, localLimit),
+  );
+  const lightCount = Math.min(MAX_FALLBACK_LIGHTS, lights.length, dirCount + localLimit);
+  out[27] = lightCount;
   SPOT_ATLAS_SLOT_SCRATCH.fill(-1, 0, lightCount);
   SPOT_LOCAL_SLOT_SCRATCH.fill(-1, 0, lightCount);
   if (spotShadowSlots !== undefined) {
@@ -309,11 +302,16 @@ function packFallbackLightRows(
       out[108 + entry.slot * 4 + 3] = s + 1;
     }
   }
+  // Only the private direct UBO is reordered. Resolve atlas slots in the
+  // original scene domain, then move each channel row with its light.
   for (let i = 0; i < lightCount; i++) {
-    const lt = lights[i] as KernelStandardLightInput;
+    const source = (
+      i < dirCount ? UNIFORM_DIRECTION_ROWS[i] : UNIFORM_LOCAL_ROWS[i - dirCount]
+    ) as number;
+    const lt = lights[source] as KernelStandardLightInput;
     packFallbackLight(out, 136 + i * 16, lt);
-    const atlasSlotRaw = SPOT_ATLAS_SLOT_SCRATCH[i] ?? -1;
-    const localSlotRaw = SPOT_LOCAL_SLOT_SCRATCH[i] ?? -1;
+    const atlasSlotRaw = SPOT_ATLAS_SLOT_SCRATCH[source] ?? -1;
+    const localSlotRaw = SPOT_LOCAL_SLOT_SCRATCH[source] ?? -1;
     packFallbackLightChannelRow(
       out,
       channelsU32,
@@ -323,6 +321,7 @@ function packFallbackLightRows(
       localSlotRaw >= 0 ? localSlotRaw : undefined,
     );
   }
+  return dirCount;
 }
 
 function packFallbackLight(out: Float32Array, offset: number, lt: KernelStandardLightInput): void {
@@ -513,26 +512,44 @@ export function packFallbackSceneUniform(
 
   packFallbackAmbient(out, input, defaultAmbientColor);
 
-  const lightCount = Math.min(input.lights.length, MAX_FALLBACK_LIGHTS);
-  out[27] = lightCount;
-  packFallbackFog(out, input.fog, input.camera.preViewTranslation, input.atmosphereAerial);
+  writeFogUniform(out, 28, input.fog, input.camera.preViewTranslation, input.atmosphereAerial);
   out[37] =
     input.envCubeTextureId !== undefined ? (input.envCubePrefiltered === true ? 2.0 : 1.0) : 0.0;
   out[38] = Math.max(0, (input.envCubeMipCount ?? 1) - 1);
-  out[39] =
+  out[39] = Math.max(
+    0,
     input.envCubeIntensity !== undefined && Number.isFinite(input.envCubeIntensity)
       ? input.envCubeIntensity
-      : (input.skylight?.intensity ?? 1.0);
+      : (input.skylight?.intensity ?? 1.0),
+  );
 
   packFallbackSceneClipPlanes(out, input.camera);
 
   packFallbackCascadeAtlasUniform(out, shadow);
-  packFallbackLightRows(out, input.lights, lightCount, shadow?.spotShadowSlots);
-  packAtmosphereAerialUniform(out, FALLBACK_SCENE_ATMO_OFFSET, input.atmosphereAerial);
-  packFallbackClusterUniform(out, input.camera.view, shadow?.clusterMeta);
+  const directions = packFallbackLightRows(
+    out,
+    input.lights,
+    input.maxLocalLights ?? MAX_FALLBACK_LIGHTS,
+    shadow?.spotShadowSlots,
+  );
+  const sun = packAtmosphereAerialUniform(
+    out,
+    FALLBACK_SCENE_ATMO_OFFSET,
+    input.atmosphereAerial,
+    shadow?.solarTransmittance === true ? input.lights : undefined,
+  );
+  // Both uniform and clustered loops address directional ordinals, not scene indices.
+  const solarRow = sun < 0 ? -1 : UNIFORM_DIRECTION_ROWS.indexOf(sun, 0);
+
+  packFallbackClusterUniform(out, input.camera.view, shadow?.clusterMeta, directions);
   packFallbackDirectOutputUniform(out, input, shadow);
   packFallbackSsrUniform(out, input.camera, shadow);
-  packFallbackShadowPcssParams(out, input, shadow);
+  packFallbackShadowPcssParams(
+    out,
+    input,
+    shadow,
+    solarRow >= 0 && solarRow < directions ? solarRow : 0,
+  );
   packFallbackTranslatedWorldOrigin(out, input.camera.preViewTranslation);
 }
 
@@ -605,6 +622,7 @@ function packFallbackClusterUniform(
   out: Float32Array,
   vm: Float32Array | undefined,
   cm: FallbackShadowUniformInput['clusterMeta'],
+  directDirections: number,
 ): void {
   if (vm !== undefined && vm.length >= 16) {
     out.set(vm.subarray(0, 16), FALLBACK_SCENE_CLUSTER_OFFSET);
@@ -614,12 +632,15 @@ function packFallbackClusterUniform(
     out[FALLBACK_SCENE_CLUSTER_OFFSET + 10] = 1;
     out[FALLBACK_SCENE_CLUSTER_OFFSET + 15] = 1;
   }
-  if (!cm?.active) return;
   const clusterU32 = new Uint32Array(
     out.buffer,
     out.byteOffset + (FALLBACK_SCENE_CLUSTER_OFFSET + 16) * 4,
     12,
   );
+  if (!cm?.active) {
+    clusterU32[3] = directDirections;
+    return;
+  }
   clusterU32[0] = cm.gridX >>> 0;
   clusterU32[1] = cm.gridY >>> 0;
   clusterU32[2] = cm.gridZ >>> 0;
@@ -693,6 +714,7 @@ function packFallbackShadowPcssParams(
   out: Float32Array,
   input: Omit<KernelStandardFrameInput, 'objects'>,
   shadow: FallbackShadowUniformInput | undefined,
+  solarRow: number,
 ): void {
   const pcssLight = shadow?.shadowLight;
   const pcssOff = FALLBACK_SCENE_PCSS_OFFSET;
@@ -710,10 +732,13 @@ function packFallbackShadowPcssParams(
       : 4.0;
   const extOpaqueFog = shadow?.externalOpaqueFog === true;
   const solarTrans = shadow?.solarTransmittance === true;
-  const extraFlags = (extOpaqueFog ? 1 : 0) | (solarTrans ? 2 : 0);
+  const extraFlags = (extOpaqueFog ? 1 : 0) | (solarTrans ? 2 | (solarRow << 2) : 0);
   const rawMipBias = shadow?.surfaceMipBias ?? input.surfaceMipBias ?? input.camera.surfaceMipBias;
-  const mipBias = rawMipBias !== undefined && Number.isFinite(rawMipBias) ? rawMipBias : 0;
-  out[pcssOff] = Math.tan(pcssAngRad);
+  const mipBias = materialMipBias(rawMipBias);
+  out[pcssOff] =
+    shadow !== undefined && ((pcssLight?.shadowFilter ?? 0) & 0xf) === MOBILE_PCF3
+      ? mobileCsmInvTransition(out, 44, shadow.shadowMapSize / Math.max(1, shadow.atlasCols ?? 1))
+      : Math.tan(pcssAngRad);
   out[pcssOff + 1] = pcssMaxPenumbra;
   out[pcssOff + 2] = extraFlags;
   out[pcssOff + 3] = mipBias;
@@ -740,6 +765,10 @@ export interface FallbackMeshRecordLike {
 }
 
 export interface FallbackMaterialRecordLike {
+  readonly uniformStandardOnly?: boolean | undefined;
+  readonly standardParent?:
+    | import('./standard-renderer-resources.js').StandardMaterialParent
+    | undefined;
   readonly input: KernelStandardMaterialInput;
   readonly transparent: boolean;
   readonly masked: boolean;
@@ -774,7 +803,10 @@ function buildFallbackPhysicalLobeFields(mi: FallbackMaterialRecordLike['input']
   const aniso = mi.anisotropy ?? mi.anisotropyStrength;
   const cp0 = mi.clippingPlanes?.[0];
   return {
-    ...(mi.hasBumpMap === true || mi.bumpTextureKey !== undefined ? { hasBumpMap: true } : {}),
+    ...(mi.hasBumpMap === true ||
+    (mi.normalTextureKey === undefined && mi.bumpTextureKey !== undefined)
+      ? { hasBumpMap: true }
+      : {}),
     ...(mi.bumpScale !== undefined ? { bumpScale: mi.bumpScale } : {}),
     ...(mi.clearcoat !== undefined ? { clearcoat: mi.clearcoat } : {}),
     ...(mi.clearcoatRoughness !== undefined ? { clearcoatRoughness: mi.clearcoatRoughness } : {}),
@@ -816,6 +848,8 @@ function buildFallbackMaterialDrawState(mat: FallbackMaterialRecordLike, clipCap
     ...(mi.premultipliedAlpha === true ? { premultipliedAlpha: true } : {}),
     ...(mi.mirroredFrontFace === true ? { mirroredFrontFace: true } : {}),
     ...(mi.flatShading === true ? { flatShading: true } : {}),
+    ...(mi.specularAa === false ? { specularAa: false } : {}),
+    ...(usesMobileBrdf(mi) ? { mobileBrdf: true } : {}),
     masked: mat.masked,
     alphaCutoff: mi.alphaCutoff,
     ...(mi.alphaHash === true ? { alphaHash: true } : {}),
@@ -834,6 +868,7 @@ function buildFallbackMaterialDrawState(mat: FallbackMaterialRecordLike, clipCap
     alphaTextureChannel: mi.alphaTextureChannel,
     unlit: mat.unlit,
     fog: mi.fog,
+    toneMapped: mi.toneMapped,
     vertexColors: mi.vertexColors === true,
     flipYBaseColor: mi.flipYBaseColor === true,
     primitiveTopology: mi.primitiveTopology,
@@ -847,6 +882,8 @@ function buildFallbackMaterialDrawState(mat: FallbackMaterialRecordLike, clipCap
     occlusionStrength: mi.occlusionStrength,
     envMapIntensity: mi.envMapIntensity,
     uvTransform: mi.uvTransform,
+    standardLayout: mat.standardParent?.layout,
+    uniformStandardOnly: mat.uniformStandardOnly,
     baseColorTexId: mat.baseColorTexId,
     normalTexId: mat.normalTexId,
     metallicRoughnessTexId: mat.metallicRoughnessTexId,

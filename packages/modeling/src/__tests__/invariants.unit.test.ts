@@ -8,7 +8,7 @@ function boxMesh(): EditMesh {
   const m = model();
   m.box({ size: [1, 1, 1] });
   m.extrude(sel.facing('+y'), { distance: 0.5, region: 'merged' });
-  return m.editMesh;
+  return m.readSnapshot().clone();
 }
 
 const codes = (mesh: EditMesh) => debugValidate(mesh).map((v) => v.code);
@@ -20,7 +20,9 @@ describe('debugValidate', () => {
     m.box({ size: [1, 1, 1] });
     const v = m.store.views();
     v.hNext[0] = v.hNext[0] === 2 ? 4 : 2;
-    expect(() => m.translate(sel.all(), [1, 0, 0])).toThrow(InvariantError);
+    expect(() => m.transform(sel.all(), [1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0])).toThrow(
+      InvariantError,
+    );
   });
 
   it('accepts every mesh the operators build', () => {
@@ -89,7 +91,9 @@ describe('debugValidate', () => {
     });
     const f = m.editMesh.faces()[0] as number;
     m.store.views().fGen[f] = 0x80000000;
-    expect(() => m.translate(sel.all(), [1, 0, 0])).toThrow(InvariantError);
+    expect(() => m.transform(sel.all(), [1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0])).toThrow(
+      InvariantError,
+    );
   });
 
   it('detects inconsistent free lists', () => {
@@ -102,10 +106,11 @@ describe('debugValidate', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
     m.uv.project({ mode: 'box', scale: 1 });
-    const channel = m.editMesh.channels.get('uv0');
+    const cloned = m.readSnapshot().clone();
+    const channel = cloned.channels.get('uv0');
     if (channel === undefined) throw new Error('uv0');
     channel.set = channel.set.subarray(0, 2);
-    expect(codes(m.editMesh)).toContain('corner-storage');
+    expect(codes(cloned)).toContain('corner-storage');
   });
 
   it('detects a generation that went backwards', () => {

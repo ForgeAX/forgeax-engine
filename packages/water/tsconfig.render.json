@@ -3,7 +3,7 @@
   "compilerOptions": {
     "tsBuildInfoFile": "./dist/.render.tsbuildinfo"
   },
-  "include": ["src/render.ts", "src/render/**/*.ts"],
+  "include": ["src/cdt2d.d.ts", "src/render.ts", "src/render/**/*.ts"],
   "exclude": ["src/**/__tests__/**"],
   "references": [
     { "path": "." },

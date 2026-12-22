@@ -1,3 +1,5 @@
+import { cp } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { defineConfig } from 'tsup';
 import { baseTsupConfig } from '../../config/tsup.base';
 
@@ -17,5 +19,10 @@ export default defineConfig([
     splitting: true,
     // Native ESM browser hosts may disable Vite dependency discovery.
     noExternal: ['cdt2d'],
+    async onSuccess() {
+      await cp(resolve('src/caustics/shaders'), resolve('dist/caustics/shaders'), {
+        recursive: true,
+      });
+    },
   },
 ]);

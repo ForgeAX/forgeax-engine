@@ -70,7 +70,7 @@ export async function probeMobileControls(page, read, evidenceDir, readVase) {
   const visibleControls = async () => {
     const viewport = page.viewportSize();
     const bounds = {};
-    for (const name of ['move-stick', 'look-pad', 'jump', 'run']) {
+    for (const name of ['move-stick', 'look-pad', 'transform', 'jump', 'run']) {
       await part(name).waitFor({ state: 'visible', timeout: 15_000 });
       const rect = await part(name).boundingBox();
       assert.ok(rect && rect.width >= 44 && rect.height >= 44, `${name} has a usable touch target`);

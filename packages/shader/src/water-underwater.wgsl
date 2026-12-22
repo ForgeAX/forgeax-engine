@@ -25,15 +25,14 @@ fn waterlineBandCoverage(deltaM: f32, radiusM: f32, hardness: f32, footprintM: f
   // near plane can project the authored world-space radius across the view.
   // Cap its projected support and integrate the authored profile over a pixel.
   let radius = clamp(radiusM / footprintM, 0.0, 1.5);
-  let feather = max(radius * (1.0 - clamp(hardness, 0.0, 1.0)), 0.00001);
+  let feather = max(radius * (1.0 - saturate(hardness)), 0.00001);
   let center = clamp(deltaM / footprintM, -2.0, 2.0);
   let left = clamp(center - 0.5, -radius, radius);
   let right = clamp(center + 0.5, -radius, radius);
-  return clamp(
+  return saturate(
     waterlineRampIntegral(right + radius, feather) - waterlineRampIntegral(left + radius, feather) -
     waterlineRampIntegral(right - radius + feather, feather) +
     waterlineRampIntegral(left - radius + feather, feather),
-    0.0, 1.0,
   );
 }
 
@@ -78,20 +77,20 @@ fn waterlineBandCoverage(deltaM: f32, radiusM: f32, hardness: f32, footprintM: f
   let velocity = waterBodyVelocity(bodyIndex, nearPoint.xz, vertexFlow);
   let wavePhaseXZ = waterBodyPhaseAtWorldPosition(bodyIndex, nearPoint.xz);
   let wave = evaluateWaterWavesForward(bodyIndex, wavePhaseXZ, heightDepth.y, body.timeAndMask.x);
-  let waveMask = 1.0 - clamp(length(velocity), 0.0, 1.0);
+  let waveMask = 1.0 - saturate(length(velocity));
   let delta = heightDepth.x + wave.displacement.y * waveMask - nearPoint.y;
   let footprintM = max(fwidth(delta), 0.0000001);
   let wetWidthM = max(material.underwaterWetAlphaM, footprintM);
-  let wet = clamp(0.5 + (delta + 0.5 * material.underwaterWetAlphaM) / wetWidthM, 0.0, 1.0);
+  let wet = saturate(0.5 + (delta + 0.5 * material.underwaterWetAlphaM) / wetWidthM);
   let underwater = mix(original.rgb, core, wet);
   // The graph transforms a view direction; translation never enters the band radius.
   let radiusM = material.underwaterWetRadiusM * length(cameraDirection.xz);
   let bandMask = waterlineBandCoverage(delta - material.underwaterWetLocationM, radiusM,
     material.underwaterWetHardness, footprintM);
-  let bandPhase = clamp(-delta / material.underwaterBandWidthM + material.underwaterBandOffset, 0.0, 1.0);
+  let bandPhase = saturate(-delta / material.underwaterBandWidthM + material.underwaterBandOffset);
   let bandColor = mix(material.underwaterBandColor * 0.5, material.underwaterBandColor * 2.0, bandPhase) * phase;
   let band = mix(underwater, bandColor, bandMask * material.underwaterBandOpacity);
-  return vec4<f32>(mix(original.rgb, band, clamp(underwaterSelection.blendWeight, 0.0, 1.0)), original.a);
+  return vec4<f32>(mix(original.rgb, band, saturate(underwaterSelection.blendWeight)), original.a);
 }
 #endif
 #ifdef WATER_UNDERWATER_KERNEL_PASS
@@ -240,7 +239,7 @@ fn eval_caustics(body: i32, world_pos: vec3<f32>, depth_below: f32, sun_dir: vec
   let q = drifted * 2.35 + vec2<f32>(1.7, -2.3);
   let c2 = sin(q.x * 2.9 - sin(q.y * 3.2 - t * 1.9)) * cos(q.y * 2.6 + cos(q.x * 2.8 + t * 1.5));
   let focus = eval_wave_focus(body, surface_xz, t, depth_below);
-  return pow(clamp((c1 + c2) * 0.5 + 0.5, 0.0, 1.0), 3.0) * focus;
+  return pow(saturate((c1 + c2) * 0.5 + 0.5), 3.0) * focus;
 }
 
 fn reconstruct_world_safe(uv: vec2<f32>, raw_depth: f32) -> vec4<f32> {
@@ -300,7 +299,7 @@ fn fs_main(in: WaterUnderwaterVsOut) -> @location(0) vec4<f32> {
   let surface = u_water.bodies[medium_body].surface;
   let local_surface_y = surface.x + eval_wave_height(medium_body, wp.xz, t);
 
-  let blend_weight = clamp(u_water.band_color_weight.w, 0.0, 1.0);
+  let blend_weight = saturate(u_water.band_color_weight.w);
   var col = base_col.rgb;
   let cam_underwater = cam_in_bounds && (cam_pos.y < cam_surface_y);
 
@@ -310,11 +309,11 @@ fn fs_main(in: WaterUnderwaterVsOut) -> @location(0) vec4<f32> {
   let near_excluded = cam_in_bounds && is_excluded_from_body(near_sample, u32(safe_cam_body));
   let meniscus_half = max(u_water.wave_foam.w, 0.001);
   let meniscus_dist = abs(cam_pos.y - cam_surface_y);
-  let meniscus_uv_y = clamp(0.5 + (cam_pos.y - cam_surface_y) / max(meniscus_half * 2.0, 0.02), 0.0, 1.0);
+  let meniscus_uv_y = saturate(0.5 + (cam_pos.y - cam_surface_y) / max(meniscus_half * 2.0, 0.02));
   let footprint = max(fwidth(in.uv.y), 1.0 / max(f32(c_dims.y), 1.0));
   if (cam_in_bounds && !near_excluded && meniscus_dist < meniscus_half) {
     let wet_radius = max(u_water.wet_optics.x, 0.001);
-    let wet_hardness = clamp(u_water.wet_optics.y, 0.0, 1.0);
+    let wet_hardness = saturate(u_water.wet_optics.y);
     let band_cov = waterlineBandCoverage(in.uv.y - meniscus_uv_y, wet_radius, wet_hardness, footprint);
     let band_gauss = exp(-pow((in.uv.y - meniscus_uv_y) * 28.0, 2.0));
     let band = max(band_gauss, band_cov * 0.65);

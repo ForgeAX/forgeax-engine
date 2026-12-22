@@ -58,7 +58,7 @@ struct WaterDeferredSlwOutput {
   return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb.x, _slw_gb.y, encodeSceneVelocity(sceneTemporalUv(in.water_curr_clip) - sceneTemporalUv(in.water_prev_clip)));
 #else
 #ifdef WATER_SLW_DEF_TEMP
-  return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb.x, _slw_gb.y, packSceneTemporalV1(in.water_curr_clip, in.water_prev_clip, u_view.ssr_proj_meta, clamp(length(_slw_n_delta) * 4.0, 0.0, 1.0)));
+  return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb.x, _slw_gb.y, packSceneTemporalV1(in.water_curr_clip, in.water_prev_clip, u_view.ssr_proj_meta, saturate(length(_slw_n_delta) * 4.0)));
 #else
   return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb.x, _slw_gb.y);
 #endif
@@ -75,7 +75,7 @@ struct WaterDeferredSlwOutput {
   return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb_a, _slw_gb_b, encodeSceneVelocity(sceneTemporalUv(in.water_curr_clip) - sceneTemporalUv(in.water_prev_clip)));
 #else
 #ifdef WATER_SLW_DEF_TEMP
-  return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb_a, _slw_gb_b, packSceneTemporalV1(in.water_curr_clip, in.water_prev_clip, u_view.ssr_proj_meta, clamp(length(_slw_n_delta) * 4.0, 0.0, 1.0)));
+  return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb_a, _slw_gb_b, packSceneTemporalV1(in.water_curr_clip, in.water_prev_clip, u_view.ssr_proj_meta, saturate(length(_slw_n_delta) * 4.0)));
 #else
   return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb_a, _slw_gb_b);
 #endif

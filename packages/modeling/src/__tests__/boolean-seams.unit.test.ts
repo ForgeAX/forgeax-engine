@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { closeSoup } from '../compute/boolean-ts';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { loopWidth } from './helpers/loop-width';
 
@@ -25,7 +26,7 @@ function openEdges(loops: readonly { loop: readonly number[] }[]): number {
   return open;
 }
 
-function info(report: ReturnType<Model['difference']>): Record<string, number> {
+function info(report: ReturnType<Model['boolean']>): Record<string, number> {
   const detail = report.diagnostics?.find((d) => d.severity === 'info')?.detail as {
     metrics: Record<string, number>;
   };
@@ -58,7 +59,9 @@ describe('boolean seams (C-101 robustness)', () => {
   it('cuts the C-101 spoke windows (22 in, 10 spokes) into a closed manifold', () => {
     const target = model();
     target.append(fixture('c101-windows-target.fxem.gz'));
-    const report = target.difference(fixture('c101-windows-tool.fxem.gz'), { label: 'windows' });
+    const report = target.boolean('difference', fixture('c101-windows-tool.fxem.gz'), {
+      label: 'windows',
+    });
     expect([report.status, report.error?.code]).toEqual(['ok', undefined]);
     const v = target.validate();
     expect(v.closed).toBe(true);
@@ -77,10 +80,10 @@ describe('boolean sliver cleanup', () => {
     m.box({ size: [1, 1, 1], label: 'block' });
     const bar = model();
     bar.cylinder({ radiusTop: 0.3, radiusBottom: 0.3, height: 2, radialSegments: 8, label: 'bar' });
-    bar.rotate(sel.all(), 'x', 90);
+    bar.transform(sel.all(), rotateMatrix('x', 90));
     // The facet edge ring below the axis sits at y = -0.3 sin 45 deg.
-    bar.translate(sel.all(), [0, -0.5 + 0.0004 + 0.3 * Math.SQRT1_2, 0]);
-    const report = m.difference(bar, { label: 'channel', ...options });
+    bar.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, -0.5 + 0.0004 + 0.3 * Math.SQRT1_2, 0, 0, 1, 0]);
+    const report = m.boolean('difference', bar, { label: 'channel', ...options });
     const mesh = m.editMesh;
     const widths = sel
       .createdBy('channel', 'cutB')

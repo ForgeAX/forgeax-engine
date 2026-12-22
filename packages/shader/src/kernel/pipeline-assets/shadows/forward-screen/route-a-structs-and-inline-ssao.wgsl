@@ -87,7 +87,7 @@ fn screenSsaoWedge(uv : vec2<f32>, center : vec3<f32>, weightedNormal : vec3<f32
   let distance = textureLoad(ssaoFurthestDepth, pixel, 0).r;
   if (distance <= 0.0) { return 0.0; }
   let delta = screenSsaoPositionAtDistance(uv, distance) - center;
-  return clamp(dot(delta, weightedNormal) / max(dot(delta, delta), 1e-12), 0.0, 1.0);
+  return saturate(dot(delta, weightedNormal) / max(dot(delta, delta), 1e-12));
 }
 
 fn screenSsaoVisibility(in : SsaoVsOut, surface : vec4<f32>) -> f32 {
@@ -136,7 +136,7 @@ fn screenSsaoQuad(in : SsaoVsOut, normal : vec3<f32>, visibility : f32) -> f32 {
   let parity = vec2<f32>(vec2<u32>(in.position.xy) & vec2<u32>(1u)) * 2.0 - 1.0;
   let horizontal = center - dpdxFine(center) * parity.x;
   let vertical = center - dpdyFine(center) * parity.y;
-  let alignment = clamp(vec2<f32>(dot(normal, horizontal.xyz), dot(normal, vertical.xyz)), vec2<f32>(0.0), vec2<f32>(1.0));
+  let alignment = saturate(vec2<f32>(dot(normal, horizontal.xyz), dot(normal, vertical.xyz)));
   let squared = alignment * alignment;
   let weight = squared * squared;
   let filtered = (visibility + dot(vec2<f32>(horizontal.w, vertical.w), weight)) / (1.0 + weight.x + weight.y);
@@ -146,7 +146,7 @@ fn screenSsaoQuad(in : SsaoVsOut, normal : vec3<f32>, visibility : f32) -> f32 {
 
 fn screenSsaoResolvedDepth(in : SsaoVsOut, surface : vec4<f32>, valid : bool) -> f32 {
   let visibility = screenSsaoVisibility(in, surface);
-  let fade = clamp(1.0 - (screenSsao.shape.z - surface.w) / screenSsao.shape.w, 0.0, 1.0);
+  let fade = saturate(1.0 - (screenSsao.shape.z - surface.w) / screenSsao.shape.w);
   let faded = mix(visibility, 1.0, fade);
   let shaped = 1.0 - (1.0 - pow(abs(faded), screenSsao.shape.y)) * screenSsao.shape.x;
   let normal = select(vec3<f32>(0.0), screenSsaoSafeNormal(surface.xyz), valid);

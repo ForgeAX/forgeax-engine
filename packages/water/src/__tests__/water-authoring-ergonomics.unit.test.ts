@@ -79,6 +79,7 @@ describe('Water UE-aligned authoring ergonomics & built-in content', () => {
       kind: 'water-zone',
       extentM: { spanXM: 640, spanZM: 640 },
       farExtentM: { spanXM: 3200, spanZM: 3200 },
+      farOwnerBodyGuid: guid('body/ocean'),
     };
     const waves: WaterWaveSetInput = {
       kind: 'water-wave-set',

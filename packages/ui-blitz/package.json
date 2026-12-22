@@ -17,14 +17,9 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "pkg",
-    "rust",
-    "vendor",
     "scripts",
-    "Cargo.toml",
-    "Cargo.lock",
     "README.md",
     "LICENSE"
   ],

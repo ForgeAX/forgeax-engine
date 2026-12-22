@@ -1,80 +1,70 @@
-import type { KernelResourceKey } from '@forgeax/engine-shader/kernel-srp';
+import {
+  appendLodChainVelocityDraws,
+  assembleVelocityDrawItem,
+  isNonOpaqueVelocityMaterial,
+  type KernelResourceKey,
+  stepEntityVelocityPose,
+  type VelocityCustomSurfaceResolution,
+  type VelocityEntityExtraContext,
+  type VelocityMeshRecordInput,
+} from '@forgeax/engine-shader/kernel-srp';
 import type * as T from '@forgeax/engine-types';
 import type { KernelOwnedAssetApi } from '../contract.js';
 import type { BufferId } from '../handles.js';
-import type {
-  SceneVelocityCustomSurfaceSpec,
-  SceneVelocityDrawItem,
-} from '../pipeline/features/scene-velocity-feature.js';
+import type { SceneVelocityDrawItem } from '../pipeline/features/scene-velocity-feature.js';
+import type { KernelBridgeSubmeshMeta } from './asset-bridge-core.js';
+
+export {
+  isNonOpaqueVelocityMaterial,
+  type VelocityCustomSurfaceResolution,
+  type VelocityEntityExtraContext,
+  type VelocityMeshRecordInput,
+};
+
 import type { SkinningInspection } from './contracts/inspection-types.js';
 import { type CachedSkeletonEntry, readCachedSkeletonAsset } from './scene-helpers.js';
-
 export const SKIN_ID_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const SKIN_VEL_UNIFORM_JOINTS = 255;
 const SKIN_BUF_COPY_DST = 0x0008;
 const SKIN_BUF_UNIFORM = 0x0040;
 const SKIN_BUF_STORAGE = 0x0080;
-
 function matricesDiffer1e5(a: Float32Array, b: Float32Array, floats: number): boolean {
-  for (let i = 0; i < floats; i++) {
-    if (Math.abs((a[i] ?? 0) - (b[i] ?? 0)) > 1e-5) return true;
-  }
+  for (let i = 0; i < floats; i++) if (Math.abs((a[i] ?? 0) - (b[i] ?? 0)) > 1e-5) return true;
   return false;
 }
-
-export interface PublishedSkinPalette {
-  readonly matrices: Float32Array;
-  readonly jointCount: number;
-  readonly revision: number;
-}
-
-export interface KernelSkinAlloc extends PublishedSkinPalette {
-  readonly id: number;
-  readonly key: string;
-  readonly identity: string;
-  readonly skeletonHandle: number;
-  readonly skeletonRevision: number;
-  readonly inverseBindMatrices: Float32Array;
-  readonly shadowCapsules?: T.SkeletonAsset['shadowCapsules'] | undefined;
-  readonly joints: Uint32Array;
-  readonly jointCount: number;
-  readonly affinePoint: boolean;
-  readonly dualQuaternion: boolean;
-  readonly cpuManaged: boolean;
-  readonly jointWorlds: Float32Array;
-  readonly linear: Float32Array;
-  readonly matrices: Float32Array;
-  skinSlot: number;
-  jointOffset: number;
+export type PublishedSkinPalette = Readonly<{
+  matrices: Float32Array;
+  jointCount: number;
   revision: number;
-  fallbackJoint: number;
-  dirty: boolean;
-  users: number;
-  capsules: Float32Array | undefined;
-  clearSlab?: (() => void) | undefined;
-  releaseRange?: (() => void) | undefined;
-}
-
+}>;
+export type KernelSkinAlloc = Omit<PublishedSkinPalette, 'revision'> &
+  Readonly<Record<'id' | 'skeletonHandle' | 'skeletonRevision', number>> &
+  Readonly<Record<'key' | 'identity', string>> &
+  Readonly<Record<'affinePoint' | 'dualQuaternion' | 'cpuManaged', boolean>> &
+  Readonly<Record<'inverseBindMatrices' | 'jointWorlds' | 'linear', Float32Array>> &
+  Record<'skinSlot' | 'jointOffset' | 'revision' | 'fallbackJoint' | 'users', number> & {
+    readonly shadowCapsules?: T.SkeletonAsset['shadowCapsules'] | undefined;
+    readonly joints: Uint32Array;
+    dirty: boolean;
+    capsules: Float32Array | undefined;
+    clearSlab?: (() => void) | undefined;
+    releaseRange?: (() => void) | undefined;
+  };
 interface SkinJointUse {
   readonly palette: KernelSkinAlloc;
   readonly slot: number;
 }
-
-interface SkinVelState {
-  readonly bufs: readonly [BufferId, BufferId];
-  readonly cap: number;
-  parity: 0 | 1;
-  readonly prev: Float32Array;
-  hasPrev: boolean;
-  revision: number;
-  settled: boolean;
-}
-
+type SkinVelState = Readonly<{
+  bufs: readonly [BufferId, BufferId];
+  cap: number;
+  prev: Float32Array;
+}> &
+  Record<'revision', number> &
+  Record<'hasPrev' | 'settled', boolean> & { parity: 0 | 1 };
 export type SkinVelBufferApi = Pick<
   KernelOwnedAssetApi,
   'createBuffer' | 'writeBuffer' | 'destroyBuffer'
 >;
-
 export type KernelResolvedSkin = Readonly<{
   skinSlot: number;
   skinKey?: KernelResourceKey | undefined;
@@ -86,14 +76,12 @@ export const KERNEL_NO_SKIN: KernelResolvedSkin = {
   useEntityWorld: true,
   skinInLocalSpace: false,
 };
-
-export interface KernelSkinMembershipInput {
+export type KernelSkinMembershipInput = Readonly<
+  Record<'affinePoint' | 'dualQuaternion', boolean>
+> & {
   readonly skeleton: number;
-  readonly affinePoint: boolean;
-  readonly dualQuaternion: boolean;
   readonly joints: ArrayLike<number>;
-}
-
+};
 function multiplyColMajorAt(
   a: ArrayLike<number>,
   ao: number,
@@ -102,51 +90,33 @@ function multiplyColMajorAt(
   out: Float32Array,
   o: number,
 ): void {
-  const a00 = a[ao] as number;
-  const a01 = a[ao + 1] as number;
-  const a02 = a[ao + 2] as number;
-  const a03 = a[ao + 3] as number;
-  const a10 = a[ao + 4] as number;
-  const a11 = a[ao + 5] as number;
-  const a12 = a[ao + 6] as number;
-  const a13 = a[ao + 7] as number;
-  const a20 = a[ao + 8] as number;
-  const a21 = a[ao + 9] as number;
-  const a22 = a[ao + 10] as number;
-  const a23 = a[ao + 11] as number;
-  const a30 = a[ao + 12] as number;
-  const a31 = a[ao + 13] as number;
-  const a32 = a[ao + 14] as number;
-  const a33 = a[ao + 15] as number;
   for (let col = 0; col < 4; col++) {
     const bi = bo + col * 4;
-    const b0 = b[bi] as number;
-    const b1 = b[bi + 1] as number;
-    const b2 = b[bi + 2] as number;
-    const b3 = b[bi + 3] as number;
+    const [b0, b1, b2, b3] = [
+      b[bi] as number,
+      b[bi + 1] as number,
+      b[bi + 2] as number,
+      b[bi + 3] as number,
+    ];
     const oi = o + col * 4;
-    out[oi] = a00 * b0 + a10 * b1 + a20 * b2 + a30 * b3;
-    out[oi + 1] = a01 * b0 + a11 * b1 + a21 * b2 + a31 * b3;
-    out[oi + 2] = a02 * b0 + a12 * b1 + a22 * b2 + a32 * b3;
-    out[oi + 3] = a03 * b0 + a13 * b1 + a23 * b2 + a33 * b3;
+    for (let row = 0; row < 4; row++) {
+      out[oi + row] =
+        (a[ao + row] as number) * b0 +
+        (a[ao + 4 + row] as number) * b1 +
+        (a[ao + 8 + row] as number) * b2 +
+        (a[ao + 12 + row] as number) * b3;
+    }
   }
 }
-
 function palettesEqualExact(a: Float32Array, b: Float32Array, length: number): boolean {
-  for (let i = 0; i < length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
+  for (let i = 0; i < length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
-
 function samePaletteJoints(joints: Uint32Array, input: ArrayLike<number>, count: number): boolean {
   if (joints.length !== count) return false;
-  for (let j = 0; j < count; j++) {
-    if (joints[j] !== Number(input[j])) return false;
-  }
+  for (let j = 0; j < count; j++) if (joints[j] !== Number(input[j])) return false;
   return true;
 }
-
 function buildPaletteIdentity(
   skeletonHandle: number,
   affinePoint: boolean,
@@ -159,7 +129,6 @@ function buildPaletteIdentity(
   for (let j = 0; j < count; j++) id += `,${Number(joints[j])}`;
   return id;
 }
-
 function transformCapsuleEndpoints(
   m: Float32Array,
   o: number,
@@ -168,12 +137,18 @@ function transformCapsuleEndpoints(
   out: Float32Array,
   d: number,
 ): void {
-  const [m0, m1, m2] = [m[o] as number, m[o + 1] as number, m[o + 2] as number];
-  const [m4, m5, m6] = [m[o + 4] as number, m[o + 5] as number, m[o + 6] as number];
-  const [m8, m9, m10] = [m[o + 8] as number, m[o + 9] as number, m[o + 10] as number];
-  const [m12, m13, m14] = [m[o + 12] as number, m[o + 13] as number, m[o + 14] as number];
-  const [ax, ay, az] = [shapes[s] as number, shapes[s + 1] as number, shapes[s + 2] as number];
-  const [bx, by, bz] = [shapes[s + 3] as number, shapes[s + 4] as number, shapes[s + 5] as number];
+  const m0 = m[o] as number;
+  const m1 = m[o + 1] as number;
+  const m2 = m[o + 2] as number;
+  const m4 = m[o + 4] as number;
+  const m5 = m[o + 5] as number;
+  const m6 = m[o + 6] as number;
+  const m8 = m[o + 8] as number;
+  const m9 = m[o + 9] as number;
+  const m10 = m[o + 10] as number;
+  const m12 = m[o + 12] as number;
+  const m13 = m[o + 13] as number;
+  const m14 = m[o + 14] as number;
   const maxScale = Math.sqrt(
     Math.max(
       m0 * m0 + m1 * m1 + m2 * m2,
@@ -181,16 +156,17 @@ function transformCapsuleEndpoints(
       m8 * m8 + m9 * m9 + m10 * m10,
     ),
   );
-  out[d] = m0 * ax + m4 * ay + m8 * az + m12;
-  out[d + 1] = m1 * ax + m5 * ay + m9 * az + m13;
-  out[d + 2] = m2 * ax + m6 * ay + m10 * az + m14;
+  for (let p = 0; p < 2; p++) {
+    const px = shapes[s + p * 3] as number;
+    const py = shapes[s + p * 3 + 1] as number;
+    const pz = shapes[s + p * 3 + 2] as number;
+    out[d + p * 4] = m0 * px + m4 * py + m8 * pz + m12;
+    out[d + p * 4 + 1] = m1 * px + m5 * py + m9 * pz + m13;
+    out[d + p * 4 + 2] = m2 * px + m6 * py + m10 * pz + m14;
+  }
   out[d + 3] = Math.max(0, (shapes[s + 6] as number) * maxScale);
-  out[d + 4] = m0 * bx + m4 * by + m8 * bz + m12;
-  out[d + 5] = m1 * bx + m5 * by + m9 * bz + m13;
-  out[d + 6] = m2 * bx + m6 * by + m10 * bz + m14;
   out[d + 7] = 0;
 }
-
 function writeSharedPaletteCapsules(palette: KernelSkinAlloc): void {
   const sc = palette.shadowCapsules;
   if (!sc || sc.joints.length === 0 || sc.shapes.length < sc.joints.length * 7) {
@@ -209,7 +185,6 @@ function writeSharedPaletteCapsules(palette: KernelSkinAlloc): void {
   }
   palette.capsules = valid === 0 ? undefined : out;
 }
-
 export class KernelSkinPaletteManager {
   readonly skeletonCache = new Map<number, CachedSkeletonEntry>();
   private readonly worldSpaceSkins = new Set<number>();
@@ -229,7 +204,6 @@ export class KernelSkinPaletteManager {
   private jointReads = 0;
   private paletteBuilds = 0;
   private uploads = 0;
-
   get(eNum: number): KernelSkinAlloc | undefined {
     return this.entityPalettes.get(eNum);
   }
@@ -264,7 +238,6 @@ export class KernelSkinPaletteManager {
     if (!p.cpuManaged && readJointWorld) this.evalGpuCapsules(p, readJointWorld);
     return p.capsules;
   }
-
   private evalGpuCapsules(
     p: KernelSkinAlloc,
     readJointWorld: (jNum: number, out: Float32Array) => void,
@@ -296,25 +269,21 @@ export class KernelSkinPaletteManager {
   takeReboundEntities(): ReadonlySet<number> | undefined {
     return this.reboundEntities;
   }
-
   beginFrame(): void {
     this.jointReads = 0;
     this.paletteBuilds = 0;
     this.uploads = 0;
     this.reboundEntities = undefined;
   }
-
   private recordRebound(eNum: number): void {
     this.reboundEntities ??= new Set<number>();
     this.reboundEntities.add(eNum);
   }
-
   private markDirty(palette: KernelSkinAlloc): void {
     if (palette.dirty) return;
     palette.dirty = true;
     this.dirty.push(palette);
   }
-
   pollSkeletons(reg: Parameters<typeof readCachedSkeletonAsset>[1]): number[] | undefined {
     if (this.skeletonCache.size === 0) return undefined;
     let invalidated: number[] | undefined;
@@ -332,7 +301,6 @@ export class KernelSkinPaletteManager {
     }
     return invalidated;
   }
-
   pruneUnusedSkeletons(): void {
     if (this.skeletonCache.size === 0) return;
     const used = new Set<number>();
@@ -341,7 +309,6 @@ export class KernelSkinPaletteManager {
       if (!used.has(key)) this.skeletonCache.delete(key);
     }
   }
-
   moveJoint(jointEntityNum: number, worlds: ArrayLike<number>, offset: number): void {
     const uses = this.jointUses.get(jointEntityNum);
     if (!uses) return;
@@ -354,7 +321,6 @@ export class KernelSkinPaletteManager {
       this.markDirty(palette);
     }
   }
-
   drainJointSpan(
     entities: ArrayLike<unknown>,
     length: number,
@@ -368,7 +334,6 @@ export class KernelSkinPaletteManager {
       this.moveJoint(jNum, worlds, i * 16);
     }
   }
-
   private releasePalette(palette: KernelSkinAlloc): void {
     palette.users -= 1;
     if (palette.users > 0) return;
@@ -389,7 +354,6 @@ export class KernelSkinPaletteManager {
       palette.releaseRange?.();
     }
   }
-
   getActiveJointEntityNums(): ReadonlySet<number> {
     const out = new Set<number>();
     for (const p of this.palettes.values()) {
@@ -401,7 +365,6 @@ export class KernelSkinPaletteManager {
     }
     return out;
   }
-
   unbindEntity(eNum: number): boolean {
     this.worldSpaceSkins.delete(eNum);
     const hadCustom = this.customSkins.delete(eNum);
@@ -413,7 +376,6 @@ export class KernelSkinPaletteManager {
     }
     return Boolean(palette) || hadCustom;
   }
-
   removeEntity(eNum: number): boolean {
     const had = this.unbindEntity(eNum);
     const st = this.velocityStates.get(eNum);
@@ -424,7 +386,6 @@ export class KernelSkinPaletteManager {
     }
     return had;
   }
-
   private applyCustomBinding(
     eNum: number,
     custom: {
@@ -449,7 +410,6 @@ export class KernelSkinPaletteManager {
       skinInLocalSpace: local,
     };
   }
-
   private createSharedPalette(
     identity: string,
     jc: number,
@@ -523,7 +483,6 @@ export class KernelSkinPaletteManager {
     this.palettes.set(identity, palette);
     return palette;
   }
-
   private resolveValidatedSkeleton(
     info: KernelSkinMembershipInput,
     reg: Parameters<typeof readCachedSkeletonAsset>[1],
@@ -538,7 +497,6 @@ export class KernelSkinPaletteManager {
     const jc = Math.min(skJoints, info.joints.length);
     return jc > 0 ? { sk, skRev, jc } : undefined;
   }
-
   private matchesPaletteBinding(
     current: KernelSkinAlloc | undefined,
     info: KernelSkinMembershipInput,
@@ -556,7 +514,6 @@ export class KernelSkinPaletteManager {
       samePaletteJoints(current.joints, info.joints, jc)
     );
   }
-
   private toResolvedSkin(
     palette: KernelSkinAlloc,
     cpuManaged: boolean,
@@ -569,7 +526,6 @@ export class KernelSkinPaletteManager {
       skinInLocalSpace: false,
     };
   }
-
   resolveEntityBinding(params: {
     readonly eNum: number;
     readonly supportsScene4Bgl: boolean;
@@ -639,7 +595,6 @@ export class KernelSkinPaletteManager {
     this.recordRebound(eNum);
     return this.toResolvedSkin(palette, cpuManaged, info.affinePoint);
   }
-
   drainChangedGlobalQuery(
     q:
       | {
@@ -683,7 +638,6 @@ export class KernelSkinPaletteManager {
       this.drainJointSpan(s.entities, s.length, () => s.get(gtComp as never).world);
     }
   }
-
   syncStandaloneCpu<TEntity>(params: {
     readonly reg: Parameters<typeof readCachedSkeletonAsset>[1];
     readonly epoch: number;
@@ -736,7 +690,6 @@ export class KernelSkinPaletteManager {
       rebound: this.takeReboundEntities() as ReadonlySet<TEntity> | undefined,
     };
   }
-
   flushCpuPalettes(
     setSkinPalette: (k: KernelResourceKey, m: Float32Array, c: number) => number,
     encodeDqs: (palette: Float32Array, jointCount: number) => number,
@@ -765,7 +718,6 @@ export class KernelSkinPaletteManager {
     this.dirty.length = 0;
     return this.uploads > 0;
   }
-
   inspect = (): SkinningInspection | undefined => {
     const skinned = this.entityPalettes.size + this.customSkins.size;
     if (skinned === 0) return undefined;
@@ -788,7 +740,6 @@ export class KernelSkinPaletteManager {
       },
     };
   };
-
   private ensureVelState(
     eNum: number,
     jc: number,
@@ -824,7 +775,6 @@ export class KernelSkinPaletteManager {
     this.velocityStates.set(eNum, st);
     return st;
   }
-
   private writeVelPalette(
     st: SkinVelState,
     assets: SkinVelBufferApi,
@@ -845,7 +795,6 @@ export class KernelSkinPaletteManager {
     assets.writeBuffer(st.bufs[st.parity], 0, bytes);
     st.parity = st.parity === 0 ? 1 : 0;
   }
-
   prepareVelocityDraw(
     eNum: number,
     palette: KernelSkinAlloc,
@@ -867,52 +816,44 @@ export class KernelSkinPaletteManager {
     if (jc <= 0) return undefined;
     const st = this.ensureVelState(eNum, jc, assets, supportsCompute);
     if (!st) return undefined;
+    let matrices: Float32Array;
+    let changed: boolean;
     if (palette.cpuManaged) {
       if (palette.revision === 0) return undefined;
-      let moved = false;
-      if (!st.hasPrev) {
-        this.writeVelPalette(st, assets, palette.matrices, jc, supportsCompute);
-        this.writeVelPalette(st, assets, palette.matrices, jc, supportsCompute);
-        st.hasPrev = true;
-        st.settled = true;
-      } else if (st.revision !== palette.revision) {
-        this.writeVelPalette(st, assets, palette.matrices, jc, supportsCompute);
-        st.settled = false;
-        moved = true;
-      } else if (!st.settled) {
-        this.writeVelPalette(st, assets, palette.matrices, jc, supportsCompute);
-        st.settled = true;
-      }
+      matrices = palette.matrices;
+      changed = st.revision !== palette.revision;
       st.revision = palette.revision;
-      const currIdx = st.parity === 0 ? 1 : 0;
-      return {
-        currJointsBuf: st.bufs[currIdx],
-        prevJointsBuf: st.bufs[st.parity],
-        jointCount: jc,
-        moved,
-      };
-    }
-    const floats = jc * 16;
-    const linear = new Float32Array(floats);
-    for (let j = 0; j < jc; j++) {
-      readJointWorld(palette.joints[j] ?? 0, this.jointScratch);
-      multiplyColMajorAt(this.jointScratch, 0, palette.inverseBindMatrices, j * 16, linear, j * 16);
+    } else {
+      const floats = jc * 16;
+      matrices = new Float32Array(floats);
+      for (let j = 0; j < jc; j++) {
+        readJointWorld(palette.joints[j] ?? 0, this.jointScratch);
+        multiplyColMajorAt(
+          this.jointScratch,
+          0,
+          palette.inverseBindMatrices,
+          j * 16,
+          matrices,
+          j * 16,
+        );
+      }
+      changed = st.hasPrev && matricesDiffer1e5(matrices, st.prev, floats);
+      st.prev.set(matrices, 0);
     }
     let moved = false;
     if (!st.hasPrev) {
-      this.writeVelPalette(st, assets, linear, jc, supportsCompute);
-      this.writeVelPalette(st, assets, linear, jc, supportsCompute);
+      this.writeVelPalette(st, assets, matrices, jc, supportsCompute);
+      this.writeVelPalette(st, assets, matrices, jc, supportsCompute);
       st.hasPrev = true;
       st.settled = true;
-    } else if (matricesDiffer1e5(linear, st.prev, floats)) {
-      this.writeVelPalette(st, assets, linear, jc, supportsCompute);
+    } else if (changed) {
+      this.writeVelPalette(st, assets, matrices, jc, supportsCompute);
       st.settled = false;
       moved = true;
     } else if (!st.settled) {
-      this.writeVelPalette(st, assets, linear, jc, supportsCompute);
+      this.writeVelPalette(st, assets, matrices, jc, supportsCompute);
       st.settled = true;
     }
-    st.prev.set(linear, 0);
     const currIdx = st.parity === 0 ? 1 : 0;
     return {
       currJointsBuf: st.bufs[currIdx],
@@ -921,25 +862,17 @@ export class KernelSkinPaletteManager {
       moved,
     };
   }
-
-  pruneVelocityStates(seen: ReadonlySet<number>): void {
+  pruneVelocityStates(seen?: ReadonlySet<number>): void {
     for (const [k, st] of this.velocityStates) {
-      if (!seen.has(k)) {
-        this.retainedAssets?.destroyBuffer(st.bufs[0]);
-        this.retainedAssets?.destroyBuffer(st.bufs[1]);
-        this.velocityStates.delete(k);
-      }
-    }
-  }
-
-  resetVelocity(): void {
-    for (const st of this.velocityStates.values()) {
+      if (seen?.has(k)) continue;
       this.retainedAssets?.destroyBuffer(st.bufs[0]);
       this.retainedAssets?.destroyBuffer(st.bufs[1]);
+      this.velocityStates.delete(k);
     }
-    this.velocityStates.clear();
   }
-
+  resetVelocity(): void {
+    this.pruneVelocityStates();
+  }
   clear(disposeAll = false): void {
     for (const palette of this.palettes.values()) {
       if (palette.cpuManaged) {
@@ -953,188 +886,85 @@ export class KernelSkinPaletteManager {
       this.freeKeys.length = 0;
       this.nextKey = 0;
     }
-    this.worldSpaceSkins.clear();
-    this.entityPalettes.clear();
-    this.palettes.clear();
-    this.jointUses.clear();
+    for (const c of [
+      this.worldSpaceSkins,
+      this.entityPalettes,
+      this.palettes,
+      this.jointUses,
+      this.customSkins,
+      this.skeletonCache,
+    ]) {
+      c.clear();
+    }
     this.dirty.length = 0;
-    this.customSkins.clear();
     this.reboundEntities = undefined;
-    this.jointReads = 0;
-    this.paletteBuilds = 0;
-    this.uploads = 0;
+    this.jointReads = this.paletteBuilds = this.uploads = 0;
     this.resetVelocity();
-    this.skeletonCache.clear();
   }
 }
-
 export interface VelocitySkinDrawContext {
   readonly manager: KernelSkinPaletteManager;
   readonly assets: SkinVelBufferApi;
   readonly supportsCompute: boolean;
   readonly readJointWorld: (jointEntityNum: number, out: Float32Array) => void;
 }
+export type VelocityInstances =
+  | readonly SceneVelocityDrawItem[]
+  | {
+      readonly count: number;
+      readonly resolveDraw: (ordinal: number, section: number) => SceneVelocityDrawItem | undefined;
+    };
 
-export interface VelocityCustomSurfaceResolution {
-  readonly spec?: SceneVelocityCustomSurfaceSpec | undefined;
-  readonly materialReplaced: boolean;
-  readonly hasAnimatedMotion: boolean;
-}
-
-export interface VelocityEntityExtraContext<TEntry> {
-  readonly writeAllStaticVelocity?: boolean;
-  readonly shouldSkipEntity?: (eNum: number, entry: TEntry) => boolean;
-  readonly hasUntrackedDisplacement?: (eNum: number, entry: TEntry) => boolean;
-  readonly getCullMode?: (eNum: number, entry: TEntry) => 'back' | 'front' | 'none' | undefined;
-  readonly resolveGpuDrivenLodChain?: (
-    eNum: number,
-    entry: TEntry,
-  ) =>
-    | { readonly allMeshKeys: readonly number[]; readonly activeMeshKeys: ReadonlySet<number> }
-    | undefined;
-}
-
-export type VelocityMeshRecordInput = Readonly<
-  Record<'meshId' | 'vertexCount' | 'indexCount', number>
-> & {
-  readonly isUint32Index: boolean;
-  readonly skinned?: boolean;
-  readonly hasSplitStreams?: boolean;
-  readonly hasExternalVb?: boolean;
-  readonly vertexStrideBytes?: number;
+type VelocitySubmeshRange = {
+  section?: number;
+  objectId?: number | undefined;
+  firstIndex: number;
+  indexCount: number;
+  cullMode?: 'back' | 'front' | 'none' | undefined;
 };
 
-function resolveVelocityVb0Stride(rec: VelocityMeshRecordInput): number | undefined {
-  const s =
-    rec.hasSplitStreams === true && rec.hasExternalVb !== true ? 12 : (rec.vertexStrideBytes ?? 12);
-  return s > 12 ? s : undefined;
-}
-
-export function isNonOpaqueVelocityMaterial(mat: unknown): boolean {
-  if (!mat || typeof mat !== 'object') return false;
-  const m = mat as {
-    readonly queue?: unknown;
-    readonly alphaMode?: unknown;
-    readonly values?: Readonly<Record<string, unknown>>;
-    readonly passes?: readonly {
-      readonly queue?: unknown;
-      readonly renderState?: {
-        readonly queue?: unknown;
-        readonly depthWriteEnabled?: boolean;
-        readonly blend?: unknown;
-      };
-    }[];
+export function resolveOpaqueVelocitySubmeshRanges<TMat>(
+  subs: readonly KernelBridgeSubmeshMeta[] | undefined,
+  defs: readonly (number | undefined)[] | undefined,
+  matHandles: readonly number[],
+  readMat: (h: number) => TMat | undefined,
+  isExtraNonOpaque: (m: TMat) => boolean,
+  objectIdForSection?: ((index: number) => number | undefined) | undefined,
+  admittedCull?: (submesh: number) => VelocitySubmeshRange['cullMode'],
+): readonly VelocitySubmeshRange[] | undefined {
+  const isExcl = (slot: number) => {
+    const mh = Number(matHandles[slot] ?? defs?.[slot] ?? 0);
+    const m = mh > 0 ? readMat(mh) : undefined;
+    return (m !== undefined && isExtraNonOpaque(m)) || isNonOpaqueVelocityMaterial(m);
   };
-  const p0 = m.passes?.[0];
-  const rs = p0?.renderState;
-  const q = [m.queue, p0?.queue, rs?.queue].find((v): v is number => typeof v === 'number');
-  if (q !== undefined && q >= 3000) return true;
-  if (m.alphaMode === 'blend' || m.alphaMode === 'premultiplied') return true;
-  if (rs && (rs.depthWriteEnabled === false || rs.blend !== undefined)) return true;
-  return typeof m.values?.transmission === 'number' && m.values.transmission > 0;
-}
-
-function assembleVelocityDrawItem(
-  rec: VelocityMeshRecordInput,
-  currModel: Float32Array,
-  prevModel: Float32Array,
-  moved: boolean,
-  affinePoint: boolean,
-  skinDraw: ReturnType<KernelSkinPaletteManager['prepareVelocityDraw']>,
-  customVel: VelocityCustomSurfaceResolution | undefined,
-  renderLayers: number | undefined,
-  objectId?: number | undefined,
-  cullMode?: 'back' | 'front' | 'none' | undefined,
-  untrackedDisp = false,
-): SceneVelocityDrawItem {
-  const useId = Boolean(skinDraw) && !affinePoint;
-  const vertexStrideBytes = resolveVelocityVb0Stride(rec);
-  return {
-    meshId: rec.meshId as never,
-    ...(vertexStrideBytes !== undefined ? { vertexStrideBytes } : {}),
-    vertexCount: rec.vertexCount,
-    indexBuf: undefined,
-    indexCount: rec.indexCount,
-    isUint32: rec.isUint32Index,
-    currModel: useId ? SKIN_ID_MAT4 : currModel,
-    prevModel: useId ? SKIN_ID_MAT4 : prevModel,
-    writeVelocity:
-      moved ||
-      untrackedDisp ||
-      skinDraw?.moved === true ||
-      customVel?.materialReplaced === true ||
-      customVel?.hasAnimatedMotion === true,
-    motionValid: !untrackedDisp && customVel?.materialReplaced !== true,
-    reactive: 0,
-    ...(objectId !== undefined ? { objectId } : {}),
-    ...(renderLayers !== undefined ? { renderLayers } : {}),
-    ...(cullMode !== undefined && cullMode !== 'back' ? { cullMode } : {}),
-    ...(customVel?.spec !== undefined ? { customSurfaceVelocity: customVel.spec } : {}),
-    ...(skinDraw
-      ? {
-          currJointsBuf: skinDraw.currJointsBuf,
-          prevJointsBuf: skinDraw.prevJointsBuf,
-          jointCount: skinDraw.jointCount,
-        }
-      : {}),
-  };
-}
-function appendLodChainVelocityDraws(
-  draws: SceneVelocityDrawItem[],
-  lodChain: {
-    readonly allMeshKeys: readonly KernelResourceKey[];
-    readonly activeMeshKeys: ReadonlySet<KernelResourceKey>;
-  },
-  scopeKey: (k: KernelResourceKey) => KernelResourceKey,
-  getMeshRec: (k: KernelResourceKey) => VelocityMeshRecordInput | undefined,
-  currModel: Float32Array,
-  prevModel: Float32Array,
-  movedOrAll: boolean,
-  renderLayers: number | undefined,
-  cullMode: 'none' | 'front' | 'back' | undefined,
-): void {
-  for (const mk of lodChain.allMeshKeys) {
-    const lRec = getMeshRec(scopeKey(mk)) ?? getMeshRec(mk);
-    if (!lRec) continue;
-    const baseItem = assembleVelocityDrawItem(
-      lRec,
-      currModel,
-      prevModel,
-      movedOrAll,
-      false,
-      undefined,
-      undefined,
-      renderLayers,
-      undefined,
-      cullMode,
-    );
-    draws.push({
-      ...baseItem,
-      instanceCount: lodChain.activeMeshKeys.has(mk) ? 1 : 0,
-      useIndirect: true,
-    });
+  if (!subs || subs.length <= 1) return isExcl(subs?.[0]?.materialSlotIndex ?? 0) ? [] : undefined;
+  let skipped = false;
+  const ranges: VelocitySubmeshRange[] = [];
+  for (let i = 0; i < subs.length; i++) {
+    const sub = subs[i];
+    if (!sub || sub.indexCount <= 0) continue;
+    if (isExcl(sub.materialSlotIndex ?? i)) {
+      skipped = true;
+      continue;
+    }
+    const firstIndex = sub.firstIndex ?? sub.firstElement;
+    const prev = ranges[ranges.length - 1];
+    const objectId = objectIdForSection?.(i);
+    const cullMode = admittedCull?.(i);
+    // An unresolved cluster section needs its own member lookup, even if adjacent.
+    if (objectIdForSection && objectId === undefined) {
+      ranges.push({ firstIndex, indexCount: sub.indexCount, section: i, cullMode });
+    } else if (
+      prev &&
+      prev.objectId === objectId &&
+      prev.cullMode === cullMode &&
+      prev.firstIndex + prev.indexCount === firstIndex
+    )
+      prev.indexCount += sub.indexCount;
+    else ranges.push({ firstIndex, indexCount: sub.indexCount, objectId, cullMode });
   }
+  return skipped || objectIdForSection !== undefined || ranges.length > 1 ? ranges : undefined;
 }
-
-function stepEntityVelocityPose(
-  velocityPrev: Map<number, Float32Array>,
-  eNum: number,
-  curr: Float32Array,
-): { readonly currModel: Float32Array; readonly prevModel: Float32Array; readonly moved: boolean } {
-  let prev = velocityPrev.get(eNum);
-  let moved = false;
-  if (!prev) {
-    prev = new Float32Array(curr);
-    velocityPrev.set(eNum, prev);
-  } else {
-    moved = matricesDiffer1e5(curr, prev, 16);
-  }
-  const currModel = new Float32Array(curr);
-  const prevModel = new Float32Array(prev);
-  prev.set(curr);
-  return { currModel, prevModel, moved };
-}
-
 function resolveEntityVelocitySurfaceAndLod<TEntry>(
   eNum: number,
   entry: TEntry,
@@ -1168,6 +998,52 @@ function resolveEntityVelocitySurfaceAndLod<TEntry>(
   return { alloc, skinDraw, customVel, cullMode, lodChain };
 }
 
+function appendOpaqueVelocityDraws(
+  draws: SceneVelocityDrawItem[],
+  base: SceneVelocityDrawItem,
+  ranges: readonly VelocitySubmeshRange[] | undefined,
+): void {
+  if (ranges === undefined) {
+    draws.push(base);
+    return;
+  }
+  for (const range of ranges) {
+    draws.push({
+      ...base,
+      ...range,
+      cullMode: range.cullMode ?? base.cullMode,
+    });
+  }
+}
+
+function appendInstanceVelocityDraws(
+  draws: SceneVelocityDrawItem[],
+  instances: VelocityInstances,
+  ranges: readonly VelocitySubmeshRange[] | undefined,
+): void {
+  if (!('resolveDraw' in instances)) {
+    for (const member of instances) appendOpaqueVelocityDraws(draws, member, ranges);
+    return;
+  }
+  for (let i = 0; i < instances.count; i++) {
+    if (!ranges) {
+      const member = instances.resolveDraw(i, 0);
+      if (member) draws.push(member);
+      continue;
+    }
+    for (const range of ranges) {
+      const member = instances.resolveDraw(i, range.section ?? 0);
+      if (member)
+        draws.push({
+          ...member,
+          firstIndex: range.firstIndex,
+          indexCount: range.indexCount,
+          cullMode: member.cullMode ?? range.cullMode,
+        });
+    }
+  }
+}
+
 export function buildVelocityDrawsFromGlobalSlabs<
   TEntry extends { readonly meshHandle: number } = { readonly meshHandle: number },
 >(
@@ -1187,6 +1063,7 @@ export function buildVelocityDrawsFromGlobalSlabs<
   ) => VelocityCustomSurfaceResolution | undefined,
   resolveObjectId?: (eNum: number, entry: TEntry) => number | undefined,
   extra?: VelocityEntityExtraContext<TEntry>,
+  resolveInstances?: (entity: number, base: SceneVelocityDrawItem) => VelocityInstances | undefined,
 ): SceneVelocityDrawItem[] {
   const draws: SceneVelocityDrawItem[] = [];
   const seen = new Set<number>();
@@ -1205,6 +1082,7 @@ export function buildVelocityDrawsFromGlobalSlabs<
       resolveCustomSurface,
       extra,
     );
+    const matProps = extra?.resolveVelocityMaterial?.(eNum, entry);
     if (lodChain !== undefined) {
       appendLodChainVelocityDraws(
         draws,
@@ -1216,25 +1094,35 @@ export function buildVelocityDrawsFromGlobalSlabs<
         moved || extra?.writeAllStaticVelocity === true,
         getRenderLayers?.(eNum),
         cullMode,
+        matProps,
       );
       continue;
     }
     const untrackedDisp = extra?.hasUntrackedDisplacement?.(eNum, entry) === true;
-    draws.push(
-      assembleVelocityDrawItem(
-        rec,
-        currModel,
-        prevModel,
-        moved || extra?.writeAllStaticVelocity === true,
-        Boolean(alloc?.affinePoint),
-        skinDraw,
-        customVel,
-        getRenderLayers?.(eNum),
-        !skinDraw && customVel?.spec === undefined ? resolveObjectId?.(eNum, entry) : undefined,
-        cullMode,
-        untrackedDisp,
-      ),
+    const opaqueRanges = extra?.resolveOpaqueSubmeshRanges?.(eNum, entry);
+    if (opaqueRanges?.length === 0) continue;
+    const objectId =
+      opaqueRanges === undefined && !skinDraw && customVel?.spec === undefined
+        ? resolveObjectId?.(eNum, entry)
+        : undefined;
+    const baseItem = assembleVelocityDrawItem(
+      rec,
+      currModel,
+      prevModel,
+      moved || extra?.writeAllStaticVelocity === true,
+      Boolean(alloc?.affinePoint),
+      skinDraw,
+      customVel,
+      getRenderLayers?.(eNum),
+      objectId,
+      cullMode,
+      untrackedDisp,
+      matProps,
     );
+    const members = resolveInstances?.(eNum, baseItem);
+    if (members) {
+      appendInstanceVelocityDraws(draws, members, opaqueRanges);
+    } else appendOpaqueVelocityDraws(draws, baseItem, opaqueRanges);
   }
   for (const k of velocityPrev.keys()) if (!seen.has(k)) velocityPrev.delete(k);
   skinCtx?.manager.pruneVelocityStates(seen);

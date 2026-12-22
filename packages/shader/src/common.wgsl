@@ -144,7 +144,7 @@ fn ditherUnorm8(value : vec3<f32>, pixelPosition : vec2<f32>) -> vec3<f32> {
   let noise = ditherNoise(pixelPosition);
   var shift = vec3<f32>(0.25 / 255.0, -0.25 / 255.0, 0.25 / 255.0);
   shift = mix(2.0 * shift, -2.0 * shift, noise);
-  return clamp(value + shift, vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate(value + shift);
 }
 
 // @forgeax/engine-shader - common.wgsl (M5 T-18 feat-20260512-naga-oil-composition-hmr).
@@ -240,10 +240,13 @@ struct View {
   // an Atmosphere (1 = physical distant fog, 0 = sky unfogged).
   // y = admitted Forward vertex-height route; zero retains screen/capture
   // consumers. The View owner selects it, never the material author.
-  // z = perspective camera height density; w packs Deferred channel projection
+  // z = perspective camera height density, or negative excluded view depth for screen fog.
+  // w packs Deferred channel projection
   // in bits 0..19 and indirect specular controls in bits 20..21.
   fogSky : vec4<f32>,
   // SSR trace scale, per-ray steps, rays per pixel and temporal sample phase.
+  // Dedicated fullscreen analytic-fog and atmosphere-compose views carry
+  // Fog.sunScatter in x and frame PreExposure in w.
   ssrQuality : vec4<f32>,
   // Index + 1 is the compact GBuffer subsurface profile ID; zero entries are unused.
   subsurfaceProfiles : array<vec4<u32>, 4>,
@@ -276,7 +279,7 @@ fn viewPreviousFrameTime(v : View) -> f32 {
 fn screenSpaceReflectionRoughnessFade(roughness: f32, maxRoughness: f32, glossy: bool) -> f32 {
   if (!(maxRoughness > 0.0)) { return 0.0; }
   let slope = select(4.0, 2.0, glossy) / maxRoughness;
-  return clamp(2.0 - roughness * slope, 0.0, 1.0);
+  return saturate(2.0 - roughness * slope);
 }
 
 fn sampleSsrSceneColor(source: texture_2d<f32>, uv: vec2f) -> vec3f {
@@ -463,6 +466,13 @@ fn view_atmosphere_fast_ap(v: View) -> bool {
   return (u32(v.atmosphereControl.w) & 16u) != 0u;
 }
 
+// Packed tables may include unrelated rows before the volume. The owner
+// publishes its depth above the flag byte. Legacy fast views carry no depth.
+fn view_atmosphere_fast_ap_depth(v: View) -> u32 {
+  let layers = u32(v.atmosphereControl.w) >> 8u;
+  return select(layers,16u,layers==0u);
+}
+
 fn view_atmosphere_fast_ap_samples(v: View, slice: u32) -> u32 {
   return max(1u,u32(ceil(f32(slice+1u)*max(-v.atmosphereControl.x,1.0))));
 }
@@ -475,8 +485,8 @@ fn view_atmosphere_aerial_enabled(v: View) -> bool {
   return (u32(v.atmosphereControl.w) & 1u) != 0u;
 }
 
-fn view_atmosphere_ue5(v: View) -> bool {
-  return (u32(v.atmosphereControl.w) & 4u) != 0u;
+fn view_atmosphere_ue5(control: vec4<f32>) -> bool {
+  return (u32(control.w) & 4u) != 0u;
 }
 
 fn view_atmosphere_light_enabled(v: View) -> bool {

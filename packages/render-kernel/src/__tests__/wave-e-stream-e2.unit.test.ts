@@ -8,11 +8,19 @@ import {
   directDfgLutBytes,
   SUBSURFACE_DIFFUSION_COMPACT_WGSL,
 } from '@forgeax/engine-shader';
+import {
+  buildKernel4BglPbrWgsl,
+  buildKernelUniformPbrWgsl,
+  MATERIAL_UBO_FLOATS,
+  packWaveETier1MaterialParams,
+  resolveMaterialGroup1Plan,
+} from '@forgeax/engine-shader/kernel-srp';
 import * as dawn from 'upstream-webgpu';
 import { describe, expect, it } from 'vitest';
 import {
   buildKernel4BglCustomDeferredGbufferWgsl,
   buildKernel4BglCustomGBufferWgsl,
+  buildKernel4BglCustomSurfaceWgsl,
   buildStandardMaterial4BglWgsl,
   buildStandardMaterialCompanionPrograms,
   classifyMaterialEarlyPassRouting,
@@ -45,6 +53,115 @@ import {
 } from '../index.js';
 
 describe('Wave E Stream E2: Two-Tier @group(1) Material Builder, 22 Shading Models & MAT-P0 Gates', () => {
+  it('bounds extended shader inputs once without clipping pre-texture colors or distance flags', () => {
+    const input = { extendedMapSlots: ['roughnessTexture'] as const };
+    const built = buildStandardMaterial4BglWgsl(input);
+    const plan = resolveMaterialGroup1Plan(input, built.programKey);
+    expect(plan.tierIndex).toBe(1);
+    const material = {
+      key: 'extended',
+      baseColor: [1, 1, 1, 1],
+      iridescenceIor: 0.7,
+      subsurfaceColor: [-1, 0.5, 2],
+      thinTransmittanceColor: [2, -1, 0.5],
+      thinSurfaceCoverage: 4,
+      thinCoatingOpacity: -1,
+      hairBacklit: -1,
+      clothWeight: 2,
+      triplanar: { scale: -2, sharpness: 128 },
+      eyeIrisRegion: [-2, 1.2, 3],
+      phongShininess: 0,
+      lightMapIntensity: -1,
+      diffuseTransmissionColor: [3, -2, 1],
+    } as const;
+    const extra = packWaveETier1MaterialParams(material, plan).subarray(MATERIAL_UBO_FLOATS);
+    expect(extra[1]).toBe(1);
+    expect([...extra.slice(4, 7)]).toEqual([3, -2, 1]);
+    expect([...extra.slice(8, 11)]).toEqual([0, 0.5, 1]);
+    expect([...extra.slice(12, 16)]).toEqual([1, 0, 0.5, 1]);
+    expect(extra[16]).toBe(-2);
+    expect(extra[18]).toBe(1);
+    expect([...extra.slice(20, 24)]).toEqual([0, 1, 1, 0]);
+    expect(extra[31]).toBe(0);
+    expect(extra[35]).toBeCloseTo(1e-4, 7);
+    expect(extra[36]).toBe(32);
+    expect(
+      packWaveETier1MaterialParams(
+        { ...material, shadingModel: 'distance', distanceReferencePosition: [0, 0, 0] },
+        plan,
+      )[MATERIAL_UBO_FLOATS + 31],
+    ).toBe(1);
+    expect(built.wgsl).not.toMatch(/(?:saturate|max)\(u_mat\.extra\[(?:0|2|3|4|5|7)\]\.\w+[,)]/);
+    expect(built.wgsl).toContain('saturate(u_mat.extra[2].w * scatter_mask_tex)');
+  });
+
+  it('resolves unlit from the parent shading model before generating forward code', () => {
+    for (const shadingModel of ['default-lit', 'unlit'] as const) {
+      const programs = buildStandardMaterialCompanionPrograms({
+        shadingModel,
+        extendedMapSlots: ['roughnessTexture'],
+      });
+      const forward = programs.get('forward')?.wgsl;
+      expect(forward).toBeDefined();
+      expect(forward).not.toContain('mat_flags & 8u');
+      expect(forward?.includes('let _unlit_hdr')).toBe(shadingModel === 'unlit');
+    }
+  });
+  it('shares the selected normal source across extended Standard companion passes', () => {
+    const input = { extendedMapSlots: ['roughnessTexture'] as const, alphaMode: 'mask' as const };
+    const smooth = buildStandardMaterialCompanionPrograms({ ...input, flatShading: false });
+    const flat = buildStandardMaterialCompanionPrograms({ ...input, flatShading: true });
+    expect([...smooth.keys()]).toEqual([...flat.keys()]);
+    expect(smooth.has('forward')).toBe(true);
+    expect(smooth.has('deferred-gbuffer-full')).toBe(true);
+    for (const [pass, program] of smooth) {
+      const other = flat.get(pass);
+      expect(program.programKey).not.toEqual(other?.programKey);
+      expect(program.wgsl).not.toMatch(/use_flat|flat_cross|raw_mat_flags & 128u/);
+      expect(other?.wgsl).not.toMatch(
+        /use_flat|raw_mat_flags & 128u|geometricNormalSpread\(geom_n\)/,
+      );
+      expect(other?.wgsl).toContain('cross(dpos_dy, dpos_dx)');
+    }
+  });
+
+  it('routes opaque models to exactly the GBuffer companions the shader can supply', () => {
+    for (const shadingModel of KERNEL_SHADING_MODELS) {
+      const program = buildStandardMaterial4BglWgsl({ shadingModel });
+      const separate = needsForwardInDeferred({ key: shadingModel, shadingModel });
+      expect(program.companionPasses.includes('deferred-gbuffer-full'), shadingModel).toBe(
+        !separate,
+      );
+      expect(program.companionPasses.includes('deferred-gbuffer-compact'), shadingModel).toBe(
+        !separate,
+      );
+    }
+    expect(needsForwardInDeferred({ key: 'forced', forwardOnlyInDeferred: true })).toBe(true);
+    for (const input of [
+      { forwardOnlyInDeferred: true },
+      { extendedMapSlots: ['gradientMap'] as const },
+      { extendedMapSlots: ['matcapTexture'] as const },
+    ]) {
+      const programs = buildStandardMaterialCompanionPrograms(input);
+      expect(programs.has('forward')).toBe(true);
+      expect(programs.has('deferred-gbuffer-full')).toBe(false);
+      expect(programs.has('deferred-gbuffer-compact')).toBe(false);
+    }
+    expect(needsForwardInDeferred({ key: 'gradient', gradientMapKey: 'g' })).toBe(true);
+    expect(needsForwardInDeferred({ key: 'gradient', gradientMapTextureKey: 'g' })).toBe(true);
+    expect(
+      needsForwardInDeferred({ key: 'finish', surfaceModuleWgsl: 'fn finish_surface() {}' }),
+    ).toBe(true);
+    expect(needsForwardInDeferred({ key: 'custom', customShaderKey: 'f' })).toBe(true);
+    expect(
+      needsForwardInDeferred({
+        key: 'writer',
+        customShaderKey: 'f',
+        customDeferredGbufferShaderKey: 'g',
+      }),
+    ).toBe(false);
+  });
+
   it('verifies canonical 26+4 StandardMaterialTextureSlot (0..29), GPU_BUF_*, 22 shading models, and staged Stream E3 helper contracts', () => {
     expect(GPU_BUF_COPY_SRC).toBe(0x0004);
     expect(GPU_BUF_COPY_DST).toBe(0x0008);
@@ -405,7 +522,7 @@ describe('Wave E Stream E2: Two-Tier @group(1) Material Builder, 22 Shading Mode
         fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
           var d = default_surface_data(input);
           let axis = input.objectToWorld * vec3<f32>(1.0, 0.0, 0.0);
-          d.emissive += vec3<f32>(input.uv7.x, clamp(axis.y, 0.0, 1.0), 0.1);
+          d.emissive += vec3<f32>(input.uv7.x, saturate(axis.y), 0.1);
           return d;
         }
         fn finish_surface(input: SurfaceInput, surface: SurfaceData, lighting: SurfaceLighting) -> vec4<f32> {
@@ -457,6 +574,57 @@ describe('Wave E Stream E2: Two-Tier @group(1) Material Builder, 22 Shading Mode
         `,
       });
       candidates.push({ name: 'skinned-tf32-triplanar-pom-vec3-finish', wgsl: pomTriplanar.wgsl });
+
+      // The no-texture, single-slot and aliased layouts have different
+      // dependencies. A height field needs perturbation but no tangent decode.
+      const slot = StandardMaterialTextureSlot;
+      for (const textureMask of [
+        0,
+        1 << slot.baseColor,
+        1 << slot.normal,
+        1 << slot.bump,
+        1 << slot.alpha,
+        1 << slot.occlusion,
+        31,
+      ]) {
+        candidates.push(
+          { name: `forward-scene-${textureMask}`, wgsl: buildKernel4BglPbrWgsl({ textureMask }) },
+          {
+            name: `forward-simple-${textureMask}`,
+            wgsl: buildKernel4BglPbrWgsl({
+              textureMask,
+              skinned: true,
+              standardPbrOnly: true,
+              noDiscard: true,
+            }),
+          },
+          {
+            name: `forward-uniform-${textureMask}`,
+            wgsl: buildKernelUniformPbrWgsl({
+              textureMask,
+              instanced: true,
+              forwardScreenMode: 'route-b',
+            }),
+          },
+        );
+      }
+
+      // A TSL surface can supply every core channel and still consume mat_uv.
+      candidates.push({
+        name: 'custom-uv-without-standard-samples',
+        wgsl: buildKernel4BglCustomSurfaceWgsl({
+          standardPbrOnly: true,
+          fsSurfaceWgsl: 'base = vec3<f32>(mat_uv, 1.0);',
+          skipStdSamples: {
+            albedo: true,
+            normal: true,
+            mr: true,
+            emissive: true,
+            occlusion: true,
+            uvDeriv: true,
+          },
+        }),
+      });
 
       const failures: string[] = [];
       for (const c of candidates) {

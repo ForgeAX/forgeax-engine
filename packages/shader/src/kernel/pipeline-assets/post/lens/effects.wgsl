@@ -24,7 +24,7 @@ fn grain_hash(pixel: vec2<u32>, frame: u32) -> f32 {
   color = mix(color, params.color.rgb, params.vignette.x * vignette);
   if (params.grainIntensity > 0.0) {
     let pixel = vec2<u32>(floor(input.position.xy / params.grainSize));
-    let noise = clamp(0.1 + grain_hash(pixel, params.frame), 0.0, 1.0);
+    let noise = saturate(0.1 + grain_hash(pixel, params.frame));
     color = mix(color, color + color * noise, params.grainIntensity);
   }
   return vec4<f32>(color, center.a);

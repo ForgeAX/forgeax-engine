@@ -51,7 +51,7 @@ fn fs_layout_pattern(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32
 
   // A: Cumulus tower height modulator
   let h_var = 0.5 + 0.65 * perlin2_periodic(wuv, 4, SEED + 401u) + 0.35 * perlin2_periodic(wuv, 8, SEED + 409u);
-  let a_val = clamp(mix(0.32, 0.96, smoothstep(0.22, 0.82, h_var * 0.65 + r_val * 0.55)), 0.0, 1.0);
+  let a_val = saturate(mix(0.32, 0.96, smoothstep(0.22, 0.82, h_var * 0.65 + r_val * 0.55)));
 
   return vec4<f32>(r_val, g_val, b_val, a_val);
 }

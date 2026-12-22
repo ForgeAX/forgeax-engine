@@ -633,6 +633,19 @@ impl WasmWgpuRenderKernel {
         }
     }
 
+    /// The browser `GPUBuffer` owned by kernel buffer handle `id`, or `undefined` if `id` is not
+    /// live or the kernel is not running on WebGPU.
+    #[cfg(target_arch = "wasm32")]
+    pub fn native_buffer(&self, id: u32) -> JsValue {
+        match self.executor.buffer(id).and_then(|buffer| buffer.as_webgpu()) {
+            Some(buffer) => {
+                let value: &JsValue = buffer.as_ref();
+                value.clone()
+            }
+            None => JsValue::UNDEFINED,
+        }
+    }
+
     /// Binds a `GPUExternalTexture` imported on `native_device()` under external id `id`, or
     /// clears the id when `external` is `undefined`. The browser expires the handle after the
     /// current task, so the host sets it again before each frame that samples it.
@@ -1389,9 +1402,13 @@ impl WasmWgpuRenderKernel {
         self.executor.end_frame_batch();
     }
 
-    /// Aborts any open frame batch without submitting its recorded GPU commands.
+    /// Aborts any open frame batch without submitting its recorded GPU commands, and invalidates
+    /// incremental scene/material GPU upload caches so the retry frame re-uploads authoritative state.
     pub fn abort_frame_batch(&mut self) {
         self.executor.abort_frame_batch();
+        self.core.scene.materials.for_each_live_mut(|_, mat| {
+            mat.param_dirty = true;
+        });
     }
 
     pub fn cull_vp_ptr(&mut self) -> *mut f32 {

@@ -2,6 +2,7 @@
 import { validateAssetBudgetBytes } from '@forgeax/engine-assets-runtime';
 import type { RenderAblation } from '@forgeax/engine-render';
 import {
+  androidGpuFamily,
   assertTextureMipSkip,
   installRenderAblationDevtools,
 } from '@forgeax/engine-render/internal/host-data';
@@ -176,7 +177,20 @@ function browserDeviceFacts(): HostDeviceFacts {
           : /Linux/.test(agent)
             ? 'linux'
             : 'unknown';
-  return { platform, runtime: 'browser' };
+  if (platform !== 'android' && platform !== 'ios') return { platform, runtime: 'browser' };
+  const nav = globalThis.navigator as Navigator & { deviceMemory?: number };
+  const gpuFamily = platform === 'android' ? androidGpuFamily() : undefined;
+  const memoryGiB = nav.deviceMemory;
+  const logicalCores = nav.hardwareConcurrency;
+  return {
+    platform,
+    runtime: 'browser',
+    ...(gpuFamily ? { gpuFamily } : {}),
+    ...(memoryGiB !== undefined && Number.isFinite(memoryGiB) && memoryGiB > 0
+      ? { memoryGiB }
+      : {}),
+    ...(Number.isSafeInteger(logicalCores) && logicalCores > 0 ? { logicalCores } : {}),
+  };
 }
 
 async function createConfiguredBrowserApp(

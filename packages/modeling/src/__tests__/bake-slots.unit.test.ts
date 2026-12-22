@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { type BakeOptions, bakeMaps } from '../bake';
 import { model } from '../model';
 import { sel } from '../selectors';
-import { bakeTrimSheet, trimSheet } from './helpers/trim';
 
 /**
  * Slot maps: `baseColor` and `emissive` read the one `slots` table `ormh` reads, through
@@ -18,13 +17,14 @@ const STRIP = 0.1;
 function base() {
   const m = model();
   m.plane({ width: 1, height: 1 });
-  const mesh = m.editMesh;
-  for (const f of mesh.faces()) {
-    for (const h of mesh.faceHalves(f)) {
-      const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
-      mesh.setCorner('uv0', h, [x + 0.5, y + 0.5]);
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    for (const f of mesh.faces()) {
+      for (const h of mesh.faceHalves(f)) {
+        const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
+        mesh.setCorner('uv0', h, [x + 0.5, y + 0.5]);
+      }
     }
-  }
+  });
   return m;
 }
 
@@ -63,7 +63,7 @@ function detail(glow = 'glow') {
       [STRIP, 0.5, 0.005],
     ],
   });
-  m.assign(sel.all(), 'hull');
+  m.attributes(sel.all(), { material: 'hull' });
   m.polygon({
     points: [
       [-STRIP, -0.5, 0.005],
@@ -72,7 +72,9 @@ function detail(glow = 'glow') {
       [-STRIP, 0.5, 0.005],
     ],
   });
-  m.assign(sel.inBox([-STRIP + 1e-4, -1, 0.004], [STRIP - 1e-4, 1, 1], { by: 'centroid' }), glow);
+  m.attributes(sel.inBox([-STRIP + 1e-4, -1, 0.004], [STRIP - 1e-4, 1, 1], { by: 'centroid' }), {
+    material: glow,
+  });
   return m;
 }
 
@@ -173,38 +175,5 @@ describe('slot maps: baseColor and emissive from one slot table (U89 gate)', () 
       slots: { glow: { emission: [1, 1, 1] } },
     } as never);
     expect(typo.ok ? undefined : typo.error.detail?.option).toBe('slots.glow.emission');
-  });
-
-  it('a trim sheet reads the same table: an analytic glow line bakes into its emissive map', () => {
-    const sheet = trimSheet({
-      key: 'glow',
-      size: 64,
-      density: 320,
-      modules: [
-        {
-          id: 'line',
-          size: [0.1, 0.1],
-          source: {
-            kind: 'analytic',
-            height: () => 0,
-            material: (s) => (Math.abs(s - 0.05) < 0.02 ? 'glow' : 'hull'),
-          },
-        },
-      ],
-    });
-    if (!sheet.ok) throw sheet.error;
-    const r = bakeTrimSheet(sheet.value, {
-      maps: ['emissive', 'baseColor'],
-      samples: 1,
-      slots: SLOTS,
-    });
-    if (!r.ok) throw r.error;
-    expect(r.value.report.emissiveScale).toBe(4);
-    const region = sheet.value.regions.line as { rect: readonly number[] };
-    const [x0, y0, w] = region.rect as [number, number, number];
-    const e = r.value.textures.emissive?.data as Uint8Array;
-    const at = (i: number) => e[((y0 + 4) * 64 + x0 + i) * 4 + 1] as number;
-    expect(at(Math.floor(w / 2))).toBe(255);
-    expect(at(1)).toBe(0);
   });
 });

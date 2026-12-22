@@ -202,6 +202,114 @@ function decodeCommands(stream: Uint32Array): DecodedCommand[] {
 }
 
 describe('native raster batching', () => {
+  it('keeps a frame-gated color continuation on tile and omits all its work when inactive', () => {
+    const graph = new KernelRenderGraphBuilder<boolean>();
+    const color = graph
+      .createTexture('scene', { format: 'rgba16float', width: 32, height: 16 })
+      .unwrap();
+    const events: string[] = [];
+    const when = vi.fn((active: boolean) => active);
+    graph
+      .addRasterPass('sky', {
+        colorAttachments: [{ target: color, loadOp: 'clear', storeOp: 'store' }],
+        encode(pass) {
+          events.push('sky');
+          pass.draw(3);
+        },
+      })
+      .unwrap();
+    graph
+      .addRasterPass('air', {
+        colorAttachments: [{ target: color, loadOp: 'load', storeOp: 'store' }],
+        when,
+        allowEarlyWhen: true,
+        prepare() {
+          events.push('bind');
+        },
+        encode(pass) {
+          events.push('air');
+          pass.draw(3);
+        },
+      })
+      .unwrap();
+    const compiled = graph.compile({ surfaceSize: { width: 32, height: 16 } }).unwrap();
+    for (const active of [true, false, true]) {
+      const recorder = new FrameRecorder();
+      const begin = vi.spyOn(recorder, 'beginRenderPass');
+      const reset = vi.spyOn(recorder, 'setStencilReference');
+      events.length = 0;
+      when.mockClear();
+      compiled.record(recorder, active);
+      expect(begin).toHaveBeenCalledTimes(1);
+      expect(when).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(active ? ['bind', 'sky', 'air'] : ['sky']);
+      expect(compiled.getExecutedPassNames()).toEqual(active ? ['sky', 'air'] : ['sky']);
+      expect(compiled.getLastMergedPassCount()).toBe(Number(active));
+      expect(reset).toHaveBeenCalledTimes(Number(active));
+      expect(begin.mock.calls[0]?.[0].labelId).toBe(active ? 1 : 2);
+    }
+  });
+
+  it.each([
+    'late',
+    'head',
+    'clear',
+    'discard',
+    'resolve',
+    'depth',
+  ] as const)('keeps the %s boundary for a conditional color pass', (boundary) => {
+    const graph = new KernelRenderGraphBuilder<boolean>();
+    const size = { width: 32, height: 16 };
+    const color = graph
+      .createTexture('scene', {
+        ...size,
+        format: 'rgba16float',
+        sampleCount: boundary === 'resolve' ? 4 : 1,
+      })
+      .unwrap();
+    const resolve = graph.createTexture('resolved', { ...size, format: 'rgba16float' }).unwrap();
+    const depth = graph.createTexture('depth', { ...size, format: 'depth32float' }).unwrap();
+    const when = vi.fn((active: boolean) => active);
+    graph
+      .addRasterPass('first', {
+        colorAttachments: [{ target: color, loadOp: 'clear', storeOp: 'store' }],
+        ...(boundary === 'depth'
+          ? { depthAttachment: { target: depth, loadOp: 'clear' as const } }
+          : {}),
+        ...(boundary === 'head' ? { when, allowEarlyWhen: true } : {}),
+        encode() {},
+      })
+      .unwrap();
+    graph
+      .addRasterPass('second', {
+        colorAttachments: [
+          {
+            target: color,
+            loadOp: boundary === 'clear' ? 'clear' : 'load',
+            storeOp: boundary === 'discard' ? 'discard' : 'store',
+            ...(boundary === 'resolve' ? { resolveTarget: resolve } : {}),
+          },
+        ],
+        ...(boundary === 'depth'
+          ? { depthAttachment: { target: depth, loadOp: 'load' as const } }
+          : {}),
+        ...(boundary === 'head' ? {} : { when, allowEarlyWhen: boundary !== 'late' }),
+        encode() {},
+      })
+      .unwrap();
+    const compiled = graph.compile({ surfaceSize: size }).unwrap();
+    for (const active of [true, false]) {
+      const recorder = new FrameRecorder();
+      const begin = vi.spyOn(recorder, 'beginRenderPass');
+      compiled.record(recorder, active);
+      expect(begin).toHaveBeenCalledTimes(active ? 2 : 1);
+      expect(compiled.getLastMergedPassCount()).toBe(0);
+      expect(compiled.getExecutedPassNames()).toEqual(
+        active ? ['first', 'second'] : [boundary === 'head' ? 'second' : 'first'],
+      );
+    }
+  });
+
   it('hands terminal grouping only consecutive compatible raster candidates', () => {
     const plan = vi.spyOn(rasterBatching, 'planRasterBatches');
     try {

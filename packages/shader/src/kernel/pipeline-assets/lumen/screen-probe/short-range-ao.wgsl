@@ -119,7 +119,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dist = length(delta);
         if (dist > 0.015 && dist < radius_m * 1.65) {
           let h_cos = dot(delta / dist, view_dir);
-          let falloff = clamp((dist - falloff_start) * inv_falloff_range, 0.0, 1.0);
+          let falloff = saturate((dist - falloff_start) * inv_falloff_range);
           let adj_cos = mix(h_cos, -1.0, falloff * falloff);
           if (side == 0) {
             cos_h1 = max(cos_h1, adj_cos);
@@ -143,8 +143,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     bent_sum += (bent_in_plane * proj_n_len + slice_axis * dot(wn, slice_axis)) * max(vis_slice, 0.05);
   }
 
-  let raw_ao = clamp(vis_sum * 0.5, 0.0, 1.0);
-  let final_ao = clamp(mix(1.0, raw_ao, clamp(ao_strength, 0.0, 1.0)), 0.05, 1.0);
+  let raw_ao = saturate(vis_sum * 0.5);
+  let final_ao = clamp(mix(1.0, raw_ao, saturate(ao_strength)), 0.05, 1.0);
   let bent_len = length(bent_sum);
   var bent_n = select(wn, bent_sum / bent_len, bent_len > 1e-4);
   bent_n = normalize(mix(bent_n, wn, smoothstep(0.85, 1.0, final_ao)));

@@ -38,7 +38,7 @@ fn billboardPivot(corner: vec2<f32>, pivot: vec2<f32>) -> vec2<f32> {
 
 fn softParticleFactor(particleDepth: f32, sceneDepth: f32, fadeDistance: f32) -> f32 {
   if (fadeDistance <= 0.0) { return 1.0; }
-  return clamp((particleDepth - sceneDepth) / fadeDistance, 0.0, 1.0);
+  return saturate((particleDepth - sceneDepth) / fadeDistance);
 }
 
 fn billboardSortingKey(depth: f32, mode: u32) -> f32 {
@@ -102,7 +102,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let edge = 1.0 - smoothstep(0.45, 1.0, radius);
   let core = 1.0 - smoothstep(0.0, 0.42, radius);
   let roughness = clamp(input.surface.y, 0.04, 1.0);
-  let clearcoat = clamp(input.surface.z, 0.0, 1.0);
+  let clearcoat = saturate(input.surface.z);
   let highlight = core * clearcoat * (1.0 - roughness * 0.65);
   let emissive = input.emissive_intensity.rgb * input.emissive_intensity.a;
   let alpha = softParticle(input.position, input.color.a * edge, input.fade_distance);

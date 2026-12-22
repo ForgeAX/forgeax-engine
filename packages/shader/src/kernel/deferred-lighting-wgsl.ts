@@ -42,6 +42,7 @@ const DEFERRED_STANDARD_GBUFFER_WGSL = STANDARD_GBUFFER_WGSL.replace(
 );
 
 export interface KernelDeferredLightingOptions {
+  readonly directionalShadow?: 'virtual' | 'cascaded' | undefined;
   readonly withReflections?: boolean | undefined;
   readonly withSubsurface?: boolean | undefined;
   readonly forwardExtras?: boolean | undefined;
@@ -207,6 +208,7 @@ export function buildKernelDeferredLightingWgsl(
   );
   const optG1 = buildDeferredOptionalGroup1Wgsl(directDfgLut, deferredCapsuleShadows);
   const pbrLighting = kernelPbrLighting('textureSampleCompareLevel', {
+    directionalShadow: options.directionalShadow,
     typedShadowArrays: true,
     pointShadow,
     ltcManualBilinear,
@@ -246,7 +248,19 @@ export function buildKernelDeferredLightingWgsl(
     .replaceAll('__FX_TPL_23__', String(optG1.dfgLookupExpr))
     .replaceAll('__FX_TPL_24__', String(optG1.capsuleShadowCall))
     .replaceAll('__FX_TPL_25__', String(KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE))
-    .replaceAll('__FX_TPL_26__', String(sig.finalReturn));
+    .replaceAll('__FX_TPL_26__', String(sig.finalReturn))
+    .replaceAll(
+      '__FX_TPL_27__',
+      options.directionalShadow === 'virtual'
+        ? ''
+        : '@group(2) @binding(2) var t_shadow_csm: texture_depth_2d_array;',
+    )
+    .replaceAll(
+      '__FX_TPL_28__',
+      options.directionalShadow === 'virtual'
+        ? PIPELINE_WGSL_ASSETS['lighting/deferred/directional-vsm']
+        : PIPELINE_WGSL_ASSETS['lighting/deferred/directional-csm'],
+    );
 }
 
 export const WGSL_KERNEL_DEFERRED_LIGHTING = buildKernelDeferredLightingWgsl({

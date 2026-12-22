@@ -1147,6 +1147,7 @@ fn standardSurfaceInput(in : VsOut, frontFacing : bool, geometricNormal : vec3<f
     positionOS, standardPositionWS, geometricNormal, vertexNormal, surfaceTangent, viewDirectionWS,
     surfaceUvs[0], surfaceUvs[1], surfaceUvs[2], surfaceUvs[3], surfaceUvs[4], surfaceUvs[5], surfaceUvs[6], surfaceUvs[7], materialVertexColor(in), frontFacing, vec4<f32>(0.0), vec4<f32>(0.0),
     standardObjectToWorld(in), view.fogHeightOpacity.w, view.surfaceMipBias.x,
+    0.0, vec3<f32>(1.0), 0u, 0u,
   );
 }
 
@@ -1293,8 +1294,10 @@ fn standardForwardFogged(in : VsOut, lit : StandardForwardLit) -> StandardPbrOut
 
 // The lighting-owned fallback alpha carries this same material admission to
 // the trace. Unsupported lobes neither receive nor contribute screen radiance.
+var<private> standardPlanarCoverage : f32 = 0.0;
+
 fn standardSsrCoverage() -> f32 {
-  var coverage = 1.0;
+  var coverage = 1.0 - standardPlanarCoverage;
 #ifdef CLEARCOAT_AVAILABLE
   coverage = 0.0;
 #endif
@@ -1492,8 +1495,8 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #ifdef MATERIAL_FRAGMENT_OUTPUT_AVAILABLE
   lit.fragmentOutput = material.fragmentOutput;
 #endif
-  let coating = clamp(material.coatingOpacity, 0.0, 1.0);
-  lit.alpha = clamp(material.surfaceCoverage * surface.thinSheet.a * surface.opacity, 0.0, 1.0);
+  let coating = saturate(material.coatingOpacity);
+  lit.alpha = saturate(material.surfaceCoverage * surface.thinSheet.a * surface.opacity);
   lit.color = thinSheetTransmission(material.transmittanceColor * surface.thinSheet.rgb, coating, dot(n, viewDirectionToCamera(standardPositionWS)), max(finiteScalar(material.ior, 1.5), 1.0));
   return lit;
 #else
@@ -1503,7 +1506,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   let useDirectDfgLut = prepared.useDirectDfgLut;
   let alpha = materialOutputAlpha(surface.opacity, standardAlphaMode());
   let albedo = surface.baseColor;
-  let metallic = clamp(finiteScalar(surface.metallic, 0.0), 0.0, 1.0);
+  let metallic = saturate(finiteScalar(surface.metallic, 0.0));
   let iblRoughness = specularAntiAliasedRoughness(
     clamp(finiteScalar(surface.roughness, 0.5), 0.04, 1.0), normalSpread);
   let a = iblRoughness * iblRoughness;
@@ -1608,9 +1611,12 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #endif
   );
 #endif
+  let iblSpecular = environment.specular;
+  standardPlanarCoverage = 0.0;
 #ifdef PLANAR_REFLECTION_AVAILABLE
   let planar = samplePlanarReflection(standardPlanarReflection, standardPlanarReflectionTexture,
     viewLinearSampler, standardPositionWS, n, v, iblRoughness);
+  standardPlanarCoverage = planar.a;
   environment.specular = planar.rgb * environment.response.rgb + environment.specular * (1.0 - planar.a);
 #endif
   let ao = surface.occlusion;
@@ -1628,11 +1634,13 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   var reflectionResponse = environment.response.rgb * materialSpecularAo;
 #endif
 #ifdef FORWARD_INLINE_SSR
-  if (standardSsrCoverage() > 0.0 && standardAlphaMode() < 2.0) {
+  // UE 5.9 ForwardLightingCommon.ush: planar reflections win over SSR and IBL.
+  let ssrScale = standardSsrCoverage();
+  if (ssrScale > 0.0 && standardAlphaMode() < 2.0) {
     let reflection = forwardSsrOpaque(forwardHiZ, forwardSsrColor, view, standardPositionWS,
       n, v, iblRoughness);
     let response = environment.response.rgb * materialSpecularAo;
-    ambient += reflection.rgb * response - reflection.a * reflectionFallback;
+    ambient += ssrScale * (reflection.rgb * response - reflection.a * iblSpecular * specularAo);
   }
 #endif
   var color = ambient;
@@ -1750,7 +1758,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   color += directRadiance;
 #endif
 #ifdef THIN_TRANSLUCENT
-  let coating = clamp(material.coatingOpacity, 0.0, 1.0);
+  let coating = saturate(material.coatingOpacity);
   let indirectSheetDiffuse = environment.diffuse * ao * screenAo;
   let sheetDiffuse = directLighting.diffuse + indirectSheetDiffuse;
   color = thinSheetRadiance(directLighting.radiance + ambient - sheetDiffuse, sheetDiffuse + surface.emissive, coating);
@@ -1774,7 +1782,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   lit.fragmentOutput = material.fragmentOutput;
 #endif
 #ifdef THIN_TRANSLUCENT
-  lit.alpha = clamp(material.surfaceCoverage * surface.thinSheet.a * surface.opacity, 0.0, 1.0);
+  lit.alpha = saturate(material.surfaceCoverage * surface.thinSheet.a * surface.opacity);
   lit.color = color;
 #else
   lit.color = materialOutputColor(color, alpha, standardAlphaMode());

@@ -40,6 +40,8 @@ it('publishes finite native Grade/Final entries with only their selected resourc
     'fs_smaa_encode',
     'fs_final',
     'fs_final_fxaa',
+    'fs_scene_fxaa',
+    'fs_spatial_finish',
   ]) {
     const entry = entries.find((entry) => entry.name === name && entry.stage === 'fragment');
     expect(entry, name).toBeDefined();
@@ -133,14 +135,14 @@ it('publishes self-contained STANDARD_OUTPUT_V2_WGSL and candidate helpers witho
   expect(packed[3]).toBe(1);
 });
 
-it('compiles self-contained STANDARD_OUTPUT_V2_WGSL through Naga for all 8 entry points', async () => {
+it('compiles self-contained STANDARD_OUTPUT_V2_WGSL through Naga for all output entry points', async () => {
   const compiled = await compileShader(STANDARD_OUTPUT_V2_WGSL);
   if (!compiled.ok) throw compiled.error;
   const entries = compiled.value.reflection.entryPoints;
   if (entries === undefined) throw Error('Self-contained V2 compilation omitted entryPoints');
 
   const allFragmentEntries = Object.values(STANDARD_OUTPUT_V2_ENTRY_POINTS);
-  expect(allFragmentEntries).toHaveLength(8);
+  expect(allFragmentEntries).toHaveLength(10);
   for (const fragment of allFragmentEntries) {
     const pairResult = await compileShader(STANDARD_OUTPUT_V2_WGSL, {
       renderEntries: { vertex: 'vs_main', fragment, colorFormats: ['rgba8unorm'] },

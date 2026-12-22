@@ -47,7 +47,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let c_luma = lumen_luma(c_ds);
   let std_dev = sqrt(max(center.a - c_luma * c_luma, 0.0));
   // MaxDisocclusionFrames = 2
-  let disocc = 1.0 - clamp(refl_meta.x * 0.5, 0.0, 1.0);
+  let disocc = 1.0 - saturate(refl_meta.x * 0.5);
 
   let uv = (vec2<f32>(p) + vec2<f32>(0.5)) / max(vec2<f32>(dims), vec2<f32>(1.0));
   let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
@@ -62,7 +62,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
   let roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
   let max_rough = max(u_lumen.refl_params.y, 0.08);
-  let kernel_radius = 8.0 * clamp(roughness * 8.0, 0.0, 1.0);
+  let kernel_radius = 8.0 * saturate(roughness * 8.0);
   let needs_filter = (roughness < max_rough) && (kernel_radius > 1.0) && ((std_dev / max(c_luma, 0.1) > 0.5) || (disocc > 0.01));
   if (!needs_filter) {
     textureStore(out_refl_filt, p, vec4<f32>(c_rgb, refl_meta.y));
@@ -117,7 +117,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let snp = clamp(vec2<i32>(suv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
     let sn = lumen_decode_normal(textureLoad(t_normal, snp, 0).xyz, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
     let n_ang = acos(clamp(dot(wn, sn), -1.0, 1.0));
-    let w_norm = 1.0 - clamp(n_ang / lobe_half_angle, 0.0, 1.0);
+    let w_norm = 1.0 - saturate(n_ang / lobe_half_angle);
     if (w_norm <= 1e-4) {
       continue;
     }

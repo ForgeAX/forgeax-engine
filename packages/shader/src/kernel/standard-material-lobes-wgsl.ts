@@ -21,6 +21,7 @@ import {
   TEXTURE_COORDINATES_WGSL,
   THIN_TRANSLUCENT_WGSL,
 } from './shader-deps.js';
+import { standardNormalSpread } from './standard-pbr-helpers.js';
 export type KernelShadingModel =
   | 'default-lit'
   | 'clear-coat'
@@ -57,6 +58,9 @@ export type StandardMaterialShaderPass =
   | 'velocity';
 
 export interface StandardMaterialProgramKey {
+  readonly specularAa?: boolean | undefined;
+  readonly mobileBrdf?: boolean | undefined;
+  readonly flatShading?: boolean | undefined;
   readonly pass?: string | undefined;
   readonly shadingModel: KernelShadingModel;
   readonly tier: StandardMaterialTier;
@@ -66,6 +70,7 @@ export interface StandardMaterialProgramKey {
   readonly layerBits: number;
   readonly featureBits?: number | undefined;
   readonly alphaMode: 'opaque' | 'mask' | 'hash' | 'blend';
+  readonly opaqueForwardOutput?: true;
   readonly skinned: boolean;
   readonly hasVertexColor: boolean;
   readonly tangentFrame32: boolean;
@@ -75,76 +80,13 @@ export interface StandardMaterialProgramKey {
   readonly localClipPlaneCount: 0 | 1 | 2 | 3 | 4 | 5 | 6;
 }
 
-export const StandardMaterialTextureSlot = {
-  baseColor: 0,
-  normal: 1,
-  metallicRoughness: 2,
-  emissive: 3,
-  occlusion: 4,
-  metallic: 5,
-  roughness: 6,
-  alpha: 7,
-  bump: 8,
-  displacement: 9,
-  lightMap: 10,
-  clearcoat: 11,
-  clearcoatRoughness: 12,
-  clearcoatNormal: 13,
-  sheenColor: 14,
-  sheenRoughness: 15,
-  iridescence: 16,
-  iridescenceThickness: 17,
-  anisotropy: 18,
-  specular: 19,
-  specularIntensity: 19,
-  specularColor: 20,
-  transmission: 21,
-  thickness: 22,
-  diffuseTransmission: 23,
-  diffuseTransmissionColor: 24,
-  scatterMask: 25,
-  gradientMap: 26,
-  toonGradient: 26,
-  matcap: 27,
-  brdfLut: 28,
-  envBrdfLut: 28,
-  directDfgLut: 29,
-} as const;
-export type StandardMaterialTextureSlot =
-  (typeof StandardMaterialTextureSlot)[keyof typeof StandardMaterialTextureSlot];
+import {
+  SHARED_CLEARCOAT_MAP,
+  StandardMaterialTextureSlot,
+  WGSL_SLOT_TEXTURE_IDENT,
+} from './standard-material-slots.js';
 
-export const WGSL_SLOT_TEXTURE_IDENT: readonly string[] = [
-  't_albedo',
-  't_normal',
-  't_metallic_roughness',
-  't_emissive',
-  't_occlusion',
-  't_metallic',
-  't_roughness',
-  't_alpha',
-  't_bump',
-  't_displacement',
-  't_light_map',
-  't_clearcoat',
-  't_clearcoat_roughness',
-  't_clearcoat_normal',
-  't_sheen_color',
-  't_sheen_roughness',
-  't_iridescence',
-  't_iridescence_thickness',
-  't_anisotropy',
-  't_specular',
-  't_specular_color',
-  't_transmission',
-  't_thickness',
-  't_diffuse_transmission',
-  't_diffuse_transmission_color',
-  't_scatter_mask',
-  't_gradient_map',
-  't_matcap',
-  't_brdf_lut',
-  't_direct_dfg_lut',
-];
+export { StandardMaterialTextureSlot, WGSL_SLOT_TEXTURE_IDENT };
 
 export interface MaterialGroup1ShaderPlanLike {
   readonly tierIndex: 0 | 1;
@@ -208,6 +150,7 @@ export function analyzeSurfaceV1Module(
       (shadingModel === 'subsurface' ||
         shadingModel === 'preintegrated-skin' ||
         shadingModel === 'subsurface-profile'),
+    instancePayload: explicitSwitches?.instancePayload ?? true,
   };
   if (rawWgsl === undefined || rawWgsl.trim().length === 0) {
     return {
@@ -424,7 +367,7 @@ function slotComputeSampleExpr(
   const smpIdent = plan.samplerIdentBySlot.get(slot) ?? 's_mat_0';
   const recIdx = plan.uvRecordIndexBySlot.get(slot) ?? 0;
   if (((key.featureBits ?? 0) & 1) !== 0 && !isLutTextureSlot(slot)) {
-    return `sample_triplanar_grad_biased(${texIdent}, ${smpIdent}, tri_pos, tri_dpos_dx, tri_dpos_dy, tri_norm, max(u_mat.extra[8].w, 1e-4), u_mat.extra[9].x, surface_mip_bias)`;
+    return `sample_triplanar_grad_biased(${texIdent}, ${smpIdent}, tri_pos, tri_dpos_dx, tri_dpos_dy, tri_norm, u_mat.extra[8].w, u_mat.extra[9].x, surface_mip_bias)`;
   }
   return `sample_material_tex_grad_biased(${texIdent}, ${smpIdent}, eval_tier1_slot_uv(${recIdx}u, uv_arr, frame_time_fs, parallax_delta, parallax_ch), eval_tier1_slot_uv_grad(${recIdx}u, duv_arr_dx), eval_tier1_slot_uv_grad(${recIdx}u, duv_arr_dy), surface_mip_bias)`;
 }
@@ -446,7 +389,7 @@ function slotSampleExpr(
   const smpIdent = plan.samplerIdentBySlot.get(slot) ?? 's_mat_0';
   const recIdx = plan.uvRecordIndexBySlot.get(slot) ?? 0;
   if (((key.featureBits ?? 0) & 1) !== 0 && !isLutTextureSlot(slot)) {
-    return `sample_triplanar_biased(${texIdent}, ${smpIdent}, tri_pos, tri_norm, max(u_mat.extra[8].w, 1e-4), u_mat.extra[9].x, surface_mip_bias)`;
+    return `sample_triplanar_biased(${texIdent}, ${smpIdent}, tri_pos, tri_norm, u_mat.extra[8].w, u_mat.extra[9].x, surface_mip_bias)`;
   }
   return `sample_material_tex_biased(${texIdent}, ${smpIdent}, eval_tier1_slot_uv(${recIdx}u, uv_arr, frame_time_fs, parallax_delta, parallax_ch), surface_mip_bias)`;
 }
@@ -473,6 +416,20 @@ function buildParallaxMappingBlockWgsl(
   return base
     .replace('dpdx(_p_uv0)', `eval_tier1_slot_uv_grad(${parallaxRec}u, duv_arr_dx)`)
     .replace('dpdy(_p_uv0)', `eval_tier1_slot_uv_grad(${parallaxRec}u, duv_arr_dy)`);
+}
+
+function usesTriplanarNormal(
+  key: StandardMaterialProgramKey,
+  plan: ResolvedMaterialGroup1Plan,
+  computeMode: boolean,
+): boolean {
+  const bits = key.featureBits ?? 0;
+  return (
+    !computeMode &&
+    (bits & 1) !== 0 &&
+    (bits & 4) === 0 &&
+    plan.textureBindingBySlot.has(StandardMaterialTextureSlot.normal)
+  );
 }
 
 function buildFragmentUvSetupWgsl(
@@ -523,11 +480,7 @@ export function buildFragmentMaterialSamplingWgsl(
   const uvSetup = buildFragmentUvSetupWgsl(key, plan, computeMode);
   const s = (slot: StandardMaterialTextureSlot, fb: string) =>
     slotSampleExpr(plan, key, slot, fb, computeMode);
-  const hasTriplanarNormal =
-    !computeMode &&
-    ((key.featureBits ?? 0) & 1) !== 0 &&
-    ((key.featureBits ?? 0) & 4) === 0 &&
-    plan.textureBindingBySlot.has(S.normal);
+  const hasTriplanarNormal = usesTriplanarNormal(key, plan, computeMode);
   const albedoExpr = s(S.baseColor, 'vec4<f32>(1.0)');
   const normalExpr = hasTriplanarNormal
     ? 'vec4<f32>(0.5, 0.5, 1.0, 1.0)'
@@ -554,12 +507,18 @@ export function buildFragmentMaterialSamplingWgsl(
     ? 'select(select(_alpha_tex_raw.r, _alpha_tex_raw.g, _alpha_ch == 1u), select(_alpha_tex_raw.b, _alpha_tex_raw.a, _alpha_ch == 3u), _alpha_ch >= 2u)'
     : '1.0';
   const extSamples = buildExtendedSlotSamplesWgsl(key, plan, computeMode);
-  const normalPerturb = buildNormalAndBumpPerturbWgsl(key, plan, computeMode);
+  const normalPerturb = buildNormalAndBumpPerturbWgsl(key, plan, computeMode, hasTriplanarNormal);
   const surfaceEval =
     surface.hasEvaluateSurface || surface.hasFinishSurface
       ? buildSurfaceV1EvalCallWgsl(surface, computeMode)
       : '';
-  let built = PIPELINE_WGSL_ASSETS['material/standard/lobes/built']
+  // Compute shading shares this recipe across the visible material table.
+  const spread = computeMode
+    ? 'analytic_geom_spread'
+    : normalPerturb === '' && surfaceEval === ''
+      ? 'unitNormalSpread(geom_n)'
+      : 'max(unitNormalSpread(geom_n), select(0.0, shadingNormalSpread(n), (mat_flags & 16388u) != 0u))';
+  return PIPELINE_WGSL_ASSETS['material/standard/lobes/built']
     .replaceAll('__FX_TPL_0__', String(uvSetup))
     .replaceAll('__FX_TPL_1__', String(albedoExpr))
     .replaceAll('__FX_TPL_2__', String(normalExpr))
@@ -579,13 +538,11 @@ export function buildFragmentMaterialSamplingWgsl(
     .replaceAll('__FX_TPL_9__', String(alphaSplitExpr))
     .replaceAll('__FX_TPL_10__', String(normalPerturb))
     .replaceAll('__FX_TPL_11__', String(extSamples))
-    .replaceAll('__FX_TPL_12__', String(surfaceEval));
-  if (computeMode) {
-    built = built
-      .replace('geometricNormalSpread(geom_n)', 'analytic_geom_spread')
-      .replace('shadingNormalSpread(n)', 'analytic_geom_spread');
-  }
-  return built;
+    .replaceAll('__FX_TPL_12__', String(surfaceEval))
+    .replaceAll(
+      '__FX_TPL_13__',
+      standardNormalSpread(computeMode ? undefined : key.flatShading, spread, key.specularAa),
+    );
 }
 
 function buildBumpPerturbSnippetWgsl(
@@ -610,22 +567,19 @@ function buildBumpPerturbSnippetWgsl(
 function buildNormalAndBumpPerturbWgsl(
   key: StandardMaterialProgramKey,
   plan: ResolvedMaterialGroup1Plan,
-  computeMode = false,
+  computeMode: boolean,
+  hasTriplanarNormal: boolean,
 ): string {
   const isObjectNormal = ((key.featureBits ?? 0) & 4) !== 0;
-  const hasTriplanar = ((key.featureBits ?? 0) & 1) !== 0;
   const bumpBlock = buildBumpPerturbSnippetWgsl(plan, computeMode);
-  if (isObjectNormal && plan.textureBindingBySlot.has(StandardMaterialTextureSlot.normal)) {
+  if (!plan.textureBindingBySlot.has(StandardMaterialTextureSlot.normal)) return bumpBlock;
+  if (isObjectNormal) {
     return PIPELINE_WGSL_ASSETS['material/standard/lobes/bump-block'].replaceAll(
       '__FX_TPL_0__',
       String(bumpBlock),
     );
   }
-  if (
-    !computeMode &&
-    hasTriplanar &&
-    plan.textureBindingBySlot.has(StandardMaterialTextureSlot.normal)
-  ) {
+  if (hasTriplanarNormal) {
     const nSmp = plan.samplerIdentBySlot.get(StandardMaterialTextureSlot.normal) ?? 's_mat_0';
     return `\n  if ((mat_flags & 4u) != 0u) {\n    n = sample_triplanar_normal_biased(t_normal, ${nSmp}, tri_pos, tri_norm, geom_n, max(u_mat.extra[8].w, 1e-4), u_mat.extra[9].x, surface_mip_bias, u_mat.normal_extra.xy);\n  }${bumpBlock}`;
   }
@@ -656,17 +610,67 @@ function buildExtendedVolumeAndModelSamplesWgsl(
     .replaceAll('__FX_TPL_4__', String(tier1 ? 'u_mat.extra[1].w' : 'u_mat.clip_control.w'))
     .replaceAll('__FX_TPL_5__', String(tier1 ? 'u_mat.extra[1].rgb' : 'vec3<f32>(1.0)'))
     .replaceAll('__FX_TPL_6__', String(s(S.scatterMask, 'vec4<f32>(1.0)')))
-    .replaceAll('__FX_TPL_7__', String(tier1 ? 'u_mat.extra[2].rgb' : 'u_mat.subsurface.rgb'))
+    .replaceAll(
+      '__FX_TPL_7__',
+      String(tier1 ? 'u_mat.extra[2].rgb' : 'saturate(u_mat.subsurface.rgb)'),
+    )
     .replaceAll('__FX_TPL_8__', String(tier1 ? 'u_mat.extra[2].w' : 'u_mat.subsurface.a'))
-    .replaceAll('__FX_TPL_9__', String(tier1 ? 'u_mat.extra[3].rgb' : 'base'))
+    .replaceAll('__FX_TPL_9__', String(tier1 ? 'u_mat.extra[3].rgb' : 'saturate(base)'))
     .replaceAll('__FX_TPL_10__', String(tier1 ? 'u_mat.extra[3].w' : '1.0'))
     .replaceAll('__FX_TPL_11__', String(tier1 ? 'u_mat.extra[7].w' : '0.0'))
-    .replaceAll('__FX_TPL_12__', String(tier1 ? 'clamp(u_mat.extra[4].z, 0.0, 1.0)' : '0.25'))
+    .replaceAll('__FX_TPL_12__', String(tier1 ? 'u_mat.extra[4].z' : '0.25'))
     .replaceAll('__FX_TPL_13__', String(tier1 ? 'u_mat.extra[4].w' : '0.35'))
-    .replaceAll('__FX_TPL_14__', String(tier1 ? 'clamp(u_mat.extra[5].x, 0.0, 1.0)' : '1.0'))
-    .replaceAll('__FX_TPL_15__', String(tier1 ? 'clamp(u_mat.extra[5].y, 0.0, 1.0)' : '1.0'))
-    .replaceAll('__FX_TPL_16__', String(tier1 ? 'max(u_mat.extra[5].z, 1.0)' : '30.0'))
-    .replaceAll('__FX_TPL_17__', String(tier1 ? 'max(u_mat.extra[5].w, 0.0)' : '1.0'));
+    .replaceAll('__FX_TPL_14__', String(tier1 ? 'u_mat.extra[5].x' : '1.0'))
+    .replaceAll('__FX_TPL_15__', String(tier1 ? 'u_mat.extra[5].y' : '1.0'))
+    .replaceAll('__FX_TPL_16__', String(tier1 ? 'u_mat.extra[5].z' : '30.0'))
+    .replaceAll('__FX_TPL_17__', String(tier1 ? 'u_mat.extra[5].w' : '1.0'));
+}
+
+function buildClearcoatNormalWgsl(
+  key: StandardMaterialProgramKey,
+  plan: ResolvedMaterialGroup1Plan,
+  computeMode: boolean,
+): string {
+  const S = StandardMaterialTextureSlot;
+  const tier1 = plan.tierIndex === 1;
+  if (!plan.textureBindingBySlot.has(S.clearcoatNormal)) return '';
+  const hasTriplanarClearcoatNormal = !computeMode && ((key.featureBits ?? 0) & 1) !== 0;
+  let ccNormalBlock: string;
+  if (hasTriplanarClearcoatNormal) {
+    const ccSmp = plan.samplerIdentBySlot.get(S.clearcoatNormal) ?? 's_mat_0';
+    const ccRec = plan.uvRecordIndexBySlot.get(S.clearcoatNormal) ?? 0;
+    const ccScaleExpr = tier1 ? 'u_mat.extra[6].zw' : 'vec2<f32>(1.0)';
+    const ccSlotUvScaleExpr = tier1
+      ? `max(length(u_mat.extra[${10 + ccRec * 3}u].xy), 1e-4)`
+      : '1.0';
+    ccNormalBlock = `
+  {
+    let _cc_tri_scale = max(u_mat.extra[8].w, 1e-4) * ${ccSlotUvScaleExpr};
+    clearcoat_n = sample_triplanar_normal_biased(t_clearcoat_normal, ${ccSmp}, tri_pos, tri_norm, geom_n, _cc_tri_scale, u_mat.extra[9].x, surface_mip_bias, ${ccScaleExpr});
+  }`;
+  } else {
+    ccNormalBlock = PIPELINE_WGSL_ASSETS['material/standard/lobes/cc-normal-block-clearcoat']
+      .replaceAll(
+        '__FX_TPL_0__',
+        String(
+          slotSampleExpr(
+            plan,
+            key,
+            S.clearcoatNormal,
+            'vec4<f32>(0.5, 0.5, 1.0, 1.0)',
+            computeMode,
+          ),
+        ),
+      )
+      .replaceAll('__FX_TPL_1__', String(tier1 ? 'u_mat.extra[6].zw' : 'vec2<f32>(1.0)'));
+  }
+  if (computeMode) {
+    ccNormalBlock = ccNormalBlock.replace(
+      'dpdx(uv_arr[0]), dpdy(uv_arr[0])',
+      'duv_arr_dx[0], duv_arr_dy[0]',
+    );
+  }
+  return ccNormalBlock;
 }
 
 function buildExtendedSlotSamplesWgsl(
@@ -678,18 +682,11 @@ function buildExtendedSlotSamplesWgsl(
   const tier1 = plan.tierIndex === 1;
   const s = (slot: StandardMaterialTextureSlot, fb: string) =>
     slotSampleExpr(plan, key, slot, fb, computeMode);
-  let ccNormalBlock = plan.textureBindingBySlot.has(S.clearcoatNormal)
-    ? PIPELINE_WGSL_ASSETS['material/standard/lobes/cc-normal-block-clearcoat']
-        .replaceAll('__FX_TPL_0__', String(s(S.clearcoatNormal, 'vec4<f32>(0.5, 0.5, 1.0, 1.0)')))
-        .replaceAll('__FX_TPL_1__', String(tier1 ? 'u_mat.extra[6].zw' : 'vec2<f32>(1.0)'))
-    : '';
-  if (computeMode && ccNormalBlock.length > 0) {
-    ccNormalBlock = ccNormalBlock.replace(
-      'dpdx(uv_arr[0]), dpdy(uv_arr[0])',
-      'duv_arr_dx[0], duv_arr_dy[0]',
-    );
-  }
+  const ccNormalBlock = buildClearcoatNormalWgsl(key, plan, computeMode);
+  const shareCoat = ((key.featureBits ?? 0) & SHARED_CLEARCOAT_MAP) !== 0;
+  const coat = s(S.clearcoat, 'vec4<f32>(1.0)');
   return PIPELINE_WGSL_ASSETS['material/standard/lobes/cc-normal-block-sheen']
+    .replaceAll('__FX_COAT_LOOKUP__', shareCoat ? `let coat_rg = ${coat};` : '')
     .replaceAll(
       '__FX_TPL_0__',
       String(
@@ -698,8 +695,8 @@ function buildExtendedSlotSamplesWgsl(
           : 'vec3<f32>(0.0)',
       ),
     )
-    .replaceAll('__FX_TPL_1__', String(s(S.clearcoat, 'vec4<f32>(1.0)')))
-    .replaceAll('__FX_TPL_2__', String(s(S.clearcoatRoughness, 'vec4<f32>(1.0)')))
+    .replaceAll('__FX_TPL_1__', shareCoat ? 'coat_rg' : coat)
+    .replaceAll('__FX_TPL_2__', shareCoat ? 'coat_rg' : s(S.clearcoatRoughness, 'vec4<f32>(1.0)'))
     .replaceAll('__FX_TPL_3__', String(ccNormalBlock))
     .replaceAll('__FX_TPL_4__', String(s(S.sheenColor, 'vec4<f32>(1.0)')))
     .replaceAll('__FX_TPL_5__', String(s(S.sheenRoughness, 'vec4<f32>(1.0)')))
@@ -728,10 +725,12 @@ function buildExtendedSlotSamplesWgsl(
 
 function buildSurfaceV1EvalCallWgsl(surface: AnalyzedSurfaceV1Module, computeMode = false): string {
   const sw = surface.switches;
-  let surfInWgsl = PIPELINE_WGSL_ASSETS['material/standard/lobes/surf-in'].replaceAll(
-    '__FX_TPL_0__',
-    String(surface.hasEvaluateSurface ? 'in.v_color_rgba' : 'v_rgba'),
-  );
+  let surfInWgsl = PIPELINE_WGSL_ASSETS['material/standard/lobes/surf-in']
+    .replaceAll('__FX_TPL_0__', String(surface.hasEvaluateSurface ? 'in.v_color_rgba' : 'v_rgba'))
+    .replaceAll(
+      '__FX_TPL_1__',
+      computeMode ? 'vec3<u32>(0u, 0u, 0u)' : '_fx_instance_meta(in.obj_meta.w)',
+    );
   if (computeMode) {
     const fp0 =
       'vec4<f32>(max(length(duv_arr_dx[0]), length(duv_arr_dy[0])), max(length(duv_arr_dx[1]), length(duv_arr_dy[1])), max(length(duv_arr_dx[2]), length(duv_arr_dy[2])), max(length(duv_arr_dx[3]), length(duv_arr_dy[3])))';
@@ -757,7 +756,7 @@ function buildSurfaceV1EvalCallWgsl(surface: AnalyzedSurfaceV1Module, computeMod
       '__FX_TPL_3__',
       String(
         sw.thinTranslucent
-          ? '\n  thin_tint = clamp(thin_tint * _surf_data.thinSheet.rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n  thin_coverage = clamp(thin_coverage * _surf_data.thinSheet.a, 0.0, 1.0);'
+          ? '\n  thin_tint = saturate(thin_tint * _surf_data.thinSheet.rgb);\n  thin_coverage = saturate(thin_coverage * _surf_data.thinSheet.a);'
           : '',
       ),
     )
@@ -765,7 +764,7 @@ function buildSurfaceV1EvalCallWgsl(surface: AnalyzedSurfaceV1Module, computeMod
       '__FX_TPL_4__',
       String(
         sw.subsurface
-          ? '\n  sss_color = clamp(sss_color * _surf_data.subsurface.rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n  sss_opacity = clamp(sss_opacity * _surf_data.subsurface.a, 0.0, 1.0);\n  sss_scatter_weight = clamp(sss_scatter_weight * _surf_data.subsurface.a, 0.0, 1.0);'
+          ? '\n  sss_color = saturate(sss_color * _surf_data.subsurface.rgb);\n  sss_opacity = saturate(sss_opacity * _surf_data.subsurface.a);\n  sss_scatter_weight = saturate(sss_scatter_weight * _surf_data.subsurface.a);'
           : '',
       ),
     );
@@ -783,19 +782,36 @@ export function buildClippingAndAlphaDiscardWgsl(
       String(key.localClipPlaneCount > 0 ? 'applyViewClipping' : 'applySceneClipping'),
     )
     .replaceAll('__FX_TPL_1__', String(shadowLit))
-    .replaceAll('__FX_TPL_2__', String(shadowLit))
+    .replaceAll(
+      '__FX_LOCAL_CLIP__',
+      key.localClipPlaneCount > 0
+        ? `applyLocalClipping(in.world_pos, ${shadowLit}, u_mat.clip_planes, u_mat.clip_control);`
+        : '',
+    )
     .replaceAll(
       '__FX_TPL_3__',
       String(forShadow ? '' : PIPELINE_WGSL_ASSETS['material/standard/lobes/shadow-lit-world-pos']),
     )
     .replaceAll(
       '__FX_TPL_4__',
-      String(key.alphaMode === 'mask' ? 'true' : '(mat_flags & 2u) != 0u'),
+      String(
+        key.alphaMode === 'opaque'
+          ? 'false'
+          : key.alphaMode === 'mask'
+            ? 'true'
+            : '(mat_flags & 2u) != 0u',
+      ),
     )
     .replaceAll('__FX_TPL_5__', String(shadowLit))
     .replaceAll(
       '__FX_TPL_6__',
-      String(key.alphaMode === 'hash' ? 'true' : '(mat_flags & 256u) != 0u'),
+      String(
+        key.alphaMode === 'opaque' || key.alphaMode === 'mask'
+          ? 'false'
+          : key.alphaMode === 'hash'
+            ? 'true'
+            : '(mat_flags & 256u) != 0u',
+      ),
     );
 }
 
@@ -836,7 +852,7 @@ export function buildNonPbrEarlyReturnWgsl(
         ? `select(_mc_uv, vec2<f32>(_mc_uv.x, 1.0 - _mc_uv.y), u_mat.extra[${10 + recIdx * 3 + 1}u].y > 0.5)`
         : '_mc_uv';
     const sampleExpr = hasMatcapTex
-      ? `textureSampleLevel(t_matcap, ${smp}, clamp(${uvExpr}, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb`
+      ? `textureSampleLevel(t_matcap, ${smp}, saturate(${uvExpr}), 0.0).rgb`
       : 'vec3<f32>(mix(0.2, 0.8, _mc_uv.y))';
     return PIPELINE_WGSL_ASSETS['material/standard/lobes/sample-expr'].replaceAll(
       '__FX_TPL_0__',
@@ -866,7 +882,7 @@ export function buildPerLightDirectEvaluationWgsl(
     const hasGrad = plan.textureBindingBySlot.has(StandardMaterialTextureSlot.gradientMap);
     const smp = plan.samplerIdentBySlot.get(StandardMaterialTextureSlot.gradientMap) ?? 's_mat_0';
     const rampExpr = hasGrad
-      ? `vec3<f32>(textureSampleLevel(t_gradient_map, ${smp}, vec2<f32>(clamp(dot(n, l) * 0.5 + 0.5, 0.0, 1.0), 0.5), 0.0).r)`
+      ? `vec3<f32>(textureSampleLevel(t_gradient_map, ${smp}, vec2<f32>(saturate(dot(n, l) * 0.5 + 0.5), 0.5), 0.0).r)`
       : 'vec3<f32>(select(select(0.15, 0.55, dot(n, l) > 0.05), 1.0, dot(n, l) > 0.55))';
     return /* wgsl */ `
         let _toon_ramp = ${rampExpr};
@@ -916,7 +932,13 @@ export function buildPerLightDirectEvaluationWgsl(
       '__FX_TPL_3__',
       String(
         hasFoliage
-          ? PIPELINE_WGSL_ASSETS['material/standard/lobes/foliage-diffuse-transmission']
+          ? m === 'two-sided-foliage'
+            ? PIPELINE_WGSL_ASSETS['material/standard/lobes/foliage-diffuse-transmission']
+            : /* wgsl */ `
+        if (diff_trans_factor > 0.0) {
+          let _fol_t = max(-_signed_nl, 0.0) * (1.0 / PI);
+          _diff_lobe = _diff_lobe + (diff_trans_color * diff_trans_factor * (1.0 - metallic)) * _fol_t;
+        }`
           : '',
       ),
     )
@@ -998,7 +1020,12 @@ export function buildSharedCompactGbufferAssignWgsl(
   } else if (m === 'preintegrated-skin') {
     modelExpr = 'COMPACT_PREINTEGRATED_SKIN';
     customDExpr = 'encodeSubsurfaceMaterial(sss_color, sss_opacity)';
-  } else if (m === 'two-sided-foliage' || (key.layerBits & 64) !== 0) {
+  } else if (m === 'two-sided-foliage') {
+    modelExpr =
+      'select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE | COMPACT_TWO_SIDED_FOLIAGE_UE5_BIT, diff_trans_factor > 0.0)';
+    customDExpr =
+      'encodeStandardDiffuseTransmission(vec4<f32>(diff_trans_color, diff_trans_factor), true)';
+  } else if ((key.layerBits & 64) !== 0) {
     modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE, diff_trans_factor > 0.0)';
     customDExpr =
       'encodeStandardDiffuseTransmission(vec4<f32>(diff_trans_color, diff_trans_factor), true)';
@@ -1045,7 +1072,12 @@ function buildCompactGbufferPackBodyWgsl(
   } else if (m === 'preintegrated-skin') {
     modelExpr = 'COMPACT_PREINTEGRATED_SKIN';
     customDExpr = 'encodeSubsurfaceMaterial(sss_color, sss_opacity)';
-  } else if (m === 'two-sided-foliage' || (key.layerBits & 64) !== 0) {
+  } else if (m === 'two-sided-foliage') {
+    modelExpr =
+      'select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE | COMPACT_TWO_SIDED_FOLIAGE_UE5_BIT, diff_trans_factor > 0.0)';
+    customDExpr =
+      'encodeStandardDiffuseTransmission(vec4<f32>(diff_trans_color, diff_trans_factor), true)';
+  } else if ((key.layerBits & 64) !== 0) {
     modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE, diff_trans_factor > 0.0)';
     customDExpr =
       'encodeStandardDiffuseTransmission(vec4<f32>(diff_trans_color, diff_trans_factor), true)';
@@ -1082,7 +1114,9 @@ function buildFullGbufferPackBodyWgsl(
       ? 'STANDARD_GBUFFER_SUBSURFACE_BIT | STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT'
       : m === 'subsurface'
         ? 'STANDARD_GBUFFER_SUBSURFACE_BIT'
-        : '0u';
+        : m === 'two-sided-foliage'
+          ? 'select(0u, STANDARD_GBUFFER_TWO_SIDED_FOLIAGE_BIT, diff_trans_factor > 0.0 && sss_scatter_weight <= 0.1)'
+          : '0u';
   return PIPELINE_WGSL_ASSETS['material/standard/lobes/extra-bits']
     .replaceAll('__FX_TPL_0__', String(isColoredSss ? 'true' : 'false'))
     .replaceAll('__FX_TPL_1__', String(hasDirectDfg ? 'true' : 'false'))
@@ -1091,7 +1125,7 @@ function buildFullGbufferPackBodyWgsl(
       '__FX_TPL_3__',
       String(
         isColoredSss
-          ? 'pack_rgba8_unorm_u32(vec4<f32>(sqrt(clamp(sss_color, vec3<f32>(0.0), vec3<f32>(1.0))), clamp(sss_opacity, 0.0, 1.0)))'
+          ? 'pack_rgba8_unorm_u32(vec4<f32>(sqrt(saturate(sss_color)), saturate(sss_opacity)))'
           : 'select(_g_out.lighting_context.y, _fol_ctx_y, diff_trans_factor > 0.0 && sss_scatter_weight <= 0.1)',
       ),
     )

@@ -31,7 +31,8 @@ export const StandardOutputStage = {
   autoExposure: 1 << 10,
   whiteBalance: 1 << 11,
   colorLut: 1 << 12,
-  lightShafts: 1 << 13,
+  lightShaftBloom: 1 << 13,
+  lightShaftOcclusion: 1 << 14,
 } as const;
 
 const RGB_TO_XYZ_D65 = [
@@ -164,6 +165,8 @@ function resolvePositiveWhitePoint(whitePoint: number | undefined, fallback = 4.
 // === Authoritative standard-output-v2 routing layout (9f09ae2490~1:standard-output/layout.ts) ===
 
 export interface StandardOutputV2RouteInput {
+  /** Fixed scene extent before an independent spatial upscale. */
+  readonly spatialUpscale?: boolean;
   readonly hasLdrReadback?: boolean | undefined;
   readonly barrelDistortion?: boolean | undefined;
   readonly fxaa?: boolean | undefined;
@@ -194,7 +197,7 @@ export interface StandardOutputV2RoutePlan {
   readonly encodeEntryPoint: 'fs_encode' | undefined;
   readonly encodeTargetKind: 'surface' | 'fxaa-intermediate' | undefined;
   readonly finalPassName: 'standard-final' | undefined;
-  readonly finalEntryPoint: 'fs_final_fxaa' | undefined;
+  readonly finalEntryPoint: 'fs_final_fxaa' | 'fs_spatial_finish' | undefined;
   readonly passNames: readonly string[];
 }
 
@@ -272,7 +275,7 @@ function buildLinearSeamRoutePlan(
 /**
  * Resolves the exact `standard-output-v2` pass topology:
  * - Case A (`direct-grade`): 1 pass (`standard-grade`) directly to output surface.
- * - Case B (`grade-final-fxaa`): 2 passes (`standard-grade` -> `standard-final`).
+ * - Case B (`grade-final-fxaa`): grade and final, with a scene FXAA pass before spatial upscaling.
  * - Case C (`linear-ldr-seam`): `standard-grade` -> linear-LDR seam -> `standard-encode` (+ optional `standard-final`).
  */
 export function planStandardOutputV2Route(
@@ -338,8 +341,10 @@ export function planStandardOutputV2Route(
     encodeEntryPoint: undefined,
     encodeTargetKind: undefined,
     finalPassName: 'standard-final',
-    finalEntryPoint: 'fs_final_fxaa',
-    passNames: ['standard-grade', 'standard-final'],
+    finalEntryPoint: input.spatialUpscale ? 'fs_spatial_finish' : 'fs_final_fxaa',
+    passNames: input.spatialUpscale
+      ? ['standard-grade', 'standard-scene-fxaa', 'standard-final']
+      : ['standard-grade', 'standard-final'],
   };
 }
 
@@ -401,7 +406,7 @@ function writeV2BloomAndReserved(
   camera: KernelStandardCameraInput,
   policy: StandardOutputV2ParamsPolicy,
 ): void {
-  // [80..95] bloom: intensity, radius, reserved, premultipliedAlpha
+  // [80..95] bloom: intensity, radius, pass-stamped quantization step, premultipliedAlpha
   outF32[20] = resolveV2BloomIntensity(camera, policy.bloomIntensity);
   outF32[21] = camera.bloom?.radius ?? 0.4;
   outF32[22] = 0;

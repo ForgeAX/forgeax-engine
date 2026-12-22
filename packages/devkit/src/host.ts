@@ -21,6 +21,7 @@ import type { PackError } from '@forgeax/engine-pack/errors';
 import { declaredPackAssets, type ScanInventory } from '@forgeax/engine-pack/scanner';
 import { projectScriptablePackSceneComponents } from '@forgeax/engine-pack/source';
 import {
+  createPersistentScriptablePackMetadataCache,
   createScriptablePackSourceSnapshot,
   type ScriptablePackMetadataCache,
 } from '@forgeax/engine-pack/source-node';
@@ -75,6 +76,7 @@ import {
 import { loadProjectCookers } from './build/cookers.js';
 import { prepareDesktopBuild } from './build/desktop.js';
 import { executionBootstrapEntry, executionWorkerEntries } from './build/execution-workers.js';
+import { createLiveProjectRefresher } from './build/live-project-refresh.js';
 import { preparePlayerBuild } from './build/player.js';
 import {
   assertPluginSourceInputs,
@@ -145,6 +147,7 @@ import {
   hostBindingError,
   hostFrontendModuleAlias,
   isWorkspacePreview,
+  type LiveProjectRefreshResult,
   notifyAuthoringSourceChange,
   preparedProjectSession,
   servedHostAssembly,
@@ -696,8 +699,9 @@ function hostSource(input: HostSourceInput): string {
   const plugins = isResourceRoot ? [] : [`audioPlugin()`, `skinningPlugin()`];
   const pluginsPrefix = plugins.length > 0 ? `${plugins.join(', ')}, ` : '';
   const startupTimeout = JSON.stringify(facts.startupTimeoutMs ?? null);
-  const frameTimeout =
-    facts.frameTimeoutMs === undefined ? 'undefined' : JSON.stringify(facts.frameTimeoutMs);
+  const frameTimeout = JSON.stringify(
+    facts.frameTimeoutMs === undefined ? 15_000 : facts.frameTimeoutMs,
+  );
   const bound = boundRootActivationSource(binding, startupTimeout);
   const pv = buildHostPreviewFragments(
     includePreviewRuntime,
@@ -1298,8 +1302,13 @@ export async function probePackCatalog(
 export async function startDevProjectWithHost(
   options: ProjectCommandOptions & {
     readonly reuse?: { readonly generatedRoot: string; readonly viteCacheDir: string };
+    readonly liveManaged?: boolean;
   } = {},
   observeInputs?: (paths: readonly string[]) => void,
+  observeSession?: (session: {
+    inputPaths(): readonly string[];
+    refreshInPlace?(): Promise<LiveProjectRefreshResult>;
+  }) => void,
 ): Promise<CommandResult<unknown>> {
   return startHostedService(options.root, 'dev', async (ctx) => {
     const facts = await readProjectFacts(options.root);
@@ -1329,6 +1338,7 @@ export async function startDevProjectWithHost(
               viteCacheDir: options.reuse.viteCacheDir,
             }),
         ...(options.viewportDebugView === true ? { viewportDebugView: true } : {}),
+        ...(options.liveManaged === true ? { liveManaged: true } : {}),
         beforeListen: (server) =>
           traceDevStartup('live-pack-ready', async () => {
             await servingPackPlugin(server)?.ready?.();
@@ -1336,9 +1346,10 @@ export async function startDevProjectWithHost(
       });
       ctx.effect(() => closeServer, 'devkit/dev-server');
       const { server } = hosted;
-      if (observeInputs) {
-        const session = preparedProjectSession(server.config);
-        if (session) observeInputs(session.inputPaths());
+      const session = preparedProjectSession(server.config);
+      if (session) {
+        observeInputs?.(session.inputPaths());
+        observeSession?.(session);
       }
       if (options.json !== true) server.printUrls();
       return completeCommand({
@@ -1533,8 +1544,31 @@ function createHostCookers(
       }),
       createParticleCodeNativeCookerFromRoots(roots),
     ],
-    defaultCookers: createDefaultCloudCookers(sourceSnapshot === undefined ? undefined : readText),
+    defaultCookers: createDefaultCloudCookers(
+      sourceSnapshot === undefined ? undefined : readText,
+      roots,
+    ),
   };
+}
+
+async function metadataCacheNamespace(projectRoot: string): Promise<string> {
+  const hash = createHash('sha256').update('pack-metadata-cache:v1\0');
+  const devkitId = await enginePackageRuntimeIdentity(
+    dirname(hostRequire.resolve('@forgeax/engine-devkit/package.json')),
+  ).catch(() => 'unknown-devkit');
+  hash.update(devkitId).update('\0').update(projectRoot).update('\0');
+  for (const name of ['package.json', 'pnpm-lock.yaml', 'package-lock.json', 'bun.lock']) {
+    try {
+      hash
+        .update(name)
+        .update('\0')
+        .update(await readFile(resolve(projectRoot, name)))
+        .update('\0');
+    } catch {
+      // Optional lockfiles may be absent.
+    }
+  }
+  return hash.digest('hex');
 }
 
 async function admitInitialSourceSnapshot(
@@ -1668,10 +1702,15 @@ function viteServerOptions(
   servedRoots: readonly string[],
   engineWorkspaceRoot: string | undefined,
   frontendAlias: { readonly find: string; readonly replacement: string } | undefined,
+  liveManaged = false,
 ): NonNullable<InlineConfig['server']> {
   return {
     ...port,
-    ...(process.platform === 'darwin' ? { watch: { useFsEvents: false } } : {}),
+    ...(liveManaged
+      ? { watch: null }
+      : process.platform === 'darwin'
+        ? { watch: { useFsEvents: false } }
+        : {}),
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
@@ -2043,6 +2082,54 @@ function createPrepareGameAction(input: {
   };
 }
 
+function createManagedLiveRefresher(
+  serving: boolean,
+  liveManaged: boolean | undefined,
+  context: Parameters<typeof createLiveProjectRefresher>[0],
+) {
+  return serving && liveManaged === true ? createLiveProjectRefresher(context) : undefined;
+}
+
+function liveRefresherExtension(
+  liveRefresher: ReturnType<typeof createLiveProjectRefresher> | undefined,
+) {
+  return liveRefresher ? { refreshInPlace: liveRefresher.refreshInPlace } : {};
+}
+
+function projectWatchPlugins(
+  serving: boolean,
+  liveRefresher: ReturnType<typeof createLiveProjectRefresher> | undefined,
+  projectWatchPaths: readonly string[],
+): Plugin[] {
+  return serving && !liveRefresher ? [projectSourceWatchPlugin(projectWatchPaths)] : [];
+}
+
+function sessionInputPaths(
+  liveRefresher: ReturnType<typeof createLiveProjectRefresher> | undefined,
+  sourceInventory: PluginSourceInventory,
+  realProjectRoot: string,
+  cookerWatchFiles: ReadonlySet<string>,
+  projectInputPaths: ReadonlySet<string>,
+  generated: string,
+  realGeneratedRoot: string,
+): readonly string[] {
+  if (liveRefresher) return liveRefresher.inputPaths();
+  return [
+    ...new Set([
+      ...sourceInventory.sourceSnapshot.paths,
+      ...(sourceInventory.filesystemInputs === undefined ? [] : [realProjectRoot]),
+      ...cookerWatchFiles,
+      ...projectInputPaths,
+    ]),
+  ]
+    .filter(
+      (path) =>
+        !isFilesystemPathWithin(generated, path) &&
+        !isFilesystemPathWithin(realGeneratedRoot, path),
+    )
+    .sort();
+}
+
 export async function createViteConfig(
   facts: ProjectFacts,
   command: 'serve' | 'build',
@@ -2070,6 +2157,7 @@ export async function createViteConfig(
     readonly target?: BuildOptions['target'];
     readonly generatedRoot?: string;
     readonly scriptablePackMetadata?: ScriptablePackMetadataCache;
+    readonly liveManaged?: boolean;
   } = {},
 ): Promise<InlineConfig> {
   const preparation = (
@@ -2107,11 +2195,19 @@ export async function createViteConfig(
       path.endsWith('.wgsl.meta.json') ||
       path.endsWith('target-profile.json.meta.json') ||
       failedSources.has(path);
+    const ddc = devKitDdcRoots(facts.root);
+    const persistentMetadata =
+      options.scriptablePackMetadata === undefined && options.initialSources === undefined
+        ? createPersistentScriptablePackMetadataCache({
+            filePath: resolve(ddc.buildCacheRoot, 'pack-metadata-v1.json'),
+            namespace: await metadataCacheNamespace(realProjectRoot),
+          })
+        : undefined;
     preparation('source-inventory');
     const sourceSnapshot = await admitInitialSourceSnapshot(
       facts,
       options.initialSources,
-      options.scriptablePackMetadata,
+      options.scriptablePackMetadata ?? persistentMetadata,
     );
     timing('project-inventory-start');
     const [scanned, workspace] = await Promise.all([
@@ -2121,6 +2217,7 @@ export async function createViteConfig(
       }),
       projectEngineWorkspace(facts.root),
     ]);
+    persistentMetadata?.flush();
     timing('project-inventory-and-engine-resolver');
     if (!scanned.ok) throw scanned.error;
     const inventory = {
@@ -2152,7 +2249,6 @@ export async function createViteConfig(
           : [],
       ),
     ).versions();
-    const ddc = devKitDdcRoots(facts.root);
     const buildCacheSeedRoot = await readEngineBuildCache(facts.root);
     const productCache = await createProjectPackProductCache(buildCacheSeedRoot, {
       root: ddc.buildCacheRoot,
@@ -2437,11 +2533,38 @@ export async function createViteConfig(
           ...(root ? { root: pluginRootDescriptor(root.definition) } : {}),
         });
       });
+    const runtimeProjection = pluginRuntimeProjection(facts.root, sourceInventory.sourceInputs);
+    const mainPrograms = pluginProgramsBuild({
+      ...programInputs,
+      ...(platformBuild.kind === 'native' ? { desktopAdapter: platformBuild.adapter } : {}),
+      roots: activatesProjectRoots ? facts.roots : {},
+    });
+    const liveRefresher = createManagedLiveRefresher(serving, options.liveManaged, {
+      facts,
+      realProjectRoot,
+      generated,
+      realGeneratedRoot,
+      projectRoots,
+      projectInputPaths,
+      cookerWatchFiles: cookerSession.watchFiles,
+      renderFeaturePaths: renderFeatureSourceInputs(
+        facts.root,
+        cookerSession.appOptions.renderFeatures,
+      ).map(([path]) => path),
+      authoredPacks,
+      projectTools,
+      materialPackages,
+      initialDeclarations: inventory.declarations,
+      initialSourceInventory: sourceInventory,
+      pack,
+      runtimeProjection,
+      mainPrograms,
+    });
     const plugins: Plugin[] = [
       startupCacheHttp(),
       ...servesPlugin(serving, () => previewInputsPlugin(pack)),
       ...(platformBuild.kind === 'browser' ? [] : [platformBuild.plugin]),
-      ...servesPlugin(serving, () => projectSourceWatchPlugin(projectWatchPaths)),
+      ...projectWatchPlugins(serving, liveRefresher, projectWatchPaths),
       executionWorkerEntries(
         runtimeImports,
         delivery,
@@ -2464,12 +2587,8 @@ export async function createViteConfig(
       pack,
       ...servesPlugin(serving, () => workspacePackCookPlugin(cookerSession.cookers)),
       ...servesPlugin(serving, createBridgePlugin),
-      pluginRuntimeProjection(facts.root, sourceInventory.sourceInputs),
-      pluginProgramsBuild({
-        ...programInputs,
-        ...(platformBuild.kind === 'native' ? { desktopAdapter: platformBuild.adapter } : {}),
-        roots: activatesProjectRoots ? facts.roots : {},
-      }),
+      runtimeProjection,
+      mainPrograms,
       ...(gamePrograms ? [gamePrograms] : []),
       {
         name: 'forgeax:project-session',
@@ -2485,20 +2604,16 @@ export async function createViteConfig(
             }
           },
           inputPaths: () =>
-            [
-              ...new Set([
-                ...sourceInventory.sourceSnapshot.paths,
-                ...(sourceInventory.filesystemInputs === undefined ? [] : [realProjectRoot]),
-                ...cookerSession.watchFiles,
-                ...projectInputPaths,
-              ]),
-            ]
-              .filter(
-                (path) =>
-                  !isFilesystemPathWithin(generated, path) &&
-                  !isFilesystemPathWithin(realGeneratedRoot, path),
-              )
-              .sort(),
+            sessionInputPaths(
+              liveRefresher,
+              sourceInventory,
+              realProjectRoot,
+              cookerSession.watchFiles,
+              projectInputPaths,
+              generated,
+              realGeneratedRoot,
+            ),
+          ...liveRefresherExtension(liveRefresher),
         },
         generateBundle() {
           if (
@@ -2521,6 +2636,7 @@ export async function createViteConfig(
           await disposeSession();
         },
         async hotUpdate(context) {
+          if (options.liveManaged === true) return [];
           const environment = this.environment;
           if (environment.name !== 'client') return [];
           const decision = await classifyProjectHotUpdate({
@@ -2618,6 +2734,7 @@ export async function createViteConfig(
         [facts.root, realProjectRoot, generated, realGeneratedRoot, ...roots],
         engineWorkspaceRoot,
         frontendAlias,
+        options.liveManaged,
       ),
       build: viteBuildOptions(
         platformBuild,

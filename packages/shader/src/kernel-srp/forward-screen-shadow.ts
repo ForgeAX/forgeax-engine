@@ -808,7 +808,7 @@ export function hasOtherForwardScreenInput(input: ForwardOtherScreenInputs): boo
 export interface ForwardShadowAdmissionInput extends ForwardOtherScreenInputs {
   readonly renderPath: 'forward' | 'deferred';
   readonly directOutput?: boolean | undefined;
-  readonly forwardPrepass?: boolean | undefined;
+  readonly forwardPrepass?: import('./types.js').ForwardPrepassPolicy | undefined;
   readonly width: number;
   readonly height: number;
   readonly display?: boolean | undefined;
@@ -1273,6 +1273,8 @@ export class ScreenToShadowPacker {
 }
 
 export interface ForwardScreenShadowConfig {
+  /** Keep the ordinary material pipeline for a directional-only screen mask. */
+  readonly sceneReceiver?: boolean;
   readonly enabled: boolean;
   readonly format: 'r8unorm' | 'rgba8unorm';
   readonly directional: boolean;

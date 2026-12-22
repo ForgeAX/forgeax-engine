@@ -246,12 +246,12 @@ fn fs_main(in: SsgiVsOut) -> SsgiOut {
           continue;
         }
         let pixel_to_sample = delta_pos * inverseSqrt(delta_len2);
-        let lin_thick_mult = select(1.0, clamp(-s_view_pos.z / cam_far, 0.0, 1.0) * 100.0, use_lin_thick);
+        let lin_thick_mult = select(1.0, saturate(-s_view_pos.z / cam_far) * 100.0, use_lin_thick);
         let back_delta = s_view_pos - view_dir * (lin_thick_mult * thickness) - view_pos;
         let pixel_to_back = safe_normalize(back_delta);
 
         var fb = ssgi_fast_acos_v2(clamp(vec2<f32>(dot(pixel_to_sample, view_dir), dot(pixel_to_back, view_dir)), vec2<f32>(-1.0), vec2<f32>(1.0)));
-        fb = clamp((sampling_dir * (-fb) - vec2<f32>(n_angle - SSGI_HALF_PI)) / SSGI_PI, vec2<f32>(0.0), vec2<f32>(1.0));
+        fb = saturate((sampling_dir * (-fb) - vec2<f32>(n_angle - SSGI_HALF_PI)) / SSGI_PI);
         fb = select(fb.xy, fb.yx, dir_is_right);
 
         let cur_bits = compute_occluded_bits(fb.x, fb.y) & (~occluded_bits);
@@ -261,12 +261,12 @@ fn fs_main(in: SsgiVsOut) -> SsgiOut {
         if (num_zones > 0u) {
           let light_col = max(textureSampleLevel(t_beauty, s_linear, sample_uv, 0.0).rgb, vec3<f32>(0.0));
           if (dot(light_col, luma_w) > 0.001) {
-            let ndl = clamp(dot(view_normal, pixel_to_sample), 0.0, 1.0);
+            let ndl = saturate(dot(view_normal, pixel_to_sample));
             if (ndl > 0.001) {
               let light_n_vs = sample_view_normal(sample_uv, dims, s_view_pos, s_sample.raw_depth, !s_sample.from_hzb);
               var lndl = dot(light_n_vs, -pixel_to_sample);
               let d_val = select(abs(lndl), abs(lndl) * backface_lighting, lndl < 0.0);
-              lndl = select(clamp(lndl, 0.0, 1.0), d_val, backface_lighting > 0.0 && dot(light_n_vs, view_dir) > 0.0);
+              lndl = select(saturate(lndl), d_val, backface_lighting > 0.0 && dot(light_n_vs, view_dir) > 0.0);
               color_acc = color_acc + (f32(num_zones) / f32(SSGI_MAX_RAY)) * light_col * ndl * lndl;
             }
           }
@@ -278,7 +278,7 @@ fn fs_main(in: SsgiVsOut) -> SsgiOut {
   }
 
   let inv_slices = 1.0 / f32(slice_count);
-  let ao_out = clamp(pow(clamp(1.0 - ao_acc * inv_slices, 0.0, 1.0), ao_intensity), 0.0, 1.0);
+  let ao_out = saturate(pow(saturate(1.0 - ao_acc * inv_slices), ao_intensity));
   var gi_out = (color_acc * inv_slices) * gi_intensity;
 
   let max_luma = max(u_ssgi.hzb_params.z, 0.01);

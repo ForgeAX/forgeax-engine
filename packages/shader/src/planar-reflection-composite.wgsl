@@ -68,7 +68,7 @@ fn eval_display_fog_factor(world_pos: vec3<f32>) -> f32 {
   let falloff = max(u_planar.fog_params1.y, 0.0);
   let f_near = u_planar.fog_params1.z;
   let f_far = max(u_planar.fog_params1.w, f_near + 0.001);
-  let max_op = clamp(u_planar.fog_params2.x, 0.0, 1.0);
+  let max_op = saturate(u_planar.fog_params2.x);
   var fog_f = 0.0;
   if (fog_mode == 1u) {
     let rho = density * exp(clamp(-falloff * u_planar.cam_mode.y, -60.0, 60.0));
@@ -79,10 +79,10 @@ fn eval_display_fog_factor(world_pos: vec3<f32>) -> f32 {
     let dd = dist * density;
     fog_f = 1.0 - exp(-(dd * dd));
   } else {
-    let t = clamp((dist - f_near) / (f_far - f_near), 0.0, 1.0);
+    let t = saturate((dist - f_near) / (f_far - f_near));
     fog_f = t * t * (3.0 - 2.0 * t);
   }
-  return clamp(fog_f, 0.0, 1.0) * max_op;
+  return saturate(fog_f) * max_op;
 }
 
 @fragment
@@ -115,12 +115,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   }
   let nr = decodeStandardGBufferNormal(packed_n);
   let world_n = nr.xyz;
-  let roughness = clamp(nr.w, 0.0, 1.0);
+  let roughness = saturate(nr.w);
   let a_dims = vec2<i32>(textureDimensions(t_gbuf_albedo, 0));
   let ap = clamp(vec2<i32>(in.uv * vec2<f32>(a_dims)), vec2<i32>(0), a_dims - vec2<i32>(1));
   let albedo_metallic = decodeStandardReflectance(textureLoad(t_gbuf_albedo, ap, 0).r);
   let albedo = albedo_metallic.rgb;
-  let metallic = clamp(albedo_metallic.a, 0.0, 1.0);
+  let metallic = saturate(albedo_metallic.a);
   let s_dims = vec2<i32>(textureDimensions(t_gbuf_specular, 0));
   let sp = clamp(vec2<i32>(in.uv * vec2<f32>(s_dims)), vec2<i32>(0), s_dims - vec2<i32>(1));
   let refl_dec = decodeStandardGBufferReflectance(albedo_metallic, textureLoad(t_gbuf_specular, sp, 0).r, packed_n);
@@ -149,8 +149,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let r_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
   let rp = clamp(vec2<i32>(in.uv * vec2<f32>(r_dims)), vec2<i32>(0), r_dims - vec2<i32>(1));
   let mr = textureLoad(t_metal_rough, rp, 0);
-  let metallic = clamp(mr.r, 0.0, 1.0);
-  let roughness = clamp(mr.g, 0.0, 1.0);
+  let metallic = saturate(mr.r);
+  let roughness = saturate(mr.g);
   let diff_dims = vec2<i32>(textureDimensions(t_diffuse, 0));
   let diff_p = clamp(vec2<i32>(in.uv * vec2<f32>(diff_dims)), vec2<i32>(0), diff_dims - vec2<i32>(1));
   let albedo = textureLoad(t_diffuse, diff_p, 0).rgb;
@@ -183,28 +183,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
   let view_dir = normalize(u_planar.cam_mode.xyz - wp);
   let distortion = u_planar.params.x;
-  let clip = u_planar.refl_view_proj * vec4<f32>(wp, 1.0);
-  if (clip.w <= 1e-4) {
-    return base_col;
-  }
-  let r_ndc = clip.xyz / clip.w;
-  let base_uv = vec2<f32>(r_ndc.x * 0.5 + 0.5, 0.5 - r_ndc.y * 0.5);
-  if (base_uv.x < 0.0 || base_uv.x > 1.0 || base_uv.y < 0.0 || base_uv.y > 1.0) {
-    return base_col;
-  }
-  var lookup_uv = base_uv;
+  var has_lookup = false;
+  var lookup_uv = vec2<f32>(0.5);
   if (distortion > 1e-5) {
     let probe = u_planar.refl_view_proj * vec4<f32>(wp + reflect(-view_dir, world_n) * distortion, 1.0);
     if (probe.w > 1e-4) {
-      lookup_uv = clamp(vec2<f32>(probe.x / probe.w * 0.5 + 0.5, 0.5 - probe.y / probe.w * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+      lookup_uv = saturate(vec2<f32>(probe.x / probe.w * 0.5 + 0.5, 0.5 - probe.y / probe.w * 0.5));
+      has_lookup = true;
     }
+  }
+  if (!has_lookup) {
+    let clip = u_planar.refl_view_proj * vec4<f32>(wp, 1.0);
+    if (clip.w <= 1e-4) {
+      return base_col;
+    }
+    let r_ndc = clip.xyz / clip.w;
+    lookup_uv = saturate(vec2<f32>(r_ndc.x * 0.5 + 0.5, 0.5 - r_ndc.y * 0.5));
   }
 
   let rough_fade = select(1.0 - smoothstep(0.2, max(max_rough, 0.3), roughness), 1.0, is_mipped);
-  let ndotv = clamp(dot(world_n, view_dir), 0.0, 1.0);
+  let ndotv = saturate(dot(world_n, view_dir));
   let f0 = surface_f0;
   let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndotv, 5.0);
-  let weight = clamp(dist_fade * angle_fade * rough_fade * u_planar.params.y, 0.0, 1.0);
+  let weight = saturate(dist_fade * angle_fade * rough_fade * u_planar.params.y);
 
   let planar_u = PlanarReflectionUniform(
     u_planar.refl_view_proj,
@@ -214,12 +215,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   );
   // G-Buffer roughness floor is 0.045; treat at or below floor as exact mirror.
   let glossy_roughness = select(roughness, 0.0, roughness <= 0.045);
-  let refl_col = samplePlanarGlossy(planar_u, t_planar, s_lin, lookup_uv, world_n, view_dir, glossy_roughness).rgb;
+  let refl_sample = samplePlanarGlossy(planar_u, t_planar, s_lin, lookup_uv, world_n, view_dir, glossy_roughness);
+  let refl_cov = saturate(refl_sample.a);
+  let refl_col = select(vec3<f32>(0.0), max(refl_sample.rgb, vec3<f32>(0.0)) / max(refl_cov, 1e-4), refl_cov > 1e-4);
+  let refl_weight = weight * refl_cov;
   let fog_f = eval_display_fog_factor(wp);
   let t_view = 1.0 - fog_f;
   let fog_inscatter = u_planar.fog_params0.rgb * u_planar.mip_exposure.y * fog_f;
   let lit_fogged = base_col.rgb - fog_inscatter;
   let refl_fogged = refl_col * fresnel * t_view;
-  let out_rgb = mix(lit_fogged, refl_fogged, weight) + fog_inscatter;
+  let out_rgb = mix(lit_fogged, refl_fogged, refl_weight) + fog_inscatter;
   return vec4<f32>(out_rgb, base_col.a);
 }

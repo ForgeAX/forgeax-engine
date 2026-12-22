@@ -226,40 +226,7 @@ export async function verifyForwardScreenShadow(
     expect(faults).toEqual([]);
     const screen = await draw(true);
     expect(faults).toEqual([]);
-    const entries = (entry: string) =>
-      screen.model.works.filter((work) =>
-        work.pipeline.shaders.some((shader) => shader.entryPoint === entry),
-      );
-    verifyDepthOnlyProjection(screen);
-    expect(entries('fs_forward_sun_shadow').length).toBeGreaterThan(0);
-    for (const draw of entries('fs_forward_sun_shadow')) {
-      expect(
-        draw.bindings.filter(
-          ({ groupIndex, binding, resourceKind }) =>
-            groupIndex === 0 &&
-            resourceKind === 'textureView' &&
-            [3, 5, 8, 24, 27, 28].includes(binding),
-        ),
-      ).toEqual([]);
-      expect(
-        draw.bindings.filter(({ groupIndex, binding }) => groupIndex === 0 && binding === 29),
-      ).toHaveLength(1);
-      expect(
-        draw.bindings
-          .filter(
-            ({ groupIndex, resourceKind }) => groupIndex === 2 && resourceKind === 'textureView',
-          )
-          .map(({ binding }) => binding),
-      ).toEqual([32]);
-      expect(
-        draw.bindings
-          .filter(
-            ({ groupIndex, binding }) => groupIndex === 0 && (binding === 34 || binding === 35),
-          )
-          .map(({ binding }) => binding),
-      ).toEqual([34, 35]);
-    }
-    expect(entries('fs_opaque')).toHaveLength(0);
+    verifySceneSunMask(screen);
     expectDirectionalEdgeParity(raw, screen, 'directional');
     world.set(sun, DirectionalLight, { castShadow: false }).unwrap();
     const lit = await draw(true, 'lit');
@@ -482,7 +449,9 @@ async function verifyCoverageEdges(
       renderer.inspect({ fields: ['directionalShadow'] }).directionalShadow.forwardReceiver?.mode,
       name,
     ).toBe('screen');
-    verifyDepthOnlyProjection(projected);
+    // The displaced custom receiver owns its dedicated mask layout.
+    if (name === 'masked') verifySceneSunMask(projected);
+    else verifyDedicatedSunMask(projected);
     expectDirectionalEdgeParity(raw, projected, name);
   }
   world.set(card, ShadowParticipation, { receive: false }).unwrap();
@@ -1144,8 +1113,75 @@ function entryWorks(frame: ShadowFrame, entry: string) {
   );
 }
 
-function verifyDepthOnlyProjection(frame: ShadowFrame) {
-  const opaque = entryWorks(frame, 'fs_forward_sun_shadow')[0];
+function verifyDedicatedSunMask(screen: ShadowFrame) {
+  const entries = (entry: string) =>
+    screen.model.works.filter((work) =>
+      work.pipeline.shaders.some((shader) => shader.entryPoint === entry),
+    );
+  verifyDepthOnlyProjection(screen, 'fs_forward_sun_shadow');
+  expect(entries('fs_forward_sun_shadow').length).toBeGreaterThan(0);
+  for (const draw of entries('fs_forward_sun_shadow')) {
+    expect(
+      draw.bindings.filter(
+        ({ groupIndex, binding, resourceKind }) =>
+          groupIndex === 0 &&
+          resourceKind === 'textureView' &&
+          [3, 5, 8, 24, 27, 28].includes(binding),
+      ),
+    ).toEqual([]);
+    expect(
+      draw.bindings.filter(({ groupIndex, binding }) => groupIndex === 0 && binding === 29),
+    ).toHaveLength(1);
+    expect(
+      draw.bindings
+        .filter(
+          ({ groupIndex, resourceKind }) => groupIndex === 2 && resourceKind === 'textureView',
+        )
+        .map(({ binding }) => binding),
+    ).toEqual([32]);
+    expect(
+      draw.bindings
+        .filter(({ groupIndex, binding }) => groupIndex === 0 && (binding === 34 || binding === 35))
+        .map(({ binding }) => binding),
+    ).toEqual([34, 35]);
+  }
+  expect(entries('fs_opaque')).toHaveLength(0);
+}
+
+function verifySceneSunMask(frame: ShadowFrame) {
+  // Single-channel sunlight shares the regular opaque program and its scene
+  // binding. Check producer and consumer identity, not just the program name.
+  const projection = entryWorks(frame, 'fs_main').find((work) =>
+    (work.pipeline.descriptor as { desc?: { label?: string } })?.desc?.label?.startsWith(
+      'forward-directional-shadow',
+    ),
+  );
+  if (!projection) throw new Error('missing directional shadow projection');
+  const mask = projection.attachments?.colorViewHandleIds[0];
+  expect(mask).toBeDefined();
+  expect(projection.pipeline.descriptor).toMatchObject({
+    desc: { fragment: { targets: [{ format: 'r8unorm' }] } },
+  });
+  const receivers = entryWorks(frame, 'fs_opaque');
+  expect(receivers.length).toBeGreaterThan(0);
+  expect(entryWorks(frame, 'fs_forward_sun_shadow')).toHaveLength(0);
+  for (const receiver of receivers) {
+    expect(receiver.passIndex).toBeGreaterThan(projection.passIndex);
+    expect(receiver.bindings).toContainEqual(
+      expect.objectContaining({
+        groupIndex: 2,
+        binding: 7,
+        resourceKind: 'textureView',
+        resourceId: mask,
+      }),
+    );
+    expect(receiver.bindings.some((b) => b.groupIndex === 0 && b.binding === 29)).toBe(false);
+  }
+  verifyDepthOnlyProjection(frame, 'fs_opaque');
+}
+
+function verifyDepthOnlyProjection(frame: ShadowFrame, entry: string) {
+  const opaque = entryWorks(frame, entry)[0];
   const sceneDepth = opaque?.attachments?.depthStencilViewHandleId;
   expect(sceneDepth).toBeTruthy();
   expect(
@@ -1188,7 +1224,7 @@ function verifyScreenBindings(frame: ShadowFrame) {
   });
   const maskId = directional[0]?.attachments?.colorViewHandleIds[0];
   expect(maskId).toBeDefined();
-  verifyDepthOnlyProjection(frame);
+  verifyDepthOnlyProjection(frame, 'fs_forward_sun_shadow');
   const opaque = entryWorks(frame, 'fs_forward_sun_shadow');
   expect(opaque.length).toBeGreaterThan(0);
   for (const { bindings } of opaque) {

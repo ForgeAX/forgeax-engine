@@ -88,8 +88,10 @@ const expectedTsrHistoryBytes = (raster: boolean) =>
 function expectedTsrEntries(raster: boolean): readonly string[] {
   const entries = [
     'tsr_measure_opaque',
+    ...(raster ? [] : ['tsr_clear_prev']),
     'tsr_dilate',
     'tsr_analyze',
+    'tsr_compose_translucency',
     'tsr_resurrect_guide',
     'tsr_moire_clamp',
     'tsr_moire_measure',
@@ -304,7 +306,9 @@ async function verifyTsrReplay(input: {
   const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
   const replay = (await openReplay(tape, device)).unwrap();
   try {
-    const attachments = [1, 2, 4, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, input.raster ? 3 : 2];
+    const attachments = input.raster
+      ? [1, 2, 4, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 3]
+      : [1, 1, 4, 5, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 1, 2];
     const inspections = [];
     for (const [index, work] of tsr.entries()) {
       const inspected = (

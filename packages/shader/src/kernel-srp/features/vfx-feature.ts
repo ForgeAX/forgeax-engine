@@ -606,7 +606,6 @@ export function createVfxKernelFeature(
       'kernel.volumetric-fog',
       'kernel.water-advanced',
       'kernel.depth-of-field',
-      'standard-light-shafts',
       'kernel.debug-draw',
     ],
     enabled: options.enabled ?? true,

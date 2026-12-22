@@ -12,6 +12,7 @@ __FX_TPL_0__
 @group(0) @binding(0) var<uniform> u_view: ShadowViewUniform;
 __FX_TPL_1__
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;__FX_TPL_2__
+@group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 
 __FX_TPL_3__

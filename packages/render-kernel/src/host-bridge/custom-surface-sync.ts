@@ -11,8 +11,13 @@ import type {
   KernelResourceKey,
   KernelSceneSource,
   KernelUniformFallbackSurfaceSpec,
+  LumenCustomHitExtraBinding,
 } from '@forgeax/engine-shader/kernel-srp';
-import { buildForwardDepthPrepassCustomWgsl } from '@forgeax/engine-shader/kernel-srp';
+import {
+  buildCustomRtHitEvalWgsl,
+  buildCustomRtWpoDeformWgsl,
+  buildForwardDepthPrepassCustomWgsl,
+} from '@forgeax/engine-shader/kernel-srp';
 import type { MaterialAsset, MaterialParameter, MaterialValue } from '@forgeax/engine-types';
 import type { KernelCustomMaterialLayoutEntry } from '../contract.js';
 import {
@@ -20,7 +25,8 @@ import {
   buildKernel4BglCustomDeferredGbufferWgsl,
   buildKernel4BglCustomGBufferWgsl,
   buildKernel4BglCustomShadowCasterWgsl,
-  buildKernel4BglCustomSurfaceWgsl,
+  buildKernel4BglCustomSurfaceProgram,
+  linkForwardPass,
 } from '../pipeline/shaders.js';
 import { LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE } from '../pso-key.js';
 import { prepareLegacyModulePlan, readCustomPassModuleName } from './custom-surface-legacy.js';
@@ -111,8 +117,12 @@ export interface CustomSurfaceResolution {
   readonly customDepthPrepassShaderKey?: KernelResourceKey | undefined;
   readonly customScreenShadowShaderKey?: KernelResourceKey | undefined;
   readonly customGBufferShaderKey?: KernelResourceKey | undefined;
+  readonly customDeferredGbufferCompactShaderKey?: KernelResourceKey | undefined;
   readonly customDeferredGbufferShaderKey?: KernelResourceKey | undefined;
   readonly customCardCaptureShaderKey?: KernelResourceKey | undefined;
+  readonly customRtHitEvalShaderKey?: KernelResourceKey | undefined;
+  readonly customRtHitEvalExtraBindings?: readonly LumenCustomHitExtraBinding[] | undefined;
+  readonly customRtWpoDeformShaderKey?: KernelResourceKey | undefined;
   readonly customVelocityShaderKey?: KernelResourceKey | undefined;
   readonly forwardOnlyInDeferred?: boolean | undefined;
   readonly extraParams: Float32Array;
@@ -176,16 +186,28 @@ function hashWgslSource(source: string): string {
   return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
-export function readCustomSurfaceModuleName(asset: MaterialAsset): string | undefined {
+export function readCustomSurfaceModuleName(
+  asset: MaterialAsset,
+  passIndex = 0,
+): string | undefined {
   const direct = (asset as { readonly surface?: { readonly module?: string } }).surface?.module;
   if (typeof direct === 'string' && !DEFAULT_STANDARD_SURFACE_MODULES.has(direct)) return direct;
   const passes = 'passes' in asset ? asset.passes : undefined;
+  const pass = passes?.[passIndex] ?? passes?.[0];
   const surface = (
-    passes?.[0]?.program as { readonly moduleSlots?: Readonly<Record<string, string>> } | undefined
+    pass?.program as { readonly moduleSlots?: Readonly<Record<string, string>> } | undefined
   )?.moduleSlots?.surface;
   return typeof surface === 'string' && !DEFAULT_STANDARD_SURFACE_MODULES.has(surface)
     ? surface
     : undefined;
+}
+
+function readInlineSurfaceWgsl(asset: MaterialAsset, passIndex = 0): string | undefined {
+  const passes = 'passes' in asset ? asset.passes : undefined;
+  const pass = passes?.[passIndex] ?? passes?.[0];
+  const tags = pass?.renderState?.tags as Readonly<Record<string, unknown>> | undefined;
+  const raw = tags?.SurfaceWgsl;
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw : undefined;
 }
 
 const PARAM_TYPES: Readonly<
@@ -389,6 +411,20 @@ function cleanNagaOilSurfaceIdentifiers(extracted: string, modSuffix: string): s
     .replace(/\bread_([A-Za-z0-9_]+)X_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'read_$1')
     .replace(/\bsurfaceGeometryNormalX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceGeometryNormal')
     .replace(/\bsurfaceEmissionOnlyX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceEmissionOnly')
+    .replace(/\bsurfaceTriplanarWeightsX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceTriplanarWeights')
+    .replace(/\bsurfacePerturbNormalX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfacePerturbNormal')
+    .replace(
+      /\bsurfaceInstanceCustomDataX_naga_oil_mod_[A-Za-z0-9_]+\b/g,
+      'surfaceInstanceCustomData',
+    )
+    .replace(
+      /\bsurfaceInstanceCustomData3X_naga_oil_mod_[A-Za-z0-9_]+\b/g,
+      'surfaceInstanceCustomData3',
+    )
+    .replace(
+      /\bsurfaceVertexInstanceCustomDataX_naga_oil_mod_[A-Za-z0-9_]+\b/g,
+      'surfaceVertexInstanceCustomData',
+    )
     .replace(/\bmaterialX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'material');
 }
 
@@ -586,6 +622,7 @@ function buildSurfaceV1FsHookWgsl(
   let _fx_uv_fp = vec4<f32>(duv_dx, duv_dy);
   let _fx_mip_bias = clamp(bitcast<f32>(u_view.view_flags.z), -16.0, 15.99);
 ${basis}
+  let _fx_inst_meta = _fx_instance_meta(in.obj_meta.w);
   let _fx_in = SurfaceInput(
     in.local_pos,
     in.world_pos,
@@ -601,6 +638,10 @@ ${basis}
     _fx_obj_to_world,
     _fx_frame_time,
     _fx_mip_bias,
+    bitcast<f32>(_fx_inst_meta.x),
+    in.tint.rgb,
+    _fx_inst_meta.z,
+    _fx_inst_meta.y,
   );
 ${SURFACE_EVAL_ASSIGN_WGSL}
 `;
@@ -635,6 +676,10 @@ ${basis}
     _fx_obj_to_world,
     _fx_frame_time,
     _fx_mip_bias,
+    0.0,
+    vec3<f32>(1.0),
+    0u,
+    0u,
   );
 ${SURFACE_EVAL_ASSIGN_WGSL}`;
 }
@@ -748,6 +793,18 @@ export interface ResolvedCustomSurfaceVelocityProgram {
   packValues(values: Readonly<Record<string, MaterialValue | null | undefined>>): Float32Array;
 }
 
+export function customSurfaceDefinesFinishHook(
+  asset: MaterialAsset | undefined,
+  shaderRegistry: ShaderSourceProviderLike | undefined,
+): boolean {
+  if (asset === undefined) return false;
+  const surfaceModule = readCustomSurfaceModuleName(asset);
+  if (surfaceModule === undefined) return false;
+  const rawWgsl = resolveSurfaceModuleWgsl(surfaceModule, shaderRegistry);
+  if (rawWgsl === undefined) return false;
+  return /\bfn\s+finish_surface\s*\(/.test(stripWgslCommentsLocal(rawWgsl));
+}
+
 export function resolveCustomSurfaceVelocityProgram(
   asset: MaterialAsset | undefined,
   shaderRegistry: ShaderSourceProviderLike | undefined,
@@ -778,7 +835,7 @@ export function resolveCustomSurfaceVelocityProgram(
     'finish_surface',
   ]);
   const slots = buildParamSlots(asset.parameters, vertexOnlyWgsl);
-  const switches = readSurfacePreambleSwitches(asset);
+  const switches = { ...readSurfacePreambleSwitches(asset), instancePayload: false };
   const extraVec4Count = Math.max(1, slots.length);
   const paramsWgsl = buildParamsStructAndUnpackerWgsl(slots).replace(
     /\bu_mat\.extra\b/g,
@@ -831,12 +888,12 @@ function buildSurfaceV1VaryingsAndDeform(
   if (skinnedBasis)
     vsExtraLines.push('  out._fx_wc0 = c0;', '  out._fx_wc1 = c1;', '  out._fx_wc2 = c2;');
   const vsDeformWgsl = hasDeformVertex
-    ? `  let _fx_vs_in = SurfaceVertexInput(local_pos, local_n, uv, uv, uv, uv, uv, uv, uv, uv, ${timeExpr});\n  let _fx_vs_out = deform_vertex(_fx_vs_in);\n  local_pos = _fx_vs_out.positionOS;\n  local_n = _fx_vs_out.normalOS;`
+    ? `  let _fx_vs_inst_meta = _fx_instance_meta(s_instance_rows[inst]);\n  let _fx_vs_in = SurfaceVertexInput(local_pos, local_n, uv, uv, uv, uv, uv, uv, uv, uv, ${timeExpr}, bitcast<f32>(_fx_vs_inst_meta.x), _fx_vs_inst_meta.z, _fx_vs_inst_meta.y);\n  let _fx_vs_out = deform_vertex(_fx_vs_in);\n  local_pos = _fx_vs_out.positionOS;\n  local_n = _fx_vs_out.normalOS;`
     : undefined;
   const vsPrevDeformWgsl = motion.hasDeformVertexPrevious
-    ? `  let _fx_prev_vs_in = SurfaceVertexInput(pos, normal, uv, uv, uv, uv, uv, uv, uv, uv, u_view.frame_time_viewport.y);\n  prev_local_pos = deform_vertex_previous(_fx_prev_vs_in);`
+    ? `  let _fx_prev_inst_meta = _fx_instance_meta(s_instance_rows[inst]);\n  let _fx_prev_vs_in = SurfaceVertexInput(pos, normal, uv, uv, uv, uv, uv, uv, uv, uv, u_view.frame_time_viewport.y, bitcast<f32>(_fx_prev_inst_meta.x), _fx_prev_inst_meta.z, _fx_prev_inst_meta.y);\n  prev_local_pos = deform_vertex_previous(_fx_prev_vs_in);`
     : motion.vertexUsesFrameTime
-      ? `  let _fx_prev_vs_in = SurfaceVertexInput(pos, normal, uv, uv, uv, uv, uv, uv, uv, uv, u_view.frame_time_viewport.y);\n  prev_local_pos = deform_vertex(_fx_prev_vs_in).positionOS;`
+      ? `  let _fx_prev_inst_meta = _fx_instance_meta(s_instance_rows[inst]);\n  let _fx_prev_vs_in = SurfaceVertexInput(pos, normal, uv, uv, uv, uv, uv, uv, uv, uv, u_view.frame_time_viewport.y, bitcast<f32>(_fx_prev_inst_meta.x), _fx_prev_inst_meta.z, _fx_prev_inst_meta.y);\n  prev_local_pos = deform_vertex(_fx_prev_vs_in).positionOS;`
       : undefined;
   return {
     extraVaryings,
@@ -853,6 +910,7 @@ function readSurfacePreambleSwitches(asset: MaterialAsset): SurfaceV1PreambleSwi
     hair: sw?.hair === true,
     thinTranslucent: sw?.thinTranslucent === true,
     subsurface: sw?.subsurface === true || sw?.preintegratedSkin === true,
+    instancePayload: true,
   };
 }
 
@@ -918,7 +976,8 @@ function buildEcsVisibilitySurfaceSpec(
   hasFinishSurface: boolean,
   extraVec4Count: number,
 ): import('../pipeline/visibility-buffer/index.js').VisibilityCustomSurfaceExtraSpec | undefined {
-  if (hasFinishSurface) return undefined;
+  if (hasFinishSurface || /\bsurfacePerturbNormal\s*\(/.test(stripWgslCommentsLocal(preprocessed)))
+    return undefined;
   const extraComputeBindings: import('../pipeline/visibility-buffer/index.js').CompactShadeBindingEntry[] =
     [];
   if (extraTex !== undefined) {
@@ -956,6 +1015,28 @@ function buildEcsVisibilitySurfaceSpec(
   };
 }
 
+function buildDefaultSurfaceDataHelperWgsl(switches: SurfaceV1PreambleSwitches): string {
+  const extraInit: string[] = [];
+  if (switches.eye) extraInit.push('vec4<f32>(0.0, 0.0, 1.0, 0.0)');
+  if (switches.hair) extraInit.push('input.tangentWS.xyz');
+  if (switches.thinTranslucent) extraInit.push('vec4<f32>(1.0)');
+  if (switches.subsurface) extraInit.push('vec4<f32>(1.0)');
+  const extraFieldsStr = extraInit.length > 0 ? `, ${extraInit.join(', ')}` : '';
+  return `fn default_surface_data(input: SurfaceInput) -> SurfaceData {
+  return SurfaceData(
+    u_mat.albedo.rgb * input.vertexColor.rgb,
+    input.vertexNormalWS,
+    saturate(u_mat.pbr_params.y),
+    clamp(u_mat.pbr_params.x, 0.045, 1.0),
+    u_mat.emissive_occ.rgb,
+    1.0,
+    saturate(u_mat.albedo.a * input.vertexColor.a),
+    u_mat.pbr_params.z,
+    0.0${extraFieldsStr}
+  );
+}`;
+}
+
 function buildSurfaceV1Plan(
   asset: MaterialAsset,
   surfaceModule: string,
@@ -973,7 +1054,9 @@ function buildSurfaceV1Plan(
   const usesTime = /\bframeTime\b/.test(preprocessed);
   const motion = analyzeCustomSurfaceVertexMotion(preprocessed);
   const hasDeformVertex = motion.hasDeformVertex;
-  const hasFinishSurface = /\bfn\s+finish_surface\s*\(/.test(stripWgslCommentsLocal(preprocessed));
+  const cleanPreprocessed = stripWgslCommentsLocal(preprocessed);
+  const hasFinishSurface = /\bfn\s+finish_surface\s*\(/.test(cleanPreprocessed);
+  const hasOwnDefaultSurfaceData = /\bfn\s+default_surface_data\s*\(/.test(cleanPreprocessed);
   const isSkinned = detectSurfaceAssetSkinned(asset);
   const switches = readSurfacePreambleSwitches(asset);
   const switchSig = `${Number(Boolean(switches.eye))}${Number(Boolean(switches.hair))}${Number(Boolean(switches.thinTranslucent))}${Number(Boolean(switches.subsurface))}`;
@@ -985,8 +1068,28 @@ function buildSurfaceV1Plan(
   const timeExpr = timeSlot !== undefined ? `u_mat.extra[${timeSlot}].x` : '0.0';
   const vd = buildSurfaceV1VaryingsAndDeform(extraUvs, motion, skinnedBasis, timeExpr);
   const rewritten = preprocessed.replace(/(?<![.\w])material\./g, '_fx_surface_params().');
-  const helperWgsl = `${buildSurfaceV1PreambleWgsl(switches)}\n${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
+  const defaultHelperWgsl = hasOwnDefaultSurfaceData
+    ? ''
+    : `${buildDefaultSurfaceDataHelperWgsl(switches)}\n`;
+  const fragmentSwitches: SurfaceV1PreambleSwitches = { ...switches, fragmentDerivatives: true };
+  const helperWgsl = `${buildSurfaceV1PreambleWgsl(fragmentSwitches)}\n${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
+  const rtHelperWgsl = `${buildSurfaceV1PreambleWgsl({ ...switches, fragmentDerivatives: false })}\n${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
+  const vertexOnlyPreprocessed = hasDeformVertex
+    ? stripNamedWgslFunctions(preprocessed, ['evaluate_surface', 'finish_surface'])
+    : '';
+  const vertexHelperWgsl = hasDeformVertex
+    ? `${buildSurfaceV1PreambleWgsl({ ...switches, fragmentDerivatives: false })}\n${buildParamsStructAndUnpackerWgsl(slots)}\n${vertexOnlyPreprocessed.replace(/(?<![.\w])material\./g, '_fx_surface_params().')}`
+    : undefined;
   const uniformTimeExpr = timeSlot !== undefined ? `u_custom_params.extra[${timeSlot}].x` : '0.0';
+  const uniformSwitches: SurfaceV1PreambleSwitches = {
+    ...switches,
+    instancePayload: false,
+    fragmentDerivatives: true,
+  };
+  const uniformHelperWgsl = `${buildSurfaceV1PreambleWgsl(uniformSwitches)}\n${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
+  const uniformVsDeformWgsl = hasDeformVertex
+    ? `  let _fx_vs_in = SurfaceVertexInput(local_pos, local_n, uv, uv, uv, uv, uv, uv, uv, uv, ${uniformTimeExpr}, 0.0, 0u, 0u);\n  let _fx_vs_out = deform_vertex(_fx_vs_in);\n  local_pos = _fx_vs_out.positionOS;\n  local_n = _fx_vs_out.normalOS;`
+    : undefined;
   const visibilitySurfaceSpec = buildEcsVisibilitySurfaceSpec(
     extraTex,
     slots,
@@ -1002,40 +1105,29 @@ function buildSurfaceV1Plan(
     extraTex,
     hasDeformVertex,
     hasFinishSurface,
+    hasSubsurfaceField: switches.subsurface === true,
     isSkinned,
     timeSlot,
     extraVec4Count,
     mentionsAlphaClip: /alphaClipThreshold/.test(preprocessed),
     helperWgsl,
+    rtHelperWgsl,
+    vertexHelperWgsl,
     fsHookWgsl: `  let _fx_frame_time = ${timeExpr};\n${buildSurfaceV1FsHookWgsl(extraUvs, hasDeformVertex, skinnedBasis)}`,
     uniformFallbackSurface: buildUniformFallbackSurfaceSpec(
       sig,
       extraVec4Count,
-      helperWgsl,
+      uniformHelperWgsl,
       extraUvs,
       hasDeformVertex,
       skinnedBasis,
       uniformTimeExpr,
-      vd,
+      { ...vd, vsDeformWgsl: uniformVsDeformWgsl },
       hasFinishSurface,
       extraTex,
     ),
     ...vd,
   };
-}
-
-function adaptDeferredGbufferCustomWgsl(rawWgsl: string): string {
-  return rawWgsl
-    .replace('  let alpha = clamp(', '  var alpha = clamp(')
-    .replace(
-      '  let temporal_out = packSceneTemporalV1WithValidity(',
-      '  var temporal_out = packSceneTemporalV1WithValidity(',
-    )
-    .replace(
-      '  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));',
-      '  var alpha_cutoff = u_mat.pbr_params.z;\n  var emissive = u_mat.emissive_occ.rgb * emissive_tex;\n  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));',
-    )
-    .replace('  let emissive = u_mat.emissive_occ.rgb * emissive_tex;\n', '');
 }
 
 export class KernelCustomSurfaceSync {
@@ -1127,12 +1219,55 @@ export class KernelCustomSurfaceSync {
     return this.compiledShaders.has(ck) ? ck : undefined;
   }
 
+  private registerDeferredGbufferVariant(
+    source: KernelSceneSource,
+    shaderKey: string,
+    plan: ReturnType<typeof buildSurfaceV1Plan>,
+    opts: Parameters<typeof buildKernel4BglCustomDeferredGbufferWgsl>[0],
+    compact: boolean,
+  ): string {
+    if (this.compiledShaders.has(shaderKey)) return shaderKey;
+    const wgsl = buildKernel4BglCustomDeferredGbufferWgsl(opts, compact);
+    const temporalOpts = {
+      ...opts,
+      ...(plan.vsPrevDeformWgsl === undefined ? {} : { vsPrevDeformWgsl: plan.vsPrevDeformWgsl }),
+    };
+    const fragmentEntryPoint = compact ? 'fs_gbuffer_compact' : 'fs_gbuffer';
+    const baseColors: readonly GPUTextureFormat[] = compact
+      ? ['rgba16float', 'r32uint', 'r32uint', 'r32uint', 'r32uint']
+      : ['rgba16float', 'rg32uint', 'r32uint', 'r32uint', 'r32uint', 'rg32uint'];
+    const r = source.registerCustomShader(shaderKey, wgsl, {
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint,
+      ...(plan.isSkinned ? { skinned: true } : {}),
+      colorFormats: [...baseColors],
+      ...(plan.extraTex === undefined ? {} : { customMaterialLayout: plan.extraTex.layout }),
+      temporalVariant: {
+        key: `${shaderKey}:temporal`,
+        build: () => ({
+          code: buildKernel4BglCustomDeferredGbufferWgsl(temporalOpts, compact, true),
+          options: {
+            vertexEntryPoint: 'vs_main',
+            fragmentEntryPoint,
+            layoutFamilyId: LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE,
+            ...(plan.isSkinned ? { skinned: true } : {}),
+            colorFormats: [...baseColors, 'rgba16float'],
+            ...(plan.extraTex === undefined ? {} : { customMaterialLayout: plan.extraTex.layout }),
+          },
+        }),
+      },
+    });
+    if (r.ok) this.compiledShaders.set(shaderKey, shaderKey);
+    return shaderKey;
+  }
+
   private registerGbufferCompanions(
     source: KernelSceneSource,
     baseKey: string,
     plan: ReturnType<typeof buildSurfaceV1Plan>,
   ): {
     readonly customGBufferShaderKey?: KernelResourceKey;
+    readonly customDeferredGbufferCompactShaderKey?: KernelResourceKey | undefined;
     readonly customDeferredGbufferShaderKey?: KernelResourceKey;
     readonly customCardCaptureShaderKey?: KernelResourceKey;
   } {
@@ -1160,52 +1295,88 @@ export class KernelCustomSurfaceSync {
       });
       if (r.ok) this.compiledShaders.set(fgk, fgk);
     }
-    const dgk = `${baseKey}:gbuf`;
-    if (!this.compiledShaders.has(dgk)) {
-      const wgsl = adaptDeferredGbufferCustomWgsl(buildKernel4BglCustomDeferredGbufferWgsl(opts));
-      const temporalOpts = {
-        ...opts,
-        ...(plan.vsPrevDeformWgsl === undefined ? {} : { vsPrevDeformWgsl: plan.vsPrevDeformWgsl }),
-      };
-      const r = source.registerCustomShader(dgk, wgsl, {
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_gbuffer',
-        ...(plan.isSkinned ? { skinned: true } : {}),
-        colorFormats: ['rgba16float', 'rg32uint', 'r32uint', 'r32uint', 'r32uint', 'rg32uint'],
-        ...(plan.extraTex === undefined ? {} : { customMaterialLayout: plan.extraTex.layout }),
-        temporalVariant: {
-          key: `${dgk}:temporal`,
-          build: () => ({
-            code: adaptDeferredGbufferCustomWgsl(
-              buildKernel4BglCustomDeferredGbufferWgsl(temporalOpts, false, true),
-            ),
-            options: {
-              vertexEntryPoint: 'vs_main',
-              fragmentEntryPoint: 'fs_gbuffer',
-              layoutFamilyId: LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE,
-              ...(plan.isSkinned ? { skinned: true } : {}),
-              colorFormats: [
-                'rgba16float',
-                'rg32uint',
-                'r32uint',
-                'r32uint',
-                'r32uint',
-                'rg32uint',
-                'rgba16float',
-              ],
-              ...(plan.extraTex === undefined
-                ? {}
-                : { customMaterialLayout: plan.extraTex.layout }),
-            },
-          }),
-        },
-      });
-      if (r.ok) this.compiledShaders.set(dgk, dgk);
-    }
+    const dgk = this.registerDeferredGbufferVariant(source, `${baseKey}:gbuf`, plan, opts, false);
+    const dgkCompact = this.registerDeferredGbufferVariant(
+      source,
+      `${baseKey}:gbuf:compact`,
+      plan,
+      opts,
+      true,
+    );
     return {
       ...(this.compiledShaders.has(fgk) ? { customGBufferShaderKey: fgk } : {}),
       ...(this.compiledShaders.has(dgk) ? { customDeferredGbufferShaderKey: dgk } : {}),
+      ...(this.compiledShaders.has(dgkCompact)
+        ? { customDeferredGbufferCompactShaderKey: dgkCompact }
+        : {}),
       ...(cardKey === undefined ? {} : { customCardCaptureShaderKey: cardKey }),
+    };
+  }
+
+  private registerRtHitEvalCompanion(
+    source: KernelSceneSource,
+    baseKey: string,
+    plan: ReturnType<typeof buildSurfaceV1Plan>,
+  ): {
+    readonly customRtHitEvalShaderKey?: KernelResourceKey;
+    readonly customRtHitEvalExtraBindings?: readonly LumenCustomHitExtraBinding[];
+    readonly customRtWpoDeformShaderKey?: KernelResourceKey;
+  } {
+    const hk = `${baseKey}:rt-hit-eval`;
+    const extraBindings: LumenCustomHitExtraBinding[] = [];
+    if (plan.extraTex !== undefined) {
+      for (const le of plan.extraTex.layout) {
+        if (le.binding >= 7) {
+          extraBindings.push({ binding: 7 + le.binding, sourceGroup1Binding: le.binding });
+        }
+      }
+    }
+    if (!this.compiledShaders.has(hk)) {
+      const wgsl = buildCustomRtHitEvalWgsl({
+        helperWgsl: plan.rtHelperWgsl,
+        extraTexWgsl: plan.extraTex?.wgsl,
+        extraVec4Count: plan.extraVec4Count,
+        timeSlot: plan.timeSlot,
+        hasFinishSurface: plan.hasFinishSurface,
+        hasSubsurfaceField: plan.hasSubsurfaceField,
+      });
+      if (wgsl !== undefined) {
+        const r = source.registerCustomShader(hk, wgsl, {
+          computeEntryPoint: 'cs_eval_hit_surface',
+          layoutFamilyId: 0,
+          lazy: true,
+          label: `rt-hit-eval:${baseKey}`,
+        });
+        if (r.ok) this.compiledShaders.set(hk, hk);
+      }
+    }
+    let wpoKey: KernelResourceKey | undefined;
+    if (plan.hasDeformVertex && !plan.isSkinned && plan.vertexHelperWgsl !== undefined) {
+      const wk = `${baseKey}:rt-wpo-deform`;
+      if (!this.compiledShaders.has(wk)) {
+        const wpoWgsl = buildCustomRtWpoDeformWgsl({
+          vertexHelperWgsl: plan.vertexHelperWgsl,
+          extraVec4Count: plan.extraVec4Count,
+          timeSlot: plan.timeSlot,
+        });
+        if (wpoWgsl !== undefined) {
+          const r = source.registerCustomShader(wk, wpoWgsl, {
+            computeEntryPoint: 'cs_rt_wpo_deform',
+            layoutFamilyId: 0,
+            lazy: true,
+            label: `rt-wpo-deform:${baseKey}`,
+          });
+          if (r.ok) this.compiledShaders.set(wk, wk);
+        }
+      }
+      if (this.compiledShaders.has(wk)) wpoKey = wk;
+    }
+    return {
+      ...(this.compiledShaders.has(hk) ? { customRtHitEvalShaderKey: hk } : {}),
+      ...(this.compiledShaders.has(hk) && extraBindings.length > 0
+        ? { customRtHitEvalExtraBindings: extraBindings }
+        : {}),
+      ...(wpoKey === undefined ? {} : { customRtWpoDeformShaderKey: wpoKey }),
     };
   }
 
@@ -1249,6 +1420,7 @@ export class KernelCustomSurfaceSync {
       ...(shadowKey === undefined ? {} : { customShadowShaderKey: shadowKey }),
       ...(prepassKey === undefined ? {} : { customDepthPrepassShaderKey: prepassKey }),
       ...this.registerGbufferCompanions(source, baseKey, plan),
+      ...this.registerRtHitEvalCompanion(source, baseKey, plan),
     };
   }
 
@@ -1259,7 +1431,7 @@ export class KernelCustomSurfaceSync {
   ): KernelResourceKey | undefined {
     const cached = this.compiledShaders.get(plan.sig);
     if (cached !== undefined) return cached;
-    const fullWgsl = buildKernel4BglCustomSurfaceWgsl({
+    const fullWgsl = buildKernel4BglCustomSurfaceProgram({
       skinned: plan.isSkinned,
       forwardExtras,
       extraVec4Count: plan.extraVec4Count,
@@ -1288,7 +1460,10 @@ export class KernelCustomSurfaceSync {
     if (!reg.ok) return undefined;
     this.compiledShaders.set(plan.sig, plan.key);
     this.shaderSlots.set(plan.key, plan.slots);
-    this.shaderWgslByKey.set(plan.key, fullWgsl);
+    this.shaderWgslByKey.set(
+      plan.key,
+      source.getCustomShaderCode?.(plan.key) ?? linkForwardPass(fullWgsl, false).code,
+    );
     if (plan.timeSlot !== undefined) this.shaderTimeSlots.set(plan.key, plan.timeSlot);
     return plan.key;
   }
@@ -1302,8 +1477,10 @@ export class KernelCustomSurfaceSync {
     cookedArtifactKey: string | undefined,
     templateSources: MaterialTemplateSourcesLike | undefined,
     vals: Readonly<Record<string, MaterialValue | null | undefined>>,
+    passIndex = 0,
   ): CustomSurfaceResolution | undefined {
     const rawWgsl =
+      readInlineSurfaceWgsl(asset, passIndex) ??
       templateSources?.project?.[surfaceModule] ??
       templateSources?.engine?.[surfaceModule] ??
       resolveSurfaceModuleWgsl(surfaceModule, provider) ??
@@ -1515,7 +1692,7 @@ export class KernelCustomSurfaceSync {
     ) {
       return true;
     }
-    if (passIndex === 0 && readCustomSurfaceModuleName(asset) !== undefined) return true;
+    if (readCustomSurfaceModuleName(asset, passIndex) !== undefined) return true;
     return readCustomPassModuleName(asset, passIndex) !== undefined;
   }
 
@@ -1557,7 +1734,7 @@ export class KernelCustomSurfaceSync {
         );
       }
     }
-    const surfaceModule = passIndex === 0 ? readCustomSurfaceModuleName(asset) : undefined;
+    const surfaceModule = readCustomSurfaceModuleName(asset, passIndex);
     if (surfaceModule !== undefined) {
       return tryBoth((p) =>
         this.resolveWithProvider(
@@ -1569,6 +1746,7 @@ export class KernelCustomSurfaceSync {
           cookedArtifactKey,
           templateSources,
           vals,
+          passIndex,
         ),
       );
     }

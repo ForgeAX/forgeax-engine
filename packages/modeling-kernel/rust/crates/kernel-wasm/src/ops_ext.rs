@@ -2616,6 +2616,18 @@ fn decode_weighted_transform(
             degrees: p1,
             pivot: [px, py, pz],
         }),
+        3 => {
+            let ptr = p0 as u32;
+            let raw = unsafe { input_slice::<f64>(ptr, 16) };
+            let mut matrix = [0.0f64; 12];
+            matrix.copy_from_slice(&raw[..12]);
+            let explicit_pivot = if raw[12] != 0.0 {
+                Some([raw[13], raw[14], raw[15]])
+            } else {
+                None
+            };
+            WeightedTransform::from_matrix(matrix, explicit_pivot)
+        }
         _ => Err(KernelError::invalid_value("kind", "unknown transform kind")),
     }
 }

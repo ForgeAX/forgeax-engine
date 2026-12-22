@@ -4,6 +4,7 @@
 
 import {
   type AssetRegistry,
+  assertMaterialStaticSelection,
   defineAssetKind,
   type MaterialRenderProjection,
 } from '@forgeax/engine-assets-runtime';
@@ -257,10 +258,21 @@ export function createReceivedAssetTable(options: ReceivedAssetTableOptions): Re
       return true;
     }
     if (!clearedMaterialProjections.has(sourceHandle)) return true;
-    const switches = (value as { readonly staticSwitches?: Record<string, unknown> })
+    const switches = (value as { readonly staticSwitches?: MaterialAsset['staticSwitches'] })
       .staticSwitches;
     if (switches === undefined || Object.keys(switches).length === 0) return true;
     const refusedGuid = guid ?? guids.get(sourceHandle);
+    try {
+      assertMaterialStaticSelection(
+        switches,
+        undefined,
+        refusedGuid ?? '<unpublished-static-material>',
+        value as MaterialAsset,
+      );
+      return true;
+    } catch {
+      // Truly uncooked static selection remains refused fail-fast.
+    }
     release(sourceHandle);
     clearedMaterialProjections.add(sourceHandle);
     refusedAssets.set(sourceHandle, {

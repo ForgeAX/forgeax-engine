@@ -1,4 +1,5 @@
 import { type Model, model, type OpReport, type Tuple3 } from '@forgeax/engine-modeling';
+import { buildPipeNetwork } from '@forgeax/engine-modeling/recipes';
 import { sectionDeviations, spine, spineDeviations } from '../../src/__tests__/weld-measure.ts';
 import type { SessionFactory } from '../case/record.ts';
 
@@ -68,10 +69,10 @@ function checked(report: OpReport): void {
 /** Soft tee, welded tee, welded manifold, welded frame, box UVs last. */
 export function buildPipeWeld(session: SessionFactory = () => model()): Model {
   const soft = session('soft');
-  checked(soft.pipeNetwork({ ...TEE, radius: C128.run, ringSegments: 8 }));
+  checked(buildPipeNetwork(soft, { ...TEE, radius: C128.run, ringSegments: 8 }));
   const tee = session('tee');
   checked(
-    tee.pipeNetwork({
+    buildPipeNetwork(tee, {
       ...TEE,
       radius: C128.run,
       ringSegments: C128.ringSegments,
@@ -80,7 +81,7 @@ export function buildPipeWeld(session: SessionFactory = () => model()): Model {
   );
   const manifold = session('manifold');
   checked(
-    manifold.pipeNetwork({
+    buildPipeNetwork(manifold, {
       ...MANIFOLD,
       radius: C128.run,
       ringSegments: C128.ringSegments,
@@ -89,7 +90,7 @@ export function buildPipeWeld(session: SessionFactory = () => model()): Model {
   );
   const frame = session('frame');
   checked(
-    frame.pipeNetwork({
+    buildPipeNetwork(frame, {
       ...FRAME,
       radius: C128.run,
       ringSegments: C128.ringSegments,

@@ -1197,9 +1197,9 @@ function receiveConfiguration(message: ConfigurationApplyRequest): void {
   if (result.ok) {
     currentConfiguration = message.plan;
     renderPipelineCapacity = renderPipelineCapacityOf(
-      message.plan.settings.execution?.renderPipelineCapacity ??
-        message.plan.rendering.profile.quality?.renderPipelineCapacity ??
-        initialDiagnosticsPipelineCapacity,
+      initialDiagnosticsPipelineCapacity,
+      message.plan,
+      'apply',
     );
   }
   const gi = result.ok ? readLocalGiDiagnostics(renderer) : undefined;
@@ -1320,9 +1320,8 @@ function adoptInitPolicies(message: InitMessage): void {
   renderTaskYield = message.renderTaskYield ?? 'none';
   initialDiagnosticsPipelineCapacity = message.renderPipelineCapacity;
   renderPipelineCapacity = renderPipelineCapacityOf(
-    message.startup?.settings.execution?.renderPipelineCapacity ??
-      message.startup?.rendering.profile.quality?.renderPipelineCapacity ??
-      message.renderPipelineCapacity,
+    message.renderPipelineCapacity,
+    message.startup,
   );
   gpuPassTimingEnabled = message.gpuPassTiming !== undefined;
   gpuPassTimingSkippedFrames = 0;

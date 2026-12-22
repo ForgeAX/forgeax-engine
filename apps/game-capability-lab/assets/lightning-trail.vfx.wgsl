@@ -19,6 +19,6 @@ fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   _ = parameters.intensity;
   (*particle).velocity.y += sin(f32(ctx.tick) * 0.18 + f32(ctx.particleId)) * 0.012;
   vfx_integrate(ctx, particle);
-  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let life = saturate((*particle).age / (*particle).lifetime);
   (*particle).color.a = 1.0 - life;
 }

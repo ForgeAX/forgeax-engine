@@ -246,9 +246,11 @@ it('reflects +Y sky on the upper hemisphere and -Y ground on the lower hemispher
     if (cubeTex !== undefined) {
       const lastWorkIndex = model.works.length - 1;
       const replay = (await openReplayOnGpu(decoded, navigator.gpu)).unwrap();
+      const cubeBaseSize =
+        (cubeTex.create.desc as { readonly size?: { readonly width?: number } }).size?.width ?? 64;
       try {
         for (const mipLevel of [0, 1]) {
-          const sz = 64 >> mipLevel;
+          const sz = cubeBaseSize >> mipLevel;
           const faceStats: Array<{
             top: readonly [number, number, number];
             mid: readonly [number, number, number];

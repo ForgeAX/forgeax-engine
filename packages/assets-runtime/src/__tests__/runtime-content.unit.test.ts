@@ -1,7 +1,7 @@
 import { defineComponent, World } from '@forgeax/engine-ecs';
 import {
   buildMeshCardLayout,
-  buildVisibilityDistanceField,
+  buildMeshDistanceField,
   createBoxGeometry,
   deriveVertexLayoutProjection,
 } from '@forgeax/engine-geometry';
@@ -87,9 +87,9 @@ test('mesh writes isolate input and retire geometry-derived attachments while fi
     ).unwrap(),
     distanceField: {
       ...(
-        await buildVisibilityDistanceField(positions, geometry.indices, {
-          voxelSize: 0.5,
-          triangleSidedness: new Uint8Array(geometry.indices.length / 3),
+        await buildMeshDistanceField(positions, geometry.indices, {
+          resolution: 8,
+          twoSided: false,
         })
       ).unwrap(),
       sectionSidedness: geometry.submeshes.map(() => 0 as const),

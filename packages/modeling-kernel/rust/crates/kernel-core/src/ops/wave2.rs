@@ -261,6 +261,7 @@ pub fn mirror(mesh: &mut EditMesh, axis: u8, weld_distance: f64) -> Result<usize
     }
 
     let scratch = mesh.clone();
+    let patch_offset = scratch.domain_patch_count();
     let mut copies = Vec::with_capacity(faces.len());
     for &f in &faces {
         let lp = scratch.face_vertices(f);
@@ -279,7 +280,16 @@ pub fn mirror(mesh: &mut EditMesh, axis: u8, weld_distance: f64) -> Result<usize
         for (i, &nh) in new_halves.iter().enumerate() {
             for kind in CornerChannelKind::ALL {
                 if let Some(val) = scratch.corner(kind, rev_halves[i]) {
-                    mesh.set_corner(kind, nh, val);
+                    if kind == CornerChannelKind::Domain {
+                        let remapped = [
+                            (val[0].round() as i32 + patch_offset as i32) as f32,
+                            val[1],
+                            val[2],
+                        ];
+                        mesh.set_corner(kind, nh, &remapped);
+                    } else {
+                        mesh.set_corner(kind, nh, val);
+                    }
                 }
             }
         }
@@ -293,6 +303,9 @@ pub fn mirror(mesh: &mut EditMesh, axis: u8, weld_distance: f64) -> Result<usize
         }
         let [a, b] = scratch.edge_vertices(e);
         set_edge_flags_between(mesh, image[&a], image[&b], ef);
+    }
+    if patch_offset > 0 {
+        mesh.patch_count = patch_offset * 2;
     }
     Ok(copies.len())
 }

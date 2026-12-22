@@ -66,6 +66,18 @@ export type ClusterLodRejectionReason =
 /**
  * Decoded or direct GPU-ready Cluster LOD hierarchy tables matching `ClusterLodBin v1` byte-for-byte.
  */
+export interface ClusterLodMaterialRangeItem {
+  readonly materialIndex: number;
+  readonly firstTriangle: number;
+  readonly triangleCount: number;
+}
+
+export interface ClusterLodFallbackSubmeshItem {
+  readonly firstIndex: number;
+  readonly indexCount: number;
+  readonly materialSlot: number;
+}
+
 export interface ClusterLodAssetTables {
   readonly generation?: number | undefined;
   readonly groupCount: number;
@@ -77,12 +89,17 @@ export interface ClusterLodAssetTables {
   readonly groupsBytes: Uint8Array;
   readonly levelsBytes: Uint8Array;
   readonly clustersBytes: Uint8Array;
+  /** Optional static FXCL raster metadata indexed by the original cluster ID. */
+  readonly rasterBoundsBytes?: Uint8Array | undefined;
   readonly inputsBytes: Uint8Array;
   readonly indices: Uint32Array;
   readonly fallbackIndices: Uint32Array;
   readonly boundsMin?: readonly [number, number, number] | undefined;
   readonly boundsMax?: readonly [number, number, number] | undefined;
   readonly boundsSphere?: readonly [number, number, number, number] | undefined;
+  readonly materialSlots?: readonly number[] | undefined;
+  readonly fallbackSubmeshes?: readonly ClusterLodFallbackSubmeshItem[] | undefined;
+  readonly clusterMaterialRanges?: readonly (readonly ClusterLodMaterialRangeItem[])[] | undefined;
 }
 
 export type ClusterLodMotionHistoryMode = 'rigid-transform' | 'cut-signature';
@@ -94,6 +111,8 @@ export interface ClusterLodFrameOptions {
   readonly targetPixelsPerEdge?: number | undefined;
   readonly shadowTargetPixelsPerEdge?: number | undefined;
   readonly maxShadowInstances?: number | undefined;
+  /** Reuse submitted flat orthographic shadow index streams with identical selection inputs. */
+  readonly reuseShadowCuts?: boolean | undefined;
   readonly overrideProjectedScale?: number | undefined;
   readonly outputCapacityOverride?: number | undefined;
   /** Optional per-batch storage byte budget cap (`<= 64 MiB`) used to force deterministic multi-chunk splitting. */
@@ -105,6 +124,7 @@ export interface ClusterLodFrameOptions {
   /** CPU pre-dispatch selection estimator: `'full-cpu-cut'` (V2 default exact per-group/cluster walk) or `'tier-proxy'` (lazy O(1) spatial-error proxy, requires `'rigid-transform'`). */
   readonly cpuSelectionMode?: ClusterLodCpuSelectionMode | undefined;
   /** GPU cluster emission traversal mode: `'flat'` (V2 default full cluster scan) or `'hierarchy-frustum'` (Stage 1C lazy spatial BVH + frustum cull + compact visible-cluster records). */
+  readonly twoPassOcclusion?: boolean | undefined;
   readonly gpuTraversalMode?: ClusterLodGpuTraversalMode | undefined;
   /** Optional cap on visible cluster records per instance in `'hierarchy-frustum'` mode (for bounded-queue overflow testing). */
   readonly maxVisibleClustersOverride?: number | undefined;
@@ -127,10 +147,13 @@ export interface ClusterLodViewInput {
   readonly isOrthographic: boolean;
   readonly targetPixelsPerEdge?: number | undefined;
   readonly maxShadowInstances?: number | undefined;
-  readonly decisionsOnly?: boolean | undefined;
+  /** For directional shadow windows. Evaluate the cut in the window culler. */
+  readonly orthographicCutOnly?: boolean | undefined;
 }
 
 export interface ClusterLodPreparedInstanceDraw {
+  /** @internal Frame-local command encoding bits for main-view counter readback. */
+  encodedConsumers?: number | undefined;
   readonly instanceKey: string;
   readonly batchKey?: string | undefined;
   readonly capacityTier?: number | undefined;
@@ -140,11 +163,15 @@ export interface ClusterLodPreparedInstanceDraw {
   readonly meshId: MeshId;
   readonly materialId: MaterialId;
   readonly shaderProgramId: ShaderProgramId;
+  readonly baseQueue?: number | undefined;
   readonly renderStateBits: number;
   readonly vertexLayoutId: number;
   readonly vertexStrideBytes: number;
   readonly hasSplitStreams: boolean;
+  readonly submeshIndex?: number | undefined;
+  readonly materialSlot?: number | undefined;
   readonly outputCapacity: number;
+  readonly fallbackFirstIndex?: number | undefined;
   readonly fallbackIndexCount: number;
   readonly selectedIndexBuffer: BufferId;
   readonly selectedFirstIndex: number;
@@ -154,6 +181,8 @@ export interface ClusterLodPreparedInstanceDraw {
   readonly fallbackDrawByteOffset: number;
   readonly debugTriMetaBuffer?: BufferId | undefined;
   readonly debugTriOffset: number;
+  /** Asset-local normalization for the levels overlay across view membership changes. */
+  readonly debugMaxLodLevel?: number | undefined;
   readonly rowSliceBuffer: BufferId;
   readonly rowSliceByteOffset: number;
   readonly cutChanged: boolean;
@@ -167,6 +196,7 @@ export interface ClusterLodViewDiagnostics {
   readonly active: boolean;
   readonly reason?: ClusterLodRejectionReason | undefined;
   readonly batchCount: number;
+  readonly reusedShadowBatches?: number;
   readonly tierInstanceCounts: readonly [number, number, number, number];
   readonly viewBatchBufferBytes: number;
   readonly cpuCutEvalMs: number;
@@ -188,6 +218,36 @@ export type ClusterLodCounterSource =
   | 'unavailable';
 export type ClusterLodTraversalCountSource = 'table-length-estimate' | 'gpu-counter';
 
+export interface ClusterLodGpuInstanceReadback {
+  /** Host command attribution. The paired GPU arguments below determine the actual ranges. */
+  readonly mainDraw?:
+    | {
+        readonly objectId: number;
+        readonly sceneRow: number;
+        readonly submeshIndex: number;
+        readonly fallbackRangeIndexCount: number;
+        readonly hzbEligible: boolean;
+        readonly outputCapacity: number;
+        readonly selectedPasses: readonly import('./cluster-lod-consumers.js').ClusterLodConsumer[];
+        readonly fallbackPasses: readonly import('./cluster-lod-consumers.js').ClusterLodConsumer[];
+      }
+    | undefined;
+  readonly batchSlot: number;
+  readonly usedIndices: number;
+  readonly failedFlag: number;
+  readonly selectedClusters: number;
+  readonly emittedTriangles: number;
+  readonly selectedIndexCount: number;
+  readonly selectedInstanceCount: number;
+  readonly selectedFirstIndex: number;
+  readonly selectedTriangles: number;
+  readonly fallbackIndexCount: number;
+  readonly fallbackInstanceCount: number;
+  readonly fallbackFirstIndex: number;
+  readonly fallbackTriangles: number;
+  readonly overflowed: boolean;
+}
+
 export interface ClusterLodGpuBatchReadback {
   readonly view: string;
   readonly batchKey: string;
@@ -207,6 +267,7 @@ export interface ClusterLodGpuBatchReadback {
   readonly fallbackInstances: number;
   readonly queuePeak: number;
   readonly selectedIndexBytes: number;
+  readonly instances?: readonly ClusterLodGpuInstanceReadback[] | undefined;
 }
 
 export interface ClusterLodGpuViewReadback {

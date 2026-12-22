@@ -1,11 +1,11 @@
 // Fixed asset bench: builds a roster of existing examples, measures each exported output with
-// assetStats, checks it against one output profile and writes a JSON baseline. The roster and profiles are
-// the contract; a previous baseline is diffed in the printed table.
+// assetStats and writes a JSON baseline of objective geometry and buffer facts. A previous
+// baseline can be diffed in the printed table with --compare.
 //
 // usage:
-//   node scripts/asset-bench/run.ts [--out <file.json>] [--compare <previous.json>]
-// Requires the built package (`pnpm --filter @forgeax/engine-modeling build`); the bench script in
-// package.json runs the build first. Default output: scripts/asset-bench/baselines/results.json.
+//   node --experimental-strip-types scripts/asset-bench/run.ts [--out <file.json>] [--compare <previous.json>] [--uv-grid <N>]
+// Requires the built package (`pnpm --filter @forgeax/engine-modeling build`).
+// Default output: .scratch/asset-bench/results.json.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG = resolve(HERE, '..', '..');
 const EXAMPLES = join(PKG, 'examples');
-const DEFAULT_OUT = join(HERE, 'baselines', 'results.json');
+const DEFAULT_OUT = join(PKG, '.scratch', 'asset-bench', 'results.json');
 /** Builds slower than this are skipped, per the bench contract. */
 const MAX_BUILD_MS = 60_000;
 
@@ -21,7 +21,6 @@ type Builder = () => unknown;
 
 interface RosterEntry {
   readonly id: string;
-  readonly profile: 'mobile-hero' | 'mobile-prop' | 'mobile-scenery';
   readonly rationale: string;
   readonly file: string;
   readonly build: string;
@@ -32,7 +31,6 @@ interface RosterEntry {
 const ROSTER: readonly RosterEntry[] = [
   {
     id: 'crate',
-    profile: 'mobile-prop',
     rationale: 'a single rigid prop with bevel-free panels',
     file: 'crate/crate.ts',
     build: 'buildCrate',
@@ -40,7 +38,6 @@ const ROSTER: readonly RosterEntry[] = [
   },
   {
     id: 'desk-lamp',
-    profile: 'mobile-prop',
     rationale: 'multi-part household prop',
     file: 'desk-lamp/lamp.ts',
     build: 'buildLamp',
@@ -48,7 +45,6 @@ const ROSTER: readonly RosterEntry[] = [
   },
   {
     id: 'wheel-rim',
-    profile: 'mobile-hero',
     rationale: 'close-up mechanical hero part',
     file: 'wheel-rim/wheel-rim.ts',
     build: 'buildWheelRim',
@@ -56,7 +52,6 @@ const ROSTER: readonly RosterEntry[] = [
   },
   {
     id: 'bracket',
-    profile: 'mobile-prop',
     rationale: 'small machined bracket',
     file: 'bracket/bracket.ts',
     build: 'buildBracket',
@@ -64,7 +59,6 @@ const ROSTER: readonly RosterEntry[] = [
   },
   {
     id: 'armor-bake',
-    profile: 'mobile-hero',
     rationale: 'two-part armor plate pair used for baking',
     file: 'armor-bake/armor.ts',
     build: 'buildArmorParts',
@@ -72,7 +66,6 @@ const ROSTER: readonly RosterEntry[] = [
   },
   {
     id: 'pauldron',
-    profile: 'mobile-hero',
     rationale: 'shoulder armor hero asset',
     file: 'pauldron/pauldron.ts',
     build: 'buildPauldron',
@@ -80,7 +73,6 @@ const ROSTER: readonly RosterEntry[] = [
   },
   {
     id: 'hair-fork',
-    profile: 'mobile-prop',
     rationale: 'thin forked hair part',
     file: 'hair-fork/body.ts',
     build: 'buildHairFork',
@@ -88,7 +80,6 @@ const ROSTER: readonly RosterEntry[] = [
   },
   {
     id: 'housing',
-    profile: 'mobile-prop',
     rationale: 'enclosure with openings',
     file: 'housing/housing.ts',
     build: 'buildHousing',
@@ -96,18 +87,9 @@ const ROSTER: readonly RosterEntry[] = [
   },
   {
     id: 'tunic',
-    profile: 'mobile-scenery',
     rationale: 'soft cloth shape that tiles',
     file: 'tunic/tunic.ts',
     build: 'buildTunic',
-    parts: 'model',
-  },
-  {
-    id: 'sheet-bracket',
-    profile: 'mobile-prop',
-    rationale: 'sheet-metal bracket',
-    file: 'sheet-bracket/body.ts',
-    build: 'buildSheetBracket',
     parts: 'model',
   },
 ];
@@ -133,25 +115,28 @@ const SKIPPED_STATIC: readonly { readonly id: string; readonly reason: string }[
 
 interface AssetRecord {
   readonly id: string;
-  readonly profile: string;
   readonly rationale: string;
   readonly buildMs: number;
-  readonly stats?: Record<string, number>;
+  readonly stats?: Record<string, unknown>;
   readonly ok: boolean;
-  readonly issues: readonly string[];
   readonly failure?: string;
 }
 
 function usage(): never {
   process.stderr.write(
-    'usage: node scripts/asset-bench/run.ts [--out <file.json>] [--compare <previous.json>]\n',
+    'usage: node --experimental-strip-types scripts/asset-bench/run.ts [--out <file.json>] [--compare <previous.json>] [--uv-grid <N>]\n',
   );
   process.exit(2);
 }
 
-function parseArgs(argv: readonly string[]): { out: string; compare?: string } {
+function parseArgs(argv: readonly string[]): {
+  out: string;
+  compare?: string;
+  uvGridSize?: number;
+} {
   let out = DEFAULT_OUT;
   let compare: string | undefined;
+  let uvGridSize: number | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--out') {
@@ -162,19 +147,28 @@ function parseArgs(argv: readonly string[]): { out: string; compare?: string } {
       const v = argv[++i];
       if (v === undefined) usage();
       compare = resolve(v);
+    } else if (arg === '--uv-grid') {
+      const v = argv[++i];
+      if (v === undefined) usage();
+      const parsed = Number(v);
+      if (!Number.isInteger(parsed) || parsed < 8 || parsed > 4096) usage();
+      uvGridSize = parsed;
     } else {
       usage();
     }
   }
-  return compare === undefined ? { out } : { out, compare };
+  return {
+    out,
+    ...(compare === undefined ? {} : { compare }),
+    ...(uvGridSize === undefined ? {} : { uvGridSize }),
+  };
 }
 
 async function loadKernel(): Promise<{
-  assetStats: (parts: unknown[]) => { ok: boolean; value?: unknown; error?: { message: string } };
-  checkAssetBudget: (
-    stats: unknown,
-    profile: string,
-  ) => { ok: boolean; issues: { code: string }[] };
+  assetStats: (
+    parts: unknown[],
+    options?: { readonly uvGridSize?: number; readonly checkDegenerate?: boolean },
+  ) => { ok: boolean; value?: Record<string, unknown>; error?: { message: string } };
 }> {
   const entry = pathToFileURL(join(PKG, 'dist', 'index.mjs')).href;
   if (!existsSync(join(PKG, 'dist', 'index.mjs'))) {
@@ -202,9 +196,10 @@ function partsOf(
 async function measure(
   entry: RosterEntry,
   kernel: Awaited<ReturnType<typeof loadKernel>>,
+  uvGridSize?: number,
 ): Promise<AssetRecord> {
   const started = performance.now();
-  const base = { id: entry.id, profile: entry.profile, rationale: entry.rationale };
+  const base = { id: entry.id, rationale: entry.rationale };
   let built: unknown;
   try {
     const mod = (await import(pathToFileURL(join(EXAMPLES, entry.file)).href)) as Record<
@@ -219,7 +214,6 @@ async function measure(
       ...base,
       buildMs: Math.round(performance.now() - started),
       ok: false,
-      issues: [],
       failure: `build threw: ${(e as Error).message}`,
     };
   }
@@ -229,7 +223,6 @@ async function measure(
       ...base,
       buildMs,
       ok: false,
-      issues: [],
       failure: `build exceeded ${MAX_BUILD_MS} ms`,
     };
   }
@@ -243,34 +236,34 @@ async function measure(
         ...base,
         buildMs,
         ok: false,
-        issues: [],
         failure: `toMesh ${p.id}: ${exported.error.code}`,
       };
     }
     parts.push({ id: p.id, mesh: exported.value.mesh });
   }
-  const stats = kernel.assetStats(parts);
+  const stats = kernel.assetStats(
+    parts,
+    uvGridSize === undefined ? { checkDegenerate: true } : { uvGridSize },
+  );
   if (!stats.ok || stats.value === undefined) {
     return {
       ...base,
       buildMs,
       ok: false,
-      issues: [],
       failure: `assetStats: ${stats.error?.message ?? 'unknown'}`,
     };
   }
-  const verdict = kernel.checkAssetBudget(stats.value, entry.profile);
   return {
     ...base,
     buildMs,
-    stats: stats.value as Record<string, number>,
-    ok: verdict.ok,
-    issues: verdict.issues.map((i) => i.code),
+    stats: stats.value,
+    ok: true,
   };
 }
 
-function num(v: number | undefined): string {
-  return v === undefined ? '-' : Number.isInteger(v) ? String(v) : v.toFixed(3);
+function num(v: unknown): string {
+  if (typeof v !== 'number') return '-';
+  return Number.isInteger(v) ? String(v) : v.toFixed(3);
 }
 
 function printTable(
@@ -279,45 +272,43 @@ function printTable(
 ): void {
   const head = [
     'id',
-    'profile',
     'tri',
     'verts',
     'parts',
     'mats',
+    'degen',
     'uvCov',
     'uvOver',
     'uvOut',
     'texelSpread',
     'raw B',
-    'quant B',
     'build ms',
-    'verdict',
+    'status',
   ];
   const rows = records.map((r) => {
     const s = r.stats ?? {};
-    const delta = previous?.[r.id]?.stats?.triangles;
+    const prevTri = previous?.[r.id]?.stats?.triangles;
+    const curTri = s.triangles;
     const tri =
-      num(s.triangles) +
-      (delta !== undefined && s.triangles !== undefined
-        ? ` (${s.triangles - delta >= 0 ? '+' : ''}${s.triangles - delta})`
+      num(curTri) +
+      (typeof prevTri === 'number' && typeof curTri === 'number'
+        ? ` (${curTri - prevTri >= 0 ? '+' : ''}${curTri - prevTri})`
         : '');
-    const verdict =
-      r.failure !== undefined ? `FAIL ${r.failure}` : r.ok ? 'pass' : `fail ${r.issues.join(',')}`;
+    const status = r.failure !== undefined ? `ERR ${r.failure}` : 'ok';
     return [
       r.id,
-      r.profile,
       tri,
       num(s.vertices),
       num(s.parts),
       num(s.materials),
+      num(s.degenerateTriangles),
       num(s.uvCoverage),
       num(s.uvOverlap),
       num(s.uvOutOfRange),
       num(s.texelSpread),
       num(s.rawBytes),
-      num(s.quantizedBytes),
       String(r.buildMs),
-      verdict,
+      status,
     ];
   });
   const widths = head.map((h, i) =>
@@ -334,7 +325,7 @@ async function main(): Promise<void> {
   const kernel = await loadKernel();
   const records: AssetRecord[] = [];
   for (const entry of ROSTER) {
-    records.push(await measure(entry, kernel));
+    records.push(await measure(entry, kernel, args.uvGridSize));
   }
   let previous: Record<string, AssetRecord> | undefined;
   if (args.compare !== undefined) {
@@ -345,7 +336,7 @@ async function main(): Promise<void> {
   const out = {
     kernel: pkg.version,
     generatedAt: new Date().toISOString(),
-    profiles: ['mobile-hero', 'mobile-prop', 'mobile-scenery', 'desktop-hero'],
+    ...(args.uvGridSize === undefined ? {} : { uvGridSize: args.uvGridSize }),
     assets: records,
     skipped: SKIPPED_STATIC,
   };

@@ -308,6 +308,8 @@ export interface ForwardScreenDataInput {
   readonly depth: KernelGraphTextureHandle;
   readonly depthSampleCount?: 1 | 4 | undefined;
   readonly contact: boolean;
+  /** Filtered primary visibility replaces the screen-space contact producer. */
+  readonly directionalVisibility?: KernelGraphTextureHandle | undefined;
   readonly capsules?: boolean | undefined;
   readonly decals: ProjectedDecalChannelHandles | undefined;
   readonly ao: KernelGraphTextureHandle | undefined;
@@ -492,8 +494,8 @@ export function addForwardScreenData(
   });
   if (!clearedRes.ok) return clearedRes;
 
-  let contactTarget: KernelGraphTextureHandle | undefined;
-  if (input.contact || input.capsules) {
+  let contactTarget = input.directionalVisibility;
+  if (!contactTarget && (input.contact || input.capsules)) {
     const contactRes = addForwardContactShadowPass(builder, input);
     if (!contactRes.ok) return contactRes;
     contactTarget = contactRes.value;
@@ -521,7 +523,7 @@ export function addForwardScreenData(
     size.width,
     size.height,
     input.ao !== undefined,
-    input.contact || input.capsules === true,
+    contactTarget !== undefined,
     input.decals !== undefined,
   );
 

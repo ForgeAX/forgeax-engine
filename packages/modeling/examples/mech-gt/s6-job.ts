@@ -1,5 +1,6 @@
 import { generatePackMeshLods } from '@forgeax/engine-import/mesh-lod-generator';
-import { type AssetsJob, bakeSources, createBakeCooker } from '@forgeax/engine-modeling';
+import type { AssetsJob } from '@forgeax/engine-modeling/tools';
+import { bakeSources, createBakeCooker } from '@forgeax/engine-modeling/bake';
 import { AssetGuid } from '@forgeax/engine-pack/source';
 import { Materials } from '@forgeax/engine-render';
 import { type Asset, ok, type TextureAsset } from '@forgeax/engine-types';

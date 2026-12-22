@@ -127,8 +127,30 @@ impl WgpuKernelExecutor {
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
+                BINDING_KIND_SCENE_FAR_FIELD_TLAS => {
+                    if let Some(tlas) = self.scene_accel.far_field_tlas() {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: e.slot,
+                            resource: wgpu::BindingResource::AccelerationStructure(tlas),
+                        });
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 BINDING_KIND_SCENE_RT_INSTANCES => {
                     if let Some(buf) = self.scene_accel.instance_buffer() {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: e.slot,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: buf,
+                                offset: 0,
+                                size: None,
+                            }),
+                        });
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                BINDING_KIND_SCENE_FAR_FIELD_RT_INSTANCES => {
+                    if let Some(buf) = self.scene_accel.far_field_instance_buffer() {
                         entries.push(wgpu::BindGroupEntry {
                             binding: e.slot,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -162,7 +184,9 @@ impl WgpuKernelExecutor {
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                BINDING_KIND_SCENE_SC_MESH_CARDS..=BINDING_KIND_SCENE_SC_TILE_SHADOW_DS => {
+                BINDING_KIND_SCENE_SC_MESH_CARDS..=BINDING_KIND_SCENE_SC_TILE_SHADOW_DS
+                | BINDING_KIND_SCENE_SC_FEEDBACK_RAW
+                | BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED => {
                     if let Some(entry) = self.resolve_surface_cache_binding(e.slot, e.kind) {
                         entries.push(entry);
                     }

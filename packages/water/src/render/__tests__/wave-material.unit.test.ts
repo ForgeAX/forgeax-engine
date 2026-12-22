@@ -305,7 +305,7 @@ describe('Stage 2 S2-B: 4-BGL Stage Visibility, Cook->RenderProxy Purity, DRS UV
 
   it('Deliverable C: maintains 16-byte WGSL uniform alignment and wires 0.55-texel sub-viewport / DRS refraction UV clamping', () => {
     expect((WATER_SLW_EXTRA_VEC4_COUNT * 16) % 16).toBe(0);
-    expect(WATER_SLW_EXTRA_VEC4_COUNT * 16).toBe(512);
+    expect(WATER_SLW_EXTRA_VEC4_COUNT * 16).toBe(592);
     expect(WATER_ADVANCED_UBO_BYTES % 16).toBe(0);
     expect(WATER_ADVANCED_UBO_BYTES).toBe(1856);
 
@@ -638,6 +638,68 @@ describe('Stage 2 S2-B: 4-BGL Stage Visibility, Cook->RenderProxy Purity, DRS UV
       expect(wgsl).toContain('base = vec3<f32>(0.93, 0.96, 0.99) * _slw_foam_cov;');
       expect(wgsl).not.toContain('* _slw_foam_cov * 0.15');
       expect(wgsl).toContain('let isClipmap = u_mat.extra[30u].x >= 0.5;');
+    }
+  });
+
+  it('packs WaterZone.farMaterialGuid optical params (extra[32..36]) and causticsMaxIntensity (extra[36].w)', () => {
+    const scratch = new Float32Array(WATER_SLW_EXTRA_VEC4_COUNT * 4);
+    const innerMat = {
+      kind: 'material',
+      values: {
+        absorptionPerM: [0.45, 0.09, 0.04],
+        scatteringPerM: [0.02, 0.06, 0.07],
+        roughness: 0.02,
+        specular: 0.25,
+        causticsMaxIntensity: 1.4,
+      },
+    } as unknown as MaterialAsset;
+    const farMat = {
+      kind: 'material',
+      values: {
+        absorptionPerM: [1.6, 0.42, 0.12],
+        scatteringPerM: [0.006, 0.018, 0.045],
+        roughness: 0.08,
+        fresnelRoughness: 0.22,
+        distantNormalStrength: 0.14,
+        distantNormalTilingM: 180,
+        foamAmount: 0.15,
+        normalStrength: 0.09,
+        specular: 0.3,
+        phaseG: 0.35,
+      },
+    } as unknown as MaterialAsset;
+
+    packWaterSlwUniforms(scratch, {
+      elapsedSeconds: 2.0,
+      waterLevelY: 0,
+      fixedWaterDepthM: 12,
+      matAsset: innerMat,
+      farMatAsset: farMat,
+      farBounds: [64, 64, 8192, 8192],
+    });
+
+    expect(scratch[32 * 4 + 0]).toBeCloseTo(1.6, 5);
+    expect(scratch[32 * 4 + 1]).toBeCloseTo(0.42, 5);
+    expect(scratch[32 * 4 + 2]).toBeCloseTo(0.12, 5);
+    expect(scratch[32 * 4 + 3]).toBeCloseTo(0.35, 5);
+    expect(scratch[33 * 4 + 0]).toBeCloseTo(0.006, 5);
+    expect(scratch[33 * 4 + 1]).toBeCloseTo(0.018, 5);
+    expect(scratch[33 * 4 + 2]).toBeCloseTo(0.045, 5);
+    expect(scratch[35 * 4 + 0]).toBeCloseTo(0.08, 5);
+    expect(scratch[35 * 4 + 1]).toBeCloseTo(0.22, 5);
+    expect(scratch[35 * 4 + 2]).toBeCloseTo(0.14, 5);
+    expect(scratch[35 * 4 + 3]).toBeCloseTo(180, 5);
+    expect(scratch[36 * 4 + 0]).toBe(1.0);
+    expect(scratch[36 * 4 + 1]).toBeCloseTo(0.15, 5);
+    expect(scratch[36 * 4 + 2]).toBeCloseTo(0.09, 5);
+    expect(scratch[36 * 4 + 3]).toBeCloseTo(1.4, 5);
+
+    const forwardWgsl = buildWaterSlw4BglShader();
+    const deferredWgsl = buildWaterSlwDeferredGbufferShader(false);
+    for (const wgsl of [forwardWgsl, deferredWgsl]) {
+      expect(wgsl).toContain('fn slwEvalSeabedCaustics(');
+      expect(wgsl).toContain('_slw_far_mat_t');
+      expect(wgsl).toContain('_slw_caustics_intensity');
     }
   });
 });

@@ -1,4 +1,5 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling';
@@ -38,7 +39,7 @@ const DIRECTION = [0.62, 0.6, 0.5];
 function turned(m: Model): Model {
   const copy = model();
   copy.append(m.snapshot());
-  copy.rotate(sel.all(), 'y', 180);
+  copy.transform(sel.all(), rotateMatrix('y', 180));
   return copy;
 }
 

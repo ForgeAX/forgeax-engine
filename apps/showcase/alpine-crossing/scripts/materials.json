@@ -1,0 +1,32 @@
+[
+  {
+    "file": "kloppenheim_06-sky.jpg",
+    "origin": "https://polyhaven.com/a/kloppenheim_06",
+    "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/kloppenheim_06.jpg",
+    "sha256": "495a565289afb5cb470c740f87cde0982a47981b2bc65dc95d8d28b60ee55ba6"
+  },
+  {
+    "file": "medieval_blocks_03-Diffuse.jpg",
+    "origin": "https://polyhaven.com/a/medieval_blocks_03",
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/medieval_blocks_03/medieval_blocks_03_diff_1k.jpg",
+    "sha256": "3852b4a60e0f62d2914c895f884df8d58d8d12d788851d814859dae05b7620cf"
+  },
+  {
+    "file": "medieval_blocks_03-nor_gl.jpg",
+    "origin": "https://polyhaven.com/a/medieval_blocks_03",
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/medieval_blocks_03/medieval_blocks_03_nor_gl_1k.jpg",
+    "sha256": "52350ed4b577c9fd6b03effda069181ca0ed39ee99d88b912685266f6270c943"
+  },
+  {
+    "file": "rock_face_03-Diffuse.jpg",
+    "origin": "https://polyhaven.com/a/rock_face_03",
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_diff_1k.jpg",
+    "sha256": "ea48e0e47ad42c8bd312476178b1248ec66f0eb19156a26a1c222f2a40caaf2d"
+  },
+  {
+    "file": "rock_face_03-nor_gl.jpg",
+    "origin": "https://polyhaven.com/a/rock_face_03",
+    "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rock_face_03/rock_face_03_nor_gl_1k.jpg",
+    "sha256": "c6423169583f31715cf0636954bad524e806848a5f2861fcea6794275f726ff0"
+  }
+]

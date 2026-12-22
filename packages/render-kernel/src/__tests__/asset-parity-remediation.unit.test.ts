@@ -63,18 +63,16 @@ describe('PBR & pipeline asset-parity remediation invariants', () => {
         baseColor: [1, 1, 0.2, 1],
         ior: 1.45,
         specularIntensity: 0.8,
-        specularColor: [2, 2, 2],
+        specularColor: [2, -0.5, 2],
       },
       hdrOut,
     );
     expect(hdrOut[27]).toBeCloseTo(1.45, 5);
     expect(hdrOut[34]).toBeCloseTo(0.8, 5);
-    expect(Array.from(hdrOut.subarray(36, 39))).toEqual([2, 2, 2]);
+    expect(Array.from(hdrOut.subarray(36, 39))).toEqual([2, 0, 2]);
 
     expect(WGSL_KERNEL_4BGL_PBR).toContain('physical3: vec4<f32>,');
-    expect(WGSL_KERNEL_4BGL_PBR).toContain(
-      'let spec_col = max(u_mat.physical3.rgb, vec3<f32>(0.0));',
-    );
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('let spec_col = u_mat.physical3.rgb;');
     expect(WGSL_KERNEL_4BGL_PBR).toContain(
       'let f0_dielectric = min(vec3<f32>(ior_r * ior_r) * spec_col, vec3<f32>(1.0)) * clamp(specular_intensity, 0.0, 2.0);',
     );
@@ -84,13 +82,14 @@ describe('PBR & pipeline asset-parity remediation invariants', () => {
   });
 
   it('preserves UE 5.8.1 GeometricSpecularAA, specular AO, and @forgeax/engine-shader single-authority DFG', () => {
-    for (const shader of [WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_4BGL_GBUFFER]) {
-      expect(shader).toContain('select(geometricNormalSpread(geom_n), 0.0, use_flat)');
-    }
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('select(unitNormalSpread(geom_n), 0.0, use_flat)');
+    expect(WGSL_KERNEL_4BGL_GBUFFER).toContain(
+      'select(geometricNormalSpread(geom_n), 0.0, use_flat)',
+    );
     expect(KERNEL_WGSL_IBL_ENERGY_COMP).toContain('fn approximateDirectDfg(');
     expect(KERNEL_WGSL_IBL_ENERGY_COMP).toContain('return approximateDirectDfg(roughness, ndotv);');
     expect(KERNEL_WGSL_IBL_ENERGY_COMP).toContain(
-      'let spec_ao = clamp(pow(max(ndotv + ao, 0.0), r2) - 1.0 + ao, 0.0, 1.0);',
+      'let spec_ao = saturate(pow(max(ndotv + ao, 0.0), r2) - 1.0 + ao);',
     );
   });
 

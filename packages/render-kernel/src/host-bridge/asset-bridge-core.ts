@@ -65,6 +65,7 @@ import {
   buildSamplerDescFromAsset,
   type CachedMaterialFacts,
   type CanvasTextureSource,
+  type CopyBridgeAsset,
   computeScrolledUvTransform,
   decodeKernelMaterialInput,
   decodeKernelTextureAsset,
@@ -115,6 +116,13 @@ interface TrackedCanvasTextureCore {
   readonly materialKeys: Set<number>;
   cleanupAbort?: (() => void) | undefined;
 }
+export interface StreamedMeshBridge {
+  admit(key: number, asset: T.MeshAsset, root: Uint8Array, split: boolean): T.MeshAsset | undefined;
+  unloadMesh(key: number): boolean;
+  resolveActiveMeshKey(key: number): string | undefined;
+  getActiveSubmeshMeta(key: number): readonly KernelBridgeSubmeshMeta[] | undefined;
+}
+
 export type KernelBridgeSubmeshMeta = {
   readonly [P in 'firstIndex' | 'materialSlotIndex']?: number;
 } & {
@@ -146,6 +154,7 @@ export interface PackedMeshVerticesInput {
   readonly packedFiveStreams?: { readonly vertexLayoutId: number; readonly bufferUsage: number };
 }
 export interface KernelAssetBridgeHooks {
+  readonly copyAsset?: CopyBridgeAsset;
   readonly selection: MaterialSelectionHooks;
   readonly resolveGuid?:
     | ((owner: T.AssetReferenceOwner, guid: string) => T.AssetHandle | undefined)
@@ -299,7 +308,13 @@ interface LiveSlot {
   readonly timeOnly: boolean;
   lastRevision: number;
 }
-function readSnapshotOnce<V>(reg: KernelAssetBridgeRegistryLike, h: T.AssetHandle): V | undefined {
+function readAssetOnce<V>(
+  copyAsset: CopyBridgeAsset | undefined,
+  reg: KernelAssetBridgeRegistryLike,
+  h: T.AssetHandle,
+): V | undefined {
+  const copy = copyAsset?.(reg, h);
+  if (copy !== undefined) return copy.ok ? (copy.value as V) : undefined;
   const s = reg.snapshot(h);
   if (!s.ok) return undefined;
   try {
@@ -518,8 +533,17 @@ export class KernelAssetBridgeCore {
   setExternalTextureResolver = (r: unknown) => {
     this.externalTextureSync.setResolver(r as KernelExternalTextureResolver | undefined);
   };
+  private streamed?: StreamedMeshBridge;
+  setStreamingBridge(bridge: StreamedMeshBridge): void {
+    this.streamed = bridge;
+  }
+  private failedRoots?: Set<number>;
+  beginMeshSync(): void {
+    this.failedRoots?.clear();
+  }
   getMeshLocalAabb = (k: number) => this.meshMeta.aabbs.get(k);
-  getMeshSubmeshMeta = (k: number) => this.meshMeta.subs.get(k);
+  getMeshSubmeshMeta = (k: number) =>
+    this.streamed?.getActiveSubmeshMeta(k) ?? this.meshMeta.subs.get(k);
   getMeshDefaultMaterials = (k: number) => this.meshMeta.defs.get(k);
   meshHasVertexColors = (k: number): boolean => this.meshMeta.vcols.get(k) === true;
   hasClusterLodMesh = (k: number): boolean => this.meshMeta.clusterLod.has(k);
@@ -677,6 +701,7 @@ export class KernelAssetBridgeCore {
   retireCoreMesh(key: number): void {
     if (!this.revs.mesh.has(key) || this.manual.meshes.has(key)) return;
     (this.source as { removeMesh?: (k: KernelResourceKey) => void }).removeMesh?.(key);
+    if (this.meshMeta.clusterLod.delete(key)) this.streamed?.unloadMesh(key);
     this.revs.mesh.delete(key);
     this.trackedMeshStates.delete(key);
     this.pendingMeshChanges.delete(key);
@@ -969,6 +994,7 @@ export class KernelAssetBridgeCore {
       return { ok: key > 0 && this.manual.meshes.has(key), needReupsert: false };
     }
     if (this.manual.meshes.has(key)) return { ok: true, needReupsert: false };
+    if (this.failedRoots?.has(key)) return { ok: false, needReupsert: false };
     this.drainMeshObserver(reg);
     const rr = reg.revision?.(handle);
     if (!rr?.ok) return { ok: false, needReupsert: false };
@@ -981,8 +1007,25 @@ export class KernelAssetBridgeCore {
     }
     const change = this.pendingMeshChanges.get(key);
     this.pendingMeshChanges.delete(key);
-    const asset = readSnapshotOnce<T.MeshAsset>(reg, handle);
+    const asset = readAssetOnce<T.MeshAsset>(this.hooks.copyAsset, reg, handle);
     if (!asset || asset.kind !== 'mesh') return { ok: false, needReupsert: false };
+    if (
+      asset.clusterLod === undefined &&
+      asset.clusterLodRootPack instanceof Uint8Array &&
+      this.streamed
+    ) {
+      return this.admitRootRevision(
+        this.streamed,
+        key,
+        rev,
+        asset,
+        asset.clusterLodRootPack,
+        prevRev !== undefined,
+      );
+    }
+    if (prevRev !== undefined && this.streamed?.resolveActiveMeshKey(key) !== undefined) {
+      this.streamed.unloadMesh(key);
+    }
     if (prevRev !== undefined) {
       const inc =
         asset.clusterLod !== undefined || this.meshMeta.clusterLod.has(key)
@@ -994,6 +1037,35 @@ export class KernelAssetBridgeCore {
     } else {
       this.meshSyncCounters.lastFallbackReason = 'initial';
     }
+    return this.uploadMeshRevision(key, rev, asset, prevRev !== undefined);
+  }
+
+  private admitRootRevision(
+    streamed: StreamedMeshBridge,
+    key: number,
+    rev: number,
+    asset: T.MeshAsset,
+    rootPack: Uint8Array,
+    needReupsert: boolean,
+  ) {
+    const split =
+      (this.source as { readonly supportsSplitVertexStreams?: boolean })
+        .supportsSplitVertexStreams !== false;
+    const root = streamed.admit(key, asset, rootPack, split);
+    if (!root) {
+      this.failedRoots ??= new Set();
+      this.failedRoots.add(key);
+      return { ok: false, needReupsert: false };
+    }
+    if (needReupsert) this.source.removeMesh(key);
+    const packed = this.hooks.packMeshVertices(root, false);
+    const built = buildAssetBridgeMeshInput(key, root, packed, split);
+    this.recordFullMeshUpload(key, rev, root, packed, built, split, false);
+    this.meshMeta.clusterLod.add(key);
+    return { ok: true, needReupsert };
+  }
+
+  private uploadMeshRevision(key: number, rev: number, asset: T.MeshAsset, needReupsert: boolean) {
     const clExpanded =
       asset.clusterLod !== undefined ? this.hooks.expandClusterLodMesh?.(asset, rev) : undefined;
     const uploadAsset = clExpanded !== undefined ? clExpanded.expandedAsset : asset;
@@ -1009,7 +1081,7 @@ export class KernelAssetBridgeCore {
     if (!this.source.ensureMesh(built.meshInput).ok) return { ok: false, needReupsert: false };
     this.syncUploadedClusterLod(key, clExpanded?.tables);
     this.recordFullMeshUpload(key, rev, uploadAsset, packed, built, useSplit, tf32);
-    return { ok: true, needReupsert: prevRev !== undefined };
+    return { ok: true, needReupsert };
   }
   private syncUploadedClusterLod(
     key: number,
@@ -1066,7 +1138,8 @@ export class KernelAssetBridgeCore {
     const rr = reg.revision?.(handle);
     const rev = rr?.ok ? rr.value : 0;
     if (this.revs.tex.get(key) === rev) return key;
-    const asset = readSnapshotOnce<T.TextureAsset | T.GpuTextureAsset | { readonly kind: string }>(
+    const asset = readAssetOnce<T.TextureAsset | T.GpuTextureAsset | { readonly kind: string }>(
+      this.hooks.copyAsset,
       reg,
       handle,
     );
@@ -1425,6 +1498,46 @@ export class KernelAssetBridgeCore {
       ...(!input.transparent ? { noBlending: true } : {}),
     };
   }
+  private buildBackdropCompanionFields(
+    needBackdrop: boolean,
+    isMedium: boolean,
+    q0: number,
+  ): Partial<KernelStandardMaterialInput> {
+    if (!needBackdrop) return {};
+    return {
+      transparent: true,
+      alphaMode: 'blend' as const,
+      noBlending: false,
+      ...(isMedium ? { depthWrite: true } : {}),
+      // Route SingleLayerMedium to its dedicated post-backdrop queue (4003) so planar
+      // reflection captures can exclude water/medium surfaces without excluding refractive
+      // glass (`3002` -> `4002`), aligning with UE 5.9 SingleLayerWaterRendering.cpp.
+      queue: Math.max(q0, isMedium ? 4003 : 3002),
+    };
+  }
+  private buildCustomSurfaceRtFields(
+    surf: import('./custom-surface-sync.js').CustomSurfaceResolution,
+  ): Partial<KernelStandardMaterialInput> {
+    return {
+      ...(surf.customCardCaptureShaderKey === undefined
+        ? {}
+        : { customCardCaptureShaderKey: surf.customCardCaptureShaderKey }),
+      ...(surf.customRtHitEvalShaderKey === undefined
+        ? {}
+        : { customRtHitEvalShaderKey: surf.customRtHitEvalShaderKey }),
+      ...(surf.customRtHitEvalExtraBindings === undefined
+        ? {}
+        : { customRtHitEvalExtraBindings: surf.customRtHitEvalExtraBindings }),
+      ...(surf.customRtWpoDeformShaderKey === undefined
+        ? {}
+        : { customRtWpoDeformShaderKey: surf.customRtWpoDeformShaderKey }),
+      ...(surf.skinned === true ? { skinned: true } : {}),
+      ...(surf.forwardOnlyInDeferred === true ? { forwardOnlyInDeferred: true } : {}),
+      ...(surf.visibilitySurfaceSpec === undefined
+        ? {}
+        : { visibilitySurfaceSpec: surf.visibilitySurfaceSpec }),
+    };
+  }
   private buildResolvedCustomSurfaceResult(
     reg: KernelAssetBridgeRegistryLike | undefined,
     key: number,
@@ -1455,6 +1568,7 @@ export class KernelAssetBridgeCore {
     const q0 = (pass0 as { readonly queue?: number } | undefined)?.queue ?? 0;
     const isMedium = surf.isSingleLayerMedium === true;
     const needBackdrop = isMedium || surf.requiresSceneBackdrop === true;
+    const backdropFields = this.buildBackdropCompanionFields(needBackdrop, isMedium, q0);
     const companionFields: Partial<KernelStandardMaterialInput> = {
       ...(surf.customShadowShaderKey === undefined
         ? {}
@@ -1468,26 +1582,14 @@ export class KernelAssetBridgeCore {
       ...(surf.customGBufferShaderKey === undefined
         ? {}
         : { customGBufferShaderKey: surf.customGBufferShaderKey }),
+      ...(surf.customDeferredGbufferCompactShaderKey === undefined
+        ? {}
+        : { customDeferredGbufferCompactShaderKey: surf.customDeferredGbufferCompactShaderKey }),
       ...(surf.customDeferredGbufferShaderKey === undefined
         ? {}
         : { customDeferredGbufferShaderKey: surf.customDeferredGbufferShaderKey }),
-      ...(surf.customCardCaptureShaderKey === undefined
-        ? {}
-        : { customCardCaptureShaderKey: surf.customCardCaptureShaderKey }),
-      ...(surf.skinned === true ? { skinned: true } : {}),
-      ...(surf.forwardOnlyInDeferred === true ? { forwardOnlyInDeferred: true } : {}),
-      ...(surf.visibilitySurfaceSpec === undefined
-        ? {}
-        : { visibilitySurfaceSpec: surf.visibilitySurfaceSpec }),
-      ...(needBackdrop
-        ? {
-            transparent: true,
-            alphaMode: 'blend' as const,
-            noBlending: false,
-            ...(isMedium ? { depthWrite: true } : {}),
-            queue: Math.max(q0, 3002),
-          }
-        : {}),
+      ...this.buildCustomSurfaceRtFields(surf),
+      ...backdropFields,
     };
     return {
       customShaderKey: surf.customShaderKey,
@@ -1647,7 +1749,7 @@ export class KernelAssetBridgeCore {
     if (!reg) return undefined;
     const num = Number(sh);
     if (!(num > 0)) return undefined;
-    const sp = readSnapshotOnce<T.SamplerAsset>(reg, sh);
+    const sp = readAssetOnce<T.SamplerAsset>(this.hooks.copyAsset, reg, sh);
     if (!sp) return undefined;
     const sk = `samp:${num}`;
     const desc: KernelSamplerDesc = buildSamplerDescFromAsset(sp);
@@ -2149,7 +2251,11 @@ export class KernelAssetBridgeCore {
   ): boolean {
     const state = this.customParamMaterials.get(mk);
     if (!state) return false;
-    const asset = readSnapshotOnce<T.MaterialAsset>(reg, mk as unknown as T.AssetHandle);
+    const asset = readAssetOnce<T.MaterialAsset>(
+      this.hooks.copyAsset,
+      reg,
+      mk as unknown as T.AssetHandle,
+    );
     if (!asset || asset.kind !== 'material') return false;
     state.syncedRevision = nextRev;
     state.syncedLiveParamGen = this.readMaterialLiveParamGen(reg, mk);
@@ -2180,7 +2286,11 @@ export class KernelAssetBridgeCore {
       const dirty =
         curRev !== state.syncedRevision || curGen !== state.syncedLiveParamGen || untracked;
       if (dirty) {
-        const asset = readSnapshotOnce<T.MaterialAsset>(reg, mk as unknown as T.AssetHandle);
+        const asset = readAssetOnce<T.MaterialAsset>(
+          this.hooks.copyAsset,
+          reg,
+          mk as unknown as T.AssetHandle,
+        );
         if (!asset || asset.kind !== 'material') continue;
         state.syncedRevision = curRev;
         state.syncedLiveParamGen = curGen;
@@ -2218,7 +2328,11 @@ export class KernelAssetBridgeCore {
     const uv1Key = `uv1:${meshKey}:r${rev}`;
     if (this.uv1MeshVariants.has(uv1Key)) return uv1Key;
     if (!reg || !this.hooks.packMeshVerticesUv1) return undefined;
-    const meshAsset = readSnapshotOnce<T.MeshAsset>(reg, meshKey as unknown as T.AssetHandle);
+    const meshAsset = readAssetOnce<T.MeshAsset>(
+      this.hooks.copyAsset,
+      reg,
+      meshKey as unknown as T.AssetHandle,
+    );
     if (meshAsset?.kind !== 'mesh' || meshAsset.attributes.uv1 === undefined) return undefined;
     const useSplit =
       (this.source as { readonly supportsSplitVertexStreams?: boolean })
@@ -2240,6 +2354,8 @@ export class KernelAssetBridgeCore {
     rawMatKey: number,
   ): KernelResourceKey {
     if (effectiveMeshKey !== meshKey || meshKey <= 0) return effectiveMeshKey;
+    const published = this.streamed?.resolveActiveMeshKey(meshKey);
+    if (published !== undefined) return published;
     if (rawMatKey > 0 && this.uv1Materials.has(rawMatKey) && this.meshHasUv1.has(meshKey)) {
       const uv1 = this.tryEnsureUv1SubmeshVariant(reg, meshKey);
       if (uv1 !== undefined) return uv1;

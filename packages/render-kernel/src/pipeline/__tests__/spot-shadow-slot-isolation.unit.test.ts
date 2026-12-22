@@ -335,6 +335,18 @@ describe('SpotLight shadow slot isolation (RC-E1)', () => {
       const diff0Csm = vp0.some((v, idx) => Math.abs(v - (csm0[idx] ?? 0)) > 1e-4);
       expect(diff01).toBe(true);
       expect(diff0Csm).toBe(true);
+
+      // Pre-capture preparation must drop the last frame's CSM even when
+      // virtual shadows are the only shadow source, and preserve local arrays.
+      const onlySun = lights.slice(0, 1);
+      expect(renderer.prepareShadowAtlas(camera, onlySun, true)).toBeUndefined();
+      expect(renderer.getPrimaryDirShadowTexture()).toBeUndefined();
+      const locals = renderer.prepareShadowAtlas(camera, lights, { enabled: true });
+      expect(locals?.csmTextureId).toBeUndefined();
+      expect(locals?.spotTextureId).toBeDefined();
+      expect(locals?.pointTextureId).toBeDefined();
+      expect(locals?.spotShadows?.map((s) => s.atlasSlot)).toEqual([0, 1, 2, 3, 4]);
+      expect(renderer.prepareShadowAtlas(camera, lights, false)?.csmTextureId).toBeDefined();
     } finally {
       renderer.dispose();
     }
@@ -477,7 +489,7 @@ describe('SpotLight shadow slot isolation (RC-E1)', () => {
         'let ue_slope = clamp(sqrt(max(1.0 - nol * nol, 0.0)) / max(nol, 1e-4), 0.0, 2.0);',
       );
       expect(shader).toContain(
-        'let tap_d = clamp(base_depth + max(0.0, dot(grad, tap_uv - layer_uv)), 0.0, 1.0);',
+        'let tap_d = saturate(base_depth + max(0.0, dot(grad, tap_uv - layer_uv)));',
       );
       expect(shader).toContain('else if (kind == 2u)');
       expect(shader).toContain('let spot_slot = spot_shadow_for(i);');

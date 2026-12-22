@@ -71,7 +71,7 @@ fn view_apply_ground_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f
 
 fn view_distant_sky_light(v:View)->vec3<f32>{
 #ifdef ATMOSPHERE_AVAILABLE
-  if view_atmosphere_ue5(v) { return atmosphereDistantSkyBuffer.rgb; }
+  if view_atmosphere_ue5(v.atmosphereControl) { return atmosphereDistantSkyBuffer.rgb; }
   if view_atmosphere_aerial_enabled(v) { return textureLoad(atmosphereDistantSkyLight,vec2<i32>(0),0).rgb*atmosphere_sun_luminance(v.lightColor); }
 #endif
 #ifndef STORAGE_BUFFER_AVAILABLE

@@ -885,6 +885,7 @@ fn parse_channel_name(name: &str) -> Option<CornerChannelKind> {
         "uv6" => Some(CornerChannelKind::Uv6),
         "uv7" => Some(CornerChannelKind::Uv7),
         "color" => Some(CornerChannelKind::Color),
+        "domain" => Some(CornerChannelKind::Domain),
         _ => None,
     }
 }

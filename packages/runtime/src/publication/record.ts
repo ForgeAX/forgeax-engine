@@ -57,6 +57,9 @@ import { buildEditorAssistanceSourceFrame } from '@forgeax/engine-render-kernel'
 import {
   ChildOf,
   Children,
+  DEBUG_LINE_VERTEX_FLOATS,
+  type DebugLineLayers,
+  DebugLines,
   GlobalTransform,
   registerPropagateTransforms,
   Transform,
@@ -228,6 +231,7 @@ export type RenderPublication = RenderPublicationIdentity &
     readonly surfaceDynamicInputs?: readonly import('@forgeax/engine-render/internal').PublishedSurfaceDynamicInput[];
     readonly drawParameters?: PublishedDrawParameters | undefined;
     readonly replica?: import('@forgeax/engine-ecs/replica').WorldReplicaDelta | undefined;
+    readonly debugLines?: Float32Array | undefined;
     readonly preparedAssets?: readonly (Readonly<Record<'handle' | 'revision', number>> & {
       readonly [K in 'guid' | 'sourceKey']?: string;
     })[];
@@ -419,6 +423,7 @@ export type RenderPublicationSide = {
 } & {
   readonly drawParameters?: RenderPublication['drawParameters'];
   readonly replica?: RenderPublication['replica'];
+  readonly debugLines?: RenderPublication['debugLines'];
   readonly metadata?: Partial<RenderPublicationMetadata>;
   readonly retiredMetadata?: readonly (keyof RenderPublicationMetadata)[];
 };
@@ -648,6 +653,10 @@ export function encodeRenderPublication(
     side ??= {};
     side.replica = packet.replica;
   }
+  if (packet.debugLines !== undefined) {
+    side ??= {};
+    side.debugLines = packet.debugLines;
+  }
   return {
     source: packet.source,
     epoch: packet.epoch,
@@ -730,6 +739,12 @@ export function decodeRenderPublication(
     return shape('publication record columns');
   const side = message.side ?? {};
   if (typeof side !== 'object' || side === null) return shape('publication side');
+  if (
+    side.debugLines !== undefined &&
+    (!(side.debugLines instanceof Float32Array) ||
+      side.debugLines.length % (DEBUG_LINE_VERTEX_FLOATS * 2) !== 0)
+  )
+    return shape('publication debug lines');
   const baseline = (flags & BASELINE) !== 0;
   const selectPriorMetadata = () =>
     baseline || (flags & METADATA_COMPLETE) !== 0 ? undefined : accepted;
@@ -760,6 +775,7 @@ export function decodeRenderPublication(
     ...renderPublicationRecordColumns(message.record, counts),
     drawParameters: side.drawParameters,
     replica: side.replica,
+    ...(side.debugLines === undefined ? {} : { debugLines: side.debugLines }),
     ...(decodedSide as Pick<RenderPublication, SideKey>),
   });
 }
@@ -781,7 +797,11 @@ export function renderPublicationBytes(message: RenderPublicationMessage): {
       : parameters.entities.byteLength +
         parameters.values.byteLength +
         parameters.removed.byteLength;
-  return { columns: renderPublicationRecordLength(message) + parameterBytes, assets };
+  const debugLineBytes = message.side?.debugLines?.byteLength ?? 0;
+  return {
+    columns: renderPublicationRecordLength(message) + parameterBytes + debugLineBytes,
+    assets,
+  };
 }
 function collectPublicationBuffers(value: unknown, buffers: Set<ArrayBuffer>): void {
   if (value instanceof ArrayBuffer) buffers.add(value);
@@ -850,28 +870,34 @@ export function prepareRenderPublicationTransfer(
     bytes,
   };
 }
+function collectRecordOwnedTransfers(message: RenderPublicationMessage): ArrayBuffer[] {
+  const out: ArrayBuffer[] = [message.record];
+  const side = message.side;
+  if (side?.drawParameters instanceof OwnedDrawParameterColumns) {
+    out.push(side.drawParameters.entities.buffer);
+  }
+  if (
+    side?.debugLines instanceof Float32Array &&
+    side.debugLines.buffer instanceof ArrayBuffer &&
+    side.debugLines.buffer !== message.record
+  ) {
+    out.push(side.debugLines.buffer);
+  }
+  return out;
+}
 function collectAssetTransfers(
   message: RenderPublicationMessage,
   includeRecord: boolean,
 ): ArrayBuffer[] {
   const side = message.side;
-  const parameters =
-    includeRecord && side?.drawParameters instanceof OwnedDrawParameterColumns
-      ? side.drawParameters.entities.buffer
-      : undefined;
-  if (
-    side?.assets === undefined &&
-    side?.assetVersions === undefined &&
-    side?.assetPatches === undefined
-  )
-    return parameters !== undefined
-      ? [message.record, parameters]
-      : includeRecord
-        ? [message.record]
-        : [];
-  const buffers = new Set<ArrayBuffer>();
-  if (includeRecord) buffers.add(message.record);
-  if (parameters !== undefined) buffers.add(parameters);
+  const hasAssets =
+    side?.assets !== undefined ||
+    side?.assetVersions !== undefined ||
+    side?.assetPatches !== undefined;
+  if (!hasAssets) {
+    return includeRecord ? collectRecordOwnedTransfers(message) : [];
+  }
+  const buffers = new Set<ArrayBuffer>(includeRecord ? collectRecordOwnedTransfers(message) : []);
   for (const row of side.assets ?? EMPTY) collectPublicationBuffers(row.value, buffers);
   for (const row of side.assetVersions ?? EMPTY) {
     if (row.value?.kind === 'mesh') collectPublicationBuffers(row.value, buffers);
@@ -1154,62 +1180,14 @@ function collectMaterialTargetSources(
   }
 }
 
-function extractPublicationTargetSources(
-  world: World,
-  assets: AssetRegistry,
-  assetRows: readonly (readonly [number, Asset, number])[],
-): readonly PublishedRenderTargetSource[] {
-  const sources = new Map<string, PublishedRenderTargetSource>();
-  for (const [, val] of assetRows) collectMaterialTargetSources(val, sources);
-  const mrQ = world.query({ read: [MeshRenderer] });
-  if (mrQ.ok) {
-    const records = runtimeAssets(assets);
-    mrQ.value.forEach((row) => {
-      for (const mh of row.get(MeshRenderer).materials ?? []) {
-        if (typeof mh === 'number' && mh > 0) {
-          collectMaterialTargetSources(readAssetFromRecords(records, mh), sources);
-        }
-      }
-    });
-  }
-  return sources.size > 0 ? [...sources.values()] : EMPTY;
-}
-
-function readAssetFromRecords(
+function publicationVideoClip(
   records: ReturnType<typeof runtimeAssets>,
-  handle: number,
-): Asset | undefined {
-  const snap = records.snapshot(handle);
-  if (!snap.ok) return undefined;
-  try {
-    const r = snap.value.read<Asset>(handle);
-    return r.ok ? r.value : undefined;
-  } finally {
-    snap.value.dispose();
-  }
-}
-
-function tryCollectVideoValue(
-  world: World,
-  records: ReturnType<typeof runtimeAssets>,
-  entity: unknown,
   val: unknown,
-  seenClips: Set<number>,
-  out: { readonly entity: number; readonly clip: number; readonly frame: VideoFrame }[],
-): void {
-  const clip =
-    typeof val === 'number'
-      ? val
-      : typeof (val as { texture?: unknown }).texture === 'number'
-        ? (val as { texture: number }).texture
-        : 0;
-  if (!(clip > 0) || seenClips.has(clip)) return;
-  if (readAssetFromRecords(records, clip)?.kind !== 'video') return;
-  seenClips.add(clip);
-  const src = lookupPublicationVideoSource(world, entity, clip);
-  if (src !== undefined && videoSourceExtent(src) !== undefined) {
-    out.push({ entity: Number(entity), clip, frame: new VideoFrame(src) });
-  }
+): number | undefined {
+  const clip = typeof val === 'number' ? val : (val as { texture?: unknown }).texture;
+  if (typeof clip !== 'number' || !Number.isInteger(clip) || clip <= 0) return undefined;
+  const kind = records.kind(clip);
+  return kind.ok && kind.value === 'video' ? clip : undefined;
 }
 
 function tryCollectCanvasValue(
@@ -1250,39 +1228,66 @@ function tryCollectCanvasValue(
   });
 }
 
-function extractPublicationMediaFrames(
+function extractPublicationMaterialSources(
   world: World,
   assets: AssetRegistry,
-): {
-  readonly videoFrames: RenderPublication['videoFrames'];
-  readonly canvasFrames: readonly PublishedCanvasFrame[];
-} {
-  if (typeof VideoFrame === 'undefined') return { videoFrames: EMPTY, canvasFrames: EMPTY };
-  const mrQ = world.query({ read: [MeshRenderer] });
-  if (!mrQ.ok) return { videoFrames: EMPTY, canvasFrames: EMPTY };
+  assetRows: readonly (readonly [number, Asset, number])[],
+) {
+  const targets = new Map<string, PublishedRenderTargetSource>();
+  // New dependencies can introduce target references even without a direct mesh slot.
+  for (const [, asset] of assetRows) collectMaterialTargetSources(asset, targets);
+  const records = runtimeAssets(assets);
+  const canvasFrames: PublishedCanvasFrame[] = [];
   const videoFrames: {
     readonly entity: number;
     readonly clip: number;
     readonly frame: VideoFrame;
   }[] = [];
-  const canvasFrames: PublishedCanvasFrame[] = [];
   const seenCanvas = new Set<string>();
-  const records = runtimeAssets(assets);
-  try {
-    mrQ.value.forEach((row) => {
-      const seenClips = new Set<number>();
-      for (const mh of row.get(MeshRenderer).materials ?? []) {
-        if (typeof mh !== 'number' || mh <= 0) continue;
-        const mat = readAssetFromRecords(records, mh);
-        if (mat?.kind !== 'material') continue;
-        for (const val of Object.values(mat.values ?? {})) {
-          if (val === null || val === undefined) continue;
-          tryCollectVideoValue(world, records, row.entity, val, seenClips, videoFrames);
-          tryCollectCanvasValue(val, seenCanvas, canvasFrames);
-        }
+  // Borrow only during this publication. No material body or media frame survives in a cache.
+  const materialClips = new Map<number, readonly number[]>();
+  function inspectMaterial(handle: number): readonly number[] {
+    const asset = records.resolveStoredAsset(handle);
+    if (!asset.ok || asset.value.kind !== 'material') return EMPTY;
+    collectMaterialTargetSources(asset.value, targets);
+    if (typeof VideoFrame === 'undefined') return EMPTY;
+    let clips: number[] | undefined;
+    for (const value of Object.values(asset.value.values ?? {})) {
+      if (value == null) continue;
+      const clip = publicationVideoClip(records, value);
+      if (clip !== undefined) {
+        clips ??= [];
+        clips.push(clip);
       }
-    });
+      tryCollectCanvasValue(value, seenCanvas, canvasFrames);
+    }
+    return clips ?? EMPTY;
+  }
+  // Only the clip handles are shared. Two entities can play the same video at different times.
+  const seenClips = new Set<number>();
+  const renderers = world.query({ read: [MeshRenderer] });
+  try {
+    if (renderers.ok)
+      renderers.value.forEach((row) => {
+        if (seenClips.size) seenClips.clear();
+        for (const handle of row.get(MeshRenderer).materials ?? []) {
+          if (typeof handle !== 'number' || handle <= 0) continue;
+          let clips = materialClips.get(handle);
+          if (clips === undefined) {
+            clips = inspectMaterial(handle);
+            materialClips.set(handle, clips);
+          }
+          for (const clip of clips) {
+            if (seenClips.has(clip)) continue;
+            seenClips.add(clip);
+            const src = lookupPublicationVideoSource(world, row.entity, clip);
+            if (src !== undefined && videoSourceExtent(src) !== undefined)
+              videoFrames.push({ entity: Number(row.entity), clip, frame: new VideoFrame(src) });
+          }
+        }
+      });
     return {
+      targetSources: targets.size > 0 ? [...targets.values()] : EMPTY,
       videoFrames: videoFrames.length > 0 ? videoFrames : EMPTY,
       canvasFrames: canvasFrames.length > 0 ? canvasFrames : EMPTY,
     };
@@ -1293,6 +1298,48 @@ function extractPublicationMediaFrames(
   }
 }
 
+function extractPublicationDebugLines(
+  world: World,
+  isBaseline: boolean,
+  publishedRevision: number,
+  publishedActive: boolean,
+): {
+  readonly payload: Float32Array | undefined;
+  readonly nextRevision: number;
+  readonly nextActive: boolean;
+} {
+  const debugLayer = world.hasResource(DebugLines)
+    ? world.getResource<DebugLineLayers>(DebugLines)
+    : undefined;
+  const nextRevision = debugLayer?.revision ?? -1;
+  const nextFloats = debugLayer?.floatCount ?? 0;
+  const nextActive = nextFloats > 0;
+  if (!isBaseline && nextRevision === publishedRevision) {
+    return { payload: undefined, nextRevision, nextActive };
+  }
+  if (nextFloats > 0 && debugLayer !== undefined) {
+    const payload = new Float32Array(nextFloats);
+    debugLayer.compose(payload);
+    return { payload, nextRevision, nextActive };
+  }
+  if (!isBaseline && publishedActive) {
+    return { payload: new Float32Array(0), nextRevision, nextActive: false };
+  }
+  return { payload: undefined, nextRevision, nextActive: false };
+}
+function publishCloudLayerProgram(
+  cloudLayer: unknown,
+  publishProgram: (mod: string | undefined) => void,
+): void {
+  if (
+    cloudLayer &&
+    typeof cloudLayer === 'object' &&
+    'program' in cloudLayer &&
+    typeof (cloudLayer as { program?: unknown }).program === 'string'
+  ) {
+    publishProgram((cloudLayer as { program: string }).program);
+  }
+}
 function buildPacketMetadataAndTime(
   world: World,
   activeCam: ReturnType<typeof getActiveCamera>,
@@ -1309,7 +1356,7 @@ function buildPacketMetadataAndTime(
     | undefined,
   sampleTimeSeconds: number,
 ) {
-  const viewId = (activeCam as { readonly view?: number } | undefined)?.view;
+  const viewId = activeCam?.viewEntity;
   const { cameras, auxiliaryCameras, cubeCameras } = extractPublicationCameras(world, activeCam);
   const lightFunctionAtlasSettings = readLightFunctionAtlasSettings(world);
   const metadata = {
@@ -1321,7 +1368,7 @@ function buildPacketMetadataAndTime(
       ? {
           activeCamera: {
             entity: Number(activeCam.entity),
-            ...(viewId !== undefined ? { view: Number(viewId) } : {}),
+            ...(viewId !== undefined ? { viewEntity: Number(viewId) } : {}),
           },
         }
       : {}),
@@ -1433,6 +1480,8 @@ export function createRenderPublisher(
     materialProgramDemand = initialProgramDemand;
   let pendingProgramDemand: SourceMaterialProgramDemand | undefined;
   let acceptedMetadata: RenderPublicationMetadata | undefined;
+  let publishedDebugLinesRevision = -1;
+  let publishedDebugLinesActive = false;
   let acceptedVersions = new Map<string, VersionEntry>();
   let frameDependencies = new Set<number>();
   const publishedPrograms = new Set<string>();
@@ -1678,13 +1727,7 @@ export function createRenderPublisher(
       );
       const cloudRes = extractStandardCloudLayer(world);
       const cloudLayer = cloudRes.ok ? cloudRes.value : undefined;
-      if (
-        cloudLayer &&
-        'program' in cloudLayer &&
-        typeof (cloudLayer as { program?: string }).program === 'string'
-      ) {
-        publishProgram((cloudLayer as { program: string }).program);
-      }
+      publishCloudLayerProgram(cloudLayer, publishProgram);
       const activeCam = getActiveCamera(world),
         sortCfg = getTransparentSortConfig(world);
       const timeRes = world.hasResource(Time) ? world.getResource(Time) : undefined;
@@ -1695,13 +1738,21 @@ export function createRenderPublisher(
         timeRes,
         sampleTimeSeconds,
       );
-      const mediaFrames = extractPublicationMediaFrames(world, assets);
+      const materialSources = extractPublicationMaterialSources(world, assets, assetRows);
       const closeMediaFrames = () => {
-        for (const r of mediaFrames.videoFrames) r.frame.close();
-        for (const r of mediaFrames.canvasFrames) r.frame?.close();
+        for (const r of materialSources.videoFrames) r.frame.close();
+        for (const r of materialSources.canvasFrames) r.frame?.close();
       };
       const publishedTargets = targetOwner?.snapshot() ?? EMPTY;
-      const publishedTargetSources = extractPublicationTargetSources(world, assets, assetRows);
+      const debugLinesSnapshot = extractPublicationDebugLines(
+        world,
+        revision === 0,
+        publishedDebugLinesRevision,
+        publishedDebugLinesActive,
+      );
+      const debugLinesPayload = debugLinesSnapshot.payload;
+      const nextDebugRev = debugLinesSnapshot.nextRevision;
+      const nextDebugActive = debugLinesSnapshot.nextActive;
       const packet: RenderPublication = {
         ...identity,
         revision: nextRev,
@@ -1719,10 +1770,12 @@ export function createRenderPublisher(
         materials: EMPTY,
         retiredMaterials: EMPTY,
         templates: EMPTY,
-        ...(mediaFrames.canvasFrames.length > 0 ? { canvasFrames: mediaFrames.canvasFrames } : {}),
-        videoFrames: mediaFrames.videoFrames,
+        ...(materialSources.canvasFrames.length > 0
+          ? { canvasFrames: materialSources.canvasFrames }
+          : {}),
+        videoFrames: materialSources.videoFrames,
         targets: publishedTargets,
-        targetSources: publishedTargetSources,
+        targetSources: materialSources.targetSources,
         features: featureRows as unknown as RenderPublication['features'],
         surfaceDynamicInputs: EMPTY,
         programs: [...pendingPrograms.values()],
@@ -1748,6 +1801,7 @@ export function createRenderPublisher(
         assetPatches: tx.patches(),
         retiredAssets: retired as number[],
         replica: replicaStage.delta,
+        ...(debugLinesPayload === undefined ? {} : { debugLines: debugLinesPayload }),
         metadata,
       };
       const message = encodeRenderPublication(
@@ -1772,6 +1826,8 @@ export function createRenderPublisher(
           for (const pr of pendingPrograms.keys()) publishedPrograms.add(pr);
           revision = nextRev;
           acceptedMetadata = metadata;
+          publishedDebugLinesRevision = nextDebugRev;
+          publishedDebugLinesActive = nextDebugActive;
           closeMediaFrames();
           flights.set(nextRev, {
             phase: 'accepted',

@@ -56,7 +56,7 @@ fn sample_point_shadow_pcf(
   }
   let safe_z = max(largest, near_z);
   // Reverse-Z perspective cube depth (near -> 1.0, far -> 0.0), matching kernelMat4Perspective.
-  let ndc_z = clamp((near_z * (far_z - safe_z)) / max(safe_z * (far_z - near_z), 1e-5), 0.0, 1.0);
-  let depth_ref = clamp(select(ndc_z + max(depth_bias, 0.0), ndc_z + 0.0005, ecs_bias_mode), 0.0, 1.0);
+  let ndc_z = saturate((near_z * (far_z - safe_z)) / max(safe_z * (far_z - near_z), 1e-5));
+  let depth_ref = saturate(select(ndc_z + max(depth_bias, 0.0), ndc_z + 0.0005, ecs_bias_mode));
   return sample_shadow_cube_vogel(d, i32(cube_layer), depth_ref, 1.0, pixel_xy);
 }

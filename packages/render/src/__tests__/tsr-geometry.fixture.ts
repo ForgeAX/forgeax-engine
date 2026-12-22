@@ -172,6 +172,7 @@ export async function verifyTsrGeometry(
     output = surface(ow, oh, 'rgba16float');
   const metadata = surface(ow, oh, 'rgba8unorm');
   const params = device.createBuffer({ size: TSR_PARAMS_BYTES, usage: 64 | 8 }).unwrap();
+  const dummyRfBuf = device.createBuffer({ size: 16, usage: 128 | 8 }).unwrap();
   const readback = device.createBuffer({ size: stride * oh, usage: 1 | 8 }).unwrap();
   const upload = (s: ReturnType<typeof surface>, pixels: readonly Tuple[]) => {
     const data =
@@ -285,6 +286,14 @@ export async function verifyTsrGeometry(
                   binding: reads.length + 2 + i,
                   resource: { kind: 'textureView' as const, value: s.view },
                 })),
+                ...(lane === 'compute'
+                  ? [
+                      {
+                        binding: 20,
+                        resource: { kind: 'buffer' as const, value: { buffer: dummyRfBuf } },
+                      },
+                    ]
+                  : []),
               ],
             })
             .unwrap();
@@ -349,5 +358,6 @@ export async function verifyTsrGeometry(
     for (const texture of textures) device.destroyTexture(texture).unwrap();
     device.destroyBuffer(readback).unwrap();
     device.destroyBuffer(params).unwrap();
+    device.destroyBuffer(dummyRfBuf).unwrap();
   }
 }

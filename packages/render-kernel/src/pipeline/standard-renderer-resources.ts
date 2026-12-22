@@ -4,6 +4,7 @@ export {
   CachedDepthTextureSlot,
   type CachedMaterialRecord,
   type CachedMeshRecord,
+  canUseStandardOpaquePbr,
   computeShadowAtlasLayout,
   computeStandardResourceMaterialRenderStateBits as computeMaterialRenderStateBits,
   createStandardResources,
@@ -135,10 +136,10 @@ export function writeUnjitteredViewUniformSlice(
 export interface StandardMaterialFlagsSnapshot {
   readonly hasTextured: boolean;
   readonly hasCustomMasked: boolean;
-  readonly hasCustomOpaque: boolean;
   readonly hasForwardOnlyDeferred: boolean;
   readonly hasDeferredGbuffer: boolean;
   readonly hasUncoveredForwardScreenShadow: boolean;
+  readonly supportsSceneSunReceiver: boolean;
   readonly hasFullDeferredContextY: boolean;
 }
 
@@ -147,18 +148,19 @@ export function scanStandardMaterialFlags(
 ): StandardMaterialFlagsSnapshot {
   let hasTextured = false;
   let hasCustomMasked = false;
-  let hasCustomOpaque = false;
   let hasForwardOnlyDeferred = false;
   let hasDeferredGbuffer = false;
   let hasUncoveredForwardScreenShadow = false;
+  let supportsSceneSunReceiver = true;
   for (const mat of materials.values()) {
     const inp = mat.input;
     if (!hasTextured && hasBoundStandardTexture(mat)) hasTextured = true;
     if (!mat.transparent) {
-      if (inp.customShaderKey !== undefined) {
-        hasCustomOpaque = true;
-        if (!hasCustomMasked && isMaskedCustomMaterial(mat)) hasCustomMasked = true;
+      if (inp.customShaderKey !== undefined && !hasCustomMasked && isMaskedCustomMaterial(mat)) {
+        hasCustomMasked = true;
       }
+      if (inp.customShaderKey !== undefined && inp.sceneSunReceiver !== true)
+        supportsSceneSunReceiver = false;
       if (!hasUncoveredForwardScreenShadow && lacksForwardScreenShadow(inp)) {
         hasUncoveredForwardScreenShadow = true;
       }
@@ -171,10 +173,10 @@ export function scanStandardMaterialFlags(
   return {
     hasTextured,
     hasCustomMasked,
-    hasCustomOpaque,
     hasForwardOnlyDeferred,
     hasDeferredGbuffer,
     hasUncoveredForwardScreenShadow,
+    supportsSceneSunReceiver,
     hasFullDeferredContextY: hasAnyFullDeferredContextYMaterial(materials),
   };
 }

@@ -111,7 +111,7 @@ fn fluid_shallow_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
 
   let speed = length(vec2<f32>(east + west, south + north)) * 0.5;
   let slope = length(vec2<f32>(surface_x.y - surface_x.x, surface_z.y - surface_z.x)) / (2.0 * u.p4.z);
-  let churn = clamp(speed * u.p3.y, 0.0, 1.0) + clamp((slope - u.p3.z) * u.p3.w, 0.0, 1.0);
+  let churn = saturate(speed * u.p3.y) + saturate((slope - u.p3.z) * u.p3.w);
   var foam = min(here.foam * u.p4.x + u.p3.x * churn * step(u.p2.x, height), 1.0);
 
   let world = u.grid.xy + ((vec2<f32>(p) + vec2<f32>(0.5)) / vec2<f32>(dims) - vec2<f32>(0.5)) * u.grid.zw;

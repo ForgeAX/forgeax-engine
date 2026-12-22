@@ -18,9 +18,9 @@ fn smooth_deck(
   let norm_d = select(d / max(half_w * top_round, 0.02), -d / max(half_w * base_sharp, 0.02), d < 0.0);
   let r = 0.30;
   let dist = sqrt(norm_d * norm_d + r * r) - r;
-  let target_peak = peak_base + peak_gain * sqrt(clamp(p, 0.0, 1.0));
+  let target_peak = peak_base + peak_gain * sqrt(saturate(p));
   let raw = target_peak - 0.26 * dist;
-  return clamp(mix(0.14, raw, v_ramp), 0.0, 1.0);
+  return saturate(mix(0.14, raw, v_ramp));
 }
 
 @fragment

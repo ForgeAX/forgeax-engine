@@ -1,4 +1,6 @@
-import { type FaceSelector, type Model, model, SurfaceQuery, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
+import { scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import { buildBody, centerOf } from './body.ts';
 import { type GarmentStyle, UNTAPERED, walled } from './garments.ts';
 import { LANDMARK } from './reference.ts';
@@ -340,8 +342,9 @@ export function bangFringe(m: Model): void {
   const B = BANGS;
   const F = FRINGE;
   const skin = sel.tag('head').minus(sel.tag('hair'));
-  const capQ = SurfaceQuery.of(m.editMesh, sel.createdBy('hair-cap').or(sel.createdBy('hair-cap-wall')).evaluate(m.editMesh));
-  const skinQ = SurfaceQuery.of(m.editMesh, skin.evaluate(m.editMesh));
+  const mesh = m.readSnapshot();
+  const capQ = SurfaceQuery.of(mesh, sel.createdBy('hair-cap').or(sel.createdBy('hair-cap-wall')).evaluate(mesh));
+  const skinQ = SurfaceQuery.of(mesh, skin.evaluate(mesh));
   if (!capQ.ok) throw capQ.error;
   if (!skinQ.ok) throw skinQ.error;
   const head = m.bounds(skin);
@@ -520,8 +523,8 @@ export function bangFringe(m: Model): void {
   for (const { points: [p, w, r], label, spike } of tris) fringe.polygon({ points: volume > 0 ? [p, w, r] : [p, r, w], label, material: 'hair', ...(spike ? { tag: 'hair-spike' } : {}) });
   fringe.weld({ distance: 1e-6 });
   m.append(fringe, { tag: 'hair' });
-  m.tag(labels.reduce((s, l) => s.or(sel.createdBy(l)), sel.createdBy('__none__')), 'hair-fringe');
-  const clump = (lo: number, hi: number, tag: string) => m.tag(sel.tag('hair-fringe').and(box([lo, -9, -9], [hi, 9, 9])), tag);
+  m.attributes(labels.reduce((s, l) => s.or(sel.createdBy(l)), sel.createdBy('__none__')), { tag: 'hair-fringe' });
+  const clump = (lo: number, hi: number, tag: string) => m.attributes(sel.tag('hair-fringe').and(box([lo, -9, -9], [hi, 9, 9])), { tag: tag });
   clump(-9, center[0] - 0.04, 'hair-bang-l');
   clump(center[0] - 0.04, center[0] + 0.04, 'hair-bang-c');
   clump(center[0] + 0.04, 9, 'hair-bang-r');
@@ -597,17 +600,18 @@ function hairMass(m: Model, center: Tuple3, layers: readonly MassLayer[], style:
       // so the root at the cap keeps its width exactly.
       const { range, factor } = CURTAIN.narrow;
       m.taper(sel.createdBy(label), { axis: 'y', range: [...range], factor: 1 / factor, axes: ['x'], origin: [0, 0, 0] });
-      m.scale(sel.createdBy(label), [factor, 1, 1], [0, 0, 0]);
+      m.transform(sel.createdBy(label), scaleMatrix([factor, 1, 1], [0, 0, 0]), { pivot: [0, 0, 0] });
     }
     // Clump tips: the bottom's faces in order around its centre (the path's end), in `tips`
     // groups of equal count; the middle of each group is pulled into a point, so neighbours
     // never share an edge and the separations run the tip's length.
     const apex = path[stations] as Tuple3;
+    const mesh = m.readSnapshot();
     const ends = sel
       .createdBy(label, 'top')
-      .evaluate(m.editMesh)
+      .evaluate(mesh)
       .map((f) => {
-        const ps = m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v));
+        const ps = mesh.faceVertices(f).map((v) => mesh.position(v));
         const c3 = [0, 1, 2].map((k) => ps.reduce((t, p) => t + (p[k] as number), 0) / ps.length) as Tuple3;
         // Angle around the apex relative to the layer's middle azimuth, so the order never wraps.
         const mid = ((layer.from + layer.to) / 2) * (Math.PI / 180);
@@ -637,7 +641,7 @@ function hairMass(m: Model, center: Tuple3, layers: readonly MassLayer[], style:
 
 /** Raises the lobes `drop` into place, rooted in the curtain's end (see LOBES). */
 export function raiseLobes(m: Model): void {
-  m.translate(backLobeLabels().reduce((s, l) => s.or(sel.createdBy(l)), sel.createdBy('__none__')), [0, LOBES.drop, 0]);
+  m.transform(backLobeLabels().reduce((s, l) => s.or(sel.createdBy(l)), sel.createdBy('__none__')), [1, 0, 0, 0, 0, 1, 0, LOBES.drop, 0, 0, 1, 0]);
 }
 
 /**
@@ -675,7 +679,8 @@ const unit3 = (v: V3): Tuple3 => {
  * session, welded and appended, so the faceting never touches them.
  */
 function backLobes(m: Model, label: string, center: Tuple3, ends: readonly { readonly c3: Tuple3 }[]): void {
-  const q = SurfaceQuery.of(m.editMesh, sel.createdBy(label).evaluate(m.editMesh));
+  const mesh = m.readSnapshot();
+  const q = SurfaceQuery.of(mesh, sel.createdBy(label).evaluate(mesh));
   if (!q.ok) throw q.error;
   const names = backLobeLabels();
   const count = names.length;
@@ -994,11 +999,12 @@ function sideMass(m: Model, center: Tuple3, figure: SurfaceQuery, s: 1 | -1, sty
   // Out off the temple, then straight down past the cheek: the joined top of the mass.
   m.extrude(band, { path: [c, [c[0] + d[0] * SIDE.out, c[1], c[2] + d[2] * SIDE.out], [c[0] + d[0] * SIDE.out * 1.4, c[1] - (c[1] - SIDE.split) * 0.5, c[2] + d[2] * SIDE.out * 1.4], [c[0] + d[0] * SIDE.out * 1.6, SIDE.split, c[2] + d[2] * SIDE.out * 1.6]], scale: [...SIDE.scale, SIDE.scale.at(-1) as number], label });
   // Its end faces in order around the head, split into the locks.
+  const sideMesh = m.readSnapshot();
   const ends = sel
     .createdBy(label, 'top')
-    .evaluate(m.editMesh)
+    .evaluate(sideMesh)
     .map((f) => {
-      const ps = m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v));
+      const ps = sideMesh.faceVertices(f).map((v) => sideMesh.position(v));
       const p = [0, 1, 2].map((k) => ps.reduce((t, q) => t + (q[k] as number), 0) / ps.length) as Tuple3;
       return { p, a: Math.atan2(p[0] - center[0], p[2] - center[2]) * s };
     })
@@ -1019,7 +1025,7 @@ function sideMass(m: Model, center: Tuple3, figure: SurfaceQuery, s: 1 | -1, sty
     // The patch's extent across the lock and through it (radially), about its root.
     const a = (az * Math.PI) / 180;
     const [d, across] = [[Math.sin(a), 0, Math.cos(a)] as Tuple3, [Math.cos(a), 0, -Math.sin(a)] as Tuple3];
-    const vs = [...new Set(patch.evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f)))].map((v) => sub3(m.editMesh.position(v) as Tuple3, root));
+    const vs = [...new Set(patch.evaluate(sideMesh).flatMap((f) => sideMesh.faceVertices(f)))].map((v) => sub3(sideMesh.position(v) as Tuple3, root));
     const extent = (axis: Tuple3) => 2 * Math.max(...vs.map((v) => Math.abs(dot3(v, axis))));
     lockFacets(locks, center, figure, c, root, [0, -1, 0], extent(across), extent(d), `hair-${c.name}`);
   }
@@ -1036,7 +1042,7 @@ function sideMass(m: Model, center: Tuple3, figure: SurfaceQuery, s: 1 | -1, sty
  */
 function tagClumps(m: Model, cx: number): void {
   const put = (faces: FaceSelector, tag: string) => {
-    if (faces.evaluate(m.editMesh).length > 0) m.tag(faces, tag);
+    if (m.count(faces) > 0) m.attributes(faces, { tag: tag });
   };
   const lateral = (from: FaceSelector, tags: [string, string, string], half: number) => {
     put(from.and(box([-9, -9, -9], [cx - half, 9, 9])), tags[0]);
@@ -1055,7 +1061,7 @@ function tagClumps(m: Model, cx: number): void {
 
 export function buildHair(figure: Model, style: GarmentStyle = {}): Model {
   const m = buildBody();
-  m.tag(sel.all(), 'g2-body');
+  m.attributes(sel.all(), { tag: 'g2-body' });
   // Cap: a sheet over the scalp swollen to the hair volume (its hairline rim stays), then shelled.
   m.layer(scalp(), { offset: CAP.lift, conform: true, label: 'hair-cap', tag: 'hair', material: 'hair' });
   const sheet = sel.createdBy('hair-cap');
@@ -1094,15 +1100,17 @@ export function buildHair(figure: Model, style: GarmentStyle = {}): Model {
     tube.weld({ distance: 1e-6 });
     m.append(tube, { tag: 'hair' });
     // The part's tag, for the sheets' per-part measures (the extruded ahoge carried it from its label).
-    m.tag(sel.createdBy('hair-ahoge'), 'hair-ahoge');
+    m.attributes(sel.createdBy('hair-ahoge'), { tag: 'hair-ahoge' });
   } else {
     m.extrude(free().and(sel.near(root, AHOGE.faces)), { path: ahogePath, scale: AHOGE.scale, label: 'hair-ahoge' });
   }
   m.checkpoint('bangs');
-  const q = SurfaceQuery.of(m.editMesh, free().evaluate(m.editMesh));
+  const mSnap = m.readSnapshot();
+  const q = SurfaceQuery.of(mSnap, free().evaluate(mSnap));
   if (!q.ok) throw q.error;
   // The figure's outermost surface, for the locks to drape on.
-  const figureQuery = SurfaceQuery.of(figure.editMesh, sel.all().evaluate(figure.editMesh));
+  const figSnap = figure.readSnapshot();
+  const figureQuery = SurfaceQuery.of(figSnap, sel.all().evaluate(figSnap));
   if (!figureQuery.ok) throw figureQuery.error;
   for (const s of [1, -1] as const) sideMass(m, center, figureQuery.value, s, style);
   // The remodel builds only the outer mass (see LOBES).

@@ -1,4 +1,5 @@
 import { type FaceSelector, type Model, model, type Point2, sel } from '@forgeax/engine-modeling';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -84,7 +85,7 @@ export function buildHousing(
   const m = session('housing');
   // Body: the footprint extruded in three rows, stood up so the height runs along +Y.
   m.extrudePolygon({ points: footprint(p.vents), depth: HEIGHT, steps: 3, label: 'body', tag: 'housing' });
-  m.rotate(sel.all(), 'x', -90);
+  m.transform(sel.all(), rotateMatrix('x', -90));
   m.checkpoint('solid');
   // Vents: the middle-row front quads framed by an inset; their inner faces become slots.
   m.inset(ventFaces(p.vents), { thickness: 0.0009, region: 'perFace', label: 'vent' });
@@ -95,16 +96,16 @@ export function buildHousing(
   m.inset(sel.createdBy('wall', 'rim').and(top), { thickness: p.wall * 0.3, region: 'merged', label: 'lip' });
   m.extrude(sel.createdBy('lip', 'inner'), { distance: 0.0025, region: 'merged', label: 'lip-up' });
   // Floor pads: bisect planes cut the inner floor into boss pads and a rib strip.
-  m.bisect({ point: [-BOSS_X - BOSS, 0, 0], normal: [1, 0, 0] });
-  m.bisect({ point: [-BOSS_X + BOSS, 0, 0], normal: [1, 0, 0] });
-  m.bisect({ point: [BOSS_X - BOSS, 0, 0], normal: [1, 0, 0] });
-  m.bisect({ point: [BOSS_X + BOSS, 0, 0], normal: [1, 0, 0] });
-  m.bisect({ point: [0, 0, -BOSS_Z - BOSS], normal: [0, 0, 1] });
-  m.bisect({ point: [0, 0, -BOSS_Z + BOSS], normal: [0, 0, 1] });
-  m.bisect({ point: [0, 0, BOSS_Z - BOSS], normal: [0, 0, 1] });
-  m.bisect({ point: [0, 0, BOSS_Z + BOSS], normal: [0, 0, 1] });
-  m.bisect({ point: [0, 0, -RIB], normal: [0, 0, 1] });
-  m.bisect({ point: [0, 0, RIB], normal: [0, 0, 1] });
+  m.cutPlane({ point: [-BOSS_X - BOSS, 0, 0], normal: [1, 0, 0], keep: 'both' });
+  m.cutPlane({ point: [-BOSS_X + BOSS, 0, 0], normal: [1, 0, 0], keep: 'both' });
+  m.cutPlane({ point: [BOSS_X - BOSS, 0, 0], normal: [1, 0, 0], keep: 'both' });
+  m.cutPlane({ point: [BOSS_X + BOSS, 0, 0], normal: [1, 0, 0], keep: 'both' });
+  m.cutPlane({ point: [0, 0, -BOSS_Z - BOSS], normal: [0, 0, 1], keep: 'both' });
+  m.cutPlane({ point: [0, 0, -BOSS_Z + BOSS], normal: [0, 0, 1], keep: 'both' });
+  m.cutPlane({ point: [0, 0, BOSS_Z - BOSS], normal: [0, 0, 1], keep: 'both' });
+  m.cutPlane({ point: [0, 0, BOSS_Z + BOSS], normal: [0, 0, 1], keep: 'both' });
+  m.cutPlane({ point: [0, 0, -RIB], normal: [0, 0, 1], keep: 'both' });
+  m.cutPlane({ point: [0, 0, RIB], normal: [0, 0, 1], keep: 'both' });
   m.checkpoint('pads');
   // Bosses: the four pads rise into posts, framed and drilled for screws.
   m.extrude(interior.and(bosses), { distance: 0.016, region: 'perFace', label: 'boss' });
@@ -113,9 +114,9 @@ export function buildHousing(
   // Rib: the strip between the bosses stands up as a stiffener across the floor.
   m.extrude(interior.and(rib), { distance: 0.008, region: 'merged', label: 'rib' });
   m.checkpoint('ribbed');
-  m.markSharp(sel.edges.dihedral('>', 40));
-  m.assign(sel.createdBy('wall', 'inner').or(sel.createdBy('boss')).or(sel.createdBy('boss-ring')).or(sel.createdBy('screw')).or(sel.createdBy('rib')), 'interior');
-  m.assign(sel.createdBy('lip-up'), 'lip');
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
+  m.attributes(sel.createdBy('wall', 'inner').or(sel.createdBy('boss')).or(sel.createdBy('boss-ring')).or(sel.createdBy('screw')).or(sel.createdBy('rib')), { material: 'interior' });
+  m.attributes(sel.createdBy('lip-up'), { material: 'lip' });
   m.uv.project({ mode: 'box', scale: 0.05 });
   return m;
 }

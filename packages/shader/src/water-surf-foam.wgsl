@@ -229,5 +229,5 @@ fn rockLight(uv: vec2<f32>, direction: vec2<f32>) -> f32 {
   let shine = pow(max(dot(reflect(-view, foamNormal), sun), 0.0), 28.0);
   let films = smoothstep(0.18, 0.55, sample.b) * (1.0 - smoothstep(0.61, 0.91, sample.b));
   let foam = sample.a * diffuse + 0.012 * shine + 0.24 * films * sunReflection;
-  return vec4<f32>(vec3<f32>(clamp(mix(water, foam, sample.b), 0.0, 1.0)), 1.0);
+  return vec4<f32>(vec3<f32>(saturate(mix(water, foam, sample.b))), 1.0);
 }

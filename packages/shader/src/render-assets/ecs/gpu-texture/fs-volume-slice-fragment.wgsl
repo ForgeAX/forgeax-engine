@@ -12,5 +12,5 @@ __FX_RTPL_1__
 fn fs_volume_slice(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   let x = min(u32(pos.x), u_slice.extent.x - 1u);
   let y = min(u32(pos.y), u_slice.extent.y - 1u);
-  return clamp(volumeValue(vec3<u32>(x, y, u_slice.slice), u_slice.extent), vec4<f32>(0.0), vec4<f32>(1.0));
+  return saturate(volumeValue(vec3<u32>(x, y, u_slice.slice), u_slice.extent));
 }

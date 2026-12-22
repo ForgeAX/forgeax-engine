@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { type Model, model } from '../model';
+import { rotateMatrix, scaleMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { expectContract } from './contract';
 
@@ -53,11 +54,10 @@ describe('shell return flange', () => {
   it('follows creased panels and inner corners', () => {
     for (const degrees of [30, -30, 90, -90]) {
       const m = plate();
-      m.rotate(
+      m.transform(
         sel.tag('p').and(sel.inBox([0.04, -1, -1], [1, 1, 1], { by: 'all' })),
-        'y',
-        degrees,
-        [0.04, 0, 0],
+        rotateMatrix('y', degrees, [0.04, 0, 0]),
+        { pivot: [0.04, 0, 0] },
       );
       const op = m.shell(sel.tag('p'), {
         thickness: 0.001,
@@ -74,11 +74,10 @@ describe('shell return flange', () => {
 
   it('refuses a flange deeper than a tight bend leaves room for, naming the depth that fits', () => {
     const m = plate();
-    m.rotate(
+    m.transform(
       sel.tag('p').and(sel.inBox([0.04, -1, -1], [1, 1, 1], { by: 'all' })),
-      'y',
-      150,
-      [0.04, 0, 0],
+      rotateMatrix('y', 150, [0.04, 0, 0]),
+      { pivot: [0.04, 0, 0] },
     );
     const op = m.shell(sel.tag('p'), { thickness: 0.001, flange: { reach: 0.03, depth: 0.012 } });
     expect(op.status).toBe('failed');
@@ -87,11 +86,10 @@ describe('shell return flange', () => {
     expect(maxDepth).toBeGreaterThan(0.001);
     expect(maxDepth).toBeLessThan(0.012);
     const retry = plate();
-    retry.rotate(
+    retry.transform(
       sel.tag('p').and(sel.inBox([0.04, -1, -1], [1, 1, 1], { by: 'all' })),
-      'y',
-      150,
-      [0.04, 0, 0],
+      rotateMatrix('y', 150, [0.04, 0, 0]),
+      { pivot: [0.04, 0, 0] },
     );
     const fits = retry.shell(sel.tag('p'), {
       thickness: 0.001,
@@ -123,15 +121,21 @@ describe('shell return flange', () => {
     const m = plate();
     // The column next to x = -0.05 narrows to 0.5 mm.
     const rest = sel.tag('p').and(sel.inBox([-0.04, -1, -1], [1, 1, 1], { by: 'centroid' }));
-    expect(m.scale(sel.toVerts(rest, 'touching'), [0.0995 / 0.09, 1, 1], [0.05, 0, 0]).status).toBe(
-      'ok',
-    );
+    expect(
+      m.transform(sel.toVerts(rest, 'touching'), scaleMatrix([0.0995 / 0.09, 1, 1], [0.05, 0, 0]), {
+        pivot: [0.05, 0, 0],
+      }).status,
+    ).toBe('ok');
     const op = m.shell(sel.tag('p'), { thickness: 0.001, flange: FLANGE });
     expect(op.status).toBe('failed');
     expect(op.error?.code).toBe('model-precondition');
     expect((op.error?.detail as { width: number }).width).toBeCloseTo(0.0005, 9);
     const thin = plate();
-    thin.scale(sel.toVerts(rest, 'touching'), [0.0995 / 0.09, 1, 1], [0.05, 0, 0]);
+    thin.transform(
+      sel.toVerts(rest, 'touching'),
+      scaleMatrix([0.0995 / 0.09, 1, 1], [0.05, 0, 0]),
+      { pivot: [0.05, 0, 0] },
+    );
     expect(thin.shell(sel.tag('p'), { thickness: 0.0004, flange: FLANGE }).status).toBe('ok');
     expectClean(thin);
   });
@@ -206,11 +210,10 @@ describe('shell return flange', () => {
       // A crease on a grid line, so the faces stay planar.
       const x = -0.05 + (0.1 * (1 + Math.floor(random() * (segments - 1)))) / segments;
       expect(
-        m.rotate(
+        m.transform(
           sel.tag('p').and(sel.inBox([x - 1e-9, -1, -1], [1, 1, 1], { by: 'all' })),
-          'y',
-          -120 + random() * 240,
-          [x, 0, 0],
+          rotateMatrix('y', -120 + random() * 240, [x, 0, 0]),
+          { pivot: [x, 0, 0] },
         ).status,
       ).toBe('ok');
       if (random() < 0.5) {

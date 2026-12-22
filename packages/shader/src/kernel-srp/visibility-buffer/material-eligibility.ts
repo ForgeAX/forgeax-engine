@@ -3,6 +3,7 @@
 
 import { analyzeSurfaceV1Module } from '../../kernel/index.js';
 import type { KernelShadingModel } from '../standard-material-contract.js';
+import { DEFERRED_ELIGIBLE_MODELS, FORWARD_ONLY_LAYERS } from '../standard-material-features.js';
 import {
   deriveStandardMaterialProgramKey,
   resolveMaterialGroup1Plan,
@@ -102,7 +103,10 @@ export interface VisibilityViewEligibilityContext {
   readonly deviceLimits?: VisibilityShadeDeviceLimits | undefined;
 }
 
-export interface VisibilityMaterialEligibilityInput extends StandardMaterialShaderBuildInput {
+// Visibility compute reads the normal mode from the material table. The
+// raster program's static choice does not create another visibility bin.
+export interface VisibilityMaterialEligibilityInput
+  extends Omit<StandardMaterialShaderBuildInput, 'flatShading' | 'specularAa' | 'mobileBrdf'> {
   readonly transparent?: boolean | undefined;
   readonly additive?: boolean | undefined;
   readonly multiplicativeBlend?: boolean | undefined;
@@ -142,16 +146,6 @@ export type VisibilityMaterialEligibilityResult =
       readonly rejection: VisibilityMaterialRejection;
     };
 
-const COMPACT_DEFERRED_ELIGIBLE_MODELS: ReadonlySet<KernelShadingModel> = new Set([
-  'default-lit',
-  'standard',
-  'lambert',
-  'subsurface',
-  'preintegrated-skin',
-  'subsurface-profile',
-  'two-sided-foliage',
-]);
-
 const IMPLICIT_DERIVATIVE_BUILTINS = [
   'dpdx',
   'dpdxCoarse',
@@ -162,6 +156,7 @@ const IMPLICIT_DERIVATIVE_BUILTINS = [
   'fwidth',
   'fwidthCoarse',
   'fwidthFine',
+  'surfacePerturbNormal',
 ] as const;
 
 const FRAGMENT_ONLY_BUILTINS = ['sample_index', 'sample_mask'] as const;
@@ -857,6 +852,22 @@ export function analyzeCustomWgslForVisibilityShading(
       },
     };
   }
+  if (
+    /\b(?:surfaceInstanceCustomData3?|instanceRandom|instanceCustomDataCount|instanceCustomDataOffset)\b/.test(
+      clean,
+    )
+  ) {
+    return {
+      eligible: false,
+      derivativePolicy: 'explicit-grad-only',
+      rejection: {
+        code: 'fragment-only-builtin',
+        builtin: 'surfaceInstanceCustomData',
+        detail:
+          'Surface module reads per-instance RandomID or CustomData payload; routes to raster shading.',
+      },
+    };
+  }
 
   const preferredEntry =
     options?.entryPoint ?? (fns.has('evaluate_surface') ? 'evaluate_surface' : undefined);
@@ -985,7 +996,7 @@ function checkMaterialBlendAndCoverageFlags(
   if (
     input.unlit === true ||
     input.forwardOnlyInDeferred === true ||
-    !COMPACT_DEFERRED_ELIGIBLE_MODELS.has(shadingModel)
+    !DEFERRED_ELIGIBLE_MODELS.has(shadingModel)
   ) {
     return {
       code: 'transparent-or-blended',
@@ -1002,7 +1013,7 @@ function checkMaterialMaskDepthDeformFlags(
   featureBits: number,
   localClipPlaneCount: number,
 ): VisibilityMaterialRejection | undefined {
-  const forwardOnlyLayers = layerBits & (1 | 2 | 4 | 8 | 16 | 32);
+  const forwardOnlyLayers = layerBits & FORWARD_ONLY_LAYERS;
   if (forwardOnlyLayers !== 0) {
     return {
       code: 'transparent-or-blended',

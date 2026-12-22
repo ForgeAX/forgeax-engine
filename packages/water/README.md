@@ -64,6 +64,7 @@ Pass `water: appWater` from `@forgeax/engine/water/app` to `createApp`, or decla
 ## Multi-Body Watershed Topology
 
 When joining `lake`, `river`, and `ocean` bodies in a `WaterZone`:
+- `EcsWaterSync` resolves overlapping water bodies automatically by `overlapPriority` (higher wins, with `river > lake > custom > ocean` tie-break), subtracting higher-priority footprints from lower-priority surfaces so overlapped bodies do not double-blend or poke through.
 - Embed shoreline boundaries, river side/cap margins, and ocean island holes underneath opaque dry terrain above `baseHeightM + maxWaveHeightM` so horizontal Gerstner displacement never exposes gaps.
 - Standalone `river` bodies do not upload Gerstner waves; where a river overlaps a `lake` or `ocean`, transition tiles inherit target wave motion attenuated by `1 - clamp(speed / waveVelocityMaskThresholdMPerSec, 0, 1)` (default `1.0 m/s`).
 - For seamless estuaries at a shared water elevation, share one `WaveSet` and `baseHeightM` with `depthMaskM: 0` (or well below boundary depth), ramp river endpoint `velocityMPerSec` smoothly to `0` at junctions so `flowWeight` does not jump across the boundary, keep `flowmapSpeed` in `0.002–0.006`, and share root optical coefficients (`absorptionPerM`, `scatteringPerM`, `waterAlbedo`, `roughness`).

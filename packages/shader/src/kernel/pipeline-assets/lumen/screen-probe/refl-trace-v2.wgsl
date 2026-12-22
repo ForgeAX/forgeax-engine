@@ -21,7 +21,6 @@ __FX_TPL_1__
 @group(0) @binding(16) var out_refl_ray: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(17) var<storage, read_write> refl_ctrl: array<atomic<u32>>;
 @group(0) @binding(18) var<storage, read_write> refl_hwrt_rays: array<SpHwrtRay>;
-@group(0) @binding(19) var t_sky_env: texture_cube<f32>;
 // Declared for LUMEN_RC_SAMPLING_WGSL parser visibility; pruned by wgpu auto-BGL when unused.
 @group(0) @binding(20) var t_rc_final_rad: texture_2d<f32>;
 
@@ -97,10 +96,8 @@ fn cs_main(
         let prev_pre_exp_corr = lumen_prev_pre_exp_corr(u_lumen);
         let origin = wp + wn * 0.012;
         let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
-        let hwrt_on = u_lumen.probe_grid.z > 0.5;
-        let ss_dist = select(min(max_dist, 24.0), min(max_dist, 16.0), hwrt_on);
-        let ss_steps = select(32, 24, hwrt_on);
-        let ss = trace_screen_space_hzb(origin, rd, ss_dist, u_rnd.z, ss_steps, u_lumen, t_depth, t_hzb);
+        let ss_dist = min(max_dist, 16.0);
+        let ss = trace_screen_space_hzb(origin, rd, ss_dist, u_rnd.z, 24, u_lumen, t_depth, t_hzb);
         var used_ss = false;
         var traced_rad = vec3<f32>(0.0);
         var hit_dist = max_dist;
@@ -113,7 +110,10 @@ fn cs_main(
             let ss_hit_pos = ss.hit_pos;
             var hit_gi = vec3<f32>(0.0);
             var used_prev_gi = false;
-            if (u_lumen.refl_params.w > 0.5) {
+            let hit_in_local_dirty =
+              u_lumen.local_dirty_sphere.w > 0.0 &&
+              length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
+            if (u_lumen.refl_params.w > 0.5 && u_lumen.pre_exposure.w < 0.5 && !hit_in_local_dirty) {
               let prev_hclip = u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0);
               if (prev_hclip.w > 1e-4) {
                 let prev_hndc = prev_hclip.xyz / prev_hclip.w;
@@ -153,7 +153,7 @@ fn cs_main(
 
         if (used_ss) {
           textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(traced_rad, 40.0), hit_dist));
-        } else if (hwrt_on) {
+        } else {
           let tmin = clamp(ss.cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010));
           let local_idx = atomicAdd(&wg_refl_local_cnt, 1u);
           wg_pending_ray[local_idx] = SpHwrtRay(
@@ -162,17 +162,10 @@ fn cs_main(
             vec4<u32>(
               u32(tp.x),
               u32(tp.y),
-              pack2x16unorm(clamp(u_rnd.xy, vec2<f32>(0.0), vec2<f32>(1.0))),
+              pack2x16unorm(saturate(u_rnd.xy)),
               bitcast<u32>(roughness),
             ),
           );
-        } else {
-          let fb_rad = select(
-            vec3<f32>(0.0),
-            lumen_sample_sky(rd, roughness, t_sky_env, s_lin, u_lumen) * pre_exp,
-            ss.hit_sky,
-          );
-          textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(fb_rad, 40.0), max_dist));
         }
       }
     }

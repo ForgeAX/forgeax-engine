@@ -1,97 +1,113 @@
 ---
 name: forgeax-engine-vsthree
-description: 控制变量的 3D 画质、Token 消耗与耗时 A/B 盲评实验流程，用于在相同高天花板 3D 场景命题下对比 ForgeAX 引擎原生方式与 @forgeax/engine/three 接口，并驱动引擎渲染默认效果与 Agent 易用性迭代。
+description: 受控 A/B 视觉质量、Token 与耗时评测流程，将 ForgeAX 原生 API 直接与上游原生 Three.js 对比。用于在引擎迭代中衡量画质上限、AI 创作直觉与开发效率。
 ---
 
-# ForgeAX 原生 vs Three.js 3D 画质盲评与引擎迭代流程
+# ForgeAX 原生 vs 原生 Three.js 视觉 A/B 盲评与自进化迭代流程
 
 [English](SKILL.md)
 
-本 skill 固化了一套可复现、控制变量、严格盲评的 A/B 对照实验流程，用于客观衡量 **ForgeAX 引擎原生开发** 与 **`@forgeax/engine/three` 接口** 在同一 3D 高画质场景命题下的画面上限、耗时与 Token 成本，将差距拆解为可落地的引擎改进项，并在改完引擎后用完全相同的题目跑下一轮验证提升。
+本 Skill 用于执行公平、可复现、严格盲评的 A/B 实验：在相同的高画质上限 3D 场景题目下，将 **ForgeAX Engine 原生开发方式** 直接与 **上游原生 `three`（Three.js 本身，例如 `three@0.187.0`，不经过 `@forgeax/engine/three` 或任何游戏引擎适配层）** 对比，定位画面与效率差距的真实根因，对照 UE 5.9 源码与 `rhi-debug` 证据迭代引擎与特性文档，并在新一轮无引导盲评中验证提升。
 
-## 1. 开跑前固定控制变量
+## 1. 启动前严格控制基线
 
-确保除「渲染技术路径」以外的所有条件完全一致，避免环境噪声干扰盲评和成本统计：
+保持除渲染技术栈外的全部变量一致，确保盲评结论与 Token/耗时统计反映真实引擎差距而非环境噪音：
 
-1. **独立工作目录**：在引擎仓库外部新建干净实验目录（如 `~/projects/forgeax-visual-ab/<run-id>/`），下设两个互不干扰的工程：
-   - `arm-three`（Three.js 接口组）
-   - `arm-native`（ForgeAX 原生组）
-2. **中性空模板**：两组统一使用 `--template empty` 初始化（不要用自带默认 3D 场景/相机的 `game-3d`）：
-   ```bash
-   forgeax project new --root "$DIR/arm-three" --template empty --id "visual-ab-three" --name "Visual AB Three" --package-name "forgeax-visual-ab-three"
-   forgeax project new --root "$DIR/arm-native" --template empty --id "visual-ab-native" --name "Visual AB Native" --package-name "forgeax-visual-ab-native"
-   ```
-3. **锁定同一引擎版本**：将两组 `package.json` 固定到同一个 `@forgeax/engine` 版本（基线轮用 `@next`，优化验证轮用引擎 worktree 打包出的同一份本地 tarball），提前跑通 `pnpm install` 与 `pnpm exec forgeax project check`。
-4. **同模型同环境**：两组使用相同 Agent CLI（`agy --dangerously-skip-permissions -i "<prompt>"`）、相同模型并在同一台机器并行执行。
+1. **工作区隔离**：在引擎仓之外新建独立目录（如 `~/projects/forgeax-visual-ab/<round-id>/`），包含两个同级子项目：
+   - `arm-native`：基于候选版本 `.tgz` 内 `empty` 模板初始化的 ForgeAX 原生项目。
+   - `arm-vanilla-three`：极简 Vite + TypeScript + 上游 `three`（如 `three@0.187.0`、`@types/three`、`vite` 及 Playwright 截图脚本）项目，**零 `@forgeax/*` 依赖**。
+2. **本地打包引擎候选 `.tgz`**：
+   - 在独立引擎工作树（`.worktrees/<branch>`）内保持**干净的 git 工作区**（`pack-engine.mjs` 拒绝 dirty checkout）。
+   - 若上游 `main` 改动过 Rust/WASM crate，先同步 WASM 校验产物：`pnpm -F @forgeax/engine-render-wasm fetch-wasm`。
+   - 执行打包：
+     ```bash
+     pnpm exec node scripts/forgeax/pack-engine.mjs --version 0.8.0-vsthree.rN --output ~/projects/forgeax-visual-ab/engine-packages
+     ```
+3. **基于本地 `.tgz` 初始化中性 `arm-native`**：
+   - 一律使用 `empty` 模板（禁止使用预置场景/相机/UI 的 `game-3d`）。
+   - 注意：`forgeax project new` 在版本号不匹配 `0.0.0-` 或 `-local.` 时会从 npm registry 拉包。对 `0.8.0-vsthree.rN` 这类本地候选包，直接从 `.tgz` 解压 `package/authoring/templates/empty`，将 `package.json` 的 `@forgeax/engine` 指向 `file:../../engine-packages/forgeax-engine-<version>.tgz`，执行 `pnpm install --no-frozen-lockfile` 与 `pnpm exec forgeax project init --install false`（若额外写入 `@forgeax/engine-devkit` 则移除），交接前验证 `pnpm typecheck` 与 `pnpm exec forgeax project build` 通过。
+4. **一致模型与运行环境**：两路使用相同的 Agent CLI（`agy --dangerously-skip-permissions -i "<prompt>"`）、相同模型（如 `Gemini 4 Neon (High)`）与同一台机器。
 
-## 2. 统一场景命题与严格路径隔离
+## 2. 场景题目、零引导约束与技术栈隔离
 
-两组收到完全一致的画面命题与交付要求，唯一差异是开头的渲染路径约束：
+两路拿到**完全相同的场景描述与交付要求**，仅前置的渲染路径约束不同：
 
-- **默认高天花板测试命题**（兼顾天空/体积云/大气雾/海洋水面反射/PBR 石材金属/建筑光影与构图）：
-  - **「黄昏雨后的海滨石桥灯塔码头」**：礁石岬角上的风化石砌灯塔（观景挑台、铁艺栏杆、玻璃灯室、暖金主灯与光晕）+ 斜顶守塔人石屋（木门窗与暖光窗景）；多孔古石拱桥、雨后湿润石板路与水洼镜面反光、防波堤、栓船桩、复古暖光路灯、系泊木渔船/小艇、木栈道与木箱缆绳；起伏海浪、夕阳高光反射、浅水过渡与岸边浪花；低角度暖金落日与冷蓝天光对比、晚霞天空与云层、雨后薄海雾、HDR Bloom、接触阴影与 AO；海岸松/草丛与海鸥。
-  - **自包含约束**：禁止从外网下载模型或贴图，全部采用程序化几何/纹理或引擎自带资产。
-  - **纯画面导向**：不考虑复杂玩法，严禁显示任何 HUD、UI 文字、按钮、帧率角标或水印。
-- **4 张统一规格成品截图**（`1280×720` PNG，保存在各项目 `shots/` 下）：
-  1. `shots/shot-1-hero.png` — 全景英雄主构图（灯塔、石桥、码头、海面与黄昏晚霞）
-  2. `shots/shot-2-mid.png` — 中景建筑与材质细节（石屋、石板、路灯、木船与砖石木质质感）
-  3. `shots/shot-3-closeup.png` — 近景光影与湿润反射特写（石板水洼/海面夕阳反射、灯具金属与风化石材）
-  4. `shots/shot-4-aerial.png` — 高空斜俯瞰全景（岬角、石桥、防波堤码头布局与海面波光）
-- **严格路径隔离**：
-  - **`arm-three`**：必须通过 `@forgeax/engine/three`（及内置 Three addons）搭建与渲染全部 3D 场景，不得混用原生 `@forgeax/engine/render`、`@forgeax/engine/water` 等渲染组件。
-  - **`arm-native`**：必须完全使用 ForgeAX 原生架构与渲染管线（`ecs`、`scene`、`render`、`water`、`vfx`、`geometry`、`modeling`、`app`、Pack/Plugin、原生材质与后处理），**严禁导入 `@forgeax/engine/three`**。
-- **互相隔离**：明确要求两组不得读取兄弟目录 `../arm-*`，完工后停止自己启动的临时 dev/preview 服务。
+- **高上限视觉测试维度**：每轮可更换具体题材（如雨夜海港电车老街、黄昏灯塔石桥、古运河夜景等），但持续覆盖核心视觉压测轴：
+  - 室外建筑体量与砖石/木材/金属 PBR 质感对比；
+  - 湿润地面/水洼反射（`PlanarReflection` / `SSR` / `ReflectionProbe`）；
+  - 真实水体（`SingleLayerWater` 海洋/运河/海港波浪与岸线泡沫）；
+  - 体积云 + 物理大气或夜景天空盒 + HDR 光照与冷暖色温对比（暖色实用灯具 vs 冷色暮光/月光）；
+  - 雾效/空气透视、HDR Bloom、阴影/接触阴影/AO，以及必要时的清晰 3D 招牌文字。
+- **自包含规则**：禁止外网下载模型或贴图，所有几何与 PBR 贴图均程序化生成或复用引擎内置资产（`@forgeax/engine/content`、`@forgeax/engine/water/content`）。
+- **纯画面规则**：不评玩法，禁止任何 HUD、UI 文字、FPS 角标或水印。
+- **严格零引导规则**：Prompt 中**禁止**提及具体引擎 API 名称、参数名、旧 skill 名称或调参技巧。让 `arm-native` 完全通过项目自带的 `AGENTS.md` → `forgeax-engine-authoring` → 特性树目录与单特性文档自主学习与创作。
+- **4 张标准机位截图**（`1280×720` PNG，无 HUD，输出到 `shots/`）：
+  1. `shots/shot-1-hero.png` — 广角主景建立镜头；
+  2. `shots/shot-2-mid.png` — 中景建筑与 PBR 材质工艺；
+  3. `shots/shot-3-closeup.png` — 近景光照、湿润反射与细节；
+  4. `shots/shot-4-aerial.png` — 俯瞰鸟瞰总览（布局、水体、天空/地平线）。
+- **严格范式隔离**：
+  - **`arm-vanilla-three`**：必须直接使用上游 `three`（允许 `three/addons/...` 与 WebGLRenderer/WebGPURenderer）完成全部渲染，不得依赖 ForgeAX 或其他引擎封装。
+  - **`arm-native`**：必须纯用 ForgeAX 原生 API（`@forgeax/engine/<package>`、原生 Pack/Plugin、原生着色器与后处理），严禁导入 `@forgeax/engine/three` 或安装 `three`。
+- **互相不可见**：明确禁止两路读取同级 `../arm-*` 目录，并在收尾时停止所有 dev/preview 进程。
 
-## 3. 在本地 Console 拉起并巡检并行 `agy` 子会话
+## 3. 通过 Console 并行拉起与监控 `agy` 子会话
 
-1. 通过 `forgeax-console.sh --local-auth discover` 和 `sessions list` 确认本机 `console-mac` 与当前父会话 ID。
-2. 调用 `POST /api/sessions` 创建两个子会话：`command: "agy"`、`args: ["--dangerously-skip-permissions", "-i", prompt]`、`parent: { consoleId, sessionId }`（注意 `agy` 必须用 `-i` 传初始提示词，不能走位置参数 `initialPrompt`）。
-3. 确认两个目录通过信任提示并进入 `workStatus: "working"`（绑定 `resumeId`）；墙钟计时以信任确认后 `transcript.jsonl` 第一条记录时间戳至最后一条 `PLANNER_RESPONSE` 时间戳为准。
-4. 通过定时巡检（每 3–5 分钟，不密集轮询）跟踪进度，直到两组都 `workStatus: "completed"` 且交齐 4 张 PNG。
+1. 通过 `forgeax-console.sh --local-auth discover` 与 `sessions list` 获取本地 Console（`console-mac`）和父会话 ID。
+2. 调用 `POST /api/sessions` 创建两个子会话：`command: "agy"`、`args: ["--dangerously-skip-permissions", "-i", prompt]`，并绑定 `parent: { consoleId, sessionId }`（`agy` 必须使用 `-i`，不可传位置参数）。
+3. 确认两路完成工作区信任并进入 `workStatus: "working"`，记录绑定会话 ID。以信任确认后的首条 `transcript.jsonl` 时间戳到最终 `PLANNER_RESPONSE` 时间戳计算真实耗时。
+4. 通过定时唤醒（每 3–5 分钟检查一次，禁止忙轮询）跟进直到两路均 `completed` 且各自 4 张截图就绪。
 
-## 4. 隔离审计、封存数据与组织盲评
+## 4. 隔离审计、封存指标与交付无损 Base64 独立盲评 HTML
 
-在向评审者展示任何图片或数据之前，先完成以下准备：
+向评审者展示任何图像或数据之前：
 
-1. **路径隔离审计**：用 `rg "@forgeax/engine/three"` 确认 `arm-native` 零实际导入，同时确认 `arm-three` 确实通过 Three 接口渲染。
-2. **截图质量核验**：逐张核查 8 张 PNG 为 `1280×720`、无黑屏/白屏、无 HUD/水印/可暴露身份的文字。
-3. **精确核算并封存统计指标**（从各自 `transcript.jsonl` 提取，盲评完成前严禁剧透）：
-   - 总耗时（秒 / 分钟）与规划轮次（`PLANNER_RESPONSE` 步数）
-   - `input_tokens`（新增输入）、`cache_read_tokens`（缓存命中）、`output_tokens`（输出）与总 Token
-   - 工具开销拆分：`read_file` 总数与查引擎 `skills/` 文档次数、编辑/写文件次数、命令执行与失败次数
-4. **随机匿名化包装**：使用加密随机数将两组随机映射为 **作品 A / 作品 B**，拷贝到匿名目录 `blind-review/work-A/` 与 `blind-review/work-B/`，把密钥与指标封存到独立 JSON，并生成左右并排的 `blind-review/index.html` 盲评页。
-5. **严格盲评纪律**：评审者给出盲评结论与观感前，不透露哪组先完成、各花多久或各烧了多少 Token。
+1. **验证范式隔离**：确认 `arm-native` 零 `@forgeax/engine/three` 或 `three` 导入；确认 `arm-vanilla-three` 零 `@forgeax/*` 依赖。
+2. **验证截图完整性**：核对 8 张 PNG 均为 `1280×720`、非黑屏、无 HUD/水印/可识别文字。
+3. **提取精确运行指标**（盲评揭晓前严格封存）：
+   - 总耗时（`endedAt - startedAt`）、规划步数（`PLANNER_RESPONSE` 计数）；
+   - `input_tokens`（未命中缓存）、`cache_read_tokens`、`output_tokens` 与总 Token；
+   - 工具调用分布：`read_file` 总数、特性树阅读数（特性目录与单特性文档）、旧 skill 阅读数、文件编辑数、命令执行数及**失败命令数**。
+4. **密码学随机盲化与 Base64 内嵌**：
+   - 将 `{arm-vanilla-three, arm-native}` 随机映射为 `作品 A` / `作品 B`，将 8 张图拷贝至匿名目录 `blind-review-rN/work-A/` 与 `work-B/`，把密钥和指标写入 `sealed-key-and-metrics.json`。
+   - 生成**100% 自包含的单文件盲评 HTML**（`blind-review-rN/index.html`），所有 PNG 必须以 `data:image/png;base64,...` 内嵌（禁止外链相对路径或 `file://` 路径，避免打开时图片失效）。
+5. **严格盲评纪律**：评审者给出盲评结论前，不得泄露哪一路先完成、各自耗时或 Token 数据。
 
-## 5. 揭晓、拆因归责与闭环迭代
+## 5. 揭晓、根因归类与引擎迭代
 
-收到评审者的盲评结论后：
+评审者给出盲评结论后：
 
-1. **揭晓对照表**：公布 A/B 对应技术路线、完整耗时/Token/工具开销对比表。
-2. **基于实证拆解根因**（结合 transcript 报错日志、场景源码及引擎源码 / RHI Debug 抓帧）：
-   - **引擎渲染与默认联动缺陷**：如大气/IBL 方向或天空与物体色调割裂、远景雾/空气透视融合不足、水体背光/阴影发黑或边界接缝、体积云与环境光照脱节等。
-   - **Agent API 与文档摩擦**：如首帧冷编译超时（`frameTimeoutMs`）、CLI/组件参数静默失败（如 `dev look --cameras` 弧度制、`VolumetricCloudLayer` 参数越界直接跳过渲染）、子系统样板代码过长（如体积云手写 `cloud.wgsl` + 材质/实例装配、海洋四对象手工串 GUID 装配）、或文档分散导致反复查十余份 skill 等。
-   - **子系统创作难度审计**：重点审计原生组源码中核心视觉子系统（如云、海/水体、大气/雾）的实际代码行数、手工 GUID/着色器/贴图接线负担与卡点，评估结构性降门槛空间。
-   - 将单次 Agent 构图失误（如道具摆位不当）与系统性引擎缺陷严格区分。
-3. **收敛提出最小最优改进方案**：优先在 owning package（`packages/render`、`packages/shader`、`packages/water`、`packages/app`、`packages/devkit`、`skills/`）修默认值、联调链路、创作易用性与明确报错，不堆砌临时包装层。
-   - **Skill 纯信息边界与瘦身**：引擎 Skill 只提供精炼、准确的事实契约（单位、范围、默认值、内置 `EngineContent` / `WaterContent` 资产 GUID、失败模式与 `packages/engine/examples/` 经编译验证示例），**不引导也不规定用户/Agent 该如何构图或调色**。每轮优化同步为臃肿的消费者 Skill 瘦身，剔除主观审美说教与消费端无关的仓库内部噪声，补齐缺失的事实边界。
-   - **强制 `rhi-debug` 真 GPU 回读实证与 Dawn/Lavapipe 双端意识**：画面出现异常暗缝、背阴发亮、裁切、缺失反射或偏色时，必须先用单线程抓帧模式（`forgeax dev start --headless true --workers '{"engine":false,"render":false,"kernels":false}' --rhi-capture true` + `forgeax rhi capture`）抓取真实 `.rhitape`，在引擎 worktree 回放并通过 `rhi read` 核对真实 GPU Uniform（`u_view` / `u_mat` / `extra[...]`）及目标 Pass 裁剪图，修前修后以 GPU 读回实证闭环，禁止凭空猜改。每笔着色器/管线修复必须过 Dawn 真 GPU 回归（`vitest run --project dawn`），并注意避免在延迟光照大着色器中引入重循环手动 `textureLoad` 导致 CI 软件 Vulkan（`Lavapipe`/`llvmpipe`）冷编译超时（优先使用 `shadow_sample_compare_2d_array` / `textureSampleCompareLevel` 等硬件原生比较指令）。
-4. **构建新版引擎并按阶段目标选择三种验证模式（严禁混用目标）**：
-   - 基于改进后的引擎 worktree 打包本地 `@forgeax/engine` tarball。
-   - **模式 A — 原会话就地升级迭代（测 AI 零指导升级）**：将新版引擎包路径与版本发给**原 `arm-native`（作品 A）会话**，由原会话自行升级引擎并迭代优化现有作品。
-     - **严禁代改与零指导纪律**：协调者**不得亲自修改游戏项目**，也**不得给原会话任何构图建议、调参提示或问题点拨**，只说明新版引擎包位置/版本与优化目标，确保提升真实反映引擎与事实文档的改进。
-   - **模式 B — 同题全新盲评复测（测端到端 AI 自然创作）**：在全新 `--template empty` 双目录上锁定新版引擎 tarball（或刚合入 `main` 的新包），按完全相同命题重跑平行 `agy` 盲评，对照前后两轮胜负、耗时与 Token 消耗。
-   - **模式 C — 能力上限直接调优与引擎 Bug 收敛（测引擎渲染天花板）**：当明确进入「验证引擎本身渲染能力能否追平或超越 Three.js」阶段时，允许协调者直接在 `arm-native` 上调优材质、光照、大气与场景参数（仍严禁引入 `@forgeax/engine/three`），剥离场景创作噪音，将剩余画面瑕疵严格归类为**参数调优项**或**真引擎 Bug / 能力缺口**并严格对照 UE 源码修复。
-5. **空白上下文子代理盲评闭环（100 分制固定量表）**：
-   - 为快速量化跨版本演进（如 `vN → vN+1`），将 8 张 `1280×720` PNG 拷入扁平匿名目录（`entry-1/shot-1..4.png` 与 `entry-2/shot-1..4.png`），每轮重新随机打乱 A/B 顺序且不带任何仓库/引擎线索。
-   - 启动全新空白上下文的只读 `research` 子代理，仅允许读取这 8 张图，并严格按固定 100 分量表打分：
-     1. 构图与剪影（15 分）
-     2. 光影、阴影与反射（20 分）
-     3. PBR 材质、湿润度与微细节（20 分）
-     4. 水体与岸线真实感（15 分）
-     5. 大气、天空、云层与黄昏氛围（15 分）
-     6. 画面纯净度、抗锯齿与无瑕疵收尾（15 分）
-   - 同步产出四镜头 `/10` 单评、具体像素区域优缺点清单，以及含 2× 局部裁剪对比的 HTML 对比页（`compare-vN.html`）。
-6. **引擎 PR 与 CI 收尾门禁**：
-   - 推送前先同步最新 `origin/main`，本地跑通 `ci-core` 静态门禁（`check:code-file-lines`、`check:function-complexity`、`check:public-api`、`check:runtime-boundaries`、`lint:grep`、`lint`、`skills:check`）及对应单元测试与 Dawn GPU 套件。
-   - 盯守 GitHub Actions 直至全部必需分片（`ci-core`、`WebGPU compatibility`、`vitest-dawn`、`vitest-browser`、`unit-tests`、`view-integration`、`smoke-fleet`、`shared-inputs-browser`）100% 飘绿后，执行压缩合入。
-7. **持续沉淀实验流程**：每次迭代中新增的流程约束、审计维度或验证模式，同步记录回 `skills/forgeax-engine-vsthree/SKILL.md` 与 `SKILL.zh-CN.md`，便于后续反复复用。
+1. **揭晓对照表**：公开 A/B 映射与耗时、步数、Token、命令失败数及文档阅读量对照。
+2. **三类根因拆解**（基于 transcript、场景源码与 `rhi-debug` 抓帧证据）：
+   - **真实引擎渲染/着色器/管线缺陷**：如无 Atmosphere 时体积云 Skylight SH DC 缺失、平面反射方向错误、冷启动 PMREM 探针延迟、阴影偏移瑕疵、雾/Bloom/色调映射缺陷等。
+   - **易用性与默认值缺口**：如灯光 Kelvin 色温开关（`useTemperature`/`temperature`）、成对字段默认值（`WaterZoneInput.farWaterLevelM`）、冷帧超时、静默丢参数、过重的接入样板代码。
+   - **特性树与文档缺口**：缺少最小可运行示例、缺少内置 `EngineContent`/`WaterContent` GUID 说明、遗漏 opt-in 开关（如 `devkitAppOptions: { water: true }`）或缺失特性文档。
+   - 将单次 Agent 构图失误与系统性引擎缺口明确区分。
+3. **引擎修复与文档规范**：
+   - **严格对齐本地最新 UE 源码（UE 5.9.0）**：修改渲染、光照、阴影、水体、雾效或体积云前，必须先核对本地 Unreal Engine 5.9 参考源码与数学公式，严禁自己发明非物理 hack，并通过单测与真实 Dawn GPU 测试（`vitest run --project dawn`）证明。
+   - **强制 `rhi-debug` GPU 抓帧举证**：定位视觉异常时，使用单线程抓帧模式（`forgeax dev start --headless true --workers '{"engine":false,"render":false,"kernels":false}' --rhi-capture true` → `forgeax rhi capture`）抓取 `.rhitape`，用 `rhi summary --passes` / `rhi inspect` / `rhi read` 核对真实 GPU uniform 与中间 RT 输出；同时避免在延迟大着色器中引入导致 Lavapipe/llvmpipe CI 超时的重度展开循环。
+   - **纯事实特性树文档**：在 `packages/<owner>/features/<slug>.md` 记录纯事实契约（入口、单位、默认值、边界、内置资产、最小示例、诊断码），并注册到 `schemas/engine-features.json`（强制每个 `packages/*` 包 1 对 1 对应一个非叶节点）。禁止在文档里写审美或构图指导。
+4. **PR 前受控实机复验**：
+   - 打包新版候选 `.tgz`（`rN+1`），在原盲评目录的**独立副本**（如 `arm-native-verify-<fix>`，绝不修改归档盲评目录）上实跑验证，交付修改前后 Base64 独立对比 HTML，确认 0 控制台/页面报错。
+5. **区分三类验证模式（不可混用）**：
+   - **Mode A（原会话无引导原地升级）**：仅把新 `.tgz` 发回原 `arm-native` 会话，不给任何美术或代码提示，检验引擎升级本身的增益。
+   - **Mode B（全新题目双盲 A/B 复测）**：拉起全新双路无引导会话（`arm-native` vs `arm-vanilla-three`），验证端到端泛化提升。
+   - **Mode C（引擎上限直调验证）**：直接调优 `arm-native`（仍禁 Three.js），剥离 Agent 创作噪音以定位引擎真实渲染上限与缺陷。
+   - **自动化空白上下文子代理盲评（100 分制）**：中间版本快速评估时，拉起全新的只读空白上下文 `research` 子代理，仅读取匿名化后的 8 张 PNG，按固定 100 分量表打分（构图 15、光影反射 20、PBR 材质细节 20、水体岸线 15、大气天空云雾 15、画面洁净度与抗锯齿 15）。
+
+## 6. 自进化管理会话多子会话协同机制
+
+在 `forgeax-engine` 项目中运行持续自进化管理会话时：
+
+1. **管理会话负责全局调度、隔离与门禁**：
+   - 管理会话驻留在 `forgeax-engine`，统筹每轮盲评题材、汇总封存指标与评审结论、规划每批引擎 PR 与回归验证。
+   - 严禁切换主工作区分支；每次引擎改动均在独立 `.worktrees/<branch>` 内完成并在合入后清理。
+2. **向专用子会话派发并行工作**：
+   - **双路盲评子会话**：通过 Console 在 `~/projects/forgeax-visual-ab/<round-id>/` 下并行启动 `arm-native` 与 `arm-vanilla-three` 两个 `agy` 子会话，保持严格零引导与跨目录隔离。
+   - **独立引擎迭代子会话**：当一轮复盘暴露出多条互不耦合的改进项（例如 `packages/render` 渲染修复 vs 特性树/文档/工具链收敛），分别在各自独立的 `.worktrees/<branch>` 拉起子会话并行实现与自验，由管理会话统一协调合入顺序与基线同步。
+   - **盲评复核子代理**：在提交给人类评审前，可先派空白上下文只读子代理做快速 100 分制初筛，再交付无损 Base64 盲评 HTML 给人类做最终盲评裁决。
+3. **PR 与 CI 闭环门禁**：
+   - 推送前本地跑通全部相关门禁（`tsc -b`、`check:feature-tree`、`check:package-readmes`、`check:public-api`、`check:public-import-examples`、`check:code-file-lines`、`check:runtime-boundaries:dist`、`skills:check`、`check:doc-links`、`lint` 及对应单测/Dawn GPU 测试）。
+   - 修改渲染/内核宿主或 WebGPU 相关文件时，在提交信息与 PR 描述中写明 `WebGPU-Compatibility-Review: <具体审查结论与证据>`。
+   - 盯紧 CI 至全部必需分片全绿（偶发抖动仅在本地复验稳定后重跑），运行 `pnpm run ci:merge-candidate check --pr <num>` 并压缩合入 `main`，再从最新 `origin/main` 打包下一轮 `.tgz`。
+4. **持续沉淀到本 Skill**：每轮迭代形成的新规范、踩坑与门禁约束，及时同步回 `skills/forgeax-engine-vsthree/SKILL.md` 与 `SKILL.zh-CN.md`。

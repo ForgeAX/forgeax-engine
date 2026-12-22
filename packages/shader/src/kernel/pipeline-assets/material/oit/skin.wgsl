@@ -48,7 +48,7 @@ __FX_TPL_5__
   o.world_n = select(vec3<f32>(0.0, 0.0, 0.0), wn / n_len, n_len > 1e-6);
   o.uv = uv;
   let has_vcolor = tangent.w > 1.5;
-  let v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
+  let v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
   o.v_color = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), vec4<f32>(tangent.xyz, v_alpha), has_vcolor);
   let has_tangent = !has_vcolor && abs(tangent.w) > 0.5;
   if (has_tangent) {
@@ -135,12 +135,12 @@ fn shade_uniform_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
       dot(in.world_pos, u_scene.clip_plane.xyz) + u_scene.clip_plane.w < 0.0) {
     discard;
   }
-  let mat_flags = u32(max(u_draw.pbr_params.w, 0.0) + 0.5);
+  let mat_flags = u32(u_draw.pbr_params.w + 0.5);
   let flip_y = (mat_flags & 16u) != 0u;
   let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), flip_y);
   let sample_duv_dx = select(duv_dx, vec2<f32>(duv_dx.x, -duv_dx.y), flip_y);
   let sample_duv_dy = select(duv_dy, vec2<f32>(duv_dy.x, -duv_dy.y), flip_y);
-  let mip_bias = clamp(u_scene.shadow_pcss_params.w, -16.0, 15.99);
+  let mip_bias = u_scene.shadow_pcss_params.w;
   let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, mip_bias);
   let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, sample_uv, mip_bias).xyz;
   let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, sample_uv, mip_bias);
@@ -156,7 +156,7 @@ fn shade_uniform_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
   let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_col = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let base = tex.rgb * u_draw.albedo.rgb * v_col.rgb;
-  let alpha = clamp(eff_tex_a * u_draw.albedo.a * v_col.a, 0.0, 1.0);
+  let alpha = saturate(eff_tex_a * u_draw.albedo.a * v_col.a);
   if ((mat_flags & 2u) != 0u && alpha <= u_draw.pbr_params.z) {
     discard;
   }
@@ -179,8 +179,8 @@ fn shade_uniform_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
       n = decode_tangent_normal(n_sample_raw, u_draw.normal_extra.xy, geom_n, in.world_t, in.world_b, dpos_dx, dpos_dy, sample_duv_dx, sample_duv_dy, eff_front);
     }
     let roughness = clamp(u_draw.pbr_params.x * mr_tex.g, 0.045, 1.0);
-    let metallic = clamp(u_draw.pbr_params.y * mr_tex.b, 0.0, 1.0);
-    let ao = mix(1.0, occ_tex, clamp(u_draw.emissive_occ.w, 0.0, 1.0));
+    let metallic = saturate(u_draw.pbr_params.y * mr_tex.b);
+    let ao = mix(1.0, occ_tex, u_draw.emissive_occ.w);
     let emissive = u_draw.emissive_occ.rgb * emissive_tex;
 
     let v_raw = u_scene.camera_pos_exposure.xyz - in.world_pos;
@@ -195,7 +195,7 @@ fn shade_uniform_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
     let ndotv = max(dot(n, v), 1e-4);
     let spec_int = f32(u_draw.light_meta.y) * 0.001;
     let f0_dielectric = vec3<f32>(0.04) * spec_int;
-    let dielectric_f90 = clamp(spec_int, 0.0, 1.0);
+    let dielectric_f90 = saturate(spec_int);
     let spec_f90 = mix(dielectric_f90, 1.0, metallic);
     let f0 = mix(f0_dielectric, base, metallic);
 
@@ -206,105 +206,28 @@ fn shade_uniform_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
     }
 
     var direct = vec3<f32>(0.0);
-    var primary_dir_done = false;
-    let fb_cl_active = u_scene.cluster_grid.x > 0u;
-    var fb_cl_dir_count: u32 = 0u;
-    var fb_cl_range = vec2<u32>(0u, 0u);
-    if (fb_cl_active) {
-      fb_cl_dir_count = u_scene.cluster_grid.w;
-      fb_cl_range = fb_cluster_cell_range(in.world_pos);
-    }
-    let light_count = min(u32(max(u_scene.ground_color_light_count.w, 0.0) + 0.5), 32u);
-    let fb_total_iters = select(light_count, fb_cl_dir_count + fb_cl_range.y, fb_cl_active);
     let fb_filter_flags = u32(max(u_scene.shadow_params.z, 0.0) + 0.5);
     let fb_extra_flags = u32(max(u_scene.shadow_pcss_params.z, 0.0) + 0.5);
-    let want_solar_trans = ((fb_filter_flags & 16384u) != 0u) || ((fb_extra_flags & 2u) != 0u);
-    for (var li = 0u; li < fb_total_iters; li = li + 1u) {
-      var lt: FallbackLight;
-      var lt_meta = vec4<u32>(0xffffffffu, 0u, 0u, 0u);
-      if (fb_cl_active) {
-        var cl_idx: u32 = 0u;
-        if (li < fb_cl_dir_count) {
-          cl_idx = fb_load_cluster_word(u_scene.cluster_tex_meta.z + li);
-        } else {
-          cl_idx = fb_load_cluster_word(u_scene.cluster_tex_meta.y + fb_cl_range.x + (li - fb_cl_dir_count));
-        }
-        lt_meta = fb_load_cluster_light_meta(cl_idx);
-        if ((lt_meta.x & u_draw.light_meta.x) == 0u) {
-          continue;
-        }
-        lt = fb_load_cluster_light(cl_idx);
-      } else {
-        lt_meta = u_scene.light_channels[li];
-        if ((lt_meta.x & u_draw.light_meta.x) == 0u) {
-          continue;
-        }
-        lt = u_scene.lights[li];
-      }
-      let kind = u32(max(lt.meta_inner_decay.x, 0.0) + 0.5);
-      if (kind == 3u) {
 __FX_TPL_20__
-        continue;
-      }
-      var l_dir = vec3<f32>(0.0, 1.0, 0.0);
-      var atten = 1.0;
-      var dir_solar = vec3<f32>(1.0);
-      if (kind == 0u) {
-        let ld_len = length(lt.direction_intensity.xyz);
-        l_dir = select(vec3<f32>(0.0, 1.0, 0.0), -lt.direction_intensity.xyz / ld_len, ld_len > 1e-5);
-        if (!primary_dir_done) {
-          primary_dir_done = true;
-          if (u_scene.shadow_params.x > 0.5 && recv_shadow) {
-            atten = atten * mix(1.0, fb_dir_shadow, clamp(u_scene.shadow_params.y, 0.0, 1.0));
-          }
-          if (want_solar_trans) {
-            dir_solar = fb_eval_solar_transmittance(in.world_pos, l_dir);
-          }
-        }
-      } else {
-        let to_l = lt.position_range.xyz - in.world_pos;
-        let raw_dist_sq = dot(to_l, to_l);
-        let dist_sq = max(raw_dist_sq, 1e-4);
-        l_dir = to_l / sqrt(dist_sq);
-        let decay = lt.meta_inner_decay.z;
-        let rng = lt.position_range.w;
-        let inv_rng_sq = select(0.0, 1.0 / (rng * rng), rng > 0.0 && rng < 1e8);
-        atten = evalDistanceAttenuation(raw_dist_sq, inv_rng_sq, decay, 1e-4);
-        if (kind == 2u) {
-          let sd_len = length(lt.direction_intensity.xyz);
-          let spot_dir = select(vec3<f32>(0.0, -1.0, 0.0), lt.direction_intensity.xyz / sd_len, sd_len > 1e-5);
-          let cos_a = dot(-l_dir, spot_dir);
-          let outer_c = lt.color_outer_cos.w;
-          let inner_c = max(lt.meta_inner_decay.y, outer_c + 0.001);
-          atten = atten * smoothstep(outer_c, inner_c, cos_a);
-          if (lt_meta.y > 0u && recv_shadow) {
-            let sp_vis = fb_sample_spot_shadow(lt_meta.y - 1u, in.world_pos, geom_n);
-            atten = atten * mix(1.0, sp_vis, clamp(lt.meta_inner_decay.w, 0.0, 1.0));
-          }
-        }
-      }
-      let radiance = lt.color_outer_cos.rgb * lt.direction_intensity.w * atten * dir_solar;
-      direct = direct + eval_pbr_brdf(n, v, l_dir, base, f0, 1.0, roughness, metallic, ndotv) * radiance;
-    }
 
     let hemi = mix(u_scene.ground_color_light_count.rgb, u_scene.sky_color_intensity.rgb, n.y * 0.5 + 0.5);
     let r2 = roughness * roughness;
-    let off_smooth = clamp(1.0 - r2, 0.0, 1.0);
+    let off_smooth = saturate(1.0 - r2);
     let r_dir = normalize(mix(n, reflect(-v, n), off_smooth * (sqrt(off_smooth) + r2)));
     let sky_i = u_scene.sky_color_intensity.w;
     var env_rad = u_scene.sky_color_intensity.rgb * sky_i;
     var env_irr = hemi * sky_i;
     if (u_scene.fog_params2.y > 0.5) {
-      let max_mip = max(u_scene.fog_params2.z, 0.0);
+      let max_mip = u_scene.fog_params2.z;
       let is_pmrem = u_scene.fog_params2.y > 1.5;
       let spec_max_mip = select(max_mip, max(max_mip - 1.0, 0.0), is_pmrem);
-      let r_clamped = clamp(roughness, 0.0, 1.0);
+      let r_clamped = saturate(roughness);
       let spec_mip = clamp(r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip, 0.0, spec_max_mip);
-      let ibl_scale = max(u_scene.fog_params2.w, 0.0) * max(u_draw.normal_extra.z, 0.0);
+      let ibl_scale = u_scene.fog_params2.w * u_draw.normal_extra.z;
       env_rad = textureSampleLevel(t_env_cube, s_albedo, r_dir, spec_mip).rgb * ibl_scale;
       env_irr = textureSampleLevel(t_env_cube, s_albedo, n, max_mip).rgb * ibl_scale;
     }
-__FX_TPL_21__    let ambient = eval_ibl_multiscatter(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, 1.0);
+__FX_TPL_21__    let ambient = sum_ibl(eval_ibl_multiscatter(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, env_irr));
     lit_raw = (ambient + direct + emissive) * u_scene.camera_pos_exposure.w;
   }
 

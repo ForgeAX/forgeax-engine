@@ -54,3 +54,63 @@ node tools/mobile-lab/cli.mjs compare --base <batchA> --candidate <batchB> --jso
 - `hosts/chrome-ios.mjs` -- Supplementary iOS Chrome (`com.google.chrome.ios`) locked runner & provisioning/TLS diagnostic recorder.
 - `runner/batch-runner.mjs` -- 12-cell (`4 devices x 3 primary hosts`) + supplementary cross-device parallel / per-device serial scheduler with preemption-safe `resume` and drift validation.
 - `analysis/report.mjs` -- Machine-queryable JSON and self-contained filterable HTML matrix + SVG frame-interval distribution charts.
+
+## Device defaults and UE coverage
+
+The comparison uses the UE 5.9 source snapshot `3eff67728`. See
+`Engine/Source/Runtime/Engine/Private/Scalability.cpp` (group definitions and
+`SetQualityLevels`), `Engine/Config/BaseScalability.ini`, and
+`Engine/Config/Android/AndroidScalability.ini`. UE binds groups through device
+profiles and Android matching rules (`BaseDeviceProfiles.ini`, Android_Low/Mid/High).
+Memory buckets live in `Android/AndroidEngine.ini`. See also the
+[Android device profile guide](https://dev.epicgames.com/documentation/unreal-engine/customizing-device-profiles-and-scalability-in-unreal-engine-projects-for-android).
+
+| UE control | ForgeAX consumer or gap | Verification |
+| --- | --- | --- |
+| Resolution | Display scene scale and optional maximum short side | Check internal size and preserve HUD, touches and explicit targets |
+| View distance | No general group. Start with authored cosmetic LOD and cull ranges | Keep interactive and shadow-casting geometry correct |
+| Anti-aliasing | Camera method is authored. No general budget group | Compare moving edges, ghosting and GPU time |
+| Shadows | Map size and cascade ceilings | Check caster draws and transition artifacts |
+| Global illumination | Per-probe ray budget and explicit off | Verify the selected GI route |
+| Reflections | SSR iterations and resolution | Compare rough metals in motion |
+| Post processing | AO has an independent group. Bloom and depth of field lack a common budget | Check pass count, image and highlight retention |
+| Texture | Skip eligible GPU mips on construction | Inspect resident bytes separately from download size |
+| Effects | Volumetric fog and cloud budgets only. Particle limits remain open | Count particles and overdraw in game |
+| Foliage | No shared density group | Require opt-in decorative instances before thinning |
+| Shading | Subsurface quality and forward prepass. Direct output stays opt-in | Compare material identity and scene passes |
+| Landscape | No shared terrain quality group | Need a terrain consumer and geometric error bounds |
+
+Use a clean automatic selection and a separate explicit code selection on the same build.
+Record observed memory, logical CPU count, GPU family and actual backend when available.
+Unobserved inputs remain unknown. Record applied groups and the matching completed revision.
+Test a moving scene and a sustained foreground run. Frame timing diagnoses a budget and
+never selects a default. Keep backend compatibility failures separate from quality results.
+A reduced Android Surface is a diagnostic only. A release candidate must preserve UI extent.
+
+### Compatibility decisions and acceptance
+
+Keep platform observations in the host adapter and shared GPU family, quality and
+scene-size rules in `packages/render/src/device/mobile-device-policy.ts`.
+A quality recommendation does not establish backend support. Under Android Web
+auto selection an unavailable WebGPU API or an observed Adreno 610–615 selects
+WebGL2 before requesting an adapter. Unknown families continue to the adapter
+policy and watchdog. Record the selection reason separately from an actual
+retry after device creation failed. Explicit backend requests bypass auto
+selection. The native kernel chooses its backend before JS starts.
+
+For each workaround, keep a reproducer, a nearby unaffected case, the observed
+failure, and a test for when the restriction can be lifted. Keep phone names
+in the lab inventory. Do not turn a missing host API into a quality downgrade.
+
+Evaluate three outcomes independently on the same revision and host.
+
+- Startup and recovery require an entered scene, input, resume and another
+  completed frame on the same device. Record the runtime and actual backend.
+- Image checks cover scene color, sky, ground, reflections, HUD and touch
+  targets. Record display, scene and safe rectangle separately. Rotate both
+  ways and check gesture navigation, transient bars and return from background.
+  Review a continuous sequence for flicker. A single screenshot is insufficient.
+- Performance checks compare equivalent moving scenes, resolution, quality
+  groups, thermal conditions, and completed intervals including tails. Separate
+  CPU encoding, queue waits and presentation from measured GPU pass times.
+  A missing pass or reduced display area invalidates a speed comparison.

@@ -169,8 +169,12 @@ fn vertex_point(
 fn corner_average(mesh: &EditMesh, kind: CornerChannelKind, halves: &[i32]) -> Vec<f32> {
     let dim = kind.dim();
     let mut out = vec![0.0f32; dim];
+    let mut first_patch: Option<f32> = None;
     for &h in halves {
         if let Some(val) = mesh.corner(kind, h) {
+            if kind == CornerChannelKind::Domain && first_patch.is_none() {
+                first_patch = Some(val[0].round());
+            }
             for k in 0..dim {
                 out[k] += val[k];
             }
@@ -179,6 +183,9 @@ fn corner_average(mesh: &EditMesh, kind: CornerChannelKind, halves: &[i32]) -> V
     let inv = 1.0 / (halves.len() as f32);
     for v in &mut out {
         *v *= inv;
+    }
+    if let Some(pid) = first_patch {
+        out[0] = pid;
     }
     out
 }
@@ -547,7 +554,10 @@ pub fn subdivide_report(
     };
     let volume_change = volume_after - volume_before;
     let volume_slack = tolerance * area;
-    let volume_warn_kind = if closed && scheme == SubdivisionScheme::CatmullClark && volume_change.abs() <= volume_slack {
+    let volume_warn_kind = if closed
+        && scheme == SubdivisionScheme::CatmullClark
+        && volume_change.abs() <= volume_slack
+    {
         1
     } else if closed && scheme == SubdivisionScheme::Simple && volume_change.abs() > volume_slack {
         2

@@ -104,14 +104,18 @@ function resolveCompatDeviceFaults(
   };
 }
 
+function positiveCanvasDimension(value: number | undefined): number | undefined {
+  return typeof value === 'number' && value > 0 ? value : undefined;
+}
+
 export function buildKernelCompatOptions(
   canvas: RhiCanvasTarget,
   options: RendererOptions | undefined,
   bundler: BundlerOptions | undefined,
 ): CreateKernelCompatRendererOptions {
   const sized = canvas as { readonly width?: number; readonly height?: number } | null | undefined;
-  const width = typeof sized?.width === 'number' && sized.width > 0 ? sized.width : undefined;
-  const height = typeof sized?.height === 'number' && sized.height > 0 ? sized.height : undefined;
+  const width = positiveCanvasDimension(sized?.width);
+  const height = positiveCanvasDimension(sized?.height);
   const gpuDeviceObserver = resolveRecorderDeviceObserver(canvas, options);
   const deviceFaults = resolveCompatDeviceFaults(options);
   return {
@@ -120,6 +124,9 @@ export function buildKernelCompatOptions(
     ...(deviceFaults === undefined ? {} : { deviceFaults }),
     ...(options?.gpuPassTiming === undefined ? {} : { gpuPassTiming: options.gpuPassTiming }),
     ...(options?.renderBackend === undefined ? {} : { renderBackend: options.renderBackend }),
+    ...(options?.maxRenderShortSide === undefined
+      ? {}
+      : { maxRenderShortSide: options.maxRenderShortSide }),
     ...(options?.androidBackendPolicy === undefined
       ? {}
       : { androidBackendPolicy: options.androidBackendPolicy }),

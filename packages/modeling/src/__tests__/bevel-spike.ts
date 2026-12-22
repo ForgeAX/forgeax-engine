@@ -1,5 +1,6 @@
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
+import { rotateMatrix } from '../recipes/index';
 import { type EdgeSelector, sel } from '../selectors';
 import { SPIKE_CASES } from './boolean-cases';
 
@@ -340,7 +341,7 @@ export function spikeVariants(): SpikeVariant[] {
               center: [x, depth / 2, z],
             });
           }
-          m.difference(drills, { label: 'hole' });
+          m.boolean('difference', drills, { label: 'hole' });
         } else {
           m.extrudePolygon({
             points: [
@@ -358,8 +359,8 @@ export function spikeVariants(): SpikeVariant[] {
             depth,
             label: 'plate',
           });
-          m.rotate(sel.all(), 'x', 90);
-          m.translate(sel.all(), [0, depth, 0]);
+          m.transform(sel.all(), rotateMatrix('x', 90));
+          m.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, depth, 0, 0, 1, 0]);
         }
         return m;
       },

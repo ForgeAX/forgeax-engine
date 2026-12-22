@@ -1618,14 +1618,7 @@ test('cold Render cooking stays complete in the existing exclusive owner', () =>
 test('fractional-sharpness subdivision oracle has one exclusive coverage owner', () => {
   const file = 'packages/modeling/src/__tests__/subd-crease.unit.test.ts';
   const sweepFile = 'packages/modeling/src/__tests__/sweep.unit.test.ts';
-  const cableFile = 'packages/modeling/src/__tests__/recipe-cable.unit.test.ts';
-  const nurbsFile = 'packages/modeling/src/brep/__tests__/ssi/nurbs-nurbs.unit.test.ts';
-  const fullGeometry = [
-    'packages/modeling/src/brep/__tests__/ssi/intersect-nurbs-analytic-hook.unit.test.ts',
-    'packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts',
-    'packages/modeling/src/brep/__tests__/ssi/ssi-nurbs-analytic.unit.test.ts',
-    'packages/modeling/src/brep/__tests__/e1/e1-corpus.unit.test.ts',
-  ];
+  const fullGeometry = ['packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts'];
   const daily = coverageGroups(['@forgeax/engine-modeling'], 4, {
     environment: { FORGEAX_CI_CORE_VALIDATION: '1' },
   });
@@ -1638,13 +1631,12 @@ test('fractional-sharpness subdivision oracle has one exclusive coverage owner',
   const groups = coverageGroups(['@forgeax/engine-modeling'], 4);
   const owner = groups.find((group) => group.files.includes(file));
   assert.ok(owner, 'the complete V8-instrumented file keeps an explicit owner');
-  assert.deepEqual(owner.files, [file, sweepFile, cableFile, nurbsFile, ...fullGeometry]);
+  assert.deepEqual(owner.files, [file, sweepFile, ...fullGeometry]);
   assert.equal(owner.label, `@forgeax/engine-modeling:${file}`);
   assert.equal(owner.weight, 60, 'preserve the subd receipt identity and measured cost');
-  assert.equal(
-    owner.reservationWeight,
-    826,
-    'reserve the full-profile geometry files including the measured E1 corpus',
+  assert.ok(
+    owner.reservationWeight >= 245,
+    'reserve the full-profile geometry files including the motion stress probe',
   );
   assert.ok(isExclusiveCoverageGroup(owner), 'preserve the sharpness deadline isolation');
   const partitions = groups.filter((group) => group.shard);

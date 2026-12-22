@@ -87,6 +87,74 @@ function walk(tree: Uint8Array, p: readonly [number, number, number]) {
   return { hits, visited };
 }
 
+function spotLightAabb(
+  center: readonly [number, number, number],
+  dirRaw: readonly [number, number, number],
+  radius: number,
+  cosOuter: number,
+): readonly [readonly [number, number, number], readonly [number, number, number]] {
+  const lenSq = Math.fround(
+    Math.fround(dirRaw[0] * dirRaw[0]) +
+      Math.fround(dirRaw[1] * dirRaw[1]) +
+      Math.fround(dirRaw[2] * dirRaw[2]),
+  );
+  if (!(lenSq > 1e-10) || !(cosOuter > 0 && cosOuter <= 1)) {
+    return [
+      [
+        Math.fround(center[0] - radius),
+        Math.fround(center[1] - radius),
+        Math.fround(center[2] - radius),
+      ],
+      [
+        Math.fround(center[0] + radius),
+        Math.fround(center[1] + radius),
+        Math.fround(center[2] + radius),
+      ],
+    ];
+  }
+  const invLen = Math.fround(1 / Math.fround(Math.sqrt(lenSq)));
+  const n = [
+    Math.fround(dirRaw[0] * invLen),
+    Math.fround(dirRaw[1] * invLen),
+    Math.fround(dirRaw[2] * invLen),
+  ] as const;
+  const sinOuter = Math.fround(
+    Math.sqrt(Math.max(0, Math.fround(1 - Math.fround(cosOuter * cosOuter)))),
+  );
+  const lo: [number, number, number] = [0, 0, 0];
+  const hi: [number, number, number] = [0, 0, 0];
+  for (let a = 0; a < 3; a++) {
+    const c = Math.fround(center[a] as number);
+    const na = n[a] as number;
+    const tip = Math.fround(c + Math.fround(na * radius));
+    const disc = Math.fround(
+      Math.sqrt(Math.max(0, Math.min(1, Math.fround(1 - Math.fround(na * na))))),
+    );
+    const baseLo = Math.fround(
+      c +
+        Math.fround(
+          radius * Math.fround(Math.fround(na * cosOuter) - Math.fround(disc * sinOuter)),
+        ),
+    );
+    const baseHi = Math.fround(
+      c +
+        Math.fround(
+          radius * Math.fround(Math.fround(na * cosOuter) + Math.fround(disc * sinOuter)),
+        ),
+    );
+    let axisLo = Math.min(c, tip, baseLo);
+    let axisHi = Math.max(c, tip, baseHi);
+    if (Math.abs(na) > cosOuter) {
+      const e = Math.fround(c + (na < 0 ? -radius : radius));
+      axisLo = Math.min(axisLo, e);
+      axisHi = Math.max(axisHi, e);
+    }
+    lo[a] = axisLo;
+    hi[a] = axisHi;
+  }
+  return [lo, hi];
+}
+
 function linear(lights: readonly KernelStandardLightInput[], p: readonly [number, number, number]) {
   const hits: number[] = [];
   lights.forEach((l, i) => {
@@ -97,6 +165,22 @@ function linear(lights: readonly KernelStandardLightInput[], p: readonly [number
     }
     const q = l.position ?? [0, 0, 0];
     const r = Math.fround(l.range as number);
+    if (l.kind === 'spot') {
+      const dir = l.direction ?? [0, -1, 0];
+      const cosOuter = Math.fround(l.outerConeCos ?? 0);
+      const [lo, hi] = spotLightAabb(
+        [Math.fround(q[0]), Math.fround(q[1]), Math.fround(q[2])],
+        [Math.fround(dir[0]), Math.fround(dir[1]), Math.fround(dir[2])],
+        r,
+        cosOuter,
+      );
+      for (let axis = 0; axis < 3; axis++) {
+        const v = Math.fround(p[axis] as number);
+        if (v < (lo[axis] as number) || v > (hi[axis] as number)) return;
+      }
+      hits.push(i);
+      return;
+    }
     for (let axis = 0; axis < 3; axis++) {
       const c = Math.fround(q[axis] as number);
       const v = Math.fround(p[axis] as number);

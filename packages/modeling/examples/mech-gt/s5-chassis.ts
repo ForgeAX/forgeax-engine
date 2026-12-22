@@ -1,4 +1,5 @@
 import { type Model, model, path, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { arrayGeometry, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { localBallBearing, localCoilSpring, localGear, localHydraulicCylinder } from '../local-hardware.ts';
 import { CAR, fit, fitX, FRONT_TIRE_DIAMETER, REAR_TIRE_DIAMETER } from './proportions.ts';
@@ -69,8 +70,8 @@ function block(m: Model, min: Tuple3, max: Tuple3, options: { label: string; tag
 /** A cylinder along X between two x positions, centered on `[y, z]`. */
 function alongX(m: Model, x0: number, x1: number, y: number, z: number, radius: number, options: { label: string; tag: string; material: string }, segments = 24): void {
   m.cylinder({ radiusTop: radius, radiusBottom: radius, height: Math.abs(x1 - x0), radialSegments: segments, ...options });
-  m.rotate(sel.createdBy(options.label), 'z', 90);
-  m.translate(sel.createdBy(options.label), [(x0 + x1) / 2, y, z]);
+  m.transform(sel.createdBy(options.label), rotateMatrix('z', 90));
+  m.transform(sel.createdBy(options.label), [1, 0, 0, (x0 + x1) / 2, 0, 1, 0, y, 0, 0, 1, z]);
 }
 
 /** One double-wishbone corner: pivot bearings, A-arm tubes, ball joints, upright, disc, hub, coil-over. */
@@ -88,8 +89,8 @@ function corner(session: SessionFactory, c: Corner): Model {
     for (const [leg, dz] of [['front', SPREAD], ['rear', -SPREAD]] as const) {
       const bearing = localBallBearing({ bore: 0.02, outer: 0.05, width: 0.018, segments: 24, balls: 6, name: `${n}-${arm}-${leg}-pivot` });
       k.append(bearing.model, { tag: wishbones });
-      k.rotate(sel.tag(`${n}-${arm}-${leg}-pivot`), 'x', 90);
-      k.translate(sel.tag(`${n}-${arm}-${leg}-pivot`), [s * PIVOT_X, c.r + dy, c.z + dz]);
+      k.transform(sel.tag(`${n}-${arm}-${leg}-pivot`), rotateMatrix('x', 90));
+      k.transform(sel.tag(`${n}-${arm}-${leg}-pivot`), [1, 0, 0, s * PIVOT_X, 0, 1, 0, c.r + dy, 0, 0, 1, c.z + dz]);
       k.sweep({ profile: tube(radius), path: [[s * (PIVOT_X + 0.045), c.r + dy, c.z + dz], [s * (ball - 0.035), c.r + dy, c.z + Math.sign(dz) * 0.03]], label: `${n}-${arm}-${leg}-arm`, tag: wishbones, material: 'steel' });
     }
     k.sphere({ radius: 0.02, widthSegments: 12, heightSegments: 8, center: [s * ball, c.r + dy, c.z], label: `${n}-${arm}-ball`, tag: wishbones, material: 'steel' });
@@ -106,14 +107,14 @@ function corner(session: SessionFactory, c: Corner): Model {
   k.append(spring.model, { tag: damperTag });
   if (c.axle === 'front') {
     const foot = c.r + 0.045 - (damper.anchors.baseEye?.[1] ?? 0) + (damper.dimensions.eyeRadius as number);
-    k.translate(sel.tag(`${n}-damper`), [s * DAMPER_X, foot, c.z]);
-    k.translate(sel.tag(`${n}-spring`), [s * DAMPER_X, foot + 0.03, c.z]);
+    k.transform(sel.tag(`${n}-damper`), [1, 0, 0, s * DAMPER_X, 0, 1, 0, foot, 0, 0, 1, c.z]);
+    k.transform(sel.tag(`${n}-spring`), [1, 0, 0, s * DAMPER_X, 0, 1, 0, foot + 0.03, 0, 0, 1, c.z]);
   } else {
     const length = damper.dimensions.pinToPin as number;
     const coilover = sel.tag(`${n}-damper`).or(sel.tag(`${n}-spring`));
-    k.translate(sel.tag(`${n}-spring`), [0, 0.03, 0]);
-    k.rotate(coilover, 'x', 90, [0, 0, 0]);
-    k.translate(coilover, [s * DAMPER_X, c.r - 0.075, c.z - length / 2]);
+    k.transform(sel.tag(`${n}-spring`), [1, 0, 0, 0, 0, 1, 0, 0.03, 0, 0, 1, 0]);
+    k.transform(coilover, rotateMatrix('x', 90, [0, 0, 0]), { pivot: [0, 0, 0] });
+    k.transform(coilover, [1, 0, 0, s * DAMPER_X, 0, 1, 0, c.r - 0.075, 0, 0, 1, c.z - length / 2]);
   }
   return k;
 }
@@ -129,9 +130,9 @@ const fitPath = (points: readonly Tuple3[]): Tuple3[] => points.map((p) => fit(p
 export function buildS5Internals(session: SessionFactory = () => model()): Model {
   const m = session('internals');
   internals(m, session);
-  for (const id of INTERNAL) m.tag(sel.tag(id), `part:${id}`);
-  for (const c of CORNERS) m.tag(sel.tag(`${c.axle}-wheel-${c.side}`), `part:${c.axle}-wheel-${c.side}`);
-  m.markSharp(sel.edges.dihedral('>', 50));
+  for (const id of INTERNAL) m.attributes(sel.tag(id), { tag: `part:${id}` });
+  for (const c of CORNERS) m.attributes(sel.tag(`${c.axle}-wheel-${c.side}`), { tag: `part:${c.axle}-wheel-${c.side}` });
+  m.attributes(sel.edges.dihedral('>', 50), { sharp: true });
   m.uv.project({ mode: 'box', scale: 0.5 });
   return m;
 }
@@ -184,12 +185,12 @@ function internals(m: Model, session: SessionFactory): void {
   block(tub, tubMin, tubMax, { label: 'tub', tag: 'monocoque', material: 'carbon' });
   block(tub, ...fitted([-0.62, 0.24, -0.4], [0.62, 0.7, 0.5]), { label: 'tub-cut-tool', tag: 'tub-cut-tool', material: 'carbon' });
   tub.uv.project({ mode: 'box', scale: 0.5 });
-  tub.difference(sel.createdBy('tub-cut-tool'), { label: 'tub-cut', material: 'carbon' });
+  tub.boolean('difference', sel.createdBy('tub-cut-tool'), { label: 'tub-cut', material: 'carbon' });
   const [lo, hi] = coreChannel();
   block(tub, [lo[0], lo[1], tubMin[2] - 0.05], [hi[0], tubMax[1] + 0.05, tubMax[2] + 0.05], { label: 'tub-channel-tool', tag: 'tub-channel-tool', material: 'carbon' });
   tub.uv.project({ mode: 'box', scale: 0.5, faces: sel.createdBy('tub-channel-tool') });
-  tub.difference(sel.createdBy('tub-channel-tool'), { label: 'tub-channel', material: 'carbon' });
-  tub.tag(sel.createdBy('tub-cut').or(sel.createdBy('tub-channel')), 'monocoque');
+  tub.boolean('difference', sel.createdBy('tub-channel-tool'), { label: 'tub-channel', material: 'carbon' });
+  tub.attributes(sel.createdBy('tub-cut').or(sel.createdBy('tub-channel')), { tag: 'monocoque' });
   block(tub, ...fitted([-0.12, 0.245, -0.36], [0.12, 0.38, 0.46]), { label: 'battery', tag: 'battery', material: 'battery' });
   tub.sweep({ profile: circle(0.01, 8), path: path.polyline(fitPath([[0.2, 0.26, 0.45], [0.2, 0.26, -0.34], [0.45, 0.4, -0.36]]), { radius: 0.05, segments: 6 }), label: 'harness', tag: 'harness-main', material: 'harness' });
   tub.sweep({ profile: circle(0.007, 8), path: path.polyline(fitPath([[-0.2, 0.26, 0.45], [-0.2, 0.26, -0.37], [-0.45, 0.45, -0.37]]), { radius: 0.05, segments: 6 }), label: 'harness-branch', tag: 'harness-main', material: 'harness' });
@@ -227,7 +228,7 @@ function internals(m: Model, session: SessionFactory): void {
   for (const [s, side] of [[1, 'l'], [-1, 'r']] as const) {
     block(drive, ...fitted([s > 0 ? 0.03 : -0.25, 0.53, -1.13], [s > 0 ? 0.25 : -0.03, 0.66, -0.67]), { label: `v12-bank-${side}`, tag: 'v12-engine', material: 'engine' });
     drive.cylinder({ radiusTop: 0.025, radiusBottom: 0.025, height: 0.06, radialSegments: 12, center: fit([s * 0.14, 0.7, -0.72]), label: `v12-throttle-${side}`, tag: 'v12-engine', material: 'steel' });
-    drive.array(sel.createdBy(`v12-throttle-${side}`), { linear: { count: 6, offset: [0, 0, -0.07] }, label: `v12-throttles-${side}` });
+    arrayGeometry(drive, sel.createdBy(`v12-throttle-${side}`), { linear: { count: 6, offset: [0, 0, -0.07] }, label: `v12-throttles-${side}` });
   }
   // Gearbox: a housing hollowed by boolean difference around a recipe gear pair on
   // transverse shafts (center distance = pitch radii + 1.5 mm backlash; the driven gear turns half a tooth so a gap faces the drive tooth).
@@ -236,22 +237,22 @@ function internals(m: Model, session: SessionFactory): void {
   block(box, [center[0] - 0.15, center[1] - 0.15, center[2] - 0.2], [center[0] + 0.15, center[1] + 0.15, center[2] + 0.2], { label: 'gearbox', tag: 'gearbox', material: 'engine' });
   block(box, [center[0] - 0.13, center[1] - 0.13, center[2] - 0.18], [center[0] + 0.13, center[1] + 0.13, center[2] + 0.18], { label: 'gearbox-cavity-tool', tag: 'gearbox-cavity-tool', material: 'engine' });
   box.uv.project({ mode: 'box', scale: 0.5 });
-  box.difference(sel.createdBy('gearbox-cavity-tool'), { label: 'gearbox-cavity', material: 'engine' });
-  box.tag(sel.createdBy('gearbox-cavity'), 'gearbox');
+  box.boolean('difference', sel.createdBy('gearbox-cavity-tool'), { label: 'gearbox-cavity', material: 'engine' });
+  box.attributes(sel.createdBy('gearbox-cavity'), { tag: 'gearbox' });
   const big = localGear({ module: 0.004, teeth: 30, width: 0.03, bore: 0.02, name: 'gear-drive' });
   const small = localGear({ module: 0.004, teeth: 20, width: 0.03, bore: 0.016, name: 'gear-driven' });
   const distance = (big.dimensions.pitchRadius as number) + (small.dimensions.pitchRadius as number) + 0.0015;
   for (const [g, z] of [[big, center[2] + 0.06], [small, center[2] + 0.06 - distance]] as const) {
     const name = g === big ? 'gear-drive' : 'gear-driven';
     box.append(g.model, { tag: 'gearbox' });
-    if (g === small) box.rotate(sel.tag(name), 'z', 180 / 20);
-    box.rotate(sel.tag(name), 'y', 90);
-    box.translate(sel.tag(name), [center[0], center[1], z]);
+    if (g === small) box.transform(sel.tag(name), rotateMatrix('z', 180 / 20));
+    box.transform(sel.tag(name), rotateMatrix('y', 90));
+    box.transform(sel.tag(name), [1, 0, 0, center[0], 0, 1, 0, center[1], 0, 0, 1, z]);
   }
   drive.append(box);
   const motor = fit([0, 0.62, -1.4]);
   drive.cylinder({ radiusTop: 0.1, radiusBottom: 0.1, height: 0.3, radialSegments: 24, center: motor, label: 'rear-motor', tag: 'rear-motor', material: 'motor' });
-  drive.rotate(sel.createdBy('rear-motor'), 'x', 90, motor);
+  drive.transform(sel.createdBy('rear-motor'), rotateMatrix('x', 90, motor), { pivot: motor });
   addPart(m, drive);
   m.checkpoint('powertrain');
 }
@@ -262,9 +263,9 @@ export function buildS5Chassis(session: SessionFactory = () => model()): Model {
   m.append(buildS3Car().snapshot());
   m.checkpoint('body');
   internals(m, session);
-  for (const id of INTERNAL) m.tag(sel.tag(id), `part:${id}`);
-  for (const c of CORNERS) m.tag(sel.tag(`${c.axle}-wheel-${c.side}`), `part:${c.axle}-wheel-${c.side}`);
-  m.markSharp(sel.edges.dihedral('>', 50));
+  for (const id of INTERNAL) m.attributes(sel.tag(id), { tag: `part:${id}` });
+  for (const c of CORNERS) m.attributes(sel.tag(`${c.axle}-wheel-${c.side}`), { tag: `part:${c.axle}-wheel-${c.side}` });
+  m.attributes(sel.edges.dihedral('>', 50), { sharp: true });
   // The S3 panels carry their own coordinates; the internals get box projections on both channels.
   const added = INTERNAL.map((id) => sel.tag(`part:${id}`)).reduce((a, b) => a.or(b)).or(sel.material('disc')).or(sel.material('hub'));
   m.uv.project({ mode: 'box', scale: 0.5, faces: added });

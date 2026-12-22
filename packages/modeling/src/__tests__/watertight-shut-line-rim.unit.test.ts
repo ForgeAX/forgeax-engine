@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
 import { sel } from '../selectors';
-import type { DtsRow } from '../shut-lines';
+import type { DesignedSeamPair } from '../shut-lines';
 
 /** Panel A with a 4 cm hole; panel B 5 mm above it, bent about x = 0 by `bend` degrees when given. */
 function bent(
   bend: number,
-  table: DtsRow[],
+  table: DesignedSeamPair[],
   extra?: (m: ReturnType<typeof model>) => void,
   radius?: number,
 ) {
@@ -19,7 +19,7 @@ function bent(
     center: [0, 0, 0],
     tag: 'part:a',
   });
-  m.tag(sel.tag('part:a'), 'skin:a');
+  m.attributes(sel.tag('part:a'), { tag: 'skin:a' });
   m.plane({
     width: 0.1,
     height: 0.1,
@@ -28,11 +28,13 @@ function bent(
     center: [0, 0, 0.005],
     tag: 'part:b',
   });
-  m.tag(sel.tag('part:b'), 'skin:b');
+  m.attributes(sel.tag('part:b'), { tag: 'skin:b' });
   const tan = Math.tan((bend * Math.PI) / 180);
   for (const v of m.editMesh.vertices()) {
     const p = m.editMesh.position(v);
-    if (p[2] > 0.001 && p[0] > 0.0001) m.editMesh.setPosition(v, p[0], p[1], p[2] + p[0] * tan);
+    m.editSnapshot(m.readSnapshot(), (__draft) => {
+      if (p[2] > 0.001 && p[0] > 0.0001) __draft.setPosition(v, p[0], p[1], p[2] + p[0] * tan);
+    }).unwrap();
   }
   const hole = sel
     .inBox([-0.019, -0.019, -0.001], [0.019, 0.019, 0.001], { by: 'centroid' })
@@ -65,7 +67,7 @@ function panels(withRow: boolean) {
     center: [0, 0, 0],
     tag: 'part:a',
   });
-  m.tag(sel.tag('part:a'), 'skin:a');
+  m.attributes(sel.tag('part:a'), { tag: 'skin:a' });
   m.plane({
     width: 0.1,
     height: 0.1,
@@ -74,12 +76,12 @@ function panels(withRow: boolean) {
     center: [0, 0, 0.005],
     tag: 'part:b',
   });
-  m.tag(sel.tag('part:b'), 'skin:b');
+  m.attributes(sel.tag('part:b'), { tag: 'skin:b' });
   const hole = sel
     .inBox([-0.019, -0.019, -0.001], [0.019, 0.019, 0.001], { by: 'centroid' })
     .and(sel.tag('skin:a'));
   expect(m.delete(hole).status).toBe('ok');
-  const table: DtsRow[] = withRow ? [{ id: 'D01', parts: ['skin:a', 'skin:b'] }] : [];
+  const table: DesignedSeamPair[] = withRow ? [{ id: 'D01', parts: ['skin:a', 'skin:b'] }] : [];
   return m.validate({ watertight: { table } });
 }
 
@@ -95,7 +97,7 @@ describe('C-3 shut-line proximity uses the partner panel rim, not its interior e
   });
 
   it('a fold of the partner panel stays a rim, a shallow bend does not (RIM_FLAT)', () => {
-    const row: DtsRow[] = [{ id: 'D01', parts: ['skin:a', 'skin:b'] }];
+    const row: DesignedSeamPair[] = [{ id: 'D01', parts: ['skin:a', 'skin:b'] }];
     const folded = holeKinds(bent(45, row));
     expect(folded).toContain('shut-line');
     const shallow = holeKinds(bent(10, row));
@@ -112,16 +114,20 @@ describe('C-3 shut-line proximity uses the partner panel rim, not its interior e
         center: [0, 0, -0.005],
         tag: 'part:c',
       });
-      m.tag(sel.tag('part:c'), 'skin:c');
+      m.attributes(sel.tag('part:c'), { tag: 'skin:c' });
       m.delete(
         sel
           .inBox([-0.019, -0.019, -0.006], [0.019, 0.019, -0.004], { by: 'centroid' })
           .and(sel.tag('skin:c')),
       );
     };
-    const rows = (first: 'shut' | 'clear'): DtsRow[] => {
-      const shut: DtsRow = { id: 'D01', parts: ['skin:a', 'skin:b'] };
-      const clear: DtsRow = { id: 'D02', parts: ['skin:c', 'skin:b'], clearance: { min: 0.001 } };
+    const rows = (first: 'shut' | 'clear'): DesignedSeamPair[] => {
+      const shut: DesignedSeamPair = { id: 'D01', parts: ['skin:a', 'skin:b'] };
+      const clear: DesignedSeamPair = {
+        id: 'D02',
+        parts: ['skin:c', 'skin:b'],
+        clearance: { min: 0.001 },
+      };
       return first === 'shut' ? [shut, clear] : [clear, shut];
     };
     for (const first of ['shut', 'clear'] as const) {

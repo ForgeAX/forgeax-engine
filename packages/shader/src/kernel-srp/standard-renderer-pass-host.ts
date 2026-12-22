@@ -25,6 +25,7 @@ import type {
   KernelStandardCloudShadowSource,
   KernelStandardFrameInput,
   KernelStandardPipelineFrame,
+  LumenCustomHitMaterialEntry,
 } from './types.js';
 
 export interface StandardRendererPassHost<TGraphCache = unknown> {
@@ -69,19 +70,11 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
   readonly resources: StandardResources;
   readonly cloudShadowSource: KernelStandardCloudShadowSource | undefined;
   readonly internalShadowCastersRevision: number;
-  readonly customShadowQueueList: readonly {
-    readonly queue: number;
-    readonly shaderId: ShaderProgramId;
-    readonly depthPrepassShaderId?: ShaderProgramId | undefined;
-    readonly screenShadowShaderId?: ShaderProgramId | undefined;
-    readonly masked?: boolean | undefined;
-  }[];
+  readonly customShadowQueueList: KernelStandardPipelineFrame['customShadowQueues'];
   readonly customDeferredGbufferQueueList: readonly KernelCustomDeferredGbufferQueue[];
-  readonly customScreenShadowQueueList: readonly {
-    readonly queue: number;
-    readonly screenShadowShaderId?: ShaderProgramId | undefined;
-    readonly skinned?: boolean | undefined;
-  }[];
+  readonly customScreenShadowQueueList: NonNullable<
+    KernelStandardPipelineFrame['customScreenShadowQueues']
+  >;
   readonly customGBufferQueueList: readonly {
     readonly queue: number;
     readonly shaderId: ShaderProgramId;
@@ -91,8 +84,10 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
     readonly queue: number;
     readonly shaderId: ShaderProgramId;
   }[];
+  readonly customHitEvalMaterials: readonly LumenCustomHitMaterialEntry[];
   readonly uiDynamicTexId: DynamicTextureId | undefined;
   readonly uiOverlayActive: boolean;
+  readonly nativeUi?: 'compositor' | 'texture' | undefined;
   readonly debugLineBuffer: BufferId | undefined;
   readonly debugLineVertexCount: number;
   syncVisibleSurfaceFrame(
@@ -119,6 +114,14 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
     width: number,
     height: number,
   ): import('./cluster-lod/cluster-lod-renderer-bridge.js').PreparedClusterLodFrameBundle;
+  prepareGeometryRoutingForTopology(
+    input: Omit<KernelStandardFrameInput, 'objects'>,
+    sampleCount: number,
+    visibilityBufferActive: boolean,
+    clusterLodMainPlan:
+      | import('./cluster-lod/cluster-lod-controller.js').ClusterLodPreparedViewPlan
+      | undefined,
+  ): import('./cluster-lod/geometry-routing-debug.js').PreparedGeometryRoutingPlan | undefined;
   prepareVisibilityBufferForTopology(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     topology: import('./standard-graph-passes.js').KernelStandardGraphTopology,
@@ -137,14 +140,11 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
     topology: import('./standard-graph-passes.js').KernelStandardGraphTopology,
     width: number,
     height: number,
-    sh: {
-      readonly shadowLightIdx: number;
-      readonly csmArrayLayers: number;
-      readonly csmTileDim: number;
-      readonly shadowUseStaticLayer: boolean;
-    },
+    shadowLightIdx: number,
     hasContactShadow: boolean,
-  ): import('./virtual-shadow-map/vsm-controller.js').PreparedVirtualShadowMapPlan | undefined;
+  ): ReturnType<
+    import('./virtual-shadow-map/vsm-renderer-bridge.js').RendererVirtualShadowMapState['prepareFromPassHost']
+  >;
   syncOcclusionCullingFrame(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     active: boolean,

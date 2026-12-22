@@ -60,7 +60,7 @@ fn rot2(p : vec2<f32>, a : f32) -> vec2<f32> {
 fn sdCapsule(p : vec3<f32>, a : vec3<f32>, b : vec3<f32>, r : f32) -> f32 {
   let pa = p - a;
   let ba = b - a;
-  let h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  let h = saturate(dot(pa, ba) / dot(ba, ba));
   return length(pa - ba * h) - r;
 }
 
@@ -252,7 +252,7 @@ fn softShadow(ro : vec3<f32>, rd : vec3<f32>, t : f32) -> f32 {
       break;
     }
   }
-  return clamp(res, 0.0, 1.0);
+  return saturate(res);
 }
 
 fn calcAO(pos : vec3<f32>, nor : vec3<f32>, t : f32) -> f32 {
@@ -264,7 +264,7 @@ fn calcAO(pos : vec3<f32>, nor : vec3<f32>, t : f32) -> f32 {
     occ += (hr - d) * sca;
     sca *= 0.95;
   }
-  return clamp(1.0 - 1.5 * occ, 0.0, 1.0);
+  return saturate(1.0 - 1.5 * occ);
 }
 
 fn matColor(mat : f32, pos : vec3<f32>) -> vec3<f32> {
@@ -345,15 +345,15 @@ fn render(ro : vec3<f32>, rd : vec3<f32>, t : f32) -> vec3<f32> {
     let baseCol = matColor(hitMat, hitPos);
 
     let sunDir = normalize(vec3<f32>(0.6, 0.7, 0.4));
-    let sunDif = clamp(dot(nor, sunDir), 0.0, 1.0);
+    let sunDif = saturate(dot(nor, sunDir));
     let sunSha = softShadow(hitPos + nor * 0.01, sunDir, t);
-    let skyDif = clamp(0.5 + 0.5 * nor.y, 0.0, 1.0);
-    let bounce = clamp(0.3 - 0.7 * nor.y, 0.0, 1.0);
+    let skyDif = saturate(0.5 + 0.5 * nor.y);
+    let bounce = saturate(0.3 - 0.7 * nor.y);
     let ao = calcAO(hitPos, nor, t);
 
     // specular (Blinn-Phong-ish)
     let hal = normalize(sunDir - rd);
-    let spe = pow(clamp(dot(nor, hal), 0.0, 1.0), 32.0) * sunDif * sunSha;
+    let spe = pow(saturate(dot(nor, hal)), 32.0) * sunDif * sunSha;
 
     var lin = vec3<f32>(0.0);
     lin += sunDif * vec3<f32>(2.0, 1.75, 1.35) * sunSha;
@@ -363,7 +363,7 @@ fn render(ro : vec3<f32>, rd : vec3<f32>, t : f32) -> vec3<f32> {
     col += spe * vec3<f32>(1.0, 0.95, 0.85);
 
     // a soft rim to pop the silhouette
-    let fre = pow(clamp(1.0 + dot(nor, rd), 0.0, 1.0), 3.0);
+    let fre = pow(saturate(1.0 + dot(nor, rd)), 3.0);
     col += fre * 0.15 * vec3<f32>(0.9, 0.95, 1.0) * ao;
 
     // distance fog -- lighter touch + farther onset so the field keeps colour.
@@ -402,7 +402,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
   // pops instead of washing out.
   let luma = dot(col, vec3<f32>(0.299, 0.587, 0.114));
   col = mix(vec3<f32>(luma), col, 1.25);
-  col = clamp((col - 0.5) * 1.08 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
+  col = saturate((col - 0.5) * 1.08 + 0.5);
 
   // gentle vignette
   let q = fragCoord / material.iResolution;

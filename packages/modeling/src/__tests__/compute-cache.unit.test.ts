@@ -59,11 +59,12 @@ function counted(): ComputeBackend & { runs: number } {
 function plate(segments: number, bump: number) {
   const m = model();
   m.plane({ width: 1, height: 1, widthSegments: segments, heightSegments: segments });
-  const mesh = m.editMesh;
-  for (const v of mesh.vertices()) {
-    const [x, y, z] = mesh.position(v);
-    mesh.setPosition(v, x, y, z + bump * x * y);
-  }
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    for (const v of mesh.vertices()) {
+      const [x, y, z] = mesh.position(v);
+      mesh.setPosition(v, x, y, z + bump * x * y);
+    }
+  });
   if (segments < 8) expect(m.uv.auto({ resolution: 32, padding: 2 }).status).toBe('ok');
   return m;
 }

@@ -85,7 +85,7 @@ fn sc_vis_card_id_color(card_idx: u32) -> vec3<f32> {
   let h = fract(f32(card_idx) * 0.61803398875 + 0.13);
   let k = vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0);
   let p = abs(fract(vec3<f32>(h) + k) * 6.0 - vec3<f32>(3.0));
-  let rgb = clamp(p - vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(1.0));
+  let rgb = saturate(p - vec3<f32>(1.0));
   // Keep saturation vivid and value clear (HSV: S=0.72, V=0.88).
   return mix(vec3<f32>(1.0), rgb, 0.72) * 0.88;
 }
@@ -113,7 +113,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let hit = rayQueryGetCommittedIntersection(&rq);
   if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
     // Sky backdrop
-    let t = clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0);
+    let t = saturate(ray_dir.y * 0.5 + 0.5);
     return vec4<f32>(mix(vec3<f32>(0.04, 0.05, 0.07), vec3<f32>(0.08, 0.14, 0.24), t), 1.0);
   }
 
@@ -171,19 +171,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   if (mode == 6u) {
     // UE r.Lumen.Visualize.CardPlacement: per-Card ID pseudo-color + 8x8 Tile + 1x1 Texel + Card border grid.
     let base_col = sc_vis_card_id_color(sample.best_card_idx);
-    let ndotv = clamp(abs(dot(wn, -ray_dir)), 0.0, 1.0);
+    let ndotv = saturate(abs(dot(wn, -ray_dir)));
     var col = base_col * (0.45 + 0.55 * ndotv);
 
     // Subtle 1x1 texel checker + 8x8 tile grid (derivative-faded to prevent moire at distance).
     let tc = sample.best_texel_coord;
     let tc_fw = max(length(fwidth(tc)), 1e-4);
-    let texel_fade = clamp(1.0 - smoothstep(0.35, 1.4, tc_fw), 0.0, 1.0);
+    let texel_fade = saturate(1.0 - smoothstep(0.35, 1.4, tc_fw));
     let checker = ((u32(floor(tc.x)) + u32(floor(tc.y))) & 1u);
     col *= mix(1.0, select(0.92, 1.06, checker == 1u), texel_fade);
 
     let tile_uv = fract(tc * 0.125);
     let tile_edge = min(min(tile_uv.x, 1.0 - tile_uv.x), min(tile_uv.y, 1.0 - tile_uv.y));
-    let tile_fade = clamp(1.0 - smoothstep(1.8, 6.0, tc_fw), 0.0, 1.0);
+    let tile_fade = saturate(1.0 - smoothstep(1.8, 6.0, tc_fw));
     let tile_line = (1.0 - smoothstep(0.0, max(0.035, tc_fw * 0.10), tile_edge)) * tile_fade;
     col = mix(col, vec3<f32>(0.05, 0.05, 0.07), tile_line * 0.55);
 

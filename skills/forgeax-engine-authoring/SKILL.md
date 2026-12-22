@@ -11,9 +11,10 @@ description: >-
 
 ## Quick start
 
+- **Feature Tree & per-feature docs (start here)**: [Feature catalog](references/feature-catalog.md) (hierarchical map linking to focused per-feature docs under `references/features/`).
 - **Project rules & commands**: game-root `AGENTS.md`.
 - **Capabilities & defaults**: [Engine overview](ENGINE-OVERVIEW.md).
-- **Import paths & signatures**: [API index](references/api-index.md) (handy before grepping `node_modules`).
+- **Import paths & signatures**: [API index](references/api-index.md) or live `.d.ts`/WGSL query via `pnpm exec forgeax api <Symbol>` — supports dotted members (`Materials.standard`, `mat4.lookAt`), comma-separated batches (`forgeax api "Atmosphere,Fog,PlanarReflection"`), runtime constant tables (`--values`), symbol/member/augmentation search (`--search <term>`), WGSL surface contracts (`--wgsl SurfaceInput`), and `--facade <name>` instead of grepping `node_modules`.
 - **CLI flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`.
 
 Create a new project outside the Engine install by selecting a template (`game-3d` for a runnable 3D starter, `empty` for a blank starting point; omitting `--template` returns `engine-template-required`):
@@ -106,33 +107,24 @@ export const hud: Plugin.Object<Record<string, never>> = {
 };
 ```
 
-## Topic skill routing (open on demand)
+## Feature Tree navigation (open on demand)
 
-Available capabilities are enabled only when your `forge.json`, plugins, components, assets or camera settings select them. Open a skill only when you need its details:
+Available capabilities are enabled only when your `forge.json`, plugins, components, assets or camera settings select them. Start from [Feature catalog](references/feature-catalog.md) and open only the 1–3 focused per-feature docs linked there that your current task needs:
 
-| Need | Skill |
+| Domain | Feature Tree branch |
 |:--|:--|
-| Frame loop, execution tier, input, plugin assembly | `forgeax-engine-app`, `forgeax-engine-ecs` |
-| Scenes, imports (glTF/FBX/textures/audio/fonts), Packs, GUID loading | `forgeax-engine-assets` |
-| Procedural or editable hard-surface meshes in `.pack.ts` | `forgeax-engine-modeling` |
-| PBR materials, textures, custom WGSL shaders | `forgeax-engine-material`, `forgeax-engine-shader` |
-| Lighting, shadows, sky, fog, AA, post-processing, volumetric clouds | [`forgeax-engine-render-pipeline`](../forgeax-engine-render-pipeline/SKILL.md) |
-| Custom volumetric cloud texture sets | [`forgeax-engine-cloud-authoring`](../forgeax-engine-cloud-authoring/SKILL.md) |
-| Lakes, rivers, oceans, waves, foam, buoyancy, underwater | [`forgeax-engine-water`](../forgeax-engine-water/SKILL.md) |
-| Particles, trails, ribbons, beams, GPU VFX | `forgeax-engine-vfx` |
-| Rigid bodies, colliders, raycasts, character movement | `forgeax-engine-physics` |
-| Pathfinding, NavMesh, avoidance | `forgeax-engine-navigation` |
-| HUDs, menus, modals, portable HTML/CSS UI | `forgeax-engine-ui` |
-| BGM, SFX, 3D spatial audio, buses | `forgeax-engine-audio` |
-| Immediate-mode debug shapes | `forgeax-engine-debug-draw` |
-| Black frame, wrong bindings, GPU pass inspection | `forgeax-engine-rhi-debug` |
-| CLI commands, live dev, preview, playthrough, packaging | [`forgeax-engine-cli`](../forgeax-engine-cli/SKILL.md) |
+| Frame loop, ECS, scene hierarchy/paths, math, input, picking | `core` (`core.engine`, `core.types`, `core.math`, `core.plugin`, `core.ecs`, `core.scene`, `core.app`, `core.runtime`, `core.input`) |
+| Scriptable Packs, AssetRegistry, glTF/FBX/image/mesh import, geometry, NavMesh, modeling | `assets` (`assets.pack`, `assets.runtime`, `assets.import`, `assets.gltf`, `assets.fbx`, `assets.image`, `assets.mesh-io`, `assets.geometry`, `assets.modeling`) |
+| Standard pipeline, lights/shadows, atmosphere, volumetric clouds, fog, GI, reflections, PBR materials, post-processing, debug draw, WGSL shaders, water, terrain, VFX, 3D text | `rendering` (`rendering.render`, `rendering.shader`, `rendering.water`, `rendering.terrain`, `rendering.vfx`, `rendering.font`, `rendering.three`) |
+| Physics, skeletal animation, spatial audio, portable UI/HUD, OpenXR/WebXR | `simulation` (`simulation.physics`, `simulation.animation`, `simulation.audio`, `simulation.ui`, `simulation.xr`) |
+| WeChat Mini Game target | `platform` (`platform.wechat`) |
+| DevKit CLI, live look/eval/play, RHI GPU frame capture & replay, CPU profiling | `tooling` (`tooling.devkit`, `tooling.rhi-debug`, `tooling.profiler`) |
 
-For a full list of engine capability names, see [the capability catalog](references/feature-catalog.md) if needed.
+For the full capability list and links to every consumer feature doc, see [Feature catalog](references/feature-catalog.md).
 
 ## Visual inspection commands
 
-- `forgeax dev look --hide-ui true --json`: captures scene PNGs against a running `dev start --headless true` owner (supports `--viewports WxH,...`, `--cameras '[{position,target,lens?}]'` with `lens.fov` in radians, `--view luminance`, and `--samples '[[x,y]]'`).
+- `forgeax dev look --hide-ui true --output <dir> --json`: captures scene PNGs directly into `<dir>` against a running `dev start --headless true` owner (supports `--viewports WxH,...`, `--cameras '[{name?,position,target,up?,lens?}]'` with `lens.fov` in radians, `--view luminance`, and `--samples '[[x,y]]'`).
 - `forgeax asset preview --kind scene --guid <guid> --json`: renders a `SceneAsset` through its authored camera without running gameplay logic.
 - `forgeax project play <script> --json`: runs a real-input playthrough script in a fresh runtime and applies the `dev verify` acceptance gate.
 

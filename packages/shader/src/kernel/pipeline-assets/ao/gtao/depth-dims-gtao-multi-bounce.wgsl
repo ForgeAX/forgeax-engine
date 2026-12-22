@@ -18,9 +18,9 @@ fn gtao_multi_bounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
   let a = 2.0404 * albedo - vec3<f32>(0.3324);
   let b = -4.7951 * albedo + vec3<f32>(0.6417);
   let c = 2.7552 * albedo + vec3<f32>(0.6903);
-  let x = clamp(ao, 0.0, 1.0);
+  let x = saturate(ao);
   let mb = ((x * a + b) * x + c) * x;
-  return clamp(max(vec3<f32>(x), mb), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate(max(vec3<f32>(x), mb));
 }
 
 fn is_apply_sky_depth(depth: f32) -> bool {
@@ -44,7 +44,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   let d_dims = __FX_TPL_2__;
   let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
   let color = textureLoad(scene_color, cp, 0);
-  let strength = clamp(u_apply.params.x, 0.0, 1.0);
+  let strength = saturate(u_apply.params.x);
   if (strength <= 0.001) {
     return color;
   }
@@ -85,7 +85,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
 
   let hf = in.uv * a_dims_f - vec2<f32>(0.5);
   let p00 = vec2<i32>(floor(hf));
-  let frac = clamp(hf - vec2<f32>(p00), vec2<f32>(0.0), vec2<f32>(1.0));
+  let frac = saturate(hf - vec2<f32>(p00));
   let z_inv = max(u_apply.params.y, 1.0) / center_z;
   let max_raw_dz = center_z * 0.25;
 
@@ -124,7 +124,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
     if (u_apply.params.w > 0.5) {
       let g_dims = vec2<i32>(textureDimensions(gbuf_diffuse, 0));
       let gp = clamp(vec2<i32>(in.uv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
-      albedo = clamp(textureLoad(gbuf_diffuse, gp, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+      albedo = saturate(textureLoad(gbuf_diffuse, gp, 0).rgb);
     }
     ao_rgb = gtao_multi_bounce(ao, albedo);
   }

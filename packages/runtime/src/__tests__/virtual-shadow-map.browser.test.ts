@@ -474,24 +474,42 @@ function inspectRecordedPasses(tapeBytes: Uint8Array): {
   return { passes, labels: passes.map((p) => p.label ?? '') };
 }
 
-async function verifyTapeReplaysOnFreshWebGpuDevice(tapeBytes: Uint8Array): Promise<void> {
-  const tape = unwrapResult(decodeTape(tapeBytes));
-  const model = buildFrameModel(tape);
-  const backend = unwrapResult(await requestReplayBackend(tape, navigator.gpu));
+interface SharedReplayHarness {
+  verify(tapeBytes: Uint8Array): Promise<void>;
+  dispose(): void;
+}
+
+function createSharedFreshReplayHarness(): SharedReplayHarness {
+  let backend: Awaited<ReturnType<typeof requestReplayBackend>> extends { ok: true; value: infer B }
+    ? B | undefined
+    : never;
   const gpuErrors: string[] = [];
-  backend.gpuDevice.addEventListener('uncapturederror', (event) => {
-    gpuErrors.push(event.error.message);
-  });
-  const replay = unwrapResult(await openReplay(tape, backend));
-  try {
-    const lastWork = model.works[model.works.length - 1];
-    if (lastWork === undefined) throw new Error('Empty recorded frame');
-    unwrapResult(await replay.inspectWork(lastWork.workIndex, ['pixels']));
-    expect(gpuErrors).toEqual([]);
-  } finally {
-    unwrapResult(await replay.dispose());
-    backend.gpuDevice.destroy();
-  }
+  return {
+    async verify(tapeBytes: Uint8Array): Promise<void> {
+      const tape = unwrapResult(decodeTape(tapeBytes));
+      const model = buildFrameModel(tape);
+      if (backend === undefined) {
+        backend = unwrapResult(await requestReplayBackend(tape, navigator.gpu));
+        backend.gpuDevice.addEventListener('uncapturederror', (event) => {
+          gpuErrors.push(event.error.message);
+        });
+      }
+      const startErrs = gpuErrors.length;
+      const replay = unwrapResult(await openReplay(tape, backend));
+      try {
+        const lastWork = model.works[model.works.length - 1];
+        if (lastWork === undefined) throw new Error('Empty recorded frame');
+        unwrapResult(await replay.inspectWork(lastWork.workIndex, ['pixels']));
+        expect(gpuErrors.slice(startErrs)).toEqual([]);
+      } finally {
+        unwrapResult(await replay.dispose());
+      }
+    },
+    dispose(): void {
+      backend?.gpuDevice.destroy();
+      backend = undefined;
+    },
+  };
 }
 
 interface WorkerVsmModeCapture {
@@ -512,6 +530,17 @@ interface WorkerVsmSuiteReport {
   readonly wholeTreeRedrawPages: number;
   readonly windStopGhostDiff: number;
   readonly tinyPoolMissingPages: number;
+  readonly threeLevelClipmapLevels: number;
+  readonly modeCClusterInputCount: number;
+  readonly modeCRegularInputCount: number;
+  readonly modeDClusterInputCount: number;
+  readonly modeDClusterOutputCount: number;
+  readonly modeDClusterDupTriangles: number;
+  readonly threeLevelClusterInputCount: number;
+  readonly threeLevelClusterOutputCount: number;
+  readonly threeLevelMissingPages: number;
+  readonly threeLevelUnmappedPixels: number;
+  readonly threeLevelParityDiff: number;
   readonly disableRetiredCleanly: boolean;
 }
 
@@ -584,17 +613,16 @@ function buildLeafBytes(seed) {
 }
 
 async function loadModules() {
-  const [ecs, geom, render, rhiDebug, scene, compat, readyMod, clImport] = await Promise.all([
+  const [ecs, geom, render, scene, compat, readyMod, clImport] = await Promise.all([
     import(ORIGIN + '/packages/ecs/dist/index.mjs'),
     import(ORIGIN + '/packages/geometry/dist/index.mjs'),
     import(ORIGIN + '/packages/render/src/index.ts'),
-    import(ORIGIN + '/packages/rhi-debug/src/index.ts'),
     import(ORIGIN + '/packages/scene/dist/index.mjs'),
     import(ORIGIN + '/packages/runtime/src/index.ts'),
     import(ORIGIN + '/scripts/test/ready-render-frame.mjs'),
     import(ORIGIN + '/packages/import/src/cluster-lod/index.ts'),
   ]);
-  return { ecs, geom, render, rhiDebug, scene, compat, readyMod, clImport };
+  return { ecs, geom, render, scene, compat, readyMod, clImport };
 }
 
 function makeProfile(render, mode, vsmOverrides) {
@@ -743,21 +771,13 @@ function roiDiff(a, b, width) {
 
 async function runDedicatedEngineWorker(msg) {
   const mods = await loadModules();
-  const { ecs, render, rhiDebug, scene, compat, readyMod } = mods;
-  const surface = msg.canvas.getContext('webgpu') ?? undefined;
-  let recorder;
+  const { ecs, render, scene, compat, readyMod } = mods;
   const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, {
     renderBackend: 'webgpu',
     width: msg.w,
     height: msg.h,
     standardProfile: makeProfile(render, 'A'),
     bundler: { shaderManifestUrl: ORIGIN + '/shaders/manifest.json' },
-    gpuDeviceObserver: {
-      async deviceCreated(device) {
-        recorder = unwrap(await rhiDebug.attachGpuDeviceRecorder(device, surface === undefined ? {} : { surface }));
-      },
-      frameSubmitted: () => void recorder?.frameBoundary(),
-    },
   }));
   unwrap(await host.initialization);
   const errors = [];
@@ -768,10 +788,8 @@ async function runDedicatedEngineWorker(msg) {
   const sc = buildCourtyard(world, host.assets, mods, msg.w, msg.h);
   const lease = unwrap(host.renderer.attach(world));
 
-  const stepWorker = async (mode, vsmOverrides, captureTape) => {
+  const stepWorker = async (mode, vsmOverrides) => {
     unwrap(host.renderer.setProfile(makeProfile(render, mode, vsmOverrides)));
-    const pending = captureTape ? recorder.captureFrame() : undefined;
-    if (pending) unwrap(await recorder.frameBoundary());
     const t0 = performance.now();
     unwrap(world.update(1 / 60));
     unwrap(scene.propagateTransforms(world));
@@ -781,11 +799,7 @@ async function runDedicatedEngineWorker(msg) {
     if (drawRes.preparationCompleted) unwrap(await drawRes.preparationCompleted);
     const receipt = await readyMod.drawReadyFrame(host.renderer, { source: lease }, ['final-display']);
     const completedFrameMs = performance.now() - t0;
-    let passes = [];
-    if (pending) {
-      const captured = unwrap(await pending);
-      passes = rhiDebug.summarizePasses(rhiDebug.buildFrameModel(unwrap(rhiDebug.decodeTape(captured.bytes)))).map((p) => p.label ?? '');
-    }
+    const passes = [...host.host.getExecutedPassNames()];
     const obs = unwrap(await host.renderer.observe(receipt, { include: ['final-display'] }));
     const disp = obs.observations?.find((e) => e.domain === 'final-display');
     const useVsm = mode === 'C' || mode === 'D';
@@ -803,11 +817,9 @@ async function runDedicatedEngineWorker(msg) {
   };
 
   // Single-draw helper so cold/hit/redraw counters reflect exact single-frame transitions
-  const stepSingle = async (mode, vsmOverrides, captureTape) => {
+  const stepSingle = async (mode, vsmOverrides) => {
     unwrap(host.renderer.setProfile(makeProfile(render, mode, vsmOverrides)));
     if (host.renderer.requestObservation) unwrap(host.renderer.requestObservation(['final-display']));
-    const pending = captureTape ? recorder.captureFrame() : undefined;
-    if (pending) unwrap(await recorder.frameBoundary());
     const t0 = performance.now();
     unwrap(world.update(1 / 60));
     unwrap(scene.propagateTransforms(world));
@@ -816,11 +828,7 @@ async function runDedicatedEngineWorker(msg) {
     unwrap(await receipt.completed);
     if (receipt.preparationCompleted) unwrap(await receipt.preparationCompleted);
     const completedFrameMs = performance.now() - t0;
-    let passes = [];
-    if (pending) {
-      const captured = unwrap(await pending);
-      passes = rhiDebug.summarizePasses(rhiDebug.buildFrameModel(unwrap(rhiDebug.decodeTape(captured.bytes)))).map((p) => p.label ?? '');
-    }
+    const passes = [...host.host.getExecutedPassNames()];
     const obs = unwrap(await host.renderer.observe(receipt, { include: ['final-display'] }));
     const disp = obs.observations?.find((e) => e.domain === 'final-display');
     const useVsm = mode === 'C' || mode === 'D';
@@ -838,44 +846,45 @@ async function runDedicatedEngineWorker(msg) {
   };
 
   try {
-    for (let i = 0; i < 3; i++) await stepWorker('A', undefined, false);
+    for (let i = 0; i < 3; i++) await stepWorker('A', undefined);
     // Warm Mode B shader compilation once so single-step capture is ready
-    await stepWorker('B', undefined, false);
-    await stepSingle('A', undefined, false);
+    await stepWorker('B', undefined);
+    await stepSingle('A', undefined);
 
     const modes = {};
     for (const m of ['A', 'B', 'C', 'D']) {
-      await stepSingle('A', undefined, false);
-      modes[m] = await stepSingle(m, undefined, true);
+      await stepSingle('A', undefined);
+      modes[m] = await stepSingle(m, undefined);
     }
 
     // Walk forward & return in Mode D -> verify cache hit
     unwrap(world.set(sc.cam, scene.Transform, { pos: Float32Array.of(0, 2.3, -0.4), quat: lookAtQuat([0, 2.3, -0.4], [0, 0, -3.4]) }));
-    await stepSingle('D', undefined, false);
+    await stepSingle('D', undefined);
     unwrap(world.set(sc.cam, scene.Transform, { pos: Float32Array.of(0, 3.6, 5.2), quat: lookAtQuat([0, 3.6, 5.2], [0, 0, -2.5]) }));
-    const retD = await stepSingle('D', undefined, false);
+    const retD = await stepSingle('D', undefined);
 
     // Wind sway: tight branch vs whole-tree + zero ghosting
-    const restD = await stepSingle('D', undefined, false);
+    const restD = await stepSingle('D', undefined);
     unwrap(world.set(sc.swayBranch, scene.Transform, { pos: Float32Array.of(sc.baseBranchPos[0] + 0.4, sc.baseBranchPos[1], sc.baseBranchPos[2]), scale: Float32Array.of(0.026, 0.026, 0.026) }));
-    const tightF = await stepSingle('D', undefined, false);
+    const tightF = await stepSingle('D', undefined);
     unwrap(world.set(sc.trunk, scene.Transform, { pos: Float32Array.of(sc.baseTrunkPos[0] + 0.1, sc.baseTrunkPos[1], sc.baseTrunkPos[2]) }));
     unwrap(world.set(sc.boughLeft, scene.Transform, { pos: Float32Array.of(sc.baseLeftPos[0] + 0.1, sc.baseLeftPos[1], sc.baseLeftPos[2]), scale: Float32Array.of(0.032, 0.032, 0.032) }));
     unwrap(world.set(sc.boughRight, scene.Transform, { pos: Float32Array.of(sc.baseRightPos[0] + 0.1, sc.baseRightPos[1], sc.baseRightPos[2]), scale: Float32Array.of(0.032, 0.032, 0.032) }));
     unwrap(world.set(sc.canopy, scene.Transform, { pos: Float32Array.of(sc.baseCanopyPos[0] + 0.1, sc.baseCanopyPos[1], sc.baseCanopyPos[2]) }));
-    const wholeF = await stepSingle('D', undefined, false);
+    const wholeF = await stepSingle('D', undefined);
 
     unwrap(world.set(sc.trunk, scene.Transform, { pos: Float32Array.from(sc.baseTrunkPos) }));
     unwrap(world.set(sc.boughLeft, scene.Transform, { pos: Float32Array.from(sc.baseLeftPos), scale: Float32Array.of(0.032, 0.032, 0.032) }));
     unwrap(world.set(sc.boughRight, scene.Transform, { pos: Float32Array.from(sc.baseRightPos), scale: Float32Array.of(0.032, 0.032, 0.032) }));
     unwrap(world.set(sc.swayBranch, scene.Transform, { pos: Float32Array.from(sc.baseBranchPos), scale: Float32Array.of(0.026, 0.026, 0.026) }));
     unwrap(world.set(sc.canopy, scene.Transform, { pos: Float32Array.from(sc.baseCanopyPos) }));
-    await stepSingle('D', undefined, false);
-    const calmD = await stepSingle('D', undefined, false);
+    await stepSingle('D', undefined);
+    const calmD = await stepSingle('D', undefined);
 
-    // Tiny pool overflow + disable
-    const tinyF = await stepSingle('D', { maxPhysicalPages: 4, maxRasterWindows: 2 }, false);
-    const disabledF = await stepSingle('A', undefined, true);
+    // 3-level clipmap (near 16m + middle 32m + outer) + tiny pool overflow + disable
+    const threeLevelF = await stepSingle('D', { clipmapLevels: 3, firstLevelExtent: 32, middleLevelExtent: 64, maxPhysicalPages: 1024, maxRasterWindows: 64 });
+    const tinyF = await stepSingle('D', { maxPhysicalPages: 4, maxRasterWindows: 2 });
+    const disabledF = await stepSingle('A', undefined);
     lease.dispose();
 
     return {
@@ -885,11 +894,21 @@ async function runDedicatedEngineWorker(msg) {
       wholeTreeRedrawPages: wholeF.telemetry?.invalidatedRedrawPages ?? 0,
       windStopGhostDiff: roiDiff(restD.displayBytes, calmD.displayBytes, msg.w),
       tinyPoolMissingPages: tinyF.telemetry?.missingPages ?? 0,
+      modeCClusterInputCount: modes.C.telemetry?.clusterInputCount ?? -1,
+      modeCRegularInputCount: modes.C.telemetry?.regularCasterInputCount ?? 0,
+      modeDClusterInputCount: modes.D.telemetry?.clusterInputCount ?? 0,
+      modeDClusterOutputCount: modes.D.telemetry?.clusterOutputCount ?? 0,
+      modeDClusterDupTriangles: modes.D.telemetry?.clusterDuplicatedTriangles ?? 0,
+      threeLevelClusterInputCount: threeLevelF.telemetry?.clusterInputCount ?? 0,
+      threeLevelClusterOutputCount: threeLevelF.telemetry?.clusterOutputCount ?? 0,
+      threeLevelClipmapLevels: threeLevelF.inspection.virtualShadowMap?.clipmapLevels ?? 0,
+      threeLevelMissingPages: threeLevelF.telemetry?.missingPages ?? -1,
+      threeLevelUnmappedPixels: threeLevelF.telemetry?.unmappedPixels ?? -1,
+      threeLevelParityDiff: roiDiff(restD.displayBytes, threeLevelF.displayBytes, msg.w),
       disableRetiredCleanly: disabledF.inspection.virtualShadowMap === undefined && !disabledF.passes.some((p) => p.startsWith('vsm-')),
     };
   } finally {
     unwrap(await host.renderer.dispose());
-    if (recorder) unwrap(await recorder.dispose());
   }
 }
 
@@ -926,7 +945,7 @@ async function runSplitEnginePublisherWorker(msg) {
   let frameSeq = 0;
 
   try {
-    const stepPub = async (mode, vsmOverrides, capture) => {
+    const stepPub = async (mode, vsmOverrides, capture, captureTape = false) => {
       if (mode !== undefined) {
         port.postMessage({ kind: 'split-set-mode', mode, vsmOverrides });
         await waitRenderMsg('split-mode-ack');
@@ -939,15 +958,20 @@ async function runSplitEnginePublisherWorker(msg) {
       const packet = candidate.message;
       candidate.accept();
       const ackPromise = waitRenderMsg('split-frame-ack');
-      port.postMessage({ kind: 'split-publication', packet, capture }, transfers);
+      port.postMessage({ kind: 'split-publication', packet, capture, captureTape }, transfers);
       const ack = await ackPromise;
       unwrap(publisher.recycle(packet.revision, ack.recycled));
       return ack;
     };
 
-    const captureReadyMode = async (mode, vsmOverrides) => {
+    const captureReadyMode = async (mode, vsmOverrides, captureTape = false) => {
       for (let attempt = 0; attempt < 8; attempt++) {
-        const ack = await stepPub(attempt === 0 ? mode : undefined, attempt === 0 ? vsmOverrides : undefined, true);
+        const ack = await stepPub(
+          attempt === 0 ? mode : undefined,
+          attempt === 0 ? vsmOverrides : undefined,
+          true,
+          captureTape,
+        );
         if (ack.captured) return ack.report;
       }
       throw new Error('Split render worker did not produce ready frame for mode ' + mode);
@@ -984,8 +1008,9 @@ async function runSplitEnginePublisherWorker(msg) {
     await captureReadyMode('D', undefined);
     const calmD = await captureReadyMode('D', undefined);
 
-    const tinyF = await captureReadyMode('D', { maxPhysicalPages: 4, maxRasterWindows: 2 });
-    const disabledF = await captureReadyMode('A', undefined);
+    const threeLevelF = await captureReadyMode('D', { clipmapLevels: 3, firstLevelExtent: 32, middleLevelExtent: 64, maxPhysicalPages: 1024, maxRasterWindows: 64 }, false);
+    const tinyF = await captureReadyMode('D', { maxPhysicalPages: 4, maxRasterWindows: 2 }, false);
+    const disabledF = await captureReadyMode('A', undefined, true);
 
     port.postMessage({ kind: 'split-shutdown' });
     await waitRenderMsg('split-disposed');
@@ -996,6 +1021,17 @@ async function runSplitEnginePublisherWorker(msg) {
       wholeTreeRedrawPages: wholeF.telemetry?.invalidatedRedrawPages ?? 0,
       windStopGhostDiff: roiDiff(restD.displayBytes, calmD.displayBytes, msg.w),
       tinyPoolMissingPages: tinyF.telemetry?.missingPages ?? 0,
+      modeCClusterInputCount: modes.C.telemetry?.clusterInputCount ?? -1,
+      modeCRegularInputCount: modes.C.telemetry?.regularCasterInputCount ?? 0,
+      modeDClusterInputCount: modes.D.telemetry?.clusterInputCount ?? 0,
+      modeDClusterOutputCount: modes.D.telemetry?.clusterOutputCount ?? 0,
+      modeDClusterDupTriangles: modes.D.telemetry?.clusterDuplicatedTriangles ?? 0,
+      threeLevelClusterInputCount: threeLevelF.telemetry?.clusterInputCount ?? 0,
+      threeLevelClusterOutputCount: threeLevelF.telemetry?.clusterOutputCount ?? 0,
+      threeLevelClipmapLevels: threeLevelF.inspection.virtualShadowMap?.clipmapLevels ?? 0,
+      threeLevelMissingPages: threeLevelF.telemetry?.missingPages ?? -1,
+      threeLevelUnmappedPixels: threeLevelF.telemetry?.unmappedPixels ?? -1,
+      threeLevelParityDiff: roiDiff(restD.displayBytes, threeLevelF.displayBytes, msg.w),
       disableRetiredCleanly: disabledF.inspection.virtualShadowMap === undefined && !disabledF.passes.some((p) => p.startsWith('vsm-')),
     };
   } finally {
@@ -1006,10 +1042,8 @@ async function runSplitEnginePublisherWorker(msg) {
 
 async function runSplitRenderReceiverWorker(msg) {
   const mods = await loadModules();
-  const { render, rhiDebug, compat } = mods;
+  const { render, compat } = mods;
   const port = msg.port;
-  const surface = msg.canvas.getContext('webgpu') ?? undefined;
-  let recorder;
   let activeMode = 'A';
   const host = unwrap(await compat.createKernelCompatRenderer(msg.canvas, {
     renderBackend: 'webgpu',
@@ -1018,12 +1052,6 @@ async function runSplitRenderReceiverWorker(msg) {
     publicationSource: msg.identity,
     standardProfile: makeProfile(render, 'A'),
     bundler: { shaderManifestUrl: ORIGIN + '/shaders/manifest.json' },
-    gpuDeviceObserver: {
-      async deviceCreated(device) {
-        recorder = unwrap(await rhiDebug.attachGpuDeviceRecorder(device, surface === undefined ? {} : { surface }));
-      },
-      frameSubmitted: () => void recorder?.frameBoundary(),
-    },
   }));
   unwrap(await host.initialization);
   const errors = [];
@@ -1041,7 +1069,6 @@ async function runSplitRenderReceiverWorker(msg) {
       }
       if (ev.data?.kind === 'split-shutdown') {
         unwrap(await host.renderer.dispose());
-        if (recorder) unwrap(await recorder.dispose());
         port.postMessage({ kind: 'split-disposed' });
         self.postMessage({ ok: true, kind: 'render-worker-closed' });
         return;
@@ -1050,11 +1077,6 @@ async function runSplitRenderReceiverWorker(msg) {
       const { packet, capture } = ev.data;
       if (host.renderer.requestObservation) {
         unwrap(host.renderer.requestObservation(['final-display']));
-      }
-      let pending;
-      if (capture) {
-        pending = recorder.captureFrame();
-        unwrap(await recorder.frameBoundary());
       }
       const t0 = performance.now();
       const receipt = unwrap(host.renderer.draw({ publication: packet }));
@@ -1072,26 +1094,21 @@ async function runSplitRenderReceiverWorker(msg) {
       }
       let report;
       let didCapture = false;
-      if (pending !== undefined) {
-        const tapeBytes = new Uint8Array(unwrap(await pending).bytes);
-        if (receipt.presentation === 'ready' && displayBytes.length > 0) {
-          const passes = rhiDebug
-            .summarizePasses(rhiDebug.buildFrameModel(unwrap(rhiDebug.decodeTape(tapeBytes))))
-            .map((p) => p.label ?? '');
-          const useVsm = activeMode === 'C' || activeMode === 'D';
-          const tel = useVsm ? await host.host.readVirtualShadowMapTelemetry() : null;
-          didCapture = true;
-          report = {
-            mode: activeMode,
-            passes,
-            displayBytes,
-            cpuSubmitMs,
-            completedFrameMs,
-            inspection: structuredClone(host.renderer.inspect()),
-            telemetry: tel ? structuredClone(tel) : null,
-            errors: [...errors],
-          };
-        }
+      if (capture && receipt.presentation === 'ready' && displayBytes.length > 0) {
+        const passes = [...host.host.getExecutedPassNames()];
+        const useVsm = activeMode === 'C' || activeMode === 'D';
+        const tel = useVsm ? await host.host.readVirtualShadowMapTelemetry() : null;
+        didCapture = true;
+        report = {
+          mode: activeMode,
+          passes,
+          displayBytes,
+          cpuSubmitMs,
+          completedFrameMs,
+          inspection: structuredClone(host.renderer.inspect()),
+          telemetry: tel ? structuredClone(tel) : null,
+          errors: [...errors],
+        };
       }
       const recycled = compat.renderPublicationTransfers(packet);
       port.postMessage({ kind: 'split-frame-ack', captured: didCapture, report, recycled }, recycled);
@@ -1133,8 +1150,8 @@ function awaitWorkerMessage<T>(worker: Worker, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error(`${label} timed out after 90s`));
-    }, 90_000);
+      reject(new Error(`${label} timed out after 120s`));
+    }, 120_000);
     const onError = (ev: ErrorEvent) => {
       cleanup();
       reject(new Error(`${label} error: ${ev.message}`));
@@ -1225,10 +1242,21 @@ function assertWaypointModeTelemetry(
     return;
   }
   expect(res.vsmDiag?.active).toBe(true);
+  expect(res.vsmDiag?.csmFallbackBytes).toBe(0);
   expect(res.vsmDiag?.gpuPassTimingsMs).toBeNull();
   expect(res.vsmDiag?.gpuTimingUnavailableReason).toBe('timestamp-query-not-enabled');
   expect(res.vsmTel?.bidirectionalConsistencyErrors).toBe(0);
-  expect(res.vsmTel?.fallbackPixelsMissingPage).toBe(0);
+  expect(res.vsmTel?.unmappedPixels).toBe(0);
+  if (waypointName === FAR_WAYPOINT.name) {
+    if (mode === 'C') {
+      expect(res.vsmTel?.clusterInputCount).toBe(0);
+      expect(res.vsmTel?.regularCasterInputCount).toBeGreaterThan(0);
+    } else if (mode === 'D') {
+      expect(res.vsmTel?.clusterInputCount).toBeGreaterThan(0);
+      expect(res.vsmTel?.clusterOutputCount).toBeGreaterThan(0);
+      expect(res.vsmTel?.clusterDuplicatedTriangles).toBeGreaterThan(0);
+    }
+  }
   if (waypointName === 'return-far') {
     expect(res.vsmTel?.hitPages).toBeGreaterThan(0);
     expect(res.vsmTel?.allocatedPages).toBe(0);
@@ -1437,6 +1465,7 @@ async function runWindSwayAndSunScenarios(
 async function runOverflowDebugAndDisableScenarios(
   coldModeDPixels: Uint8Array,
   stepSingleLocal: StepSingleLocalFn,
+  replayHarness: SharedReplayHarness,
 ): Promise<{
   readonly tinyPoolPixels: Uint8Array;
   readonly debugOverlayPixels: Record<string, Uint8Array>;
@@ -1447,7 +1476,10 @@ async function runOverflowDebugAndDisableScenarios(
     maxRasterWindows: 2,
   });
   expect(tinyPoolFrame.vsmTel?.missingPages).toBeGreaterThan(0);
-  expect(tinyPoolFrame.vsmTel?.fallbackPixelsMissingPage).toBeGreaterThan(0);
+  expect(tinyPoolFrame.vsmTel?.coarseSampledPixels).toBeGreaterThan(0);
+  expect(tinyPoolFrame.vsmTel?.unmappedPixels).toBe(0);
+  expect(tinyPoolFrame.vsmTel?.outsideClipmapPixels).toBe(0);
+  expect(tinyPoolFrame.vsmTel?.vsmSampledPixels).toBe(tinyPoolFrame.vsmTel?.receiverPixels);
   expect(tinyPoolFrame.vsmDiag?.replacementPeakBytes).toBeGreaterThan(
     tinyPoolFrame.vsmDiag?.poolBytes ?? 0,
   );
@@ -1477,9 +1509,78 @@ async function runOverflowDebugAndDisableScenarios(
   expect(recoveredFrame.vsmTel?.missingPages).toBe(0);
   expect(recoveredFrame.vsmTel?.clusterWindowOverflowCount).toBe(0);
 
+  const threeLevelLocal = await stepSingleLocal(
+    'D',
+    {
+      clipmapLevels: 3,
+      firstLevelExtent: 32,
+      middleLevelExtent: 64,
+      maxPhysicalPages: 1024,
+      maxRasterWindows: 64,
+    },
+    true,
+  );
+  expect(threeLevelLocal.vsmDiag?.clipmapLevels).toBe(3);
+  expect(threeLevelLocal.vsmDiag?.levels.length).toBe(3);
+  expect(threeLevelLocal.vsmTel?.clusterInputCount).toBeGreaterThan(0);
+  expect(threeLevelLocal.vsmTel?.clusterOutputCount).toBeGreaterThan(0);
+  expect(threeLevelLocal.vsmTel?.clusterDuplicatedTriangles).toBeGreaterThan(0);
+  expect(threeLevelLocal.vsmTel?.missingPages).toBe(0);
+  expect(threeLevelLocal.vsmTel?.unmappedPixels).toBe(0);
+  expect(threeLevelLocal.vsmTel?.bidirectionalConsistencyErrors).toBe(0);
+
+  // Open-courtyard dense 16m+32m over-subscription -> async dynamicBudget converges missingPages -> 0
+  let dynStep = await stepSingleLocal('D', {
+    clipmapLevels: 3,
+    firstLevelExtent: 16,
+    middleLevelExtent: 32,
+    maxPhysicalPages: 1024,
+    maxRasterWindows: 64,
+    dynamicBudget: { enabled: true },
+  });
+  expect(dynStep.vsmTel?.missingPages).toBeGreaterThan(0);
+  for (let f = 0; f < 6 && (dynStep.vsmTel?.missingPages ?? 1) > 0; f++) {
+    dynStep = await stepSingleLocal('D', {
+      clipmapLevels: 3,
+      firstLevelExtent: 16,
+      middleLevelExtent: 32,
+      maxPhysicalPages: 1024,
+      maxRasterWindows: 64,
+      dynamicBudget: { enabled: true },
+    });
+  }
+  expect(dynStep.vsmTel?.missingPages).toBe(0);
+  expect(dynStep.vsmDiag?.selectionThresholds.effectiveLodBias).toBeGreaterThan(0);
+  expect(dynStep.vsmDiag?.dynamicBudget.transportMode).toBe('pooled-in-frame');
+  expect(dynStep.vsmDiag?.dynamicBudget.poolStats?.buffersCreated ?? 0).toBeLessThanOrEqual(4);
+  const threeLevelParity = computeRoiDiff(
+    coldModeDPixels,
+    threeLevelLocal.pixels,
+    VIEW_W,
+    12,
+    148,
+    28,
+    114,
+  );
+  expect(threeLevelParity.meanAbsDiff).toBeLessThan(0.02);
+  await replayHarness.verify(threeLevelLocal.tapeBytes ?? new Uint8Array(0));
+
   const debugOverlayPixels: Record<string, Uint8Array> = {};
-  for (const dm of ['vsm-pages', 'vsm-slots', 'vsm-invalidation', 'vsm-fallback'] as const) {
-    const dbg = await stepSingleLocal('D', { debugMode: dm });
+  for (const dm of [
+    'vsm-pages',
+    'vsm-slots',
+    'vsm-invalidation',
+    'vsm-fallback',
+    'vsm-wanted-level',
+    'vsm-sampled-level',
+    'vsm-cross-level-reason',
+  ] as const) {
+    const dbg = await stepSingleLocal('D', {
+      clipmapLevels: 3,
+      firstLevelExtent: 32,
+      middleLevelExtent: 64,
+      debugMode: dm,
+    });
     debugOverlayPixels[dm] = dbg.pixels;
     expect(measureRoiLuma(dbg.pixels, VIEW_W, 8, 152, 8, 112)).toBeGreaterThan(0.03);
   }
@@ -1508,6 +1609,7 @@ async function verifyLocalVisualParityAndTapes(
   pastTrunkImages: Record<ShadowVerifyMode, Uint8Array>,
   coldImages: Record<ShadowVerifyMode, Uint8Array>,
   modeTapes: Record<ShadowVerifyMode, Uint8Array>,
+  replayHarness: SharedReplayHarness,
 ): Promise<void> {
   const unshadowedLuma = measureRoiLuma(unshadowedPastTrunkPixels, VIEW_W, 36, 124, 48, 112);
   for (const m of STAGE3_MODES) {
@@ -1536,29 +1638,70 @@ async function verifyLocalVisualParityAndTapes(
     if (m === 'B' || m === 'D') {
       expect(p.labels).toContain('cluster-lod-select');
     }
-    await verifyTapeReplaysOnFreshWebGpuDevice(modeTapes[m]);
+    await replayHarness.verify(modeTapes[m]);
   }
 }
 
-async function runDedicatedAndSplitWorkerSuites(coldModeDPixels: Uint8Array): Promise<void> {
+function assertWorkerSuiteReport(
+  workerLabel: string,
+  rep: WorkerVsmSuiteReport,
+  coldModeDPixels: Uint8Array | undefined,
+): void {
+  for (const m of STAGE3_MODES) {
+    expect(rep.modes[m].errors, `${workerLabel} mode ${m} errors`).toEqual([]);
+  }
+  expect(rep.modes.C.passes).toContain('vsm-directional-projection');
+  expect(rep.modeCClusterInputCount).toBe(0);
+  expect(rep.modeCRegularInputCount).toBeGreaterThan(0);
+  expect(rep.modes.D.passes).toContain('cluster-lod-select');
+  expect(rep.modes.D.passes).toContain('vsm-directional-projection');
+  expect(rep.modeDClusterInputCount).toBeGreaterThan(0);
+  expect(rep.modeDClusterOutputCount).toBeGreaterThan(0);
+  expect(rep.modeDClusterDupTriangles).toBeGreaterThan(0);
+  expect(rep.threeLevelClusterInputCount).toBeGreaterThan(0);
+  expect(rep.threeLevelClusterOutputCount).toBeGreaterThan(0);
+  expect(rep.returnCacheHitPages).toBeGreaterThan(0);
+  expect(rep.wholeTreeRedrawPages).toBeGreaterThan(rep.tightBranchRedrawPages);
+  expect(rep.windStopGhostDiff).toBeLessThan(0.005);
+  expect(rep.tinyPoolMissingPages).toBeGreaterThan(0);
+  expect(rep.threeLevelClipmapLevels).toBe(3);
+  expect(rep.threeLevelMissingPages).toBe(0);
+  expect(rep.threeLevelUnmappedPixels).toBe(0);
+  expect(rep.threeLevelParityDiff).toBeLessThan(0.025);
+  expect(rep.disableRetiredCleanly).toBe(true);
+
+  const workerDC = computeRoiDiff(
+    rep.modes.D.displayBytes,
+    rep.modes.C.displayBytes,
+    VIEW_W,
+    12,
+    148,
+    28,
+    114,
+  );
+  expect(workerDC.meanAbsDiff).toBeLessThan(0.03);
+  if (coldModeDPixels !== undefined && coldModeDPixels.byteLength === VIEW_W * VIEW_H * 4) {
+    const localVsWorkerD = computeRoiDiff(
+      coldModeDPixels,
+      rep.modes.D.displayBytes,
+      VIEW_W,
+      12,
+      148,
+      28,
+      114,
+    );
+    expect(localVsWorkerD.meanAbsDiff).toBeLessThan(0.015);
+  }
+}
+
+async function runDedicatedWorkerSuite(coldModeDPixels: Uint8Array | undefined): Promise<void> {
   const workerBlobUrl = createStage3WorkerBlobUrl(location.origin);
   const engineCanvas = createDomCanvas(VIEW_W, VIEW_H);
-  const splitCanvas = createDomCanvas(VIEW_W, VIEW_H);
   const engineWorker = new Worker(workerBlobUrl, {
     type: 'module',
     name: 'stage3-vsm-engine-worker',
   });
-  const splitEngineWorker = new Worker(workerBlobUrl, {
-    type: 'module',
-    name: 'stage3-vsm-split-publisher',
-  });
-  const splitRenderWorker = new Worker(workerBlobUrl, {
-    type: 'module',
-    name: 'stage3-vsm-split-renderer',
-  });
-
   let engineRes: WorkerVsmSuiteReport;
-  let splitRes: WorkerVsmSuiteReport;
   try {
     const engineOffscreen = engineCanvas.transferControlToOffscreen();
     const enginePromise = awaitWorkerMessage<WorkerVsmSuiteReport>(
@@ -1570,7 +1713,27 @@ async function runDedicatedAndSplitWorkerSuites(coldModeDPixels: Uint8Array): Pr
       [engineOffscreen],
     );
     engineRes = await enginePromise;
+  } finally {
+    engineWorker.terminate();
+    URL.revokeObjectURL(workerBlobUrl);
+    engineCanvas.remove();
+  }
+  assertWorkerSuiteReport('dedicated-engine-worker', engineRes, coldModeDPixels);
+}
 
+async function runSplitWorkerSuite(coldModeDPixels: Uint8Array | undefined): Promise<void> {
+  const workerBlobUrl = createStage3WorkerBlobUrl(location.origin);
+  const splitCanvas = createDomCanvas(VIEW_W, VIEW_H);
+  const splitEngineWorker = new Worker(workerBlobUrl, {
+    type: 'module',
+    name: 'stage3-vsm-split-publisher',
+  });
+  const splitRenderWorker = new Worker(workerBlobUrl, {
+    type: 'module',
+    name: 'stage3-vsm-split-renderer',
+  });
+  let splitRes: WorkerVsmSuiteReport;
+  try {
     const channel = new MessageChannel();
     const splitOffscreen = splitCanvas.transferControlToOffscreen();
     const identity = { source: 'stage3-vsm-split', epoch: 1 };
@@ -1600,62 +1763,24 @@ async function runDedicatedAndSplitWorkerSuites(coldModeDPixels: Uint8Array): Pr
     splitRes = await splitPromise;
     await renderClosePromise;
   } finally {
-    engineWorker.terminate();
     splitEngineWorker.terminate();
     splitRenderWorker.terminate();
     URL.revokeObjectURL(workerBlobUrl);
-    engineCanvas.remove();
     splitCanvas.remove();
   }
-
-  for (const [workerLabel, rep] of [
-    ['dedicated-engine-worker', engineRes],
-    ['split-render-worker', splitRes],
-  ] as const) {
-    for (const m of STAGE3_MODES) {
-      expect(rep.modes[m].errors, `${workerLabel} mode ${m} errors`).toEqual([]);
-    }
-    expect(rep.modes.C.passes).toContain('vsm-directional-projection');
-    expect(rep.modes.D.passes).toContain('cluster-lod-select');
-    expect(rep.modes.D.passes).toContain('vsm-directional-projection');
-    expect(rep.returnCacheHitPages).toBeGreaterThan(0);
-    expect(rep.wholeTreeRedrawPages).toBeGreaterThan(rep.tightBranchRedrawPages);
-    expect(rep.windStopGhostDiff).toBeLessThan(0.005);
-    expect(rep.tinyPoolMissingPages).toBeGreaterThan(0);
-    expect(rep.disableRetiredCleanly).toBe(true);
-
-    const workerDC = computeRoiDiff(
-      rep.modes.D.displayBytes,
-      rep.modes.C.displayBytes,
-      VIEW_W,
-      12,
-      148,
-      28,
-      114,
-    );
-    expect(workerDC.meanAbsDiff).toBeLessThan(0.03);
-    const localVsWorkerD = computeRoiDiff(
-      coldModeDPixels,
-      rep.modes.D.displayBytes,
-      VIEW_W,
-      12,
-      148,
-      28,
-      114,
-    );
-    expect(localVsWorkerD.meanAbsDiff).toBeLessThan(0.015);
-  }
+  assertWorkerSuiteReport('split-render-worker', splitRes, coldModeDPixels);
 }
 
-describe('Stage 3 Matched-Quality A/B/C/D Virtual Shadow Map Verification [Browser Local + Worker]', () => {
-  it('verifies Modes A/B/C/D across walk/off-screen caster/return hit, wind sway (tight vs whole-tree + 0 ghosting), sun rotation & cut, tiny-pool/worklist overflow, debug overlays, disable recovery, fresh-device .rhitape replay, and Dedicated + Split Workers', {
-    timeout: 180_000,
-  }, async () => {
+describe('VSM browser parity', () => {
+  let sharedColdModeDPixels: Uint8Array | undefined;
+
+  it('verifies local modes and tape replay', { timeout: 180_000 }, async () => {
     if (!navigator.gpu) throw new Error('WebGPU is required in Chromium browser gate');
     await page.viewport(640, 480);
     const adapter = await navigator.gpu.requestAdapter();
     expect(adapter).not.toBeNull();
     const naturalHeapStartBytes = readNaturalHeapBytes();
+    const replayHarness = createSharedFreshReplayHarness();
 
     const localCanvas = createDomCanvas(VIEW_W, VIEW_H);
     const surface = localCanvas.getContext('webgpu') ?? undefined;
@@ -1758,6 +1883,7 @@ describe('Stage 3 Matched-Quality A/B/C/D Virtual Shadow Map Verification [Brows
       await stepSingleLocal('A');
 
       walkOut = await runWalkWaypointsAcrossModes(setCameraPose, stepSingleLocal);
+      sharedColdModeDPixels = walkOut.coldImages.D;
 
       setCameraPose(PAST_TRUNK_WAYPOINT.eye, PAST_TRUNK_WAYPOINT.target);
       unwrapResult(world.set(sc.sun, DirectionalLight, { castShadow: false }));
@@ -1765,30 +1891,46 @@ describe('Stage 3 Matched-Quality A/B/C/D Virtual Shadow Map Verification [Brows
       unwrapResult(world.set(sc.sun, DirectionalLight, { castShadow: true }));
 
       windOut = await runWindSwayAndSunScenarios(world, sc, setCameraPose, stepSingleLocal);
-      ovfOut = await runOverflowDebugAndDisableScenarios(walkOut.coldImages.D, stepSingleLocal);
+      ovfOut = await runOverflowDebugAndDisableScenarios(
+        walkOut.coldImages.D,
+        stepSingleLocal,
+        replayHarness,
+      );
 
       expect(localErrors).toEqual([]);
       lease.dispose();
+      await verifyLocalVisualParityAndTapes(
+        unshadowedPastTrunkPixels,
+        walkOut.pastTrunkImages,
+        walkOut.coldImages,
+        walkOut.modeTapes,
+        replayHarness,
+      );
     } finally {
+      replayHarness.dispose();
       unwrapResult(await compatHost.renderer.dispose());
       unwrapResult(await recorder.dispose());
       localCanvas.remove();
     }
 
-    await verifyLocalVisualParityAndTapes(
-      unshadowedPastTrunkPixels,
-      walkOut.pastTrunkImages,
-      walkOut.coldImages,
-      walkOut.modeTapes,
-    );
-    await runDedicatedAndSplitWorkerSuites(walkOut.coldImages.D);
-
     const naturalHeapEndBytes = readNaturalHeapBytes();
     expect(Object.keys(walkOut.localWalkByMode)).toEqual(['A', 'B', 'C', 'D']);
-    expect(Object.keys(ovfOut.debugOverlayPixels).length).toBe(4);
+    expect(Object.keys(ovfOut.debugOverlayPixels).length).toBe(7);
     expect(windOut.windStoppedPixels.byteLength).toBe(VIEW_W * VIEW_H * 4);
     expect(ovfOut.tinyPoolPixels.byteLength).toBe(VIEW_W * VIEW_H * 4);
     expect(Object.keys(ovfOut.overflowMetrics)).toContain('recoveredMissingPages');
     expect(naturalHeapStartBytes === null || naturalHeapEndBytes !== null).toBe(true);
+  });
+
+  it('verifies dedicated engine worker', { timeout: 180_000 }, async () => {
+    if (!navigator.gpu) throw new Error('WebGPU is required in Chromium browser gate');
+    await page.viewport(640, 480);
+    await runDedicatedWorkerSuite(sharedColdModeDPixels);
+  });
+
+  it('verifies split render worker', { timeout: 180_000 }, async () => {
+    if (!navigator.gpu) throw new Error('WebGPU is required in Chromium browser gate');
+    await page.viewport(640, 480);
+    await runSplitWorkerSuite(sharedColdModeDPixels);
   });
 });

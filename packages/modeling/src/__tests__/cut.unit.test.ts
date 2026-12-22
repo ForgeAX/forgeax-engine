@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
 import type { PlaneCutOptions } from '../model-op-types';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { bounds, expectContract, faceSizes, sharpEdges } from './contract';
 
@@ -25,7 +26,7 @@ function uShape() {
 
 describe('loopCut', () => {
   const hexagon = (): ReturnType<typeof model> => {
-    const m = model({ backend: 'rust' });
+    const m = model();
     m.polygon({
       points: [
         [-2, 0, 0],
@@ -89,7 +90,7 @@ describe('loopCut', () => {
   it('cuts one ring around a box, keeping split-edge intent and corner values', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     m.uv.project({ mode: 'box', scale: 1 });
     const op = m.loopCut(sel.edges.parallel('y'), { cuts: 2 });
     expect(op.roles).toEqual({ rings: 1, crossed: 4 });
@@ -101,7 +102,7 @@ describe('loopCut', () => {
     if (!interpolated.ok) throw interpolated.error;
     const reprojected = model();
     reprojected.box({ size: [1, 1, 1] });
-    reprojected.markSharp(sel.edges.dihedral('>', 40));
+    reprojected.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     reprojected.loopCut(sel.edges.parallel('y'), { cuts: 2 });
     reprojected.uv.project({ mode: 'box', scale: 1 });
     const expected = reprojected.toMesh();
@@ -116,7 +117,7 @@ describe('loopCut', () => {
     const m = model();
     m.cylinder({ radiusTop: 1, radiusBottom: 1, height: 1, radialSegments: 8 });
     // Turn the octagons so two rim edges per cap run along X.
-    m.rotate(sel.all(), 'y', 22.5);
+    m.transform(sel.all(), rotateMatrix('y', 22.5));
     const op = m.loopCut(sel.edges.parallel('x').and(sel.edges.dihedral('>', 45)), { cuts: 1 });
     expect(op.roles).toEqual({ rings: 1, crossed: 4 });
     expect(faceSizes(m.editMesh)).toEqual({ 4: 10, 6: 4 });
@@ -127,7 +128,7 @@ describe('loopCut', () => {
   it('ends a ring at odd-sided faces, which only gain the new vertex', () => {
     const m = model();
     m.cone({ radius: 1, height: 1, radialSegments: 8 });
-    m.rotate(sel.all(), 'y', 22.5);
+    m.transform(sel.all(), rotateMatrix('y', 22.5));
     const op = m.loopCut(sel.edges.parallel('x').and(sel.edges.dihedral('>', 30)), { cuts: 1 });
     expect(op.roles).toEqual({ rings: 1, crossed: 1 });
     expect(faceSizes(m.editMesh)).toEqual({ 3: 6, 4: 2, 6: 2 });
@@ -147,7 +148,7 @@ describe('bisect and planeCut', () => {
   it('bisect splits crossing faces and keeps both sides closed', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    const op = m.bisect({ point: [0, 0.1, 0], normal: [0, 1, 0] });
+    const op = m.cutPlane({ point: [0, 0.1, 0], normal: [0, 1, 0], keep: 'both' });
     expect(op.roles).toEqual({ splitEdges: 4, splitFaces: 4 });
     const report = m.validate();
     expect([report.faces, report.closed]).toEqual([10, true]);
@@ -158,12 +159,12 @@ describe('bisect and planeCut', () => {
   it('bisect fails without effect and rejects a zero normal', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    expect(m.bisect({ point: [0, 5, 0], normal: [0, 1, 0] }).error?.code).toBe(
+    expect(m.cutPlane({ point: [0, 5, 0], normal: [0, 1, 0], keep: 'both' }).error?.code).toBe(
       'model-op-no-effect',
     );
     const z = model();
     z.box({ size: [1, 1, 1] });
-    expect(z.bisect({ point: [0, 0, 0], normal: [0, 0, 0] }).error?.code).toBe(
+    expect(z.cutPlane({ point: [0, 0, 0], normal: [0, 0, 0], keep: 'both' }).error?.code).toBe(
       'model-invalid-argument',
     );
   });
@@ -171,14 +172,14 @@ describe('bisect and planeCut', () => {
   it('planeCut keeps one side open by default and caps it with fillHoles', () => {
     const open = model();
     open.sphere({ radius: 1, widthSegments: 8, heightSegments: 4 });
-    const op = open.planeCut({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'negative' });
+    const op = open.cutPlane({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'negative' });
     expect(op.roles).toEqual({ removed: 16 });
     expect(open.validate().boundaryEdges).toBe(8);
     expect(bounds(open.editMesh)[4]).toBeCloseTo(0, 12);
 
     const capped = model();
     capped.sphere({ radius: 1, widthSegments: 8, heightSegments: 5 });
-    const cut = capped.planeCut({
+    const cut = capped.cutPlane({
       point: [0, 0, 0],
       normal: [0, 1, 0],
       keep: 'negative',
@@ -198,16 +199,17 @@ describe('bisect and planeCut', () => {
       const m = model({ tolerance });
       m.box({ size: [1, 1, 1] });
       m.delete(sel.facing('+y'));
-      const mesh = m.editMesh;
-      const corner = mesh
-        .vertices()
-        .find(
-          (v) =>
-            mesh.position(v)[0] === 0.5 &&
-            mesh.position(v)[1] === 0.5 &&
-            mesh.position(v)[2] === 0.5,
-        );
-      mesh.setPosition(corner as number, 0.5, 0.51, 0.5);
+      m.editSnapshot(m.readSnapshot(), (mesh) => {
+        const corner = mesh
+          .vertices()
+          .find(
+            (v) =>
+              mesh.position(v)[0] === 0.5 &&
+              mesh.position(v)[1] === 0.5 &&
+              mesh.position(v)[2] === 0.5,
+          );
+        mesh.setPosition(corner as number, 0.5, 0.51, 0.5);
+      });
       return m.fillHoles(sel.edges.meshBoundary());
     };
     const tight = fillBentTop(1e-5);
@@ -234,7 +236,7 @@ describe('bisect and planeCut', () => {
 
     const cut = model({ tolerance: 1e-5 });
     cut.box({ size: [1, 1, 1] });
-    const cutOp = cut.planeCut({
+    const cutOp = cut.cutPlane({
       point: [0, 0, 0],
       normal: [0, 1, 0],
       keep: 'negative',
@@ -247,7 +249,7 @@ describe('bisect and planeCut', () => {
 
   it('planeCut splits a concave face at all four crossings', () => {
     const m = uShape();
-    const op = m.planeCut({
+    const op = m.cutPlane({
       point: [0, 1.5, 0],
       normal: [0, 1, 0],
       keep: 'negative',
@@ -264,7 +266,7 @@ describe('bisect and planeCut', () => {
   it('planeCut fails without effect when nothing lies on the removed side', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    expect(m.planeCut({ point: [0, 5, 0], normal: [0, 1, 0], keep: 'negative' }).error?.code).toBe(
+    expect(m.cutPlane({ point: [0, 5, 0], normal: [0, 1, 0], keep: 'negative' }).error?.code).toBe(
       'model-op-no-effect',
     );
   });
@@ -287,18 +289,18 @@ describe('bisect and planeCut', () => {
   it('planeCut caps a rim with several slots when material is given', () => {
     const ambiguous = model();
     ambiguous.box({ size: [1, 1, 1] });
-    ambiguous.assign(sel.facing('+x', 1), 'red');
+    ambiguous.attributes(sel.facing('+x', 1), { material: 'red' });
     const cut: PlaneCutOptions = {
       point: [0, 0, 0],
       normal: [0, 1, 0],
       keep: 'positive',
       fillHoles: true,
     };
-    expect(ambiguous.planeCut(cut).error?.code).toBe('model-invalid-argument');
+    expect(ambiguous.cutPlane(cut).error?.code).toBe('model-invalid-argument');
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.assign(sel.facing('+x', 1), 'red');
-    const op = m.planeCut({ ...cut, material: 'red', label: 'cut' });
+    m.attributes(sel.facing('+x', 1), { material: 'red' });
+    const op = m.cutPlane({ ...cut, material: 'red', label: 'cut' });
     expect(op.status).toBe('ok');
     expect(m.count(sel.createdBy('cut', 'cap').and(sel.material('red')))).toBe(1);
     expect(m.validate().closed).toBe(true);

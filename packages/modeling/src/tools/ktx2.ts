@@ -2,14 +2,10 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { basisEncode } from '@forgeax/engine-codec/encode';
-import {
-  type DeliveryLayout,
-  type MipChain,
-  ModelingError,
-  mipChain,
-} from '@forgeax/engine-modeling';
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { sha256 } from '../compute/sha256';
+import { ModelingError } from '../errors';
+import { type DeliveryLayout, type MipChain, mipChain } from '../texture';
 
 /**
  * KTX2 delivery encoding of procedural and baked textures: the kernel

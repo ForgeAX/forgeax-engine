@@ -13,6 +13,7 @@ export {
 } from './catalog-wire.js';
 export { serializeMetaJson } from './cli-output.js';
 export * from './cluster-lod-contract.js';
+export * from './cluster-lod-material-table.js';
 export * from './cluster-lod-streaming-compression.js';
 export * from './cluster-lod-streaming-pack.js';
 export {

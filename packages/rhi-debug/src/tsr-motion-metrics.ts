@@ -193,12 +193,27 @@ export interface TsrTrajectoryReport {
 export interface TsrCiLaneRecord {
   readonly id: string;
   readonly execution: 'compute' | 'raster' | 'host';
+  readonly executionChannel?: 'compute' | 'raster' | 'host';
   readonly required: boolean;
   readonly status: 'executed' | 'skipped' | 'fallback';
   readonly antialiasMode: TsrReportedAntialiasMode;
   readonly expectedFrames: number;
   readonly completedFrames: number;
   readonly reason?: string;
+  readonly jobName?: string;
+  readonly commitSha?: string;
+  readonly deviceBackend?: string;
+  readonly gpuBackend?: string;
+  readonly expectedEntryPoints?: readonly string[];
+  readonly shaderEntryPoints?: readonly string[];
+  readonly bindingSummary?: string;
+  readonly gpuSubmissions?: number;
+  readonly expectedDrawSubmissions?: number;
+  readonly drawSubmissions?: number;
+  readonly readbackSubmissions?: number;
+  readonly expectedReadbacks?: number;
+  readonly completedReadbacks?: number;
+  readonly requireStructuredMetadata?: boolean;
 }
 
 export interface TsrCiExecutionLedgerReport {
@@ -1051,6 +1066,81 @@ export function evaluateTsrTrajectory(
   };
 }
 
+function hasCompleteStructuredMetadata(lane: TsrCiLaneRecord): boolean {
+  if (!lane.jobName || !lane.commitSha || !lane.deviceBackend || !lane.bindingSummary) {
+    return false;
+  }
+  return Boolean(lane.shaderEntryPoints && lane.shaderEntryPoints.length > 0);
+}
+
+function validateTsrCiLaneSubmissions(lane: TsrCiLaneRecord, failures: string[]): void {
+  if (lane.status !== 'executed') return;
+  if (lane.gpuSubmissions !== undefined && lane.gpuSubmissions <= 0) {
+    failures.push(`zero-gpu-submissions:lane=${lane.id},submissions=${lane.gpuSubmissions}`);
+  }
+  if (lane.drawSubmissions !== undefined && lane.drawSubmissions <= 0) {
+    failures.push(`zero-draw-submissions:lane=${lane.id},drawSubmissions=${lane.drawSubmissions}`);
+  }
+  if (
+    lane.expectedDrawSubmissions !== undefined &&
+    lane.drawSubmissions !== lane.expectedDrawSubmissions
+  ) {
+    failures.push(
+      `draw-submission-mismatch:lane=${lane.id},expected=${lane.expectedDrawSubmissions},observed=${lane.drawSubmissions ?? 0}`,
+    );
+  }
+  if (
+    lane.expectedReadbacks !== undefined &&
+    (lane.completedReadbacks ?? 0) < lane.expectedReadbacks
+  ) {
+    failures.push(
+      `missing-readbacks:lane=${lane.id},expected=${lane.expectedReadbacks},completed=${lane.completedReadbacks ?? 0}`,
+    );
+  }
+}
+
+function validateTsrCiLaneEntryPoints(lane: TsrCiLaneRecord, failures: string[]): void {
+  if (lane.status !== 'executed') return;
+  const expected = lane.expectedEntryPoints;
+  if (!expected || expected.length === 0) return;
+  const observed = new Set(lane.shaderEntryPoints ?? []);
+  for (const ep of expected) {
+    if (!observed.has(ep)) {
+      failures.push(`missing-expected-entry-point:lane=${lane.id},expected=${ep}`);
+    }
+  }
+}
+
+function validateTsrCiLaneExecution(lane: TsrCiLaneRecord, failures: string[]): void {
+  if (lane.status !== 'executed' && (!lane.reason || lane.reason.trim().length === 0)) {
+    failures.push(`missing-reason:lane=${lane.id},status=${lane.status}`);
+  }
+  if (lane.antialiasMode === 'taa' || lane.antialiasMode === 'taau') {
+    failures.push(`unexpected-taa-fallback:lane=${lane.id},mode=${lane.antialiasMode}`);
+  }
+  validateTsrCiLaneSubmissions(lane, failures);
+  validateTsrCiLaneEntryPoints(lane, failures);
+  if (lane.requireStructuredMetadata && !hasCompleteStructuredMetadata(lane)) {
+    failures.push(`missing-structured-metadata:lane=${lane.id}`);
+  }
+}
+
+function validateRequiredTsrCiLane(lane: TsrCiLaneRecord, failures: string[]): void {
+  if (lane.status !== 'executed') {
+    failures.push(
+      `required-lane-not-executed:lane=${lane.id},status=${lane.status},reason=${lane.reason ?? 'none'}`,
+    );
+  }
+  if (lane.antialiasMode !== 'tsr') {
+    failures.push(`required-lane-mode-mismatch:lane=${lane.id},mode=${lane.antialiasMode}`);
+  }
+  if (lane.completedFrames !== lane.expectedFrames || lane.expectedFrames <= 0) {
+    failures.push(
+      `required-lane-frame-mismatch:lane=${lane.id},expected=${lane.expectedFrames},completed=${lane.completedFrames}`,
+    );
+  }
+}
+
 export function evaluateTsrCiExecutionLedger(
   lanes: readonly TsrCiLaneRecord[],
 ): TsrCiExecutionLedgerReport {
@@ -1064,24 +1154,8 @@ export function evaluateTsrCiExecutionLedger(
     else if (lane.status === 'skipped') skippedCount += 1;
     else fallbackCount += 1;
 
-    if (lane.status !== 'executed' && (!lane.reason || lane.reason.trim().length === 0)) {
-      failures.push(`missing-reason:lane=${lane.id},status=${lane.status}`);
-    }
-    if (lane.required) {
-      if (lane.status !== 'executed') {
-        failures.push(
-          `required-lane-not-executed:lane=${lane.id},status=${lane.status},reason=${lane.reason ?? 'none'}`,
-        );
-      }
-      if (lane.antialiasMode !== 'tsr') {
-        failures.push(`required-lane-mode-mismatch:lane=${lane.id},mode=${lane.antialiasMode}`);
-      }
-      if (lane.completedFrames !== lane.expectedFrames || lane.expectedFrames <= 0) {
-        failures.push(
-          `required-lane-frame-mismatch:lane=${lane.id},expected=${lane.expectedFrames},completed=${lane.completedFrames}`,
-        );
-      }
-    }
+    validateTsrCiLaneExecution(lane, failures);
+    if (lane.required) validateRequiredTsrCiLane(lane, failures);
   }
   return {
     passed: failures.length === 0,

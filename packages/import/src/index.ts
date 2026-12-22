@@ -51,6 +51,7 @@ export * from './lightmap-uv.js';
 export { projectMaterialPackTransport } from './material-pack-transport.js';
 export { cookMeshCollision } from './mesh-collision';
 export * from './mesh-lod.js';
+export { packBuildConcurrency } from './pack-build-concurrency.js';
 export {
   importSourceKeys,
   projectImportProductForBuild,

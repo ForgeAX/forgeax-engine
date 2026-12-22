@@ -2,7 +2,7 @@ import type { TsrCiLaneRecord } from '@forgeax/engine-rhi-debug';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import type { RhiDevice } from './test-rhi-types.fixture';
-import { tsrFeedback as createFeedback } from './tsr-feedback';
+import { tsrFeedback as createFeedback, type TsrFeedbackTelemetry } from './tsr-feedback';
 import { verifyTsrFlickerLuma } from './tsr-flicker-luma.fixture';
 import { verifyTsrGeometry } from './tsr-geometry.fixture';
 import { verifyTsrResolve } from './tsr-resolve.fixture';
@@ -177,15 +177,15 @@ export function registerTsrFeedbackCases(
     expect(ordinary.color).toBeCloseTo(4, 0);
   });
 
-  it('extrudes the history behind a moving occluder into its disocclusion (UE hole filling)', async () => {
-    // TSRClosestOccluder.ush:300-327 and TSRDecimateHistory.usf:435-472: a parallax disoccluded pixel is
-    // reprojected with the velocity of the closest surface that covered its previous position.
+  it('extrudes the history behind a moving occluder into its disocclusion', async () => {
+    // Analyze reads Guide at the original un-shifted coordinate while reconstruction extrudes
+    // previousColor behind the moving occluder from x=2 into disoccluded x=4.
     const colors = (pixel: (x: number) => number[]) =>
       Array.from({ length: 16 }, (_, x) => pixel(x)).flat();
-    const bright = colors((x) => (x >= 4 && x < 8 ? [4, 4, 4, 1] : [0.5, 0.5, 0.5, 1]));
-    const gray = colors(() => [0.5, 0.5, 0.5, 1]);
-    // A near surface covers pixels 4-7 and, one frame later, 6-9: it moves right two pixels (uv 1/8)
-    // and uncovers the static far surface at pixels 4-5.
+    const frame1Colors = colors((x) =>
+      x >= 4 && x < 8 ? [0.2, 0.2, 0.2, 1] : x < 4 ? [0.9, 0.9, 0.9, 1] : [0.1, 0.1, 0.1, 1],
+    );
+    const frame2Colors = colors((x) => (x <= 3 ? [0.9, 0.9, 0.9, 1] : [0.1, 0.1, 0.1, 1]));
     const surface = (x0: number, motion: number) =>
       Array.from({ length: 16 }, (_, x) =>
         x >= x0 && x < x0 + 4 ? [motion, 0, 1, 0] : [0, 0, 2, 0],
@@ -193,19 +193,28 @@ export function registerTsrFeedbackCases(
     const uncovered = async (occluderMotion: number) => {
       const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 16, 32);
       try {
-        rig.draw(bright, { temporalPixels: surface(4, occluderMotion) });
-        rig.draw(gray, { temporalPixels: surface(6, 0.125) });
-        const history = await rig.read(rig.stages.historyGcs);
-        return history[4 * 4] ?? Number.NaN;
+        for (let w = 0; w < 3; w++) {
+          rig.draw(frame1Colors, { temporalPixels: surface(4, 0) });
+        }
+        rig.draw(frame1Colors, { temporalPixels: surface(4, occluderMotion) });
+        const next = rig.draw(frame2Colors, { temporalPixels: surface(6, 0.125) });
+        const historyGcs = await rig.read(rig.stages.historyGcs);
+        const outColor = await rig.read(next.color);
+        return {
+          guideAt4: historyGcs[4 * 4] ?? Number.NaN,
+          reconAt8: outColor[8 * 4] ?? Number.NaN,
+        };
       } finally {
         rig.dispose();
       }
     };
     const filled = await uncovered(0.125);
     const still = await uncovered(0);
-    // The extruded history is the far surface left of the occluder; without a known occluder velocity
-    // the pixel keeps reading the occluder itself.
-    expect(still).toBeGreaterThan(filled + 0.05);
+    // Analyze guide lookup at x=4 reads un-shifted column 4 (0.2 / 0.37 ~ 0.541, not x=2's 0.9 / 1.07 ~ 0.841).
+    expect(filled.guideAt4).toBeLessThan(0.65);
+    expect(still.guideAt4).toBeLessThan(0.65);
+    // Reconstructed output at output column 8 (input x=4) extrudes bright far surface x=2 (0.9) when hole-filled.
+    expect(filled.reconAt8).toBeGreaterThan(still.reconAt8 + 0.02);
   });
 
   it('keeps the history clamp on a velocity edge (UE DilateVelocity and DecimateHistory)', async () => {
@@ -703,6 +712,120 @@ export function getTsrCoreDegradationLedger(): readonly TsrCiLaneRecord[] {
   return coreDegradationLedger;
 }
 
+export const TSR_EXPECTED_COMPUTE_ENTRY_POINTS: readonly string[] = [
+  'tsr_clear_prev',
+  'tsr_dilate',
+  'tsr_analyze',
+  'tsr_resurrect_guide',
+  'tsr_moire_clamp',
+  'tsr_moire_measure',
+  'tsr_moire_update',
+  'tsr_moire_history',
+  'tsr_clamp',
+  'tsr_measure',
+  'tsr_resurrect_measure',
+  'tsr_reject',
+  'tsr_spatial',
+  'tsr_reconstruct',
+];
+
+export const TSR_EXPECTED_RASTER_ENTRY_POINTS: readonly string[] = [
+  'tsr_fullscreen',
+  'tsr_dilate_fragment',
+  'tsr_analyze_fragment',
+  'tsr_resurrect_guide_fragment',
+  'tsr_moire_clamp_fragment',
+  'tsr_moire_measure_fragment',
+  'tsr_moire_update_fragment',
+  'tsr_moire_history_fragment',
+  'tsr_clamp_fragment',
+  'tsr_measure_fragment',
+  'tsr_resurrect_measure_fragment',
+  'tsr_reject_fragment',
+  'tsr_spatial_fragment',
+  'tsr_reconstruct_fragment',
+];
+
+export function describeAdapterGpuBackend(adapterInfo: {
+  readonly vendor?: string;
+  readonly architecture?: string;
+  readonly device?: string;
+  readonly description?: string;
+}): string {
+  const parts = [
+    adapterInfo.vendor,
+    adapterInfo.architecture,
+    adapterInfo.device,
+    adapterInfo.description,
+  ]
+    .map((part) => (part ?? '').trim())
+    .filter((part) => part.length > 0);
+  const unique = [...new Set(parts)];
+  return unique.length > 0 ? `webgpu:${unique.join('/')}` : 'webgpu:unknown-adapter';
+}
+
+// PR checks build the head selected by ci.yml. GITHUB_SHA may name GitHub's
+// synthetic merge instead of the checkout that produced these shaders.
+export function resolveTsrProductSha(): string {
+  return process.env.EXPECTED_PRODUCT_SHA || process.env.GITHUB_SHA || 'local-untracked-sha';
+}
+
+export function resolveCiJobName(coreProfile: boolean): string {
+  const ciJob = process.env.GITHUB_JOB?.trim();
+  if (ciJob && ciJob.length > 0) {
+    return coreProfile ? `${ciJob}:core` : ciJob;
+  }
+  return coreProfile ? 'local-vitest-dawn:core' : 'local-vitest-dawn:full';
+}
+
+export function buildObservedTsrCiLaneRecord(params: {
+  readonly id: string;
+  readonly executionChannel: 'compute' | 'raster';
+  readonly required: boolean;
+  readonly expectedFrames: number;
+  readonly expectedDrawSubmissions: number;
+  readonly expectedReadbacks: number;
+  readonly expectedEntryPoints: readonly string[];
+  readonly gpuBackend: string;
+  readonly coreProfile: boolean;
+  readonly rigs: readonly TsrFeedbackTelemetry[];
+  readonly reason: string;
+}): TsrCiLaneRecord {
+  const completedFrames = params.rigs.reduce((sum, r) => sum + r.completedFrames, 0);
+  const drawSubmissions = params.rigs.reduce((sum, r) => sum + r.drawSubmissions, 0);
+  const readbackSubmissions = params.rigs.reduce((sum, r) => sum + r.readbackSubmissions, 0);
+  const completedReadbacks = params.rigs.reduce((sum, r) => sum + r.completedReadbacks, 0);
+  const observedEntries = [...new Set(params.rigs.flatMap((r) => r.observedEntryPoints))];
+  const bindingSummary = params.rigs
+    .map((r, idx) => `rig${idx}[${r.inputWidth}->${r.outputWidth}:${r.bindingSummary}]`)
+    .join(';');
+  return {
+    id: params.id,
+    execution: params.executionChannel,
+    executionChannel: params.executionChannel,
+    required: params.required,
+    status: completedFrames > 0 && drawSubmissions > 0 ? 'executed' : 'fallback',
+    antialiasMode: 'tsr',
+    expectedFrames: params.expectedFrames,
+    completedFrames,
+    gpuSubmissions: drawSubmissions,
+    expectedDrawSubmissions: params.expectedDrawSubmissions,
+    drawSubmissions,
+    readbackSubmissions,
+    expectedReadbacks: params.expectedReadbacks,
+    completedReadbacks,
+    jobName: resolveCiJobName(params.coreProfile),
+    commitSha: resolveTsrProductSha(),
+    deviceBackend: params.gpuBackend,
+    gpuBackend: params.gpuBackend,
+    expectedEntryPoints: params.expectedEntryPoints,
+    shaderEntryPoints: observedEntries,
+    bindingSummary,
+    requireStructuredMetadata: true,
+    reason: params.reason,
+  };
+}
+
 export function registerTsrCoreDegradationCases(
   backend: Pick<typeof webgpu, 'rhi' | 'createShaderModuleImmediate' | 'disposeDevice'> = webgpu,
   execution: 'compute' | 'raster' = 'compute',
@@ -710,14 +833,19 @@ export function registerTsrCoreDegradationCases(
 ) {
   const { rhi, createShaderModuleImmediate } = backend;
   let device: RhiDevice;
+  let gpuBackend = 'webgpu:uninitialized';
   beforeAll(async () => {
-    device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+    const adapter = (await rhi.requestAdapter()).unwrap();
+    gpuBackend = describeAdapterGpuBackend(adapter.info);
+    device = (await adapter.requestDevice()).unwrap();
   });
   afterAll(() => {
     if (device !== undefined) backend.disposeDevice(device);
   });
   const tsrFeedback = (...args: Parameters<typeof createFeedback>) =>
-    createFeedback(args[0], args[1], args[2], args[3], args[4], execution, args[6]);
+    createFeedback(args[0], args[1], args[2], args[3], args[4], execution, args[6], args[7]);
+  const expectedEntryPoints =
+    execution === 'compute' ? TSR_EXPECTED_COMPUTE_ENTRY_POINTS : TSR_EXPECTED_RASTER_ENTRY_POINTS;
 
   it(`[core-${execution}] detects motion velocity sign degradation and preserves true moving edge`, async () => {
     const normal = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 8, 8);
@@ -752,16 +880,21 @@ export function registerTsrCoreDegradationCases(
         24;
       expect(error(a)).toBeLessThan(0.01);
       expect(error(b)).toBeGreaterThan(0.02);
-      coreDegradationLedger.push({
-        id: `tsr-core-motion-sign-${execution}`,
-        execution,
-        required: true,
-        status: 'executed',
-        antialiasMode: 'tsr',
-        expectedFrames: 25,
-        completedFrames: 25,
-        reason: `Executed ${execution} motion-sign & degradation falsifier (coreProfile=${coreProfile})`,
-      });
+      coreDegradationLedger.push(
+        buildObservedTsrCiLaneRecord({
+          id: `tsr-core-motion-sign-${execution}`,
+          executionChannel: execution,
+          required: true,
+          expectedFrames: 50,
+          expectedDrawSubmissions: 50,
+          expectedReadbacks: 2,
+          expectedEntryPoints,
+          gpuBackend,
+          coreProfile,
+          rigs: [normal.telemetry(), wrong.telemetry()],
+          reason: `Observed ${execution} motion-sign & degradation falsifier (25 normal + 25 sign-flipped frames, coreProfile=${coreProfile})`,
+        }),
+      );
     } finally {
       normal.dispose();
       wrong.dispose();
@@ -787,16 +920,21 @@ export function registerTsrCoreDegradationCases(
       );
       expect(Math.max(...animValidity)).toBeGreaterThan(0.12);
       expect(Math.max(...animValidity)).toBeLessThan(0.45);
-      coreDegradationLedger.push({
-        id: `tsr-core-disocclusion-pixel-anim-${execution}`,
-        execution,
-        required: true,
-        status: 'executed',
-        antialiasMode: 'tsr',
-        expectedFrames: 23,
-        completedFrames: 23,
-        reason: `Executed ${execution} 50%-scale disocclusion & pixel-animation clamp witness`,
-      });
+      coreDegradationLedger.push(
+        buildObservedTsrCiLaneRecord({
+          id: `tsr-core-disocclusion-pixel-anim-${execution}`,
+          executionChannel: execution,
+          required: true,
+          expectedFrames: 23,
+          expectedDrawSubmissions: 23,
+          expectedReadbacks: 2,
+          expectedEntryPoints,
+          gpuBackend,
+          coreProfile,
+          rigs: [rig.telemetry()],
+          reason: `Observed ${execution} 50%-scale disocclusion & pixel-animation clamp witness`,
+        }),
+      );
     } finally {
       rig.dispose();
     }

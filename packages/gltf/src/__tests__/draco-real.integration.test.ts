@@ -112,10 +112,7 @@ describe('KHR_draco_mesh_compression real decoder', () => {
     const result = await parseGltf(json, noExternal, 'fixture.gltf', { draco: dracoDecoder });
     expect(result).toMatchObject({ ok: false, error: { code: 'gltf-draco-decode-failed' } });
   });
-  it.each([
-    false,
-    { voxelSize: 0.5 },
-  ] as const)('produces the same GUID closure and mesh-bin artifact with visibility settings %j', async (meshDistanceField) => {
+  it('produces the same GUID closure and mesh-bin artifact for Draco geometry', async () => {
     const { json } = await dracoFixture();
     const options = { draco: dracoDecoder };
     const doc = (await parseGltf(json, noExternal, 'fixture.gltf', options)).unwrap();
@@ -127,7 +124,7 @@ describe('KHR_draco_mesh_compression real decoder', () => {
       readSibling: noExternal,
       decodeImage: noExternal,
       subAssets: pack.subAssets,
-      importSettings: { meshDistanceField },
+      importSettings: {},
     };
     const imported: ImportResult = await createGltfImporter(options).import(context);
     expect(imported.ok).toBe(true);
@@ -138,11 +135,5 @@ describe('KHR_draco_mesh_compression real decoder', () => {
     expect(
       imported.value.assets.find((asset) => asset.kind === 'mesh')?.artifacts.body?.bytes?.length,
     ).toBeGreaterThan(0);
-    const mesh = imported.value.assets.find((asset) => asset.kind === 'mesh');
-    expect(mesh?.artifacts['distance-field.bin'] !== undefined).toBe(meshDistanceField !== false);
-    if (meshDistanceField !== false) {
-      expect(mesh?.payload).toMatchObject({ distanceField: { sectionSidedness: [0] } });
-      expect(mesh?.artifacts['distance-field.bin']?.bytes?.length).toBeGreaterThan(0);
-    }
   });
 });

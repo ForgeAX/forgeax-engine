@@ -54,7 +54,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let breaks = smoothstep(-0.85, -0.65, cos(angle * 6.0));
   let runes = (1.0 - smoothstep(0.018, 0.04, abs(hex - 0.74)))
     * pow(max(cos(angle * 6.0), 0.0), 24.0);
-  let mask = clamp(ring * breaks + runes * 0.6, 0.0, 1.0);
+  let mask = saturate(ring * breaks + runes * 0.6);
   if (mask < 0.025 || hex > 1.03) {
     discard;
   }

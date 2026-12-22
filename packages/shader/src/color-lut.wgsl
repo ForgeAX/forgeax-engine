@@ -27,10 +27,10 @@ fn sampleColorLut(
   params: ColorLutParams,
 ) -> vec4<f32> {
   let size = f32(textureDimensions(source).x);
-  let encoded = colorLutEncodeSrgb(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+  let encoded = colorLutEncodeSrgb(saturate(color));
   let uvw = encoded * ((size - 1.0) / size) + vec3<f32>(0.5 / size);
   let sampled = textureSampleLevel(source, lutSampler, uvw, 0.0);
   let mapped = colorLutDecodeSrgb(sampled.rgb);
-  let amount = clamp(params.strength, 0.0, 1.0);
+  let amount = saturate(params.strength);
   return vec4<f32>(mix(color, mapped, amount), sampled.a);
 }

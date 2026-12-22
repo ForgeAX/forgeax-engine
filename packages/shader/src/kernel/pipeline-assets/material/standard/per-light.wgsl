@@ -15,7 +15,7 @@
     if (!i_in || i_node.light == 0xffffffffu) { continue; }
     let i = i_node.light;
     let light = s_lights[i];
-    if ((light.flags_meta.w & in.obj_meta.y) == 0u) { continue; }
+    if (!lightingChannelsMatch(light.flags_meta.w, in.obj_meta.y)) { continue; }
     let kind = light.flags_meta.x;
     if (kind == 3u) { continue; }
     var l = vec3<f32>(0.0, 1.0, 0.0);
@@ -23,8 +23,7 @@
     var spec_energy = 1.0;
     var atten = 1.0;
     if (kind == 0u) {
-      let d_len = length(light.direction_intensity.xyz);
-      l = select(vec3<f32>(0.0, 1.0, 0.0), -light.direction_intensity.xyz / d_len, d_len > 1e-6);
+      l = -light.direction_intensity.xyz;
       spec_l = l;
       if (__FX_TPL_0__recv_shadow && u_view_skylight.flags.x > 0.5) {__FX_TPL_2__
         atten = screen_vis.r;

@@ -136,6 +136,19 @@ describe('@forgeax/engine-platform-native contracts', () => {
     }
   });
 
+  it('keeps observed hardware separate from worker scheduling defaults', () => {
+    const globals = createTestV8HostGlobals({ dataStore: new Map(), assetStore: new Map() });
+    expect(createV8HostSpi(globals).observedLogicalCores).toBeUndefined();
+    const withFacts = (observedLogicalCores: number, memoryGiB: number) =>
+      createV8HostSpi({
+        ...globals,
+        __forgeaxHost: { ...globals.__forgeaxHost, observedLogicalCores, memoryGiB },
+      });
+    expect(withFacts(0, 0).memoryGiB).toBeUndefined();
+    expect(withFacts(0, 0).observedLogicalCores).toBeUndefined();
+    expect(withFacts(8, 3.5)).toMatchObject({ observedLogicalCores: 8, memoryGiB: 3.5 });
+  });
+
   it('supports native record, file, preference, and package storage without global emulation', async () => {
     const dataStore = new Map<string, Uint8Array>();
     const assetStore = new Map<string, Uint8Array>([

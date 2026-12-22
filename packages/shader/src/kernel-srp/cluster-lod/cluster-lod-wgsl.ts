@@ -29,10 +29,15 @@ export interface ClusterLodSelectUniformInput {
   readonly groupCount: number;
   readonly clusterCount: number;
   readonly outputCapacity: number;
+  readonly fallbackFirstIndex?: number | undefined;
   readonly fallbackIndexCount: number;
   readonly emitDebugMeta: boolean;
   readonly groupLevelZeroBased?: boolean | undefined;
   readonly overrideProjectedScale?: number | undefined;
+  readonly hasMaterialFilter?: boolean | undefined;
+  readonly materialSectionIndex?: number | undefined;
+  readonly materialSectionCount?: number | undefined;
+  readonly leaderBatchSlot?: number | undefined;
 }
 
 export interface ClusterLodBatchUniformInput {
@@ -70,14 +75,26 @@ export function packClusterLodSelectUniform(
   f32[22] = input.camWorldForward[2];
   f32[23] = input.uniformScale;
 
+  const hasMat = input.hasMaterialFilter === true;
+  const matIdx = hasMat ? Math.max(0, Math.min(255, (input.materialSectionIndex ?? 0) | 0)) : 0;
+  const matCnt = hasMat ? Math.max(1, Math.min(255, (input.materialSectionCount ?? 1) | 0)) : 1;
+  const leaderSlot = hasMat ? Math.max(0, Math.min(8191, (input.leaderBatchSlot ?? 0) | 0)) : 0;
   f32[24] = input.viewLodScale;
-  u32[25] = ((input.isOrthographic ? 1 : 0) | (input.groupLevelZeroBased ? 2 : 0)) >>> 0;
+  u32[25] =
+    ((input.isOrthographic ? 1 : 0) |
+      (input.groupLevelZeroBased ? 2 : 0) |
+      (hasMat ? 4 : 0) |
+      (matIdx << 3) |
+      (matCnt << 11) |
+      (leaderSlot << 19)) >>>
+    0;
   u32[26] = Math.max(0, input.groupCount | 0) >>> 0;
   u32[27] = Math.max(0, input.clusterCount | 0) >>> 0;
 
+  const fbFirst = Math.max(0, (input.fallbackFirstIndex ?? 0) | 0) >>> 0;
   u32[28] = Math.max(0, input.outputCapacity | 0) >>> 0;
   u32[29] = Math.max(0, input.fallbackIndexCount | 0) >>> 0;
-  u32[30] = input.emitDebugMeta ? 1 : 0;
+  u32[30] = ((fbFirst << 1) | (input.emitDebugMeta ? 1 : 0)) >>> 0;
   f32[31] = input.overrideProjectedScale ?? 0;
   return bytes;
 }
@@ -478,6 +495,44 @@ export const CLUSTER_LOD_EMIT_BGL: readonly KernelBindGroupLayoutEntry[] = [
   { binding: 8, visibility: GPU_STAGE_COMPUTE, buffer: { type: 'storage' } },
 ];
 
+export const WGSL_CLUSTER_MATERIAL_SPAN_HELPER = /* wgsl */ `
+fn resolveClusterMaterialSpan(
+  cid: u32,
+  mode_bits: u32,
+  default_first: u32,
+  default_count: u32,
+) -> vec2<u32> {
+  if ((mode_bits & 4u) == 0u) {
+    return vec2<u32>(default_first, default_count);
+  }
+  let src_len = arrayLength(&s_src_indices);
+  if (src_len < 1u) {
+    return vec2<u32>(0u, 0u);
+  }
+  let table_base = s_src_indices[src_len - 1u];
+  let dir_off = table_base + cid * 2u;
+  if (dir_off + 1u >= src_len - 1u) {
+    return vec2<u32>(0u, 0u);
+  }
+  let rel_off = s_src_indices[dir_off];
+  let rng_cnt = s_src_indices[dir_off + 1u];
+  let target_mat = (mode_bits >> 3u) & 0xFFu;
+  for (var r = 0u; r < rng_cnt; r = r + 1u) {
+    let r_off = table_base + rel_off + r * 2u;
+    if (r_off + 1u >= src_len - 1u) {
+      break;
+    }
+    if (s_src_indices[r_off] == target_mat) {
+      let packed = s_src_indices[r_off + 1u];
+      let first_tri = packed & 0xFFFFu;
+      let tri_cnt = (packed >> 16u) & 0xFFFFu;
+      return vec2<u32>(default_first + first_tri * 3u, tri_cnt * 3u);
+    }
+  }
+  return vec2<u32>(default_first, 0u);
+}
+`;
+
 export function buildClusterLodEmitWgsl(): string {
   return /* wgsl */ `${CLUSTER_LOD_WGSL_COMMON_HELPERS}
 
@@ -490,14 +545,12 @@ export function buildClusterLodEmitWgsl(): string {
 @group(0) @binding(6) var<storage, read_write> s_counters: array<ClusterLodCountersAtomic>;
 @group(0) @binding(7) var<storage, read_write> s_dst_indices: array<u32>;
 @group(0) @binding(8) var<storage, read_write> s_debug_tris: array<vec4<u32>>;
+${WGSL_CLUSTER_MATERIAL_SPAN_HELPER}
 
-@compute @workgroup_size(64, 1, 1)
-fn cs_cluster_lod_emit(
-  @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>,
-) {
-  let inst = wid.y;
-  let cid = gid.x;
+// Each of the four leaders owns one reservation and its optional debug metadata.
+// A rejected or failed reservation publishes an empty span to its copy lanes.
+var<workgroup> copySpans: array<vec3<u32>, 4>;
+fn reserveClusterSpan(inst: u32, cid: u32) -> vec3<u32> {
   if (
     inst >= u_batch.batchSize ||
     inst >= arrayLength(&s_select_params) ||
@@ -505,9 +558,12 @@ fn cs_cluster_lod_emit(
     cid >= u_batch.clusterCount ||
     cid >= arrayLength(&s_clusters)
   ) {
-    return;
+    return vec3<u32>(0u);
   }
-  let base = inst * u_batch.decisionStrideU32;
+  let sel = s_select_params[inst];
+  let mode_bits = sel.lodParamsU.y;
+  let leader = select(inst, (mode_bits >> 19u) & 0x1FFFu, (mode_bits & 4u) != 0u);
+  let base = leader * u_batch.decisionStrideU32;
   let decision_limit = min(base + u_batch.decisionStrideU32, arrayLength(&s_accept));
   let max_slot = u_batch.groupCount + 1u;
   let c = s_clusters[cid];
@@ -518,14 +574,18 @@ fn cs_cluster_lod_emit(
     base + c.consumer >= decision_limit
   ) {
     atomicStore(&s_counters[inst].failed, 1u);
-    return;
+    return vec3<u32>(0u);
   }
   if (s_accept[base + c.producer] == 0u || s_accept[base + c.consumer] != 0u) {
-    return;
+    return vec3<u32>(0u);
   }
 
-  let sel = s_select_params[inst];
-  let count = c.indexCount;
+  let span = resolveClusterMaterialSpan(cid, mode_bits, c.firstIndex, c.indexCount);
+  let src_first = span.x;
+  let count = span.y;
+  if (count == 0u) {
+    return vec3<u32>(0u);
+  }
   let local_first = atomicAdd(&s_counters[inst].used, count);
   let cap = min(sel.drawParamsU.x, u_batch.outputStrideU32);
   let out_base = inst * u_batch.outputStrideU32;
@@ -535,19 +595,15 @@ fn cs_cluster_lod_emit(
     out_base + local_first + count > arrayLength(&s_dst_indices)
   ) {
     atomicStore(&s_counters[inst].failed, 1u);
-    return;
+    return vec3<u32>(0u);
   }
-  if (c.firstIndex + count > arrayLength(&s_src_indices)) {
+  if (src_first + count > arrayLength(&s_src_indices)) {
     atomicStore(&s_counters[inst].failed, 1u);
-    return;
+    return vec3<u32>(0u);
   }
   atomicAdd(&s_counters[inst].emittedClusters, 1u);
   atomicAdd(&s_counters[inst].emittedTris, count / 3u);
-  for (var i = 0u; i < count; i = i + 1u) {
-    s_dst_indices[out_base + local_first + i] = s_src_indices[c.firstIndex + i];
-  }
-
-  if (u_batch.emitDebugMeta != 0u && sel.drawParamsU.z != 0u) {
+  if (u_batch.emitDebugMeta != 0u && (sel.drawParamsU.z & 1u) != 0u) {
     let mode_bits = sel.lodParamsU.y;
     let is_ortho = (mode_bits & 1u) != 0u;
     let zero_based_lvl = (mode_bits & 2u) != 0u;
@@ -578,7 +634,7 @@ fn cs_cluster_lod_emit(
       );
       let raw_ratio = select(
         1.0,
-        clamp((k * gp.error) / max(sc.x, 1e-12), 0.0, 1.0),
+        saturate((k * gp.error) / max(sc.x, 1e-12)),
         sc.x > 1e-12,
       );
       err_ratio = 0.22 + 0.78 * raw_ratio;
@@ -598,20 +654,48 @@ fn cs_cluster_lod_emit(
           override_scale,
         );
         if (gc.error > 0.0 && sc_c.x > 1e-12) {
-          err_ratio = 0.20 * clamp(sc_c.x / max(k * gc.error, 1e-12), 0.0, 1.0);
+          err_ratio = 0.20 * saturate(sc_c.x / max(k * gc.error, 1e-12));
         }
       }
     }
     let dbg_base = inst * u_batch.debugTriStride;
     let tri_base = local_first / 3u;
     let tri_count = count / 3u;
+    let first_tri = (src_first - c.firstIndex) / 3u;
     let tri_meta = vec4<u32>(cid + 1u, group_vis_id, lod_level, bitcast<u32>(err_ratio));
     for (var t = 0u; t < tri_count; t = t + 1u) {
       let local_tri = tri_base + t;
       let dst_tri = dbg_base + local_tri;
       if (local_tri < u_batch.debugTriStride && dst_tri < arrayLength(&s_debug_tris)) {
-        s_debug_tris[dst_tri] = tri_meta;
+        // Keep the cluster-local index across material slices and atomic output reservations.
+        let level_and_tri = (tri_meta.z & 0xFFFFu) | ((first_tri + t) << 16u);
+        s_debug_tris[dst_tri] = vec4<u32>(tri_meta.xy, level_and_tri, tri_meta.w);
       }
+    }
+  }
+  return vec3<u32>(src_first, out_base + local_first, count);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_cluster_lod_emit(
+  @builtin(local_invocation_index) lane: u32,
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) grid: vec3<u32>,
+) {
+  // Stride only when the device dispatch limit is smaller than the number of tiles.
+  // All lanes (including padding at the end of the last tile) reach both barriers.
+  let stride = grid.x * 4u;
+  for (var base = wid.x * 4u; base < u_batch.clusterCount; base += stride) {
+    if (lane < 4u) {
+      copySpans[lane] = reserveClusterSpan(wid.y, base + lane);
+    }
+    workgroupBarrier();
+    let span = copySpans[lane / 16u];
+    for (var i = lane % 16u; i < span.z; i += 16u) {
+      s_dst_indices[span.y + i] = s_src_indices[span.x + i];
+    }
+    if (stride < u_batch.clusterCount) {
+      workgroupBarrier();
     }
   }
 }
@@ -646,12 +730,32 @@ fn cs_cluster_lod_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let cnt = s_counters[inst];
   let sel = s_select_params[inst];
-  let ok = cnt.failed == 0u;
+  let mode_bits = sel.lodParamsU.y;
+  let is_multi = (mode_bits & 4u) != 0u;
+  let leader = select(inst, (mode_bits >> 19u) & 0x1FFFu, is_multi);
+  let sec_cnt = select(1u, max(1u, (mode_bits >> 11u) & 0xFFu), is_multi);
+  let cap = min(sel.drawParamsU.x, u_batch.outputStrideU32);
+  var total_used = 0u;
+  var any_failed = false;
+  for (var k = 0u; k < sec_cnt; k = k + 1u) {
+    let s_idx = leader + k;
+    if (s_idx >= arrayLength(&s_counters)) {
+      any_failed = true;
+      break;
+    }
+    let ck = s_counters[s_idx];
+    if (ck.failed != 0u || ck.used > cap - min(total_used, cap)) {
+      any_failed = true;
+    }
+    total_used = total_used + ck.used;
+  }
+  let ok = !any_failed && total_used <= cap;
   let sel_count = select(0u, cnt.used, ok);
   let fb_count = select(sel.drawParamsU.y, 0u, ok);
+  let fb_first = sel.drawParamsU.z >> 1u;
   let first_idx = inst * u_batch.outputStrideU32;
   s_draws[inst * 2u] = ClusterLodIndirectDraw(sel_count, 1u, first_idx, 0, 0u);
-  s_draws[inst * 2u + 1u] = ClusterLodIndirectDraw(fb_count, 1u, 0u, 0, 0u);
+  s_draws[inst * 2u + 1u] = ClusterLodIndirectDraw(fb_count, 1u, fb_first, 0, 0u);
 }
 `;
 }
@@ -738,7 +842,9 @@ fn vs_cluster_lod_debug(@builtin(vertex_index) vid: u32) -> VsOut {
     let m = s_debug_tris[dbg_idx];
     let row_tag = (u_draw.sceneRow & 0xFFFu) << 20u;
     out.tri_meta = vec4<u32>(
-      row_tag | (m.x & 0xFFFFFu),
+      // Keep the full asset-local cluster ordinal. The group word carries
+      // the scene tag for instance contours only.
+      m.x,
       row_tag | (m.y & 0xFFFFFu),
       (m.z & 0xFFFFu) | ((u_draw.maxLodLevel & 0xFFFFu) << 16u),
       m.w,
@@ -768,13 +874,14 @@ fn fs_cluster_lod_debug(in: VsOut) -> @location(0) vec4<u32> {
  *   7 = cluster-lod-error
  *   8 = cluster-lod-overview (2x2: lit | clusters / levels | error)
  */
-export function buildClusterVisibilityViewportWgsl(): string {
+export function buildClusterVisibilityViewportWgsl(clusterTriangles = false): string {
   return /* wgsl */ `
 struct ClusterVisUniform {
   mode: u32,
   width: u32,
   height: u32,
   exposure: f32,
+  ${clusterTriangles ? 'firstHit: u32, rowCount: u32, firstMeta: u32, stride: u32, overlay: u32,' : ''}
 }
 
 @group(0) @binding(0) var<uniform> u_cv: ClusterVisUniform;
@@ -783,9 +890,12 @@ struct ClusterVisUniform {
 @group(0) @binding(3) var t_vis_hit: texture_2d<u32>;
 @group(0) @binding(4) var t_vis_mask: texture_2d<u32>;
 @group(0) @binding(5) var t_cluster_vis: texture_2d<u32>;
+@group(0) @binding(6) var t_routing_id: texture_2d<u32>;
+${clusterTriangles ? '@group(0) @binding(7) var<storage, read> s_triangles: array<vec4<u32>>;' : ''}
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
 }
 
 @vertex
@@ -797,6 +907,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
   );
   var out: VsOut;
   out.pos = vec4<f32>(pos[vid], 0.0, 1.0);
+  out.uv = pos[vid] * vec2<f32>(0.5, -0.5) + 0.5;
   return out;
 }
 
@@ -816,7 +927,7 @@ fn aces_preview_vis(x: vec3<f32>) -> vec3<f32> {
   let c = 2.43;
   let d = 0.59;
   let e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
 fn hash_id_color(seed: u32) -> vec3<f32> {
@@ -827,13 +938,26 @@ fn hash_id_color(seed: u32) -> vec3<f32> {
   let val = 0.72 + 0.22 * (f32(h1 & 0xFFu) / 255.0);
   let k = vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0);
   let p = abs(fract(vec3<f32>(hue) + k) * 6.0 - vec3<f32>(3.0));
-  let srgb = val * mix(vec3<f32>(1.0), clamp(p - vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(1.0)), sat);
+  let srgb = val * mix(vec3<f32>(1.0), saturate(p - vec3<f32>(1.0)), sat);
   return srgb_like_to_linear_vis(srgb);
+}
+
+// The draw row is a per-view lookup, not part of the local primitive identity.
+// MurmurHash3 fmix32 distributes consecutive indices across the RGB bytes.
+fn id_display_color(primitive: u32) -> vec3<f32> {
+  let a = (primitive ^ (primitive >> 16u)) * 0x85ebca6bu;
+  let b = (a ^ (a >> 13u)) * 0xc2b2ae35u;
+  return unpack4x8unorm(b ^ (b >> 16u)).rgb;
+}
+
+fn geometry_color(id: u32, shade: f32) -> vec3<f32> {
+  let display = mix(vec3<f32>(0.2), vec3<f32>(1.0), id_display_color(id)) * shade;
+  return pow((display + 0.055) / 1.055, vec3<f32>(2.4));
 }
 
 fn level_ramp_color(level: u32, max_level: u32) -> vec3<f32> {
   let denom = f32(max(max_level, 1u));
-  let t = clamp(f32(level) / denom, 0.0, 1.0);
+  let t = saturate(f32(level) / denom);
   let c0 = vec3<f32>(0.10, 0.72, 0.92);
   let c1 = vec3<f32>(0.16, 0.84, 0.46);
   let c2 = vec3<f32>(0.94, 0.82, 0.18);
@@ -867,7 +991,7 @@ fn error_ramp_color(ratio: f32) -> vec3<f32> {
   } else if (t <= 1.0) {
     srgb = mix(g2, g3, (t - 0.85) / 0.15);
   } else {
-    srgb = mix(g3, g4, clamp((t - 1.0) / 0.25, 0.0, 1.0));
+    srgb = mix(g3, g4, saturate((t - 1.0) / 0.25));
   }
   return srgb_like_to_linear_vis(srgb);
 }
@@ -887,7 +1011,7 @@ fn load_depth_shade(px: vec2<i32>, step_px: i32) -> f32 {
   let zr = textureLoad(t_depth, cr, 0);
   let zd = textureLoad(t_depth, cd, 0);
   let grad = (abs(z0 - zr) + abs(z0 - zd)) / max(z0, 1e-4);
-  return 1.0 - 0.24 * clamp(grad * 24.0, 0.0, 1.0);
+  return 1.0 - 0.24 * saturate(grad * 24.0);
 }
 
 fn load_vis_hit_safe(px: vec2<i32>) -> vec2<u32> {
@@ -914,11 +1038,69 @@ fn load_cluster_vis_safe(px: vec2<i32>) -> vec4<u32> {
   return textureLoad(t_cluster_vis, clamp(px, vec2<i32>(0), dims - vec2<i32>(1)), 0);
 }
 
+fn load_routing_id_safe(px: vec2<i32>) -> vec2<u32> {
+  let dims = max(vec2<i32>(textureDimensions(t_routing_id, 0)), vec2<i32>(1));
+  if (dims.x <= 1 && dims.y <= 1) {
+    return textureLoad(t_routing_id, vec2<i32>(0), 0).xy;
+  }
+  return textureLoad(t_routing_id, clamp(px, vec2<i32>(0), dims - vec2<i32>(1)), 0).xy;
+}
+
+fn eval_routing_mode(px: vec2<i32>, step_px: i32, h: i32) -> vec3<f32> {
+  let rid = load_routing_id_safe(px);
+  if (rid.x == 0u) {
+    let v_grad = 1.0 - clamp(f32(px.y) / f32(max(h, 1)), 0.0, 1.0);
+    return srgb_like_to_linear_vis(vec3<f32>(0.11, 0.17, 0.27) + vec3<f32>(0.03, 0.05, 0.08) * v_grad);
+  }
+  let rid_r = load_routing_id_safe(px + vec2<i32>(step_px, 0));
+  let rid_d = load_routing_id_safe(px + vec2<i32>(0, step_px));
+  let path_code = rid.y & 0xFu;
+  let slot_id = (rid.y >> 4u) & 0xFFu;
+  let obj_edge = (rid.x != rid_r.x || rid.x != rid_d.x);
+  let slot_edge = (slot_id != ((rid_r.y >> 4u) & 0xFFu) || slot_id != ((rid_d.y >> 4u) & 0xFFu));
+  let shade = load_depth_shade(px, step_px);
+  let id_tint = 0.86 + 0.22 * (f32(pcg_hash(rid.x) & 0xFFu) / 255.0);
+  var base_srgb = vec3<f32>(0.94, 0.63, 0.18);
+  if (path_code == 1u || path_code == 6u) {
+    base_srgb = vec3<f32>(0.15, 0.80, 0.54);
+  } else if (path_code == 2u) {
+    base_srgb = vec3<f32>(0.14, 0.78, 0.94);
+  } else if (path_code == 4u) {
+    base_srgb = vec3<f32>(0.96, 0.79, 0.24);
+  } else if (path_code == 5u) {
+    let stripe = select(1.0, 0.74, (((px.x + px.y) >> 2) & 1) != 0);
+    base_srgb = vec3<f32>(0.96, 0.20, 0.68) * stripe;
+  }
+  var col = srgb_like_to_linear_vis(base_srgb) * shade * id_tint;
+  if (obj_edge) {
+    col = col * 0.42;
+  } else if (slot_edge) {
+    col = mix(col, vec3<f32>(0.95, 0.97, 1.0), 0.35);
+  }
+  return col;
+}
+
 fn eval_single_mode(sub_mode: u32, px: vec2<i32>, step_px: i32) -> vec3<f32> {
-  let lit_hdr = load_scene_safe(px) * max(u_cv.exposure, 1e-4);
+  ${
+    clusterTriangles
+      ? `
+  // The first batch draws the entire view. Later batches replace only their
+  // selected rows, after the overview has mapped viewport to source pixels.
+  if (u_cv.overlay != 0u) {
+    if (sub_mode != 0u || load_vis_hit_safe(px).x - u_cv.firstHit >= u_cv.rowCount) {
+      discard;
+    }
+  }`
+      : ''
+  }
+  let scene_px = vec2<i32>((vec2<f32>(px) + 0.5) * vec2<f32>(textureDimensions(t_scene, 0)) / vec2<f32>(textureDimensions(t_depth, 0)));
+  let lit_hdr = load_scene_safe(scene_px) * max(u_cv.exposure, 1e-4);
   let lit_mapped = aces_preview_vis(lit_hdr);
   if (sub_mode == 99u) {
     return lit_mapped;
+  }
+  if (sub_mode == 9u) {
+    return eval_routing_mode(px, step_px, max(i32(u_cv.height), 1));
   }
   let bg = lit_mapped * 0.18 + vec3<f32>(0.010, 0.013, 0.020);
   let shade = load_depth_shade(px, step_px);
@@ -928,12 +1110,26 @@ fn eval_single_mode(sub_mode: u32, px: vec2<i32>, step_px: i32) -> vec3<f32> {
     if (hit.x == 0u) {
       return bg;
     }
-    let hit_r = load_vis_hit_safe(px + vec2<i32>(step_px, 0));
-    let hit_d = load_vis_hit_safe(px + vec2<i32>(0, step_px));
     if (sub_mode == 0u) {
-      let id = (hit.x * 73856093u) ^ ((hit.y + 1u) * 19349663u);
-      let edge = (hit.x != hit_r.x || hit.y != hit_r.y || hit.x != hit_d.x || hit.y != hit_d.y);
-      return hash_id_color(id) * shade * select(1.0, 0.58, edge);
+      var tri_index = hit.y;
+      ${
+        clusterTriangles
+          ? `
+      // Look up the actual VB winner. A selected draw's output index is only
+      // meaningful within its own emission slot, never as a palette key.
+      let row = hit.x - u_cv.firstHit;
+      if (row < u_cv.rowCount && hit.y < u_cv.stride) {
+        let idx = u_cv.firstMeta + row * u_cv.stride + hit.y;
+        if (idx < arrayLength(&s_triangles)) {
+          tri_index = s_triangles[idx].z >> 16u;
+        }
+      }`
+          : ''
+      }
+      // The palette and depth attenuation are display values. Standard grade
+      // encodes linear input to sRGB. Even the darkest channel (0.2 * 0.76)
+      // stays above the sRGB breakpoint, so only the power branch is needed.
+      return geometry_color(tri_index, shade);
     }
     if (sub_mode == 1u) {
       let bin_plus1 = load_vis_mask_safe(px);
@@ -946,6 +1142,8 @@ fn eval_single_mode(sub_mode: u32, px: vec2<i32>, step_px: i32) -> vec3<f32> {
       let base_col = hash_id_color(bin_plus1 * 2654435761u + 17u) * shade;
       return select(base_col, mix(base_col, vec3<f32>(0.95, 0.97, 1.0), 0.55), edge);
     }
+    let hit_r = load_vis_hit_safe(px + vec2<i32>(step_px, 0));
+    let hit_d = load_vis_hit_safe(px + vec2<i32>(0, step_px));
     let edge = (hit.x != hit_r.x || hit.x != hit_d.x);
     let row_col = hash_id_color(hit.x * 2246822519u + 53u) * shade;
     return select(row_col, row_col * 0.45, edge);
@@ -957,16 +1155,19 @@ fn eval_single_mode(sub_mode: u32, px: vec2<i32>, step_px: i32) -> vec3<f32> {
   }
   let cv_r = load_cluster_vis_safe(px + vec2<i32>(step_px, 0));
   let cv_d = load_cluster_vis_safe(px + vec2<i32>(0, step_px));
-  let cluster_edge = (cv.x != cv_r.x || cv.x != cv_d.x);
+  let row_edge = (((cv.y ^ cv_r.y) | (cv.y ^ cv_d.y)) >> 20u) != 0u;
+  let cluster_edge = row_edge || cv.x != cv_r.x || cv.x != cv_d.x;
 
   if (sub_mode == 4u) {
     let is_fb = (cv.x & 0xFFFF0000u) == 0xFFFF0000u;
+    // The flat asset table has no physical page address. Use its zero-based
+    // cluster ordinal, shared by instances of the same asset.
     let base_col = select(
-      hash_id_color(cv.x * 3266489917u + 11u),
-      srgb_like_to_linear_vis(vec3<f32>(0.95, 0.18, 0.78)),
+      geometry_color(cv.x - 1u, shade),
+      srgb_like_to_linear_vis(vec3<f32>(0.95, 0.18, 0.78)) * shade,
       is_fb,
     );
-    return base_col * shade * select(1.0, 0.50, cluster_edge);
+    return base_col * select(1.0, 0.50, cluster_edge);
   }
   if (sub_mode == 5u) {
     let is_fb = (cv.x & 0xFFFF0000u) == 0xFFFF0000u;
@@ -974,7 +1175,7 @@ fn eval_single_mode(sub_mode: u32, px: vec2<i32>, step_px: i32) -> vec3<f32> {
       return srgb_like_to_linear_vis(vec3<f32>(0.95, 0.18, 0.78)) * shade;
     }
     let group_edge = (cv.y != cv_r.y || cv.y != cv_d.y);
-    let g_col = hash_id_color(cv.y * 2654435761u + 97u);
+    let g_col = hash_id_color((cv.y & 0xFFFFFu) * 2654435761u + 97u);
     let contour = select(select(1.0, 0.82, cluster_edge), 0.42, group_edge);
     return g_col * shade * contour;
   }
@@ -996,9 +1197,11 @@ fn eval_single_mode(sub_mode: u32, px: vec2<i32>, step_px: i32) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let w = max(i32(u_cv.width), 1);
-  let h = max(i32(u_cv.height), 1);
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), vec2<i32>(w - 1, h - 1));
+  // Integer IDs and depth share the raster grid, even after TSR resized scene color.
+  let extent = vec2<i32>(textureDimensions(t_depth, 0));
+  let w = extent.x;
+  let h = extent.y;
+  let px = min(vec2<i32>(in.uv * vec2<f32>(extent)), extent - 1);
   let m = u_cv.mode;
 
   if (m == 3u || m == 8u) {

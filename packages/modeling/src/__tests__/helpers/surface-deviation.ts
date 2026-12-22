@@ -24,9 +24,9 @@ export type DeviationTarget =
     }
   | { readonly surfaces: readonly NurbsSurface[] };
 
-/** Sampling density, pass tolerance and absolute-distance bands for a deviation report. */
+/** Sampling density, optional pass tolerance and absolute-distance bands for a deviation report. */
 export interface DeviationOptions {
-  /** Maximum permitted deviation in meters (default 1e-4). */
+  /** Optional maximum permitted deviation in meters; omitted means measure-only with no pass/warning verdict. */
   readonly tolerance?: number;
   /** Samples per surface parameter direction (default 24). */
   readonly samples?: number;
@@ -64,10 +64,10 @@ export interface DeviationSide {
   readonly bands: readonly { readonly limit: number; readonly share: number }[];
 }
 
-/** Bidirectional sampled deviation and its tolerance findings. */
+/** Bidirectional sampled deviation and optional explicit-tolerance findings. */
 export interface DeviationReport {
-  readonly pass: boolean;
-  readonly tolerance: number;
+  readonly pass?: boolean;
+  readonly tolerance?: number;
   readonly toSurfaces: DeviationSide;
   readonly toTarget?: DeviationSide;
   readonly issues: readonly Issue<DeviationCode>[];

@@ -22,7 +22,7 @@ row is probably rework.
 | Surface construction | parts are split and every structure line has a stated reason | structure lines drawn over the reference, read by a person |
 | Joint refinement, poses | who carries, turns, pushes and passes through each joint is decided; range is measured | `rig.scan`, `clearance`, mobility ([mechanism-design](mechanism-design.md)) |
 | Plates and seams | neighboring plates come from one parent form; each edge has a craft | zebra and curvature renders across the seam |
-| Fasteners, grooves, text | details sit on frozen geometry and are placed by what they land on, not by typed coordinates | `thinHole`, `panelLine`, `textRegion`; no floating detail |
+| Fasteners, grooves, text | details sit on frozen geometry and are placed by what they land on, not by typed coordinates | `thinHole`, `cutPanelLine`, `textRegion`; no floating detail |
 | Delivery mesh | topology layout is decided before the mesh exists; quality is ranked topology, cell shape, size gradation, fidelity | `meshQuality` |
 | Reporting | numbers were regenerated after the last build, and each claim names the kind of evidence behind it | [evidence](#evidence-and-reporting) |
 
@@ -83,7 +83,7 @@ a skirt) is bound to one side on purpose and checked across the range.
 - **The edge is part of the design.** A plate edge can be hidden under the neighbor, flat
   folded, rolled, or cut at 45 degrees; each reads differently at distance. Choose per
   edge from the reference, not one bevel for all. `bevel`, `layer` with `rim`, and
-  `markCrease` with `subdivide({ creaseSharpness })` are the tools; the crease cage that
+  `crease` with `subdivide({ creaseSharpness })` are the tools; the crease cage that
   makes an egg-shaped shell with graded edges is in `examples/pauldron` and
   `examples/limit-cage`.
 - **Let the gap show something.** A seam that opens onto the dark liner reads as layered
@@ -104,15 +104,14 @@ Split detail by what it changes ([game-asset-pipeline](game-asset-pipeline.md)):
 Rules that save rework:
 
 - Place fasteners and grooves on a frozen host, by label and selector, never by index.
-  `array({ onCurve })` spaces them evenly along a seam curve; `recipes.hexBolt` supplies
-  the bolt. A fastener must touch its host. The kernel has no dedicated
-  floating-part check yet (`validate({ shells })` reports overlap, not gaps), so probe
-  the contact with `sel.near` or an `interference` scan before baking.
+  Build a bolt with [`localHexBolt`](../examples/local-hardware.ts) and place copies with
+  `arrayGeometry(m, bolt.model, { onCurve: { path, count } })`. Check the seat of each
+  bolt before baking. A `shells` check can report overlaps but cannot find gaps.
 - **Text is chirally unique.** Mirroring a part that carries text or a number reverses
   it. Build text-bearing parts un-mirrored on the correct side and mirror only the
   anonymous ones; `textRegion` strokes the text onto a face.
-- Do not spend triangles on what a bake gives for free; do not bake what changes the
-  silhouette.
+- When replacing geometry with a bake, compare the saved mesh bytes with the
+  extra maps at the intended resolution. Include the mip chain.
 
 ## Evidence and reporting
 

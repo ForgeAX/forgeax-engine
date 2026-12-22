@@ -63,7 +63,7 @@ fn evaluate_surface(input:SurfaceInput)->SurfaceData{
   let gas=flow_noise(vec2<f32>(p.x*29.+cos(a)*2.8,run*12.-t*4.8));
   air=smoothstep(.35,.98,run)*smoothstep(.43,.83,gas)*.63;
   n=normalize(original+.13*normalize(input.tangentWS.xyz)*crease+.040*vec3<f32>(current,0.,-crease));
-  let rim=pow(1.-clamp(abs(dot(n,normalize(input.viewDirectionWS))),0.,1.),2.);
+  let rim=pow(1.-saturate(abs(dot(n,normalize(input.viewDirectionWS)))),2.);
   cover=clamp(.23+.37*rim+.21*air+.095*(.5+.5*current),.20,.85);
   rough=.095+.18*air;
   if(isJet){
@@ -87,7 +87,7 @@ fn evaluate_surface(input:SurfaceInput)->SurfaceData{
    air+=.28*smoothstep(.43,.77,shreds)*smoothstep(.47,.97,run);
   }
  }
- let fresnel=pow(1.-clamp(abs(dot(n,normalize(input.viewDirectionWS))),0.,1.),2.8);
+ let fresnel=pow(1.-saturate(abs(dot(n,normalize(input.viewDirectionWS)))),2.8);
  let clear=mix(vec3<f32>(.021,.072,.074),vec3<f32>(.106,.19,.19),fresnel);
  let color=mix(clear,vec3<f32>(.48,.59,.53),air);
  let reflected=vec3<f32>(.049,.084,.092)*(.13+.86*fresnel)*(1.-air)+vec3<f32>(.15,.21,.22)*sheen;

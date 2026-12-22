@@ -1,4 +1,8 @@
 import type {
+  KernelLightShaftBloomInspection,
+  KernelLightShaftOcclusionInspection,
+} from '@forgeax/engine-shader/kernel-srp';
+import type {
   AssetHandle,
   MaterialSurfacePassKind,
   MeshAsset,
@@ -1039,6 +1043,15 @@ export interface DepthOfFieldInspection {
     | undefined;
 }
 
+export interface LightShaftsInspection {
+  readonly profile: C.StandardLightShaftsProfile;
+  readonly occlusion: Omit<KernelLightShaftOcclusionInspection, 'estimatedTransientBytes'>;
+  readonly bloom: Omit<KernelLightShaftBloomInspection, 'estimatedTransientBytes'>;
+  readonly estimatedTransientBytes: number;
+  readonly deviceGeneration: number;
+  readonly graphGeneration: number;
+}
+
 export interface MotionBlurInspection {
   readonly enabled: boolean;
   readonly status: MotionBlurInspectionStatus;
@@ -1406,6 +1419,7 @@ const FRAME_OBSERVATION_DOMAINS = [
   'linear-ldr',
   'final-display',
   'visible-surface',
+  'geometry-routing',
   'feature-texture',
 ] as const;
 
@@ -1498,6 +1512,7 @@ export type FrameDomainObservation = FrameAttachmentObservation &
         readonly domain: 'final-display';
         readonly colorSpace: OutputColorSpace;
       }
+    | { readonly domain: 'geometry-routing' }
     | { readonly domain: 'visible-surface'; readonly records: Uint32Array }
     | ({ readonly domain: 'feature-texture' } & FeatureTextureKey)
   );
@@ -1794,6 +1809,7 @@ export type RenderInspectionCore<TShaderTemplates, TRhiCaps, TWaterGraph> = Read
   readonly featureHost?: C.RenderFeatureHostInspection;
   readonly featureGraph?: C.RenderFeatureGraphInspection;
   readonly visibilityBuffer?: import('@forgeax/engine-shader/kernel-srp').VisibilityBufferFrameDiagnostics;
+  readonly geometryInventory?: import('../../pipeline/scene-geometry-inventory.js').SceneGeometryInventory;
   readonly clusterLod?: import('@forgeax/engine-shader/kernel-srp').ClusterLodFrameDiagnostics;
   readonly virtualShadowMap?: import('@forgeax/engine-shader/kernel-srp').VirtualShadowMapFrameDiagnostics;
   readonly frustumStats: { readonly culled: number; readonly total: number };
@@ -1824,6 +1840,7 @@ export type RenderInspectionCore<TShaderTemplates, TRhiCaps, TWaterGraph> = Read
   readonly temporalTarget?: C.TemporalTargetInspection;
   readonly motionBlur?: C.MotionBlurInspection;
   readonly depthOfField?: C.DepthOfFieldInspection;
+  readonly lightShafts: C.LightShaftsInspection;
   readonly lodOcclusion?: C.LodOcclusionInspection;
   readonly deformation?: C.DeformationInspection;
   readonly skinning?: C.SkinningInspection;
@@ -1878,7 +1895,6 @@ export type CameraSnapshotCore = Readonly<
     Record<'shutterAngle' | 'maxRadiusPixels' | 'sampleCount', number>
   > & { readonly targetFps?: number };
   readonly lensFlare?: import('./index.js').LensFlareSnapshot;
-  readonly lightShafts?: import('./index.js').LightShaftsSnapshot;
 };
 
 export type DrawObservationCore<TDraw> =

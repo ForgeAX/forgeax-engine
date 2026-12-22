@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { PIPELINE_WGSL_ASSETS } from '../../kernel/pipeline-wgsl-assets.js';
 import { computeAtmosphereHeightFogContribution } from '../atmosphere-height-fog.js';
+import { writeFogUniform } from '../shared-shaders.js';
 import type { KernelStandardAtmosphereAerialInput } from '../types.js';
 
 const EARTH_AERIAL_BASE: KernelStandardAtmosphereAerialInput = {
@@ -47,12 +48,45 @@ describe('UE 5.8.1 atmospheric height-fog parity & PCSS sub-texel filtering', ()
     expect(sunset[0]).toBeGreaterThan(0);
     expect(sunset[1]).toBeGreaterThan(0);
     expect(sunset[2]).toBeGreaterThan(0);
-    // Full mode adds ground solar transmittance / 4pi over fastMode.
-    expect(sunset[0]).toBeGreaterThan(sunsetFast[0]);
-    // Midday sun produces stronger total atmospheric height-fog radiance than 5 deg sunset.
+    // AP storage precision must not select a different height-fog light source.
+    expect(sunsetFast).toEqual(sunset);
+    expect(
+      computeAtmosphereHeightFogContribution({
+        ...EARTH_AERIAL_BASE,
+        skyAtmosphereAffectsHeightFog: false,
+      }),
+    ).toEqual([0, 0, 0]);
+    // Midday sun produces cool sky-blue atmospheric height-fog (B > R) matching UE 5.9 HeightFogCommon.ush
+    // (GetViewDistanceSkyLightColor only, never an isotropic warm direct-sun term), and stronger blue than sunset.
     expect(midday[2]).toBeGreaterThan(sunset[2]);
+    expect(midday[2]).toBeGreaterThan(midday[0]);
     // Repeated identical input hits cache cleanly.
     expect(computeAtmosphereHeightFogContribution(EARTH_AERIAL_BASE)).toEqual(sunset);
+
+    // UE 5.9 HeightFogCommon.ush: writeFogUniform must add atmospheric height-fog inscattering
+    // across all active fog modes (`exp`, `exp2`, `linear`) and keep `none` untouched.
+    for (const mode of ['exp', 'exp2', 'linear'] as const) {
+      const out = new Float32Array(12);
+      writeFogUniform(
+        out,
+        0,
+        { mode, color: [0, 0, 0], density: 0.002, maxOpacity: 0.65 },
+        undefined,
+        EARTH_AERIAL_BASE,
+      );
+      expect(out[0]).toBeCloseTo(sunset[0], 5);
+      expect(out[1]).toBeCloseTo(sunset[1], 5);
+      expect(out[2]).toBeCloseTo(sunset[2], 5);
+    }
+    const disabledOut = new Float32Array(12);
+    writeFogUniform(
+      disabledOut,
+      0,
+      { mode: 'none', color: [0, 0, 0], density: 0.002, maxOpacity: 0.65 },
+      undefined,
+      EARTH_AERIAL_BASE,
+    );
+    expect([disabledOut[0], disabledOut[1], disabledOut[2]]).toEqual([0, 0, 0]);
   });
 
   it('uses per-pixel IGN rotation and continuous bilinear plane-compare in all kernel PCSS paths', () => {

@@ -24,7 +24,7 @@ fn _slm_single_scatter_integral(sigmaS: f32, sigmaT: f32, dist: f32) -> f32 {
 fn _slm_fresnel_weight(normal: vec3<f32>, viewDir: vec3<f32>, ior: f32) -> f32 {
   let f = (ior - 1.0) / (ior + 1.0);
   let f0 = f * f;
-  return clamp(f0 + (1.0 - f0) * pow(1.0 - max(dot(normal, viewDir), 0.0), 5.0), 0.0, 1.0);
+  return saturate(f0 + (1.0 - f0) * pow(1.0 - max(dot(normal, viewDir), 0.0), 5.0));
 }
 
 fn _slm_sun_glint(

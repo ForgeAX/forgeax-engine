@@ -1,4 +1,4 @@
-import { assetsJobSources } from '@forgeax/engine-modeling';
+import { assetsJobSources } from '@forgeax/engine-modeling/tools';
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { G7_JOB, G7_KEY, G7_OUTPUTS } from './g7-face-job.ts';
 

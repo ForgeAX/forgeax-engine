@@ -5,7 +5,7 @@
 
 fn terrain_authored_weights(uv: vec2<f32>) -> vec4<f32> {
   let controlSize=vec2<f32>(textureDimensions(terrainWeightTexture,0));
-  let controlUv=(clamp(uv,vec2<f32>(0.0),vec2<f32>(1.0))*(controlSize-1.0)+0.5)/controlSize;
+  let controlUv=(saturate(uv)*(controlSize-1.0)+0.5)/controlSize;
   return textureSampleLevel(terrainWeightTexture,terrainWeightTexture_sampler,controlUv,0.0);
 }
 
@@ -53,7 +53,7 @@ fn evaluate_terrain_surface(input: SurfaceInput, authored: vec4<f32>) -> Surface
     occlusion+=orm[i].x*w[i]; roughness+=orm[i].y*w[i]; metallic+=orm[i].z*w[i]; emission+=emissions[i].xyz*w[i];
   }
   normal=select(vec3<f32>(0.0,0.0,1.0),normalize(normal),dot(normal,normal)>1e-8);
-  return SurfaceData(color.rgb,applyTBN(input.vertexNormalWS,input.tangentWS,normal)*select(-1.0,1.0,input.frontFacing),clamp(metallic,0.0,1.0),clamp(roughness,0.04,1.0),emission,clamp(occlusion,0.0,1.0),clamp(color.a,0.0,1.0),0.0,0.0,
+  return SurfaceData(color.rgb,applyTBN(input.vertexNormalWS,input.tangentWS,normal)*select(-1.0,1.0,input.frontFacing),saturate(metallic),clamp(roughness,0.04,1.0),emission,saturate(occlusion),saturate(color.a),0.0,0.0,
 #ifdef EYE_SHADING_MODEL
   vec4f(0.0),
 #endif

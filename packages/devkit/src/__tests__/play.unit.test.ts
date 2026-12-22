@@ -732,7 +732,7 @@ describe('play result shaping', () => {
     expect(finalCaptureCheck(failed, record(recovered, false), 0, false)).toBe('flat-canvas');
     expect(captureRenderFailure(record(submitFailed, true))).toEqual({
       reason: 'renderer-error',
-      hint: 'GPU submit failed; the canvas is not presented (queue-submit-failed at frame 1490, 1490 since start): GPU validation: [Buffer "gpu-scene-material-table"] used in submit while destroyed See skills/forgeax-engine-rhi-debug.',
+      hint: 'GPU submit failed; the canvas is not presented (queue-submit-failed at frame 1490, 1490 since start): GPU validation: [Buffer "gpu-scene-material-table"] used in submit while destroyed See skills/forgeax-engine-authoring/references/features/tooling-rhi-debug-capture.md.',
     });
 
     const failing = report({

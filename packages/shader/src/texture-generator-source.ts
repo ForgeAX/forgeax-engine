@@ -27,7 +27,7 @@ fn ${TEXTURE_GENERATOR_VOLUME_ENTRY}(@builtin(global_invocation_id) id: vec3<u32
   for (var lane = 0u; lane < 4u; lane += 1u) {
     if (x + lane < extent.x) {
       let p = vec3<u32>(x + lane, id.y, id.z);
-      let value = u32(floor(clamp(volumeValue(p, extent), 0.0, 1.0) * 255.0 + 0.5));
+      let value = u32(floor(saturate(volumeValue(p, extent)) * 255.0 + 0.5));
       texels |= value << (8u * lane);
     }
   }
@@ -43,7 +43,7 @@ export const TEXTURE_GENERATOR_VOLUME_RGBA8_SOURCE = `
 fn ${TEXTURE_GENERATOR_VOLUME_ENTRY}(@builtin(global_invocation_id) id: vec3<u32>) {
   let extent = generatorExtent.xyz;
   if (id.x >= extent.x || id.y >= extent.y || id.z >= extent.z) { return; }
-  let value = clamp(volumeValue(id, extent), vec4<f32>(0.0), vec4<f32>(1.0));
+  let value = saturate(volumeValue(id, extent));
   let q = vec4<u32>(floor(value * 255.0 + 0.5));
   let packed = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
   generatorVolume[(id.z * extent.y + id.y) * generatorExtent.w + id.x] = packed;

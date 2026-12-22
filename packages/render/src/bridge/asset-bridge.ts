@@ -5,7 +5,11 @@ import {
   selectMaterialPassProgram,
   VIDEO_SOURCE_PROVIDER_KEY,
 } from '@forgeax/engine-assets-runtime';
-import { runtimeAssetReference, runtimeAssetSource } from '@forgeax/engine-assets-runtime/internal';
+import {
+  runtimeAssetReference,
+  runtimeAssetSource,
+  runtimeAssets,
+} from '@forgeax/engine-assets-runtime/internal';
 import { parseKtx2, transcodeBasis, transcodeKtx2 } from '@forgeax/engine-codec';
 import { Time, type World } from '@forgeax/engine-ecs';
 import {
@@ -29,12 +33,10 @@ import {
   readSingleLayerMediumModuleName,
   registerCompiledSurfaceArtifactInCloud,
 } from '../cloud/syncer/medium-surface-wgsl';
-
 export type ActiveMediumSurfaceArtifact = K.ActiveMediumSurfaceArtifactCore;
 export type PublishedCanvasFrameInput = K.PublishedCanvasFrameCore;
 export type EcsMeshSubmeshMeta = K.KernelBridgeSubmeshMeta;
 export type CachedMaterialFacts = K.CachedMaterialFacts;
-
 export function renderMaterialContext(
   caps: Pick<RhiCaps, 'backendKind' | 'storageBuffer'>,
   limits?: Readonly<{ maxSampledTexturesPerShaderStage?: number }>,
@@ -44,10 +46,8 @@ export function renderMaterialContext(
     readonly materialContext?: MaterialCookRasterContext;
   };
 }
-
 const WEBGPU_STORAGE_DEVICE = renderMaterialContext({ backendKind: 'webgpu', storageBuffer: true })
   .materialContext as MaterialCookRasterContext;
-
 export function buildKernelVerticesFromMeshAsset(
   mesh: T.MeshAsset,
   uvChannel: 'uv' | 'uv1' = 'uv',
@@ -72,7 +72,6 @@ export function buildKernelVerticesFromMeshAsset(
   }
   return res;
 }
-
 export function packDeformableMeshFromAsset(mesh: T.MeshAsset) {
   return K.packDeformableMeshFromAttributeWindows(
     mesh,
@@ -83,7 +82,6 @@ export function packDeformableMeshFromAsset(mesh: T.MeshAsset) {
     },
   );
 }
-
 function expandClusterLodMesh(
   asset: T.MeshAsset,
   generation: number,
@@ -103,8 +101,12 @@ function expandClusterLodMesh(
     },
   );
 }
+function copyRuntimeAsset(owner: object, handle: T.AssetHandle) {
+  return runtimeAssets(owner, 'direct-snapshot')?.read<unknown>(handle, 'copy');
+}
 
 const ASSET_BRIDGE_HOOKS: K.KernelAssetBridgeHooks = {
+  copyAsset: copyRuntimeAsset,
   expandClusterLodMesh,
   resolveGuid: (owner, guid) => {
     try {
@@ -192,7 +194,6 @@ const ASSET_BRIDGE_HOOKS: K.KernelAssetBridgeHooks = {
     return found;
   },
 };
-
 const getReg = (w: World): K.KernelAssetBridgeRegistryLike | undefined => {
   const c = (w as { readonly assets?: unknown }).assets;
   return c &&
@@ -201,7 +202,6 @@ const getReg = (w: World): K.KernelAssetBridgeRegistryLike | undefined => {
     ? (c as K.KernelAssetBridgeRegistryLike)
     : undefined;
 };
-
 function resolveCacheKey(world: World, h: T.AssetHandle): string | number {
   const owner = (world as { readonly assets?: T.AssetReferenceOwner }).assets;
   if (owner) {
@@ -212,7 +212,6 @@ function resolveCacheKey(world: World, h: T.AssetHandle): string | number {
   }
   return Number(h);
 }
-
 function resolveParent(
   world: World,
   reg: K.MaterialSnapshotReaderLike | undefined,
@@ -238,14 +237,16 @@ function resolveParent(
   }
   return undefined;
 }
-
 function readElapsedSeconds(world: World): number {
   return typeof world.hasResource === 'function' && world.hasResource(Time)
     ? (world.getResource(Time) as { readonly elapsed: number }).elapsed
     : 0;
 }
-
 export class MaterialRevisionCache extends K.MaterialChainSnapshotCache {
+  constructor() {
+    super(copyRuntimeAsset);
+  }
+
   private lastReg: unknown;
   read(world: World, handle: T.AssetHandle): CachedMaterialFacts | undefined {
     const reg = getReg(world);
@@ -267,11 +268,9 @@ export class MaterialRevisionCache extends K.MaterialChainSnapshotCache {
     return this.collectSubsurfaceWith(handles, (h) => this.read(world, h));
   }
 }
-
 export class EcsAssetBridge extends K.KernelAssetBridgeCore {
   expandClusterLodMesh = expandClusterLodMesh;
   readonly materialCache = new MaterialRevisionCache();
-
   constructor(
     source: K.KernelSceneSource,
     deviceOrRegistry?: MaterialCookRasterContext | unknown,
@@ -285,11 +284,9 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
         : WEBGPU_STORAGE_DEVICE);
     super(source, device, ASSET_BRIDGE_HOOKS);
   }
-
   ensureMesh(world: World, handle: T.AssetHandle): boolean {
     return this.syncCoreMesh(getReg(world), handle).needReupsert;
   }
-
   resolveMaterialTexture(
     world: World,
     val: T.MaterialValue | null | undefined,
@@ -298,12 +295,10 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
     this.setActiveWorld(world);
     return this.resolveTex(getReg(world), val, matKey);
   }
-
   ensureTexture(world: World, handle: T.AssetHandle): K.KernelResourceKey | undefined {
     this.setActiveWorld(world);
     return this.ensureCoreTexture(getReg(world), handle);
   }
-
   ensureMaterial(world: World, handle: T.AssetHandle): boolean {
     this.setActiveWorld(world);
     return this.ensureCoreMaterial(
@@ -313,12 +308,10 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
       readElapsedSeconds(world),
     );
   }
-
   resolveMeshLodChain(world: World, meshKey: number): K.KernelLodChainMeta | undefined {
     const reg = getReg(world);
     return this.resolveCoreMeshLodChain(reg, meshKey, (ref) => resolveParent(world, reg, ref));
   }
-
   resolveSubmeshMeshKey(
     world: World,
     meshKey: number,
@@ -327,12 +320,10 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
   ): K.KernelResourceKey {
     return this.resolveCoreSubmeshMeshKey(getReg(world), meshKey, effectiveMeshKey, rawMatKey);
   }
-
   ensureMeshLodChain(world: World, meshKey: number): void {
     const reg = getReg(world);
     this.ensureCoreMeshLodChain(reg, meshKey, (ref) => resolveParent(world, reg, ref));
   }
-
   syncTrackedRevisions(world: World, elapsedSeconds?: number): ReadonlySet<number> | undefined {
     this.setActiveWorld(world);
     return this.syncCoreTrackedRevisions(
@@ -341,7 +332,6 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
       elapsedSeconds ?? readElapsedSeconds(world),
     );
   }
-
   syncSubsurfaceProfileSlots(world: World, keys: readonly number[]): boolean {
     this.setActiveWorld(world);
     return this.syncCoreSubsurfaceProfileSlots(
@@ -351,15 +341,12 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
       readElapsedSeconds(world),
     );
   }
-
   override clear(): void {
     this.materialCache.clear();
     super.clear();
   }
 }
-
 export { EcsAssetBridge as EcsAssetSync };
-
 export function resolveShadowCasterCookedArtifact(
   registry: K.MaterialAdmissionRegistryLike | undefined,
   key: number,
@@ -374,5 +361,27 @@ export function resolveShadowCasterCookedArtifact(
     ASSET_BRIDGE_HOOKS.selection,
   );
 }
-
 export { expandClusterLodMesh as decodeAndExpandClusterLodMesh };
+
+export function explainClusterLodDecodeFallbackReason(asset: T.MeshAsset): string | undefined {
+  if (!(asset.clusterLod instanceof Uint8Array)) return undefined;
+  if (asset.submeshes.length < 1) return 'cluster-lod-empty-submeshes';
+  for (let i = 0; i < asset.submeshes.length; i++) {
+    const sub = asset.submeshes[i];
+    if (sub === undefined || (sub.topology !== undefined && sub.topology !== 'triangle-list')) {
+      return 'cluster-lod-non-triangle-list';
+    }
+  }
+  const decodedRes = decodeClusterLodBin(asset.clusterLod);
+  if (!decodedRes.ok) return decodedRes.error.code;
+  const decoded = decodedRes.value;
+  const projRes = deriveVertexLayoutProjectionFromMask(decoded.header.attributeMask);
+  if (!projRes.ok || projRes.value.arrayStride !== decoded.header.vertexStrideBytes) {
+    return 'cluster-lod-unsupported-vertex-layout';
+  }
+  if (decoded.vertexBytes.byteLength % 4 !== 0) return 'cluster-lod-unaligned-vertex-bytes';
+  if (asset.submeshes.length > 1 && decoded.fallbackSubmeshes.length !== asset.submeshes.length) {
+    return 'cluster-lod-submesh-count-mismatch';
+  }
+  return undefined;
+}

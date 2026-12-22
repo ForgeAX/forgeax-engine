@@ -266,6 +266,13 @@ export const RENDER_STATE_FRONT_FACE_CW = 1 << 12;
 export const RENDER_STATE_HAS_STENCIL_REF = 1 << 13;
 export const RENDER_STATE_STENCIL_REF_SHIFT = 16;
 export const RENDER_STATE_STENCIL_REF_MASK = 0xff << 16;
+/** Planner metadata. Only a program declaring fx_pass_variant can opt in. */
+export const RENDER_STATE_PASS_VARIANT = 1 << 14;
+export const RENDER_STATE_PLANNER_METADATA_MASK =
+  RENDER_STATE_SEEDED_EQUAL |
+  RENDER_STATE_HAS_STENCIL_REF |
+  RENDER_STATE_STENCIL_REF_MASK |
+  RENDER_STATE_PASS_VARIANT;
 
 /** Packs a per-material stencil reference (`0..255`) into `renderStateBits` planner metadata. */
 export function packRenderStateStencilRef(stencilRef: number): number {

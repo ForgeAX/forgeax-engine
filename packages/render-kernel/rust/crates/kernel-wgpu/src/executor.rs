@@ -214,7 +214,12 @@ pub struct WgpuKernelExecutor {
     borrowed_textures: HashSet<u32>,
     dynamic_textures: HashMap<u32, NativeTex>,
     buffers: HashMap<u32, wgpu::Buffer>,
+    buffer_write_gen: HashMap<u32, u64>,
+    next_buffer_write_gen: u64,
+    material_rt_wpo_shaders: HashMap<u32, u32>,
     samplers: HashMap<u32, wgpu::Sampler>,
+    /// Per-sampler RT texture wrap mode `(addr_u, addr_v)`: 0=repeat, 1=clamp-to-edge, 2=mirror-repeat.
+    sampler_address_modes: HashMap<u32, (u8, u8)>,
     shaders: HashMap<u32, NativeShader>,
     materials: SlotVec<NativeMaterial>,
     pool_textures: HashMap<u32, NativeTex>,
@@ -302,11 +307,11 @@ pub struct WgpuKernelExecutor {
 /// Accumulates sub-frame command buffers across nested `begin_frame_batch` / `end_frame_batch`
 /// scopes so multi-camera, CubeCamera, and stereo frames submit in one `queue.submit(...)`.
 #[derive(Default)]
-pub(super) struct FrameBatchState {
-    pub(super) depth: u32,
-    pub(super) command_buffers: Vec<wgpu::CommandBuffer>,
-    pub(super) deferred_destroy_textures: Vec<wgpu::Texture>,
-    pub(super) deferred_destroy_buffers: Vec<wgpu::Buffer>,
+pub(crate) struct FrameBatchState {
+    pub(crate) depth: u32,
+    pub(crate) command_buffers: Vec<wgpu::CommandBuffer>,
+    pub(crate) deferred_destroy_textures: Vec<wgpu::Texture>,
+    pub(crate) deferred_destroy_buffers: Vec<wgpu::Buffer>,
     pub(super) upload_ring_slots: Vec<usize>,
     pub(super) swapchain_frames: Vec<wgpu::SurfaceTexture>,
     pub(super) timing_active: bool,
@@ -316,18 +321,24 @@ pub(super) struct FrameBatchState {
 }
 
 impl FrameBatchState {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
-    pub(super) fn deferred_buffers_mut(&mut self) -> Option<&mut Vec<wgpu::Buffer>> {
+    pub(crate) fn is_active(&self) -> bool {
+        self.depth > 0
+    }
+
+    #[inline]
+    pub(crate) fn deferred_buffers_mut(&mut self) -> Option<&mut Vec<wgpu::Buffer>> {
         (self.depth > 0).then_some(&mut self.deferred_destroy_buffers)
     }
 
     #[inline]
-    pub(super) fn deferred_textures_mut(&mut self) -> Option<&mut Vec<wgpu::Texture>> {
+    pub(crate) fn deferred_textures_mut(&mut self) -> Option<&mut Vec<wgpu::Texture>> {
         (self.depth > 0).then_some(&mut self.deferred_destroy_textures)
     }
 
     #[inline]
-    pub(super) fn defer_or_destroy_buffer(&mut self, buf: wgpu::Buffer) {
+    pub(crate) fn defer_or_destroy_buffer(&mut self, buf: wgpu::Buffer) {
         if self.depth > 0 {
             self.deferred_destroy_buffers.push(buf);
         } else {
@@ -336,11 +347,34 @@ impl FrameBatchState {
     }
 
     #[inline]
-    pub(super) fn defer_or_destroy_texture(&mut self, tex: wgpu::Texture) {
+    pub(crate) fn defer_or_destroy_texture(&mut self, tex: wgpu::Texture) {
         if self.depth > 0 {
             self.deferred_destroy_textures.push(tex);
         } else {
             tex.destroy();
+        }
+    }
+
+    /// Submits `cmd` immediately when outside a batch, or appends it to the batch's ordered
+    /// submission queue when inside a batch. Any `retired_buffers` referenced by `cmd` (or by
+    /// earlier sub-frames in the batch) are strictly retired AFTER submission: deferred until
+    /// `end_frame_batch` when inside a batch, or destroyed strictly after `queue.submit` when
+    /// outside a batch.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn submit_or_enqueue(
+        &mut self,
+        queue: &wgpu::Queue,
+        cmd: wgpu::CommandBuffer,
+        retired_buffers: impl IntoIterator<Item = wgpu::Buffer>,
+    ) {
+        if self.depth > 0 {
+            self.command_buffers.push(cmd);
+            self.deferred_destroy_buffers.extend(retired_buffers);
+        } else {
+            queue.submit(std::iter::once(cmd));
+            for buf in retired_buffers {
+                buf.destroy();
+            }
         }
     }
 }
@@ -589,16 +623,8 @@ impl WgpuKernelExecutor {
         downlevel_ok && limits.max_texture_array_layers >= 6
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn init_scene_4bgl(
-        adapter: Option<&wgpu::Adapter>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Option<Scene4BglState> {
-        Self::init_scene_4bgl_with_stage_limits(adapter, device, queue, None, None)
-    }
-
-    fn init_scene_4bgl_with_stage_limits(
+        backend: &str,
         adapter: Option<&wgpu::Adapter>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -632,6 +658,7 @@ impl WgpuKernelExecutor {
                 forward_extras,
                 point_shadow,
                 filterable_f16,
+                backend == "Vulkan",
             ))
         } else {
             None
@@ -723,7 +750,8 @@ impl WgpuKernelExecutor {
         #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
         rhi_tape_recorder: Option<forgeax_rhi_tape_recorder::RhiTapeRecorderController>,
     ) -> Self {
-        let scene_4bgl = Self::init_scene_4bgl_with_stage_limits(
+        let scene_4bgl = Self::init_scene_4bgl(
+            &backend_name,
             adapter.as_ref(),
             &device,
             &queue,
@@ -783,7 +811,11 @@ impl WgpuKernelExecutor {
             borrowed_textures: HashSet::new(),
             dynamic_textures: HashMap::new(),
             buffers: HashMap::new(),
+            buffer_write_gen: HashMap::new(),
+            next_buffer_write_gen: 1,
+            material_rt_wpo_shaders: HashMap::new(),
             samplers: HashMap::new(),
+            sampler_address_modes: HashMap::new(),
             shaders: HashMap::new(),
             materials: SlotVec::new(),
             pool_textures: HashMap::new(),
@@ -952,7 +984,7 @@ impl WgpuKernelExecutor {
                 format,
             }
         });
-        let scene_4bgl = Self::init_scene_4bgl(Some(&adapter), &device, &queue);
+        let scene_4bgl = Self::init_scene_4bgl(&format!("{:?}", info.backend), Some(&adapter), &device, &queue, None, None);
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_cache = crate::pipeline_cache::PersistentPipelineCache::load(&adapter, &device);
         #[cfg(not(target_arch = "wasm32"))]
@@ -996,7 +1028,11 @@ impl WgpuKernelExecutor {
             borrowed_textures: HashSet::new(),
             dynamic_textures: HashMap::new(),
             buffers: HashMap::new(),
+            buffer_write_gen: HashMap::new(),
+            next_buffer_write_gen: 1,
+            material_rt_wpo_shaders: HashMap::new(),
             samplers: HashMap::new(),
+            sampler_address_modes: HashMap::new(),
             shaders: HashMap::new(),
             materials: SlotVec::new(),
             pool_textures: HashMap::new(),
@@ -1789,12 +1825,32 @@ impl WgpuKernelExecutor {
         match buffer_id {
             Some(bid) => {
                 self.meshes.external_vb.insert(mesh_id, bid);
+                self.bump_buffer_write_gen(bid);
             }
             None => {
                 self.meshes.external_vb.remove(&mesh_id);
             }
         }
         Ok(())
+    }
+
+    /// Registers or clears a Custom Surface RT WPO compute shader (`cs_rt_wpo_deform`) for `mat_id`.
+    pub fn set_material_rt_wpo_shader(&mut self, mat_id: u32, shader_id: Option<u32>) {
+        match shader_id {
+            Some(sid) if sid != 0 => {
+                self.material_rt_wpo_shaders.insert(mat_id, sid);
+            }
+            _ => {
+                self.material_rt_wpo_shaders.remove(&mat_id);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn bump_buffer_write_gen(&mut self, buf_id: u32) {
+        let g = self.next_buffer_write_gen;
+        self.next_buffer_write_gen = self.next_buffer_write_gen.wrapping_add(1).max(1);
+        self.buffer_write_gen.insert(buf_id, g);
     }
 
     /// Sets the optional split vertex stream cap for a registered shader program.
@@ -1848,6 +1904,11 @@ impl WgpuKernelExecutor {
     /// The device this executor submits to.
     pub fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    /// Returns the `wgpu::Buffer` owned by kernel handle `id`, if live.
+    pub fn buffer(&self, id: u32) -> Option<&wgpu::Buffer> {
+        self.buffers.get(&id)
     }
 
     pub fn device_generation(&self) -> u64 {
@@ -1977,7 +2038,7 @@ impl WgpuKernelExecutor {
                 rec.reinstall_after_recovery(&device, default_fmt);
             }
         }
-        self.scene_4bgl = Self::init_scene_4bgl(self.adapter.as_ref(), &device, &queue);
+        self.scene_4bgl = Self::init_scene_4bgl(&self.backend_name, self.adapter.as_ref(), &device, &queue, None, None);
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(mut old_pc) = self.pipeline_cache.take() {
@@ -2216,10 +2277,14 @@ impl WgpuKernelExecutor {
                 if !mat.param_bytes.is_empty() {
                     frame_uploads.push(&native_mat.uniform_buffer, 0, &mat.param_bytes);
                 }
+                native_mat.param_generation = native_mat.param_generation.wrapping_add(1).max(1);
                 stats.material_uploads += 1;
             }
             mat.param_dirty = false;
         });
+        if stats.material_uploads > 0 {
+            self.scene_accel.mark_textures_dirty();
+        }
         if mat_ubo_resized {
             self.invalidate_frame_bg_cache();
         }
@@ -2233,6 +2298,10 @@ impl WgpuKernelExecutor {
             f.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
             f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
         )
+    }
+
+    pub fn supports_shader_f16(&self) -> bool {
+        self.device.features().contains(wgpu::Features::SHADER_F16)
     }
 
     pub fn max_texture_array_layers(&self) -> u32 {
@@ -2279,7 +2348,11 @@ impl WgpuKernelExecutor {
         initial_bytes: Option<&[u8]>,
     ) {
         let size = ((desc.size as usize + 3) & !3).max(4) as u64;
-        let usage = wgpu::BufferUsages::from_bits_truncate(desc.usage) | wgpu::BufferUsages::COPY_DST;
+        let mut usage =
+            wgpu::BufferUsages::from_bits_truncate(desc.usage) | wgpu::BufferUsages::COPY_DST;
+        if self.ray_query_supported() && usage.contains(wgpu::BufferUsages::VERTEX) {
+            usage |= wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE;
+        }
         if let Some(old) = self.buffers.remove(&buf_id) {
             let old_bytes = old.size();
             self.defer_or_destroy_buffer(old);
@@ -2302,6 +2375,7 @@ impl WgpuKernelExecutor {
             }
         }
         self.buffers.insert(buf_id, buf);
+        self.bump_buffer_write_gen(buf_id);
     }
 
     pub fn write_buffer(
@@ -2324,6 +2398,7 @@ impl WgpuKernelExecutor {
                 self.queue.write_buffer(buf, offset, &aligned);
             }
             self.note_staging_write(write_len);
+            self.bump_buffer_write_gen(buf_id);
         }
         Ok(())
     }
@@ -2337,6 +2412,7 @@ impl WgpuKernelExecutor {
     }
 
     pub fn destroy_buffer(&mut self, buf_id: u32) {
+        self.buffer_write_gen.remove(&buf_id);
         if let Some(buf) = self.buffers.remove(&buf_id) {
             let bytes = buf.size();
             self.defer_or_destroy_buffer(buf);
@@ -2358,10 +2434,12 @@ impl WgpuKernelExecutor {
             min_filter,
             mipmap_filter,
         );
+        let address_mode_u = parse_address_mode(desc.address_mode_u.as_deref());
+        let address_mode_v = parse_address_mode(desc.address_mode_v.as_deref());
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: desc.label.as_deref().or(Some("kernel.sampler")),
-            address_mode_u: parse_address_mode(desc.address_mode_u.as_deref()),
-            address_mode_v: parse_address_mode(desc.address_mode_v.as_deref()),
+            address_mode_u,
+            address_mode_v,
             address_mode_w: parse_address_mode(desc.address_mode_w.as_deref()),
             mag_filter,
             min_filter,
@@ -2370,10 +2448,20 @@ impl WgpuKernelExecutor {
             anisotropy_clamp,
             ..Default::default()
         });
+        let enc = |m: wgpu::AddressMode| -> u8 {
+            match m {
+                wgpu::AddressMode::Repeat => 0,
+                wgpu::AddressMode::ClampToEdge | wgpu::AddressMode::ClampToBorder => 1,
+                wgpu::AddressMode::MirrorRepeat => 2,
+            }
+        };
         self.samplers.insert(sampler_id, sampler);
+        self.sampler_address_modes
+            .insert(sampler_id, (enc(address_mode_u), enc(address_mode_v)));
     }
 
     pub fn destroy_sampler(&mut self, sampler_id: u32) {
+        self.sampler_address_modes.remove(&sampler_id);
         if self.samplers.remove(&sampler_id).is_some() {
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
@@ -2687,6 +2775,7 @@ impl WgpuKernelExecutor {
                 shader_program_id: desc.shader_program_id,
                 uniform_buffer,
                 uniform_size: size,
+                param_generation: 1,
                 base_color_texture_id: desc.base_color_texture_id,
                 normal_texture_id: desc.normal_texture_id,
                 metallic_roughness_texture_id: desc.metallic_roughness_texture_id,
@@ -2872,7 +2961,7 @@ impl WgpuKernelExecutor {
     ) -> Result<(), NativeKernelError> {
         let mat = self
             .materials
-            .get(&mat_id)
+            .get_mut(&mat_id)
             .ok_or_else(|| NativeKernelError::ResourceNotFound(format!("material {mat_id}")))?;
         if !param_bytes.is_empty() {
             let aligned = align4_bytes(param_bytes);
@@ -2882,7 +2971,10 @@ impl WgpuKernelExecutor {
                     .write_buffer(&mat.uniform_buffer, 0, &aligned[..write_len]);
             }
         }
+        mat.param_generation = mat.param_generation.wrapping_add(1).max(1);
         self.scene_accel.mark_textures_dirty();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.surface_cache.mark_material_dirty(mat_id);
         Ok(())
     }
 
@@ -2904,6 +2996,9 @@ impl WgpuKernelExecutor {
     }
 
     pub fn destroy_material(&mut self, mat_id: u32) {
+        self.material_rt_wpo_shaders.remove(&mat_id);
+        self.scene_accel
+            .remove_material(mat_id, self.frame_batch.deferred_buffers_mut());
         if let Some(ref mut s4) = self.scene_4bgl {
             s4.invalidate_depth_pos_only_mat_bg(mat_id);
         }

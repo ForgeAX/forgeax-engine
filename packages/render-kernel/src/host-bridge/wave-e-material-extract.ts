@@ -472,7 +472,12 @@ function extractSubsurfaceAndFoliageFields(
   if (sw?.twoSidedFoliage === true || shadingModel === 'two-sided-foliage') {
     out.twoSidedFoliage = true;
   }
+  if (sw?.specularAa === false) out.specularAa = false;
+  if (sw?.mobileBrdf === true) out.mobileBrdf = true;
   if (sw?.environmentBrdfApprox === false) out.environmentBrdfApprox = false;
+  if (sw?.directMultiscattering !== false && readNum(values.directMultiscatteringLut, 0) > 0.5) {
+    out.directMultiscatteringLut = true;
+  }
   if (values.clothWeight !== undefined) {
     out.clothWeight = readNum(values.clothWeight, 0);
   }
@@ -699,7 +704,9 @@ export function isLegacyFiveSlotMaterialInput(
   rawMatKey: number,
   baseInput: KernelStandardMaterialInput | undefined,
 ): boolean {
-  if (rawMatKey <= 0 || baseInput === undefined || baseInput.unlit === true) return true;
+  // A standard unlit mesh uses the same split color stream as a lit mesh.
+  // Only a fallback or an authored five-slot program needs a packed companion.
+  if (rawMatKey <= 0 || baseInput === undefined) return true;
   return (
     baseInput.customShaderKey !== undefined &&
     !String(baseInput.customShaderKey).startsWith('__wave_e_')

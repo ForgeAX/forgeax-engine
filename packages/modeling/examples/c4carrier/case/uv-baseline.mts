@@ -2,7 +2,7 @@
 // Prints the turret UV regression numbers: islands, max stretch, utilization, texel density, thin islands, UV digest.
 import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
-import { measureUv } from '@forgeax/engine-modeling';
+import { measureUv } from '@forgeax/engine-modeling/recipes';
 import { buildTurretAsset, unwrapLow } from '../asset.ts';
 
 const asset = buildTurretAsset();

@@ -25,12 +25,15 @@ import {
   RENDER_STATE_DEPTH_WRITE,
   RENDER_STATE_FRONT_FACE_CW,
   RENDER_STATE_HAS_STENCIL_REF,
-  RENDER_STATE_SEEDED_EQUAL,
-  RENDER_STATE_STENCIL_REF_MASK,
+  RENDER_STATE_PLANNER_METADATA_MASK,
   VERTEX_LAYOUT_ID_LEGACY_STATIC_48,
   VERTEX_LAYOUT_ID_STATIC_PACKED_24,
   VERTEX_LAYOUT_ID_STATIC_PACKED_COLOR_40,
 } from '../kernel-primitives.js';
+import {
+  collectActiveWaveEExtendedSlots,
+  waveEMaterialTextureInputs,
+} from '../material-input-primitives.js';
 import {
   OBJ_FLAG_FRUSTUM_CULLED,
   OBJ_FLAG_MASKED,
@@ -44,7 +47,6 @@ import type {
   CachedMaterialRecord,
   CachedMeshRecord,
 } from '../standard-renderer-resources.js';
-import { collectActiveWaveEExtendedSlots } from '../standard-renderer-wave-e.js';
 import type { KernelResourceKey, KernelStandardMaterialInput } from '../types.js';
 import {
   packVisibilityDrawRow,
@@ -103,6 +105,7 @@ import {
   type PreparedVisibilityShadeCommand,
   type VisibilityBufferActualLimits,
   type VisibilityBufferFailureStage,
+  type VisibilityBufferFallbackTrigger,
   type VisibilityBufferFrameDiagnostics,
   type VisibilityBufferInspectionBuffers,
   type VisibilityBufferRasterMode,
@@ -115,9 +118,6 @@ const GPU_USAGE_UNIFORM_COPY_DST = 0x0040 | 0x0008 | 0x0004;
 const GPU_USAGE_STORAGE_COPY_DST_SRC = 0x0080 | 0x0008 | 0x0004;
 const GPU_USAGE_STORAGE_INDIRECT_COPY_DST_SRC = 0x0080 | 0x0100 | 0x0008 | 0x0004;
 export const MAX_CACHED_SURFACE_SHADE_PROGRAMS = 256;
-
-const PLANNER_METADATA_MASK =
-  RENDER_STATE_SEEDED_EQUAL | RENDER_STATE_HAS_STENCIL_REF | RENDER_STATE_STENCIL_REF_MASK;
 
 export interface VisibilityCustomSurfaceExtraSpec {
   readonly surfaceModuleWgsl: string;
@@ -208,6 +208,7 @@ interface AdmissionFailure {
   readonly reason: string;
   readonly detail: string;
   readonly rejection?: VisibilityMaterialRejection | undefined;
+  readonly trigger?: VisibilityBufferFallbackTrigger | undefined;
 }
 
 interface ResolvedViewportRect {
@@ -399,7 +400,7 @@ function detectSplitLayoutId(mesh: CachedMeshRecord): number {
 }
 
 function hasNonDefaultDepthOrBlendRenderState(renderStateBits: number): boolean {
-  const clean = renderStateBits & ~PLANNER_METADATA_MASK;
+  const clean = renderStateBits & ~RENDER_STATE_PLANNER_METADATA_MASK;
   if ((renderStateBits & RENDER_STATE_HAS_STENCIL_REF) !== 0) return true;
   if ((clean & RENDER_STATE_DEPTH_WRITE) === 0) return true;
   const cmp = ((clean >>> 1) & 0x3) | (((clean >>> 7) & 0x1) << 2);
@@ -440,6 +441,7 @@ function buildMaterialEligibilityInput(
   hdrStorageFormat: CompactShadeHdrStorageFormat,
   customShaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
   actualLimits: VisibilityBufferActualLimits,
+  splitStreams: boolean,
 ): {
   readonly input: CompactShadeShaderBuildInput;
   readonly extraCustomBindings: readonly CompactShadeBindingEntry[];
@@ -465,9 +467,15 @@ function buildMaterialEligibilityInput(
 
   const input: CompactShadeShaderBuildInput = {
     shadingModel: raw.unlit === true ? 'unlit' : raw.shadingModel,
-    extendedMapSlots: collectActiveWaveEExtendedSlots(raw),
-    extendedMaps: raw.extendedMaps,
-    standardReusesOcclusionFromMR: raw.standardReusesOcclusionFromMR,
+    ...(isWaveESynthesizedShaderKey(raw.customShaderKey)
+      ? waveEMaterialTextureInputs(raw, splitStreams)
+      : {
+          extendedMapSlots: collectActiveWaveEExtendedSlots(raw),
+          // Fixed standard materials bind one sampler at group 1 binding 2. The asset
+          // bridge also records it per slot, but those records do not add bindings.
+          extendedMaps: raw.customShaderKey === undefined ? undefined : raw.extendedMaps,
+          standardReusesOcclusionFromMR: raw.standardReusesOcclusionFromMR,
+        }),
     displacementMode: raw.displacementMode,
     directMultiscattering: raw.directMultiscattering,
     directMultiscatteringLut: raw.directMultiscatteringLut,
@@ -986,6 +994,7 @@ export class VisibilityBufferController {
     detail: string | undefined,
     rejection?: VisibilityMaterialRejection,
     requiredLimits: VisibilityBufferRequiredLimits = emptyRequiredLimits(),
+    trigger?: VisibilityBufferFallbackTrigger,
   ): PreparedVisibilityViewPlan {
     this.lastPlan = undefined;
     const selectedPipeline = input.deferredPath ? 'standard-deferred' : 'forward';
@@ -1000,6 +1009,7 @@ export class VisibilityBufferController {
       ...(reason !== undefined ? { reason } : {}),
       ...(detail !== undefined ? { detail } : {}),
       ...(rejection !== undefined ? { rejection } : {}),
+      ...(trigger !== undefined ? { trigger } : {}),
       requiredLimits,
       actualLimits,
       drawRowCount: 0,
@@ -1709,6 +1719,7 @@ export class VisibilityBufferController {
       hdrStorageFormat,
       customShaders,
       actualLimits,
+      this.assets.supportsSplitVertexStreams === true,
     );
     const staged = this.stageOrHitSurfaceShadeProgram(
       matSlotKey,
@@ -1755,6 +1766,7 @@ export class VisibilityBufferController {
   private validateParticipatingSceneRow(
     input: VisibilityPrepareViewInput,
     sceneRow: number,
+    objectId: number,
     obj: DirectRowIndirectObjectInfo,
     shadeMode: VisibilityBufferShadeMode,
     hdrStorageFormat: CompactShadeHdrStorageFormat,
@@ -1762,6 +1774,13 @@ export class VisibilityBufferController {
     peakReqStage: { value: VisibilityRequiredStageLimits },
     forceIndexed = false,
   ): AdmissionFailure | undefined {
+    const trigger: VisibilityBufferFallbackTrigger = {
+      objectId,
+      sceneRow,
+      meshId: obj.meshId,
+      submeshIndex: obj.submeshStart,
+      materialId: obj.materialId,
+    };
     const mesh = input.meshesById.get(obj.meshId);
     const mat = this.materialsByIdScratch.get(obj.materialId);
     const matMeta = input.materialMetaById.get(obj.materialId);
@@ -1770,6 +1789,7 @@ export class VisibilityBufferController {
         stage: 'draw-admission',
         reason: 'missing-mesh-or-material-record',
         detail: `Scene row ${sceneRow} references an unresolved mesh or material handle`,
+        trigger,
       };
     }
     const sub = mesh.submeshes[obj.submeshStart];
@@ -1777,7 +1797,7 @@ export class VisibilityBufferController {
       forceIndexed || (mesh.indexCount > 0 && (sub !== undefined ? sub.indexCount > 0 : true));
     const fail =
       checkDrawMeshAdmission(obj, mesh, subIndexed) ?? checkDrawStateAdmission(obj, mat, matMeta);
-    if (fail !== undefined) return fail;
+    if (fail !== undefined) return { ...fail, trigger };
 
     const matSlotKey = obj.materialId * 2 + (subIndexed ? 1 : 0);
     if (!this.admittedMatSlotsScratch.has(matSlotKey)) {
@@ -1792,7 +1812,7 @@ export class VisibilityBufferController {
         actualLimits,
         peakReqStage,
       );
-      if (matFail !== undefined) return matFail;
+      if (matFail !== undefined) return { ...matFail, trigger };
     }
     return undefined;
   }
@@ -1822,6 +1842,7 @@ export class VisibilityBufferController {
       const fail = this.validateParticipatingSceneRow(
         input,
         sceneRow,
+        objectId,
         obj,
         shadeMode,
         hdrStorageFormat,
@@ -1914,6 +1935,7 @@ export class VisibilityBufferController {
       const fail = this.validateParticipatingSceneRow(
         input,
         clDraw.sceneRow,
+        clDraw.objectId,
         obj,
         shadeMode,
         hdrStorageFormat,
@@ -1977,7 +1999,7 @@ export class VisibilityBufferController {
 
     const rawIb = isFallbackPhase ? clDraw.fallbackIndexBuffer : clDraw.selectedIndexBuffer;
     const idxCap = isFallbackPhase ? clDraw.fallbackIndexCount : clDraw.outputCapacity;
-    const firstIdx = isFallbackPhase ? 0 : clDraw.selectedFirstIndex;
+    const firstIdx = isFallbackPhase ? (clDraw.fallbackFirstIndex ?? 0) : clDraw.selectedFirstIndex;
     const indirectOff = isFallbackPhase
       ? clDraw.fallbackDrawByteOffset
       : clDraw.selectedDrawByteOffset;
@@ -2035,6 +2057,7 @@ export class VisibilityBufferController {
     });
     rasterDraws.push({
       drawRowIndex,
+      instanceRow: clDraw.sceneRow,
       binIndex,
       meshId: obj.meshId,
       vertexStrideBytes: rasterVb0StrideBytes,
@@ -2239,6 +2262,7 @@ export class VisibilityBufferController {
     });
     rasterDraws.push({
       drawRowIndex,
+      instanceRow: sceneRow,
       binIndex,
       meshId: obj.meshId,
       vertexStrideBytes: rng.rasterVb0StrideBytes,
@@ -2439,6 +2463,8 @@ export class VisibilityBufferController {
         admitFail.reason,
         admitFail.detail,
         admitFail.rejection,
+        undefined,
+        admitFail.trigger,
       );
     }
 

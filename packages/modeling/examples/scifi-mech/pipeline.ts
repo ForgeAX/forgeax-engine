@@ -1,5 +1,7 @@
 import type { MeshAsset } from '@forgeax/engine-types';
-import { type BakeSettings, type Model, model, type NormalMode, sel } from '@forgeax/engine-modeling';
+import { buildLowpoly, rotateMatrix } from '@forgeax/engine-modeling/recipes';
+import type { BakeSettings } from '@forgeax/engine-modeling/bake';
+import { type Model, model, type NormalMode, sel } from '@forgeax/engine-modeling';
 import { check, HIGH, type Level, LOW } from './kit.ts';
 import { GROUPS, type Group, type GroupName, WAIST } from './mech.ts';
 import { SLOTS } from './palette.ts';
@@ -38,10 +40,10 @@ export function bakeSettings(mode: 'after' | 'before', aoRays = 16) {
 
 export function buildGroup(g: Group, l: Level): Model {
   const m = g.build(l);
-  if (g.lean) check(m, m.rotate(sel.all(), 'x', g.lean, WAIST), 'lean');
+  if (g.lean) check(m, m.transform(sel.all(), rotateMatrix('x', g.lean, WAIST), { pivot: WAIST }), 'lean');
   for (const slot of m.inspect().materials) {
     const to = FOLD[slot];
-    if (to !== undefined && m.count(sel.material(slot)) > 0) check(m, m.assign(sel.material(slot), to), `fold ${slot}`);
+    if (to !== undefined && m.count(sel.material(slot)) > 0) check(m, m.attributes(sel.material(slot), { material: to }), `fold ${slot}`);
   }
   return m;
 }
@@ -166,8 +168,8 @@ const RIGID = 'rigid-shell';
 export function mergeRigid(m: Model, name: string, options: { readonly slivers?: number } = {}): void {
   const rigid = sel.all().minus(articulated());
   if (m.count(rigid) === 0) return;
-  check(m, m.lowpoly(rigid, { targetFaces: 1_000_000, quads: false, ...options }), `merge ${name}`);
-  if (options.slivers !== undefined) check(m, m.tag(sel.all().minus(articulated()), RIGID), `tag ${name}`);
+  check(m, buildLowpoly(m, rigid, { targetFaces: 1_000_000, quads: false, ...options }), `merge ${name}`);
+  if (options.slivers !== undefined) check(m, m.attributes(sel.all().minus(articulated()), { tag: RIGID }), `tag ${name}`);
 }
 
 /** The closure gate of a built group: throws naming the open chains while its skin has an undesigned boundary (`validate({ watertight })`). */
@@ -203,11 +205,11 @@ export function buildLowSet(set: Group['set'], resolution: number, padding: numb
     const m = buildGroup(g, LOW);
     mergeRigid(m, g.name);
     assertClosed(m, g.name);
-    check(m, m.assign(sel.all(), g.name));
+    check(m, m.attributes(sel.all(), { material: g.name }));
     check(s, s.append(m, { tag: g.name }), `append ${g.name}`);
     groups.push(g.name);
   }
-  check(s, s.markSharp(sel.edges.dihedral('>', 45)));
+  check(s, s.attributes(sel.edges.dihedral('>', 45), { sharp: true }));
   check(s, s.uv.auto({ resolution, padding }), `uv.auto ${set}`);
   return { model: s, groups };
 }
@@ -234,8 +236,8 @@ export function buildSetBake(set: Group['set'], resolution: number, padding: num
       const lowSel = sel.material(name).and(pick());
       if (low.count(lowSel) === 0) continue;
       if (hi.count(pick()) === 0) throw new Error(`bake unit ${name}.${sub}: low faces without a detail source`);
-      check(low, low.tag(lowSel, `bake:${name}.${sub}`));
-      check(hi, hi.tag(pick(), `bake:${name}.${sub}`));
+      check(low, low.attributes(lowSel, { tag: `bake:${name}.${sub}` }));
+      check(hi, hi.attributes(pick(), { tag: `bake:${name}.${sub}` }));
     }
     check(detail, detail.append(hi), `append ${name}`);
   }
@@ -253,7 +255,7 @@ export function lowParts(low: Model, g: Group, prefix: string): Record<string, M
   const part = model();
   check(part, part.append(low.snapshot()));
   check(part, part.delete(sel.all().minus(sel.material(g.name))));
-  check(part, part.assign(sel.all(), g.set));
+  check(part, part.attributes(sel.all(), { material: g.set }));
   const out: Record<string, MeshAsset> = {};
   const parts = partsOf(g);
   const first = part.finish({ key: `${prefix}.${parts[0]}`, normals: LOW_NORMALS });

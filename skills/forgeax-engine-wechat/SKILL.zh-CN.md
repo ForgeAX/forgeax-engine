@@ -23,7 +23,7 @@ ForgeAX 微信小游戏开发与诊断。适用于通过官方 AI DevTools 构�
 | 可复用的 Engine 优化技术，离线 CPU/GPU 或 A/B 分析 | [Engine 性能](../forgeax-engine-performance/SKILL.zh-CN.md) |
 | 使用已完成帧计时，重复行走、跑步、跳跃及相机旋转 | [build_gameplay_benchmark.mjs](scripts/build_gameplay_benchmark.mjs)、[run_simulator_gameplay_benchmark.mjs](scripts/run_simulator_gameplay_benchmark.mjs)、[run_phone_gameplay_benchmark.py](scripts/run_phone_gameplay_benchmark.py)、[analyze_gameplay_performance.mjs](scripts/analyze_gameplay_performance.mjs) |
 | HTML/CSS 布局、字形、控件和 GPU UI 一致性 | [ui-blitz 契约](../../packages/ui-blitz/README.md)、[build_blitz_probe.py](scripts/build_blitz_probe.py)、[run_ui_gpu_benchmark.mjs](scripts/run_ui_gpu_benchmark.mjs)、[analyze_ui_cpu_profile.py](scripts/analyze_ui_cpu_profile.py) |
-| 像素被裁切、缺失或后端差异原因不明 | 先用 [sample_canvas.py](scripts/sample_canvas.py) / [read_canvas.js](scripts/read_canvas.js) 做画布正向对照，再用 [capture_rhi.py](scripts/capture_rhi.py)、[collect_shader_sources.py](scripts/collect_shader_sources.py) 与 [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
+| 像素被裁切、缺失或后端差异原因不明 | 先用 [sample_canvas.py](scripts/sample_canvas.py) / [read_canvas.js](scripts/read_canvas.js) 做画布正向对照，再用 [capture_rhi.py](scripts/capture_rhi.py)、[collect_shader_sources.py](scripts/collect_shader_sources.py) 与 [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
 | 原生时钟与显示、全局对象缺失、资源启动或 Host 生命周期 | [启动标准与文本读取](../../packages/platform-wechat/README.md#bootstrap-standards-and-published-text)、[执行范围](../../packages/platform-wechat/README.md#execution-scope) |
 | 本地执行与 Worker 边界 | [执行范围](../../packages/platform-wechat/README.md#execution-scope)、[同域消息通道](../../packages/platform-wechat/README.md#same-realm-message-channels)、[build_worker_probe.mjs](scripts/build_worker_probe.mjs) |
 | 原生 socket、音频、远程资源或磁盘缓存 | [原生联机传输](../../packages/platform-wechat/README.md#native-multiplayer-transport)、[原生音频](../../packages/platform-wechat/README.md#native-audio)、[远程发行与磁盘缓存](../../packages/platform-wechat/README.md#remote-publications-and-disposable-disk-cache) |
@@ -39,7 +39,7 @@ ForgeAX 微信小游戏开发与诊断。适用于通过官方 AI DevTools 构�
 
 默认迭代顺序：所属模块回归测试 → 官方模拟器中的完整普通游戏 → 手机。共享 CPU 工作、Bundle 验证和启动逻辑，应先本地复现，再开始另一轮漫长的手机周期。模拟器路径正常后，用手机验证原生下载与网络、设备 GPU、触控、生命周期和最终 FPS；模拟器吞吐不能证明手机预算达标。若已证实仅手机失败，保留模拟器对照，直接诊断失败目标。
 
-没有明确启动或资产原因的渲染失败，遵循 [forgeax-engine-rhi-debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md)：先捕获失败帧，检查工作和资源，再进行推测性着色器修改。性能问题先建立 Host 资源余量和可重复负载；分别开展正确性捕获、侵入式分析和无插桩验收。
+没有明确启动或资产原因的渲染失败，遵循 [forgeax-engine-rhi-debug](../../packages/rhi-debug/features/rhi-frame-debug.md)：先捕获失败帧，检查工作和资源，再进行推测性着色器修改。性能问题先建立 Host 资源余量和可重复负载；分别开展正确性捕获、侵入式分析和无插桩验收。
 
 只保留一个本任务拥有的活动模拟器，不使用时关闭。保留其他会话的工程和手机活动。原生输入前观察前台，目标变化时停止。输入坐标必须对应已审阅的当前截图。
 

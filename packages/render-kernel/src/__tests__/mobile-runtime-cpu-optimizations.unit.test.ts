@@ -73,6 +73,7 @@ describe('Mobile runtime CPU & graph optimizations (#4a, #6a, #6b, #2 low scaled
       passTimingCapacity: 0,
       pendingTimingTickets: [],
       staleTimingTickets: [],
+      staleReadBufferTickets: [],
       frameBatchDepth: 0,
       frameBatchSubmitted: false,
       observerFrameDepth: 0,
@@ -242,11 +243,14 @@ describe('Mobile runtime CPU & graph optimizations (#4a, #6a, #6b, #2 low scaled
         dynamicShadowChanges: new ChangedShadowBoundsTracker(),
       },
       supportsHzbOcclusion: () => false,
+      capturePendingVirtualShadowBounds: () => {},
       syncOcclusionCullingFrame: () => {},
       syncVisibleSurfaceFrame: () => {},
       resolveFrameShaders: () => ({}) as KernelStandardPipelineFrame['shaders'],
       prepareClusterLodForTopology: () => ({ mainPlan: undefined, cutChangedObjectIds: undefined }),
+      prepareGeometryRoutingForTopology: () => undefined,
       prepareVisibilityBufferForTopology: () => undefined,
+      prepareVirtualShadowMapForTopology: () => undefined,
     } as unknown as StandardRendererPassHost;
 
     const passes = new StandardRendererPasses(mockHost);
@@ -318,6 +322,31 @@ describe('Mobile runtime CPU & graph optimizations (#4a, #6a, #6b, #2 low scaled
       false,
     );
     expect(passes.getTopologyMemoStats()).toEqual({ hits: 1, misses: 4 });
+
+    // Policy is part of the memo signature even when all view inputs stay the same.
+    for (const forwardPrepass of ['auto', true, 'auto', false, 'auto'] as const) {
+      const prepared = passes
+        .prepareFrameGraph(
+          {
+            width: 360,
+            height: 679,
+            camera: movedCam,
+            lights: [],
+            renderScale: 0.5,
+            forwardPrepass,
+          },
+          360,
+          679,
+          false,
+          undefined,
+          false,
+        )
+        .unwrap();
+      expect(prepared.topology.prepassMode).toBe(
+        forwardPrepass === true ? 'single-sample' : 'none',
+      );
+    }
+    expect(passes.getTopologyMemoStats().misses).toBe(9);
   });
 
   it('compiles scaled directOutput (0.5x transient rgba8unorm LDR + present copy) with zero HDR RT and sorts WebGL2 opaque draws front-to-back', () => {

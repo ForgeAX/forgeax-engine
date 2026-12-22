@@ -1,6 +1,5 @@
 // Device-aware cooked material program selection, per-slot specialization validation,
 // and deduplicated structured diagnostic routing for EcsAssetBridge / EcsSceneBridge.
-
 import {
   STANDARD_PARALLAX_DISPLACEMENT_BIT,
   standardMaskHasBit,
@@ -17,6 +16,7 @@ import type {
   MaterialProgramAddress,
 } from '@forgeax/engine-types';
 import { createMaterialError, materialPassLightMode } from '@forgeax/engine-types';
+import { isBuiltinStandardRuntimeSurface } from '@forgeax/engine-types/internal/material-static-switches';
 import {
   isCanonicalStandardPbrMaterialShader,
   materialUsesDirectDfgLut,
@@ -26,7 +26,6 @@ import type { MaterialArtifactLike } from './custom-surface-sync.js';
 import type { ResolvedShadowCasterArtifact } from './scene-helpers.js';
 
 export type { MaterialArtifactLike };
-
 export interface MaterialCookRasterContextLike {
   readonly backend: string;
   readonly capability: string;
@@ -41,7 +40,6 @@ export interface MaterialCookRasterContextLike {
   readonly lodCoverage?: true | undefined;
   readonly viewClipping?: true | undefined;
 }
-
 export function materialProgramContextForPassLike<T extends MaterialCookRasterContextLike>(
   context: T,
   lightMode: string,
@@ -64,13 +62,11 @@ export function materialProgramContextForPassLike<T extends MaterialCookRasterCo
       : {}),
   } as T;
 }
-
 export function isMissingMaterialProgramError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const code = (error as { readonly code?: unknown }).code;
   return code === 'material-program-not-cooked' || code === 'material-specialization-not-cooked';
 }
-
 export interface MaterialProjectionProgramLike {
   readonly specializationKey?: string | undefined;
   readonly artifactHash?: string | undefined;
@@ -90,12 +86,10 @@ export interface MaterialProjectionProgramLike {
       }
     | undefined;
 }
-
 export interface MaterialProjectionTemplateSourcesLike {
   readonly engine?: Readonly<Record<string, string>> | undefined;
   readonly project?: Readonly<Record<string, string>> | undefined;
 }
-
 export interface MaterialProjectionLike {
   readonly materialGuid?: string | undefined;
   readonly specializationKey?: string | undefined;
@@ -116,7 +110,6 @@ export interface MaterialProjectionLike {
       }
     | undefined;
 }
-
 export interface MaterialAdmissionShaderRegistryLike {
   shaderTemplateSources?(): Readonly<Record<string, string>> | undefined;
   materialShaderIdentifiers?(): Iterable<string> | undefined;
@@ -130,7 +123,6 @@ export interface MaterialAdmissionShaderRegistryLike {
   ): { readonly ok: boolean; readonly value?: unknown } | undefined;
   get?(identifier: string): unknown;
 }
-
 export interface MaterialAdmissionRegistryLike {
   readonly shaderRegistry?: MaterialAdmissionShaderRegistryLike | undefined;
   getMaterialArtifact?(identifier: string): MaterialArtifactLike | undefined;
@@ -141,7 +133,6 @@ export interface MaterialAdmissionRegistryLike {
   };
   guidOf?(handle: AssetHandle): string | undefined;
 }
-
 export interface MaterialSelectionHooks {
   assertStaticSelection?(
     staticSwitches: MaterialAsset['staticSwitches'],
@@ -166,7 +157,6 @@ export interface MaterialSelectionHooks {
     vertexColorAvailable: boolean,
   ): unknown;
 }
-
 export interface UncookedMaterialFailure {
   readonly revision: number;
   readonly error: Error & {
@@ -179,7 +169,6 @@ export interface UncookedMaterialFailure {
   readonly pass?: string | undefined;
   readonly context?: MaterialCookRasterContextLike | undefined;
 }
-
 export interface ReplicaMaterialSlotStatus {
   readonly sourceEntity?: number | undefined;
   readonly resolveSourceHandle?: ((localHandle: number) => number | undefined) | undefined;
@@ -192,14 +181,11 @@ export interface ReplicaMaterialSlotStatus {
       }
     | undefined;
 }
-
 export type ReplicaMaterialSlotResolver = (
   localEntity: number,
   slotIndex: number,
 ) => ReplicaMaterialSlotStatus | undefined;
-
 const replicaMaterialSlotResolvers = new WeakMap<object, ReplicaMaterialSlotResolver>();
-
 export function setReplicaMaterialSlotResolver(
   world: object,
   resolver: ReplicaMaterialSlotResolver | undefined,
@@ -207,13 +193,11 @@ export function setReplicaMaterialSlotResolver(
   if (resolver === undefined) replicaMaterialSlotResolvers.delete(world);
   else replicaMaterialSlotResolvers.set(world, resolver);
 }
-
 export function getReplicaMaterialSlotResolver(
   world: object,
 ): ReplicaMaterialSlotResolver | undefined {
   return replicaMaterialSlotResolvers.get(world);
 }
-
 export function getMaterialProjectionSafe(
   registry: MaterialAdmissionRegistryLike | undefined,
   key: number,
@@ -232,7 +216,6 @@ export function getMaterialProjectionSafe(
   }
   return undefined;
 }
-
 export function readRegistryMaterialArtifact(
   registry: MaterialAdmissionRegistryLike,
   artifactKey: string,
@@ -243,7 +226,6 @@ export function readRegistryMaterialArtifact(
   if (found?.ok === true && found.value !== undefined) return found.value;
   return registry.shaderRegistry?.materialArtifact?.(artifactKey);
 }
-
 export function compilesOn(
   context: { readonly backend?: string | undefined; readonly capability?: string | undefined },
   device: Pick<MaterialCookRasterContextLike, 'backend' | 'capability'>,
@@ -253,7 +235,6 @@ export function compilesOn(
   }
   return context.backend !== 'webgl2';
 }
-
 function selectPreferredProgramForDevice(
   programs: readonly MaterialProjectionProgramLike[] | undefined,
   device: Pick<MaterialCookRasterContextLike, 'backend' | 'capability'>,
@@ -276,7 +257,6 @@ function selectPreferredProgramForDevice(
     fitting[0]
   )?.specializationKey;
 }
-
 function readInstalledMaterialMetadata(
   registry: MaterialAdmissionRegistryLike,
   artifactKey: string,
@@ -293,7 +273,6 @@ function readInstalledMaterialMetadata(
   }
   return shaderReg?.materialArtifact?.(artifactKey)?.metadata;
 }
-
 function scanInstalledPassArtifactKey(
   registry: MaterialAdmissionRegistryLike,
   templateId: string | undefined,
@@ -313,7 +292,6 @@ function scanInstalledPassArtifactKey(
   }
   return fallbackKey;
 }
-
 function resolveDeclaredPassProgramKey(
   registry: MaterialAdmissionRegistryLike,
   proj: MaterialProjectionLike | undefined,
@@ -324,7 +302,6 @@ function resolveDeclaredPassProgramKey(
 ): string | undefined {
   const explicitCooked = (pass as { readonly cookedProgramKey?: unknown }).cookedProgramKey;
   if (typeof explicitCooked === 'string' && explicitCooked.length > 0) return explicitCooked;
-
   const projPass =
     proj?.passes?.find((p) => p.name !== undefined && p.name === pass.name) ??
     proj?.passes?.[passIndex];
@@ -355,7 +332,6 @@ function resolveDeclaredPassProgramKey(
     )
   );
 }
-
 function resolveSinglePassFallbackKey(
   proj: MaterialProjectionLike | undefined,
   device: MaterialCookRasterContextLike,
@@ -376,7 +352,6 @@ function resolveSinglePassFallbackKey(
     selectPreferredProgramForDevice(allPrograms, device)
   );
 }
-
 export function resolvePassCookedArtifactKey(
   registry: MaterialAdmissionRegistryLike | undefined,
   key: number,
@@ -406,7 +381,6 @@ export function resolvePassCookedArtifactKey(
   }
   return undefined;
 }
-
 function readMaterialArtifactSource(art: MaterialArtifactLike | undefined): string | undefined {
   if (art === undefined) return undefined;
   if (typeof art.source === 'string' && art.source.length > 0) return art.source;
@@ -417,13 +391,11 @@ function readMaterialArtifactSource(art: MaterialArtifactLike | undefined): stri
   }
   return undefined;
 }
-
 function resolveShadowVertexEntry(explicitEntry: string | undefined, source: string): string {
   if (typeof explicitEntry === 'string' && explicitEntry.length > 0) return explicitEntry;
   const vsMatch = /@vertex\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(source);
   return vsMatch?.[1] ?? 'vs_main';
 }
-
 function cookedShadowArtifact(
   registry: MaterialAdmissionRegistryLike,
   key: string,
@@ -434,7 +406,6 @@ function cookedShadowArtifact(
     ? undefined
     : { key, source, vertexEntry: resolveShadowVertexEntry(entry, source) };
 }
-
 function installedShadowArtifact(
   registry: MaterialAdmissionRegistryLike,
   templateId: string | undefined,
@@ -457,10 +428,8 @@ function installedShadowArtifact(
   }
   return fallback;
 }
-
 const CUSTOM_SHADOW_WGSL_PATTERN =
   /\b(?:deform_vertex|displace_vertex|evaluate_displacement|discard)\b/;
-
 function isOpaqueUndeformedStandardSurfaceShadow(
   asset: MaterialAsset,
   shadowPass: NonNullable<MaterialAsset['passes']>[number] | undefined,
@@ -486,7 +455,6 @@ function isOpaqueUndeformedStandardSurfaceShadow(
   }
   return true;
 }
-
 function trySelectHookedShadowArtifact(
   registry: MaterialAdmissionRegistryLike,
   proj: MaterialProjectionLike | undefined,
@@ -513,7 +481,6 @@ function trySelectHookedShadowArtifact(
     return undefined;
   }
 }
-
 export function resolveShadowCasterCookedArtifact(
   registry: MaterialAdmissionRegistryLike | undefined,
   key: number,
@@ -560,7 +527,6 @@ export function resolveShadowCasterCookedArtifact(
     device,
   );
 }
-
 function resolveMaterialGuidLabel(
   registry: MaterialAdmissionRegistryLike | undefined,
   key: number,
@@ -572,7 +538,6 @@ function resolveMaterialGuidLabel(
   const byHandle = registry?.guidOf?.(key as AssetHandle);
   return typeof byHandle === 'string' && byHandle.length > 0 ? byHandle : undefined;
 }
-
 function toUncookedFailure(
   revision: number,
   cause: unknown,
@@ -593,9 +558,7 @@ function toUncookedFailure(
     context: detailCtx,
   };
 }
-
 const COOKED_ONLY_PARAMETERS: ReadonlySet<string> = new Set(['planarReflection']);
-
 const BUILTIN_SURFACE_MODULES: ReadonlySet<string> = new Set([
   '',
   'forgeax::standard_surface',
@@ -604,11 +567,19 @@ const BUILTIN_SURFACE_MODULES: ReadonlySet<string> = new Set([
   'forgeax_material::default_standard_surface',
   'forgeax::default-standard-pbr',
 ]);
-
+function hasInlineSurfaceWgsl(asset: MaterialAsset | undefined): boolean {
+  if (asset === undefined) return false;
+  for (const p of asset.passes ?? []) {
+    const raw = (p.renderState?.tags as Readonly<Record<string, unknown>> | undefined)?.SurfaceWgsl;
+    if (typeof raw === 'string' && raw.trim().length > 0) return true;
+  }
+  return false;
+}
 function hasDirectUnpublishedSurfaceSource(
   registry: MaterialAdmissionRegistryLike | undefined,
   asset: MaterialAsset,
 ): boolean {
+  if (hasInlineSurfaceWgsl(asset)) return true;
   const templates = registry?.shaderRegistry?.shaderTemplateSources?.();
   if (templates === undefined) return false;
   const modules = new Set<string>();
@@ -624,13 +595,13 @@ function hasDirectUnpublishedSurfaceSource(
   }
   return true;
 }
-
 function assertMaterialCookedParameters(
   parameters: readonly { readonly name: string }[] | undefined,
   projection: MaterialProjectionLike | undefined,
   material = '<runtime-material>',
+  asset?: MaterialAsset,
 ): void {
-  if (projection !== undefined) return;
+  if (projection !== undefined || isBuiltinStandardRuntimeSurface(asset)) return;
   const selection = (parameters ?? [])
     .filter((parameter) => COOKED_ONLY_PARAMETERS.has(parameter.name))
     .map((parameter) => `parameter:${parameter.name}`);
@@ -642,7 +613,6 @@ function assertMaterialCookedParameters(
   });
   throw Object.assign(new Error(error.message), error);
 }
-
 function programMatchesDeviceSlot(
   prog: MaterialProjectionProgramLike,
   device: MaterialCookRasterContextLike,
@@ -665,7 +635,6 @@ function programMatchesDeviceSlot(
   }
   return true;
 }
-
 function passHasDeviceCompatibleProgram(
   proj: MaterialProjectionLike,
   passName: string,
@@ -681,7 +650,6 @@ function passHasDeviceCompatibleProgram(
   }
   return false;
 }
-
 function probePassSelectionFailure(
   proj: MaterialProjectionLike,
   passName: string,
@@ -715,7 +683,6 @@ function probePassSelectionFailure(
   }
   return lastMiss;
 }
-
 function activeColorRasterPasses(asset: MaterialAsset) {
   return (asset.passes ?? []).filter(
     (pass) =>
@@ -724,7 +691,6 @@ function activeColorRasterPasses(asset: MaterialAsset) {
       materialPassLightMode(pass) !== 'ShadowCaster',
   );
 }
-
 export function validateDeviceMaterialAdmission(
   registry: MaterialAdmissionRegistryLike | undefined,
   key: number,
@@ -740,8 +706,9 @@ export function validateDeviceMaterialAdmission(
     const canCompileDirectOnWebGpu =
       proj === undefined &&
       preGuid === undefined &&
-      device.capability !== 'uniform-fallback' &&
-      hasDirectUnpublishedSurfaceSource(registry, asset);
+      (hasInlineSurfaceWgsl(asset) ||
+        (device.capability !== 'uniform-fallback' &&
+          hasDirectUnpublishedSurfaceSource(registry, asset)));
     if (!canCompileDirectOnWebGpu && hooks?.assertStaticSelection !== undefined) {
       hooks.assertStaticSelection(
         asset.staticSwitches,
@@ -750,7 +717,7 @@ export function validateDeviceMaterialAdmission(
         asset,
       );
     }
-    assertMaterialCookedParameters(asset.parameters, proj, preGuid ?? '<runtime-material>');
+    assertMaterialCookedParameters(asset.parameters, proj, preGuid ?? '<runtime-material>', asset);
   } catch (cause) {
     if (isMissingMaterialProgramError(cause)) {
       return toUncookedFailure(revision, cause, preGuid, device);
@@ -778,7 +745,6 @@ export function validateDeviceMaterialAdmission(
   }
   return undefined;
 }
-
 export function validateDeviceMaterialSlotForProjection(
   proj: MaterialProjectionLike,
   guid: string | undefined,
@@ -823,7 +789,6 @@ export function validateDeviceMaterialSlotForProjection(
   }
   return undefined;
 }
-
 export function buildSlotSpecializationDiagnosticError(
   failure: UncookedMaterialFailure,
   locator: {
@@ -874,11 +839,9 @@ export function buildSlotSpecializationDiagnosticError(
     detail,
   });
 }
-
 export class MaterialSlotDiagnosticTracker {
   private readonly active = new Map<string, string>();
   private readonly byEntity = new Map<number, Set<string>>();
-
   shouldEmit(
     entity: number,
     slot: number,
@@ -898,7 +861,6 @@ export class MaterialSlotDiagnosticTracker {
     slots.add(slotKey);
     return true;
   }
-
   clearSlot(entity: number, slot: number): void {
     if (this.active.size === 0) return;
     const slotKey = `${entity}:${slot}`;
@@ -909,7 +871,6 @@ export class MaterialSlotDiagnosticTracker {
       if (slots.size === 0) this.byEntity.delete(entity);
     }
   }
-
   forgetEntity(entity: number): void {
     if (this.byEntity.size === 0) return;
     const slots = this.byEntity.get(entity);
@@ -917,16 +878,13 @@ export class MaterialSlotDiagnosticTracker {
     for (const slotKey of slots) this.active.delete(slotKey);
     this.byEntity.delete(entity);
   }
-
   clear(): void {
     this.active.clear();
     this.byEntity.clear();
   }
 }
-
 export const WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE = 16;
 const STANDARD_PBR_SAMPLED_TEXTURES = 21;
-
 export interface MaterialSampledTextureBudget {
   readonly limit: number;
   readonly required: number;
@@ -934,7 +892,6 @@ export interface MaterialSampledTextureBudget {
   readonly conflicts: readonly string[];
   readonly parallax: 'none' | 'parallax' | 'normal-mapping';
 }
-
 function runtimeShaderIdForPass(module: string | undefined, passName?: string): string | undefined {
   if (
     passName === 'shadow-caster' &&
@@ -946,7 +903,6 @@ function runtimeShaderIdForPass(module: string | undefined, passName?: string): 
   if (module === 'forgeax_material::unlit') return 'forgeax::default-unlit';
   return module;
 }
-
 function selectPrimaryPassShaderId(passes: readonly MaterialPass[]): string | undefined {
   const pass =
     passes.find(
@@ -960,7 +916,6 @@ function selectPrimaryPassShaderId(passes: readonly MaterialPass[]): string | un
     ) ?? passes[0];
   return pass === undefined ? undefined : runtimeShaderIdForPass(pass.program.module, pass.name);
 }
-
 export function computeMaterialSampledTextureBudget(
   passes: readonly MaterialPass[],
   parameters: readonly MaterialParameter[] | undefined,
@@ -1012,7 +967,6 @@ import {
   DEFAULT_KERNEL_MATERIAL_KEY,
   DEFAULT_KERNEL_MATERIAL_MIRRORED_KEY,
 } from './scene-helpers.js';
-
 export interface BridgeSubmeshMaterialResolveParams<TWorld> {
   readonly world: TWorld;
   readonly entityNum: number;
@@ -1037,7 +991,6 @@ export interface BridgeSubmeshMaterialResolveParams<TWorld> {
   readonly replicaResolver: ReplicaMaterialSlotResolver | undefined;
   readonly emitError: (error: unknown) => void;
 }
-
 function handleReplicaDeferredBridgeSlot<TWorld>(
   params: BridgeSubmeshMaterialResolveParams<TWorld>,
   reportedEntity: number,
@@ -1075,7 +1028,6 @@ function handleReplicaDeferredBridgeSlot<TWorld>(
   }
   return true;
 }
-
 function admitExplicitBridgeSlot<TWorld>(
   params: BridgeSubmeshMaterialResolveParams<TWorld>,
   reportedEntity: number,
@@ -1133,9 +1085,7 @@ function admitExplicitBridgeSlot<TWorld>(
       )
     : rawKey;
 }
-
 const ensuredDefaultMaterials = new WeakMap<KernelSceneSource, Set<KernelResourceKey>>();
-
 function ensureBridgeDefaultMaterial(
   source: KernelSceneSource | undefined,
   mirrored: boolean,
@@ -1162,7 +1112,6 @@ function ensureBridgeDefaultMaterial(
   }
   return key;
 }
-
 export function resolveBridgeSubmeshMaterials<TWorld>(
   params: BridgeSubmeshMaterialResolveParams<TWorld>,
 ): { readonly matKeys: KernelResourceKey[]; readonly rawMatKeys: number[] } {
@@ -1170,7 +1119,9 @@ export function resolveBridgeSubmeshMaterials<TWorld>(
   const subMeta: readonly KernelBridgeSubmeshMeta[] | undefined =
     params.assetBridge?.getMeshSubmeshMeta(params.meshKey);
   const defs = params.assetBridge?.getMeshDefaultMaterials(params.meshKey);
-  const subCount = Math.max(1, subMeta?.length ?? 0, defs?.length ?? 0);
+  // Slot defaults may include materials used only by a finer cut. Emit one row per
+  // published section and look up its material by slot, even for a sparse slot set.
+  const subCount = Math.max(1, subMeta?.length ?? defs?.length ?? 0);
   const matKeys: KernelResourceKey[] = [];
   const rawMatKeys: number[] = [];
   for (let subIdx = 0; subIdx < subCount; subIdx++) {
@@ -1187,7 +1138,7 @@ export function resolveBridgeSubmeshMaterials<TWorld>(
       matKeys.push(0);
       continue;
     }
-    const fallbackHandle = explicitKey > 0 ? explicitHandle : defs?.[subIdx];
+    const fallbackHandle = explicitKey > 0 ? explicitHandle : defs?.[slotIdx];
     const rawKey = fallbackHandle === undefined ? 0 : Number(fallbackHandle);
     if (rawKey > 0 && Number.isFinite(rawKey)) {
       rawMatKeys.push(rawKey);
@@ -1212,7 +1163,6 @@ export function resolveBridgeSubmeshMaterials<TWorld>(
   }
   return { matKeys, rawMatKeys };
 }
-
 export interface TrackedCustomParamMaterialState {
   readonly shaderKey: KernelResourceKey;
   readonly usesTime: boolean;
@@ -1225,7 +1175,6 @@ export interface TrackedCustomParamMaterialState {
     Record<string, import('@forgeax/engine-types').MaterialValue | null | undefined>
   >;
 }
-
 export function hasUntrackedSnapshotOverride(registry: { readonly snapshot: unknown }): boolean {
   const proto = Object.getPrototypeOf(registry) as Record<string, unknown> | null;
   if (proto === null || proto === Object.prototype || typeof proto.snapshot !== 'function') {
@@ -1235,10 +1184,8 @@ export function hasUntrackedSnapshotOverride(registry: { readonly snapshot: unkn
   const fn = registry.snapshot;
   return typeof fn === 'function' && !('mock' in fn);
 }
-
 export class MaterialSlotValidationCache {
   private readonly results = new Map<string, UncookedMaterialFailure | null>();
-
   resolve(
     matKey: number,
     revision: number,
@@ -1266,7 +1213,6 @@ export class MaterialSlotValidationCache {
     this.results.set(cacheKey, failure ?? null);
     return failure;
   }
-
   invalidateMaterial(matKey: number): void {
     if (this.results.size === 0) return;
     const prefix = `${matKey}:`;
@@ -1274,12 +1220,10 @@ export class MaterialSlotValidationCache {
       if (key.startsWith(prefix)) this.results.delete(key);
     }
   }
-
   clear(): void {
     this.results.clear();
   }
 }
-
 export function selectForwardPassIndices(asset: MaterialAsset): readonly number[] {
   const passes = 'passes' in asset ? asset.passes : undefined;
   if (!Array.isArray(passes) || passes.length === 0) return [0];

@@ -21,7 +21,10 @@
 // Derivatives require uniform control flow, so callers sample it before any
 // discard or non-uniform branch.
 fn geometricNormalSpread(geometricNormalWS : vec3<f32>) -> f32 {
-  let n = normalize(geometricNormalWS);
+  return unitNormalSpread(normalize(geometricNormalWS));
+}
+
+fn unitNormalSpread(n: vec3<f32>) -> f32 {
   let spread = max(abs(dpdx(n)), abs(dpdy(n)));
   return max(max(spread.x, spread.y), spread.z);
 }

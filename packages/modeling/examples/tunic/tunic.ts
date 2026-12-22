@@ -37,7 +37,7 @@ export function buildTunic(session: SessionFactory = () => model()): Model {
   const m = session('tunic');
   // Body: a revolved torso, its chest moved forward by a symmetric soft selection.
   m.revolve({ points: TUNIC.profile, segments: 32, tag: 'body' });
-  m.translate(sel.tag('body').and(sel.near([0.06, 0.3, 0.11], 6)), [0, 0.006, 0.018], {
+  m.transform(sel.tag('body').and(sel.near([0.06, 0.3, 0.11], 6)), [1, 0, 0, 0, 0, 1, 0, 0.006, 0, 0, 1, 0.018], {
     falloff: { radius: 0.07, curve: 'smooth', distance: 'connected' },
     symmetry: 'x',
   });

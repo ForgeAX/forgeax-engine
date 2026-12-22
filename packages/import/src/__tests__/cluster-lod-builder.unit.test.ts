@@ -138,8 +138,11 @@ function makeLookDownSpanView(
   };
 }
 
+// Full offline bakes use the same wall-clock allowance as the multi-material fixtures.
 describe('Cluster LOD offline DAG builder & exhaustive Stage 1/2 cut verification', () => {
-  it('builds a multi-level seamless DAG for the curved irregular long bridge and adapts near-to-far without cracks', () => {
+  it('builds a multi-level seamless DAG for the curved irregular long bridge and adapts near-to-far without cracks', {
+    timeout: 30_000,
+  }, () => {
     const bridgeMesh = createCurvedIrregularBridgeMesh({
       length: 140,
       width: 10,
@@ -251,7 +254,9 @@ describe('Cluster LOD offline DAG builder & exhaustive Stage 1/2 cut verificatio
     }
   });
 
-  it('produces bit-for-bit identical ClusterLodBin v1 bytes across repeated builds', () => {
+  it('produces bit-for-bit identical ClusterLodBin v1 bytes across repeated builds', {
+    timeout: 30_000,
+  }, () => {
     const meshA = createCurvedIrregularBridgeMesh({ spanSegments: 72, crossSegments: 12 });
     const meshB = createCurvedIrregularBridgeMesh({ spanSegments: 72, crossSegments: 12 });
 

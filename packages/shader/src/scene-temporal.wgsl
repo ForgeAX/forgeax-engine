@@ -13,9 +13,9 @@ struct SceneTemporalV1 {
   reactive : f32,
   validDepth : bool,
   // The reserved [2, 3] range of the packed reactive lane carries motion
-  // invalidity. Valid samples keep reactive in [0, 1], including the
-  // legitimate fully-reactive value 1, so the two meanings cannot collide.
+  // invalidity, and adding +4.0 carries explicit pixel animation.
   motionValid : bool,
+  hasPixelAnimation : bool,
 };
 
 fn unpackSceneTemporalV1(packed : vec4<f32>) -> SceneTemporalV1 {
@@ -23,9 +23,11 @@ fn unpackSceneTemporalV1(packed : vec4<f32>) -> SceneTemporalV1 {
   let validDepth = !invalidDepth;
   let viewDepth = select(0.0, exp2(packed.z) - 1.0, validDepth);
   let motionUv = packed.xy;
-  let motionInvalid = packed.w >= 2.0;
-  let reactive = clamp(packed.w - select(0.0, 2.0, motionInvalid), 0.0, 1.0);
-  return SceneTemporalV1(motionUv, viewDepth, reactive, validDepth, !motionInvalid);
+  let hasPixelAnimation = packed.w >= 4.0;
+  let baseW = packed.w - select(0.0, 4.0, hasPixelAnimation);
+  let motionInvalid = packed.w >= 2.0 && baseW >= 2.0;
+  let reactive = saturate(packed.w - select(0.0, 4.0, hasPixelAnimation) - select(0.0, 2.0, motionInvalid));
+  return SceneTemporalV1(motionUv, viewDepth, reactive, validDepth, !motionInvalid, hasPixelAnimation);
 }
 
 fn sceneTemporalUv(clip : vec4<f32>) -> vec2<f32> {
@@ -103,6 +105,21 @@ fn packSceneTemporalV1(
   );
 }
 
+fn packSceneTemporalV1WithFlags(
+  currentClip : vec4<f32>,
+  previousClip : vec4<f32>,
+  temporalProjection : vec4<f32>,
+  reactive : f32,
+  motionValid : bool,
+  hasPixelAnimation : bool,
+) -> vec4<f32> {
+  return vec4<f32>(
+    sceneTemporalUv(currentClip) - sceneTemporalUv(previousClip),
+    sceneTemporalViewDepth(currentClip, temporalProjection),
+    saturate(reactive) + select(0.0, 2.0, !motionValid) + select(0.0, 4.0, hasPixelAnimation),
+  );
+}
+
 fn packSceneTemporalV1WithValidity(
   currentClip : vec4<f32>,
   previousClip : vec4<f32>,
@@ -110,10 +127,13 @@ fn packSceneTemporalV1WithValidity(
   reactive : f32,
   motionValid : bool,
 ) -> vec4<f32> {
-  return vec4<f32>(
-    sceneTemporalUv(currentClip) - sceneTemporalUv(previousClip),
-    sceneTemporalViewDepth(currentClip, temporalProjection),
-    clamp(reactive, 0.0, 1.0) + select(0.0, 2.0, !motionValid),
+  return packSceneTemporalV1WithFlags(
+    currentClip,
+    previousClip,
+    temporalProjection,
+    reactive,
+    motionValid,
+    false,
   );
 }
 
@@ -126,7 +146,7 @@ const SCENE_VELOCITY_INVALID_MOTION = 0xffffffffu;
 fn encodeSceneVelocity(motionUv: vec2<f32>) -> u32 {
   let ndc = motionUv * vec2<f32>(2.0, -2.0);
   let curved = sign(ndc) * sqrt(abs(ndc) * 2.0);
-  let encoded = clamp(curved * SCENE_VELOCITY_SCALE + SCENE_VELOCITY_BIAS, vec2<f32>(0.0), vec2<f32>(1.0));
+  let encoded = saturate(curved * SCENE_VELOCITY_SCALE + SCENE_VELOCITY_BIAS);
   // Reserve zero for unwritten pixels and the saturated endpoint for invalid history.
   return clamp(pack2x16unorm(encoded), 1u, SCENE_VELOCITY_INVALID_MOTION - 1u);
 }
@@ -143,8 +163,19 @@ const SCENE_VELOCITY_RESPONSIVE_BIT = 0x80000000u;
 const SCENE_VELOCITY_PIXEL_ANIM_BIT = 0x40000000u;
 const SCENE_VELOCITY_FLAG_MASK = 0xc0000000u;
 
+const SCENE_VELOCITY_REACTIVE_MASK = 0x0000000fu;
+const SCENE_VELOCITY_DEPTH_MASK = 0x3ffffff0u;
+
 fn sceneVelocityPreviousDepth(word: u32) -> f32 {
-  return bitcast<f32>((word & ~SCENE_VELOCITY_FLAG_MASK) - 1u);
+  let masked = word & SCENE_VELOCITY_DEPTH_MASK;
+  if (masked < 0x10u) {
+    return bitcast<f32>(max((word & ~SCENE_VELOCITY_FLAG_MASK), 1u) - 1u);
+  }
+  return bitcast<f32>(masked - 0x10u);
+}
+
+fn sceneVelocityHasPixelAnimation(word: u32) -> bool {
+  return word != SCENE_VELOCITY_INVALID_DEPTH && (word & SCENE_VELOCITY_PIXEL_ANIM_BIT) != 0u;
 }
 
 fn sceneVelocityReactive(word: u32) -> f32 {
@@ -154,25 +185,31 @@ fn sceneVelocityReactive(word: u32) -> f32 {
   if ((word & SCENE_VELOCITY_RESPONSIVE_BIT) != 0u) {
     return 1.0;
   }
-  return select(0.0, 0.85, (word & SCENE_VELOCITY_PIXEL_ANIM_BIT) != 0u);
+  let q4 = word & SCENE_VELOCITY_REACTIVE_MASK;
+  if ((word & SCENE_VELOCITY_DEPTH_MASK) < 0x10u) {
+    return select(0.0, 0.85, (word & SCENE_VELOCITY_PIXEL_ANIM_BIT) != 0u);
+  }
+  return f32(q4) * (1.0 / 15.0);
 }
 
 fn encodeSceneVelocityWithDepth(temporal: vec4<f32>, previousClip: vec4<f32>) -> vec2<u32> {
   let xy = encodeSceneVelocity(temporal.xy);
+  let unpacked = unpackSceneTemporalV1(temporal);
   let depth = previousClip.z / previousClip.w;
-  let valid = temporal.w < 2.0 && previousClip.w > 0.0 && previousClip.w < 1e30 && depth >= 0.0 && depth <= 1.0;
-  let responsive = select(
-    select(0u, SCENE_VELOCITY_PIXEL_ANIM_BIT, temporal.w > 0.0),
-    SCENE_VELOCITY_RESPONSIVE_BIT,
-    temporal.w >= 0.99,
-  );
-  let word = select(SCENE_VELOCITY_INVALID_DEPTH, (bitcast<u32>(max(depth, 0.0)) + 1u) | responsive, valid);
+  let valid = unpacked.motionValid && previousClip.w > 0.0 && previousClip.w < 1e30 && depth >= -1e-4 && depth <= 1.99;
+  let animBit = select(0u, SCENE_VELOCITY_PIXEL_ANIM_BIT, unpacked.hasPixelAnimation);
+  let qReactive = clamp(u32(round(unpacked.reactive * 15.0)), 0u, 15u);
+  let responsiveBits = animBit | select(qReactive, SCENE_VELOCITY_RESPONSIVE_BIT, unpacked.reactive >= 0.99);
+  let rawDepthBits = bitcast<u32>(max(depth, 0.0));
+  let roundedDepthBits = ((rawDepthBits + 8u) & SCENE_VELOCITY_DEPTH_MASK) + 0x10u;
+  let word = select(SCENE_VELOCITY_INVALID_DEPTH, roundedDepthBits | responsiveBits, valid);
   return vec2<u32>(xy, word);
 }
 
 fn encodeSceneVelocityRaster(temporal: vec4<f32>, previousClip: vec4<f32>) -> vec2<u32> {
   let packed = encodeSceneVelocityWithDepth(temporal, previousClip);
+  let unpacked = unpackSceneTemporalV1(temporal);
   // When R32Uint drops the depth word, mark rejection in the remaining word.
-  let invalidBasicMotion = !sceneVelocityWithDepthOutput && temporal.w >= 2.0;
+  let invalidBasicMotion = !sceneVelocityWithDepthOutput && !unpacked.motionValid;
   return vec2<u32>(select(packed.x, SCENE_VELOCITY_INVALID_MOTION, invalidBasicMotion), packed.y);
 }

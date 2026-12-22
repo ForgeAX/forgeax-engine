@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { decodeMeshBinary } from '@forgeax/engine-geometry';
 import { buildScriptablePack, createStandardAssetOutputProducerRegistry } from '@forgeax/engine-import';
-import { createMeshJobCooker } from '@forgeax/engine-modeling';
+import { createMeshJobCooker } from '@forgeax/engine-modeling/tools';
 import { AssetGuid } from '@forgeax/engine-pack/source';
 import { loadScriptablePack } from '@forgeax/engine-pack/source-node';
 import { describe, expect, it } from 'vitest';

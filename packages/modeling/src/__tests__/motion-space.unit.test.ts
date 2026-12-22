@@ -1,7 +1,9 @@
+import { liveRustMeshCount } from '@forgeax/modeling-kernel';
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import { sweepOverlap } from '../motion-space';
+import { rotateMatrix } from '../recipes/index';
 import { type PosePath, rig } from '../rig';
 import { sel } from '../selectors';
 import { draft } from '../shell';
@@ -13,7 +15,7 @@ function bars(offsets: readonly number[]) {
   const m = model();
   for (const [k, deg] of offsets.entries()) {
     m.box({ size: [0.2, 0.04, 0.04], center: [0.2, 0, 0], label: `bar${k}` });
-    if (deg !== 0) m.rotate(sel.createdBy(`bar${k}`), 'y', deg);
+    if (deg !== 0) m.transform(sel.createdBy(`bar${k}`), rotateMatrix('y', deg));
   }
   const r = rig(m, {
     joints: [
@@ -41,7 +43,9 @@ describe('rig.sweep', () => {
         { u: 1, pose: { hinge0: 360 } },
       ],
     };
+    const live = liveRustMeshCount();
     const s = r.sweep(path, { voxel: VOXEL });
+    expect(liveRustMeshCount()).toBe(live);
     if (!s.ok) throw s.error;
     // The annulus 0.1 <= radius <= hypot(0.3, 0.02), |y| <= 0.02.
     const outer = Math.hypot(0.3, 0.02);
@@ -172,7 +176,7 @@ describe('draft and release', () => {
     // Box sides along the direction are critical, rounding notwithstanding.
     const box = model();
     box.box({ size: [0.1, 0.1, 0.1] });
-    box.rotate(sel.all(), 'y', 30);
+    box.transform(sel.all(), rotateMatrix('y', 30));
     const walls = draft(box, { direction: [0, 1, 0] });
     expect(walls.ok && walls.value.critical.length).toBe(4);
     expect(walls.ok && walls.value.undercut.length).toBe(1);

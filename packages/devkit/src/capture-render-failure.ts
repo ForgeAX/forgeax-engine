@@ -37,7 +37,7 @@ export function captureRenderFailure(
     const message = error.message.replace(/\s+/g, ' ').trim();
     return {
       reason: 'renderer-error',
-      hint: `${what}; the canvas is not presented (${error.code} at frame ${error.frame}, ${error.count} since start): ${message.length > 160 ? `${message.slice(0, 159)}…` : message} See skills/forgeax-engine-rhi-debug.`,
+      hint: `${what}; the canvas is not presented (${error.code} at frame ${error.frame}, ${error.count} since start): ${message.length > 160 ? `${message.slice(0, 159)}…` : message} See skills/forgeax-engine-authoring/references/features/tooling-rhi-debug-capture.md.`,
     };
   }
   if (!record.pixels.rendered)

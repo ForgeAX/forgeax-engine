@@ -1,6 +1,7 @@
 // Temporal, Dynamic Resolution, Motion Blur, and Recovery inspection helpers for KernelCompatRenderer.
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { Camera, DynamicResolution, getActiveCamera, MotionBlur } from '@forgeax/engine-render';
 
 export interface CompatTemporalWorldState {
@@ -41,8 +42,7 @@ export function inspectWorldTemporalState(
   let found = false;
   q.value.forEach((row) => {
     if (found) return;
-    const cam = row.get(Camera);
-    if ((cam.target ?? 0) !== 0) return;
+    if ((world[worldRead].getFieldValue(row.entity, Camera, 'target') ?? 0) !== 0) return;
     found = true;
     const drs = row.get(DynamicResolution);
     const drsActive = isTemporal && drs !== undefined;
@@ -51,7 +51,7 @@ export function inspectWorldTemporalState(
     const clampedScale = Math.max(0.5, Math.min(1, minScale));
     const mb = row.get(MotionBlur);
     const motionBlur =
-      cam.postProcessing !== false &&
+      world[worldRead].getFieldValue(row.entity, Camera, 'postProcessing') !== 0 &&
       mb !== undefined &&
       mb.shutterAngle > 0 &&
       mb.maxRadiusPixels > 0
@@ -125,12 +125,11 @@ function readCameraIdentityAndHistoryVersion(
     if (targetKey !== undefined) {
       if (entityNum !== targetKey) return;
     } else {
-      const cam = row.get(Camera);
-      if ((cam.target ?? 0) !== 0) return;
+      if ((world[worldRead].getFieldValue(row.entity, Camera, 'target') ?? 0) !== 0) return;
     }
     found = true;
     viewIdentity = `camera:${entityNum}`;
-    historyVersion = row.get(Camera).historyVersion ?? 0;
+    historyVersion = world[worldRead].getFieldValue(row.entity, Camera, 'historyVersion') ?? 0;
   });
   return { viewIdentity, historyVersion };
 }
@@ -161,8 +160,7 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
       | undefined;
     q.value.forEach((row) => {
       if (found !== undefined) return;
-      const cam = row.get(Camera);
-      if ((cam.target ?? 0) !== 0) return;
+      if ((world[worldRead].getFieldValue(row.entity, Camera, 'target') ?? 0) !== 0) return;
       const drs = row.get(DynamicResolution);
       const minScale = Math.max(0.5, Math.min(1, Number.isFinite(drs.minScale) ? drs.minScale : 1));
       const maxScale = Math.max(

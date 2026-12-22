@@ -1,6 +1,7 @@
-import { PLANAR_MIP_DOWNSAMPLE_WGSL } from '../../kernel/index.js';
+import { PLANAR_DEPTH_PREFILTER_WGSL, PLANAR_MIP_DOWNSAMPLE_WGSL } from '../../kernel/index.js';
+import type { FrameRecorder } from '../command-stream.js';
 
-export { PLANAR_MIP_DOWNSAMPLE_WGSL };
+export { PLANAR_DEPTH_PREFILTER_WGSL, PLANAR_MIP_DOWNSAMPLE_WGSL };
 
 // Planar Reflection KernelRenderFeature on KernelRenderGraph:
 //   - Inline mode (`inlineBinding: true` or `targets.extras['planar-reflection-inline']`):
@@ -83,6 +84,47 @@ export interface PlanarReflectionKernelFeatureHandle {
   /** Returns `true` when the legacy full-res HDR copy overlay is retired in favor of inline bindings. */
   isInlineBindingActive(): boolean;
   dispose(): void;
+}
+
+export interface PlanarPrefilterMipGenDesc {
+  readonly textureId: TextureId;
+  readonly mipLevelCount: number;
+  readonly format?: GPUTextureFormat | undefined;
+}
+
+/**
+ * Records sequential 13-tap Jimenez prefilter downsample passes (`level - 1 -> level`)
+ * directly onto a `FrameRecorder` for a mipmapped planar reflection capture texture.
+ */
+export function recordPlanarPrefilterMipPasses(
+  rec: FrameRecorder,
+  shaderId: ShaderProgramId,
+  samplerId: SamplerId,
+  desc: PlanarPrefilterMipGenDesc,
+  labelId?: number,
+): void {
+  const levels = Math.max(1, desc.mipLevelCount | 0);
+  for (let level = 1; level < levels; level++) {
+    const bgId = rec
+      .beginBindingSet()
+      .bindTextureView(0, desc.textureId, { baseMipLevel: level - 1, mipLevelCount: 1 })
+      .bindSampler(1, samplerId)
+      .finish();
+    rec.beginRenderPass({
+      ...(labelId !== undefined ? { labelId } : {}),
+      colorAttachments: [
+        {
+          texture: desc.textureId,
+          mipLevel: level,
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearColor: [0, 0, 0, 0],
+        },
+      ],
+    });
+    rec.drawFullscreen(shaderId, bgId);
+    rec.endRenderPass();
+  }
 }
 
 export interface InstallPlanarMipPassesOptions {
@@ -168,12 +210,12 @@ const FULL_PACKED_GBUF_DECODE_WGSL = `  let n_dims = vec2<i32>(textureDimensions
   }
   let nr = decodeStandardGBufferNormal(packed_n);
   let world_n = nr.xyz;
-  let roughness = clamp(nr.w, 0.0, 1.0);
+  let roughness = saturate(nr.w);
   let a_dims = vec2<i32>(textureDimensions(t_gbuf_albedo, 0));
   let ap = clamp(vec2<i32>(in.uv * vec2<f32>(a_dims)), vec2<i32>(0), a_dims - vec2<i32>(1));
   let albedo_metallic = decodeStandardReflectance(textureLoad(t_gbuf_albedo, ap, 0).r);
   let albedo = albedo_metallic.rgb;
-  let metallic = clamp(albedo_metallic.a, 0.0, 1.0);
+  let metallic = saturate(albedo_metallic.a);
   let s_dims = vec2<i32>(textureDimensions(t_gbuf_specular, 0));
   let sp = clamp(vec2<i32>(in.uv * vec2<f32>(s_dims)), vec2<i32>(0), s_dims - vec2<i32>(1));
   let refl_dec = decodeStandardGBufferReflectance(albedo_metallic, textureLoad(t_gbuf_specular, sp, 0).r, packed_n);
@@ -190,9 +232,9 @@ const COMPACT_PACKED_GBUF_DECODE_WGSL = `  let n_dims = vec2<i32>(textureDimensi
   }
   let world_n = decodeStandardGBufferNormal(vec2<u32>(gb_a, 0u)).xyz;
   let gb_b_unorm = unpack4x8unorm(gb_b);
-  let metallic = clamp(gb_b_unorm.x, 0.0, 1.0);
+  let metallic = saturate(gb_b_unorm.x);
   let dielectric_f0 = gb_b_unorm.y * 0.08;
-  let roughness = clamp(gb_b_unorm.z, 0.0, 1.0);
+  let roughness = saturate(gb_b_unorm.z);
   let a_dims = vec2<i32>(textureDimensions(t_gbuf_albedo, 0));
   let ap = clamp(vec2<i32>(in.uv * vec2<f32>(a_dims)), vec2<i32>(0), a_dims - vec2<i32>(1));
   let gb_c = textureLoad(t_gbuf_albedo, ap, 0).r;

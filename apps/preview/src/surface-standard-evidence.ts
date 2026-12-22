@@ -16,17 +16,12 @@ import {
 } from '@forgeax/engine-render';
 import { defaultAssetDecoderContributions } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
-import {
-  assetGuid,
-  PACKAGE_IDS,
-  RUSTED_IRON_MATERIAL_GUID,
-} from '../../../templates/game-3d/assets/shared/asset-refs';
-import { surfaceEvidenceGuid } from './surface-standard-evidence-identity';
+import { assetGuid, PACKAGE_IDS } from '../../../templates/game-3d/assets/shared/asset-refs';
+import { RUSTED_IRON_EVIDENCE, surfaceEvidenceGuid } from './surface-standard-evidence-identity';
 
 const DEFAULT_PHYSICAL_SOURCE_KEY = 'material/painted-evidence';
-const CUSTOM_PHYSICAL_SOURCE_KEY = 'material/rusted-iron-custom-physical';
 const DEFAULT_BASE_GUID = AssetGuid.format(assetGuid(PACKAGE_IDS.materials, 'material/ground'));
-const CUSTOM_BASE_GUID = AssetGuid.format(RUSTED_IRON_MATERIAL_GUID);
+const CUSTOM_BASE_GUID = surfaceEvidenceGuid(RUSTED_IRON_EVIDENCE.base);
 
 const CELLS = [
   {
@@ -39,7 +34,7 @@ const CELLS = [
   {
     id: 'custom-base',
     guid: CUSTOM_BASE_GUID,
-    sourceKey: 'material/rusted-iron',
+    sourceKey: `${RUSTED_IRON_EVIDENCE.sources[0]}#${RUSTED_IRON_EVIDENCE.base}`,
     pass: 'deferred',
     rootPlan: 'base-deferred',
   },
@@ -52,9 +47,8 @@ const CELLS = [
   },
   {
     id: 'custom-physical',
-    guid: surfaceEvidenceGuid(CUSTOM_PHYSICAL_SOURCE_KEY),
-    sourceKey:
-      'apps/preview/assets/surface-standard-evidence.pack.ts#material/rusted-iron-custom-physical',
+    guid: surfaceEvidenceGuid(RUSTED_IRON_EVIDENCE.physical),
+    sourceKey: `${RUSTED_IRON_EVIDENCE.sources[0]}#${RUSTED_IRON_EVIDENCE.physical}`,
     pass: 'forward',
     rootPlan: 'physical-forward',
   },
@@ -127,17 +121,8 @@ async function exportPixels(
 }
 
 function sourceClosureFor(cell: (typeof CELLS)[number]): readonly string[] {
-  if (cell.id === 'custom-base') {
-    return [
-      'templates/game-3d/assets/materials.pack.ts',
-      'templates/game-3d/assets/shaders/rusted-iron.wgsl',
-    ];
-  }
-  if (cell.id === 'custom-physical') {
-    return [
-      'apps/preview/assets/surface-standard-evidence.pack.ts',
-      'templates/game-3d/assets/shaders/rusted-iron.wgsl',
-    ];
+  if (cell.id === 'custom-base' || cell.id === 'custom-physical') {
+    return RUSTED_IRON_EVIDENCE.sources;
   }
   if (cell.id === 'default-physical') {
     return ['apps/preview/assets/surface-standard-evidence.pack.ts'];

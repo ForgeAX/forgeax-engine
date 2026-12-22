@@ -395,7 +395,7 @@ function main() {
     throw new Error('Schema codegen drift detected; run `pnpm --filter @forgeax/engine-native-runtime codegen`.');
   }
 
-  if (plan.features.includes('codec')) {
+  if (plan.features.includes('codec') || plan.features.includes('c-abi-only')) {
     ensureCodecVendors();
   }
   // Cargo resolves all path dependencies in Cargo.toml even when optional physics features are disabled.

@@ -481,7 +481,24 @@ export const DirectionalShadowFilterValue = Object.freeze({
   pcssHigh: 5,
   pcfVogel: 6,
   pcfSoft: 7,
+  pcfMobile3: 8,
 } as const);
+
+// Serialized explicit filters, including Vogel, must survive a device change.
+export const DirectionalShadowFilterChoice = Object.freeze({
+  ...DirectionalShadowFilterValue,
+  auto: 255,
+} as const);
+
+export function resolveDirectionalShadowFilter(
+  value: number,
+  fallback: keyof typeof DirectionalShadowFilterValue = 'pcfVogel',
+): number {
+  return value === DirectionalShadowFilterChoice.auto
+    ? DirectionalShadowFilterValue[fallback]
+    : value;
+}
+
 export const LIGHTING_CHANNELS_DEFAULT = 0xffffffff;
 export function validateChannelMask(
   value: number,
@@ -712,81 +729,97 @@ export function resolveLensFlare(
   });
 }
 
-export interface LightShaftsDataLike {
-  intensity: number;
-  threshold: number;
-  maxBrightness: number;
-  falloffRadius: number;
-  occlusionDepthRange: number;
-  samples: number;
-  tint: Float32Array;
+export interface DirectionalLightShafts {
+  readonly lightShaftOcclusion: boolean;
+  readonly occlusionMaskDarkness: number;
+  readonly occlusionDepthRange: number;
+  readonly lightShaftBloom: boolean;
+  readonly bloomScale: number;
+  readonly bloomThreshold: number;
+  readonly bloomMaxBrightness: number;
+  readonly bloomTint: ArrayLike<number>;
+  readonly lightShaftOverrideDirection: ArrayLike<number>;
 }
-export type LightShaftsSnapshot = Readonly<
-  Record<
-    | 'intensity'
-    | 'threshold'
-    | 'maxBrightness'
-    | 'falloffRadius'
-    | 'occlusionDepthRange'
-    | 'samples',
-    number
-  >
-> & { readonly tint: readonly [number, number, number] };
-export const LIGHT_SHAFTS_BOUNDS = {
-  intensity: [0, 64],
-  threshold: [0, 65504],
-  maxBrightness: [0, 65504],
-  falloffRadius: [0.05, 4],
-  occlusionDepthRange: [1, 1e7],
-  samples: [4, 64],
-  tint: [0, 64],
-} as const satisfies Record<keyof LightShaftsDataLike, readonly [number, number]>;
-const LIGHT_SHAFTS_SCALAR_FIELDS = [
-  'intensity',
-  'threshold',
-  'maxBrightness',
-  'falloffRadius',
-  'occlusionDepthRange',
-  'samples',
-] as const;
-export function resolveLightShafts(
-  input: LightShaftsDataLike | undefined,
-): Result<LightShaftsSnapshot | undefined, LightShaftsInvalidParameterError> {
-  if (input === undefined) return ok(undefined);
-  const outOfRange = (v: number, [min, max]: readonly [number, number]) =>
-    !Number.isFinite(v) || v < min || v > max;
-  for (const field of LIGHT_SHAFTS_SCALAR_FIELDS) {
-    const bounds = LIGHT_SHAFTS_BOUNDS[field];
-    const value = input[field];
-    if (outOfRange(value, bounds) || (field === 'samples' && !Number.isInteger(value)))
-      return err(new LightShaftsInvalidParameterError(field, value, bounds[0], bounds[1]));
+
+export const DIRECTIONAL_LIGHT_SHAFT_DEFAULTS = Object.freeze({
+  lightShaftOcclusion: false,
+  occlusionMaskDarkness: 0.05,
+  occlusionDepthRange: 1000,
+  lightShaftBloom: false,
+  bloomScale: 0.2,
+  bloomThreshold: 0,
+  bloomMaxBrightness: 100,
+  bloomTint: Object.freeze([1, 1, 1] as const),
+  lightShaftOverrideDirection: Object.freeze([0, 0, 0] as const),
+} as const satisfies DirectionalLightShafts);
+
+const DIRECTIONAL_LIGHT_SHAFT_BOUNDS = {
+  occlusionMaskDarkness: [0, 1],
+  occlusionDepthRange: [0, 1e7],
+  bloomScale: [0, 65504],
+  bloomThreshold: [0, 65504],
+  bloomMaxBrightness: [0, 65504],
+} as const;
+const DIRECTIONAL_LIGHT_SHAFT_SCALAR_FIELDS = Object.keys(
+  DIRECTIONAL_LIGHT_SHAFT_BOUNDS,
+) as (keyof typeof DIRECTIONAL_LIGHT_SHAFT_BOUNDS)[];
+
+export function validateDirectionalLightShafts(
+  light: DirectionalLightShafts,
+): Result<void, LightShaftsInvalidParameterError> {
+  for (const field of DIRECTIONAL_LIGHT_SHAFT_SCALAR_FIELDS) {
+    const value = light[field];
+    const [min, max] = DIRECTIONAL_LIGHT_SHAFT_BOUNDS[field];
+    if (
+      !Number.isFinite(value) ||
+      value < min ||
+      value > max ||
+      (field === 'occlusionDepthRange' && value === 0)
+    )
+      return err(new LightShaftsInvalidParameterError(field, value, min, max));
   }
-  for (const value of input.tint)
-    if (outOfRange(value, LIGHT_SHAFTS_BOUNDS.tint))
+  for (let i = 0; i < 3; i++) {
+    const tint = light.bloomTint[i] ?? Number.NaN;
+    if (!Number.isFinite(tint) || tint < 0 || tint > 65504)
+      return err(new LightShaftsInvalidParameterError('bloomTint', tint, 0, 65504));
+    const v = light.lightShaftOverrideDirection[i] ?? Number.NaN;
+    if (!Number.isFinite(v))
       return err(
         new LightShaftsInvalidParameterError(
-          'tint',
-          value,
-          LIGHT_SHAFTS_BOUNDS.tint[0],
-          LIGHT_SHAFTS_BOUNDS.tint[1],
+          'lightShaftOverrideDirection',
+          v,
+          -Number.MAX_VALUE,
+          Number.MAX_VALUE,
         ),
       );
-  const tint: [number, number, number] = [
-    input.tint[0] ?? 0,
-    input.tint[1] ?? 0,
-    input.tint[2] ?? 0,
-  ];
-  if (input.intensity === 0 || input.maxBrightness === 0 || tint.every((value) => value === 0))
-    return ok(undefined);
-  return ok({
-    intensity: input.intensity,
-    threshold: input.threshold,
-    maxBrightness: input.maxBrightness,
-    falloffRadius: input.falloffRadius,
-    occlusionDepthRange: input.occlusionDepthRange,
-    samples: input.samples,
-    tint,
-  });
+  }
+  return ok(undefined);
+}
+
+export function resolveDirectionalLightShafts(
+  input: { [K in keyof DirectionalLightShafts]?: DirectionalLightShafts[K] | undefined },
+): Result<DirectionalLightShafts | undefined, LightShaftsInvalidParameterError> {
+  if (!input.lightShaftOcclusion && !input.lightShaftBloom) return ok(undefined);
+  const fields = DIRECTIONAL_LIGHT_SHAFT_DEFAULTS;
+  const light = {
+    lightShaftOcclusion: input.lightShaftOcclusion === true && input.occlusionMaskDarkness !== 1,
+    occlusionMaskDarkness: input.occlusionMaskDarkness ?? fields.occlusionMaskDarkness,
+    occlusionDepthRange: input.occlusionDepthRange ?? fields.occlusionDepthRange,
+    lightShaftBloom:
+      input.lightShaftBloom === true &&
+      input.bloomScale !== 0 &&
+      input.bloomMaxBrightness !== 0 &&
+      !(input.bloomTint?.[0] === 0 && input.bloomTint[1] === 0 && input.bloomTint[2] === 0),
+    bloomScale: input.bloomScale ?? fields.bloomScale,
+    bloomThreshold: input.bloomThreshold ?? fields.bloomThreshold,
+    bloomMaxBrightness: input.bloomMaxBrightness ?? fields.bloomMaxBrightness,
+    bloomTint: input.bloomTint ?? fields.bloomTint,
+    lightShaftOverrideDirection:
+      input.lightShaftOverrideDirection ?? fields.lightShaftOverrideDirection,
+  };
+  if (!light.lightShaftOcclusion && !light.lightShaftBloom) return ok(undefined);
+  const valid = validateDirectionalLightShafts(light);
+  return valid.ok ? ok(light) : valid;
 }
 
 // === Light helpers ===
@@ -1006,13 +1039,13 @@ export function validateDirectionalLightData(
   const shadowDistance = numField(data, 'shadowDistance', 100);
   if (shadowDistance <= 0) return shadowLowerBound('shadowDistance', shadowDistance, 0, '>');
   const shadowFilter = numField(data, 'shadowFilter', 6);
-  const allowedFilters = Object.values(DirectionalShadowFilterValue);
+  const allowedFilters = Object.values(DirectionalShadowFilterChoice);
   if (!Number.isFinite(shadowFilter) || !allowedFilters.includes(shadowFilter as never))
     return shadowAllowed(
       'shadowFilter',
       shadowFilter,
       allowedFilters,
-      'one of [pcf1, pcf3, pcf5, pcssMedium, pcssHigh, pcfVogel, pcfSoft, variance]',
+      `one of [${Object.keys(DirectionalShadowFilterChoice).join(', ')}]`,
     );
   return validateDirectionalPcssParams(data, shadowFilter);
 }

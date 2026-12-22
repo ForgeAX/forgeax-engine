@@ -7,7 +7,7 @@ struct VolumeTemporalView {
 };
 struct VolumeParams {
   bounds_min : vec4<f32>, bounds_max : vec4<f32>, extinction : vec4<f32>, albedo : vec4<f32>,
-  emission : vec4<f32>, light_direction : vec4<f32>, light_color : vec4<f32>, optics : vec4<f32>,
+  emission : vec4<f32>, light_direction : vec3<f32>, global_view_depth : f32, light_color : vec4<f32>, optics : vec4<f32>,
   simulation : vec4<f32>,
 };
 
@@ -17,28 +17,62 @@ struct VolumeParams {
 @group(0) @binding(3) var<uniform> volume_params : VolumeParams;
 @group(0) @binding(4) var<uniform> volume_view : VolumeTemporalView;
 
-fn bilinear(uv : vec2<f32>, size : vec2<u32>) -> vec4<f32> {
-  let p = uv * vec2<f32>(size) - vec2<f32>(0.5);
-  let base = vec2<i32>(floor(p));
-  let f = fract(p);
-  let max_coord = vec2<i32>(size) - vec2<i32>(1);
-  let c00 = textureLoad(accepted, clamp(base, vec2<i32>(0), max_coord), 0);
-  let c10 = textureLoad(accepted, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_coord), 0);
-  let c01 = textureLoad(accepted, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_coord), 0);
-  let c11 = textureLoad(accepted, clamp(base + vec2<i32>(1), vec2<i32>(0), max_coord), 0);
-  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+@group(0) @binding(5) var current_endpoint : texture_2d<f32>;
+@group(0) @binding(6) var previous_endpoint : texture_2d<f32>;
+
+fn unproject(ndc : vec2<f32>, z : f32) -> vec3<f32> {
+  let p = volume_view.inverseViewProj * vec4<f32>(ndc, z, 1.0);
+  return p.xyz / p.w;
 }
 
-fn reproject_uv(uv : vec2<f32>) -> vec2<f32> {
-  let current_ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
-  let world_h = volume_view.inverseViewProj * current_ndc;
-  let world = world_h.xyz / max(abs(world_h.w), 1e-30);
-  let previous_clip = volume_view.temporalPreviousViewProj * vec4<f32>(world, 1.0);
-  if (previous_clip.w <= 1e-5) {
-    return vec2<f32>(-1.0);
+fn bilinear(prior_uv : vec2<f32>, size : vec2<u32>, expected : f32, support : f32, center : vec4<f32>) -> vec4<f32> {
+  let position = prior_uv * vec2<f32>(size) - vec2<f32>(0.5);
+  let base = vec2<i32>(floor(position));
+  let fraction = fract(position);
+  var total = 0.0;
+  var sum = vec4<f32>(0.0);
+  for (var tap = 0; tap < 4; tap++) {
+    let corner = vec2<i32>(tap % 2, tap / 2);
+    let coord = clamp(base + corner, vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
+    let stored = textureLoad(previous_endpoint, coord, 0).x;
+    if (stored > 0.0 && abs(stored - expected) <= support) {
+      let weights = select(vec2<f32>(1.0) - fraction, fraction, corner == vec2<i32>(1));
+      let weight = weights.x * weights.y;
+      sum += textureLoad(accepted, coord, 0) * weight;
+      total += weight;
+    }
   }
-  let previous_ndc = previous_clip.xyz / previous_clip.w;
-  return vec2<f32>(previous_ndc.x * 0.5 + 0.5, 1.0 - (previous_ndc.y * 0.5 + 0.5));
+  if (total > 0.0) { return sum / total; }
+  return center;
+}
+
+// UE's FixupHistoryUV rejects occluded taps before filtering the scattering
+// field. Here each tap already includes the entire integral to a receiver.
+// Reject shorter AND longer paths or a disocclusion will import distant fog.
+fn reproject_history(uv : vec2<f32>, size : vec2<u32>, radius : f32, center : vec4<f32>) -> vec4<f32> {
+  let ndc = uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+  let near_point = unproject(ndc, 1.0);
+  let direction = normalize(unproject(ndc, 0.5) - near_point);
+  let eye = volume_view.cameraPos.xyz;
+  // Closest point on the ray to the eye also covers orthographic views.
+  let offset = near_point - eye;
+  let lateral = offset - direction * dot(offset, direction);
+  let axial = sqrt(max(0.0, radius * radius - dot(lateral, lateral)));
+  let endpoint = eye + lateral + direction * axial;
+  let previous = volume_view.temporalPreviousViewProj * vec4<f32>(endpoint, 1.0);
+  if (previous.w <= 0.0 || previous.z < 0.0 || previous.z > previous.w) {
+    return center;
+  }
+  let prior_uv = previous.xy / previous.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+  if (any(prior_uv < vec2<f32>(0.0)) || any(prior_uv >= vec2<f32>(1.0))) {
+    return center;
+  }
+  // Use the projected half-cell diagonal as spatial support in world units.
+  let clip = volume_view.temporalCurrentViewProj * vec4<f32>(endpoint, 1.0);
+  let half_cell = volume_view.inverseViewProj * vec4<f32>(clip.w / vec2<f32>(size), 0.0, 0.0);
+  let support = length(half_cell.xyz);
+  let expected = distance(endpoint, volume_view.temporalPreviousCameraPos.xyz);
+  return bilinear(prior_uv, size, expected, support, center);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -47,6 +81,11 @@ fn volume_temporal(@builtin(global_invocation_id) id : vec3<u32>) {
   if (any(id.xy >= size)) { return; }
   let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / vec2<f32>(size);
   let center = textureLoad(current, vec2<i32>(id.xy), 0);
+  let radius = textureLoad(current_endpoint, vec2<i32>(id.xy), 0).x;
+  if (volume_params.optics.w < 0.5 || volume_view.temporalPreviousCameraPos.w < 0.5 || radius <= 0.0) {
+    textureStore(pending, id.xy, center);
+    return;
+  }
   var lower = center;
   var upper = center;
   for (var oy = -1i; oy <= 1i; oy = oy + 1i) {
@@ -57,18 +96,8 @@ fn volume_temporal(@builtin(global_invocation_id) id : vec3<u32>) {
       upper = max(upper, neighbor);
     }
   }
-  var output = center;
-  let historyValid = volume_params.optics.w >= 0.5 && volume_view.temporalPreviousCameraPos.w >= 0.5;
-  if (historyValid) {
-    let previous_uv = reproject_uv(uv);
-    if (all(previous_uv >= vec2<f32>(0.0)) && all(previous_uv <= vec2<f32>(1.0))) {
-      let prior = bilinear(previous_uv, size);
-      let clamped = clamp(prior, lower, upper);
-      // Bound history age in seconds at low frame rates; retain spatial clipping
-      // for the moving multi-scale density field (which has no single velocity).
-      let history_weight = pow(0.875, max(1.0, volume_params.simulation.y * 60.0));
-      output = mix(center, clamped, history_weight);
-    }
-  }
+  let prior = reproject_history(uv, size, radius, center);
+  let history_weight = pow(0.875, max(1.0, volume_params.simulation.y * 60.0));
+  let output = mix(center, clamp(prior, lower, upper), history_weight);
   textureStore(pending, id.xy, output);
 }

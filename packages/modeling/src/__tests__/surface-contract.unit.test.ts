@@ -12,9 +12,9 @@ const CONTRACT: SurfaceContract = { zones: ZONES };
 function asset() {
   const m = model();
   m.plane({ width: 1, height: 1, widthSegments: 2, heightSegments: 1 });
-  m.tag(sel.side([0, 0, 0], [1, 0, 0], { by: 'centroid' }), 'glass');
-  m.tag(sel.all().minus(sel.tag('glass')), 'hull');
-  const mesh = m.editMesh;
+  m.attributes(sel.side([0, 0, 0], [1, 0, 0], { by: 'centroid' }), { tag: 'glass' });
+  m.attributes(sel.all().minus(sel.tag('glass')), { tag: 'hull' });
+  const mesh = m.readSnapshot().clone();
   for (const f of mesh.faces()) {
     const cell = mesh.hasTag(f, mesh.tagIndex('glass', false)) ? 1 : 0;
     for (const h of mesh.faceHalves(f)) {
@@ -29,6 +29,7 @@ function asset() {
       mesh.setCorner('color', h, [0.5, 0.25, 0, 1]);
     }
   }
+  m.importMesh(mesh).unwrap();
   return m;
 }
 
@@ -43,8 +44,9 @@ function edit(
   face: number,
   value: number[],
 ) {
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot().clone();
   for (const h of mesh.faceHalves(face)) mesh.setCorner(channel, h, value);
+  m.importMesh(mesh).unwrap();
 }
 
 describe('validate({ surface }): P2-S1', () => {
@@ -88,10 +90,11 @@ describe('validate({ surface }): P2-S1', () => {
 
   it('falsifier: a face across two cells is zone-straddle', () => {
     const m = asset();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const hull = mesh.faces().find((f) => mesh.hasTag(f, mesh.tagIndex('hull', false))) as number;
     const [h0] = mesh.faceHalves(hull);
     mesh.setCorner('uv0', h0 as number, [1.4, 0.5]);
+    m.importMesh(mesh).unwrap();
     expect(checksOf(m)).toContain('zone-straddle');
   });
 
@@ -105,8 +108,9 @@ describe('validate({ surface }): P2-S1', () => {
 
   it('a tiling tag is exempt from the zone checks and the report says so', () => {
     const m = asset();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const hull = mesh.faces().find((f) => mesh.hasTag(f, mesh.tagIndex('hull', false))) as number;
+    m.importMesh(mesh).unwrap();
     edit(m, 'uv0', hull, [3.5, 2.5]);
     const issues = surfaceIssues(
       m.validate({ surface: { zones: ZONES, tiling: ['hull'] } }).issues,
@@ -148,14 +152,16 @@ describe('toMesh({ surface }): P2-S1', () => {
 
 describe('surface contract boundaries and non-finite values: audit follow-up', () => {
   const hullFace = (m: ReturnType<typeof asset>) => {
-    const mesh = m.editMesh;
-    return mesh.faces().find((f) => mesh.hasTag(f, mesh.tagIndex('hull', false))) as number;
+    const mesh = m.readSnapshot();
+    const hull = mesh.tagIndex('hull', false);
+    return mesh.faces().find((f) => mesh.hasTag(f, hull)) as number;
   };
   const setCorners = (m: ReturnType<typeof asset>, f: number, uvs: number[][]) => {
-    const halves = m.editMesh.faceHalves(f);
-    halves.forEach((h, i) => {
-      m.editMesh.setCorner('uv0', h, uvs[i % uvs.length] as number[]);
-    });
+    m.editSnapshot(m.readSnapshot(), (draft) => {
+      draft.faceHalves(f).forEach((h, i) => {
+        draft.setCorner('uv0', h, uvs[i % uvs.length] as number[]);
+      });
+    }).unwrap();
   };
   const only = (m: ReturnType<typeof asset>) =>
     surfaceIssues(m.validate({ surface: CONTRACT }).issues).map((i) => i.detail);
@@ -247,7 +253,9 @@ describe('surface contract boundaries and non-finite values: audit follow-up', (
     ] as const) {
       const m = asset();
       const f = hullFace(m);
-      m.editMesh.addTag(f, m.editMesh.tagIndex('glass', false));
+      m.editSnapshot(m.readSnapshot(), (__draft) => {
+        __draft.addTag(f, __draft.tagIndex('glass', false));
+      }).unwrap();
       const rows = surfaceIssues(
         m.validate({ surface: { zones: { hull: [0, 0], glass: zone } } }).issues,
       ).map((i) => i.detail);
@@ -262,7 +270,9 @@ describe('surface contract boundaries and non-finite values: audit follow-up', (
 
   it('two tags that agree on the zone are neither ambiguous nor a mismatch', () => {
     const m = asset();
-    m.editMesh.addTag(hullFace(m), m.editMesh.tagIndex('glass', false));
+    m.editSnapshot(m.readSnapshot(), (__draft) => {
+      __draft.addTag(hullFace(m), __draft.tagIndex('glass', false));
+    }).unwrap();
     const r = m.validate({ surface: { zones: { hull: [0, 0], glass: [0, 0] } } });
     expect(surfaceIssues(r.issues).map((i) => i.detail.reason)).toEqual(['mismatch']);
   });

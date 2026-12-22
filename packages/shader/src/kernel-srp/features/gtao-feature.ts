@@ -30,6 +30,9 @@ import {
   buildGtaoApplyWgsl,
   buildGtaoDenoiseWgsl,
   buildGtaoHorizonWgsl,
+  buildScaledForwardSsaoResolveWgsl,
+  buildScaledForwardSsaoWgsl,
+  type ForwardSsaoHzbEncoding,
   GTAO_DENOISE_H_WGSL,
   GTAO_DENOISE_V_WGSL,
   type GtaoNormalEncoding,
@@ -1134,7 +1137,15 @@ function buildDeterministicSsaoNoiseBytes(): Uint8Array {
   return out;
 }
 
+interface ScaledSsaoPrograms {
+  readonly evaluate: ShaderProgramId;
+  readonly resolve: ShaderProgramId;
+}
+
 export interface KernelHdrpAoShaders {
+  readonly scaledForwardSsao?: (
+    encoding: ForwardSsaoHzbEncoding,
+  ) => Result<ScaledSsaoPrograms, KernelError>;
   readonly screenSsaoFullNormal: ShaderProgramId;
   readonly screenSsaoFullNormalCompact?: ShaderProgramId | undefined;
   readonly screenSsaoFullDepth?: ShaderProgramId | undefined;
@@ -1463,8 +1474,39 @@ export function createKernelHdrpAoShaders(
   const noiseSampler = noiseSmpRes.value;
   let disposed = false;
 
+  // Keep extra shader registration out of views that use full-size SSAO or GTAO.
+  let scaled: ScaledSsaoPrograms | undefined;
+  let scaledDevice: ScaledSsaoPrograms | undefined;
   return ok({
     ...rasterRes.value,
+    scaledForwardSsao(encoding) {
+      const cached = encoding === 'device' ? scaledDevice : scaled;
+      if (cached) return ok(cached);
+      const calc = registerFsAo(
+        assets,
+        buildScaledForwardSsaoWgsl(encoding),
+        'fs_ssao_scaled_depth',
+        'rgba8unorm',
+        encoding === 'device' ? 'standard.ssao-scaled-depth-device' : 'standard.ssao-scaled-depth',
+      );
+      if (!calc.ok) return calc;
+      let resolve = (scaled ?? scaledDevice)?.resolve;
+      if (resolve === undefined) {
+        const program = registerFsAo(
+          assets,
+          buildScaledForwardSsaoResolveWgsl(),
+          'fs_ssao_upsample',
+          'r8unorm',
+          'standard.ssao-upsample',
+        );
+        if (!program.ok) return program;
+        resolve = program.value;
+      }
+      const programs = { evaluate: calc.value, resolve };
+      if (encoding === 'device') scaledDevice = programs;
+      else scaled = programs;
+      return ok(programs);
+    },
     screenGtaoDepthCompute,
     screenGtaoNormalCompute,
     screenGtaoNormalComputeCompact,
@@ -2259,7 +2301,40 @@ export function addKernelDeferredGtaoPasses(
 //    Post-opaque HDR multiplication is RETIRED (`E-P0-6`).
 // ---------------------------------------------------------------------------
 
+export function writeForwardScreenAoUniform(
+  ssaoOut: Float32Array,
+  invProjScratch: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  width: number,
+  height: number,
+  hzbMipCount: number,
+): void {
+  writeScreenAoCameraMatrices(ssaoOut, frame, width, height, invProjScratch, hzbMipCount);
+  const fwd = frame.forwardAoConfig;
+  const def = frame.deferredAoConfig;
+  const fss = frame.forwardScreenShadow;
+  const phase = frame.temporalActive === true ? (frame.temporalFrameIndex ?? 0) & 7 : 0;
+  ssaoOut[48] = fwd?.intensity ?? def?.intensity ?? fss?.aoIntensity ?? 0.5;
+  ssaoOut[49] = def?.power ?? 2.0;
+  ssaoOut[50] = def?.fadeDistance ?? 80.0;
+  ssaoOut[51] = def?.fadeRadius ?? 50.0;
+  ssaoOut[52] = fwd?.radius ?? def?.radius ?? fss?.aoRadius ?? 2.0;
+  ssaoOut[53] = 0.0;
+  ssaoOut[54] = (fwd?.bias ?? def?.bias ?? 3.0) / 1000.0;
+  ssaoOut[55] = def?.qualityPermutation ?? 3;
+  ssaoOut[56] = 0.6;
+  ssaoOut[57] = 1.7;
+  ssaoOut[58] = 0.01;
+  ssaoOut[59] = 0;
+  ssaoOut[60] = phase * 2.48;
+  ssaoOut[61] = phase * 7.52;
+  ssaoOut[62] = 1.0;
+  ssaoOut[63] = 0;
+}
+
 export interface AddKernelPreOpaqueScreenSsaoOptions {
+  readonly hzbEncoding?: ForwardSsaoHzbEncoding | undefined;
+  readonly resolutionScale?: number | undefined;
   readonly mainDepth: KernelGraphTextureHandle;
   readonly hzb: KernelDepthPyramidGraphOutput;
   readonly destination: KernelGraphTextureHandle;
@@ -2280,12 +2355,30 @@ export function addKernelPreOpaqueScreenSsaoPass(
   options: AddKernelPreOpaqueScreenSsaoOptions,
 ): Result<void, KernelError> {
   const { mainDepth, hzb, destination, shaders } = options;
-  const shader = shaders.screenSsaoFullDepth ?? (0 as ShaderProgramId);
+  let shader = shaders.screenSsaoFullDepth ?? (0 as ShaderProgramId);
   const hzbLevel0 = hzb.levelViews[0];
   if (shader === 0 || hzbLevel0 === undefined) return ok(undefined);
 
   const w = Math.max(1, options.width | 0);
   const h = Math.max(1, options.height | 0);
+  const scale = options.resolutionScale ?? 1;
+  const width = Math.max(1, Math.ceil(w * scale));
+  const height = Math.max(1, Math.ceil(h * scale));
+  let output = destination;
+  let upsample: ShaderProgramId | undefined;
+  if (scale > 0 && scale < 1 && (width < w || height < h) && shaders.scaledForwardSsao) {
+    const programs = shaders.scaledForwardSsao(options.hzbEncoding ?? 'view');
+    if (!programs.ok) return programs;
+    const raw = builder.createTexture('standard-scaled-ssao', {
+      format: 'rgba8unorm',
+      width,
+      height,
+    });
+    if (!raw.ok) return raw;
+    output = raw.value;
+    shader = programs.value.evaluate;
+    upsample = programs.value.resolve;
+  }
   const depthView = builder.view(mainDepth, { aspect: 'depth-only' });
   const uboF32 = new Float32Array(SCREEN_AO_UNIFORM_BYTES / 4);
   const uboBytes = new Uint8Array(uboF32.buffer);
@@ -2296,30 +2389,10 @@ export function addKernelPreOpaqueScreenSsaoPass(
     when: (frame) => !frame.compositeOnly,
     reads: [depthView, hzbLevel0],
     colorAttachments: [
-      { target: destination, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
+      { target: output, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
     ],
     prepare(frame, res) {
-      const phase = frame.temporalActive === true ? (frame.temporalFrameIndex ?? 0) & 7 : 0;
-      writeScreenAoCameraMatrices(uboF32, frame, w, h, invProjScratch, hzb.plan.mipLevelCount);
-      const fwd = frame.forwardAoConfig;
-      const def = frame.deferredAoConfig;
-      uboF32[48] = fwd?.intensity ?? def?.intensity ?? 0.5;
-      uboF32[49] = def?.power ?? 2.0;
-      uboF32[50] = def?.fadeDistance ?? 80.0;
-      uboF32[51] = def?.fadeRadius ?? 50.0;
-      uboF32[52] = fwd?.radius ?? def?.radius ?? 2.0;
-      uboF32[53] = 0.0;
-      uboF32[54] = (fwd?.bias ?? def?.bias ?? 3.0) / 1000.0;
-      uboF32[55] = def?.qualityPermutation ?? 3;
-      uboF32[56] = 0.6;
-      uboF32[57] = 1.7;
-      uboF32[58] = 0.01;
-      uboF32[59] = 0;
-      uboF32[60] = phase * 2.48;
-      uboF32[61] = phase * 7.52;
-      uboF32[62] = 1.0;
-      uboF32[63] = 0;
-
+      writeForwardScreenAoUniform(uboF32, invProjScratch, frame, w, h, hzb.plan.mipLevelCount);
       const u = res.writeUniform(uboBytes);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
@@ -2334,6 +2407,30 @@ export function addKernelPreOpaqueScreenSsaoPass(
   });
   if (!passRes.ok) return passRes;
 
+  if (upsample !== undefined) {
+    const resolve = upsample;
+    let resolveBg = 0 as BindingSetId;
+    const resolved = builder.addRasterPass('ssao-upsample', {
+      when: (frame) => !frame.compositeOnly,
+      reads: [depthView, output],
+      colorAttachments: [
+        { target: destination, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
+      ],
+      prepare(frame, res) {
+        writeScreenAoCameraMatrices(uboF32, frame, w, h, invProjScratch, hzb.plan.mipLevelCount);
+        const u = res.writeUniform(uboBytes);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, u.offset, u.length);
+        res.bindTexture(b, 1, depthView);
+        res.bindTexture(b, 2, output);
+        resolveBg = b.finish();
+      },
+      encode(pass) {
+        if (resolveBg !== 0) pass.drawFullscreen(resolve, resolveBg);
+      },
+    });
+    if (!resolved.ok) return resolved;
+  }
   options.targets?.setExtra?.(FORWARD_SCREEN_AO_EXTRA_KEY, destination);
   return ok(undefined);
 }

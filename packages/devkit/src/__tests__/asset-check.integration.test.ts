@@ -206,4 +206,101 @@ describe('checkProjectAssets', () => {
       failures: [],
     });
   });
+
+  it('reuses cached ScriptablePack stagedOutputs when unchanged and re-executes on source edit', async () => {
+    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-scene-pack-cache-'));
+    temporary.push(root);
+    await mkdir(resolve(root, 'assets'));
+    const packPath = resolve(root, 'assets/cached-scene.pack.ts');
+    const writePack = (fov: number) =>
+      writeFile(
+        packPath,
+        [
+          'export default {',
+          "  schemaVersion: '2.0.0',",
+          '  packageId: new Uint8Array(16).fill(11),',
+          '  build() {',
+          '    return {',
+          '      ok: true,',
+          '      value: {',
+          "        'scene/cached': {",
+          "          kind: 'scene',",
+          `          entities: { camera: { components: { Transform: { pos: [0, 1, 5] }, Camera: { fov: ${fov} } } } },`,
+          '        },',
+          '      },',
+          '    };',
+          '  },',
+          '};',
+          '',
+        ].join('\n'),
+      );
+    await writePack(1.0);
+    const roots = [resolve(root, 'assets')];
+    const inv1 = await scanInventory(roots);
+    if (!inv1.ok) throw inv1.error;
+
+    let cacheReads = 0;
+    const cachedScene = {
+      kind: 'scene',
+      entities: {
+        camera: {
+          components: {
+            Transform: { pos: [0, 1, 5] },
+            Camera: { fov: 1.0 },
+          },
+        },
+      },
+    };
+    const initialDecl = inv1.value.declarations.get(packPath);
+    const expectedRevision = initialDecl?.format === 'pack.ts' ? initialDecl.sourceRevision : '';
+    const fakeCache = {
+      async read(input: { readonly sourceClosure: readonly { readonly digest: string }[] }) {
+        cacheReads += 1;
+        const matches = input.sourceClosure.some((entry) => entry.digest === expectedRevision);
+        if (!matches) return undefined;
+        return {
+          stagedOutputs: [{ sourceKey: 'scene/cached', asset: cachedScene }],
+        };
+      },
+    } as unknown as Parameters<typeof checkProjectAssets>[3] extends { productCache?: infer T }
+      ? NonNullable<T>
+      : never;
+
+    expect(await checkProjectAssets(root, roots, inv1.value, { productCache: fakeCache })).toEqual({
+      checked: 1,
+      skipped: [],
+      failures: [],
+    });
+    expect(cacheReads).toBe(1);
+
+    // Edit to introduce an invalid unregistered component -> cache misses and catches failure.
+    await writeFile(
+      packPath,
+      [
+        'export default {',
+        "  schemaVersion: '2.0.0',",
+        '  packageId: new Uint8Array(16).fill(11),',
+        '  build() {',
+        '    return {',
+        '      ok: true,',
+        '      value: {',
+        "        'scene/cached': {",
+        "          kind: 'scene',",
+        '          entities: { camera: { components: { UnknownMarker: { value: 1 } } } },',
+        '        },',
+        '      },',
+        '    };',
+        '  },',
+        '};',
+        '',
+      ].join('\n'),
+    );
+    const inv2 = await scanInventory(roots);
+    if (!inv2.ok) throw inv2.error;
+    const afterEdit = await checkProjectAssets(root, roots, inv2.value, {
+      productCache: fakeCache,
+    });
+    expect(cacheReads).toBe(2);
+    expect(afterEdit.failures).toMatchObject([{ key: 'scene/cached', kind: 'scene' }]);
+  });
 });

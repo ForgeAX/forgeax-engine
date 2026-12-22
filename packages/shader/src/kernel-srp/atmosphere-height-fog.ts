@@ -162,8 +162,8 @@ function evalDistantSkyUnit(opt: AtmosphereOpticsKm): readonly [number, number, 
 }
 
 const ZERO_RGB: readonly [number, number, number] = Object.freeze([0, 0, 0]);
-const cachedKey = new Float64Array(21);
-const nextKey = new Float64Array(21);
+const cachedKey = new Float64Array(20);
+const nextKey = new Float64Array(20);
 let hasCache = false;
 let cachedResult: readonly [number, number, number] = ZERO_RGB;
 
@@ -188,7 +188,6 @@ function fillCacheKey(target: Float64Array, a: KernelStandardAtmosphereAerialInp
   target[17] = a.absorption[0];
   target[18] = a.absorption[1];
   target[19] = a.absorption[2];
-  target[20] = a.fastMode === true ? 1 : 0;
 }
 
 function matchesCachedInputs(a: KernelStandardAtmosphereAerialInput): boolean {
@@ -206,14 +205,19 @@ function commitCacheKey(): void {
 }
 
 /**
- * View-constant atmospheric height-fog inscattering matching UE 5.9.0 `HeightFogCommon.ush:190-198`
- * and `atmosphere-compose.wgsl:26-35` (`distantSkyLight * sunLuminance + lightColor * solarGround / 4π`),
- * so Forward/SLW `apply_view_fog` shares the exact same fog inscattering color as opaque and sky.
+ * View-constant atmospheric height-fog inscattering matching UE 5.9.0 `HeightFogCommon.ush:191-196`
+ * and `atmosphere-compose.wgsl:26-34` (`distantSkyLight * sunLuminance` without isotropic direct sun),
+ * so Forward/SLW `apply_view_fog` shares the exact same sky-colored fog inscattering as opaque and sky.
  */
 export function computeAtmosphereHeightFogContribution(
   aerial: KernelStandardAtmosphereAerialInput | undefined,
 ): readonly [number, number, number] {
-  if (aerial === undefined || !(aerial.aerialPerspectiveDistanceScale > 0)) return ZERO_RGB;
+  if (
+    aerial === undefined ||
+    aerial.skyAtmosphereAffectsHeightFog === false ||
+    !(aerial.aerialPerspectiveDistanceScale > 0)
+  )
+    return ZERO_RGB;
   if (matchesCachedInputs(aerial)) return cachedResult;
 
   const opt = toOpticsKm(aerial);
@@ -230,16 +234,9 @@ export function computeAtmosphereHeightFogContribution(
         })();
 
   const distantUnit = evalDistantSkyUnit(opt);
-  let r = distantUnit[0] * sunLum[0];
-  let g = distantUnit[1] * sunLum[1];
-  let b = distantUnit[2] * sunLum[2];
-  if (aerial.fastMode !== true) {
-    const solar: [number, number, number] = [1, 1, 1];
-    evalSolarTransmittance(opt, 0, opt.bottomR + 0.001, 0, 8, solar);
-    r += lr * solar[0] * INV_FOUR_PI;
-    g += lg * solar[1] * INV_FOUR_PI;
-    b += lb * solar[2] * INV_FOUR_PI;
-  }
+  const r = distantUnit[0] * sunLum[0];
+  const g = distantUnit[1] * sunLum[1];
+  const b = distantUnit[2] * sunLum[2];
 
   commitCacheKey();
   cachedResult = [r, g, b];

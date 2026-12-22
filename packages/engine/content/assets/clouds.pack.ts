@@ -3,10 +3,12 @@ import { Materials } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';
 import {
   CONTENT_CLOUD_PRESET_NAMES,
+  CONTENT_PACKAGE_IDS,
+  CONTENT_SOURCE_KEYS,
+  contentGuid,
   SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
   SIMPLE_VOLUMETRIC_CLOUD_PRESETS,
-} from '../../src/content/clouds.ts';
-import { CONTENT_PACKAGE_IDS, CONTENT_SOURCE_KEYS, contentGuid } from '../../src/content/ids.ts';
+} from '@forgeax/engine/content';
 
 const simpleCloudMaterialGuid = AssetGuid.format(
   contentGuid(CONTENT_PACKAGE_IDS.clouds, CONTENT_SOURCE_KEYS.cloudMaterial),

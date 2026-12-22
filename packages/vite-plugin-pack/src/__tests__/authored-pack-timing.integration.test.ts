@@ -65,6 +65,7 @@ afterEach(() => {
 it('reports a real blocked cook before readiness and isolates observer failures', async () => {
   vi.stubEnv('FORGEAX_WORKSPACE_TIMING', '0');
   const { promise: blocked, resolve: release } = testGate();
+  const { promise: cookStarted, resolve: markCookStarted } = testGate();
   const events: PluginPackProgress[] = [];
   const fixture = await createPublicationFixture(async ({ guid }) => {
     await blocked;
@@ -78,13 +79,13 @@ it('reports a real blocked cook before readiness and isolates observer failures'
   });
   const serving = fixture.serve('progress', (event) => {
     events.push(event);
+    if (event.kind === 'source' && event.source.phase === 'cook') markCookStarted();
     throw new Error('observer failure');
   });
   try {
-    await vi.waitFor(() =>
-      expect(events.some((event) => event.kind === 'source' && event.source.phase === 'cook')).toBe(
-        true,
-      ),
+    await Promise.race([cookStarted, serving]);
+    expect(events.some((event) => event.kind === 'source' && event.source.phase === 'cook')).toBe(
+      true,
     );
     expect(events.some((event) => event.kind === 'stage' && event.stage === 'ready')).toBe(false);
     release();

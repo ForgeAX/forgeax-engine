@@ -11,8 +11,8 @@ The tools live in these references; this note only says what to weigh when using
 
 | Concern | Owner |
 |:--|:--|
-| `shrinkwrap`, `layer`, `shell` taper, `strands`, `spherize`, `knife`, soft transforms | [artist-editing](../reference/artist-editing.md) |
-| `simplify`, `remesh`, `cleanup.tiling`, `lowpoly` | [voxels-remesh](../reference/voxels-remesh.md) |
+| `shrinkwrap`, `layer`, `shell` taper, `growStrands`, `spherize`, `knife`, soft transforms | [artist-editing](../reference/artist-editing.md) |
+| `simplify`, `remesh`, `cleanup.tiling`, `buildLowpoly` | [voxels-remesh](../reference/voxels-remesh.md) |
 | `checkEdgeFlow`, `meshQuality` | [surfaces](../reference/surfaces.md) |
 | `rig`, `bindAuto`, `poseReport` | [rig](../reference/rig.md) |
 | `uv.swatch`, texel density, bake | [uv-bake](../reference/uv-bake.md), [baking-uv](baking-uv.md) |
@@ -135,7 +135,7 @@ m.shrinkwrap(skirtHem, { onto: sel.tag('body'), offset: 0.004, falloff: { radius
 ```
 
 Fold vocabulary is a judgement: stylized clothing keeps a few clear tube folds and half-lock
-folds. Repeated frills are a small unit plus `array({ onCurve })` or a `bend`/`curveDeform`
+folds. Repeated frills are a small unit plus `arrayGeometry(m, frill, { onCurve: { path, count } })` or a `bend`/`curveDeform`
 along the hem, not hand-placed geometry. Layers must not touch: leave a clearance of a few
 millimetres and let the `clearance` option in `simplify`, `remesh` and `cleanup.tiling` hold
 it through faceting (section 6).
@@ -148,7 +148,7 @@ side locks and an ahoge (a single curled tuft); each can be its own labelled par
 
 - Cap: `layer(scalp, { offset, conform: true })`, then `spherize` with a falloff band to round
   it, then `shrinkwrap` the fringe onto the skin with a small `offset` (`hair.ts`).
-- Clumps: `strands(region, { count, path, comb, combFrame?, rootFaces?, scale?, vary?, seed? })`
+- Clumps: `growStrands(m, region, { count, path, comb, combFrame?, rootFaces?, scale?, vary?, seed? })`
   grows `count` strands (1 to 512) from face roots spread by farthest-point order. The `path`
   is in the root frame (x across, y along the normal, z along the projected `comb`);
   `combFrame: 'world'` lets long hair fall from upward-facing roots. A comb within about 6
@@ -179,14 +179,11 @@ Preferences that make a tiling read as intended:
 6. Under flat shading every face is one normal; strong specular fights the facets, so pair
    them with plain or simple lighting.
 
-`meshQuality(faces?, limits?, { flow? })` (also `m.validate({ quality: [{ part, limits? }] })`)
-measures exactly this over triangles. Defaults in `MESH_QUALITY_LIMITS`: aspect p50 at most 2,
-p90 at most 4, share above 6 at most 2 percent, smallest-angle p10 at least 20 degrees, share
-of bad valence (3 or at least 9) at most 1 percent, neighbour size ratio p95 at most 2.
-With `flow` guides it also reports how well long edges follow the guide (`flow.p75` limit
-`flowP75` 20 degrees; triangles rounder than aspect 1.5 are `skipped`, limited by
-`flowSkipped` 0.4, so a near-isotropic tiling cannot pass by skipping). A failing part in
-`validate` becomes a `mesh-quality` warning with `failed` naming the limits.
+Use `m.meshQuality(faces, limits, { flow })` to read triangle aspect, angles,
+valence and size ratios. Check `flow.measured` and `flow.skipped` alongside
+the angle distribution. Round triangles have no clear long direction. The
+[character example](../examples/maid-whale/plan-units.ts) supplies its own
+limits for particular regions.
 
 The reducer: decimation by quadric error produces long thin triangles by construction (its
 optimal triangles are anisotropic). The remedy is a short pipeline, as in
@@ -211,7 +208,7 @@ What each step is for:
   `anisotropy` lowers the flow angle and raises the aspect median.
 - `cleanup.tiling` flips toward Delaunay and collapses needles above `maxAspect` (default 5);
   `model-op-no-effect` means the tiling was already clean, which `m.try` lets you ignore.
-- `lowpoly(faces, { targetFaces, union, hardAngle, silhouette, quads, slivers, uv, tags })` is
+- `buildLowpoly(m, faces, { targetFaces, union, hardAngle, silhouette, quads, slivers, uv, tags })` is
   the all-in-one path for hard parts; see [uv-cuts-lowpoly](uv-cuts-lowpoly.md).
 
 Derive the target facet count per group from its area and the facet size you want, and give
@@ -230,8 +227,7 @@ curves.
 
 Stylized figures usually need one flat colour per face group. `uv.swatch({ faces, region })`
 maps each face to a flat region of a palette sheet, so bilinear taps never leave the region
-and the face takes the colour exactly; the sheet itself comes from `trimSheet` with `flat`
-modules (see [baking-uv](baking-uv.md)). This avoids UV islands, seams and texel-density
+and the face takes the colour exactly; the sheet itself comes from a shared palette texture (see [baking-uv](baking-uv.md)). This avoids UV islands, seams and texel-density
 review for the whole figure. Where outlines or per-face gradients are wanted, leave them to the
 material and the shader; the kernel only delivers faces, slots and UVs.
 
@@ -247,14 +243,9 @@ Check before export: `validate` with `{ texelDensity }` only matters for texture
   to localize influence if distant bones leak a few percent. A vertex no bone reaches makes the
   result `partial` with reason `unreached`. Auto regions export only with
   `finish({ form: 'skinned' })`, and `interference`/`scan` test rigid parts only.
-- For a lower LOD, `reduceSkinForLod(input, { budget, minMass, keep })` merges leaf joints.
-  Joints in `keep` (animation targets, sockets) and their ancestors never merge.
-- A hero pose is judged with `rig.poseReport(pose, { front, up, ground, hips, shoulders,
-  feet })`. It reports `no-contrapposto` (opposite hip and shoulder tilt, 5 to 15 degrees),
-  `unbalanced`, `not-grounded` (contact 5 mm), `thin-silhouette` (fill below 0.41),
-  `no-negative-space` (below 4 percent), and `straight-line-of-action` (within 1 percent of
-  the height; the shape is `straight`, `C` or `S`). These are necessary, not sufficient;
-  see [animation-presentation](animation-presentation.md).
+- Compare joint positions and weights across detail levels at rest and during a bend.
+- For a pose, `rig.poseReport` exposes foot gaps, projected fill and joint tilts.
+  Inspect the silhouette from the gameplay camera before changing the pose.
 
 ## 9. What the tools do not decide
 

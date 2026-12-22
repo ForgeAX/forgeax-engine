@@ -1,4 +1,5 @@
 import { type Model, model, type OpReport, type Tuple3 } from '@forgeax/engine-modeling';
+import { buildPipeNetwork } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -51,7 +52,7 @@ function checked(report: OpReport): void {
 export function buildPipeBend(session: SessionFactory = () => model()): Model {
   const elbow = session('elbow');
   checked(
-    elbow.pipeNetwork({
+    buildPipeNetwork(elbow, {
       ...ELBOW,
       radius: C129.radius,
       ringSegments: C129.ringSegments,
@@ -60,7 +61,7 @@ export function buildPipeBend(session: SessionFactory = () => model()): Model {
   );
   const tight = session('tight');
   checked(
-    tight.pipeNetwork({
+    buildPipeNetwork(tight, {
       ...ELBOW,
       radius: C129.radius,
       ringSegments: C129.ringSegments,
@@ -69,7 +70,7 @@ export function buildPipeBend(session: SessionFactory = () => model()): Model {
   );
   const double = session('double');
   checked(
-    double.pipeNetwork({
+    buildPipeNetwork(double, {
       ...DOUBLE,
       radius: C129.radius,
       ringSegments: C129.ringSegments,
@@ -78,7 +79,7 @@ export function buildPipeBend(session: SessionFactory = () => model()): Model {
   );
   const u = session('u');
   checked(
-    u.pipeNetwork({
+    buildPipeNetwork(u, {
       ...U_PIPE,
       radius: C129.radius,
       ringSegments: C129.ringSegments,

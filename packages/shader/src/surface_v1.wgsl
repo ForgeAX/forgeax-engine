@@ -29,6 +29,13 @@ struct SurfaceInput {
   // Automatic surface texture mip bias (UE View.MaterialTextureMipBias). Raster
   // sampling adds it; shadow, card and ray hit shading supply zero.
   materialTextureMipBias : f32,
+  // UE 5.9 PerInstanceRandom in [0, 1); 0.0 for non-instanced objects.
+  instanceRandom : f32,
+  // Per-instance linear RGB tint from Instances.colors (default vec3(1.0)).
+  instanceColor : vec3<f32>,
+  // UE 5.9 PerInstanceCustomData count & payload offset (read via surfaceInstanceCustomData).
+  instanceCustomDataCount : u32,
+  instanceCustomDataOffset : u32,
 };
 
 // Surface output is consumed by the Standard BRDF and pass family.
@@ -106,6 +113,11 @@ struct SurfaceVertexInput {
   uv7 : vec2<f32>,
   // Renderer frame elapsed seconds, as SurfaceInput.frameTime.
   frameTime : f32,
+  // UE 5.9 PerInstanceRandom in [0, 1); 0.0 for non-instanced objects.
+  instanceRandom : f32,
+  // UE 5.9 PerInstanceCustomData count & payload offset (read via surfaceVertexInstanceCustomData).
+  instanceCustomDataCount : u32,
+  instanceCustomDataOffset : u32,
 };
 
 struct SurfaceVertex {
@@ -124,6 +136,57 @@ struct SurfaceVertex {
 fn surfaceVertex(input : SurfaceVertexInput) -> SurfaceVertex {
   return SurfaceVertex(input.positionOS, input.normalOS, input.uv0,
     input.uv1, input.uv2, input.uv3, input.uv4, input.uv5, input.uv6, input.uv7);
+}
+
+#ifdef KERNEL_INSTANCE_PAYLOAD_AVAILABLE
+fn _fx_instance_meta(obj_idx : u32) -> vec3<u32> {
+  if (obj_idx < s_instance_payload[0u]) {
+    let base = 1u + obj_idx * 3u;
+    return vec3<u32>(
+      s_instance_payload[base],
+      s_instance_payload[base + 1u],
+      s_instance_payload[base + 2u],
+    );
+  }
+  return vec3<u32>(0u, 0u, 0u);
+}
+#endif
+
+// UE 5.9 GetPerInstanceCustomData(Parameters, Index, DefaultValue).
+fn surfaceInstanceCustomData(input : SurfaceInput, index : u32, defaultValue : f32) -> f32 {
+#ifdef KERNEL_INSTANCE_PAYLOAD_AVAILABLE
+  if (index < input.instanceCustomDataCount) {
+    return bitcast<f32>(s_instance_payload[input.instanceCustomDataOffset + index]);
+  }
+#endif
+  return defaultValue;
+}
+
+// UE 5.9 GetPerInstanceCustomData3Vector(Parameters, Index, DefaultValue).
+fn surfaceInstanceCustomData3(
+  input : SurfaceInput,
+  index : u32,
+  defaultValue : vec3<f32>,
+) -> vec3<f32> {
+  return vec3<f32>(
+    surfaceInstanceCustomData(input, index + 0u, defaultValue.x),
+    surfaceInstanceCustomData(input, index + 1u, defaultValue.y),
+    surfaceInstanceCustomData(input, index + 2u, defaultValue.z),
+  );
+}
+
+// UE 5.9 vertex-stage GetPerInstanceCustomData for deform_vertex.
+fn surfaceVertexInstanceCustomData(
+  input : SurfaceVertexInput,
+  index : u32,
+  defaultValue : f32,
+) -> f32 {
+#ifdef KERNEL_INSTANCE_PAYLOAD_AVAILABLE
+  if (index < input.instanceCustomDataCount) {
+    return bitcast<f32>(s_instance_payload[input.instanceCustomDataOffset + index]);
+  }
+#endif
+  return defaultValue;
 }
 
 // What the engine lit a Surface with, for an optional `finish_surface`:
@@ -145,6 +208,44 @@ struct SurfaceLighting {
   indirectSpecular : vec3<f32>,
   emissive : vec3<f32>,
 };
+
+// UE 5.9-aligned triplanar projection weights from a world- or object-space normal.
+fn surfaceTriplanarWeights(normal : vec3<f32>, sharpness : f32) -> vec3<f32> {
+  let p = max(sharpness, 0.001);
+  let w = pow(max(abs(normal), vec3<f32>(1e-5)), vec3<f32>(p));
+  return w / max(w.x + w.y + w.z, 1e-5);
+}
+
+// UE 5.9 PerturbNormalHQ / Mikkelsen screen-space bump normal perturbation from a
+// procedural scalar height field (UV-free, tangent-projected, handedness-invariant).
+// Evaluates derivatives in uniform control flow; in non-fragment stages (vertex,
+// compute, ray-hit) returns the normalized input normal unchanged.
+fn surfacePerturbNormal(
+  normalWS : vec3<f32>,
+  positionWS : vec3<f32>,
+  height : f32,
+  strength : f32,
+) -> vec3<f32> {
+  let nLen = length(normalWS);
+  let n = select(vec3<f32>(0.0, 1.0, 0.0), normalWS / nLen, nLen > 1e-6);
+#ifdef KERNEL_FRAGMENT_DERIVATIVES_AVAILABLE
+  let dPdx = dpdx(positionWS);
+  let dPdy = dpdy(positionWS);
+  let dHdx = dpdx(height);
+  let dHdy = dpdy(height);
+  let r1 = cross(dPdy, n);
+  let r2 = cross(n, dPdx);
+  let det = dot(dPdx, r1);
+  let absDet = abs(det);
+  let surfGrad = select(-1.0, 1.0, det >= 0.0) * (dHdx * r1 + dHdy * r2);
+  let perturbed = absDet * n - strength * surfGrad;
+  let pLen = length(perturbed);
+  let valid = absDet > 1e-10 && abs(strength) > 1e-6 && pLen > 1e-6;
+  return select(n, perturbed / max(pLen, 1e-6), valid);
+#else
+  return n;
+#endif
+}
 
 // Scaling each edge before the cross preserves the plane normal at every
 // representable world scale, including magnified microscopic geometry.

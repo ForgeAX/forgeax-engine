@@ -1,6 +1,7 @@
 import { defineGameSaveFormat, type GameChannelPublisher, type GameHost } from '@forgeax/engine/app';
 import { AUDIO_ENGINE_RESOURCE_KEY, type SoundCuePlayer } from '@forgeax/engine/audio';
-import { FixedTime, type EntityHandle, type World } from '@forgeax/engine/ecs';
+import type { EntityHandle, World } from '@forgeax/engine/ecs';
+import { PhysicsWorldResource } from '@forgeax/engine/physics';
 import { Transform } from '@forgeax/engine/scene';
 import type { Game3dPlayerService, PlayerHudCommand, PlayerHudState } from '../shared/player-protocol.ts';
 
@@ -82,7 +83,9 @@ export async function* installCheckpoint(
     releaseCommand?.();
   };
   return () => {
-    if (checkpoint === undefined || world.getResource(FixedTime).tick === 0) return;
+    // Fixed ticks may run while the scene is loading, before this player's body exists.
+    if (checkpoint === undefined || !world.hasResource(PhysicsWorldResource)) return;
+    if (!world.getResource(PhysicsWorldResource).hasBody(player.entity)) return;
     const resume = checkpoint;
     checkpoint = undefined;
     player.teleport([resume.x, resume.y, resume.z]);

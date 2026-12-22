@@ -53,7 +53,7 @@ test('Rapier package fingerprints include the shared native producer without inv
     mkdirSync(join(root, 'scripts/forgeax'), { recursive: true });
     const producer = join(root, 'scripts/forgeax/build-rapier-native.mjs');
     writeFileSync(producer, 'first producer');
-    for (const name of ['physics-rapier2d', 'physics-rapier3d', 'physics']) {
+    for (const name of ['physics-rapier3d', 'physics']) {
       const pkg = join(root, 'packages', name);
       mkdirSync(pkg, { recursive: true });
       writeFileSync(join(pkg, 'package.json'), '{}');

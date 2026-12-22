@@ -1,0 +1,1334 @@
+{
+  "schemaVersion": "1.0.0",
+  "docLineLimit": 300,
+  "requiredSections": [
+    "Overview",
+    "Minimal Usage",
+    "Parameters & Defaults",
+    "Limits & Diagnostics"
+  ],
+  "features": [
+    {
+      "id": "core",
+      "title": "Core Runtime, ECS, Scene & Math",
+      "ownerPackage": "app",
+      "audience": "consumer",
+      "status": "stable",
+      "summary": "Public engine umbrella, Result/POD contracts, math, Cordis plugins, archetype ECS, scene graph, app host, renderer bootstrap, and input.",
+      "children": [
+        {
+          "id": "core.engine",
+          "title": "Engine Umbrella & Built-In Content",
+          "ownerPackage": "engine",
+          "package": "engine",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Public @forgeax/engine facade exports, CLI entrypoint, and built-in EngineContent assets.",
+          "children": [
+            {
+              "id": "core.engine.umbrella",
+              "title": "Public Facades & EngineContent Library",
+              "ownerPackage": "engine",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Public @forgeax/engine/<dir> facade contract and built-in meshes, materials, sounds, clouds, and water content.",
+              "doc": "packages/engine/features/engine-umbrella.md",
+              "exports": ["@forgeax/engine", "@forgeax/engine/content#EngineContent"]
+            }
+          ]
+        },
+        {
+          "id": "core.types",
+          "title": "Result, Error Codes & POD Primitives",
+          "ownerPackage": "types",
+          "package": "types",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Project-wide Result<T, E>, DomainError guidance, AssetHandle, load timelines, and canonical POD contracts.",
+          "children": [
+            {
+              "id": "core.types.result-and-pod",
+              "title": "Result, DomainError & POD Contracts",
+              "ownerPackage": "types",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Structured ok/err returns, closed error-code unions, AssetEvidence, and cross-realm POD helpers.",
+              "doc": "packages/types/features/result-and-pod.md",
+              "exports": ["@forgeax/engine/types#ok", "@forgeax/engine/types#err"]
+            }
+          ]
+        },
+        {
+          "id": "core.math",
+          "title": "Vectors, Matrices, Quaternions & Color Math",
+          "ownerPackage": "math",
+          "package": "math",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Pure, out-parameter-first SoA-friendly math for vectors, matrices, quaternions, splines, easing, color, and rays.",
+          "children": [
+            {
+              "id": "core.math.primitives",
+              "title": "Vec, Mat4, Quat, Color, Curves & Rays",
+              "ownerPackage": "math",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Allocation-explicit vec/mat4/quat transforms, sRGB/Kelvin color conversion, Catmull-Rom curves, easing, and ray tests.",
+              "doc": "packages/math/features/math-primitives.md",
+              "exports": [
+                "@forgeax/engine/math#vec3",
+                "@forgeax/engine/math#mat4",
+                "@forgeax/engine/math#quat",
+                "@forgeax/engine/math#color",
+                "@forgeax/engine/math#ray"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "core.plugin",
+          "title": "Cordis Plugin Runtime",
+          "ownerPackage": "plugin",
+          "package": "plugin",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Native DeepSeek Cordis plugin assembly, service injection, and deterministic ctx.effect teardown.",
+          "children": [
+            {
+              "id": "core.plugin.lifecycle",
+              "title": "Cordis Plugin Lifecycle & Effects",
+              "ownerPackage": "plugin",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Plugin.Object service injection, ctx.provide, ctx.effect cleanup generators, and mountPluginAsset.",
+              "doc": "packages/plugin/features/plugin-lifecycle.md",
+              "exports": ["@forgeax/engine/plugin#Plugin", "@forgeax/engine/plugin#Context"]
+            }
+          ]
+        },
+        {
+          "id": "core.ecs",
+          "title": "ECS Package",
+          "ownerPackage": "ecs",
+          "package": "ecs",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Archetype SoA ECS storing typed components, resources, relationships, queries, and ordered schedules.",
+          "children": [
+            {
+              "id": "core.ecs.world",
+              "title": "ECS World, Components & Schedules",
+              "ownerPackage": "ecs",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "World, defineComponent, defineSystem, Query/spans/batches, Update/FixedUpdate schedules, and shared numeric kernels.",
+              "doc": "packages/ecs/features/ecs-world.md",
+              "exports": [
+                "@forgeax/engine/ecs#World",
+                "@forgeax/engine/ecs#defineComponent",
+                "@forgeax/engine/ecs#defineSystem",
+                "@forgeax/engine/ecs#Update",
+                "@forgeax/engine/ecs#FixedUpdate"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "core.scene",
+          "title": "Scene Graph, Transforms & Paths",
+          "ownerPackage": "scene",
+          "package": "scene",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Scene hierarchy, local-to-world transform propagation, mobility, timers/tweens, camera rigs, and Catmull-Rom paths.",
+          "children": [
+            {
+              "id": "core.scene.hierarchy",
+              "title": "Scene Hierarchy, Transforms, Mobility & Timers",
+              "ownerPackage": "scene",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Transform, GlobalTransform, ChildOf hierarchy propagation, Mobility diagnostics, Timer/Tween, and orbit camera helpers.",
+              "doc": "packages/scene/features/scene-hierarchy.md",
+              "exports": [
+                "@forgeax/engine/scene#Transform",
+                "@forgeax/engine/scene#GlobalTransform",
+                "@forgeax/engine/scene#ChildOf",
+                "@forgeax/engine/scene#propagateTransforms"
+              ]
+            },
+            {
+              "id": "core.scene.paths",
+              "title": "Saved Catmull-Rom Paths & Distance Following",
+              "ownerPackage": "scene",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Arc-length parameterized Catmull-Rom paths, PathFollower fixed updates, and DesiredPathPose outputs.",
+              "doc": "packages/scene/features/scene-paths.md",
+              "exports": ["@forgeax/engine/scene/path#preparePath"]
+            }
+          ]
+        },
+        {
+          "id": "core.app",
+          "title": "App Host & Worker Orchestration",
+          "ownerPackage": "app",
+          "package": "app",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Application host assembly, Cordis roots, single-thread and split-worker execution, saves, channels, and quality tiers.",
+          "children": [
+            {
+              "id": "core.app.runtime",
+              "title": "App Host & Plugin Assembly",
+              "ownerPackage": "app",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "createApp host loop, worker policies, device quality defaults, typed game channels, save formats, and createGameTest.",
+              "doc": "packages/app/features/app-runtime.md",
+              "exports": ["@forgeax/engine/app", "@forgeax/engine/app/browser#createApp"]
+            }
+          ]
+        },
+        {
+          "id": "core.runtime",
+          "title": "Renderer Assembly & Screen Picking",
+          "ownerPackage": "runtime",
+          "package": "runtime",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Async WebGPU/WebGL2 renderer factory, Worker scene replication, and screen-to-world entity/triangle/vertex picking.",
+          "children": [
+            {
+              "id": "core.runtime.renderer",
+              "title": "Renderer Assembly, Backends & Recovery",
+              "ownerPackage": "runtime",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "createRenderer factory, RenderFeature assembly seam, backend selection, and structured device-loss recovery.",
+              "doc": "packages/runtime/features/renderer-bootstrap.md",
+              "exports": ["@forgeax/engine/runtime#createRenderer"]
+            },
+            {
+              "id": "core.runtime.picking",
+              "title": "Entity, Triangle & Vertex Picking",
+              "ownerPackage": "runtime",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Pickable + PointerTargets hover/click states and exact ray, triangle, and vertex picking queries.",
+              "doc": "packages/runtime/features/entity-picking.md",
+              "exports": [
+                "@forgeax/engine/runtime/picking#Pickable",
+                "@forgeax/engine/runtime/picking#PointerTargets",
+                "@forgeax/engine/runtime/picking#pick",
+                "@forgeax/engine/runtime/picking#pickVertex"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "core.input",
+          "title": "Input Package",
+          "ownerPackage": "input",
+          "package": "input",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Frame-start frozen keyboard, mouse, touch, pointer-lock, XR, and gamepad input snapshots.",
+          "children": [
+            {
+              "id": "core.input.actions",
+              "title": "Input Snapshots & Action Mapping",
+              "ownerPackage": "input",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Deterministic InputSnapshot reads, installInputMap actions, on-screen virtual controls, pointer lock, and rumble.",
+              "doc": "packages/input/features/input-actions.md",
+              "exports": ["@forgeax/engine/input#INPUT_SNAPSHOT_RESOURCE_KEY"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "assets",
+      "title": "Assets, Packs, Importers & Modeling",
+      "ownerPackage": "pack",
+      "audience": "consumer",
+      "status": "stable",
+      "summary": "GUID-addressed Pack cooking, runtime asset registry, glTF/FBX/image/mesh importers, geometry primitives, NavMesh, and modeling.",
+      "children": [
+        {
+          "id": "assets.pack",
+          "title": "Scriptable Packs Package",
+          "ownerPackage": "pack",
+          "package": "pack",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Declarative *.pack.ts / *.pack.json schemas, deterministic GUID derivation, and Pack verification.",
+          "children": [
+            {
+              "id": "assets.pack.pipeline",
+              "title": "Scriptable Packs & GUID Asset Loading",
+              "ownerPackage": "pack",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "definePack authoring, lowercase kebab-case sourceKeys, procedural texture helpers, and View Pack parameters.",
+              "doc": "packages/pack/features/pack-pipeline.md",
+              "exports": ["@forgeax/engine/pack", "@forgeax/engine/pack/source#definePack"]
+            }
+          ]
+        },
+        {
+          "id": "assets.runtime",
+          "title": "Runtime Asset Registry Package",
+          "ownerPackage": "assets-runtime",
+          "package": "assets-runtime",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Runtime AssetRegistry GUID loading, decoder leasing, reference-counted teardown, and CatalogSource hot reload.",
+          "children": [
+            {
+              "id": "assets.runtime.registry",
+              "title": "Runtime AssetRegistry & Hot Catalog",
+              "ownerPackage": "assets-runtime",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "assets.load/create/release/read/update/reload, AssetEvidence diagnostics, and CatalogSource hot subscriptions.",
+              "doc": "packages/assets-runtime/features/asset-registry.md",
+              "exports": ["@forgeax/engine/assets-runtime#AssetRegistry"]
+            }
+          ]
+        },
+        {
+          "id": "assets.import",
+          "title": "Build-Time Asset Import Package",
+          "ownerPackage": "import",
+          "package": "import",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Node build-time asset import adapters, DDC cooking, mesh LOD generation, and Recast NavMesh baking.",
+          "children": [
+            {
+              "id": "assets.import.pipeline",
+              "title": "Build-Time Asset Import & DDC Cooking",
+              "ownerPackage": "import",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "External .meta.json import recipes, collision/LOD cooking, streaming audio recipes, and NavMesh baking.",
+              "doc": "packages/import/features/asset-import-pipeline.md",
+              "exports": [
+                "@forgeax/engine/import",
+                "@forgeax/engine/import/navigation-bake#bakeNavigationMesh"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "assets.gltf",
+          "title": "glTF Importer Package",
+          "ownerPackage": "gltf",
+          "package": "gltf",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "glTF 2.0 (.gltf/.glb) scene, PBR material, skin, morph target, and animation clip importer.",
+          "children": [
+            {
+              "id": "assets.gltf.import",
+              "title": "glTF 2.0 Scene & Material Import",
+              "ownerPackage": "gltf",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Importing .gltf/.glb hierarchies, PBR extensions, UV transforms, skins, animations, and optional mesh collision.",
+              "doc": "packages/gltf/features/gltf-import.md",
+              "exports": ["@forgeax/engine/gltf"]
+            }
+          ]
+        },
+        {
+          "id": "assets.fbx",
+          "title": "FBX Importer Package",
+          "ownerPackage": "fbx",
+          "package": "fbx",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "ufbx WebAssembly importer for binary and ASCII Autodesk .fbx models, skins, animations, and LOD groups.",
+          "children": [
+            {
+              "id": "assets.fbx.import",
+              "title": "FBX Scene & Skinning Import",
+              "ownerPackage": "fbx",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Self-contained WASM .fbx import normalizing units/axes into cooked MeshAsset, SkinAsset, and SceneAsset outputs.",
+              "doc": "packages/fbx/features/fbx-import.md",
+              "exports": ["@forgeax/engine/fbx"]
+            }
+          ]
+        },
+        {
+          "id": "assets.image",
+          "title": "Image & HDR Texture Package",
+          "ownerPackage": "image",
+          "package": "image",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "PNG/JPEG/WebP/HDR/KTX2 parsing, decoding, color-space validation, and build-time KTX2 encoding.",
+          "children": [
+            {
+              "id": "assets.image.decoding",
+              "title": "Image & HDR Texture Decoding",
+              "ownerPackage": "image",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "parseImage, HDR equirectangular decoding, sRGB vs linear color-space rules, mip generation, and KTX2 cooking.",
+              "doc": "packages/image/features/image-decoding.md",
+              "exports": ["@forgeax/engine/image/parse-image#parseImage"]
+            }
+          ]
+        },
+        {
+          "id": "assets.codec",
+          "title": "Binary Compression & KTX2 Codec Package",
+          "ownerPackage": "codec",
+          "package": "codec",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal runtime zstd/KTX2/Basis transcoder WASM and Node-only build-time encoder subpaths.",
+          "children": [
+            {
+              "id": "assets.codec.zstd-ktx2",
+              "title": "Binary Compression & KTX2 Codecs",
+              "ownerPackage": "codec",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "Subpath-isolated runtime zstd/Basis transcoding and build-time /encode compression contracts.",
+              "doc": "packages/codec/features/zstd-and-ktx2.md",
+              "exports": ["@forgeax/engine/codec"]
+            }
+          ]
+        },
+        {
+          "id": "assets.mesh-io",
+          "title": "Mesh Exchange Package",
+          "ownerPackage": "mesh-io",
+          "package": "mesh-io",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Build-time Wavefront OBJ, STL, and SVG contour import plus static mesh export.",
+          "children": [
+            {
+              "id": "assets.mesh-io.exchange",
+              "title": "OBJ, STL & SVG Mesh I/O",
+              "ownerPackage": "mesh-io",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Importing OBJ/STL/SVG files and exporting static meshes through canonical MeshAsset contracts.",
+              "doc": "packages/mesh-io/features/mesh-exchange.md",
+              "exports": ["@forgeax/engine/mesh-io"]
+            }
+          ]
+        },
+        {
+          "id": "assets.geometry",
+          "title": "Geometry, Skinning & NavMesh Package",
+          "ownerPackage": "geometry",
+          "package": "geometry",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Procedural mesh primitives, MeshBuilder, vertex attribute layout SSOT, skeletal skinning, and Recast NavMesh queries.",
+          "children": [
+            {
+              "id": "assets.geometry.primitives",
+              "title": "Procedural Primitives, MeshBuilder & Skinning",
+              "ownerPackage": "geometry",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "createBoxGeometry/createSphereGeometry factories, MeshBuilder sections, buildMeshCollision, and skinning helpers.",
+              "doc": "packages/geometry/features/geometry-primitives.md",
+              "exports": [
+                "@forgeax/engine/geometry#createBoxGeometry",
+                "@forgeax/engine/geometry#createSphereGeometry"
+              ]
+            },
+            {
+              "id": "assets.geometry.navmesh",
+              "title": "Recast NavMesh Baking & Corridor Pathfinding",
+              "ownerPackage": "geometry",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Runtime NavigationMesh validation, project/ground queries, and findPath corridor routing over baked NavMesh assets.",
+              "doc": "packages/geometry/features/navigation-navmesh.md",
+              "exports": [
+                "@forgeax/engine/geometry/navmesh#createNavigationMesh",
+                "@forgeax/engine/geometry/navmesh#navigationMeshContribution"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "assets.modeling",
+          "title": "Procedural Modeling Package",
+          "ownerPackage": "modeling",
+          "package": "modeling",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Editable n-gon mesh modeling kernel with selectors, topology ops, curves/surfaces, rigs, UVs, and bakes.",
+          "children": [
+            {
+              "id": "assets.modeling.procedural",
+              "title": "Procedural & Hard-Surface Modeling",
+              "ownerPackage": "modeling",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Build editable meshes in *.pack.ts with model()/sel, assign material slots/UVs, and inspect via forgeax model render.",
+              "doc": "packages/modeling/features/procedural-modeling.md",
+              "exports": ["@forgeax/engine/modeling#model", "@forgeax/engine/modeling#sel"]
+            }
+          ]
+        },
+        {
+          "id": "assets.modeling-kernel",
+          "title": "Rust/WASM Modeling Kernel Package",
+          "ownerPackage": "modeling-kernel",
+          "package": "modeling-kernel",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal Rust/WASM and native-extension geometry, NURBS, remesh, UV, and baking kernel.",
+          "children": [
+            {
+              "id": "assets.modeling-kernel.wasm",
+              "title": "Rust/WASM Modeling Kernel",
+              "ownerPackage": "modeling-kernel",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "FXM1/FXP1 binary protocol, WASM/native carriers, and provenance checks backing @forgeax/engine/modeling.",
+              "doc": "packages/modeling-kernel/features/modeling-kernel-wasm.md",
+              "exports": ["@forgeax/engine/modeling"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rendering",
+      "title": "3D Rendering, Shaders, Water, Terrain, VFX & Text",
+      "ownerPackage": "render",
+      "audience": "consumer",
+      "status": "stable",
+      "summary": "Linear HDR WebGPU/WebGL2 rendering: lighting, shadows, reflections, materials, shaders, water, terrain, VFX, text, and Three compat.",
+      "children": [
+        {
+          "id": "rendering.render",
+          "title": "Core 3D Render Package",
+          "ownerPackage": "render",
+          "package": "render",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Standard forward/deferred HDR render pipeline, lighting, shadows, atmosphere, clouds, fog, GI, reflections, materials, post, and debug draw.",
+          "children": [
+            {
+              "id": "rendering.render.pipeline",
+              "title": "Standard Render Pipeline & Cameras",
+              "ownerPackage": "render",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Forward and deferred HDR rendering, Reverse-Z depth, ActiveCamera routing, and multi-camera views.",
+              "doc": "packages/render/features/standard-pipeline.md",
+              "exports": [
+                "@forgeax/engine/render#Camera",
+                "@forgeax/engine/render#MeshFilter",
+                "@forgeax/engine/render#MeshRenderer",
+                "@forgeax/engine/render#setActiveCamera"
+              ]
+            },
+            {
+              "id": "rendering.render.cluster-lod",
+              "title": "Cluster LOD and Streamed Geometry",
+              "ownerPackage": "render",
+              "audience": "consumer",
+              "status": "experimental",
+              "summary": "Select mesh detail separately per view, stream complete replacement groups, and inspect geometry coverage.",
+              "doc": "packages/render/features/cluster-lod.md",
+              "exports": [
+                "@forgeax/engine/render#DEFAULT_STANDARD_PROFILE",
+                "@forgeax/engine/render#RenderProfile"
+              ]
+            },
+            {
+              "id": "rendering.render.lighting",
+              "title": "Lighting, Sky, Atmosphere & GI",
+              "ownerPackage": "render",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Direct lights, cascaded shadows, physical atmosphere, volumetric clouds, fog, and hardware ray-traced GI.",
+              "children": [
+                {
+                  "id": "rendering.render.lighting.shadows",
+                  "title": "Direct Lights & Cascaded Shadows",
+                  "ownerPackage": "render",
+                  "audience": "consumer",
+                  "status": "stable",
+                  "summary": "Directional sun CSM, Kelvin color temperature, clustered point/spot/rect lights, and per-mesh shadow participation.",
+                  "doc": "packages/render/features/cascaded-shadows.md",
+                  "exports": [
+                    "@forgeax/engine/render#DirectionalLight",
+                    "@forgeax/engine/render#PointLight",
+                    "@forgeax/engine/render#SpotLight"
+                  ]
+                },
+                {
+                  "id": "rendering.render.lighting.atmosphere",
+                  "title": "Physical Atmosphere & Skylight IBL",
+                  "ownerPackage": "render",
+                  "audience": "consumer",
+                  "status": "stable",
+                  "summary": "Physically based Rayleigh/Mie sky scattering, aerial perspective, skybox backgrounds, and IBL skylight.",
+                  "doc": "packages/render/features/atmosphere-sky.md",
+                  "exports": [
+                    "@forgeax/engine/render#Atmosphere",
+                    "@forgeax/engine/render#Skylight",
+                    "@forgeax/engine/render#SkyboxBackground"
+                  ]
+                },
+                {
+                  "id": "rendering.render.lighting.volumetric-clouds",
+                  "title": "Volumetric Clouds",
+                  "ownerPackage": "render",
+                  "audience": "consumer",
+                  "status": "stable",
+                  "summary": "Ray-marched volumetric cloud layers with EngineContent.clouds presets, wind animation, night SH skylight, and cloud shadows.",
+                  "doc": "packages/render/features/volumetric-clouds.md",
+                  "exports": ["@forgeax/engine/render#VolumetricCloudLayer"]
+                },
+                {
+                  "id": "rendering.render.lighting.fog",
+                  "title": "Height Fog & Volumetric Fog",
+                  "ownerPackage": "render",
+                  "audience": "consumer",
+                  "status": "stable",
+                  "summary": "Linear HDR exponential/height fog and froxel-based volumetric fog with local light scattering.",
+                  "doc": "packages/render/features/fog-and-volumetric-fog.md",
+                  "exports": ["@forgeax/engine/render#Fog", "@forgeax/engine/render#VolumetricFog"]
+                },
+                {
+                  "id": "rendering.render.lighting.gi",
+                  "title": "Global Illumination (Lumen HWRT)",
+                  "ownerPackage": "render",
+                  "audience": "consumer",
+                  "status": "experimental",
+                  "summary": "Opt-in Lumen-aligned hardware ray-traced multi-bounce indirect lighting on native wgpu ray-query adapters.",
+                  "doc": "packages/render/features/global-illumination.md",
+                  "exports": ["@forgeax/engine/render#DEFAULT_STANDARD_PROFILE"]
+                }
+              ]
+            },
+            {
+              "id": "rendering.render.reflections",
+              "title": "Reflections",
+              "ownerPackage": "render",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Layered reflection hierarchy: PlanarReflection > ScreenSpaceReflection > ReflectionProbe > Skylight IBL.",
+              "children": [
+                {
+                  "id": "rendering.render.reflections.planar",
+                  "title": "Planar Reflections",
+                  "ownerPackage": "render",
+                  "audience": "consumer",
+                  "status": "stable",
+                  "summary": "Exact mirrored-camera planar captures for puddles, mirrors, and wet floors with optional GGX glossy mips.",
+                  "doc": "packages/render/features/planar-reflection.md",
+                  "exports": ["@forgeax/engine/render#PlanarReflection"]
+                },
+                {
+                  "id": "rendering.render.reflections.ssr",
+                  "title": "Screen-Space Reflections (SSR)",
+                  "ownerPackage": "render",
+                  "audience": "consumer",
+                  "status": "stable",
+                  "summary": "Hi-Z screen-space reflection tracing for glossy opaque surfaces when planar reflections do not cover a pixel.",
+                  "doc": "packages/render/features/screen-space-reflection.md",
+                  "exports": ["@forgeax/engine/render#ScreenSpaceReflection"]
+                },
+                {
+                  "id": "rendering.render.reflections.probes",
+                  "title": "Reflection Probes & Cube Cameras",
+                  "ownerPackage": "render",
+                  "audience": "consumer",
+                  "status": "stable",
+                  "summary": "Local cubemap reflection probes with optional box projection and single-frame cold-start PMREM filtering.",
+                  "doc": "packages/render/features/reflection-probes.md",
+                  "exports": [
+                    "@forgeax/engine/render#ReflectionProbe",
+                    "@forgeax/engine/render#CubeCamera"
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "rendering.render.materials",
+              "title": "PBR Materials & Surface Extensions",
+              "ownerPackage": "render",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Metallic-roughness Standard, Surface shading models, Unlit, Decal, PostProcess, and OffscreenCanvas signage textures.",
+              "doc": "packages/render/features/pbr-materials.md",
+              "exports": ["@forgeax/engine/render#Materials"]
+            },
+            {
+              "id": "rendering.render.post-processing",
+              "title": "Post-Processing, AA & Tone Mapping",
+              "ownerPackage": "render",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Per-camera exposure, ACES/AgX tone mapping, bloom, GTAO ambient occlusion, TAA/FXAA/SMAA, DoF, and motion blur.",
+              "doc": "packages/render/features/post-processing.md",
+              "exports": [
+                "@forgeax/engine/render#Camera",
+                "@forgeax/engine/render#AmbientOcclusion"
+              ]
+            },
+            {
+              "id": "rendering.render.debug-draw",
+              "title": "Immediate-Mode Debug Draw",
+              "ownerPackage": "render",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Per-frame wireframe line, sphere, AABB, frustum, arrow, and axes overlays without creating ECS entities.",
+              "doc": "packages/render/features/debug-draw.md",
+              "exports": ["@forgeax/engine/render/debug-draw#createDebugDrawSource"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.render-kernel",
+          "title": "Unified Rust Render Kernel Package",
+          "ownerPackage": "render-kernel",
+          "package": "render-kernel",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal Rust WASM/native rendering kernel owning binary SceneDelta execution, temporal history, and native RHI capture.",
+          "children": [
+            {
+              "id": "rendering.render-kernel.bridge",
+              "title": "Unified Rust Render Kernel",
+              "ownerPackage": "render-kernel",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "SceneDelta frame transport, native desktop/XR presentation, and native hardware ray-query replay.",
+              "doc": "packages/render-kernel/features/render-kernel-bridge.md",
+              "exports": ["@forgeax/engine/render-kernel"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.render-wasm",
+          "title": "Merged wgpu + naga WASM Package",
+          "ownerPackage": "render-wasm",
+          "package": "render-wasm",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal wasm-bindgen crate bundling wgpu 30 + naga 30 with the Rust render kernel for browser/Worker hosts.",
+          "children": [
+            {
+              "id": "rendering.render-wasm.runtime",
+              "title": "Merged wgpu + naga WASM Runtime",
+              "ownerPackage": "render-wasm",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "Prebuilt render_wasm_bg.wasm artifact, provenance verification, and zero-overhead wasm32 compilation.",
+              "doc": "packages/render-wasm/features/render-wasm-crate.md",
+              "exports": ["@forgeax/engine/render-wasm"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.shader",
+          "title": "Shader Runtime Package",
+          "ownerPackage": "shader",
+          "package": "shader",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Runtime shader registry, custom WGSL surfaceModule hooks, built-in tonemapping IDs, and cooked material program lookup.",
+          "children": [
+            {
+              "id": "rendering.shader.surface",
+              "title": "Custom WGSL Surface & Material Shaders",
+              "ownerPackage": "shader",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Authoring custom WGSL surfaceModule hooks that plug cleanly into Standard lighting, shadows, and fog.",
+              "doc": "packages/shader/features/custom-surface-shaders.md",
+              "exports": ["@forgeax/engine/shader", "@forgeax/engine/render#Materials"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.shader-compiler",
+          "title": "Build-Time WGSL Shader Compiler Package",
+          "ownerPackage": "shader-compiler",
+          "package": "shader-compiler",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal Node build-time WGSL import composition, Naga validation, GLSL lowering, and binding reflection.",
+          "children": [
+            {
+              "id": "rendering.shader-compiler.pipeline",
+              "title": "Build-Time WGSL Shader Compiler",
+              "ownerPackage": "shader-compiler",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "Build-time specialization, reflection layout verification, and selected-entry side-effect extraction.",
+              "doc": "packages/shader-compiler/features/shader-compilation.md",
+              "exports": ["@forgeax/engine/shader-compiler"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.water",
+          "title": "Water System Package",
+          "ownerPackage": "water",
+          "package": "water",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Opt-in Single-Layer Water oceans, lakes, rivers, Gerstner/FFT waves, shoreline/crest foam, underwater, and buoyancy.",
+          "children": [
+            {
+              "id": "rendering.water.single-layer",
+              "title": "Single-Layer Water System",
+              "ownerPackage": "water",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "WaterContent presets, devkitAppOptions { water: true }, buildWaterPackOutputs, SLW optics/foam, exclusion volumes, and buoyancy.",
+              "doc": "packages/water/features/single-layer-water.md",
+              "exports": ["@forgeax/engine/water", "@forgeax/engine/water/content#WaterContent"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.terrain",
+          "title": "Terrain Package",
+          "ownerPackage": "terrain",
+          "package": "terrain",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Chunked LOD heightfield terrain authoring, splat rendering, Rapier collision, and deterministic height queries.",
+          "children": [
+            {
+              "id": "rendering.terrain.heightfield",
+              "title": "Terrain & Heightfield Rendering",
+              "ownerPackage": "terrain",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Terrain component, terrainSampleHeight lookups, splat PBR layers, and closure budget validation.",
+              "doc": "packages/terrain/features/terrain-system.md",
+              "exports": [
+                "@forgeax/engine/terrain#Terrain",
+                "@forgeax/engine/terrain#terrainSampleHeight"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "rendering.vfx",
+          "title": "GPU VFX Package",
+          "ownerPackage": "vfx",
+          "package": "vfx",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Lightweight CPU Points sprites and cooked GPU particle systems (billboards, meshes, ribbons, trails, beams).",
+          "children": [
+            {
+              "id": "rendering.vfx.particles",
+              "title": "GPU VFX & Particle Systems",
+              "ownerPackage": "vfx",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "ParticleEffectPlayer, WGSL vfx_spawn/vfx_update, one-shot bursts, scene-SDF collision, force fields, and Points.",
+              "doc": "packages/vfx/features/gpu-vfx.md",
+              "exports": ["@forgeax/engine/vfx#ParticleEffectPlayer"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.vfx-compiler",
+          "title": "Build-Time VFX Compiler Package",
+          "ownerPackage": "vfx-compiler",
+          "package": "vfx-compiler",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal build-time validation, WGSL composition, reflection, and Pack v2 cooking for GPU VFX programs.",
+          "children": [
+            {
+              "id": "rendering.vfx-compiler.cook",
+              "title": "Build-Time VFX Graph Compiler",
+              "ownerPackage": "vfx-compiler",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "createParticleCodeNativeCooker and build-time createVfxVectorFieldTexture generation.",
+              "doc": "packages/vfx-compiler/features/vfx-cooking.md",
+              "exports": ["@forgeax/engine/vfx-compiler"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.font",
+          "title": "Fonts & 3D Text Package",
+          "ownerPackage": "font",
+          "package": "font",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Build-time MSDF font atlas baking, runtime font asset loading, and crisp 3D world signage.",
+          "children": [
+            {
+              "id": "rendering.font.text",
+              "title": "3D Text, MSDF Fonts & Signage Textures",
+              "ownerPackage": "font",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Resolution-independent MSDF GlyphText (billboard or worldOriented, HDR Bloom) and Worker-safe OffscreenCanvas signage.",
+              "doc": "packages/font/features/text-rendering.md",
+              "exports": ["@forgeax/engine/font", "@forgeax/engine/render/authoring#GlyphText"]
+            }
+          ]
+        },
+        {
+          "id": "rendering.three",
+          "title": "Three.js Compatibility Package",
+          "ownerPackage": "three",
+          "package": "three",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Three.js r187 object, material, light, and RenderTarget compatibility facade over the native ForgeAX renderer.",
+          "children": [
+            {
+              "id": "rendering.three.compat",
+              "title": "Three.js Compatibility Interface",
+              "ownerPackage": "three",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "Standard Three scene-graph translation, cooked surface expressions, AmbientLight mapping, and explicit compatibility errors.",
+              "doc": "packages/three/features/three-compatibility.md",
+              "exports": ["@forgeax/engine/three"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "simulation",
+      "title": "Physics, Animation, Audio, UI & XR",
+      "ownerPackage": "physics",
+      "audience": "consumer",
+      "status": "stable",
+      "summary": "Gameplay simulation and presentation subsystems integrating with the ECS World and host adapters.",
+      "children": [
+        {
+          "id": "simulation.physics",
+          "title": "Physics Package",
+          "ownerPackage": "physics",
+          "package": "physics",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Backend-neutral ECS physics schemas, rigid bodies, colliders, joints, scene queries, deformables, and character controllers.",
+          "children": [
+            {
+              "id": "simulation.physics.rigid-body",
+              "title": "Rigid-Body Physics & Character Controller",
+              "ownerPackage": "physics",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "RigidBody, Collider, moveAndSlide KCC, joints, collision layers/events, mesh collisions, Cloth/Flesh, and debug lines.",
+              "doc": "packages/physics/features/physics-rapier.md",
+              "exports": ["@forgeax/engine/physics#RigidBody", "@forgeax/engine/physics#Collider"]
+            }
+          ]
+        },
+        {
+          "id": "simulation.physics-rapier3d",
+          "title": "Rapier 3D Backend Package",
+          "ownerPackage": "physics-rapier3d",
+          "package": "physics-rapier3d",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal Rapier 3D WASM/SIMD and native physics backend implementing PhysicsWorld.",
+          "children": [
+            {
+              "id": "simulation.physics-rapier3d.backend",
+              "title": "Rapier 3D WASM Physics Backend",
+              "ownerPackage": "physics-rapier3d",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "physics3d Cordis plugin, automatic WASM SIMD selection, and solver iteration configuration.",
+              "doc": "packages/physics-rapier3d/features/rapier-wasm-backend.md",
+              "exports": ["@forgeax/engine/physics-rapier3d"]
+            }
+          ]
+        },
+        {
+          "id": "simulation.animation",
+          "title": "Animation Package",
+          "ownerPackage": "animation",
+          "package": "animation",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Skeletal clip playback, blend graphs, GPU skinning palettes, IK, spline IK, spring bones, and morph targets.",
+          "children": [
+            {
+              "id": "simulation.animation.skeletal",
+              "title": "Skeletal Skinning, Clips & Animation Graphs",
+              "ownerPackage": "animation",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "AnimationPlayer, animationPlugin, spline-ik path chains, skeletal-motion spring bones, and fixed-cadence playback.",
+              "doc": "packages/animation/features/skeletal-animation.md",
+              "exports": [
+                "@forgeax/engine/animation#AnimationPlayer",
+                "@forgeax/engine/animation#animationPlugin"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "simulation.audio",
+          "title": "Audio Package",
+          "ownerPackage": "audio",
+          "package": "audio",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Realm-neutral ECS spatial audio intents paired with Host-owned Web Audio playback, buses, and music.",
+          "children": [
+            {
+              "id": "simulation.audio.spatial",
+              "title": "Spatial Audio & Bus Mixing",
+              "ownerPackage": "audio",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "AudioSource, AudioListener, createSoundCuePlayer, AcousticRegion, bus graphs, streaming WAV, and layered MusicScore.",
+              "doc": "packages/audio/features/spatial-audio.md",
+              "exports": [
+                "@forgeax/engine/audio#AudioSource",
+                "@forgeax/engine/audio#AudioListener",
+                "@forgeax/engine/audio#audioPlugin"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "simulation.ui",
+          "title": "UI Package",
+          "ownerPackage": "ui",
+          "package": "ui",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "Portable HTML/CSS UiAsset authoring, ShadowRoot mounting, click-through defaults, offline i18next, and inspectUi.",
+          "children": [
+            {
+              "id": "simulation.ui.hud",
+              "title": "Game UI & HUD Authoring",
+              "ownerPackage": "ui",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "mountUi, UI_AUTHORING_PROFILE portable subset, reserved data-ui-* hooks, MessagePort messaging, localization, and preview.",
+              "doc": "packages/ui/features/game-ui.md",
+              "exports": ["@forgeax/engine/ui#mountUi", "@forgeax/engine/ui#inspectUi"]
+            }
+          ]
+        },
+        {
+          "id": "simulation.ui-blitz",
+          "title": "Blitz UI Renderer Package",
+          "ownerPackage": "ui-blitz",
+          "package": "ui-blitz",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal headless Blitz (Stylo/Taffy/Parley/Vello) DOM facade and GPU UI rasterizer for WeChat and native hosts.",
+          "children": [
+            {
+              "id": "simulation.ui-blitz.renderer",
+              "title": "Native Blitz HTML/CSS UI Renderer",
+              "ownerPackage": "ui-blitz",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "WASM/native Blitz DOM facade, sparse-strips/vello_gpu composition, and shared inspectUi support.",
+              "doc": "packages/ui-blitz/features/blitz-ui-renderer.md",
+              "exports": ["@forgeax/engine/ui-blitz"]
+            }
+          ]
+        },
+        {
+          "id": "simulation.xr",
+          "title": "XR Package",
+          "ownerPackage": "xr",
+          "package": "xr",
+          "audience": "consumer",
+          "status": "experimental",
+          "summary": "Vendor-neutral OpenXR 1.1 Full-Space ECS core, multiview stereo, Quad UI layers, and Actions/Hands.",
+          "children": [
+            {
+              "id": "simulation.xr.sessions",
+              "title": "OpenXR / WebXR Stereo Sessions",
+              "ownerPackage": "xr",
+              "audience": "consumer",
+              "status": "experimental",
+              "summary": "Dynamic OpenXR capability negotiation, Reverse-Z depth layers, static Quad HUDs, telemetry, and 4-tier verification.",
+              "doc": "packages/xr/features/webxr-sessions.md",
+              "exports": ["@forgeax/engine/xr"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "platform",
+      "title": "Platform Contracts, WeChat & Native Hosts",
+      "ownerPackage": "platform",
+      "audience": "both",
+      "status": "stable",
+      "summary": "Realm-neutral platform SPIs, WeChat Mini Game target integration, and Layer 1/Layer 3 native desktop/mobile hosts.",
+      "children": [
+        {
+          "id": "platform.core",
+          "title": "Platform SPI Package",
+          "ownerPackage": "platform",
+          "package": "platform",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal realm-neutral host clock, display surface, frame scheduling, and browser lifecycle contracts.",
+          "children": [
+            {
+              "id": "platform.core.contracts",
+              "title": "Realm-Neutral Host Platform Contracts",
+              "ownerPackage": "platform",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "Explicit host clock, display, and lifecycle SPIs keeping runtime packages free of ambient globals.",
+              "doc": "packages/platform/features/platform-contracts.md",
+              "exports": ["@forgeax/engine/platform"]
+            }
+          ]
+        },
+        {
+          "id": "platform.wechat",
+          "title": "WeChat Mini Game Package",
+          "ownerPackage": "platform-wechat",
+          "package": "platform-wechat",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "WeChat Mini Game host adapters, packaged catalog loading, native WebGL/WASM initialization, and Blitz UI support.",
+          "children": [
+            {
+              "id": "platform.wechat.mini-game",
+              "title": "WeChat Mini Game Target & Host Adapters",
+              "ownerPackage": "platform-wechat",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "WeChat Mini Game packaging, packaged catalog, same-realm channels, native audio/sockets, and Blitz UI boundaries.",
+              "doc": "packages/platform-wechat/features/wechat-mini-game.md",
+              "exports": ["@forgeax/engine/platform-wechat"]
+            }
+          ]
+        },
+        {
+          "id": "platform.native",
+          "title": "Native Platform Adapter Package",
+          "ownerPackage": "platform-native",
+          "package": "platform-native",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal Layer 3 native platform adapter, V8 Host SPI, Vite native plugin, and outer Android XR flavors.",
+          "children": [
+            {
+              "id": "platform.native.adapter",
+              "title": "Native Desktop & Mobile Platform Adapter",
+              "ownerPackage": "platform-native",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "NativeHostSpi, Layer 3 desktop/mobile host integration, and outer headset-specific Android XR flavors.",
+              "doc": "packages/platform-native/features/native-platform-adapter.md",
+              "exports": ["@forgeax/engine/platform-native"]
+            }
+          ]
+        },
+        {
+          "id": "platform.native-runtime",
+          "title": "Rust Native Aggregation Runtime Package",
+          "ownerPackage": "native-runtime",
+          "package": "native-runtime",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal Layer 1 unified Rust native runtime, single-source C-ABI generator, batched UI/Canvas2D streams, and OpenXR driver.",
+          "children": [
+            {
+              "id": "platform.native-runtime.aggregation",
+              "title": "Unified Rust Native Aggregation Runtime",
+              "ownerPackage": "native-runtime",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "Single-source native-abi.schema.json bindings, FXC2/FXU1 binary batches, and c-abi-only release profiles.",
+              "doc": "packages/native-runtime/features/native-runtime-aggregation.md",
+              "exports": ["@forgeax/engine/native-runtime"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tooling",
+      "title": "Developer CLI, Build Plugins, GPU Debug & Profiling",
+      "ownerPackage": "devkit",
+      "audience": "both",
+      "status": "stable",
+      "summary": "Agent-first build/preview/look-dev CLI, per-pass GPU frame inspection, CPU profiling, live remote eval, and Vite plugins.",
+      "children": [
+        {
+          "id": "tooling.devkit",
+          "title": "DevKit CLI Package",
+          "ownerPackage": "devkit",
+          "package": "devkit",
+          "audience": "consumer",
+          "status": "stable",
+          "summary": "External game project CLI, persistent headless dev server, multi-camera dev look, live eval, playthroughs, and packaging.",
+          "children": [
+            {
+              "id": "tooling.devkit.cli",
+              "title": "ForgeAX DevKit CLI & Live Observation",
+              "ownerPackage": "devkit",
+              "audience": "consumer",
+              "status": "stable",
+              "summary": "project new/check/build/play/package, dev start/look/eval/stop, HDR luminance probing, and worker frame budgets.",
+              "doc": "packages/devkit/features/devkit-cli-workflow.md",
+              "exports": ["@forgeax/engine/devkit"]
+            }
+          ]
+        },
+        {
+          "id": "tooling.rhi-debug",
+          "title": "RHI GPU Debug Package",
+          "ownerPackage": "rhi-debug",
+          "package": "rhi-debug",
+          "audience": "both",
+          "status": "stable",
+          "summary": "Single-file .rhitape GPU frame capture, structural summary, binding/output readback, diffing, and replay GPU timing.",
+          "children": [
+            {
+              "id": "tooling.rhi-debug.capture",
+              "title": "RHI GPU Frame Capture & Replay",
+              "ownerPackage": "rhi-debug",
+              "audience": "both",
+              "status": "stable",
+              "summary": "Lightweight .rhitape capture, rhi summary/inspect/read/diff/timing workflows, unseeded checks, and closed error codes.",
+              "doc": "packages/rhi-debug/features/rhi-frame-debug.md",
+              "exports": ["@forgeax/engine/rhi-debug"]
+            }
+          ]
+        },
+        {
+          "id": "tooling.profiler",
+          "title": "Runtime Profiler Package",
+          "ownerPackage": "profiler",
+          "package": "profiler",
+          "audience": "both",
+          "status": "stable",
+          "summary": "Opt-in bounded CPU phase capture, schema-validated ProfileCapture artifacts, and offline model comparison.",
+          "children": [
+            {
+              "id": "tooling.profiler.frame",
+              "title": "Runtime Frame & Phase Profiler",
+              "ownerPackage": "profiler",
+              "audience": "both",
+              "status": "stable",
+              "summary": "createProfiler, bounded frame/event caps, phaseCatalog hierarchy, validateProfileCapture, and buildProfileModel.",
+              "doc": "packages/profiler/features/frame-profiler.md",
+              "exports": ["@forgeax/engine/profiler#createProfiler"]
+            }
+          ]
+        },
+        {
+          "id": "tooling.remote",
+          "title": "Remote Introspection Package",
+          "ownerPackage": "remote",
+          "package": "remote",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal JSON-RPC/WebSocket bridge for revision-guarded live eval and structural World/Renderer inspection.",
+          "children": [
+            {
+              "id": "tooling.remote.transport",
+              "title": "Live Eval & Introspection Transport",
+              "ownerPackage": "remote",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "Owner-token WebSocket bridge, sandboxed _import facade execution, and read-only World/Renderer projections.",
+              "doc": "packages/remote/features/remote-introspection.md",
+              "exports": ["@forgeax/engine/remote"]
+            }
+          ]
+        },
+        {
+          "id": "tooling.tool-runtime",
+          "title": "Tool Runtime Contracts Package",
+          "ownerPackage": "tool-runtime",
+          "package": "tool-runtime",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal realm-neutral typed AI tool descriptors, TOOL_REALMS vocabulary, and terminal invocation contracts.",
+          "children": [
+            {
+              "id": "tooling.tool-runtime.contracts",
+              "title": "Typed Agent Tool & Terminal Contracts",
+              "ownerPackage": "tool-runtime",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "TOOL_REALMS, ToolDescriptor, serialized ToolCommandDeclaration schemas, and Cordis Context.toolApi.",
+              "doc": "packages/tool-runtime/features/tool-runtime-contracts.md",
+              "exports": ["@forgeax/engine/tool-runtime"]
+            }
+          ]
+        },
+        {
+          "id": "tooling.vite-plugin-pack",
+          "title": "Vite Pack Plugin Package",
+          "ownerPackage": "vite-plugin-pack",
+          "package": "vite-plugin-pack",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal Vite plugin orchestrating Pack HMR, DDC cooking, hot catalog subscriptions, and production Pack emission.",
+          "children": [
+            {
+              "id": "tooling.vite-plugin-pack.plugin",
+              "title": "Vite Pack HMR & Build Plugin",
+              "ownerPackage": "vite-plugin-pack",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "pluginPack, createCatalogHotSubscription, reloadAssetHost(), preview-LKG fallback, and HTTP artifact streaming.",
+              "doc": "packages/vite-plugin-pack/features/vite-pack-plugin.md",
+              "exports": ["@forgeax/engine/vite-plugin-pack"]
+            }
+          ]
+        },
+        {
+          "id": "tooling.vite-plugin-shader",
+          "title": "Vite Shader Plugin Package",
+          "ownerPackage": "vite-plugin-shader",
+          "package": "vite-plugin-shader",
+          "audience": "internal",
+          "status": "stable",
+          "summary": "Internal thin Vite plugin forwarding WGSL source preparation and library publication to @forgeax/engine/shader-compiler.",
+          "children": [
+            {
+              "id": "tooling.vite-plugin-shader.plugin",
+              "title": "Vite WGSL Shader Build Plugin",
+              "ownerPackage": "vite-plugin-shader",
+              "audience": "internal",
+              "status": "stable",
+              "summary": "forgeaxShader buildStart preparation, onProgress reporting, and shared native shader library publication.",
+              "doc": "packages/vite-plugin-shader/features/vite-shader-plugin.md",
+              "exports": ["@forgeax/engine/vite-plugin-shader"]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

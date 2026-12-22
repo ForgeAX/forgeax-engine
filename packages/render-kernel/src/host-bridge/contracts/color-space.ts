@@ -284,7 +284,8 @@ export type DirectionalShadowFilterLabel =
   | 'pcssMedium'
   | 'pcssHigh'
   | 'pcfVogel'
-  | 'pcfSoft';
+  | 'pcfSoft'
+  | 'pcfMobile3';
 export interface RenderTargetEnvironmentSource {
   readonly kind: 'render-target-environment';
 }

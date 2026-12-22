@@ -14,3 +14,8 @@ export { terrainLod, terrainVertexCoordinates } from './lod.js';
 export { terrainHeight, terrainHeightfield, terrainSampleHeight } from './query.js';
 export * from './submitted-surface.js';
 export { terrainDerivedLayoutValid, validateTerrain } from './validation.js';
+export {
+  type TerrainSlopeHeightRule,
+  type TerrainSlopeHeightWeightsInput,
+  terrainWeightsFromSlopeHeight,
+} from './weights.js';

@@ -2,11 +2,13 @@ export * from './asset.js';
 export * from './clipping.js';
 export {
   compileMaterialColorProjection,
+  kelvinToLinearRgb,
   linearChannelToSrgb,
   type MaterialColorParameterSchema,
   type MaterialColorSpace,
   materialValuesToLinearRuntime,
   srgbChannelToLinear,
+  srgbToLinear,
 } from './color-space.js';
 export * from './deformation.js';
 export {
@@ -41,5 +43,15 @@ export type * from './program-context.js';
 export * from './resolve.js';
 export * from './standard-layer-plan.js';
 export * from './standard-schema.js';
-export * from './static-switches.js';
+export {
+  isMaterialStaticSwitches,
+  isStandardRootModule,
+  MATERIAL_STATIC_SWITCH_NAMES,
+  type MaterialStaticSwitches,
+  type MaterialStaticSwitchName,
+  STANDARD_OPTIONAL_LAYER_SWITCHES,
+  selectMaterialStaticContract,
+  standardMaterialParameterEnabled,
+  standardMaterialStaticSwitches,
+} from './static-switches.js';
 export * from './surface-model.js';

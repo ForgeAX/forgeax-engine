@@ -59,7 +59,7 @@ test('native bundle inspection separates diagnostics from browser WASM reference
     assert.throws(() => assertNativeBundle(source));
 });
 
-for (const dimension of ['2d', '3d']) {
+for (const dimension of ['3d']) {
   test(`native Rapier ${dimension}: actual Host retry, singleton and 60-step collision`, async () => {
     const { stdout } = await execute(
       process.execPath,

@@ -82,7 +82,7 @@ fn evaluateClearcoatDirectFromTerms(
 }
 
 fn clearcoatIblFresnel(dfg : vec2<f32>, clearcoatFactor : f32) -> f32 {
-  let fCoat = clamp(0.04 * dfg.x + dfg.y, 0.0, 1.0);
+  let fCoat = saturate(0.04 * dfg.x + dfg.y);
   return saturate(clearcoatFactor) * fCoat;
 }
 

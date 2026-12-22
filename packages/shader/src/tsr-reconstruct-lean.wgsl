@@ -1,3 +1,12 @@
+@group(0) @binding(20) var<storage, read> reprojectionFieldBuffer: array<vec4<u32>>;
+fn tsrHasReprojectionFieldBuffer() -> bool { let vp = max(vec2<u32>(params.inputSize), vec2<u32>(1u)); return arrayLength(&reprojectionFieldBuffer) >= vp.x * vp.y; }
+fn tsrLoadReprojectionField(p: vec2<i32>) -> vec4<u32> {
+  let vp = max(vec2<i32>(params.inputSize), vec2<i32>(1));
+  let cp = clamp(p, vec2<i32>(0), vp - vec2<i32>(1));
+  let idx = u32(cp.y) * u32(vp.x) + u32(cp.x);
+  if (idx >= arrayLength(&reprojectionFieldBuffer)) { return vec4<u32>(0u); }
+  return reprojectionFieldBuffer[idx];
+}
 // Lean specialized 16x8 compute TSR reconstruction for scenes without optional
 // coverage or secondary-reactivity textures (0 B LDS without half-output, 1,024 B with).
 // Reads scene directly through GPU L1/L2 (eliminating LDS pack/unpack and first barrier)

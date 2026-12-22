@@ -1670,7 +1670,8 @@ export type RustAnalyticChannelName =
   | 'uv5'
   | 'uv6'
   | 'uv7'
-  | 'color';
+  | 'color'
+  | 'domain';
 
 export interface RustAnalyticPatchInput {
   readonly name: string;
@@ -1770,6 +1771,7 @@ const ANALYTIC_CHANNEL_CODES: Readonly<Record<RustAnalyticChannelName, number>> 
   uv6: 6,
   uv7: 7,
   color: 8,
+  domain: 9,
 };
 
 function writeAnalyticNurbsSurface(w: BinWriter, surface: RustNurbsSurface): void {

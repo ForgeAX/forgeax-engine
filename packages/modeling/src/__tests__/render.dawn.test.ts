@@ -64,7 +64,7 @@ function panel(sharp: boolean) {
     label: 'recess',
   });
   m.extrude(sel.facing('+y'), { distance: 0.25, region: 'merged', label: 'cap' });
-  if (sharp) m.markSharp(sel.edges.dihedral('>', 40));
+  if (sharp) m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 1 });
   const out = m.toMesh({ normals: { mode: sharp ? 'weighted' : 'smooth' } });
   if (!out.ok) throw out.error;

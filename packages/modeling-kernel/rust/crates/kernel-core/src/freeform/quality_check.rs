@@ -48,7 +48,8 @@ pub struct SurfaceDensity {
     pub name: String,
     /// Control points along `u` and `v`.
     pub net: [usize; 2],
-    pub pass: bool,
+    /// `Some(true | false)` when `maxNet` was explicitly requested; `None` when unbounded.
+    pub pass: Option<bool>,
 }
 
 /// Side of patch `a` participating in a [`ContinuityEdge`]: a natural patch side or a trim loop.
@@ -150,16 +151,17 @@ pub struct ContinuityEdge {
     pub angle: Worst,
     /// Largest cross-edge curvature jump (`1/m`).
     pub curvature: Worst,
-    /// Largest jump of cross-edge curvature rate (`1/m^2`), measured where the edge is G2.
-    pub rate: Worst,
+    /// Largest jump of cross-edge curvature rate (`1/m^2`), measured where the edge is G2 or when an explicit rate limit is requested; `None` when unmeasured.
+    pub rate: Option<Worst>,
     pub class: EdgeClass,
     pub achieved: AchievedContinuity,
-    pub required: Continuity,
+    pub required: Option<Continuity>,
     /// Feature line that sets `required`, when one runs along the edge.
     pub feature: Option<String>,
     /// True when that feature line declares a designed break (`G0`).
     pub designed_break: bool,
-    pub pass: bool,
+    /// `Some(true | false)` when a continuity level or explicit metric limit applies; `None` when measurement-only.
+    pub pass: Option<bool>,
 }
 
 /// Closed finding codes emitted by [`SurfaceQualityReport`].
@@ -241,20 +243,21 @@ pub struct SurfaceQualityThresholds {
     pub curvature: Option<f64>,
     pub rate: f64,
     pub classes: EdgeClassLimitsMap,
-    pub continuity: Continuity,
+    pub continuity: Option<Continuity>,
     pub adjacency: f64,
     pub reach: f64,
-    pub max_net: [usize; 2],
-    pub max_inflections: usize,
-    pub spike: f64,
+    pub max_net: Option<[usize; 2]>,
+    pub max_inflections: Option<usize>,
+    pub spike: Option<f64>,
     pub max_curvature_rate: Option<f64>,
-    pub max_rate_ratio: f64,
+    pub max_rate_ratio: Option<f64>,
 }
 
 /// Complete report returned by [`check_surface_quality`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceQualityReport {
-    pub pass: bool,
+    /// `Some(true | false)` when at least one checkable constraint (or empty-input `nothing-checked`) applies; `None` when measurement-only.
+    pub pass: Option<bool>,
     pub thresholds: SurfaceQualityThresholds,
     pub surfaces: Vec<SurfaceDensity>,
     pub edges: Vec<ContinuityEdge>,
@@ -285,7 +288,7 @@ pub struct SurfaceQualityOptions {
     pub rate: Option<f64>,
     /// Per-edge-class limit overrides.
     pub classes: EdgeClassLimitsMap,
-    /// Continuity required of shared edges unless overridden (default `Continuity::G1`).
+    /// Continuity required of shared edges unless overridden (`None` = measure without failing).
     pub continuity: Option<Continuity>,
     /// Sides closer than this are adjacent and measured (default `max(1e-3, 10 * position)`).
     pub adjacency: Option<f64>,
@@ -293,7 +296,7 @@ pub struct SurfaceQualityOptions {
     pub reach: Option<f64>,
     /// Samples per patch side (default `16`, `2..=256`).
     pub samples: Option<usize>,
-    /// Control net limit `[longer, shorter]` (default `[8, 6]`).
+    /// Control net limit `[longer, shorter]` (`None` = measure without failing).
     pub max_net: Option<[usize; 2]>,
     pub fairness: FairnessOptions,
     /// Interior isoparms per direction checked for fairness on every patch (default `5`, `0..=32`).
@@ -309,6 +312,7 @@ struct Thresholds {
     curvature: Option<f64>,
     curvature_floor: f64,
     rate: f64,
+    explicit_rate: bool,
     adjacency: f64,
     reach: f64,
     samples: usize,
@@ -323,6 +327,7 @@ struct ClassLimits {
     global_curvature: Option<f64>,
     curvature_floor: f64,
     rate_ratio: f64,
+    measure_rate_explicit: bool,
 }
 
 impl ClassLimits {
@@ -335,6 +340,7 @@ impl ClassLimits {
             global_curvature: t.curvature,
             curvature_floor: t.curvature_floor,
             rate_ratio: c.rate_ratio.unwrap_or(t.rate),
+            measure_rate_explicit: c.rate_ratio.is_some() || t.explicit_rate,
         }
     }
 
@@ -366,8 +372,10 @@ struct EdgeMeasure {
     gap: Worst,
     angle: Worst,
     curvature: Worst,
-    rate: Worst,
+    rate: Option<Worst>,
     achieved: AchievedContinuity,
+    curvature_exceeded: bool,
+    rate_exceeded: bool,
     points: Vec<P3>,
 }
 
@@ -632,8 +640,10 @@ impl<'a> ContactMeasurements<'a> {
             gap: zero,
             angle: zero,
             curvature: zero,
-            rate: zero,
+            rate: None,
             achieved: AchievedContinuity::None,
+            curvature_exceeded: false,
+            rate_exceeded: false,
             points: Vec::new(),
         }
     }
@@ -654,6 +664,35 @@ impl<'a> ContactMeasurements<'a> {
             self.h,
         );
         let jump = (e.ka - e.kb).abs();
+        if jump > self.limits.curvature_limit(e.ka, e.kb) {
+            group.curvature_exceeded = true;
+        }
+        if let Some(rw) = rate_worst {
+            if group.rate.map_or(true, |cur| rw.value > cur.value) {
+                group.rate = Some(rw);
+            }
+            if level < 3 {
+                group.rate_exceeded = true;
+            }
+        } else if self.limits.measure_rate_explicit {
+            if let (Some(ra), Some(rb)) = (
+                curvature_rate(self.surf_a, sample.u, sample.v, e.da, self.h),
+                curvature_rate(self.surf_b, sample.ub, sample.vb, e.db, self.h),
+            ) {
+                let rjump = (ra + e.sign * rb).abs();
+                let rw = Worst {
+                    value: rjump,
+                    t: sample.f,
+                    point: sample.ca.point,
+                };
+                if group.rate.map_or(true, |cur| rw.value > cur.value) {
+                    group.rate = Some(rw);
+                }
+                if rjump > self.limits.rate_limit(ra, rb) {
+                    group.rate_exceeded = true;
+                }
+            }
+        }
         if e.gap > group.gap.value {
             group.gap = Worst {
                 value: e.gap,
@@ -674,11 +713,6 @@ impl<'a> ContactMeasurements<'a> {
                 t: sample.f,
                 point: sample.ca.point,
             };
-        }
-        if let Some(rw) = rate_worst {
-            if rw.value > group.rate.value {
-                group.rate = rw;
-            }
         }
         if group.fs.is_empty() || level < group.achieved.order() {
             group.achieved = AchievedContinuity::from_level(level);
@@ -754,8 +788,10 @@ impl<'a> ContactMeasurements<'a> {
                     gap: zero,
                     angle: zero,
                     curvature: zero,
-                    rate: zero,
+                    rate: None,
                     achieved: AchievedContinuity::None,
+                    curvature_exceeded: false,
+                    rate_exceeded: false,
                     points: Vec::new(),
                 });
             }
@@ -1450,6 +1486,7 @@ struct HighlightOutcome {
     issues: Vec<Issue<SurfaceQualityCode>>,
     joints: BTreeSet<String>,
     unevaluated: UncheckedReason,
+    checked_any: bool,
 }
 
 fn fmt_str_array(items: &[String]) -> String {
@@ -1494,6 +1531,7 @@ fn highlight_issues(
             }],
             joints: BTreeSet::new(),
             unevaluated: UncheckedReason::MissingInput,
+            checked_any: false,
         });
     }
     let field = field_of(options)?;
@@ -1573,7 +1611,8 @@ fn highlight_issues(
                 return false;
             };
             e.feature.is_some()
-                && e.required.order() <= Continuity::G1.order()
+                && e.required
+                    .map_or(false, |req| req.order() <= Continuity::G1.order())
                 && e.range[0] - slack <= f
                 && f <= e.range[1] + slack
         })
@@ -1613,6 +1652,7 @@ fn highlight_issues(
         .collect();
 
     let mut issues = Vec::new();
+    let mut checked_lines = false;
     let breaks: Vec<&[P3]> = curves
         .iter()
         .enumerate()
@@ -1626,7 +1666,11 @@ fn highlight_issues(
         &field,
         tips,
         |k| g1_bands.contains(&k) || crease_bands.contains(&k),
-        |e| e.feature.is_some() && e.required.order() <= Continuity::G1.order(),
+        |e| {
+            e.feature.is_some()
+                && e.required
+                    .map_or(false, |req| req.order() <= Continuity::G1.order())
+        },
         |p| breaks.iter().any(|line| polyline_distance(line, p) <= adjacency),
         adjacency,
         &mut joints,
@@ -1721,7 +1765,10 @@ fn highlight_issues(
                 }
             }
             let v = point_fairness(&names.join("+"), &ps, &allowances, &limits)?;
-            if v.pass {
+            if v.pass.is_some() {
+                checked_lines = true;
+            }
+            if v.pass != Some(false) {
                 continue;
             }
             let pt = v
@@ -1750,10 +1797,12 @@ fn highlight_issues(
         }
     }
 
+    let checked_any = !joints.is_empty() || checked_lines;
     Ok(HighlightOutcome {
         issues,
         joints,
         unevaluated: UncheckedReason::Unsupported,
+        checked_any,
     })
 }
 
@@ -1878,9 +1927,16 @@ pub fn check_surface_quality(
 
     let position = options.position.unwrap_or(D09_CLASSES[0].position);
     let angle = options.angle.unwrap_or(D09_CLASSES[0].angle);
-    let continuity = options.continuity.unwrap_or(Continuity::G1);
+    let continuity = options.continuity;
     let samples = options.samples.unwrap_or(16);
-    let max_net = options.max_net.unwrap_or([8, 6]);
+    if let Some(max_net) = options.max_net {
+        if max_net[0] < 2 || max_net[1] < 2 {
+            return Err(invalid_arg(
+                "maxNet holds two integers of at least 2",
+                format!("{{\"maxNet\":[{},{}]}}", max_net[0], max_net[1]),
+            ));
+        }
+    }
     if !finite_positive(position) || !finite_positive(angle) {
         return Err(invalid_arg(
             "position and angle thresholds are positive",
@@ -1925,12 +1981,6 @@ pub fn check_surface_quality(
             format!("{{\"samples\":{samples}}}"),
         ));
     }
-    if max_net[0] < 2 || max_net[1] < 2 {
-        return Err(invalid_arg(
-            "maxNet holds two integers of at least 2",
-            format!("{{\"maxNet\":[{},{}]}}", max_net[0], max_net[1]),
-        ));
-    }
     let adjacency = options.adjacency.unwrap_or_else(|| (10.0 * position).max(1e-3));
     if !finite_positive(adjacency) {
         return Err(invalid_arg(
@@ -1953,6 +2003,7 @@ pub fn check_surface_quality(
         curvature: options.curvature,
         curvature_floor: options.curvature_floor.unwrap_or(0.01),
         rate,
+        explicit_rate: options.rate.is_some(),
         adjacency,
         reach,
         samples,
@@ -1986,26 +2037,29 @@ pub fn check_surface_quality(
     let mut done_lines = BTreeSet::new();
     let mut done_joints = BTreeSet::new();
 
-    let longest = max_net[0].max(max_net[1]);
-    let shortest = max_net[0].min(max_net[1]);
+    let explicit_max_net = options.max_net.map(|m| [m[0].max(m[1]), m[0].min(m[1])]);
     let mut densities = Vec::with_capacity(surfaces.len());
     for entry in surfaces {
         let nu = entry.surface.nu;
         let nv = entry.surface.nv;
-        let pass = if entry.transition.map(|tr| tr.kind) == Some(TransitionKind::Blend) {
-            nu.min(nv) <= shortest
-        } else {
-            nu.max(nv) <= longest && nu.min(nv) <= shortest
-        };
-        if !pass {
-            issues.push(Issue {
-                code: SurfaceQualityCode::SurfaceDensity,
-                severity: Severity::Warn,
-                detail_json: format!(
-                    "{{\"subject\":{},\"net\":[{nu},{nv}],\"limit\":[{longest},{shortest}]}}",
-                    fmt_json_str(&entry.name)
-                ),
-            });
+        let pass = explicit_max_net.map(|[longest, shortest]| {
+            if entry.transition.map(|tr| tr.kind) == Some(TransitionKind::Blend) {
+                nu.min(nv) <= shortest
+            } else {
+                nu.max(nv) <= longest && nu.min(nv) <= shortest
+            }
+        });
+        if pass == Some(false) {
+            if let Some([longest, shortest]) = explicit_max_net {
+                issues.push(Issue {
+                    code: SurfaceQualityCode::SurfaceDensity,
+                    severity: Severity::Warn,
+                    detail_json: format!(
+                        "{{\"subject\":{},\"net\":[{nu},{nv}],\"limit\":[{longest},{shortest}]}}",
+                        fmt_json_str(&entry.name)
+                    ),
+                });
+            }
         }
         done_density.insert(entry.name.clone());
         densities.push(SurfaceDensity {
@@ -2022,6 +2076,7 @@ pub fn check_surface_quality(
             format!("{{\"isoparms\":{isoparms}}}"),
         ));
     }
+    let mut any_surface_fairness_checked = false;
     for entry in surfaces {
         for along in [SurfaceDirection::U, SurfaceDirection::V] {
             let allowed = entry.inflections.and_then(|inf| match along {
@@ -2046,7 +2101,10 @@ pub fn check_surface_quality(
                 let line = curve_fairness(&iso_line, &line_options);
                 if let Ok(v) = line {
                     done_fairness.insert(format!("{}:{}", entry.name, along.as_str()));
-                    if !v.pass {
+                    if v.pass.is_some() {
+                        any_surface_fairness_checked = true;
+                    }
+                    if v.pass == Some(false) {
                         let pt = v
                             .inflections
                             .first()
@@ -2081,18 +2139,20 @@ pub fn check_surface_quality(
             with_detail_kv(e, &format!("\"curve\":{}", fmt_json_str(&line.name)))
         })?;
         done_lines.insert(line.name.clone());
-        if f.inflections.len() > fairness_options.max_inflections.unwrap_or(0) {
-            issues.push(Issue {
-                code: SurfaceQualityCode::CurveInflection,
-                severity: Severity::Warn,
-                detail_json: format!(
-                    "{{\"subject\":{},\"inflections\":{}}}",
-                    fmt_json_str(&f.name),
-                    fmt_curve_places(&f.inflections)
-                ),
-            });
+        if let Some(max_inf) = fairness_options.max_inflections {
+            if f.inflections.len() > max_inf {
+                issues.push(Issue {
+                    code: SurfaceQualityCode::CurveInflection,
+                    severity: Severity::Warn,
+                    detail_json: format!(
+                        "{{\"subject\":{},\"inflections\":{}}}",
+                        fmt_json_str(&f.name),
+                        fmt_curve_places(&f.inflections)
+                    ),
+                });
+            }
         }
-        if !f.spikes.is_empty() {
+        if fairness_options.spike.is_some() && !f.spikes.is_empty() {
             issues.push(Issue {
                 code: SurfaceQualityCode::CurveSpike,
                 severity: Severity::Warn,
@@ -2103,9 +2163,13 @@ pub fn check_surface_quality(
                 ),
             });
         }
-        if f.curvature_rate > fairness_options.max_curvature_rate.unwrap_or(f64::INFINITY)
-            || f.rate_ratio > fairness_options.max_rate_ratio.unwrap_or(15.0)
-        {
+        let rate_exceeded = fairness_options
+            .max_curvature_rate
+            .map_or(false, |lim| f.curvature_rate > lim)
+            || fairness_options
+                .max_rate_ratio
+                .map_or(false, |lim| f.rate_ratio > lim);
+        if rate_exceeded {
             issues.push(Issue {
                 code: SurfaceQualityCode::CurveCurvatureRate,
                 severity: Severity::Warn,
@@ -2220,17 +2284,46 @@ pub fn check_surface_quality(
             .or(entry_b.transition)
             .map(|tr| tr.continuity.to_continuity());
         let required = if let Some(fl) = feature {
-            fl.continuity.unwrap()
+            fl.continuity
         } else if spoke {
-            if continuity.order() > Continuity::G1.order() {
-                Continuity::G1
-            } else {
-                continuity
-            }
+            continuity.map(|c| {
+                if c.order() > Continuity::G1.order() {
+                    Continuity::G1
+                } else {
+                    c
+                }
+            })
         } else {
-            declared.unwrap_or(continuity)
+            declared.or(continuity)
         };
-        let pass = m.achieved.order() >= (required.order() as i32);
+        let cls_lim = options.classes.get(cls);
+        let explicit_pos = cls_lim.and_then(|c| c.position).or(options.position);
+        let explicit_angle = cls_lim.and_then(|c| c.angle).or(options.angle);
+        let explicit_curv =
+            cls_lim.and_then(|c| c.curvature_ratio).is_some() || options.curvature.is_some();
+        let explicit_rate =
+            cls_lim.and_then(|c| c.rate_ratio).is_some() || options.rate.is_some();
+
+        let cont_ok = required.map_or(true, |req| m.achieved.order() >= (req.order() as i32));
+        let pos_ok = explicit_pos.map_or(true, |lim| m.gap.value <= lim);
+        let angle_ok = explicit_angle.map_or(true, |lim| m.angle.value <= lim);
+        let curv_ok = !explicit_curv || !m.curvature_exceeded;
+        let rate_measured = m.rate.is_some();
+        let rate_ok = !explicit_rate || !rate_measured || !m.rate_exceeded;
+
+        let has_evaluated_edge_constraint = required.is_some()
+            || explicit_pos.is_some()
+            || explicit_angle.is_some()
+            || explicit_curv
+            || (explicit_rate && rate_measured);
+        let all_ok = cont_ok && pos_ok && angle_ok && curv_ok && rate_ok;
+        let pass = if !all_ok {
+            Some(false)
+        } else if has_evaluated_edge_constraint && (!explicit_rate || rate_measured) {
+            Some(true)
+        } else {
+            None
+        };
         let r_min = m.fs.iter().copied().fold(f64::INFINITY, f64::min);
         let r_max = m.fs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let edge = ContinuityEdge {
@@ -2253,19 +2346,49 @@ pub fn check_surface_quality(
             designed_break: feature.and_then(|fl| fl.continuity) == Some(Continuity::G0),
             pass,
         };
-        if !pass {
+        if pass == Some(false) {
             let mut detail = format!(
-                "{{\"subject\":{},\"achieved\":{},\"required\":{},\"class\":{},\"gap\":{},\"angle\":{},\"curvature\":{},\"rate\":{},\"range\":{}",
+                "{{\"subject\":{},\"achieved\":{}",
                 fmt_json_str(&edge_id(&edge)),
                 fmt_json_str(edge.achieved.as_str()),
-                fmt_json_str(required.as_str()),
+            );
+            if let Some(req) = required {
+                detail.push_str(&format!(",\"required\":{}", fmt_json_str(req.as_str())));
+            }
+            let mut violated: Vec<&str> = Vec::new();
+            if !pos_ok {
+                violated.push("position");
+            }
+            if !angle_ok {
+                violated.push("angle");
+            }
+            if !curv_ok {
+                violated.push("curvature");
+            }
+            if !rate_ok {
+                violated.push("rate");
+            }
+            if !violated.is_empty() {
+                detail.push_str(",\"violatedLimits\":[");
+                for (i, name) in violated.iter().enumerate() {
+                    if i > 0 {
+                        detail.push(',');
+                    }
+                    detail.push_str(&fmt_json_str(name));
+                }
+                detail.push(']');
+            }
+            detail.push_str(&format!(
+                ",\"class\":{},\"gap\":{},\"angle\":{},\"curvature\":{}",
                 fmt_json_str(cls.as_str()),
                 fmt_worst(&edge.gap),
                 fmt_worst(&edge.angle),
                 fmt_worst(&edge.curvature),
-                fmt_worst(&edge.rate),
-                fmt_json_slice(&edge.range),
-            );
+            ));
+            if let Some(ref rw) = edge.rate {
+                detail.push_str(&format!(",\"rate\":{}", fmt_worst(rw)));
+            }
+            detail.push_str(&format!(",\"range\":{}", fmt_json_slice(&edge.range)));
             if let Some(fl) = feature {
                 detail.push_str(&format!(",\"feature\":{}", fmt_json_str(&fl.name)));
             }
@@ -2370,6 +2493,7 @@ pub fn check_surface_quality(
 
     let joint_ids = joint_subjects(surfaces, &edges);
     let mut unevaluated_joints = UncheckedReason::NotRequested;
+    let mut any_highlight_checked = false;
     if let Some(hl_opts) = &options.highlights {
         let found = highlight_issues(
             surfaces,
@@ -2385,6 +2509,7 @@ pub fn check_surface_quality(
         issues.extend(found.issues);
         done_joints.extend(found.joints);
         unevaluated_joints = found.unevaluated;
+        any_highlight_checked = found.checked_any;
     }
 
     if surfaces.is_empty() && curves.is_empty() {
@@ -2453,7 +2578,18 @@ pub fn check_surface_quality(
     }
     let coverage = coverage_of(&enumerated, &evaluated, &skipped);
 
-    let pass = issues.is_empty() && !coverage.checked.is_empty();
+    let any_constrained_evaluated = densities.iter().any(|d| d.pass.is_some())
+        || edges.iter().any(|e| e.pass.is_some())
+        || fair.iter().any(|c| c.pass.is_some())
+        || any_surface_fairness_checked
+        || any_highlight_checked;
+    let pass = if !issues.is_empty() {
+        Some(false)
+    } else if any_constrained_evaluated {
+        Some(true)
+    } else {
+        None
+    };
     Ok(SurfaceQualityReport {
         pass,
         thresholds: SurfaceQualityThresholds {
@@ -2465,11 +2601,11 @@ pub fn check_surface_quality(
             continuity,
             adjacency,
             reach,
-            max_net: [longest, shortest],
-            max_inflections: fairness_options.max_inflections.unwrap_or(0),
-            spike: fairness_options.spike.unwrap_or(0.5),
+            max_net: explicit_max_net,
+            max_inflections: fairness_options.max_inflections,
+            spike: fairness_options.spike,
             max_curvature_rate: fairness_options.max_curvature_rate,
-            max_rate_ratio: fairness_options.max_rate_ratio.unwrap_or(15.0),
+            max_rate_ratio: fairness_options.max_rate_ratio,
         },
         surfaces: densities,
         edges,
@@ -2589,7 +2725,7 @@ mod tests {
             &SurfaceQualityOptions::default(),
         )
         .unwrap();
-        assert!(!report.pass);
+        assert_eq!(report.pass, Some(false));
         assert!(report.coverage.checked.is_empty());
         assert_eq!(report.issues.len(), 1);
         assert_eq!(report.issues[0].code, SurfaceQualityCode::NothingChecked);
@@ -2611,15 +2747,16 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(r_g2.pass);
+        assert_eq!(r_g2.pass, Some(true));
         assert_eq!(r_g2.edges.len(), 1);
         assert!(r_g2.edges[0].achieved.order() >= 2);
 
-        // Creased pair fails G1 by default, passes when feature line declares G0 break.
+        // Creased pair returns measurement-only (pass = None) when no constraint is set,
+        // fails explicit single-metric angle limit or G1 request, and passes when feature line declares G0 break.
         let flat = height_patch(-1.0, 0.0, -1.0, 1.0, |_, _| 0.0, 4);
         let sloped = height_patch(0.0, 1.0, -1.0, 1.0, |x, _| -0.3 * x, 4);
         let crease = [named("hood", flat), named("fender", sloped)];
-        let r_fail = check_surface_quality(
+        let r_measure = check_surface_quality(
             SurfaceQualityInput {
                 surfaces: &crease,
                 curves: &[],
@@ -2627,7 +2764,57 @@ mod tests {
             &SurfaceQualityOptions::default(),
         )
         .unwrap();
-        assert!(!r_fail.pass);
+        assert_eq!(r_measure.pass, None);
+        assert_eq!(r_measure.edges[0].pass, None);
+        assert_eq!(r_measure.edges[0].achieved, AchievedContinuity::G0);
+        assert_eq!(r_measure.edges[0].required, None);
+
+        let r_angle_fail = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &crease,
+                curves: &[],
+            },
+            &SurfaceQualityOptions {
+                angle: Some(10.0),
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_angle_fail.pass, Some(false));
+        assert_eq!(r_angle_fail.edges[0].pass, Some(false));
+        assert_eq!(r_angle_fail.edges[0].required, None);
+        assert!(r_angle_fail
+            .issues
+            .iter()
+            .any(|i| i.code == SurfaceQualityCode::SurfaceContinuity
+                && i.detail_json.contains("\"violatedLimits\":[\"angle\"]")));
+
+        let r_pos_pass = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &crease,
+                curves: &[],
+            },
+            &SurfaceQualityOptions {
+                position: Some(1e-4),
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_pos_pass.pass, Some(true));
+        assert_eq!(r_pos_pass.edges[0].pass, Some(true));
+
+        let r_fail = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &crease,
+                curves: &[],
+            },
+            &SurfaceQualityOptions {
+                continuity: Some(Continuity::G1),
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_fail.pass, Some(false));
         assert!(r_fail
             .issues
             .iter()
@@ -2644,20 +2831,23 @@ mod tests {
                 surfaces: &crease,
                 curves: &[seam_line],
             },
-            &SurfaceQualityOptions::default(),
+            &SurfaceQualityOptions {
+                continuity: Some(Continuity::G1),
+                ..SurfaceQualityOptions::default()
+            },
         )
         .unwrap();
-        assert!(r_pass.pass);
+        assert_eq!(r_pass.pass, Some(true));
         assert!(r_pass.edges[0].designed_break);
         assert_eq!(r_pass.edges[0].feature.as_deref(), Some("crease"));
     }
 
     #[test]
     fn surface_density_and_surface_fairness_and_curve_codes_falsify_independently() {
-        // Dense net (10 x 10 > [8, 6]) triggers surface-density; blend only checks shorter axis.
+        // Dense net (10 x 10) omits pass (None) when no maxNet cap is supplied, and triggers surface-density when caller sets maxNet: [8, 6].
         let dense = height_patch(0.0, 1.0, 0.0, 1.0, |x, y| 0.2 * (x * x + y * y), 10);
         let surfs_dense = [named("dense", dense.clone())];
-        let r_dense = check_surface_quality(
+        let r_unbounded = check_surface_quality(
             SurfaceQualityInput {
                 surfaces: &surfs_dense,
                 curves: &[],
@@ -2665,7 +2855,24 @@ mod tests {
             &SurfaceQualityOptions::default(),
         )
         .unwrap();
-        assert!(!r_dense.pass);
+        assert_eq!(r_unbounded.pass, None);
+        assert_eq!(r_unbounded.surfaces[0].pass, None);
+        assert!(!r_unbounded
+            .issues
+            .iter()
+            .any(|i| i.code == SurfaceQualityCode::SurfaceDensity));
+        let r_dense = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &surfs_dense,
+                curves: &[],
+            },
+            &SurfaceQualityOptions {
+                max_net: Some([8, 6]),
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_dense.pass, Some(false));
         assert!(r_dense
             .issues
             .iter()
@@ -2707,10 +2914,18 @@ mod tests {
                 surfaces: &surfs_rippled,
                 curves: &[],
             },
-            &SurfaceQualityOptions::default(),
+            &SurfaceQualityOptions {
+                fairness: FairnessOptions {
+                    max_inflections: Some(0),
+                    spike: Some(0.5),
+                    max_rate_ratio: Some(15.0),
+                    ..FairnessOptions::default()
+                },
+                ..SurfaceQualityOptions::default()
+            },
         )
         .unwrap();
-        assert!(!r_fair.pass);
+        assert_eq!(r_fair.pass, Some(false));
         assert!(r_fair
             .issues
             .iter()
@@ -2738,7 +2953,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(r_blend.pass);
+        assert_eq!(r_blend.pass, Some(true));
     }
 
     #[test]
@@ -2756,7 +2971,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(r_smooth.pass, "issues: {:?}", r_smooth.issues);
+        assert_eq!(r_smooth.pass, Some(true), "issues: {:?}", r_smooth.issues);
         assert!(r_smooth
             .coverage
             .checked
@@ -2783,7 +2998,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!r_kink.pass);
+        assert_eq!(r_kink.pass, Some(false));
         assert!(r_kink
             .issues
             .iter()
@@ -2854,10 +3069,16 @@ mod tests {
                 surfaces: &[],
                 curves: &[wavy],
             },
-            &SurfaceQualityOptions::default(),
+            &SurfaceQualityOptions {
+                fairness: FairnessOptions {
+                    max_inflections: Some(0),
+                    ..FairnessOptions::default()
+                },
+                ..SurfaceQualityOptions::default()
+            },
         )
         .unwrap();
-        assert!(!r_inf.pass);
+        assert_eq!(r_inf.pass, Some(false));
         assert!(r_inf
             .issues
             .iter()
@@ -2881,10 +3102,16 @@ mod tests {
                     inflections: None,
                 }],
             },
-            &SurfaceQualityOptions::default(),
+            &SurfaceQualityOptions {
+                fairness: FairnessOptions {
+                    spike: Some(0.5),
+                    ..FairnessOptions::default()
+                },
+                ..SurfaceQualityOptions::default()
+            },
         )
         .unwrap();
-        assert!(!r_spike.pass);
+        assert_eq!(r_spike.pass, Some(false));
         assert!(r_spike
             .issues
             .iter()
@@ -2915,7 +3142,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!r_rate.pass);
+        assert_eq!(r_rate.pass, Some(false));
         assert!(r_rate
             .issues
             .iter()
@@ -2935,7 +3162,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!r_knot.pass);
+        assert_eq!(r_knot.pass, Some(false));
         assert!(r_knot
             .coverage
             .checked
@@ -2988,12 +3215,156 @@ mod tests {
                 surfaces: &surfs,
                 curves: &[],
             },
-            &SurfaceQualityOptions::default(),
+            &SurfaceQualityOptions {
+                continuity: Some(Continuity::G0),
+                ..SurfaceQualityOptions::default()
+            },
         )
         .unwrap();
-        assert!(!r.pass);
+        assert_eq!(r.pass, Some(false));
         assert_eq!(r.edges.len(), 1);
         assert_eq!(r.edges[0].achieved, AchievedContinuity::None);
         assert!((r.edges[0].gap.value - 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inapplicable_constraints_omit_pass_and_explicit_rate_records_real_jump() {
+        // S5R-01: edge-only or empty-class constraints with zero matching subjects omit pass.
+        let single = [named("base", height_patch(-1.0, 0.0, 0.0, 1.0, |_, _| 0.0, 4))];
+        for opts in [
+            SurfaceQualityOptions {
+                angle: Some(10.0),
+                ..SurfaceQualityOptions::default()
+            },
+            SurfaceQualityOptions {
+                continuity: Some(Continuity::G1),
+                ..SurfaceQualityOptions::default()
+            },
+            SurfaceQualityOptions {
+                classes: EdgeClassLimitsMap {
+                    primary: Some(EdgeLimits::default()),
+                    ..EdgeClassLimitsMap::default()
+                },
+                ..SurfaceQualityOptions::default()
+            },
+        ] {
+            let r = check_surface_quality(
+                SurfaceQualityInput {
+                    surfaces: &single,
+                    curves: &[],
+                },
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(r.pass, None);
+            assert!(r.issues.is_empty());
+        }
+
+        let rail = [FeatureLine {
+            name: "rail".to_string(),
+            curve: through(&[[0.0, 0.0, 0.0], [0.5, 0.0, 0.05], [1.0, 0.0, 0.0]]),
+            continuity: None,
+            inflections: None,
+        }];
+        let rail_max_net = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &[],
+                curves: &rail,
+            },
+            &SurfaceQualityOptions {
+                max_net: Some([2, 2]),
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rail_max_net.pass, None);
+
+        // S5R-02: flat + z=x+x^3 (45 deg kink, rate jump ~1.5):
+        // unmatched class limit omits pass; explicit rate records real ~1.5 jump consistently.
+        let lid = height_patch(0.0, 1.0, 0.0, 1.0, |x, _| x + x * x * x, 4);
+        let pair = [single[0].clone(), named("lid", lid)];
+        // Unmeasured rate on a G0 crease without an explicit rate option omits edge.rate (never fabricates zero).
+        let flat_pair = [
+            single[0].clone(),
+            named("flat2", height_patch(0.0, 1.0, 0.0, 1.0, |_, _| 0.0, 4)),
+        ];
+        let r_flat = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &flat_pair,
+                curves: &[],
+            },
+            &SurfaceQualityOptions::default(),
+        )
+        .unwrap();
+        let flat_rate = r_flat.edges[0].rate.expect("G3 flat seam measures rate");
+        assert_eq!(flat_rate.value, 0.0);
+        assert!(flat_rate.point[1] > 0.0);
+
+        let r_unmatched = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &pair,
+                curves: &[],
+            },
+            &SurfaceQualityOptions {
+                classes: EdgeClassLimitsMap {
+                    trim: Some(EdgeLimits {
+                        angle: Some(2.0),
+                        ..EdgeLimits::default()
+                    }),
+                    ..EdgeClassLimitsMap::default()
+                },
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_unmatched.pass, None);
+        assert_eq!(r_unmatched.edges[0].pass, None);
+        assert_eq!(r_unmatched.edges[0].rate, None);
+
+        let r_rate_fail = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &pair,
+                curves: &[],
+            },
+            &SurfaceQualityOptions {
+                rate: Some(0.01),
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        let r_rate_pass = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &pair,
+                curves: &[],
+            },
+            &SurfaceQualityOptions {
+                rate: Some(2.0),
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        let r_rate_angle = check_surface_quality(
+            SurfaceQualityInput {
+                surfaces: &pair,
+                curves: &[],
+            },
+            &SurfaceQualityOptions {
+                rate: Some(0.01),
+                angle: Some(60.0),
+                ..SurfaceQualityOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_rate_fail.pass, Some(false));
+        assert_eq!(r_rate_pass.pass, Some(true));
+        assert_eq!(r_rate_angle.pass, Some(false));
+        let expected_rate = r_rate_angle.edges[0].rate.expect("measured rate");
+        assert!(expected_rate.value > 1.4 && expected_rate.value < 1.6);
+        assert_eq!(r_rate_fail.edges[0].rate, Some(expected_rate));
+        assert_eq!(r_rate_pass.edges[0].rate, Some(expected_rate));
+        assert!(r_rate_fail.issues[0]
+            .detail_json
+            .contains("\"violatedLimits\":[\"rate\"]"));
+        assert!(!r_rate_fail.issues[0].detail_json.contains("\"rate\":{\"value\":0,"));
     }
 }

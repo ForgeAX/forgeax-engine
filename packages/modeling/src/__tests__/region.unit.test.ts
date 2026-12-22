@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { dot, faceCentroid, faceNormal } from '../geom';
 import { model } from '../model';
 import { REGION_MODES } from '../ops';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { bounds, expectContract, sharpEdges } from './contract';
 
@@ -42,7 +43,7 @@ describe('extrudeRegion family', () => {
   it('extrude keeps sharp intent on both strip boundaries and leaves rungs smooth', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     m.extrude(sel.facing('+y'), { distance: 1, region: 'merged' });
     expect(sharpEdges(m.editMesh)).toBe(16);
   });
@@ -106,7 +107,7 @@ describe('duplicate and disconnect', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'body' });
     expect(m.duplicate(sel.facing('+y'), { label: 'lid' }).roles).toEqual({ copy: 1 });
-    m.translate(sel.createdBy('lid', 'copy'), [0, 1, 0]);
+    m.transform(sel.createdBy('lid', 'copy'), [1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0]);
     expect(m.count(sel.tag('body'))).toBe(7);
     expect(bounds(m.editMesh)[4]).toBe(1.5);
     const report = m.validate();
@@ -118,7 +119,7 @@ describe('duplicate and disconnect', () => {
   it('disconnect splits shared vertices in place and fails when already separate', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     const op = m.disconnect(sel.facing('+y'));
     expect(op.roles).toEqual({ disconnected: 1, splitVertices: 4 });
     const report = m.validate();
@@ -139,7 +140,7 @@ describe('append', () => {
       label: 'pin',
       tag: 'metal',
     });
-    part.assign(sel.createdBy('pin', 'top'), 'chrome');
+    part.attributes(sel.createdBy('pin', 'top'), { material: 'chrome' });
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'body' });
     expect(m.append(part, { translate: [0, 1, 0] }).roles).toEqual({ part: 8 });
@@ -189,10 +190,10 @@ describe('bridge', () => {
 
   it('asks for a material when the loops border different slots', () => {
     const m = gappedTube();
-    m.assign(sel.inBox([-2, -2, -2], [2, -0.5, 2]), 'red');
+    m.attributes(sel.inBox([-2, -2, -2], [2, -0.5, 2]), { material: 'red' });
     expect(m.bridge(sel.edges.meshBoundary()).error?.code).toBe('model-invalid-argument');
     const ok = gappedTube();
-    ok.assign(sel.inBox([-2, -2, -2], [2, -0.5, 2]), 'red');
+    ok.attributes(sel.inBox([-2, -2, -2], [2, -0.5, 2]), { material: 'red' });
     ok.bridge(sel.edges.meshBoundary(), { material: 'red', label: 'patch' });
     expect(ok.count(sel.createdBy('patch', 'side').and(sel.material('red')))).toBe(8);
   });
@@ -215,7 +216,9 @@ describe('bridge', () => {
     const unequal = model();
     unequal.cone({ radius: 1, height: 1, radialSegments: 8, openEnded: true });
     unequal.cone({ radius: 1, height: 1, radialSegments: 6, openEnded: true, center: [0, 3, 0] });
-    unequal.rotate(sel.inBox([-2, 2, -2], [2, 4, 2]), 'x', 180, [0, 3, 0]);
+    unequal.transform(sel.inBox([-2, 2, -2], [2, 4, 2]), rotateMatrix('x', 180, [0, 3, 0]), {
+      pivot: [0, 3, 0],
+    });
     const joined = unequal.bridge(sel.edges.meshBoundary());
     expect(joined.status).toBe('ok');
     expect(joined.roles).toEqual({ side: 8 });

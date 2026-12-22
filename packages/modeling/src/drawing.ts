@@ -5,10 +5,9 @@ import {
   rustDrawingEvenOddFill,
   rustDrawingEvenOddHatch,
 } from '@forgeax/modeling-kernel/poly';
-import { maxOf, minOf, replaceAll } from './arrays';
+import { maxOf, minOf } from './arrays';
 import { segmentDistance2 } from './compute/boolean-ts';
 import { CONTOUR_POINT_LIMIT, type ContourKind, contourPoints, signedArea } from './contour';
-import { mergeFlags } from './crease';
 import { cos, hypot2, sin } from './dmath';
 import {
   degenerateGeometry,
@@ -19,19 +18,8 @@ import {
   modelingError,
   modelingFailure,
 } from './errors';
-import {
-  add,
-  cross,
-  dot,
-  faceArea,
-  faceCentroid,
-  length,
-  normalize,
-  scale,
-  sub,
-  type Tuple3,
-} from './geom';
-import { EditMesh, NONE } from './mesh';
+import { add, cross, dot, normalize, scale, sub, type Tuple3 } from './geom';
+import type { EditMesh } from './mesh';
 import { kernelErrorToModelingError } from './mesh-store-rust';
 import { approximate, checkCurve, curvePoint, type NurbsCurve } from './nurbs';
 import { requireFinite, requirePositive } from './ops';
@@ -128,226 +116,12 @@ export function evenOddFill(segments: readonly Segment2[]): Result<Point2[], Mod
   return ok(filled.value.value);
 }
 
-/** Hatch lines (`spacing` apart, at `angle` degrees) clipped to the even-odd interior. */
-export function evenOddHatch(
-  segments: readonly Segment2[],
-  spacing: number,
-  angle: number,
-): Result<Segment2[], ModelingError> {
-  const hatched = rustDrawingEvenOddHatch(segments, spacing, angle);
-  if (!hatched.ok) return err(kernelErrorToModelingError(hatched.error));
-  if (!hatched.value.ok) return err(drawingKernelError(hatched.value.error));
-  return ok(hatched.value.value);
-}
-
-/** How faces group into explode parts. `island`: connected through shared edges. */
-export type ExplodeGrouping = 'tag' | 'label' | 'material' | 'island';
-
-export interface ExplodeOptions {
+type ExplodeGrouping = 'tag' | 'label' | 'material' | 'island';
+interface ExplodeOptions {
   readonly by: ExplodeGrouping;
-  /** Offset length per part, meters. */
   readonly distance: number;
-  /** Authored unit-free directions by part name; others move away from the subject center. */
   readonly directions?: Readonly<Record<string, readonly [number, number, number]>>;
-  /** `order[k]` lists the parts placed at step k + 1, k + 1 times `distance` along their direction; unlisted parts stay at step 0. */
-  readonly order?: readonly (readonly string[])[];
-}
-
-export interface ExplodedPart {
-  readonly name: string;
-  readonly faces: number;
-  readonly centroid: Tuple3;
-  readonly offset: Tuple3;
-  readonly authored: boolean;
-  /** The step of `ExplodeOptions.order` this part sits at; 0 when unlisted or when no order is given. */
-  readonly order: number;
-}
-
-function partNames(mesh: EditMesh, by: ExplodeGrouping): Map<number, string> {
-  const names = new Map<number, string>();
-  if (by === 'island') {
-    for (const start of mesh.faces()) {
-      if (names.has(start)) continue;
-      const name = `island-${names.size === 0 ? 0 : new Set(names.values()).size}`;
-      const stack = [start];
-      names.set(start, name);
-      while (stack.length > 0) {
-        const f = stack.pop() as number;
-        for (const h of mesh.faceHalves(f)) {
-          const g = mesh.hFace[h ^ 1] as number;
-          if (g !== NONE && !names.has(g)) {
-            names.set(g, name);
-            stack.push(g);
-          }
-        }
-      }
-    }
-    return names;
-  }
-  for (const f of mesh.faces()) {
-    let name = '';
-    if (by === 'label') name = mesh.labelNames[mesh.fLabel[f] as number] ?? '';
-    else if (by === 'material') name = mesh.materialNames[mesh.fMaterial[f] as number] ?? '';
-    else name = mesh.tagNames.find((_, t) => mesh.hasTag(f, t)) ?? '';
-    names.set(f, name === '' ? `(no ${by})` : name);
-  }
-  return names;
-}
-
-/**
- * Copy the mesh with every part moved along its direction: authored directions
- * win, others point from the area-weighted subject center to the part center.
- * Parts that shared vertices are split apart in the copy.
- */
-export function explodeMesh(
-  mesh: EditMesh,
-  options: ExplodeOptions,
-): Result<{ readonly mesh: EditMesh; readonly parts: readonly ExplodedPart[] }, ModelingError> {
-  const r = explodeInner(mesh, options);
-  return r.ok ? ok({ mesh: r.value.mesh, parts: r.value.parts }) : r;
-}
-
-/** @internal */
-export interface ExplodeInner {
-  readonly mesh: EditMesh;
-  readonly parts: readonly ExplodedPart[];
-  readonly faces: ReadonlyMap<string, readonly number[]>;
-}
-
-function explodeSteps(
-  order: unknown,
-  groups: ReadonlyMap<string, unknown>,
-): Result<ReadonlyMap<string, number>, ModelingError> {
-  const steps = new Map<string, number>();
-  if (order === undefined) return ok(steps);
-  if (!Array.isArray(order) || order.some((step) => !Array.isArray(step))) {
-    return invalidDrawing('explode.order is a list of steps, each a list of part names', {});
-  }
-  for (const [k, step] of (order as readonly (readonly unknown[])[]).entries()) {
-    for (const name of step) {
-      if (typeof name !== 'string') {
-        return invalidDrawing('explode.order names parts by string', { step: k + 1 });
-      }
-      if (!groups.has(name)) {
-        return modelingFailure('model-selection-empty', `explode order '${name}' names a part`, {
-          parts: [...groups.keys()],
-        });
-      }
-      if (steps.has(name)) {
-        return invalidDrawing(`explode order lists part '${name}' in two steps`, {
-          name,
-          steps: [steps.get(name), k + 1],
-        });
-      }
-      steps.set(name, k + 1);
-    }
-  }
-  return ok(steps);
-}
-
-/** @internal */
-export function explodeInner(
-  mesh: EditMesh,
-  options: ExplodeOptions,
-): Result<ExplodeInner, ModelingError> {
-  if (!['tag', 'label', 'material', 'island'].includes(options.by)) {
-    return invalidArgument("explode.by is 'tag', 'label', 'material' or 'island'", {
-      by: options.by,
-    });
-  }
-  if (!Number.isFinite(options.distance) || options.distance < 0) {
-    return invalidArgument('explode.distance is a finite length >= 0', {
-      distance: options.distance,
-    });
-  }
-  const names = partNames(mesh, options.by);
-  const groups = new Map<string, number[]>();
-  for (const [f, name] of names) groups.set(name, [...(groups.get(name) ?? []), f]);
-  const weighted = (faces: readonly number[]): Tuple3 => {
-    let total = 0;
-    let sum: Tuple3 = [0, 0, 0];
-    for (const f of faces) {
-      const area = faceArea(mesh, f);
-      total += area;
-      sum = add(sum, scale(faceCentroid(mesh, f), area));
-    }
-    if (faces.length === 0) return [0, 0, 0];
-    return total === 0 ? faceCentroid(mesh, faces[0] as number) : scale(sum, 1 / total);
-  };
-  const center = weighted(mesh.faces());
-  for (const [name, direction] of Object.entries(options.directions ?? {})) {
-    if (!groups.has(name)) {
-      return modelingFailure('model-selection-empty', `explode direction '${name}' names a part`, {
-        parts: [...groups.keys()],
-      });
-    }
-    if (!direction.every(Number.isFinite) || length(direction as Tuple3) === 0) {
-      return invalidArgument('explode directions are finite and non-zero', {
-        name,
-      });
-    }
-  }
-  const steps = explodeSteps(options.order, groups);
-  if (!steps.ok) return steps;
-  const out = new EditMesh();
-  const outFaces = new Map<string, number[]>();
-  for (const name of mesh.tagNames) out.tagIndex(name, true);
-  replaceAll(out.labelNames, mesh.labelNames);
-  replaceAll(out.roleNames, mesh.roleNames);
-  replaceAll(out.materialNames, mesh.materialNames);
-  const parts: ExplodedPart[] = [];
-  for (const [name, faces] of [...groups].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    const centroid = weighted(faces);
-    const authored = options.directions?.[name];
-    const away = sub(centroid, center);
-    const direction =
-      authored !== undefined
-        ? normalize(authored as Tuple3)
-        : length(away) > 1e-9
-          ? normalize(away)
-          : ([0, 1, 0] as Tuple3);
-    const step = options.order === undefined ? 1 : (steps.value.get(name) ?? 0);
-    const offset = scale(direction, options.distance * step);
-    const placed: number[] = [];
-    outFaces.set(name, placed);
-    const map = new Map<number, number>();
-    for (const f of faces) {
-      const loop = mesh.faceVertices(f).map((v) => {
-        let mapped = map.get(v);
-        if (mapped === undefined) {
-          mapped = out.addVertex(...add(mesh.position(v), offset));
-          map.set(v, mapped);
-        }
-        return mapped;
-      });
-      const added = out.addFace(loop, mesh.fMaterial[f] as number);
-      if (!added.ok) return added;
-      placed.push(added.value);
-      mesh.copyFaceAttributesTo(f, out, added.value);
-      const halves = mesh.faceHalves(f);
-      const copied = out.faceHalves(added.value);
-      for (const [i, h] of halves.entries()) {
-        const target = copied[i] as number;
-        for (const channel of mesh.channels.keys()) {
-          const value = mesh.corner(channel, h);
-          if (value !== undefined) out.setCorner(channel, target, value);
-        }
-        out.eFlags[target >> 1] = mergeFlags(
-          out.eFlags[target >> 1] as number,
-          mesh.eFlags[h >> 1] as number,
-        );
-      }
-    }
-    parts.push({
-      name,
-      faces: faces.length,
-      centroid,
-      offset,
-      authored: authored !== undefined,
-      order: options.order === undefined ? 0 : step,
-    });
-  }
-  return ok({ mesh: out, parts, faces: outFaces });
+  readonly order?: readonly string[];
 }
 
 /*
@@ -896,11 +670,9 @@ function fullCircle(spec: CurveSpec): { center: Point2; radius: number } | undef
   return { center: spec.center, radius: spec.radius };
 }
 
-/**
- * Validate a drawing (unique ids, known views and refs, links on distinct views, closed
- * unions, finite geometry) and sample its curves.
- */
-export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingError> {
+function drawingHeader(
+  d: Drawing,
+): Result<{ name: string; sources: DrawingSource[] }, ModelingError> {
   const shape = onlyKeys('drawing', d, 'drawing');
   if (!shape.ok) return shape;
   const name = label(d.name, 'drawing.name');
@@ -916,6 +688,16 @@ export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingErro
     }
     sources.push(source);
   }
+  return ok({ name: name.value, sources });
+}
+
+/**
+ * Validate a drawing (unique ids, known views and refs, links on distinct views, closed
+ * unions, finite geometry) and sample its curves.
+ */
+export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingError> {
+  const header = drawingHeader(d);
+  if (!header.ok) return header;
   if (!Array.isArray(d.views) || !Array.isArray(d.items)) {
     return invalidDrawing('drawing.views and drawing.items are arrays', {});
   }
@@ -937,8 +719,26 @@ export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingErro
           return invalidDrawing(`${at} is a detail or an explode view, not both`, { at });
         const optionsShape = onlyKeys('explode', view.explode, `${at}.explode`);
         if (!optionsShape.ok) return optionsShape;
-        const checked = explodeInner(new EditMesh(), view.explode);
-        if (!checked.ok && checked.error.code === 'model-invalid-argument') return checked;
+        const by = view.explode.by;
+        if (
+          by !== undefined &&
+          by !== 'tag' &&
+          by !== 'label' &&
+          by !== 'material' &&
+          by !== 'island'
+        ) {
+          return invalidDrawing(`${at}.explode.by is 'tag', 'label', 'material', or 'island'`, {
+            at,
+            by,
+          });
+        }
+        const dist = view.explode.distance;
+        if (typeof dist !== 'number' || !Number.isFinite(dist) || dist < 0) {
+          return invalidDrawing(`${at}.explode.distance is a finite non-negative distance`, {
+            at,
+            distance: dist,
+          });
+        }
         views.set(view.id, view);
         continue;
       }
@@ -1193,8 +993,7 @@ export function resolveDrawing(d: Drawing): Result<ResolvedDrawing, ModelingErro
   const hatches = sectionHatches(curves, views);
   if (!hatches.ok) return hatches;
   return ok({
-    name: name.value,
-    sources,
+    ...header.value,
     views: [...views.values()],
     items: [...items.values()],
     curves,
@@ -1235,12 +1034,22 @@ function checkTable(item: DrawnTable, at: string): Result<number, ModelingError>
   return ok((item.rows.length + 1) * item.columns.length);
 }
 
-/** Hatch spacing of a section: one fortieth of its larger extent. */
-export function hatchSpacing(segments: readonly Segment2[]): number {
+function hatchSpacing(segments: readonly Segment2[]): number {
   const us = segments.flatMap(([a, b]) => [a[0], b[0]]);
   const vs = segments.flatMap(([a, b]) => [a[1], b[1]]);
   if (us.length === 0) return 0;
   return Math.max(maxOf(us) - minOf(us), maxOf(vs) - minOf(vs)) / 40;
+}
+
+function evenOddHatch(
+  segments: readonly Segment2[],
+  spacing: number,
+  angle: number,
+): Result<Segment2[], ModelingError> {
+  const hatched = rustDrawingEvenOddHatch(segments, spacing, angle);
+  if (!hatched.ok) return err(kernelErrorToModelingError(hatched.error));
+  if (!hatched.value.ok) return err(drawingKernelError(hatched.value.error));
+  return ok(hatched.value.value);
 }
 
 function sectionHatches(

@@ -66,7 +66,7 @@ function grid(
   skip: (i: number, j: number) => boolean = () => false,
 ): Grid {
   const m = model();
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot().clone();
   const ids: number[][] = [];
   for (let j = 0; j <= rows; j++) {
     const line: number[] = [];
@@ -96,6 +96,7 @@ function grid(
       }
     }
   }
+  m.importMesh(mesh).unwrap();
   m.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
   return { m, row: (j) => ids[j] as number[] };
 }
@@ -108,7 +109,7 @@ const wavy = (i: number, j: number): [number, number] => [
 describe('uv.straighten gates', () => {
   it('leaves a gentle arc whose chord deviation exceeds maxAngle, and counts it', () => {
     const m = model();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const c = mesh.addVertex(0, -0.5, 0);
     const arc: number[] = [];
     for (let k = 0; k <= 12; k++) {
@@ -118,6 +119,7 @@ describe('uv.straighten gates', () => {
       const f = mesh.addFace([c, arc[k] as number, arc[k + 1] as number]);
       if (!f.ok) throw f.error;
     }
+    m.importMesh(mesh).unwrap();
     m.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
     const before = uvs(m);
     const i = info(m.uv.straighten());
@@ -129,9 +131,10 @@ describe('uv.straighten gates', () => {
 
   it('counts a chain of one edge as no chain', () => {
     const m = model();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const tri = [mesh.addVertex(0, 0, 0), mesh.addVertex(1, 0, 0), mesh.addVertex(0, 1, 0)];
     const f = mesh.addFace(tri);
+    m.importMesh(mesh).unwrap();
     if (!f.ok) throw f.error;
     m.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
     const i = info(m.uv.straighten());
@@ -237,9 +240,10 @@ describe('uv.straighten collapse at landing', () => {
     0.125, 0.0625, 0.1,
   ])('names blocked a lone triangle whose chain landing makes it zero-area (bulge %s)', (bulge) => {
     const m = model();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const ids = [mesh.addVertex(0, 0, 0), mesh.addVertex(1, bulge, 0), mesh.addVertex(2, 0, 0)];
     const f = mesh.addFace(ids);
+    m.importMesh(mesh).unwrap();
     if (!f.ok) throw f.error;
     m.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
     const before = uvs(m);
@@ -279,7 +283,7 @@ describe('uv.straighten more verdicts', () => {
   it('ignores boundary loops without two corners: a smooth disc and a single-corner teardrop', () => {
     const outline = (shape: (t: number) => [number, number]) => {
       const m = model();
-      const mesh = m.editMesh;
+      const mesh = m.readSnapshot().clone();
       const c = mesh.addVertex(0, 0, 0);
       const ring: number[] = [];
       const n = 72;
@@ -291,6 +295,7 @@ describe('uv.straighten more verdicts', () => {
         const f = mesh.addFace([c, ring[k] as number, ring[(k + 1) % n] as number]);
         if (!f.ok) throw f.error;
       }
+      m.importMesh(mesh).unwrap();
       m.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
       return m;
     };
@@ -311,13 +316,14 @@ describe('uv.straighten more verdicts', () => {
 describe('uv.straighten mirror-image islands', () => {
   const mirrored = () => {
     const g = grid(8, 5, wavy);
-    const mesh = g.m.editMesh;
+    const mesh = g.m.readSnapshot().clone();
     for (const f of mesh.faces()) {
       for (const h of mesh.faceHalves(f)) {
         const c = mesh.corner('uv0', h) as Float32Array;
         mesh.setCorner('uv0', h, [-(c[0] as number), c[1] as number]);
       }
     }
+    g.m.importMesh(mesh).unwrap();
     return g;
   };
 
@@ -361,7 +367,7 @@ describe('uv.straighten mirror-image islands', () => {
 
   it('keeps an island that is already folded under the flipped verdict', () => {
     const g = grid(8, 5, wavy);
-    const mesh = g.m.editMesh;
+    const mesh = g.m.readSnapshot().clone();
     const knot = g.row(2)[4] as number;
     for (const f of mesh.faces()) {
       for (const h of mesh.faceHalves(f)) {
@@ -370,6 +376,7 @@ describe('uv.straighten mirror-image islands', () => {
         mesh.setCorner('uv0', h, [(c[0] as number) + 3, (c[1] as number) - 5]);
       }
     }
+    g.m.importMesh(mesh).unwrap();
     const before = uvs(g.m);
     const r = g.m.uv.straighten();
     expect(info(r).verdicts.flipped).toBe(1);
@@ -381,7 +388,7 @@ describe('uv.straighten mirror-image islands', () => {
 describe('uv.straighten partly folded islands', () => {
   it('names flipped an island with one folded corner, before any chain move', () => {
     const g = grid(8, 5, wavy);
-    const mesh = g.m.editMesh;
+    let mesh = g.m.readSnapshot().clone();
     const knot = g.row(1)[7] as number;
     for (const f of mesh.faces()) {
       for (const h of mesh.faceHalves(f)) {
@@ -390,6 +397,8 @@ describe('uv.straighten partly folded islands', () => {
         mesh.setCorner('uv0', h, [c[0] as number, (c[1] as number) - 1.5]);
       }
     }
+    g.m.importMesh(mesh).unwrap();
+    mesh = g.m.readSnapshot();
     const folded = measureUv(mesh);
     if (!folded.ok) throw folded.error;
     expect(folded.value.flipped).toBeGreaterThan(0);
@@ -415,31 +424,34 @@ describe('uv.straighten acceptance on stored values', () => {
     ],
   ])('never stores a zero-area triangle for %s spacing at f32 resolution', (_axis, pos, uv) => {
     const g = grid(6, 2, pos);
-    const mesh = g.m.editMesh;
+    let mesh = g.m.readSnapshot().clone();
     for (const f of mesh.faces()) {
       for (const h of mesh.faceHalves(f)) {
         const p = mesh.position(mesh.hVert[h] as number);
         mesh.setCorner('uv0', h, uv(p[0] as number, p[1] as number));
       }
     }
+    g.m.importMesh(mesh).unwrap();
+    mesh = g.m.readSnapshot();
     const before = measureUv(mesh);
     if (!before.ok) throw before.error;
     expect(before.value.flipped + before.value.zeroArea).toBe(0);
     g.m.uv.straighten({ maxStretch: 1e12, maxAngle: 89 });
-    const after = measureUv(mesh);
+    const after = measureUv(g.m.readSnapshot());
     if (!after.ok) throw after.error;
     expect(after.value.flipped + after.value.zeroArea).toBe(0);
   });
 
   it('reports the chord error of the stored values', () => {
     const g = grid(8, 5, wavy);
-    const mesh = g.m.editMesh;
+    const mesh = g.m.readSnapshot().clone();
     for (const f of mesh.faces()) {
       for (const h of mesh.faceHalves(f)) {
         const c = mesh.corner('uv0', h) as Float32Array;
         mesh.setCorner('uv0', h, [(c[0] as number) * 1e-2 + 300, (c[1] as number) * 1e-2 + 300]);
       }
     }
+    g.m.importMesh(mesh).unwrap();
     const i = info(g.m.uv.straighten({ maxStretch: 2 }));
     expect(i.islands[0]?.status).toBe('accepted');
     expect(i.maxAngleError).toBeGreaterThan(1e-4);

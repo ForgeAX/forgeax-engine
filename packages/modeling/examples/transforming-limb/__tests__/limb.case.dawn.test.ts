@@ -56,7 +56,7 @@ function snapshotAt(r: Rig, u: number): Uint8Array {
 function partMesh(snapshot: Uint8Array, highlight: readonly string[] = []): MeshAsset {
   const view = model();
   view.append(snapshot);
-  for (const b of LIMB_BINDINGS) view.assign(b.faces, highlight.includes(b.part) ? 'highlight' : `label:${b.part}`);
+  for (const b of LIMB_BINDINGS) view.attributes(b.faces, { material: highlight.includes(b.part) ? 'highlight' : `label:${b.part}` });
   view.uv.project({ mode: 'box', scale: 0.5 });
   const out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });
   if (!out.ok) throw out.error;
@@ -69,7 +69,7 @@ function overlay(r: Rig, us: readonly number[]): { mesh: MeshAsset; legend: stri
   const legend = us.map((u) => `u${u}`);
   for (const [i, u] of us.entries()) {
     view.append(snapshotAt(r, u), { tag: legend[i] as string });
-    view.assign(sel.tag(legend[i] as string), `label:${legend[i]}`);
+    view.attributes(sel.tag(legend[i] as string), { material: `label:${legend[i]}` });
   }
   view.uv.project({ mode: 'box', scale: 0.5 });
   const out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });

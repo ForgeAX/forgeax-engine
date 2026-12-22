@@ -1,6 +1,7 @@
 import type { Tuple3 } from '../../geom';
 import { massProperties } from '../../mass';
 import { type Model, model } from '../../model';
+import { rotateMatrix } from '../../recipes/index';
 import { sel } from '../../selectors';
 
 /**
@@ -224,7 +225,7 @@ function holeRow(): Oracle {
         radialSegments: sides,
         center: offset,
       });
-      m.difference(tool);
+      m.boolean('difference', tool);
     },
     volume,
     area:
@@ -318,8 +319,8 @@ function steinmetzRow(): Oracle {
       };
       m.cylinder({ radiusTop: radius, radiusBottom: radius, height: 3, radialSegments: sides });
       const tool = cut();
-      tool.rotate(sel.all(), 'z', 90);
-      m.intersection(tool);
+      tool.transform(sel.all(), rotateMatrix('z', 90));
+      m.boolean('intersection', tool);
     },
     volume,
     area: 2 * strips,

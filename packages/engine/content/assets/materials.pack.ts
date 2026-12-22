@@ -1,7 +1,7 @@
 import { definePack } from '@forgeax/engine-pack/source';
 import { Materials } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';
-import { CONTENT_PACKAGE_IDS, CONTENT_SOURCE_KEYS, contentGuid } from '../../src/content/ids.ts';
+import { CONTENT_PACKAGE_IDS, CONTENT_SOURCE_KEYS, contentGuid } from '@forgeax/engine/content';
 
 /** Checker tiles per UV unit; a unit mesh face shows eight cells per side. */
 export const DEFAULT_MATERIAL_UV_SCALE = 4;

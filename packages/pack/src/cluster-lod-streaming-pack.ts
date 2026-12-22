@@ -15,6 +15,15 @@ import {
   type ClusterLodLevelRecord,
   clusterLodBeyondRootSentinel,
 } from './cluster-lod-contract.js';
+import {
+  buildFallbackSubmeshesFromClusterSubset,
+  type ClusterLodFallbackSubmesh,
+  type ClusterLodMaterialRange,
+  decodeClusterLodMaterialSectionBytes,
+  encodeClusterLodMaterialSectionBytes,
+  isTrivialSingleSlotZeroMaterialTables,
+  synthesizeSingleSlotMaterialTables,
+} from './cluster-lod-material-table.js';
 
 import {
   CLUSTER_LOD_DETAIL_PAGE_COMPRESSED_VERSION,
@@ -29,6 +38,7 @@ export const CLUSTER_LOD_ROOT_PACK_MAGIC = 0x5243_5846;
 /** Little-endian `'FXCP'` (ForgeAX Cluster Detail Page). */
 export const CLUSTER_LOD_DETAIL_PAGE_MAGIC = 0x5043_5846;
 export const CLUSTER_LOD_STREAMING_PACK_VERSION = 1 as const;
+export const CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL = 2 as const;
 
 export type ClusterLodStreamingPackErrorCode =
   | 'cluster-lod-root-pack-truncated'
@@ -67,7 +77,9 @@ export interface ClusterLodRootClusterEntry {
 }
 
 export interface ClusterLodRootPack {
-  readonly version: typeof CLUSTER_LOD_STREAMING_PACK_VERSION;
+  readonly version:
+    | typeof CLUSTER_LOD_STREAMING_PACK_VERSION
+    | typeof CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL;
   readonly generation: number;
   readonly vertexStrideBytes: number;
   readonly boundsMin: readonly [number, number, number];
@@ -91,6 +103,10 @@ export interface ClusterLodRootPack {
   readonly groupRequiredPages: readonly (readonly number[])[];
   /** Maps each clusterId to its owning detail pageId, or -1 if it resides in the Root Pack. */
   readonly clusterPageIds: Int32Array;
+  readonly materialSlots?: readonly number[] | undefined;
+  readonly rootFallbackIndices?: Uint32Array | undefined;
+  readonly rootFallbackSubmeshes?: readonly ClusterLodFallbackSubmesh[] | undefined;
+  readonly clusterMaterialRanges?: readonly (readonly ClusterLodMaterialRange[])[] | undefined;
 }
 
 export interface ClusterLodDetailPageClusterEntry {
@@ -117,6 +133,8 @@ export interface ClusterLodStreamingPackageBuildOptions {
   readonly generation?: number | undefined;
   /** Target detail page count (if set, splits non-root clusters into this many pages). */
   readonly targetDetailPages?: number | undefined;
+  /** Ordering axis used when splitting non-root clusters across detail pages. Default `'dag-consumer'`. */
+  readonly partitionOrder?: 'dag-consumer' | 'spatial-x' | 'lod-coarse-first' | undefined;
   /** Soft upper bound in bytes per detail page when `targetDetailPages` is unset. Default `65536`. */
   readonly maxPageBytes?: number | undefined;
   /** Detail page payload compression mode. Default `'uncompressed'` (keeps Stage 2A `FXCP` v1). */
@@ -337,6 +355,34 @@ export function decodeClusterLodDetailPage(
   });
 }
 
+function prepareRootPackV2MaterialBytes(pack: ClusterLodRootPack): {
+  readonly encodedMat: ReturnType<typeof encodeClusterLodMaterialSectionBytes> | undefined;
+  readonly matBytes: number;
+} {
+  const useV2 =
+    pack.version === CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL ||
+    !isTrivialSingleSlotZeroMaterialTables({
+      materialSlots: pack.materialSlots,
+      fallbackSubmeshes: pack.rootFallbackSubmeshes,
+      clusterMaterialRanges: pack.clusterMaterialRanges,
+    });
+  if (
+    !useV2 ||
+    pack.materialSlots === undefined ||
+    pack.rootFallbackSubmeshes === undefined ||
+    pack.clusterMaterialRanges === undefined
+  ) {
+    return { encodedMat: undefined, matBytes: 0 };
+  }
+  const encodedMat = encodeClusterLodMaterialSectionBytes({
+    materialSlots: pack.materialSlots,
+    fallbackSubmeshes: pack.rootFallbackSubmeshes,
+    clusterMaterialRanges: pack.clusterMaterialRanges,
+  });
+  const rootFbIdxBytes = pack.rootFallbackIndices?.byteLength ?? 0;
+  return { encodedMat, matBytes: 8 + encodedMat.bytes.byteLength + rootFbIdxBytes };
+}
+
 function encodeRootPackBinary(pack: ClusterLodRootPack): Uint8Array {
   // Flatten groupRequiredPages as [offset, count] per group + u32 pageId pool
   const groupReqMeta = new Uint32Array(pack.groupCount * 2);
@@ -366,6 +412,7 @@ function encodeRootPackBinary(pack: ClusterLodRootPack): Uint8Array {
   const reqPoolBytes = reqPoolU32.byteLength;
   const rootVertBytes = pack.rootVertexBytes.byteLength;
   const rootIdxBytes = pack.rootIndices.byteLength;
+  const { encodedMat, matBytes } = prepareRootPackV2MaterialBytes(pack);
 
   const totalBytes =
     headerBytes +
@@ -379,12 +426,19 @@ function encodeRootPackBinary(pack: ClusterLodRootPack): Uint8Array {
     groupReqMetaBytes +
     reqPoolBytes +
     rootVertBytes +
-    rootIdxBytes;
+    rootIdxBytes +
+    matBytes;
 
   const out = new Uint8Array(totalBytes);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, CLUSTER_LOD_ROOT_PACK_MAGIC, true);
-  dv.setUint32(4, CLUSTER_LOD_STREAMING_PACK_VERSION, true);
+  dv.setUint32(
+    4,
+    encodedMat !== undefined
+      ? CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL
+      : CLUSTER_LOD_STREAMING_PACK_VERSION,
+    true,
+  );
   dv.setUint32(8, pack.generation >>> 0, true);
   dv.setUint32(16, pack.vertexStrideBytes >>> 0, true);
   dv.setUint32(20, pack.groupCount >>> 0, true);
@@ -406,7 +460,7 @@ function encodeRootPackBinary(pack: ClusterLodRootPack): Uint8Array {
   dv.setFloat32(84, pack.boundsSphere[1], true);
   dv.setFloat32(88, pack.boundsSphere[2], true);
   dv.setFloat32(92, pack.boundsSphere[3], true);
-  dv.setUint32(96, 0, true);
+  dv.setUint32(96, encodedMat !== undefined ? encodedMat.bytes.byteLength : 0, true);
 
   let cursor = headerBytes;
   for (const pd of pack.pageDirectory) {
@@ -469,15 +523,101 @@ function encodeRootPackBinary(pack: ClusterLodRootPack): Uint8Array {
   out.set(pack.rootVertexBytes, cursor);
   cursor += pack.rootVertexBytes.byteLength;
   copyView(pack.rootIndices);
+  if (encodedMat !== undefined) {
+    dv.setUint32(cursor, encodedMat.materialSectionCount >>> 0, true);
+    dv.setUint32(cursor + 4, encodedMat.materialRangeCount >>> 0, true);
+    cursor += 8;
+    out.set(encodedMat.bytes, cursor);
+    cursor += encodedMat.bytes.byteLength;
+    if (pack.rootFallbackIndices !== undefined) {
+      copyView(pack.rootFallbackIndices);
+    }
+  }
 
   const checksum = fnv1a32(out, headerBytes, out.byteLength);
   dv.setUint32(12, checksum, true);
   return out;
 }
 
-export function decodeClusterLodRootPack(
+function decodeRootPackMaterialTail(params: {
+  readonly bytes: Uint8Array;
+  readonly dv: DataView;
+  readonly cursor: number;
+  readonly version: number;
+  readonly matSectionByteLen: number;
+  readonly clusters: readonly ClusterLodClusterRecord[];
+  readonly rootIndices: Uint32Array;
+  readonly rootIndexCount: number;
+  readonly rootVertexCount: number;
+}): Result<
+  {
+    readonly materialSlots: readonly number[];
+    readonly rootFallbackIndices: Uint32Array;
+    readonly rootFallbackSubmeshes: readonly ClusterLodFallbackSubmesh[];
+    readonly clusterMaterialRanges: readonly (readonly ClusterLodMaterialRange[])[];
+  },
+  ClusterLodStreamingPackError
+> {
+  const clusterIndexCounts = params.clusters.map((c) => c.indexCount);
+  if (params.version !== CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL) {
+    return ok({
+      materialSlots: [0],
+      rootFallbackIndices: params.rootIndices,
+      rootFallbackSubmeshes: [
+        { firstIndex: 0, indexCount: params.rootIndexCount, materialSlot: 0 },
+      ],
+      clusterMaterialRanges: synthesizeSingleSlotMaterialTables(
+        clusterIndexCounts,
+        params.rootIndexCount,
+        0,
+      ).clusterMaterialRanges,
+    });
+  }
+  let cursor = params.cursor;
+  const matSecCount = params.dv.getUint32(cursor, true);
+  const matRngCount = params.dv.getUint32(cursor + 4, true);
+  cursor += 8;
+  const matRes = decodeClusterLodMaterialSectionBytes({
+    bytes: params.bytes,
+    byteOffset: cursor,
+    byteLength: params.matSectionByteLen,
+    materialSectionCount: matSecCount,
+    materialRangeCount: matRngCount,
+    clusterIndexCounts,
+    fallbackIndexCount: params.rootIndexCount,
+  });
+  if (!matRes.ok) {
+    return err({
+      code: 'cluster-lod-root-pack-invalid',
+      message: `Root pack v2 material section invalid: ${matRes.error}`,
+    });
+  }
+  cursor += params.matSectionByteLen;
+  const rootFallbackIndices = new Uint32Array(params.rootIndexCount);
+  for (let i = 0; i < params.rootIndexCount; i++) {
+    const idx = params.dv.getUint32(cursor + i * 4, true);
+    if (idx >= params.rootVertexCount) {
+      return err({
+        code: 'cluster-lod-root-pack-invalid',
+        message: `Root fallback index ${idx} >= rootVertexCount ${params.rootVertexCount}`,
+      });
+    }
+    rootFallbackIndices[i] = idx;
+  }
+  return ok({
+    materialSlots: matRes.value.materialSlots,
+    rootFallbackIndices,
+    rootFallbackSubmeshes: matRes.value.fallbackSubmeshes,
+    clusterMaterialRanges: matRes.value.clusterMaterialRanges,
+  });
+}
+
+function validateRootPackEnvelope(
   bytes: Uint8Array,
-): Result<ClusterLodRootPack, ClusterLodStreamingPackError> {
+): Result<
+  { readonly dv: DataView; readonly version: 1 | 2; readonly generation: number },
+  ClusterLodStreamingPackError
+> {
   if (bytes.byteLength < 100) {
     return err({
       code: 'cluster-lod-root-pack-truncated',
@@ -493,7 +633,10 @@ export function decodeClusterLodRootPack(
     });
   }
   const version = dv.getUint32(4, true);
-  if (version !== CLUSTER_LOD_STREAMING_PACK_VERSION) {
+  if (
+    version !== CLUSTER_LOD_STREAMING_PACK_VERSION &&
+    version !== CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL
+  ) {
     return err({
       code: 'cluster-lod-root-pack-version-unsupported',
       message: `Unsupported root pack version ${version}`,
@@ -508,6 +651,15 @@ export function decodeClusterLodRootPack(
       message: `Root pack checksum mismatch (expected 0x${storedChecksum.toString(16)}, got 0x${actualChecksum.toString(16)})`,
     });
   }
+  return ok({ dv, version, generation });
+}
+
+export function decodeClusterLodRootPack(
+  bytes: Uint8Array,
+): Result<ClusterLodRootPack, ClusterLodStreamingPackError> {
+  const envRes = validateRootPackEnvelope(bytes);
+  if (!envRes.ok) return envRes;
+  const { dv, version, generation } = envRes.value;
   const vertexStrideBytes = dv.getUint32(16, true);
   const groupCount = dv.getUint32(20, true);
   const levelCount = dv.getUint32(24, true);
@@ -536,6 +688,12 @@ export function decodeClusterLodRootPack(
     dv.getFloat32(92, true),
   ];
 
+  const matSectionByteLen =
+    version === CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL ? dv.getUint32(96, true) : 0;
+  const extraV2Bytes =
+    version === CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL
+      ? 8 + matSectionByteLen + rootIndexCount * 4
+      : 0;
   const expectedBytes =
     100 +
     detailPageCount * 28 +
@@ -548,7 +706,8 @@ export function decodeClusterLodRootPack(
     groupCount * 8 +
     reqPoolLen * 4 +
     rootVertexCount * vertexStrideBytes +
-    rootIndexCount * 4;
+    rootIndexCount * 4 +
+    extraV2Bytes;
   if (vertexStrideBytes === 0 || rootClusterCount === 0 || bytes.byteLength !== expectedBytes) {
     return err({
       code: 'cluster-lod-root-pack-invalid',
@@ -662,8 +821,23 @@ export function decodeClusterLodRootPack(
     }
   }
 
+  const matTailRes = decodeRootPackMaterialTail({
+    bytes,
+    dv,
+    cursor,
+    version,
+    matSectionByteLen,
+    clusters,
+    rootIndices,
+    rootIndexCount,
+    rootVertexCount,
+  });
+  if (!matTailRes.ok) return matTailRes;
+  const { materialSlots, rootFallbackIndices, rootFallbackSubmeshes, clusterMaterialRanges } =
+    matTailRes.value;
+
   return ok({
-    version: CLUSTER_LOD_STREAMING_PACK_VERSION,
+    version,
     generation,
     vertexStrideBytes,
     boundsMin,
@@ -685,6 +859,10 @@ export function decodeClusterLodRootPack(
     pageDirectory,
     groupRequiredPages,
     clusterPageIds,
+    materialSlots,
+    rootFallbackIndices,
+    rootFallbackSubmeshes,
+    clusterMaterialRanges,
   });
 }
 
@@ -753,22 +931,78 @@ function resolveStreamingCompressionGrid(
   }
 }
 
+function groupDetailConsumers(
+  asset: ClusterLodAsset,
+  sortedDetail: readonly number[],
+  buckets: number[][],
+): number[][] | undefined {
+  const target = buckets.length;
+  // Keep each DAG consumer group contiguous within a single page whenever possible so
+  // coarse LOD groups at long distance depend only on Page 0 instead of pulling all fine pages.
+  const runs: number[][] = [];
+  let curConsumer = -2;
+  for (const cid of sortedDetail) {
+    const c = (asset.clusters[cid] as ClusterLodClusterRecord).consumer;
+    if (c !== curConsumer || runs.length === 0) {
+      runs.push([cid]);
+      curConsumer = c;
+    } else {
+      (runs[runs.length - 1] as number[]).push(cid);
+    }
+  }
+  if (runs.length >= target) {
+    let bucketIdx = 0;
+    let placed = 0;
+    for (let r = 0; r < runs.length; r++) {
+      const run = runs[r] as number[];
+      const remainingRuns = runs.length - r;
+      const remainingBuckets = target - bucketIdx;
+      const threshold = ((bucketIdx + 1) * sortedDetail.length) / target;
+      if (
+        bucketIdx < target - 1 &&
+        (buckets[bucketIdx] as number[]).length > 0 &&
+        (placed >= threshold || remainingRuns <= remainingBuckets - 1)
+      ) {
+        bucketIdx++;
+      }
+      const b = buckets[bucketIdx] as number[];
+      for (const cid of run) b.push(cid);
+      placed += run.length;
+    }
+    return buckets.filter((b) => b.length > 0);
+  }
+  return undefined;
+}
+
 function partitionDetailClustersIntoPages(
   asset: ClusterLodAsset,
   detailClusterIds: readonly number[],
   options?: ClusterLodStreamingPackageBuildOptions,
 ): number[][] {
   if (detailClusterIds.length === 0) return [];
+  const order = options?.partitionOrder ?? 'dag-consumer';
+  const spatialFirst = order === 'spatial-x';
+  const coarseFirst = order === 'lod-coarse-first';
   const sortedDetail = [...detailClusterIds].sort((a, b) => {
     const ca = asset.clusters[a] as ClusterLodClusterRecord;
     const cb = asset.clusters[b] as ClusterLodClusterRecord;
-    if (ca.consumer !== cb.consumer) return ca.consumer - cb.consumer;
+    if (spatialFirst) {
+      const dx = ca.bounds[0] - cb.bounds[0];
+      if (Math.abs(dx) > 1e-6) return dx;
+    }
+    if (ca.consumer !== cb.consumer) {
+      return coarseFirst ? cb.consumer - ca.consumer : ca.consumer - cb.consumer;
+    }
     return ca.bounds[0] - cb.bounds[0];
   });
 
   if (options?.targetDetailPages !== undefined && options.targetDetailPages > 0) {
     const target = Math.min(sortedDetail.length, Math.max(1, options.targetDetailPages | 0));
     const buckets: number[][] = Array.from({ length: target }, () => []);
+    if (coarseFirst && target > 1) {
+      const grouped = groupDetailConsumers(asset, sortedDetail, buckets);
+      if (grouped) return grouped;
+    }
     for (let i = 0; i < sortedDetail.length; i++) {
       const p = Math.min(target - 1, Math.floor((i * target) / sortedDetail.length));
       (buckets[p] as number[]).push(sortedDetail[i] as number);
@@ -934,9 +1168,33 @@ export function buildClusterLodStreamingPackage(
     clusterPageIds,
   );
   const groupRequiredPages = computeGroupRequiredPages(asset, clusterPageIds);
+  const useMultiMatV2 = !isTrivialSingleSlotZeroMaterialTables({
+    materialSlots: asset.materialSlots,
+    fallbackSubmeshes: asset.fallbackSubmeshes,
+    clusterMaterialRanges: asset.clusterMaterialRanges,
+  });
+  const rootFb = useMultiMatV2
+    ? buildFallbackSubmeshesFromClusterSubset({
+        clusterSlices: rootClusters.map((rc) => ({
+          clusterId: rc.clusterId,
+          firstIndex: rc.localFirstIndex,
+          indexCount: rc.indexCount,
+        })),
+        sourceIndices: rootCompacted.indices,
+        clusterMaterialRanges: asset.clusterMaterialRanges,
+        materialSlots: asset.materialSlots,
+      })
+    : {
+        fallbackIndices: rootCompacted.indices,
+        fallbackSubmeshes: [
+          { firstIndex: 0, indexCount: rootCompacted.indices.length, materialSlot: 0 },
+        ],
+      };
 
   const rootPack: ClusterLodRootPack = {
-    version: CLUSTER_LOD_STREAMING_PACK_VERSION,
+    version: useMultiMatV2
+      ? CLUSTER_LOD_STREAMING_PACK_VERSION_MULTI_MATERIAL
+      : CLUSTER_LOD_STREAMING_PACK_VERSION,
     generation,
     vertexStrideBytes: asset.header.vertexStrideBytes,
     boundsMin: asset.header.boundsMin,
@@ -958,6 +1216,10 @@ export function buildClusterLodStreamingPackage(
     pageDirectory,
     groupRequiredPages,
     clusterPageIds,
+    materialSlots: asset.materialSlots,
+    rootFallbackIndices: rootFb.fallbackIndices,
+    rootFallbackSubmeshes: rootFb.fallbackSubmeshes,
+    clusterMaterialRanges: asset.clusterMaterialRanges,
   };
   const rootPackBytes = encodeRootPackBinary(rootPack);
   return {

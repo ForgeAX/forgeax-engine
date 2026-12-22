@@ -33,19 +33,6 @@ export interface MeshQualityLimits {
   readonly flowBorderShare: number;
 }
 
-/** Thresholds. */
-export const MESH_QUALITY_LIMITS: MeshQualityLimits = {
-  aspectP50: 2,
-  aspectP90: 4,
-  over6: 0.02,
-  minAngleP10: 20,
-  badValence: 0.01,
-  sizeRatioP95: 2,
-  flowP75: 20,
-  flowSkipped: 0.4,
-  flowBorderShare: 0.25,
-};
-
 /** @internal Flow guides with their selectors resolved on `mesh`. */
 export function resolveFlowGuides(
   mesh: EditMesh,
@@ -110,11 +97,9 @@ export interface MeshQualityReport {
   /**
    * With `flow`: the angle (degrees, at most 90) between each triangle's longest edge and its
    * guide's flow at the centroid, over the triangles of aspect 1.5 or more (`measured`); the
-   * rounder ones are the `skipped` share (gated, so a near-isotropic tiling cannot pass by
-   * skipping). The one owner of the flow measure: remesh reports and plan gates call it.
-   * With a guide's `border`, the measured triangles split into `border` rows (`share` of the
-   * measured) and the `interior`; `p75` stays over every measured triangle, and the gate
-   * takes the interior's.
+   * rounder ones are the `skipped` share. With a guide's `border`, the measured triangles split
+   * into `border` rows (`share` of the measured) and the `interior`; `p75` stays over every
+   * measured triangle, and optional caller-supplied `flowP75` limits apply to the interior.
    */
   readonly flow?: {
     readonly p50: number;
@@ -124,8 +109,9 @@ export interface MeshQualityReport {
     readonly interior?: { readonly p75: number; readonly n: number };
     readonly border?: { readonly p75: number; readonly n: number; readonly share: number };
   };
-  readonly limits: MeshQualityLimits;
-  /** Limits the region exceeds (names of `MeshQualityLimits`); empty when it passes. */
+  /** Caller-supplied limits evaluated for this report (empty when measuring facts only). */
+  readonly limits: Partial<MeshQualityLimits>;
+  /** Caller-supplied limits the region exceeds; empty when no limits were supplied or none exceeded. */
   readonly failed: readonly (keyof MeshQualityLimits)[];
 }
 
@@ -186,13 +172,15 @@ export function meshQuality(
   limits: Partial<MeshQualityLimits> = {},
   flow?: readonly ResolvedFlowGuide[],
 ): Result<MeshQualityReport, ModelingError> {
-  const merged: MeshQualityLimits = { ...MESH_QUALITY_LIMITS, ...limits };
-  for (const [name, value] of Object.entries(merged)) {
+  const applied: { -readonly [K in keyof MeshQualityLimits]?: number } = {};
+  for (const [name, value] of Object.entries(limits)) {
+    if (value === undefined) continue;
     if (!(typeof value === 'number' && Number.isFinite(value) && value >= 0)) {
       return invalidArgument(`limits.${name} is a finite number >= 0`, {
         [name]: value,
       });
     }
+    applied[name as keyof MeshQualityLimits] = value;
   }
   const region = new Set(faces);
   const aspects: number[] = [];
@@ -353,24 +341,51 @@ export function meshQuality(
     valence: { interior, bad: interior === 0 ? 0 : bad / interior, byValence },
     sizeRatio: { p95: quantile(ratios, 0.95), max: ratios.at(-1) ?? 0 },
     ...(flow === undefined ? {} : { flow: flowSummary(flowAngles, flowSkipped, rows) }),
-    limits: merged,
+    limits: applied,
   };
   // Limits hold up to rounding (a right isosceles triangle measures 2 + 1e-15).
-  const above = (value: number, limit: number) => value > limit + EPSILON * Math.max(1, limit);
-  const failed: (keyof MeshQualityLimits)[] = [];
-  if (above(report.aspect.p50, merged.aspectP50)) failed.push('aspectP50');
-  if (above(report.aspect.p90, merged.aspectP90)) failed.push('aspectP90');
-  if (above(report.aspect.over6, merged.over6)) failed.push('over6');
-  if (above(merged.minAngleP10, report.minAngle.p10)) failed.push('minAngleP10');
-  if (above(report.valence.bad, merged.badValence)) failed.push('badValence');
-  if (above(report.sizeRatio.p95, merged.sizeRatioP95)) failed.push('sizeRatioP95');
-  if (report.flow !== undefined) {
-    // With border rows the gate takes the interior; the border share is gated too.
-    const gated = report.flow.interior ?? { p75: report.flow.p75, n: report.flow.measured };
-    if (gated.n === 0 || above(gated.p75, merged.flowP75)) failed.push('flowP75');
-    if (above(report.flow.skipped, merged.flowSkipped)) failed.push('flowSkipped');
-    if (report.flow.border !== undefined && above(report.flow.border.share, merged.flowBorderShare))
-      failed.push('flowBorderShare');
-  }
+  const failed = exceededMeshLimits(report);
+  if (report.flow !== undefined) appendExceededFlowLimits(failed, report.flow, applied);
   return ok({ ...report, failed });
+}
+
+function above(value: number, limit: number): boolean {
+  return value > limit + EPSILON * Math.max(1, limit);
+}
+
+function exceededMeshLimits(report: Omit<MeshQualityReport, 'failed'>) {
+  const applied = report.limits;
+  const failed: (keyof MeshQualityLimits)[] = [];
+  if (applied.aspectP50 !== undefined && above(report.aspect.p50, applied.aspectP50))
+    failed.push('aspectP50');
+  if (applied.aspectP90 !== undefined && above(report.aspect.p90, applied.aspectP90))
+    failed.push('aspectP90');
+  if (applied.over6 !== undefined && above(report.aspect.over6, applied.over6))
+    failed.push('over6');
+  if (applied.minAngleP10 !== undefined && above(applied.minAngleP10, report.minAngle.p10))
+    failed.push('minAngleP10');
+  if (applied.badValence !== undefined && above(report.valence.bad, applied.badValence))
+    failed.push('badValence');
+  if (applied.sizeRatioP95 !== undefined && above(report.sizeRatio.p95, applied.sizeRatioP95))
+    failed.push('sizeRatioP95');
+  return failed;
+}
+
+function appendExceededFlowLimits(
+  failed: (keyof MeshQualityLimits)[],
+  flow: NonNullable<MeshQualityReport['flow']>,
+  applied: Partial<MeshQualityLimits>,
+): void {
+  // When border rows are present, caller-supplied flowP75 applies to the interior.
+  const gated = flow.interior ?? { p75: flow.p75, n: flow.measured };
+  if (applied.flowP75 !== undefined && (gated.n === 0 || above(gated.p75, applied.flowP75)))
+    failed.push('flowP75');
+  if (applied.flowSkipped !== undefined && above(flow.skipped, applied.flowSkipped))
+    failed.push('flowSkipped');
+  if (
+    applied.flowBorderShare !== undefined &&
+    flow.border !== undefined &&
+    above(flow.border.share, applied.flowBorderShare)
+  )
+    failed.push('flowBorderShare');
 }

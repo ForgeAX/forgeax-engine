@@ -25,7 +25,7 @@ fn evaluateRayMaterial(record: RayMaterialInput) -> RayMaterialSurface {
   let input = raySurfaceInput(record);
   let surface = evaluate_surface(input);
   let f0 = standardOpaqueF0(surface.baseColor, surface.metallic, material.specularColor,
-    clamp(material.specular, 0.0, 1.0), max(material.ior, 1.0));
+    saturate(material.specular), max(material.ior, 1.0));
   let geometricNormal = record.normal.xyz * select(-1.0, 1.0, input.frontFacing);
   // Preserve the shared Surface normal, including smoothed/mapped normals across
   // the geometric hemisphere. BSDF value/PDF own both hemisphere clips and null
@@ -156,5 +156,6 @@ fn raySurfaceInput(value: RayMaterialInput) -> SurfaceInput {
     value.tangent, value.outgoing.xyz, value.uvA.xy, value.uvA.zw,
     value.uvB.xy, value.uvB.zw, value.uvC.xy, value.uvC.zw,
     value.uvD.xy, value.uvD.zw, value.color, value.normal.w > 0.0,
-    value.footprintA, value.footprintB, rayObjectToWorld(value), 0.0, 0.0);
+    value.footprintA, value.footprintB, rayObjectToWorld(value), 0.0, 0.0,
+    0.0, vec3<f32>(1.0), 0u, 0u);
 }

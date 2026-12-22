@@ -124,7 +124,9 @@ function parseSelectionSnapshot(
 export function createWorkerRealmConfigurationControl(
   options: WorkerRealmConfigurationOptions,
 ): WorkerRealmConfigurationBridge {
-  const ownedDefinition = structuredClone(options.definition);
+  const { quality: _initialQuality, ...ownedDefinition } = ownConfigurationData(
+    options.definition,
+  ) as EngineConfigurationDefinition;
   let requested = options.startup;
   let applied = options.startup;
   let pendingRestart: EngineStartupPlan | undefined;

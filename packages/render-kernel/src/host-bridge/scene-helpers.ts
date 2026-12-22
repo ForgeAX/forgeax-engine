@@ -1,5 +1,6 @@
 import {
   float32ToHalf,
+  groundSolarTransmittance,
   type KernelResourceKey,
   type KernelStandardCameraInput,
   type KernelStandardCustomShaderOptions,
@@ -22,7 +23,7 @@ import type {
   RenderKernelExecutionTarget,
 } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA16_FLOAT } from '../dynamic-texture.js';
-import type { RenderObjectId, TextureId } from '../handles.js';
+import type { TextureId } from '../handles.js';
 import { INVALID_SLAB_SLOT, SceneSlabSet, type SlabTransformFlushTarget } from '../native-slab.js';
 import type { AtmosphereSkyKernelFeatureOptions } from '../pipeline/features/atmosphere-sky-feature.js';
 import {
@@ -31,12 +32,9 @@ import {
   resolveOitWeightFormat,
 } from '../pipeline/features/oit-composite-feature.js';
 import type { ProjectedDecalDrawInput } from '../pipeline/features/projected-decal-feature.js';
-import {
-  OBJ_FLAG_RECEIVE_SHADOW,
-  type SceneDeltaWriter,
-  type UpsertObjectInput,
-} from '../scene-delta.js';
+import { resolveDirectionalShadowFilter } from './contracts/camera-and-components.js';
 import { KernelEcsDeformationSync } from './deformation-passes.js';
+import type { EcsEnvFrameBinding } from './env-sync.js';
 import {
   entityNumFromRowId,
   instancedRowEntityId,
@@ -677,6 +675,24 @@ function buildOptionalShaderAndSamplerFields(
     ...(customBindings !== undefined ? { customBindings } : {}),
   };
 }
+function resolveMaterialPassAndQueue(
+  asset: T.MaterialAsset,
+  passIndex: number | undefined,
+  transmission: number,
+) {
+  const pass0 =
+    passIndex !== undefined
+      ? 'passes' in asset
+        ? asset.passes?.[passIndex]
+        : undefined
+      : selectForwardMaterialPass(asset);
+  const rs = pass0?.renderState;
+  const mod = pass0?.program?.module ?? '';
+  const q = resolvePassQueue(pass0, rs) ?? (transmission > 0 ? 3002 : undefined);
+  const transparentQueue = (typeof q === 'number' && q >= 3000) || transmission > 0;
+  return { rs, mod, q, transparentQueue };
+}
+
 export function decodeKernelMaterialInput(params: {
   readonly key: KernelResourceKey;
   readonly passIndex?: number | undefined;
@@ -698,20 +714,17 @@ export function decodeKernelMaterialInput(params: {
   readonly resolveCompactSubsurfaceProfileId?: ((key: number) => number) | undefined;
 }) {
   const { key, asset, vals, isMed, resolveTex, samplerKey, customShaderKey, extraParams } = params;
-  const pass0 =
-    params.passIndex !== undefined
-      ? 'passes' in asset
-        ? asset.passes?.[params.passIndex]
-        : undefined
-      : selectForwardMaterialPass(asset);
-  const [rs, mod] = [pass0?.renderState, pass0?.program?.module ?? ''];
-  const unlit = isDecodedMaterialUnlit(asset, mod);
   const transmission = readNumOrDefault(vals.transmission, 0);
+  const { rs, mod, q, transparentQueue } = resolveMaterialPassAndQueue(
+    asset,
+    params.passIndex,
+    transmission,
+  );
+  const unlit = isDecodedMaterialUnlit(asset, mod);
   const roughness = readNumOrDefault(vals.roughness, 0.5);
   const bc = readVecOrDefault(vals.baseColor, [1, 1, 1, 1]);
   const em = readVecOrDefault(vals.emissive ?? vals.emissiveColor, [0, 0, 0]);
   const emI = readNumOrDefault(vals.emissiveIntensity, 1);
-  const q = resolvePassQueue(pass0, rs);
   const mrTex =
     resolveTex(vals.metallicRoughnessTexture) ??
     resolveTex(vals.roughnessTexture) ??
@@ -722,7 +735,7 @@ export function decodeKernelMaterialInput(params: {
     asset,
     vals,
     Number(bc[3] ?? 1),
-    typeof q === 'number' && q >= 3000,
+    transparentQueue,
   );
   const fwdOnly = isMaterialForwardOnlyInDeferred(asset, unlit, blendFields.transparent);
   const primaryTex = primaryUvTextureCandidate(vals);
@@ -1127,36 +1140,22 @@ const v3 = (
   x: number,
   y: number,
   z: number,
-): readonly [number, number, number] => [a?.[0] ?? x, a?.[1] ?? y, a?.[2] ?? z];
-export function buildAtmosphereSkyParams(
-  a: {
-    readonly mieAnisotropy?: number;
-    readonly planetRadius?: number;
-    readonly atmosphereHeight?: number;
-    readonly rayleighScattering?: ArrayLike<number>;
-    readonly rayleighScaleHeight?: number;
-    readonly mieScattering?: number;
-    readonly mieAbsorption?: number;
-    readonly mieScaleHeight?: number;
-    readonly absorption?: ArrayLike<number>;
-    readonly absorptionPeakHeight?: number;
-    readonly absorptionHalfWidth?: number;
-    readonly multipleScattering?: number;
-    readonly aerialPerspectiveDistanceScale?: number;
-    readonly groundAlbedo?: ArrayLike<number>;
-    readonly backgroundOnly?: boolean | number;
-    readonly sunAngularRadius?: number;
-  },
-  sun?: {
-    readonly towardSun: readonly [number, number, number];
-    readonly color: readonly [number, number, number];
-    readonly intensity: number;
-  },
-): {
-  readonly atmoOpts: AtmosphereSkyKernelFeatureOptions;
-  readonly aerialInput?: KernelStandardFrameInput['atmosphereAerial'];
-} {
-  const base = {
+  o = 0,
+): [number, number, number] => [a?.[o] ?? x, a?.[o + 1] ?? y, a?.[o + 2] ?? z];
+type AtmosphereComponentSnapshot = Omit<
+  AtmosphereSkyKernelFeatureOptions,
+  'rayleighScattering' | 'absorption' | 'backgroundOnly'
+> & {
+  readonly rayleighScattering?: ArrayLike<number>;
+  readonly absorption?: ArrayLike<number>;
+  readonly groundAlbedo?: ArrayLike<number>;
+  readonly backgroundOnly?: boolean | number;
+  readonly transmittanceMinLightElevationDegrees?: number;
+};
+
+function resolveAtmosphereBaseOptics(a: AtmosphereComponentSnapshot) {
+  const minEl = Math.max(-90, Math.min(90, a.transmittanceMinLightElevationDegrees ?? -90));
+  return {
     mieAnisotropy: a.mieAnisotropy ?? 0.8,
     planetRadius: a.planetRadius ?? 6_360_000,
     atmosphereHeight: a.atmosphereHeight ?? 60_000,
@@ -1169,8 +1168,23 @@ export function buildAtmosphereSkyParams(
     absorptionPeakHeight: a.absorptionPeakHeight ?? 25_000,
     absorptionHalfWidth: a.absorptionHalfWidth ?? 15_000,
     multipleScattering: a.multipleScattering ?? 1,
+    transmittanceMinLightElevationDegrees: minEl,
     aerialPerspectiveDistanceScale: a.aerialPerspectiveDistanceScale ?? 1,
   };
+}
+
+export function buildAtmosphereSkyParams(
+  a: AtmosphereComponentSnapshot,
+  sun?: {
+    readonly towardSun: readonly [number, number, number];
+    readonly color: readonly [number, number, number];
+    readonly intensity: number;
+  },
+): {
+  readonly atmoOpts: AtmosphereSkyKernelFeatureOptions;
+  readonly aerialInput?: KernelStandardFrameInput['atmosphereAerial'];
+} {
+  const base = resolveAtmosphereBaseOptics(a);
   const [sunDirection, sunColor, sunIntensity] = [
     sun?.towardSun ?? ([0.4, 0.75, -0.5] as const),
     sun?.color ?? ([1, 0.98, 0.95] as const),
@@ -1187,10 +1201,19 @@ export function buildAtmosphereSkyParams(
     groundColor: v3(a.groundAlbedo, 0.4, 0.4, 0.4),
     ...(sun ? { sunDirection, sunColor, sunIntensity } : {}),
   };
-  const aerialInput =
-    !bgOnly && base.aerialPerspectiveDistanceScale > 0
-      ? { ...base, sunDirection, sunColor, sunIntensity, exposureScale: 1, fastMode: false }
-      : undefined;
+  const groundTrans =
+    !bgOnly && sun !== undefined ? groundSolarTransmittance(base, sun.towardSun, false) : undefined;
+  const aerialInput = !bgOnly
+    ? {
+        ...base,
+        sunDirection,
+        sunColor,
+        sunIntensity,
+        exposureScale: 1,
+        fastMode: false,
+        ...(groundTrans === undefined ? {} : { groundSolarTransmittance: groundTrans }),
+      }
+    : undefined;
   return { atmoOpts, ...(aerialInput ? { aerialInput } : {}) };
 }
 export function collectExecutedPasses(
@@ -1215,13 +1238,7 @@ export function collectExecutedPasses(
 export type { KernelStandardCustomShaderOptions };
 
 const fin = (v: unknown, fb?: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
-const v3Arr = (
-  a: ArrayLike<number>,
-  x: number,
-  y: number,
-  z: number,
-  o = 0,
-): [number, number, number] => [a[o] ?? x, a[o + 1] ?? y, a[o + 2] ?? z];
+const v3Arr = v3;
 const localShadow = (nearP: number, farP: number, inten: number, range?: number) => ({
   castShadow: true,
   shadowNear: nearP > 0 ? nearP : 0.5,
@@ -1237,17 +1254,52 @@ function srcExtent(ax: number, ay: number, az: number, lenRaw: number, radRaw: n
     ...(r > 0 ? { sourceRadius: r } : {}),
   };
 }
+export function resolveLightLinearColor(
+  rawColor: unknown,
+  useTemperature: unknown,
+  temperature: unknown,
+): [number, number, number] {
+  const base = v3Arr((rawColor as ArrayLike<number>) ?? [1, 1, 1], 1, 1, 1);
+  if (useTemperature !== true) return base;
+  const k = T.kelvinToLinearRgb(fin(temperature, 6500) ?? 6500);
+  return [base[0] * k[0], base[1] * k[1], base[2] * k[2]];
+}
+
+function directionalLightShaftFields(dl: Record<string, unknown>) {
+  if (!dl.lightShaftOcclusion && !dl.lightShaftBloom) return undefined;
+  return {
+    lightShaftOcclusion: dl.lightShaftOcclusion === true,
+    occlusionMaskDarkness: dl.occlusionMaskDarkness as number | undefined,
+    occlusionDepthRange: dl.occlusionDepthRange as number | undefined,
+    lightShaftBloom: dl.lightShaftBloom === true,
+    bloomScale: dl.bloomScale as number | undefined,
+    bloomThreshold: dl.bloomThreshold as number | undefined,
+    bloomMaxBrightness: dl.bloomMaxBrightness as number | undefined,
+    bloomTint: v3Arr(dl.bloomTint as ArrayLike<number> | undefined, 1, 1, 1),
+    lightShaftOverrideDirection: v3Arr(
+      dl.lightShaftOverrideDirection as ArrayLike<number> | undefined,
+      0,
+      0,
+      0,
+    ),
+  };
+}
 export function buildDirectionalLightKernelInput(
   id: number,
   dl: Record<string, unknown>,
+  defaultFilter?: 'pcfMobile3',
+  lightEntityId?: number,
 ): KernelStandardLightInput {
   return {
     id,
     kind: 'directional',
+    lightEntityId,
+    ...directionalLightShaftFields(dl),
     direction: v3Arr((dl.direction as ArrayLike<number>) ?? [0, -1, 0], 0, -1, 0),
-    color: v3Arr((dl.color as ArrayLike<number>) ?? [1, 1, 1], 1, 1, 1),
+    color: resolveLightLinearColor(dl.color, dl.useTemperature, dl.temperature),
     intensity: Number(dl.intensity ?? 1),
     castShadow: dl.castShadow === true,
+    perPixelAtmosphereTransmittance: dl.perPixelAtmosphereTransmittance === true,
     cascadeCount: Math.max(1, Math.min(4, Math.round(Number(dl.cascadeCount || 1)))),
     cascadeBlend: fin(dl.cascadeBlend, 0) ?? 0,
     shadowDistance: Number(dl.shadowDistance) > 0 ? Number(dl.shadowDistance) : 24,
@@ -1259,11 +1311,16 @@ export function buildDirectionalLightKernelInput(
       (fin(dl.contactShadowLength, 0) ?? 0) > 0 ? Number(dl.contactShadowLength) : 0,
     lightingChannels:
       dl.lightingChannels === undefined ? 0xffff_ffff : Number(dl.lightingChannels) >>> 0,
+    ...(fin(dl.indirectLightingIntensity) !== undefined
+      ? { indirectLightingIntensity: Math.max(0, Number(dl.indirectLightingIntensity)) }
+      : {}),
     ...(fin(dl.splitLambda) !== undefined ? { splitLambda: Number(dl.splitLambda) } : {}),
     ...((fin(dl.mapSize, 0) ?? 0) > 0 ? { shadowMapSize: Math.round(Number(dl.mapSize)) } : {}),
     ...(fin(dl.depthBias) !== undefined ? { shadowBias: Number(dl.depthBias) } : {}),
     ...(fin(dl.normalBias) !== undefined ? { shadowNormalBias: Number(dl.normalBias) } : {}),
-    ...(fin(dl.shadowFilter) !== undefined ? { shadowFilter: Number(dl.shadowFilter) } : {}),
+    ...(fin(dl.shadowFilter) !== undefined
+      ? { shadowFilter: resolveDirectionalShadowFilter(Number(dl.shadowFilter), defaultFilter) }
+      : {}),
     ...(fin(dl.shadowAngularRadius) !== undefined
       ? { shadowAngularRadius: Number(dl.shadowAngularRadius) }
       : {}),
@@ -1301,12 +1358,15 @@ export function buildPointLightKernelInput(
     id,
     kind: 'point',
     position: v3Arr(m, 0, 0, 0, 12),
-    color: v3Arr((pl.color as ArrayLike<number>) ?? [1, 1, 1], 1, 1, 1),
+    color: resolveLightLinearColor(pl.color, pl.useTemperature, pl.temperature),
     intensity: Number(pl.intensity ?? 1),
     range: r ?? 1e9,
     decay: fin(pl.decay, 2) ?? 2,
     lightingChannels:
       pl.lightingChannels === undefined ? 0xffff_ffff : Number(pl.lightingChannels) >>> 0,
+    ...(fin(pl.indirectLightingIntensity) !== undefined
+      ? { indirectLightingIntensity: Math.max(0, Number(pl.indirectLightingIntensity)) }
+      : {}),
     ...srcExtent(
       m[4] ?? 0,
       m[5] ?? 1,
@@ -1329,6 +1389,7 @@ export function buildSpotLightKernelInput(
   id: number,
   m: Float32Array,
   sl: Record<string, unknown>,
+  entity?: number,
 ): KernelStandardLightInput {
   const outDeg = fin(sl.outerConeDeg, 60) ?? 60;
   const inDeg = fin(sl.innerConeDeg) !== undefined ? Math.min(Number(sl.innerConeDeg), outDeg) : 0;
@@ -1337,9 +1398,11 @@ export function buildSpotLightKernelInput(
   return {
     id,
     kind: 'spot',
+    volumetricShadowEntity:
+      sl.castShadow === true && sl.castVolumetricShadow === true ? entity : undefined,
     position: v3Arr(m, 0, 0, 0, 12),
     direction: dirN,
-    color: v3Arr((sl.color as ArrayLike<number>) ?? [1, 1, 1], 1, 1, 1),
+    color: resolveLightLinearColor(sl.color, sl.useTemperature, sl.temperature),
     intensity: Number(sl.intensity ?? 1),
     range: r ?? 1e9,
     decay: fin(sl.decay, 2) ?? 2,
@@ -1347,6 +1410,9 @@ export function buildSpotLightKernelInput(
     outerConeCos: Math.cos((outDeg * Math.PI) / 180),
     lightingChannels:
       sl.lightingChannels === undefined ? 0xffff_ffff : Number(sl.lightingChannels) >>> 0,
+    ...(fin(sl.indirectLightingIntensity) !== undefined
+      ? { indirectLightingIntensity: Math.max(0, Number(sl.indirectLightingIntensity)) }
+      : {}),
     ...srcExtent(
       dirN[0],
       dirN[1],
@@ -1371,17 +1437,20 @@ export function decodeKernelSkylightInput(
   s: {
     readonly equirect?: unknown;
     readonly color: ArrayLike<number>;
-    readonly groundColor?: ArrayLike<number>;
-    readonly ambientIrradiance?: ArrayLike<number>;
+    readonly groundColor?: ArrayLike<number> | undefined;
+    readonly ambientIrradiance?: ArrayLike<number> | undefined;
     readonly intensity: number;
   },
   hasAtmosphere = false,
 ) {
   const [gc, amb] = [s.groundColor, s.ambientIrradiance];
-  // UE 5.9.0 USkyLightComponent (RealTimeCapture / SpecifiedCubemap):
-  // when equirect or Atmosphere sky capture provides IBL + SH irradiance,
-  // do not emit a duplicate flat hemisphere ambient fill on top.
-  if (Number(s.equirect) > 0 || (hasAtmosphere && s.intensity > 0)) {
+  // Physical atmosphere sky and constant ambientIrradiance fill are strictly mutually exclusive
+  // from scene extraction through render input to shader: never fold ambientIrradiance into
+  // skyColor/groundColor when Atmosphere is active (even when intensity == 0 or unbound).
+  if (hasAtmosphere) {
+    return { skyColor: [0, 0, 0] as const, groundColor: [0, 0, 0] as const, intensity: 0 };
+  }
+  if (Number(s.equirect) > 0) {
     if (hasPositiveRgb(amb)) {
       const rgb = [
         Number(amb[0]) / Math.PI,
@@ -1700,7 +1769,7 @@ export function buildCompositeFrameInputFromHost(params: {
   readonly cam: KernelStandardCameraInput;
   readonly lights: readonly KernelStandardLightInput[];
   readonly options: Record<string, unknown>;
-  readonly envBinding: Record<string, unknown>;
+  readonly envBinding: EcsEnvFrameBinding;
   readonly outPolicy: Record<string, unknown>;
   readonly aerial: KernelStandardFrameInput['atmosphereAerial'] | undefined;
   readonly preAo:
@@ -1732,6 +1801,7 @@ export function buildCompositeFrameInputFromHost(params: {
   readonly visibleSurface?: KernelStandardFrameInput['visibleSurface'] | undefined;
   readonly wantsVisibleSurface?: boolean | undefined;
   readonly stencilRef?: number | undefined;
+  readonly forwardSsaoScale?: number | undefined;
   readonly extraCompositeFields?: Partial<KernelStandardFrameInput> | undefined;
 }): KernelStandardFrameInput {
   const { view, cam, lights, options, preAo } = params;
@@ -1746,8 +1816,16 @@ export function buildCompositeFrameInputFromHost(params: {
       ? { ...view.skylight, irradianceOnly: true }
       : view.skylight;
   const passThrough: Record<string, unknown> = {};
+  if (
+    params.forwardSsaoScale !== undefined &&
+    ((aoFields.forwardFullDepthSsao as { enabled?: boolean } | undefined)?.enabled ||
+      (options.forwardScreenShadow as { ambientOcclusion?: unknown } | undefined)?.ambientOcclusion)
+  ) {
+    passThrough.forwardSsaoScale = params.forwardSsaoScale;
+  }
   for (const k of [
     'forwardPrepass',
+    'fixedSceneScale',
     'sceneHdrFormat',
     'forwardInlineSsr',
     'maxLocalLights',
@@ -1765,7 +1843,11 @@ export function buildCompositeFrameInputFromHost(params: {
     view,
     skylight ? { skylight } : {},
     {
-      camera: params.isComp ? { ...cam, cullMask: 0 } : cam,
+      camera: params.isComp
+        ? { ...cam, cullMask: 0 }
+        : options.skipTemporal === true
+          ? { ...cam, skipTemporal: true }
+          : cam,
       lights,
       occlusionCandidates: params.occlusionCandidates,
       occlusionIndirect: params.occlusionIndirect,
@@ -1849,6 +1931,10 @@ export class EcsFeatureSyncRegistry<TWorld = unknown> {
   }
 }
 type SnapRes<V> = { readonly ok: true; readonly value: V } | { readonly ok: false };
+export type CopyBridgeAsset = (
+  registry: object,
+  handle: T.AssetHandle,
+) => SnapRes<unknown> | undefined;
 export interface MaterialSnapshotReaderLike {
   findByGuid?(guid: string): T.AssetHandle | undefined;
   revision?(h: T.AssetHandle): SnapRes<number>;
@@ -1869,6 +1955,8 @@ export type CachedMaterialFacts = Readonly<Record<'handle' | 'revision', number>
   };
 const EMPTY_PROFILES: readonly SubsurfaceProfileEntry[] = Object.freeze([]);
 export class MaterialChainSnapshotCache {
+  constructor(private readonly copyAsset?: CopyBridgeAsset) {}
+
   private readonly entries = new Map<string | number, CachedMaterialFacts>();
   private readonly keyByHandle = new Map<number, string | number>();
   private readonly subsurfaceHandles = new Set<number>();
@@ -1882,7 +1970,15 @@ export class MaterialChainSnapshotCache {
     reg: MaterialSnapshotReaderLike,
     h: number,
   ): { asset: T.MaterialAsset; rev: number } | undefined {
-    const snap = reg.snapshot(h as T.AssetHandle);
+    const handle = h as T.AssetHandle;
+    const copy = this.copyAsset?.(reg, handle);
+    if (copy !== undefined) {
+      const asset = copy.ok ? (copy.value as T.MaterialAsset) : undefined;
+      if (asset?.kind !== 'material') return undefined;
+      const revision = reg.revision?.(handle);
+      return { asset, rev: revision?.ok ? revision.value : 0 };
+    }
+    const snap = reg.snapshot(handle);
     if (!snap.ok) return undefined;
     try {
       const r = snap.value.read<T.MaterialAsset>(h);
@@ -2037,6 +2133,7 @@ export function buildViewportOrLitCameraInput(params: {
         tonemap: 'none',
         exposure: 1,
         bloom: undefined,
+        localExposure: undefined,
         outputEffects: undefined,
         ...(params.clusterOrVisMode === true ? { sampleCount: 1 as const } : {}),
         outputColorSpace: params.outputColorSpace,
@@ -2328,9 +2425,11 @@ export type KernelRenderWorldBaseOptions = Readonly<Record<'width' | 'height', n
   readonly maxLocalLights?: number | undefined;
   readonly surfaceMipBias?: number | undefined;
   readonly renderScale?: number | undefined;
+  readonly fixedSceneScale?: boolean | undefined;
   readonly compositeOnly?: boolean | undefined;
+  readonly skipTemporal?: boolean | undefined;
   readonly visibleSurface?: boolean | undefined;
-  readonly forwardPrepass?: boolean | undefined;
+  readonly forwardPrepass?: KernelStandardFrameInput['forwardPrepass'];
   readonly directOutput?: boolean | undefined;
   readonly mrtGBuffer?: boolean | undefined;
   readonly compactGbuffer?: boolean | undefined;
@@ -2339,6 +2438,8 @@ export type KernelRenderWorldBaseOptions = Readonly<Record<'width' | 'height', n
     | boolean
     | import('@forgeax/engine-shader/kernel-srp').ClusterLodFrameOptions
     | undefined;
+  readonly geometryRoutingReadbackTicketId?: number | undefined;
+  readonly geometryRoutingDebug?: boolean | undefined;
   readonly clusterLodDebug?: boolean | undefined;
   readonly virtualShadowMap?:
     | boolean
@@ -2863,414 +2964,16 @@ export function buildInstanceRowWorlds(
     return out;
   });
 }
+
+export {
+  fillUe59InstanceRandoms,
+  resolveUe59InstanceSeed,
+  type SpatialInstanceChunk,
+  SpatialInstancePartitioner,
+  type SpatialInstancePayloadInput,
+  type SpatialInstancePlan,
+} from './instance-partitioner.js';
 export { entityNumFromRowId, instancedRowEntityId, isPrimaryEntityRowId, KernelRowIdAllocator };
-export interface SpatialInstanceChunk {
-  count: number;
-  startOffset: number;
-  matrices: Float32Array;
-  boundsMin: [number, number, number];
-  boundsMax: [number, number, number];
-  hasBounds: boolean;
-  boundsDirty: boolean;
-}
-export interface SpatialInstancePlan {
-  chunkCount: number;
-  packedMatrices: Float32Array;
-  readonly chunks: readonly SpatialInstanceChunk[];
-}
-interface BoxCenterExtent {
-  readonly lcx: number;
-  readonly lcy: number;
-  readonly lcz: number;
-  readonly lex: number;
-  readonly ley: number;
-  readonly lez: number;
-  readonly diag: number;
-}
-function resolveMeshBoxCenterExtent(aabb?: ArrayLike<number>): BoxCenterExtent {
-  const x0 = Number(aabb?.[0] ?? -0.5);
-  const y0 = Number(aabb?.[1] ?? -0.5);
-  const z0 = Number(aabb?.[2] ?? -0.5);
-  const x1 = Number(aabb?.[3] ?? 0.5);
-  const y1 = Number(aabb?.[4] ?? 0.5);
-  const z1 = Number(aabb?.[5] ?? 0.5);
-  const lex = Math.max(0.01, (x1 - x0) * 0.5);
-  const ley = Math.max(0.01, (y1 - y0) * 0.5);
-  const lez = Math.max(0.01, (z1 - z0) * 0.5);
-  return {
-    lcx: (x0 + x1) * 0.5,
-    lcy: (y0 + y1) * 0.5,
-    lcz: (z0 + z1) * 0.5,
-    lex,
-    ley,
-    lez,
-    diag: Math.max(0.5, lex * 2, ley * 2, lez * 2),
-  };
-}
-function accumulateInstanceAabb(
-  m: Float32Array,
-  o: number,
-  box: BoxCenterExtent,
-  dst: Float32Array,
-  bOff: number,
-): void {
-  const m0 = m[o] as number;
-  const m1 = m[o + 1] as number;
-  const m2 = m[o + 2] as number;
-  const m4 = m[o + 4] as number;
-  const m5 = m[o + 5] as number;
-  const m6 = m[o + 6] as number;
-  const m8 = m[o + 8] as number;
-  const m9 = m[o + 9] as number;
-  const m10 = m[o + 10] as number;
-  const wcx = m0 * box.lcx + m4 * box.lcy + m8 * box.lcz + (m[o + 12] as number);
-  const wcy = m1 * box.lcx + m5 * box.lcy + m9 * box.lcz + (m[o + 13] as number);
-  const wcz = m2 * box.lcx + m6 * box.lcy + m10 * box.lcz + (m[o + 14] as number);
-  const wex = Math.abs(m0) * box.lex + Math.abs(m4) * box.ley + Math.abs(m8) * box.lez;
-  const wey = Math.abs(m1) * box.lex + Math.abs(m5) * box.ley + Math.abs(m9) * box.lez;
-  const wez = Math.abs(m2) * box.lex + Math.abs(m6) * box.ley + Math.abs(m10) * box.lez;
-  dst[bOff] = Math.min(dst[bOff] as number, wcx - wex);
-  dst[bOff + 1] = Math.min(dst[bOff + 1] as number, wcy - wey);
-  dst[bOff + 2] = Math.min(dst[bOff + 2] as number, wcz - wez);
-  dst[bOff + 3] = Math.max(dst[bOff + 3] as number, wcx + wex);
-  dst[bOff + 4] = Math.max(dst[bOff + 4] as number, wcy + wey);
-  dst[bOff + 5] = Math.max(dst[bOff + 5] as number, wcz + wez);
-}
-function commitChunkBounds(
-  chunk: SpatialInstanceChunk,
-  raw: Float32Array,
-  bOff: number,
-  pad: number,
-  forceDirty: boolean,
-): void {
-  const x0 = raw[bOff] as number;
-  const y0 = raw[bOff + 1] as number;
-  const z0 = raw[bOff + 2] as number;
-  const x1 = raw[bOff + 3] as number;
-  const y1 = raw[bOff + 4] as number;
-  const z1 = raw[bOff + 5] as number;
-  const outside =
-    !chunk.hasBounds ||
-    x0 < chunk.boundsMin[0] ||
-    y0 < chunk.boundsMin[1] ||
-    z0 < chunk.boundsMin[2] ||
-    x1 > chunk.boundsMax[0] ||
-    y1 > chunk.boundsMax[1] ||
-    z1 > chunk.boundsMax[2];
-  if (forceDirty || outside) {
-    chunk.boundsMin = [x0 - pad, y0 - pad, z0 - pad];
-    chunk.boundsMax = [x1 + pad, y1 + pad, z1 + pad];
-    chunk.hasBounds = true;
-    chunk.boundsDirty = true;
-  } else {
-    chunk.boundsDirty = false;
-  }
-}
-function initBoundsScratch(buf: Float32Array, count: number): void {
-  for (let c = 0; c < count; c++) {
-    const o = c * 6;
-    buf[o] = buf[o + 1] = buf[o + 2] = Number.POSITIVE_INFINITY;
-    buf[o + 3] = buf[o + 4] = buf[o + 5] = Number.NEGATIVE_INFINITY;
-  }
-}
-function spatialSectorIndex(dx: number, dy: number, dz: number, horizontal: boolean): number {
-  const b0 = dx >= 0 ? 4 : 0;
-  if (horizontal) {
-    return b0 | (dz >= 0 ? 2 : 0) | (Math.abs(dx) >= Math.abs(dz) ? 1 : 0);
-  }
-  return b0 | (dy >= 0 ? 2 : 0) | (dz >= 0 ? 1 : 0);
-}
-function measureTranslationSpan(transforms: Float32Array, n: number, out6: Float32Array): void {
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let minZ = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-  let maxZ = Number.NEGATIVE_INFINITY;
-  for (let i = 0; i < n; i++) {
-    const o = i * 16;
-    const tx = transforms[o + 12] as number;
-    const ty = transforms[o + 13] as number;
-    const tz = transforms[o + 14] as number;
-    minX = Math.min(minX, tx);
-    minY = Math.min(minY, ty);
-    minZ = Math.min(minZ, tz);
-    maxX = Math.max(maxX, tx);
-    maxY = Math.max(maxY, ty);
-    maxZ = Math.max(maxZ, tz);
-  }
-  out6[0] = minX;
-  out6[1] = minY;
-  out6[2] = minZ;
-  out6[3] = maxX;
-  out6[4] = maxY;
-  out6[5] = maxZ;
-}
-export class SpatialInstancePartitioner {
-  private readonly rowIds: KernelRowIdAllocator;
-  constructor(rowIds = new KernelRowIdAllocator()) {
-    this.rowIds = rowIds;
-  }
-  private readonly plans = new Map<number, SpatialInstancePlan>();
-  get size(): number {
-    return this.plans.size;
-  }
-  private bucketScratch = new Uint8Array(256);
-  private readonly counts = new Int32Array(8);
-  private readonly offsets = new Int32Array(8);
-  private readonly cursors = new Int32Array(8);
-  private readonly bucketToChunk = new Int32Array(8);
-  private readonly boundsScratch = new Float32Array(48);
-  private readonly spanScratch = new Float32Array(6);
-  get(eNum: number): SpatialInstancePlan | undefined {
-    return this.plans.get(eNum);
-  }
-  delete(eNum: number): void {
-    this.plans.delete(eNum);
-  }
-  clear(): void {
-    this.plans.clear();
-  }
-  private ensurePlan(eNum: number, neededFloats: number): SpatialInstancePlan {
-    let plan = this.plans.get(eNum);
-    if (!plan) {
-      const chunks: SpatialInstanceChunk[] = [];
-      for (let i = 0; i < 8; i++) {
-        chunks.push({
-          count: 0,
-          startOffset: -1,
-          matrices: new Float32Array(0),
-          boundsMin: [-0.5, -0.5, -0.5],
-          boundsMax: [0.5, 0.5, 0.5],
-          hasBounds: false,
-          boundsDirty: true,
-        });
-      }
-      plan = { chunkCount: 0, packedMatrices: new Float32Array(neededFloats), chunks };
-      this.plans.set(eNum, plan);
-    } else if (plan.packedMatrices.length < neededFloats) {
-      plan.packedMatrices = new Float32Array(neededFloats);
-      for (const ch of plan.chunks) ch.startOffset = -1;
-    }
-    return plan;
-  }
-  update(
-    eNum: number,
-    transforms: Float32Array,
-    meshAabb?: ArrayLike<number>,
-  ): SpatialInstancePlan {
-    const n = Math.floor(transforms.length / 16);
-    const plan = this.ensurePlan(eNum, n > 32 ? n * 16 : 0);
-    const prevChunks = plan.chunkCount;
-    if (n <= 0) {
-      plan.chunkCount = 0;
-      return plan;
-    }
-    const box = resolveMeshBoxCenterExtent(meshAabb);
-    measureTranslationSpan(transforms, n, this.spanScratch);
-    const sx = (this.spanScratch[3] as number) - (this.spanScratch[0] as number);
-    const sy = (this.spanScratch[4] as number) - (this.spanScratch[1] as number);
-    const sz = (this.spanScratch[5] as number) - (this.spanScratch[2] as number);
-    if (n <= 32 || Math.max(sx, sy, sz) <= Math.max(6, box.diag * 4)) {
-      return this.buildSingleChunk(plan, transforms, n, box, prevChunks !== 1);
-    }
-    const active = this.classifyBuckets(
-      transforms,
-      n,
-      ((this.spanScratch[0] as number) + (this.spanScratch[3] as number)) * 0.5,
-      ((this.spanScratch[1] as number) + (this.spanScratch[4] as number)) * 0.5,
-      ((this.spanScratch[2] as number) + (this.spanScratch[5] as number)) * 0.5,
-      sy < 0.35 * Math.max(sx, sz),
-    );
-    return this.scatterChunks(plan, transforms, n, box, active, prevChunks !== active);
-  }
-  private buildSingleChunk(
-    plan: SpatialInstancePlan,
-    transforms: Float32Array,
-    n: number,
-    box: BoxCenterExtent,
-    countChanged: boolean,
-  ): SpatialInstancePlan {
-    initBoundsScratch(this.boundsScratch, 1);
-    for (let i = 0; i < n; i++)
-      accumulateInstanceAabb(transforms, i * 16, box, this.boundsScratch, 0);
-    const ch = plan.chunks[0] as SpatialInstanceChunk;
-    ch.count = n;
-    ch.startOffset = -1;
-    ch.matrices = transforms.length === n * 16 ? transforms : transforms.subarray(0, n * 16);
-    commitChunkBounds(ch, this.boundsScratch, 0, 0.1, countChanged);
-    plan.chunkCount = 1;
-    return plan;
-  }
-  private classifyBuckets(
-    transforms: Float32Array,
-    n: number,
-    cx: number,
-    cy: number,
-    cz: number,
-    horizontal: boolean,
-  ): number {
-    if (this.bucketScratch.length < n) this.bucketScratch = new Uint8Array(n);
-    const buckets = this.bucketScratch;
-    this.counts.fill(0);
-    for (let i = 0; i < n; i++) {
-      const o = i * 16;
-      const b = spatialSectorIndex(
-        (transforms[o + 12] as number) - cx,
-        (transforms[o + 13] as number) - cy,
-        (transforms[o + 14] as number) - cz,
-        horizontal,
-      );
-      buckets[i] = b;
-      this.counts[b] = (this.counts[b] as number) + 1;
-    }
-    let active = 0;
-    let running = 0;
-    for (let b = 0; b < 8; b++) {
-      const cnt = this.counts[b] as number;
-      if (cnt > 0) {
-        this.bucketToChunk[b] = active;
-        this.offsets[active] = running;
-        this.cursors[active] = running;
-        running += cnt;
-        active += 1;
-      } else {
-        this.bucketToChunk[b] = -1;
-      }
-    }
-    return active;
-  }
-  private scatterChunks(
-    plan: SpatialInstancePlan,
-    transforms: Float32Array,
-    n: number,
-    box: BoxCenterExtent,
-    active: number,
-    countChanged: boolean,
-  ): SpatialInstancePlan {
-    initBoundsScratch(this.boundsScratch, active);
-    const dst = plan.packedMatrices;
-    const buckets = this.bucketScratch;
-    for (let i = 0; i < n; i++) {
-      const c = this.bucketToChunk[buckets[i] as number] as number;
-      const slot = this.cursors[c] as number;
-      this.cursors[c] = slot + 1;
-      const srcOff = i * 16;
-      const dstOff = slot * 16;
-      for (let k = 0; k < 16; k++) dst[dstOff + k] = transforms[srcOff + k] as number;
-      accumulateInstanceAabb(transforms, srcOff, box, this.boundsScratch, c * 6);
-    }
-    for (let c = 0; c < active; c++) {
-      const start = this.offsets[c] as number;
-      const cnt = (this.cursors[c] as number) - start;
-      const ch = plan.chunks[c] as SpatialInstanceChunk;
-      if (ch.startOffset !== start || ch.count !== cnt || ch.matrices.buffer !== dst.buffer) {
-        ch.matrices = dst.subarray(start * 16, (start + cnt) * 16);
-        ch.startOffset = start;
-      }
-      ch.count = cnt;
-      commitChunkBounds(ch, this.boundsScratch, c * 6, 0.25, countChanged);
-    }
-    plan.chunkCount = active;
-    return plan;
-  }
-  flushToDelta(
-    source: {
-      getObjectId(entityId: number): number | undefined;
-      getObjectByObjectId(objectId: number):
-        | (UpsertObjectInput & {
-            localBoundsMin?: readonly [number, number, number] | undefined;
-            localBoundsMax?: readonly [number, number, number] | undefined;
-            objFlags: number;
-          })
-        | undefined;
-    },
-    pending: ReadonlySet<number>,
-    trackedSubmeshes: ReadonlyMap<number, number>,
-    writer: SceneDeltaWriter,
-  ): void {
-    if (pending.size === 0) return;
-    let boundsUpserts: UpsertObjectInput[] | undefined;
-    for (const eNum of pending) {
-      const subs = trackedSubmeshes.get(eNum) ?? 0;
-      if (subs <= 0) continue;
-      const plan = this.plans.get(eNum);
-      if (!plan || plan.chunkCount <= 0) {
-        this.clearEntityBatches(source, eNum, subs, writer);
-        continue;
-      }
-      boundsUpserts = this.writePlanChunks(source, eNum, subs, plan, writer, boundsUpserts);
-    }
-    if (boundsUpserts !== undefined) writer.upsertObjects(boundsUpserts);
-  }
-  private clearEntityBatches(
-    source: { getObjectId(entityId: number): number | undefined },
-    eNum: number,
-    subs: number,
-    writer: SceneDeltaWriter,
-  ): void {
-    for (let s = 0; s < subs; s++) {
-      const rid = this.rowIds.get(eNum, s, 0);
-      const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
-      if (objId > 0) writer.setInstances({ objectId: objId as RenderObjectId, instanceCount: 0 });
-    }
-  }
-  private writePlanChunks(
-    source: Parameters<SpatialInstancePartitioner['flushToDelta']>[0],
-    eNum: number,
-    subs: number,
-    plan: SpatialInstancePlan,
-    writer: SceneDeltaWriter,
-    boundsUpserts: UpsertObjectInput[] | undefined,
-  ): UpsertObjectInput[] | undefined {
-    let out = boundsUpserts;
-    for (let c = 0; c < plan.chunkCount; c++) {
-      const ch = plan.chunks[c] as SpatialInstanceChunk;
-      for (let s = 0; s < subs; s++) {
-        const rid = this.rowIds.get(eNum, s, c);
-        const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
-        if (!(objId > 0)) continue;
-        const rec = source.getObjectByObjectId(objId);
-        if (rec && (ch.boundsDirty || rec.localBoundsMin !== ch.boundsMin)) {
-          rec.localBoundsMin = ch.boundsMin;
-          rec.localBoundsMax = ch.boundsMax;
-          out ??= [];
-          out.push(rec);
-        }
-        const noRecv = rec !== undefined && (rec.objFlags & OBJ_FLAG_RECEIVE_SHADOW) === 0;
-        writer.setInstances({
-          objectId: objId as RenderObjectId,
-          instanceCount: ch.count,
-          paramZ: noRecv ? -1 : 0,
-          matrices: ch.matrices,
-        });
-      }
-      ch.boundsDirty = false;
-    }
-    return out;
-  }
-  releaseRows(
-    eNum: number,
-    prevSubs: number,
-    prevChunks: number,
-    keepSubs: number,
-    keepChunks: number,
-    removed: number[],
-    onExtraRowRemoved: (rowId: number) => void,
-  ): void {
-    for (let c = 0; c < prevChunks; c++) {
-      for (let s = 0; s < prevSubs; s++) {
-        if (c < keepChunks && s < keepSubs) continue;
-        const isPrimary = s === 0 && c === 0;
-        const rowId = this.rowIds.release(eNum, s, c);
-        if (rowId !== undefined) {
-          removed.push(rowId);
-          if (!isPrimary) onExtraRowRemoved(rowId);
-        }
-      }
-    }
-  }
-}
 export interface ShadowDeviceContextLike {
   readonly backend?: string | undefined;
   readonly capability?: string | undefined;
@@ -3752,6 +3455,29 @@ function buildSkinObjectFields(
     ...(skin.skinInLocalSpace ? { skinInLocalSpace: true } : {}),
   };
 }
+function resolveCpuInstanceColors(
+  cpuInst: Float32Array | undefined,
+  instanceColors: Float32Array | undefined,
+  nextChunks: number,
+): Float32Array | undefined {
+  if (cpuInst === undefined || instanceColors === undefined) return undefined;
+  return instanceColors.length >= nextChunks * 3 ? instanceColors : undefined;
+}
+
+function resolveCpuInstanceRowTint(
+  baseTint: KernelObjectTint | undefined,
+  instColors: Float32Array | undefined,
+  index: number,
+): KernelObjectTint | undefined {
+  if (instColors === undefined) return baseTint;
+  const o = index * 3;
+  const cr = instColors[o] as number;
+  const cg = instColors[o + 1] as number;
+  const cb = instColors[o + 2] as number;
+  if (baseTint === undefined) return [cr, cg, cb, 1];
+  return [baseTint[0] * cr, baseTint[1] * cg, baseTint[2] * cb, baseTint[3]];
+}
+
 export function appendBridgeSubmeshUpserts(params: {
   readonly rowIds: KernelRowIdAllocator;
   readonly eNum: number;
@@ -3765,10 +3491,12 @@ export function appendBridgeSubmeshUpserts(params: {
   readonly slotCastsShadow?: ((slotIdx: number) => boolean) | undefined;
   readonly receiveShadow: boolean;
   readonly frustumCulled: boolean;
+  readonly rayTracingFarField?: boolean | undefined;
   readonly hasGpuOverride: boolean;
   readonly renderLayers: number;
   readonly lightingChannels: number | undefined;
   readonly tint: ArrayLike<number> | undefined;
+  readonly instanceColors?: Float32Array | undefined;
   readonly layerValue: number;
   readonly baseMirrored?: boolean | undefined;
   readonly nonSurface?: boolean | undefined;
@@ -3799,6 +3527,7 @@ export function appendBridgeSubmeshUpserts(params: {
     altMats ??= params.resolveMirroredMatKeys(!params.baseMirrored);
     return altMats[s] ?? baseMk;
   };
+  const instColors = resolveCpuInstanceColors(params.cpuInst, params.instanceColors, nextChunks);
   let emitted = 0;
   for (let s = 0; s < params.matKeys.length; s++) {
     const mk = params.matKeys[s];
@@ -3821,9 +3550,10 @@ export function appendBridgeSubmeshUpserts(params: {
           castShadow: p === 0 && slotCast,
           receiveShadow: params.receiveShadow,
           frustumCulled: culled,
+          ...(params.rayTracingFarField === true ? { rayTracingFarField: true } : {}),
           layerMask,
           lightingChannels,
-          tint,
+          tint: resolveCpuInstanceRowTint(tint, instColors, c),
           renderOrder,
           ...skinFields,
         });

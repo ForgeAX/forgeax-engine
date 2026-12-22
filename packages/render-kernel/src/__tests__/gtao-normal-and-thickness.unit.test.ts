@@ -630,8 +630,8 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
       );
       expect(hWgsl).toContain('uv0 + step_uv,');
       expect(hWgsl).toContain('uv0 - step_uv,');
-      expect(hWgsl).not.toContain('clamp(uv0 + step_uv');
-      expect(hWgsl).not.toContain('clamp(uv0 - step_uv');
+      expect(hWgsl).not.toMatch(/(?:clamp|saturate)\(uv0 \+ step_uv/);
+      expect(hWgsl).not.toMatch(/(?:clamp|saturate)\(uv0 - step_uv/);
       // Depth-normal reconstruction uses 2nd-order collinearity in NDC depth with edge-bound bias.
       expect(hWgsl).toContain('let err_l = select(abs(2.0 * d_l - d_l2 - d0), 1e6, coord.x < 2);');
       expect(hWgsl).toContain(
@@ -770,7 +770,7 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
       'let open_arc = gtao_integrate_arc(n_angle - half_pi, n_angle + half_pi, n_angle);',
     );
     expect(hWgsl).toContain('let plane_bias = max(1e-3 * view_z, len * 0.02);');
-    expect(hWgsl).toContain('let raw_ao = clamp(1.0 - occlusion * inv_slice_count, 0.0, 1.0);');
+    expect(hWgsl).toContain('let raw_ao = saturate(1.0 - occlusion * inv_slice_count);');
 
     const denoiseV = buildGtaoDenoiseWgsl('vertical');
     expect(denoiseV).toContain('let store_z = u_denoise.params.z > 0.5;');

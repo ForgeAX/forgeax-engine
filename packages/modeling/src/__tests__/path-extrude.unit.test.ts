@@ -3,6 +3,7 @@ import { path } from '../curve';
 import { faceArea, faceCentroid, length, sub, type Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import { isClosed } from '../ops';
+import { scaleMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 function block(): Model {
@@ -258,7 +259,11 @@ describe('extrude along a path (region, stations)', () => {
     expect(box.value.min[1]).toBeCloseTo(0.2, 12);
     expect(box.value.max[1]).toBeCloseTo(0.3, 12);
     // Rings drive a later soft edit: bulge only the middle ring.
-    expect(m.scale(sel.tag('arm:ring:1'), [1.3, 1, 1.3], [0, 0.25, 0]).status).toBe('ok');
+    expect(
+      m.transform(sel.tag('arm:ring:1'), scaleMatrix([1.3, 1, 1.3], [0, 0.25, 0]), {
+        pivot: [0, 0.25, 0],
+      }).status,
+    ).toBe('ok');
   });
 });
 

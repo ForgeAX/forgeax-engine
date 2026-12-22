@@ -1,4 +1,5 @@
-import { type BakeOptions, bakeMaps, bakeSurface, decodeSnapshot } from '@forgeax/engine-modeling';
+import { type BakeOptions, bakeMaps, bakeSurface } from '@forgeax/engine-modeling/bake';
+import { decodeSnapshot } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import {
   analyticHit,

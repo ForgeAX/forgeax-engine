@@ -16,7 +16,6 @@ import {
   type FrameReceipt,
   getActiveCamera,
   LightFunction,
-  LightShafts,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -709,22 +708,29 @@ describe('createKernelPublishedRendererAdapter', () => {
     });
     const source = createSource(identity);
     const mesh = source.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap() as number;
-    // A static switch selects a cooked program, so the registry refuses the material without
-    // the projection that names it. The source registry of this fixture holds no cooked
-    // material, so plain materials hold the handles and the rows below stand for cooked ones.
+    // A custom surface module with static switches selects a cooked program, so the registry
+    // refuses the material without the projection that names it. The source registry of this
+    // fixture holds no cooked material, so plain materials hold the handles and the rows below
+    // stand for cooked ones.
     const value = (red: number) =>
       Materials.standard({
-        baseColor: [red, 0, 0, 1],
-        staticSwitches: { clearcoat: true },
+        surfaceModule: 'game::custom_surface_cutover',
+        parameters: [{ name: 'baseColor', type: 'vec4', default: [1, 1, 1, 1] }],
+        values: { baseColor: [red, 0, 0, 1] },
+        staticSwitches: { textures: true },
       }) as never;
     const projection = {
       materialGuid: '019a50a5-0000-7000-8000-000000000725',
       publicationGeneration: 1,
-      specializationKey: 'clearcoat',
-      artifactHash: 'clearcoat',
+      specializationKey: 'textures',
+      artifactHash: 'textures',
       passes: [],
       runtimeValues: {},
-      staticSelection: ['static-switch:clearcoat=true'],
+      staticSelection: [
+        'static-switch:alphaClipping=false',
+        'static-switch:alphaHash=false',
+        'static-switch:textures=true',
+      ],
     };
     const [coated, shared, cleared] = [0, 1, 2].map(
       () =>
@@ -1336,7 +1342,6 @@ describe('createKernelPublishedRendererAdapter', () => {
         { component: AmbientOcclusion, data: { enabled: true, radius: 1.2 } as never },
         { component: ScreenSpaceReflection, data: { maxDistance: 24 } as never },
         { component: DepthOfField, data: { focusDistance: 6 } as never },
-        { component: LightShafts, data: { intensity: 1.8 } as never },
       )
       .unwrap() as number;
 
@@ -1352,7 +1357,10 @@ describe('createKernelPublishedRendererAdapter', () => {
       .spawn(
         { component: Transform, data: {} },
         { component: GlobalTransform, data: { world: AT_X5 } },
-        { component: DirectionalLight, data: { intensity: 2 } as never },
+        {
+          component: DirectionalLight,
+          data: { intensity: 2, lightShaftBloom: true, bloomScale: 1.8 },
+        },
       )
       .unwrap() as number;
 
@@ -1534,7 +1542,6 @@ describe('createKernelPublishedRendererAdapter', () => {
               AmbientOcclusion,
               ScreenSpaceReflection,
               DepthOfField,
-              LightShafts,
             ],
           })
           .unwrap(),
@@ -1551,7 +1558,8 @@ describe('createKernelPublishedRendererAdapter', () => {
         expect(camRow.get(AmbientOcclusion).radius).toBeCloseTo(1.2);
         expect(camRow.get(ScreenSpaceReflection).maxDistance).toBeCloseTo(24);
         expect(camRow.get(DepthOfField).focusDistance).toBeCloseTo(6);
-        expect(camRow.get(LightShafts).intensity).toBeCloseTo(1.8);
+        const [sun] = attachedWorld.query({ read: [DirectionalLight] }).unwrap();
+        expect(sun?.get(DirectionalLight).bloomScale).toBeCloseTo(1.8);
         const pr = camRow.get(PlanarReflection);
         expect(pr.resolutionScale).toBeCloseTo(0.5);
         expect(pr.target).toBeGreaterThan(0);

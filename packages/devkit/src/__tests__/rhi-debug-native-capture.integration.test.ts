@@ -237,7 +237,6 @@ describe('NativeRenderKernel.captureRhiFrame -> pure-Rust rhi-tape-replayer CLI 
             historyPool,
             giEnabled: true,
             mode: 'screen-probe',
-            hardwareRayQuery: true,
             reflectionsEnabled: false,
             raysPerProbe: 4,
             giIntensity: 1.5,

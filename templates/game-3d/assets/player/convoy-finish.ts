@@ -1,5 +1,5 @@
 import { CONVOY_SURFACE_IDS } from './convoy-surfaces.ts';
-import { hash2, mipChain, packTextureWithGpuMips, valueNoise } from '@forgeax/engine/modeling';
+import { hash2, mipChain, packTextureWithGpuMips, valueNoise } from '@forgeax/engine/modeling/bake';
 import type { TextureAsset } from '@forgeax/engine/types';
 
 const clamp = (n: number) => Math.max(0, Math.min(1, n));
@@ -184,7 +184,7 @@ fn unpack_u8x4(w: u32) -> vec4<f32> {
 }
 
 fn pack_byte(v: f32) -> u32 {
-  return u32(round(clamp(v, 0.0, 1.0) * 255.0));
+  return u32(round(saturate(v) * 255.0));
 }
 
 fn pack_u8x4(r: f32, g: f32, b: f32, a: f32) -> u32 {
@@ -251,10 +251,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let edge_v = f32(wear_w & 255u) / 255.0;
   let cav_v = f32(cav_w & 255u) / 255.0;
 
-  let chip = select(0.0, clamp((edge_v - 0.7) * 4.0, 0.0, 1.0) * clamp((patch_n - 0.67) * 7.0, 0.0, 1.0), painted);
+  let chip = select(0.0, saturate((edge_v - 0.7) * 4.0) * saturate((patch_n - 0.67) * 7.0), painted);
   let scratch = select(0.0, (grain_n - 0.66) * 1.4, painted && grain_n > 0.66 && streak_n > 0.59);
-  let exposed = clamp(chip * 0.32 + scratch * 0.5, 0.0, 1.0);
-  let dirt = clamp(cav_v * 0.48 + (streak_n - 0.36) * 0.22, 0.0, 1.0);
+  let exposed = saturate(chip * 0.32 + scratch * 0.5);
+  let dirt = saturate(cav_v * 0.48 + (streak_n - 0.36) * 0.22);
 
   let surface_grain = select(select(0.98 + grit * 0.035, 0.94 + brushed * 0.1, metal), 0.8 + pore * 0.3, rubber);
   let c_raw = unpack_u8x4(col_w) / 255.0;

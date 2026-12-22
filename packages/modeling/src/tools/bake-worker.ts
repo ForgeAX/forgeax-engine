@@ -1,12 +1,8 @@
 import { parentPort, workerData } from 'node:worker_threads';
-import {
-  type BakeFailure,
-  type BakeRows,
-  bakePhases,
-  type ComputeJobRequest,
-  type ModelingError,
-  WorkMeter,
-} from '@forgeax/engine-modeling';
+import type { BakeFailure } from '../bake';
+import { type BakeRows, bakePhases } from '../compute/bake-ts';
+import { type ComputeJobRequest, WorkMeter } from '../compute/job';
+import type { ModelingError } from '../errors';
 
 /**
  * One bake Worker: prepares the request it was started with exactly like the serial

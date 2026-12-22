@@ -129,7 +129,7 @@ fn eval_fabric(rawUv: vec2<f32>) -> vec4<f32> {
     let yarn = sin(side * PI) * (0.45 + 0.55 * sin(loopPhase * PI));
     let rib = 0.5 + 0.5 * cos(uv.x * scale * PI);
     let h = yarn * 0.72 + rib * 0.28 + micro * 0.08;
-    let col = mix(cB, cA, clamp(yarn * 0.85 + 0.15, 0.0, 1.0)) * (0.9 + 0.18 * rib * k);
+    let col = mix(cB, cA, saturate(yarn * 0.85 + 0.15)) * (0.9 + 0.18 * rib * k);
     return vec4<f32>(clamp(col, vec3<f32>(0.02), vec3<f32>(0.98)), h);
   }
 
@@ -189,7 +189,7 @@ fn eval_fabric(rawUv: vec2<f32>) -> vec4<f32> {
     let wideY = smoothstep(0.02, 0.0, abs(tf.y - 0.25) - 0.12);
     let pinX = smoothstep(0.015, 0.0, abs(tf.x - 0.72) - 0.025);
     let pinY = smoothstep(0.015, 0.0, abs(tf.y - 0.72) - 0.025);
-    let wide = clamp(wideX * 0.55 + wideY * 0.55, 0.0, 1.0);
+    let wide = saturate(wideX * 0.55 + wideY * 0.55);
     let pin = max(pinX, pinY);
     let twillDiag = 0.5 + 0.5 * sin((uv.x + uv.y) * scale * PI * 0.5);
     var plaid = mix(cA, cB, wide);

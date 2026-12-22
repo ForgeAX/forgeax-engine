@@ -223,35 +223,38 @@ fn dlopen_forgeax_modeling_ext_executes_fxm1_and_parallel_zero_copy() {
     // 5. Migrated domain RPC methods over dlopen when built with `--features full`
     #[cfg(feature = "full")]
     {
-        // 5a. Exact B-Rep box build + closed-form measure + arena release (`rpc.brep.*`)
-        let mut bw = BinWriter::with_capacity(64);
-        bw.push_u32(0); // BUILD_OP_BOX
-        bw.push_u32(0); // flags
-        bw.push_u32(0); // label_len
-        bw.push_u32(0); // role_len
-        bw.push_u32(0); // pad
-        bw.push_f64(0.0); // tol
-        bw.push_f64(0.0); // max_tol
-        for v in [2.0, 3.0, 4.0] {
-            bw.push_f64(v);
-        } // size
-        let brep_built = call("rpc.brep.build", &bw.finish());
-        assert_eq!(brep_built[0], 0);
-        let brep_handle = u64::from_le_bytes(brep_built[1..9].try_into().unwrap());
-        assert_ne!(brep_handle, 0);
+        // 5a. Compiled RPC route discovery (`rpcRoutes` in info) & retired B-Rep/Font routes
+        assert!(info_json.contains("\"rpcRoutes\":["));
+        assert!(info_json.contains("\"rpc.quad.\""));
+        assert!(!info_json.contains("\"rpc.brep."));
+        assert!(!info_json.contains("\"rpc.font."));
 
-        let mut mw = BinWriter::with_capacity(16);
-        mw.push_u64(brep_handle);
-        mw.push_u32(0); // MEASURE_MODE_SHAPE
-        mw.push_u32(0);
-        let m_out = call("rpc.brep.measure", &mw.finish());
-        assert_eq!(m_out[0], 0);
-        let mut mr = BinReader::new(&m_out[1..]);
-        let area = mr.read_f64().unwrap();
-        let vol = mr.read_f64().unwrap();
-        assert!((area - 52.0).abs() < 1e-12);
-        assert!((vol - 24.0).abs() < 1e-12);
-        assert_eq!(call("rpc.brep.free", &brep_handle.to_le_bytes()), vec![1]);
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let mut out_free: Option<ForgeaxExtFreeFn> = None;
+        let mut out_ctx: *mut c_void = std::ptr::null_mut();
+        let mut err = [0i8; 512];
+        let retired_method = "rpc.brep.build";
+        let rc = unsafe {
+            invoke(
+                retired_method.as_ptr() as *const c_char,
+                retired_method.len(),
+                std::ptr::null(),
+                0,
+                &mut out_ptr,
+                &mut out_len,
+                &mut out_free,
+                &mut out_ctx,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_ne!(rc, 0, "retired rpc.brep.build must fail");
+        let err_msg = unsafe { CStr::from_ptr(err.as_ptr()).to_string_lossy() };
+        assert!(
+            err_msg.contains("unknown or disabled"),
+            "unexpected error for retired rpc.brep.build: {err_msg}"
+        );
 
         // 5b. Texture float packing (`rpc.tex.pack_f32`)
         let mut tw = BinWriter::with_capacity(80);

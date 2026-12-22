@@ -24,18 +24,18 @@ fn fs_main(in: SsgiVsOut) -> @location(0) vec4<f32> {
   let c_dims = vec2<i32>(textureDimensions(t_color, 0));
   let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
   let base = textureLoad(t_color, px, 0);
-  let ao_raw = clamp(textureSampleLevel(t_ao, s_linear, in.uv, 0.0).r, 0.0, 1.0);
+  let ao_raw = saturate(textureSampleLevel(t_ao, s_linear, in.uv, 0.0).r);
   let gi_raw = max(textureSampleLevel(t_gi, s_linear, in.uv, 0.0).rgb, vec3<f32>(0.0));
 
   let ao_strength = max(u_apply.params.x, 0.0);
   let gi_strength = max(u_apply.params.y, 0.0);
   let has_diffuse = u_apply.params.w > 0.5;
   let albedo = select(
-    clamp(base.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
-    clamp(textureSampleLevel(t_diffuse, s_linear, in.uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+    saturate(base.rgb),
+    saturate(textureSampleLevel(t_diffuse, s_linear, in.uv, 0.0).rgb),
     has_diffuse,
   );
-  let ao_eff = mix(1.0, ao_raw, clamp(ao_strength, 0.0, 1.0));
+  let ao_eff = mix(1.0, ao_raw, saturate(ao_strength));
   let ao_factor = select(vec3<f32>(ao_eff), multi_bounce_ao(ao_eff, albedo), u_apply.params.z > 0.5);
   let gi_albedo = select(vec3<f32>(1.0), albedo, has_diffuse);
   let lit = base.rgb * ao_factor + gi_raw * gi_albedo * gi_strength;

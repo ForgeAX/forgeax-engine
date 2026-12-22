@@ -636,7 +636,6 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
       mode: 'screen-probe',
       giEnabled: true,
       reflectionsEnabled: true,
-      hardwareRayQuery: true,
       raysPerProbe: 2,
       maxDistance: 24.0,
     });

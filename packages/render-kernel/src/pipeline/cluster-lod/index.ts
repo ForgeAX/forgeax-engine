@@ -122,10 +122,19 @@ export {
   validateClusterLodAssetTables,
 } from '@forgeax/engine-shader/kernel-srp';
 export {
+  type ClusterLodReclaimedVersionedMeshEvent,
+  type ClusterLodRetiredVersionedMeshRecord,
+  type ClusterLodSnapshotConsumerGpuFootprint,
+  type ClusterLodStreamingBatchPublishFailure,
+  type ClusterLodStreamingBatchPublishResult,
+  type ClusterLodStreamingBudgetDeferralInfo,
   type ClusterLodStreamingGpuSyncTarget,
+  type ClusterLodStreamingPublisherOptions,
   type ClusterLodStreamingPublisherStats,
   type ClusterLodStreamingRendererTarget,
   ClusterLodStreamingScenePublisher,
+  computeDetailPageReservationBytes,
+  computeSnapshotConsumerGpuBytes,
 } from './cluster-lod-streaming-publisher.js';
 export {
   type ClusterLodCpuMemoryLedger,

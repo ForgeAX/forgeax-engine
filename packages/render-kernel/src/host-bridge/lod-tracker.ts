@@ -3,21 +3,25 @@ import type {
   KernelStandardRenderObjectInput,
 } from '@forgeax/engine-shader/kernel-srp';
 import { kernelMat4Multiply } from '../core-index.js';
+import type { RenderObjectId } from '../handles.js';
 import type { SceneVelocityDrawItem } from '../pipeline/features/scene-velocity-feature.js';
-import type { SceneDeltaWriter } from '../scene-delta.js';
+import type { SceneDeltaWriter, SceneObjectInstancePayloadInput } from '../scene-delta.js';
 import {
   appendBridgeSubmeshUpserts,
+  fillUe59InstanceRandoms,
   isMirroredWorldMatrix,
   type KernelObjectTint,
   KernelRowIdAllocator,
   kernelObjectTint,
   resolveObjectLightingChannels,
   SpatialInstancePartitioner,
+  type SpatialInstancePayloadInput,
 } from './scene-helpers.js';
 import {
   buildVelocityDrawsFromGlobalSlabs,
   type KernelResolvedSkin,
   SKIN_ID_MAT4,
+  type VelocityInstances,
   type VelocitySkinDrawContext,
 } from './skin-palette-manager.js';
 export interface KernelLodLevelMeta {
@@ -61,6 +65,8 @@ export interface KernelTrackedLodInput {
   readonly slotCastsShadow?: ((slotIdx: number) => boolean) | undefined;
   readonly receiveShadow: boolean;
   readonly frustumCulled: boolean;
+  readonly rayTracingFarField?: boolean | undefined;
+  readonly rayTracingMinLod?: number | undefined;
   readonly renderLayers: number;
   readonly lightingChannels: number | undefined;
   readonly tint: ArrayLike<number> | undefined;
@@ -88,12 +94,28 @@ interface TrackedLodRecord {
   readonly slotCastsShadow?: ((slotIdx: number) => boolean) | undefined;
   readonly receiveShadow: boolean;
   readonly frustumCulled: boolean;
+  readonly rayTracingFarField?: boolean | undefined;
+  readonly rayTracingMinLod: number;
   readonly layerMask: number;
   readonly lightingChannels: number;
   readonly tint: KernelObjectTint | undefined;
   readonly renderOrder: number;
   readonly slots: ActiveLodSlot[];
+  readonly rtSlots: ActiveLodSlot[];
   worldDirty: boolean;
+}
+
+/** UE 5.9.0 `RayTracingMinLOD` helper: picks the requested LOD level (or finest ready fallback). */
+export function resolveReadyRtLod(
+  levels: readonly KernelLodLevelMeta[],
+  requestedLevel: number,
+  ready: readonly boolean[],
+): number {
+  const clamped = Math.max(0, Math.min(levels.length, Math.trunc(requestedLevel)));
+  for (let i = clamped; i >= 0; i -= 1) {
+    if (ready[i]) return i;
+  }
+  return 0;
 }
 export function sphereProjectedHeight(
   radius: number,
@@ -295,6 +317,10 @@ export class KernelLodTracker {
     for (let i = 0; i < slotCount; i += 1) {
       slots[i] = { meshKey: 0, fade: 0, active: false };
     }
+    const rtSlots: ActiveLodSlot[] = new Array(rowCount);
+    for (let i = 0; i < rowCount; i += 1) {
+      rtSlots[i] = { meshKey: 0, fade: 0, active: false };
+    }
     this.records.set(input.eNum, {
       eNum: input.eNum,
       rowCount,
@@ -308,11 +334,14 @@ export class KernelLodTracker {
       slotCastsShadow: input.slotCastsShadow,
       receiveShadow: input.receiveShadow,
       frustumCulled: input.frustumCulled && !hasSkin,
+      rayTracingFarField: input.rayTracingFarField,
+      rayTracingMinLod: Math.max(0, Math.trunc(input.rayTracingMinLod ?? 0)),
       layerMask: input.renderLayers >>> 0 || 1,
       lightingChannels: resolveObjectLightingChannels(input.lightingChannels),
       tint: kernelObjectTint(input.tint),
       renderOrder: Math.max(0, Math.min(65535, Math.trunc(input.layerValue) + 32768)),
       slots,
+      rtSlots,
       worldDirty: true,
     });
     return materials.length;
@@ -325,6 +354,15 @@ export class KernelLodTracker {
         rec,
         slotIdx,
         rec.slots[slotIdx] as ActiveLodSlot,
+        removedOut,
+        onReleaseRow,
+      );
+    }
+    for (let rowIdx = 0; rowIdx < rec.rtSlots.length; rowIdx += 1) {
+      this.deactivateSlot(
+        rec,
+        rec.rowCount * 2 + rowIdx,
+        rec.rtSlots[rowIdx] as ActiveLodSlot,
         removedOut,
         onReleaseRow,
       );
@@ -420,6 +458,23 @@ export class KernelLodTracker {
           draw.level === 0 ? rec.meshKey : (chain.levels[draw.level - 1]?.meshKey ?? rec.meshKey);
         this.activateSlot(rec, slotIdx, state, lodMeshKey, draw.fade, rowWorld, upsertsOut);
       }
+      // Decoupled RT/Surface Cache proxy row (UE 5.9.0 StaticMeshSceneProxy / SkeletalRenderGPUSkin):
+      // - Static meshes lock to a single view-independent RT LOD (`rayTracingMinLod`) -> zero BLAS/SC churn.
+      // - Skinned meshes clamp RT LOD to `max(rasterLevel, rayTracingMinLod)` -> coarser dynamic RT skinning.
+      const rtTargetLevel = rec.hasSkin
+        ? Math.max(draws[0]?.level ?? 0, rec.rayTracingMinLod)
+        : rec.rayTracingMinLod;
+      const rtLevel = resolveReadyRtLod(chain.levels, rtTargetLevel, ready);
+      const rtMeshKey =
+        rtLevel === 0 ? rec.meshKey : (chain.levels[rtLevel - 1]?.meshKey ?? rec.meshKey);
+      this.activateRtSlot(
+        rec,
+        rec.rowCount * 2 + rowIdx,
+        rec.rtSlots[rowIdx] as ActiveLodSlot,
+        rtMeshKey,
+        rowWorld,
+        upsertsOut,
+      );
     }
     return transitioning;
   }
@@ -492,12 +547,57 @@ export class KernelLodTracker {
         castShadow: rec.castShadow && (rec.slotCastsShadow?.(entry.subIdx) ?? true),
         receiveShadow: rec.receiveShadow,
         frustumCulled: rec.frustumCulled,
+        skipRayTracing: true,
         layerMask: rec.layerMask,
         lightingChannels: rec.lightingChannels,
         tint: rec.tint,
         renderOrder: rec.renderOrder,
         ...skinFields,
         ...(fade !== 0 ? { lodFade: fade } : {}),
+      });
+    }
+  }
+  private activateRtSlot(
+    rec: TrackedLodRecord,
+    slotIdx: number,
+    state: ActiveLodSlot,
+    meshKey: number,
+    rowWorld: Float32Array,
+    upsertsOut: KernelStandardRenderObjectInput[],
+  ): void {
+    if (state.active && !rec.worldDirty && state.meshKey === meshKey) {
+      return;
+    }
+    state.active = true;
+    state.meshKey = meshKey;
+    state.fade = 0;
+    const worldOut = rec.hasSkin && !rec.skin.useEntityWorld ? SKIN_ID_MAT4 : rowWorld.slice();
+    const skinFields = rec.hasSkin
+      ? {
+          ...(rec.skin.skinSlot > 0 ? { skinSlot: rec.skin.skinSlot } : {}),
+          ...(rec.skin.skinKey !== undefined ? { skinKey: rec.skin.skinKey } : {}),
+          ...(rec.skin.skinInLocalSpace ? { skinInLocalSpace: true } : {}),
+        }
+      : {};
+    for (let m = 0; m < rec.materials.length; m += 1) {
+      const entry = rec.materials[m] as LodSubmeshEntry;
+      upsertsOut.push({
+        entityId: this.rowIds.ensure(rec.eNum, m, slotIdx),
+        meshKey,
+        submeshIndex: entry.subIdx,
+        materialKey: entry.matKey,
+        worldMatrix: worldOut,
+        visible: false,
+        rayTracingOnly: true,
+        castShadow: rec.castShadow && (rec.slotCastsShadow?.(entry.subIdx) ?? true),
+        receiveShadow: rec.receiveShadow,
+        frustumCulled: false,
+        ...(rec.rayTracingFarField === true ? { rayTracingFarField: true } : {}),
+        layerMask: rec.layerMask,
+        lightingChannels: rec.lightingChannels,
+        tint: rec.tint,
+        renderOrder: rec.renderOrder,
+        ...skinFields,
       });
     }
   }
@@ -508,7 +608,12 @@ export interface KernelBridgeEntityEmitInput {
   readonly matKeys: readonly KernelResourceKey[];
   readonly worldMatrix: Float32Array;
   readonly instanceTransforms: Float32Array | undefined;
+  readonly instanceColors?: Float32Array | undefined;
+  readonly instanceNumCustomDataFloats?: number | undefined;
+  readonly instanceCustomData?: Float32Array | undefined;
+  readonly instanceRandomSeed?: number | undefined;
   readonly hasInstancesComponent: boolean;
+  readonly requiresInstanceRows?: boolean;
   readonly supportsScene4Bgl: boolean;
   readonly hasLodChain: boolean;
   readonly getMeshLocalAabb: (effMeshKey: number) => Float32Array | undefined;
@@ -517,6 +622,8 @@ export interface KernelBridgeEntityEmitInput {
   readonly slotCastsShadow?: ((slotIdx: number) => boolean) | undefined;
   readonly receiveShadow: boolean;
   readonly frustumCulled: boolean;
+  readonly rayTracingFarField?: boolean | undefined;
+  readonly rayTracingMinLod?: number | undefined;
   readonly renderLayers: number;
   readonly lightingChannels: number | undefined;
   readonly tint: ArrayLike<number> | undefined;
@@ -563,6 +670,16 @@ export class KernelBridgeRowState {
   private readonly trackedLayerMasks = new Map<number, number>();
   private readonly partitioner = new SpatialInstancePartitioner(this.rowIds);
   private readonly pendingInstances = new Set<number>();
+  private readonly cpuInstancePayloads = new Map<
+    number,
+    {
+      readonly count: number;
+      readonly randoms: Float32Array;
+      readonly numCustomDataFloats: number;
+      readonly customData: Float32Array | undefined;
+    }
+  >();
+  private readonly pendingCpuPayloads = new Set<number>();
   private readonly gpuVertexOverrides = new Map<number, KernelResourceKey>();
   private readonly mirroredEntities = new Set<number>();
   private readonly velocityPrev = new Map<number, Float32Array>();
@@ -573,7 +690,7 @@ export class KernelBridgeRowState {
     return this.partitioner.size > 0;
   }
   get hasPendingInstances(): boolean {
-    return this.pendingInstances.size > 0;
+    return this.pendingInstances.size > 0 || this.pendingCpuPayloads.size > 0;
   }
   get trackedEntityCount(): number {
     return this.trackedSubmeshes.size;
@@ -643,21 +760,28 @@ export class KernelBridgeRowState {
       (this.trackedChunks.has(eNum) && this.partitioner.get(eNum) === undefined)
     );
   }
+  hasInstanceRows(eNum: number): boolean {
+    return this.trackedChunks.has(eNum) || this.lodTracker.isInstancedEntity(eNum);
+  }
   private resolveChunks(
-    eNum: number,
+    input: KernelBridgeEntityEmitInput,
     effMeshKey: number,
     hasSkin: boolean,
-    supportsScene4Bgl: boolean,
-    lightingChannels: number | undefined,
-    tint: ArrayLike<number> | undefined,
-    hasInstancesComponent: boolean,
-    instanceTransforms: Float32Array | undefined,
-    getMeshLocalAabb: (effKey: number) => Float32Array | undefined,
   ): [number, boolean, Float32Array | undefined] {
-    if (instanceTransforms && instanceTransforms.length >= 16 && !hasSkin) {
+    const { eNum, instanceTransforms, lightingChannels, tint } = input;
+    // An empty stream has no draw. Removing the component restores the holder mesh.
+    if (instanceTransforms && !hasSkin) {
       const nInst = Math.floor(instanceTransforms.length / 16);
+      const rawNumCustom = Math.max(0, Math.trunc(input.instanceNumCustomDataFloats ?? 0));
+      const numCustom =
+        rawNumCustom > 0 &&
+        input.instanceCustomData !== undefined &&
+        input.instanceCustomData.length >= nInst * rawNumCustom
+          ? rawNumCustom
+          : 0;
       if (
-        !supportsScene4Bgl ||
+        input.requiresInstanceRows ||
+        !input.supportsScene4Bgl ||
         nInst <= 32 ||
         requiresCpuExpandedInstances(instanceTransforms, nInst, lightingChannels, tint)
       ) {
@@ -665,18 +789,45 @@ export class KernelBridgeRowState {
           this.partitioner.delete(eNum);
           this.pendingInstances.add(eNum);
         }
+        if (nInst > 0) {
+          const randoms = new Float32Array(nInst);
+          fillUe59InstanceRandoms(randoms, nInst, input.instanceRandomSeed, eNum);
+          this.cpuInstancePayloads.set(eNum, {
+            count: nInst,
+            randoms,
+            numCustomDataFloats: numCustom,
+            customData: numCustom > 0 ? input.instanceCustomData : undefined,
+          });
+          this.pendingCpuPayloads.add(eNum);
+        } else {
+          this.cpuInstancePayloads.delete(eNum);
+        }
         return [nInst, true, instanceTransforms];
       }
-      const plan = this.partitioner.update(eNum, instanceTransforms, getMeshLocalAabb(effMeshKey));
+      this.cpuInstancePayloads.delete(eNum);
+      this.pendingCpuPayloads.delete(eNum);
+      const plan = this.partitioner.update(
+        eNum,
+        instanceTransforms,
+        input.getMeshLocalAabb(effMeshKey),
+        {
+          colors: input.instanceColors,
+          numCustomDataFloats: numCustom,
+          customData: input.instanceCustomData,
+          randomSeed: input.instanceRandomSeed,
+        },
+      );
       this.pendingInstances.add(eNum);
       return [Math.max(1, plan.chunkCount), true, undefined];
     }
+    this.cpuInstancePayloads.delete(eNum);
+    this.pendingCpuPayloads.delete(eNum);
     if (this.trackedChunks.has(eNum)) {
       this.trackedChunks.delete(eNum);
       this.partitioner.delete(eNum);
       this.pendingInstances.add(eNum);
     }
-    return [1, hasInstancesComponent, undefined];
+    return [1, input.hasInstancesComponent, undefined];
   }
 
   emitEntity(input: KernelBridgeEntityEmitInput): void {
@@ -686,7 +837,8 @@ export class KernelBridgeRowState {
     const hasGpuOverride = this.gpuVertexOverrides.has(eNum);
     const effMesh = this.gpuVertexOverrides.get(eNum) ?? meshKey;
     const prevSubs = this.trackedSubmeshes.get(eNum) ?? 0;
-    const prevChunks = this.trackedChunks.get(eNum) ?? 1;
+    const tracked = this.trackedChunks.get(eNum);
+    const prevChunks = tracked ?? 1;
     this.trackedLayerMasks.set(eNum, input.renderLayers >>> 0 || 1);
     if (!hasGpuOverride && input.hasLodChain) {
       if (!this.lodTracker.hasEntity(eNum)) {
@@ -701,17 +853,15 @@ export class KernelBridgeRowState {
     }
     this.lodTracker.removeEntity(eNum, removed, onReleaseRow);
     const hasSkin = skin.skinSlot > 0 || skin.skinKey !== undefined;
-    const [nextChunks, hasInst, cpuInst] = this.resolveChunks(
-      eNum,
-      Number(effMesh),
-      hasSkin,
-      input.supportsScene4Bgl,
-      input.lightingChannels,
-      input.tint,
-      input.hasInstancesComponent,
-      input.instanceTransforms,
-      input.getMeshLocalAabb,
-    );
+    const wasBatched = tracked !== undefined && this.partitioner.get(eNum) !== undefined;
+    const [nextChunks, hasInst, cpuInst] = this.resolveChunks(input, Number(effMesh), hasSkin);
+    const retireBatches = wasBatched && !this.partitioner.get(eNum);
+    if (retireBatches) {
+      // Batch rows own aggregate bounds and a retained matrix stream. Even chunk
+      // zero cannot be reused as a single member with the same mesh/material.
+      this.partitioner.releaseRows(eNum, prevSubs, prevChunks, 0, 0, removed, onReleaseRow);
+      this.pendingInstances.delete(eNum);
+    }
     const emitted = appendBridgeSubmeshUpserts({
       rowIds: this.rowIds,
       eNum,
@@ -725,10 +875,12 @@ export class KernelBridgeRowState {
       slotCastsShadow: input.slotCastsShadow,
       receiveShadow: input.receiveShadow,
       frustumCulled: input.frustumCulled,
+      rayTracingFarField: input.rayTracingFarField,
       hasGpuOverride,
       renderLayers: input.renderLayers,
       lightingChannels: input.lightingChannels,
       tint: input.tint,
+      instanceColors: input.instanceColors,
       layerValue: input.layerValue,
       baseMirrored: input.mirrored,
       nonSurface: input.nonSurface,
@@ -737,15 +889,16 @@ export class KernelBridgeRowState {
       resolveExtraPassMatKeys: input.resolveExtraPassMatKeys,
       upserts: input.upserts,
     });
-    this.partitioner.releaseRows(
-      eNum,
-      prevSubs,
-      prevChunks,
-      emitted,
-      emitted > 0 ? nextChunks : 0,
-      removed,
-      onReleaseRow,
-    );
+    if (!retireBatches)
+      this.partitioner.releaseRows(
+        eNum,
+        prevSubs,
+        prevChunks,
+        emitted,
+        emitted > 0 ? nextChunks : 0,
+        removed,
+        onReleaseRow,
+      );
     this.trackedSubmeshes.set(eNum, emitted);
     if (nextChunks > 1 || hasInst) this.trackedChunks.set(eNum, nextChunks);
   }
@@ -755,15 +908,22 @@ export class KernelBridgeRowState {
     meshHandle: number | undefined,
     transforms: Float32Array,
     getMeshLocalAabb: (effKey: number) => Float32Array | undefined,
+    payload?: SpatialInstancePayloadInput,
   ): boolean {
     if (!this.trackedSubmeshes.has(eNum)) return false;
-    if (this.lodTracker.hasEntity(eNum) || this.partitioner.get(eNum) === undefined) return true;
+    if (
+      transforms.length <= 32 * 16 ||
+      this.lodTracker.hasEntity(eNum) ||
+      this.partitioner.get(eNum) === undefined
+    )
+      return true;
     const effKey =
       meshHandle !== undefined ? Number(this.gpuVertexOverrides.get(eNum) ?? meshHandle) : 0;
     const plan = this.partitioner.update(
       eNum,
       transforms,
       effKey > 0 ? getMeshLocalAabb(effKey) : undefined,
+      payload,
     );
     if (Math.max(1, plan.chunkCount) !== (this.trackedChunks.get(eNum) ?? 1)) return true;
     this.pendingInstances.add(eNum);
@@ -776,6 +936,38 @@ export class KernelBridgeRowState {
   ): void {
     this.partitioner.flushToDelta(source, this.pendingInstances, this.trackedSubmeshes, writer);
     this.pendingInstances.clear();
+    if (this.pendingCpuPayloads.size > 0) {
+      const entries: SceneObjectInstancePayloadInput[] = [];
+      for (const eNum of this.pendingCpuPayloads) {
+        const subs = this.trackedSubmeshes.get(eNum) ?? 0;
+        const payload = this.cpuInstancePayloads.get(eNum);
+        if (subs <= 0 || !payload || payload.count <= 0) continue;
+        const stride = payload.numCustomDataFloats;
+        const custom = payload.customData;
+        for (let c = 0; c < payload.count; c++) {
+          const randomId = payload.randoms[c] ?? 0;
+          const slice =
+            stride > 0 && custom !== undefined
+              ? custom.subarray(c * stride, (c + 1) * stride)
+              : undefined;
+          for (let s = 0; s < subs; s++) {
+            const rid = this.rowIds.get(eNum, s, c);
+            const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
+            if (objId > 0) {
+              entries.push({
+                objectId: objId as RenderObjectId,
+                randomId,
+                ...(slice !== undefined ? { customData: slice } : {}),
+              });
+            }
+          }
+        }
+      }
+      if (entries.length > 0 && typeof writer.setInstancePayloads === 'function') {
+        writer.setInstancePayloads(entries);
+      }
+      this.pendingCpuPayloads.clear();
+    }
   }
 
   clearEntity(eNum: number, removed: number[], onReleaseRow: (rid: number) => void): void {
@@ -783,12 +975,15 @@ export class KernelBridgeRowState {
     const chunks = this.trackedChunks.get(eNum) ?? 1;
     this.partitioner.releaseRows(eNum, subs, chunks, 0, 0, removed, onReleaseRow);
     this.lodTracker.removeEntity(eNum, removed, onReleaseRow);
+    this.velocityPrev.delete(eNum);
     this.trackedSubmeshes.delete(eNum);
     this.trackedChunks.delete(eNum);
     this.trackedLayerMasks.delete(eNum);
     this.mirroredEntities.delete(eNum);
     this.partitioner.delete(eNum);
     this.pendingInstances.delete(eNum);
+    this.cpuInstancePayloads.delete(eNum);
+    this.pendingCpuPayloads.delete(eNum);
   }
 
   collectVelocityDraws<TEntry extends { readonly meshHandle: number }>(
@@ -804,6 +999,10 @@ export class KernelBridgeRowState {
     ) => import('./skin-palette-manager.js').VelocityCustomSurfaceResolution | undefined,
     resolveObjectId?: (eNum: number, entry: TEntry) => number | undefined,
     extra?: import('./skin-palette-manager.js').VelocityEntityExtraContext<TEntry>,
+    resolveInstances?: (
+      entity: number,
+      base: SceneVelocityDrawItem,
+    ) => VelocityInstances | undefined,
   ): SceneVelocityDrawItem[] {
     return buildVelocityDrawsFromGlobalSlabs(
       entities,
@@ -818,10 +1017,15 @@ export class KernelBridgeRowState {
       resolveCustomSurface,
       resolveObjectId,
       extra,
+      this.trackedChunks.size > 0 && resolveInstances
+        ? (entity, base) =>
+            this.trackedChunks.has(entity) ? resolveInstances(entity, base) : undefined
+        : undefined,
     );
   }
 
   clear(): void {
+    this.velocityPrev.clear();
     this.rowIds.clear();
     this.trackedSubmeshes.clear();
     this.trackedChunks.clear();
@@ -830,5 +1034,7 @@ export class KernelBridgeRowState {
     this.lodTracker.clear();
     this.partitioner.clear();
     this.pendingInstances.clear();
+    this.cpuInstancePayloads.clear();
+    this.pendingCpuPayloads.clear();
   }
 }

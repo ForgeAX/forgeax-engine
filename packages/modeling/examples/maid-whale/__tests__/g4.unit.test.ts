@@ -16,11 +16,8 @@ describe('C-200 G4 local parts', () => {
   it('places the headdress between the crown and the measured frill top', () => {
     const m = model();
     m.append((G4_PARTS.find(([n]) => n === 'headdress') as readonly [string, () => ReturnType<typeof model>])[1]());
-    const ys = sel
-      .all()
-      .evaluate(m.editMesh)
-      .flatMap((f) => m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v)[1] as number));
-    expect(Math.max(...ys)).toBeLessThanOrEqual(part('front', 'headdress').bounds[3] + 0.01);
-    expect(Math.max(...ys)).toBeGreaterThan(LANDMARK.crown as number);
+    const top = m.bounds(sel.all()).unwrap().max[1];
+    expect(top).toBeLessThanOrEqual(part('front', 'headdress').bounds[3] + 0.01);
+    expect(top).toBeGreaterThan(LANDMARK.crown as number);
   });
 });

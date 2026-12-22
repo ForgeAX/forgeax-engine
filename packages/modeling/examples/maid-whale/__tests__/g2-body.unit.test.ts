@@ -15,8 +15,9 @@ describe('C-200 G2 base body', () => {
     expect(v.issues.filter((i) => i.code === 'self-intersection')).toEqual([]);
     for (const tag of ['torso', 'arm-l', 'arm-r', 'hand-l', 'hand-r', 'leg-l', 'leg-r', 'head']) expect(m.count(sel.tag(tag)), tag).toBeGreaterThan(0);
     // Connected: every region grows from the trunk, so the arms share vertices with it.
-    const trunk = new Set(sel.tag('torso').minus(sel.tag('arm-l')).evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f)));
-    expect(sel.tag('arm-l').evaluate(m.editMesh).some((f) => m.editMesh.faceVertices(f).some((x) => trunk.has(x)))).toBe(true);
+    const mesh = m.readSnapshot();
+    const trunk = new Set(sel.tag('torso').minus(sel.tag('arm-l')).evaluate(mesh).flatMap((f) => mesh.faceVertices(f)));
+    expect(sel.tag('arm-l').evaluate(mesh).some((f) => mesh.faceVertices(f).some((x) => trunk.has(x)))).toBe(true);
   });
 
   it('splits the fist underside into thumb tip, notch and finger roll', () => {
@@ -53,6 +54,7 @@ describe('C-200 G2 base body', () => {
     expect(Math.abs(r.handBottomR - 0.314)).toBeLessThan(0.005);
     expect(Math.abs(r.handXL - 0.191)).toBeLessThan(0.01);
     expect(Math.abs(r.handXR + 0.2)).toBeLessThan(0.01);
-    expect(Math.min(...sel.tag('head').minus(sel.createdBy('neck')).evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f).map((x) => m.editMesh.position(x)[1] as number)))).toBeGreaterThan((LANDMARK.chin as number) - 0.02);
+    const head = m.bounds(sel.tag('head').minus(sel.createdBy('neck'))).unwrap();
+    expect(head.min[1]).toBeGreaterThan((LANDMARK.chin as number) - 0.02);
   });
 });

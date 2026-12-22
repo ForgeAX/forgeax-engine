@@ -66,6 +66,11 @@ export interface CloudCookOptions {
       readonly sourcePaths: readonly string[];
     };
   }>;
+  /**
+   * Optional pre-cook digest of external WGSL files reachable by `loadSource`.
+   * When provided, `cloud-material` opts into Pack-level DDC reuse.
+   */
+  readonly sourceIdentity?: () => string | Promise<string>;
   readonly compilerIdentity: () => Promise<string>;
   readonly compile: (
     source: string,
@@ -488,15 +493,59 @@ function cookInstance(input: CookInput): NativeCookDraft<CloudMaterialInstanceAs
   };
 }
 
+const CLOUD_MATERIAL_INSTANCE_CACHE_IDENTITY = cloudIdentity({
+  cooker: INSTANCE,
+  version: 1,
+});
+
+function createCloudMaterialCacheIdentity(
+  options: CloudCookOptions,
+): (() => Promise<string>) | undefined {
+  const sourceIdentity = options.sourceIdentity;
+  if (sourceIdentity === undefined) return undefined;
+  let cached: Promise<string> | undefined;
+  return () => {
+    cached ??= (async () => {
+      const [compiler, source, modules] = await Promise.all([
+        options.compilerIdentity(),
+        sourceIdentity(),
+        options.loadRendererModules?.(),
+      ]);
+      const imports = modules?.imports ?? {};
+      const sortedImports = Object.keys(imports)
+        .sort()
+        .map((key) => [key, imports[key]] as const);
+      return cloudIdentity({
+        cooker: MATERIAL,
+        version: 2,
+        compiler,
+        source,
+        imports: sortedImports,
+      });
+    })().catch((error) => {
+      cached = undefined;
+      throw error;
+    });
+    return cached;
+  };
+}
+
 /** Register both producers with the ordinary Pack NativeCooker host. */
 export function createCloudCookers(
   options: CloudCookOptions,
 ): readonly [NativeCooker<CloudMaterialAsset>, NativeCooker<CloudMaterialInstanceAsset>] {
+  const materialCacheIdentity = createCloudMaterialCacheIdentity(options);
   return [
-    // Kernel inputs are discovered by loadSource; without a pre-cook kernel
-    // identity this producer must not opt into Pack-level artifact caching.
-    { key: MATERIAL, cook: (input) => cookMaterial(readInput(input), options) },
-    { key: INSTANCE, cook: (input) => cookInstance(readInput(input)) },
+    {
+      key: MATERIAL,
+      ...(materialCacheIdentity === undefined ? {} : { cacheIdentity: materialCacheIdentity }),
+      cook: (input) => cookMaterial(readInput(input), options),
+    },
+    {
+      key: INSTANCE,
+      cacheIdentity: () => CLOUD_MATERIAL_INSTANCE_CACHE_IDENTITY,
+      cook: (input) => cookInstance(readInput(input)),
+    },
   ];
 }
 

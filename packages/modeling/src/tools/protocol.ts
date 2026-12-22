@@ -2,11 +2,12 @@ import type { PackCookSource } from '@forgeax/engine-pack/source';
 import type { MaterialAsset, MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import type { SourceSite } from '../capture';
 import type { OverlayKind } from '../diagnostics';
-import type { Contour, ExplodedPart, ExplodeOptions, ResolvedDrawing } from '../drawing';
+import type { Contour, ResolvedDrawing } from '../drawing';
 import type { CoverageReference, ValidateOptions, WatertightOptions } from '../model-validation';
 import type { RepairReport } from '../ops';
 import type { FeatureLine, NamedSurface } from '../surface-analysis';
 import type { FacePick, SelectorSynthesis } from '../synthesize';
+import type { ExplodedPart, ExplodeOptions } from './drawing-explode';
 
 /** A section view: cut at the plane, keep the side opposite `normal`, cap and hatch the cut. */
 export interface SectionRequest {
@@ -96,8 +97,8 @@ export interface CaptureRequest {
   readonly overlayBounds?: readonly number[];
   /** Include every session's operation steps (`report.history`). */
   readonly history?: boolean;
-  /** Include a renderable export of the target state (`report.render`). */
-  readonly render?: boolean;
+  /** Include a renderable export. Only surface analysis needs the CPU patch coordinates. */
+  readonly render?: boolean | 'surface';
   /** Include the FXEM snapshot of the target state (`report.state`), as `model.diff` compares. */
   readonly snapshot?: boolean;
   /**
@@ -319,11 +320,40 @@ export interface PackMaterials {
   >;
 }
 
+export interface OutputSubmeshSummary {
+  readonly materialSlot: number;
+  readonly slotName?: string;
+  readonly topology: string;
+  readonly triangles: number;
+  readonly indexCount?: number;
+  readonly vertexCount: number;
+}
+
+/**
+ * Lightweight facts of one finished `MeshAsset` produced by the Pack build, distinct from
+ * edit-state `SessionSummary` counts (no extra build or UV rasterization).
+ */
+export interface MeshOutputSummary {
+  readonly key: string;
+  /** Readable vertex count from the mesh's position layout; omitted if position storage is unreadable. */
+  readonly vertices?: number;
+  readonly triangles: number;
+  readonly rawBytes: number;
+  readonly indexed: boolean;
+  readonly attributes: readonly string[];
+  readonly bounds?: readonly [number, number, number, number, number, number];
+  readonly materialSlots: readonly string[];
+  readonly usedSlots: readonly string[];
+  readonly submeshes: readonly OutputSubmeshSummary[];
+}
+
 export interface CaptureReport {
   readonly timing: CaptureTiming;
   readonly build: {
     readonly ok: boolean;
     readonly outputs: readonly string[];
+    /** Lightweight facts of each finished `MeshAsset` produced by `build`, keyed by output key. */
+    readonly meshOutputs?: readonly MeshOutputSummary[];
     readonly error?: CaptureFailure;
   };
   readonly sessions: readonly SessionSummary[];
@@ -475,6 +505,8 @@ export interface RenderPayload {
   readonly session: number;
   readonly checkpoint?: string;
   readonly mesh: MeshAsset;
+  /** Exported [patchId, u, v] triples. The mesh's local domain lookup cannot cross workers. */
+  readonly vertexDomain?: Float32Array;
   readonly faces: number;
   readonly triangles: number;
   readonly gpuVertices: number;

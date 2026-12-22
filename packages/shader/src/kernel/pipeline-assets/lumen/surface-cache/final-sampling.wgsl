@@ -33,6 +33,15 @@ struct SurfaceCacheFinalSample {
   radiance: vec3<f32>,
   valid: bool,
   valid_mesh_cards: bool,
+  best_card_idx: u32,
+  best_page_xy: vec2<u32>,
+  best_card_max_ext: f32,
+};
+
+struct CardFinalSampleEx {
+  rad_w: vec4<f32>,
+  page_xy: vec2<u32>,
+  max_ext: f32,
 };
 
 fn scf_shuffle_pick(v: vec3<f32>, code: u32) -> f32 {
@@ -82,19 +91,21 @@ fn scf_lookup_mask(mc: GpuMeshCards, dir_idx: u32) -> u32 {
   }
 }
 
-fn sample_lumen_card_final(
+fn sample_lumen_card_final_ex(
   card: GpuCardData,
   mc_pos: vec3<f32>,
   mostly_two_sided: bool,
   inv_pre_exposure: f32,
-) -> vec4<f32> { // xyz = radiance, w = weight (0 if invalid)
+) -> CardFinalSampleEx {
+  var zero = CardFinalSampleEx(vec4<f32>(0.0), vec2<u32>(0u), 0.0);
   let packed_meta = bitcast<u32>(card.mc_origin_axes.w);
   let packed_axes = packed_meta & 0x1ffu;
   let has_pages = ((packed_meta >> 24u) & 1u) != 0u;
+  let is_far_field_card = ((packed_meta >> 25u) & 1u) != 0u;
   let pages_x = card.page_meta.x & 0xffffu;
   let pages_y = (card.page_meta.x >> 16u) & 0xffffu;
   if (!has_pages || pages_x == 0u || pages_y == 0u) {
-    return vec4<f32>(0.0);
+    return zero;
   }
 
   let local_p = scf_shuffle_axes(mc_pos - card.mc_origin_axes.xyz, packed_axes);
@@ -104,20 +115,20 @@ fn sample_lumen_card_final(
     -(local_p.y / local_ext.y) * 0.5 + 0.5,
   );
   if (card_uv.x < -0.02 || card_uv.x > 1.02 || card_uv.y < -0.02 || card_uv.y > 1.02) {
-    return vec4<f32>(0.0);
+    return zero;
   }
   let clamped_uv = clamp(card_uv, vec2<f32>(0.0), vec2<f32>(0.999999));
   let v_coord = clamped_uv * vec2<f32>(f32(pages_x), f32(pages_y));
   let v_page = min(vec2<u32>(floor(v_coord)), vec2<u32>(pages_x - 1u, pages_y - 1u));
   let pt_idx = card.page_meta.y + v_page.x + v_page.y * pages_x;
   if (pt_idx >= arrayLength(&s_page_table)) {
-    return vec4<f32>(0.0);
+    return zero;
   }
   let pt = s_page_table[pt_idx];
   let res_x = 1u << ((pt.x >> 24u) & 0xfu);
   let res_y = 1u << ((pt.x >> 28u) & 0xfu);
   if (res_x < 8u || res_y < 8u) {
-    return vec4<f32>(0.0);
+    return zero;
   }
 
   let bias_px = vec2<f32>(f32((pt.x & 0xfffu) * 8u), f32(((pt.x >> 12u) & 0xfffu) * 8u));
@@ -132,17 +143,19 @@ fn sample_lumen_card_final(
 
   let raw_query_depth = 0.5 - 0.5 * (local_p.z / local_ext.z);
   if (raw_query_depth < -0.1 || raw_query_depth > 1.1) {
-    return vec4<f32>(0.0);
+    return zero;
   }
-  let query_depth = clamp(raw_query_depth, 0.0, 1.0);
+  let query_depth = saturate(raw_query_depth);
   let card_depth_range = 2.0 * local_ext.z;
-  let depth_bias = max(0.10, card.mc_extent_texel.w * 2.0) + select(0.0, 0.50, mostly_two_sided);
+  // UE 5.9.0: Near Field SurfaceCacheDepthBias = 0.10m (10cm), Far Field = 10.0m (1000cm).
+  let base_depth_bias = select(0.10, 10.0, is_far_field_card);
+  let depth_bias = max(base_depth_bias, card.mc_extent_texel.w * 2.0) + select(0.0, 0.50, mostly_two_sided);
 
   let min_i = vec2<i32>(bias_px);
   let max_i = min_i + vec2<i32>(scale_px) - vec2<i32>(1, 1);
   let f = atlas_px - vec2<f32>(0.5);
   let base_i = vec2<i32>(floor(f));
-  let frac = clamp(fract(f), vec2<f32>(0.0), vec2<f32>(1.0));
+  let frac = saturate(fract(f));
 
   var rad_acc = vec3<f32>(0.0);
   var w_acc = 0.0;
@@ -169,9 +182,18 @@ fn sample_lumen_card_final(
   }
 
   if (w_acc > 1e-5) {
-    return vec4<f32>(rad_acc / w_acc, w_acc);
+    return CardFinalSampleEx(vec4<f32>(rad_acc / w_acc, w_acc), v_page, max(local_ext.x, local_ext.y));
   }
-  return vec4<f32>(0.0);
+  return zero;
+}
+
+fn sample_lumen_card_final(
+  card: GpuCardData,
+  mc_pos: vec3<f32>,
+  mostly_two_sided: bool,
+  inv_pre_exposure: f32,
+) -> vec4<f32> {
+  return sample_lumen_card_final_ex(card, mc_pos, mostly_two_sided, inv_pre_exposure).rad_w;
 }
 
 fn sample_lumen_mesh_cards_final(
@@ -179,7 +201,7 @@ fn sample_lumen_mesh_cards_final(
   world_pos: vec3<f32>,
   world_normal: vec3<f32>,
 ) -> SurfaceCacheFinalSample {
-  var out = SurfaceCacheFinalSample(vec3<f32>(0.0), false, false);
+  var out = SurfaceCacheFinalSample(vec3<f32>(0.0), false, false, SC_INVALID_MESH_CARDS, vec2<u32>(0u), 0.0);
   let num_mc = arrayLength(&s_mesh_cards);
   let num_cards = arrayLength(&s_cards);
   if (mesh_cards_index == SC_INVALID_MESH_CARDS || mesh_cards_index >= num_mc) {
@@ -209,6 +231,7 @@ fn sample_lumen_mesh_cards_final(
 
   var rad_sum = vec3<f32>(0.0);
   var w_sum = 0.0;
+  var best_w = 0.0;
 
   for (var axis = 0u; axis < 3u; axis = axis + 1u) {
     let comp = select(select(mc_n.z, mc_n.y, axis == 1u), mc_n.x, axis == 0u);
@@ -225,11 +248,17 @@ fn sample_lumen_mesh_cards_final(
       if (card_idx >= num_cards) {
         continue;
       }
-      let s = sample_lumen_card_final(s_cards[card_idx], mc_pos, mostly_two_sided, inv_pre_exp);
-      if (s.w > 1e-5) {
-        let w = aw * s.w;
-        rad_sum += s.xyz * w;
+      let sx = sample_lumen_card_final_ex(s_cards[card_idx], mc_pos, mostly_two_sided, inv_pre_exp);
+      if (sx.rad_w.w > 1e-5) {
+        let w = aw * sx.rad_w.w;
+        rad_sum += sx.rad_w.xyz * w;
         w_sum += w;
+        if (w > best_w) {
+          best_w = w;
+          out.best_card_idx = card_idx;
+          out.best_page_xy = sx.page_xy;
+          out.best_card_max_ext = sx.max_ext;
+        }
       }
     }
   }

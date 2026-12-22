@@ -17,8 +17,6 @@ import {
 } from '@forgeax/engine-geometry';
 import {
   AmbientOcclusion,
-  CAMERA_PROJECTION_ORTHOGRAPHIC,
-  Camera,
   DirectionalLight,
   type DynamicGeometryCandidate,
   type DynamicGeometryError,
@@ -33,7 +31,6 @@ import {
   type ExternalTextureSource,
   ExternalTextureStateInvalidError,
   type ExternalTextureStateInvalidReason,
-  getActiveCamera,
   isExternalTextureSource,
   MeshFilter,
   MeshRenderer,
@@ -47,7 +44,8 @@ import {
   type RenderSceneBounds,
   Skylight,
 } from '@forgeax/engine-render';
-import { extractWorldViewToKernel, type KernelRenderHost } from '@forgeax/engine-render/kernel';
+import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
+import type { KernelStandardCameraInput } from '@forgeax/engine-render-kernel';
 import {
   GlobalTransform,
   Transform,
@@ -120,51 +118,22 @@ export function inspectCanvasExtentForDraw(
   return { ok: true, width: Math.max(1, fallbackW | 0), height: Math.max(1, fallbackH | 0) };
 }
 
-function findCameraDisplayData(
-  world: World,
-  cameraEntityKey?: number | undefined,
-): {
-  readonly projection: 'perspective' | 'orthographic';
-  readonly far: number;
-} {
-  let projection: 'perspective' | 'orthographic' = 'perspective';
-  let far = 1000;
-  let selectedEntity: EntityHandle | undefined;
-  const targetKey = cameraEntityKey ?? getActiveCamera(world)?.entity;
-  const cq = world.query({ read: [Camera] });
-  if (cq.ok) {
-    cq.value.forEach((row) => {
-      const entity = row.entity;
-      const matchesRequested = targetKey !== undefined && Number(entity) === Number(targetKey);
-      if (selectedEntity !== undefined && !matchesRequested) return;
-      const cam = row.get(Camera);
-      if (targetKey === undefined && (cam.target ?? 0) !== 0 && selectedEntity !== undefined)
-        return;
-      selectedEntity = entity;
-      projection =
-        cam.projection === CAMERA_PROJECTION_ORTHOGRAPHIC ? 'orthographic' : 'perspective';
-      far = Number.isFinite(cam.far) && cam.far > 0 ? cam.far : 1000;
-    });
-  }
-  return { projection, far };
-}
-
-export function extractSubmittedDisplayMapping(
-  world: World,
+export function freezeDisplayCamera(
+  camera: KernelStandardCameraInput,
   width: number,
   height: number,
-  cameraEntityKey?: number | undefined,
 ): SubmittedDisplayMapping {
-  const view = extractWorldViewToKernel(world, { width, height });
-  const meta = findCameraDisplayData(world, cameraEntityKey);
   return freezeSubmittedDisplayMapping({
     width,
     height,
     camera: {
-      projection: meta.projection,
-      far: meta.far,
-      viewMatrix: view.camera.view ?? view.camera.viewProj,
-      projectionMatrix: view.camera.proj ?? view.camera.viewProj,
+      projection: camera.projection ?? 'perspective',
+      far:
+        camera.far !== undefined && Number.isFinite(camera.far) && camera.far > 0
+          ? camera.far
+          : 1000,
+      viewMatrix: camera.view ?? camera.viewProj,
+      projectionMatrix: camera.proj ?? camera.viewProj,
     },
   });
 }

@@ -8,6 +8,11 @@ ForgeAX Layer 3 native platform adapter (`packages/platform-native`), parallel t
 - **Single-track V8 Host**: inject `createV8HostSpi()` from `@forgeax/engine-platform-native`.
 - **In-process `NativeBridge`**: Structured `Result`-based JS <-> OS (Kotlin/Swift) bridge for commercial SDKs, IME, touch, OS networking (OkHttp/NSURLSession), and browser/desktop development mocks.
 
+On Android and iOS the main V8 host may expose physical memory in GiB and
+observed logical cores. Missing observations stay absent. Worker scheduling can
+use a fallback concurrency value independently of startup quality. Physical
+memory does not describe the process memory limit or remaining free memory.
+
 ## Entries
 
 | Import | Holds | Used by |
@@ -16,3 +21,8 @@ ForgeAX Layer 3 native platform adapter (`packages/platform-native`), parallel t
 | `@forgeax/engine-platform-native/vite` | Build helpers for V8 host bundles | Build scripts |
 
 The root entry installs no browser globals and has zero `node:*` imports.
+
+The Android game activity uses the whole window for its surface and allows
+transient system bars by swipe. It publishes cutout, visible bar and mandatory
+gesture insets in logical units for UI placement. Apply them to interactive
+content once. Do not crop the scene or offset pointer coordinates a second time.

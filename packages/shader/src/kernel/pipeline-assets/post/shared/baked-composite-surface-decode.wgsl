@@ -11,10 +11,10 @@
 
   let base = textureLoad(gbufferDiffuse, vec2<i32>(pixel), 0).rgb;
   let mr = textureLoad(gbufferMetalRough, vec2<i32>(pixel), 0);
-  let metallic = clamp(mr.r, 0.0, 1.0);
+  let metallic = saturate(mr.r);
   let roughness = clamp(mr.g, 0.04, 1.0);
-  let ao = clamp(mr.b, 0.0, 1.0);
+  let ao = saturate(mr.b);
   let f0_scalar = mr.a * 0.16;
   let spec_i = textureLoad(gbufferRoughness, vec2<i32>(pixel), 0).a;
   let f0_dielectric = vec3<f32>(f0_scalar);
-  let dielectric_f90 = clamp(spec_i, 0.0, 1.0);
+  let dielectric_f90 = saturate(spec_i);

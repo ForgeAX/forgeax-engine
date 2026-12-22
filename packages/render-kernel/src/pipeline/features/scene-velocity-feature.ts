@@ -16,4 +16,5 @@ export {
   type SceneVelocityDrawItem,
   type SceneVelocityKernelFeatureHandle,
   type SceneVelocityKernelFeatureOptions,
+  TSR_MATERIAL_CLASS_EXTRA_KEY,
 } from '@forgeax/engine-shader/kernel-srp';

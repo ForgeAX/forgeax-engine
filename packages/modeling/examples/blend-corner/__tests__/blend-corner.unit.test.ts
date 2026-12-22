@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
-import { type Model, type NurbsSurface, nurbs, type Tuple3 } from '@forgeax/engine-modeling';
+import type { Model, Tuple3 } from '@forgeax/engine-modeling';
+import { type NurbsSurface, nurbs } from '@forgeax/engine-modeling/surface';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
 import { buildCorner, buildRoll, buildRunOut, buildSharp, C120, surfaces, tailCorner } from '../body';
@@ -11,7 +12,12 @@ import { buildCorner, buildRoll, buildRunOut, buildSharp, C120, surfaces, tailCo
  */
 const findings = (m: Model) =>
   m
-    .validate({ surfaceQuality: true })
+    .validate({
+      surfaceQuality: {
+        maxNet: [8, 6],
+        fairness: { maxInflections: 0, spike: 0.5, maxRateRatio: 15 },
+      },
+    })
     .issues.filter((i) => i.severity !== 'info')
     .map((i) => `${i.code}:${i.detail.check ?? ''}@${i.detail.subject ?? ''}`);
 

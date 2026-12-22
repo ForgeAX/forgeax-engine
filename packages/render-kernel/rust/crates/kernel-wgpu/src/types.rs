@@ -279,7 +279,7 @@ mod wire_descriptors {
     #[derive(Debug, Clone, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct JsLayoutStorageTexture {
-        /// `write-only` (default), `read-only` or `read-write`.
+        /// `write-only` (default), `read-only`, `read-write` or native `atomic`.
         #[serde(default)]
         pub access: Option<String>,
         pub format: String,
@@ -404,6 +404,9 @@ pub use wire_descriptors::{
     JsVertexBufferLayout as NativeVertexBufferLayout,
 };
 
+#[cfg(test)]
+pub(crate) use wire_descriptors::JsLayoutStorageTexture as NativeLayoutStorageTexture;
+
 #[derive(Debug, Clone)]
 pub struct NativeCullRequest {
     pub view_proj: [f32; 16],
@@ -426,7 +429,8 @@ pub struct NativeCullSummary {
     pub visible_lights: Vec<VisibleLightSummary>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeFrameReceipt {
     pub frame_id: u64,
     pub scene_revision: u32,
@@ -507,7 +511,9 @@ pub struct NativeThreadStats {
     pub timestamp_query: bool,
     pub timestamp_period_ns: f32,
     pub max_texture_array_layers: u32,
+    pub shader_f16: bool,
     pub ray_query: bool,
+    pub texture_atomic64: bool,
     pub max_blas_primitive_count: u32,
     pub supports_fused_native_ui_bg: bool,
     pub max_blas_geometry_count: u32,
@@ -517,6 +523,8 @@ pub struct NativeThreadStats {
     pub rt_tlas_instance_count: u32,
     pub rt_triangle_count: u32,
 }
+
+pub(crate) const TEXTURE_FORMAT_R64_UINT: u8 = 43;
 
 pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
     match code {
@@ -574,6 +582,7 @@ pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
         40 => wgpu::TextureFormat::R32Uint,
         41 => wgpu::TextureFormat::Rg32Uint,
         42 => wgpu::TextureFormat::Rgba32Uint,
+        TEXTURE_FORMAT_R64_UINT => wgpu::TextureFormat::R64Uint,
         _ => wgpu::TextureFormat::Rgba8Unorm,
     }
 }
@@ -600,6 +609,7 @@ pub fn parse_texture_format(name: &str) -> wgpu::TextureFormat {
         "rg32float" => wgpu::TextureFormat::Rg32Float,
         "r32uint" => wgpu::TextureFormat::R32Uint,
         "rg32uint" => wgpu::TextureFormat::Rg32Uint,
+        "r64uint" => wgpu::TextureFormat::R64Uint,
         "rgba32uint" => wgpu::TextureFormat::Rgba32Uint,
         "bc7-rgba-unorm" => wgpu::TextureFormat::Bc7RgbaUnorm,
         "bc7-rgba-unorm-srgb" => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
@@ -660,6 +670,7 @@ pub fn format_to_webgpu_str(format: wgpu::TextureFormat) -> &'static str {
         wgpu::TextureFormat::Rg32Float => "rg32float",
         wgpu::TextureFormat::R32Uint => "r32uint",
         wgpu::TextureFormat::Rg32Uint => "rg32uint",
+        wgpu::TextureFormat::R64Uint => "r64uint",
         wgpu::TextureFormat::Rgba32Uint => "rgba32uint",
         wgpu::TextureFormat::Bc7RgbaUnorm => "bc7-rgba-unorm",
         wgpu::TextureFormat::Bc7RgbaUnormSrgb => "bc7-rgba-unorm-srgb",
@@ -714,6 +725,7 @@ pub fn bytes_per_pixel(format: wgpu::TextureFormat) -> u32 {
         wgpu::TextureFormat::Rgba16Float
         | wgpu::TextureFormat::Rg32Float
         | wgpu::TextureFormat::Rg32Uint
+        | wgpu::TextureFormat::R64Uint
         | wgpu::TextureFormat::Depth32FloatStencil8 => 8,
         wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba32Uint => 16,
         _ => 4,

@@ -182,7 +182,7 @@ fn scene_color() -> vec4<f32> {
   let center = vec2<i32>(textureDimensions(forgeax_vfx_scene_depth)) / 2;
   let depth = textureLoad(forgeax_vfx_scene_depth, center, 0);
   let noiseValue = textureLoad(forgeax_vfx_noise, vec2<i32>(0, 0), 0).r;
-  let cameraError = clamp(abs(forgeax_vfx_camera[3][0] + 3.0), 0.0, 1.0);
+  let cameraError = saturate(abs(forgeax_vfx_camera[3][0] + 3.0));
   return vec4<f32>(select(vec3<f32>(0.0, 1.0, 0.05 + noiseValue * 0.05), vec3<f32>(1.0, 0.0, 0.05 + noiseValue * 0.05), depth > 0.0) + vec3<f32>(0.0, 0.0, cameraError), 1.0);
 }
 fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {

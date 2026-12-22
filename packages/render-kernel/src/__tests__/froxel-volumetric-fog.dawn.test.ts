@@ -15,10 +15,12 @@ import {
   createVfxKernelFeature,
   createWaterAdvancedKernelFeature,
   type FroxelVolumetricMediumInput,
+  type KernelStandardLightInput,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
+  packKernelMeshVertices,
   TEXTURE_FORMAT_RGBA8_UNORM,
 } from '../index.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
@@ -354,6 +356,23 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       expect(localImg.pixels[centerPx]).toBeGreaterThan(30);
       expect(localImg.pixels[cornerPx]).toBe(0);
 
+      // Same HDR view on a larger output. Both scissor commands must stay inside 64x64.
+      renderer
+        .renderFrame({
+          width: 128,
+          height: 128,
+          renderScale: 0.5,
+          camera: makeCamera(),
+          lights: [],
+          objects: [],
+          readbackTicketId: 9305,
+        })
+        .unwrap();
+      const scaledImg = (await renderer.readbackTicket(9305)).unwrap();
+      expect(vol.inspect(renderer.inspectGraph()).scissorRect).toEqual(localInspect.scissorRect);
+      expect(scaledImg.pixels[(64 * 128 + 64) * 4]).toBeGreaterThan(30);
+      expect(scaledImg.pixels[(2 * 128 + 2) * 4]).toBe(0);
+
       // 2. PR #4077 frustum culling skips passes when all volumes are outside view frustum.
       vol.setMedia([offscreenVolume]);
       renderer
@@ -403,6 +422,518 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
         .unwrap();
       const postTrimImg = (await renderer.readbackTicket(9304)).unwrap();
       expect(postTrimImg.pixels[centerPx]).toBeGreaterThan(30);
+    } finally {
+      vol.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('matches the selected fog spot by entity across shadow reordering and removal', async () => {
+    const kernel = await createDawnKernel();
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+      shadowMapSize: 128,
+    }).unwrap();
+    const spot = {
+      position: [2, 0, 2],
+      direction: [-1, 0, -1],
+      color: [1, 0, 0],
+      intensity: 10,
+      range: 10,
+      decay: 2,
+      innerCos: 0.9,
+      outerCos: 0.75,
+      shadowEntity: 51,
+    } as const;
+    const density = kernel.assets
+      .createTexture(
+        {
+          width: 8,
+          height: 8,
+          arrayLayerCount: 8,
+          dimension: '3d',
+          format: TEXTURE_FORMAT_RGBA8_UNORM,
+        },
+        new Uint8Array(8 * 8 * 8 * 4).fill(255),
+      )
+      .unwrap();
+    const medium: FroxelVolumetricMediumInput = {
+      boundsMin: [-2, -2, -0.4],
+      boundsMax: [2, 2, 0.4],
+      extinction: [0.5, 0.5, 0.5],
+      albedo: [1, 1, 1],
+      emission: [0, 0, 0],
+      anisotropy: 0,
+      maxDistance: 12,
+      lightKind: 'point-spot',
+      spotLight: spot,
+      castShadow: true,
+      pointLight: { position: [0, 2, 1], color: [0, 1, 0], intensity: 4, range: 10, decay: 2 },
+    };
+    const vol = createFroxelVolumetricFogFeature(kernel.assets, {
+      hdrFormat: 'rgba16float',
+      historyPool: renderer.historyPool,
+      logicalDepth: 8,
+      froxelTileSize: 4,
+      initialMedia: [medium],
+    }).unwrap();
+    vol.configureExtent(64, 64);
+    renderer.registerFeature(vol.feature);
+    try {
+      // The camera sees through air at x=0. Only the light from +x crosses the plate.
+      const vertices = packKernelMeshVertices(
+        [-0.48, -0.6, 0, 0.48, -0.6, 0, 0.48, 0.6, 0, -0.48, 0.6, 0],
+        [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
+        [0, 0, 1, 0, 1, 1, 0, 1],
+      );
+      renderer
+        .ensureMesh({
+          key: 'plate',
+          vertices,
+          indices: new Uint16Array([0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0]),
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({ key: 'black', baseColor: [0, 0, 0, 1], roughness: 1, metallic: 0 })
+        .unwrap();
+      const objects = [
+        {
+          entityId: 5,
+          meshKey: 'plate',
+          materialKey: 'black',
+          worldMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1]),
+          castShadow: true,
+          receiveShadow: false,
+        },
+      ];
+      const selected = {
+        id: 4,
+        kind: 'spot',
+        position: spot.position,
+        direction: spot.direction,
+        color: spot.color,
+        intensity: 10,
+        range: 10,
+        innerConeCos: 0.9,
+        outerConeCos: 0.75,
+        castShadow: true,
+        shadowNear: 0.1,
+        shadowDistance: 10,
+        volumetricShadowEntity: 51,
+      } as const;
+      const other = {
+        ...selected,
+        id: 8,
+        position: [-2, 0, 2],
+        direction: [1, 0, -1],
+        volumetricShadowEntity: 52,
+      } as const;
+      const read = async (lights: readonly KernelStandardLightInput[], ticket: number) => {
+        renderer
+          .renderFrame({
+            width: 64,
+            height: 64,
+            camera: makeCamera(),
+            lights,
+            objects,
+            readbackTicketId: ticket,
+          })
+          .unwrap();
+        const { pixels } = (await renderer.readbackTicket(ticket)).unwrap();
+        const i = (32 * 64 + 32) * 4;
+        return [pixels[i] ?? 0, pixels[i + 1] ?? 0] as const;
+      };
+      const lit = await read([other], 9701);
+      const second = await read([other, selected], 9702);
+      const first = await read([selected, other], 9703);
+      const removed = await read([other], 9704);
+      expect(lit[0]).toBeGreaterThan(20);
+      expect(lit[1]).toBeGreaterThan(10);
+      for (const pixel of [second, first]) {
+        expect(pixel[0]).toBeLessThan(lit[0] * 0.2);
+        expect(Math.abs(pixel[1] - lit[1])).toBeLessThanOrEqual(2);
+      }
+      expect(Math.abs(removed[0] - lit[0])).toBeLessThanOrEqual(2);
+      // An authored 8³ field must keep its original sampling convention.
+      for (const samplingMode of [0, 1, 2, 3] as const) {
+        vol.setMedia([
+          { ...medium, samplingMode, densityTextureId: density, densityLogicalDepth: 8 },
+        ]);
+        const open = await read([other], 9710 + samplingMode * 2);
+        const blocked = await read([other, selected], 9711 + samplingMode * 2);
+        expect(open[0]).toBeGreaterThan(20);
+        expect(blocked[0]).toBeLessThan(open[0] * 0.2);
+        expect(Math.abs(blocked[1] - open[1])).toBeLessThanOrEqual(2);
+      }
+      renderer.setFeatureEnabled(vol.featureName, false);
+      await read([other, selected], 9720);
+      expect(renderer.getExecutedPassNames().filter((name) => name.startsWith('volume-'))).toEqual(
+        [],
+      );
+    } finally {
+      vol.dispose();
+      kernel.assets.destroyTexture(density);
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('scatters multiple scene localLights (PointLight + SpotLight) with per-light HG phase on real Dawn GPU', async () => {
+    const kernel = await createDawnKernel();
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const vol = createFroxelVolumetricFogFeature(kernel.assets, {
+      hdrFormat: 'rgba16float',
+      historyPool: renderer.historyPool,
+      renderWidth: 64,
+      renderHeight: 64,
+      froxelTileSize: 8,
+      depthSlices: 16,
+      initialMedia: [
+        {
+          boundsMin: [-12, -4, -14],
+          boundsMax: [12, 8, 4],
+          extinction: [0.08, 0.08, 0.08],
+          albedo: [1, 1, 1],
+          emission: [0, 0, 0],
+          anisotropy: 0.55,
+          maxDistance: 30,
+          lightKind: 'directional',
+          lightColor: [0, 0, 0],
+          lightIntensity: 0,
+          localLights: [
+            {
+              kind: 'point',
+              position: [-3, 0, -4],
+              color: [1, 0.05, 0.02],
+              intensity: 18,
+              range: 5,
+              decay: 2,
+            },
+            {
+              kind: 'spot',
+              position: [3, 2.5, -4],
+              direction: [0, -1, 0],
+              color: [0.02, 0.7, 1],
+              intensity: 28,
+              range: 6,
+              decay: 2,
+              innerCos: 0.85,
+              outerCos: 0.5,
+            },
+          ],
+        },
+      ],
+    }).unwrap();
+    renderer.registerFeature(vol.feature);
+
+    try {
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: makeCamera(),
+          lights: [],
+          objects: [],
+          readbackTicketId: 9401,
+        })
+        .unwrap();
+      const img = (await renderer.readbackTicket(9401)).unwrap();
+      // Left side near red PointLight (-3, 0, -4) should be strongly red-dominant;
+      // Right side near cyan SpotLight (+3, 2.5, -4) should be strongly cyan/blue-dominant.
+      const leftPx = (32 * 64 + 14) * 4;
+      const rightPx = (32 * 64 + 50) * 4;
+      const leftR = img.pixels[leftPx] ?? 0;
+      const leftB = img.pixels[leftPx + 2] ?? 0;
+      const rightR = img.pixels[rightPx] ?? 0;
+      const rightB = img.pixels[rightPx + 2] ?? 0;
+      expect(leftR).toBeGreaterThan(25);
+      expect(leftR).toBeGreaterThan(leftB * 2);
+      expect(rightB).toBeGreaterThan(25);
+      expect(rightB).toBeGreaterThan(rightR * 2);
+    } finally {
+      vol.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('skips oblique-clipped planar mirror views without poisoning main-view temporal history (Dawn GPU)', async () => {
+    const kernel = await createDawnKernel();
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const vol = createFroxelVolumetricFogFeature(kernel.assets, {
+      hdrFormat: 'rgba16float',
+      historyPool: renderer.historyPool,
+      renderWidth: 64,
+      renderHeight: 64,
+      froxelTileSize: 8,
+      depthSlices: 16,
+      initialMedia: [
+        {
+          extinction: [0.1, 0.1, 0.1],
+          albedo: [0.95, 0.9, 0.85],
+          anisotropy: 0.2,
+          maxDistance: 30,
+          lightKind: 'directional',
+          lightDirection: [0, -1, 0],
+          lightColor: [1, 0.9, 0.7],
+          lightIntensity: 1.5,
+        },
+      ],
+    }).unwrap();
+    renderer.registerFeature(vol.feature);
+
+    try {
+      const mainCam = makeCamera([0, 2, 6]);
+      // Frame 1: Normal main view renders bright scattered volumetric fog.
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: mainCam,
+          lights: [],
+          objects: [],
+          readbackTicketId: 9501,
+        })
+        .unwrap();
+      const main1 = (await renderer.readbackTicket(9501)).unwrap();
+
+      // Frame 2: Planar reflection capture with mirrored camera and fogStartsAtMirror: true.
+      // Must skip froxel fog completely so mirror output stays clean and main history is untouched.
+      const mirrorCam = {
+        ...makeCamera([0, -2, 6]),
+        fogStartsAtMirror: true,
+      };
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: mirrorCam,
+          lights: [],
+          objects: [],
+          readbackTicketId: 9502,
+        })
+        .unwrap();
+      const mirrorImg = (await renderer.readbackTicket(9502)).unwrap();
+
+      // Frame 3: Main view resumes and must match Frame 1 smoothly without mirror history bleed.
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: mainCam,
+          lights: [],
+          objects: [],
+          readbackTicketId: 9503,
+        })
+        .unwrap();
+      const main2 = (await renderer.readbackTicket(9503)).unwrap();
+
+      const centerPx = (32 * 64 + 32) * 4;
+      expect(main1.pixels[centerPx]).toBeGreaterThan(25);
+      expect(mirrorImg.pixels[centerPx]).toBe(0);
+      expect(mirrorImg.pixels[centerPx + 1]).toBe(0);
+      expect(mirrorImg.pixels[centerPx + 2]).toBe(0);
+      expect(Math.abs((main2.pixels[centerPx] ?? 0) - (main1.pixels[centerPx] ?? 0))).toBeLessThan(
+        12,
+      );
+    } finally {
+      vol.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('normalizes ECS primary scattering once while preserving legacy density and light inputs', async () => {
+    const kernel = await createDawnKernel();
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const texture = kernel.assets
+      .createTexture(
+        {
+          width: 8,
+          height: 8,
+          arrayLayerCount: 8,
+          dimension: '3d',
+          format: TEXTURE_FORMAT_RGBA8_UNORM,
+        },
+        new Uint8Array(8 * 8 * 8 * 4).fill(255),
+      )
+      .unwrap();
+    const base: FroxelVolumetricMediumInput = {
+      boundsMin: [-3, -3, -1],
+      boundsMax: [3, 3, 1],
+      extinction: [0.12, 0.12, 0.12],
+      albedo: [1, 1, 1],
+      anisotropy: 0,
+      maxDistance: 12,
+      lightKind: 'directional',
+      lightIntensity: 1,
+      lightColor: [1, 1, 1],
+      lightDirection: [0, -1, 0],
+      samplingMode: 3,
+    };
+    const vol = createFroxelVolumetricFogFeature(kernel.assets, {
+      hdrFormat: 'rgba16float',
+      historyPool: renderer.historyPool,
+      logicalDepth: 8,
+      initialMedia: [base],
+    }).unwrap();
+    vol.configureExtent(64, 64);
+    renderer.registerFeature(vol.feature);
+    try {
+      let ticket = 9800;
+      const read = async (medium: FroxelVolumetricMediumInput) => {
+        vol.setMedia([medium]);
+        const readbackTicketId = ++ticket;
+        renderer
+          .renderFrame({
+            width: 64,
+            height: 64,
+            camera: makeCamera(),
+            lights: [],
+            objects: [],
+            readbackTicketId,
+          })
+          .unwrap();
+        const p = (await renderer.readbackTicket(readbackTicketId)).unwrap().pixels;
+        return p[(32 * 64 + 32) * 4] ?? 0;
+      };
+      for (const samplingMode of [0, 1, 2, 3] as const) {
+        const medium = { ...base, samplingMode, densityTextureId: texture, densityLogicalDepth: 8 };
+        const legacy = await read(medium);
+        const physical = await read({ ...medium, primaryLightUnits: 'photometric' });
+        const expected = await read({ ...medium, lightIntensity: 1 / (4 * Math.PI) });
+        expect(legacy).toBeGreaterThan(80);
+        expect(physical).toBeGreaterThan(5);
+        expect(Math.abs(physical - expected)).toBeLessThanOrEqual(2);
+      }
+      const light = {
+        position: [0, 2, 0],
+        color: [1, 1, 1],
+        intensity: 4,
+        range: 8,
+        decay: 2,
+      } as const;
+      const spot = { ...light, direction: [0, -1, 0], innerCos: 0.8, outerCos: 0.5 } as const;
+      for (const kind of ['point', 'spot', 'point-spot'] as const) {
+        const primary = await read({
+          ...base,
+          lightKind: kind,
+          pointLight: light,
+          spotLight: spot,
+          primaryLightUnits: 'photometric',
+        });
+        const locals = await read({
+          ...base,
+          lightIntensity: 0,
+          localLights: [
+            ...(kind === 'spot' ? [] : [{ ...light, kind: 'point' as const }]),
+            ...(kind === 'point' ? [] : [{ ...spot, kind: 'spot' as const }]),
+          ],
+        });
+        // The local-light loop adds its existing 0.16 m² distance floor.
+        expect(locals).toBeGreaterThan(5);
+        expect(Math.abs(primary - locals)).toBeLessThanOrEqual(3);
+      }
+      // A global sun is already physical. Selecting the new units must not
+      // apply a second normalization or carry the previous medium's history.
+      const global = { ...base, boundsMin: undefined, boundsMax: undefined };
+      const oldGlobal = await read(global);
+      expect(oldGlobal).toBeGreaterThan(5);
+      expect(
+        Math.abs((await read({ ...global, primaryLightUnits: 'photometric' })) - oldGlobal),
+      ).toBeLessThanOrEqual(1);
+      renderer.setFeatureEnabled(vol.featureName, false);
+      await read(base);
+      expect(renderer.getExecutedPassNames().filter((name) => name.startsWith('volume-'))).toEqual(
+        [],
+      );
+    } finally {
+      vol.dispose();
+      kernel.assets.destroyTexture(texture);
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('adds UE 5.9 isotropic SkyLight ambient in-scattering in shadowed volumes on real Dawn GPU', async () => {
+    const kernel = await createDawnKernel();
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const vol = createFroxelVolumetricFogFeature(kernel.assets, {
+      hdrFormat: 'rgba16float',
+      historyPool: renderer.historyPool,
+      renderWidth: 64,
+      renderHeight: 64,
+      froxelTileSize: 8,
+      depthSlices: 16,
+      initialMedia: [
+        {
+          extinction: [0.12, 0.12, 0.12],
+          albedo: [1, 1, 1],
+          emission: [0, 0, 0],
+          anisotropy: 0.0,
+          maxDistance: 30,
+          lightKind: 'directional',
+          lightDirection: [0, -1, 0],
+          lightColor: [1, 1, 1],
+          lightIntensity: 0,
+        },
+      ],
+    }).unwrap();
+    renderer.registerFeature(vol.feature);
+
+    try {
+      // Frame 1: Shadowed / zero direct light and no skylight -> black volume.
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: makeCamera(),
+          lights: [],
+          objects: [],
+          readbackTicketId: 9601,
+        })
+        .unwrap();
+      const noSkyImg = (await renderer.readbackTicket(9601)).unwrap();
+
+      // Frame 2: Same zero direct light, with cool blue SkyLight -> ambient sky scattering lifts shadowed air.
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: makeCamera(),
+          lights: [],
+          skylight: {
+            skyColor: [0.35, 0.65, 1.0],
+            groundColor: [0.25, 0.35, 0.5],
+            intensity: 4.0,
+          },
+          objects: [],
+          readbackTicketId: 9602,
+        })
+        .unwrap();
+      const withSkyImg = (await renderer.readbackTicket(9602)).unwrap();
+
+      const centerPx = (32 * 64 + 32) * 4;
+      expect(noSkyImg.pixels[centerPx]).toBe(0);
+      expect(noSkyImg.pixels[centerPx + 2]).toBe(0);
+      const skyR = withSkyImg.pixels[centerPx] ?? 0;
+      const skyB = withSkyImg.pixels[centerPx + 2] ?? 0;
+      expect(skyB).toBeGreaterThan(20);
+      expect(skyB).toBeGreaterThan(skyR);
     } finally {
       vol.dispose();
       renderer.dispose();

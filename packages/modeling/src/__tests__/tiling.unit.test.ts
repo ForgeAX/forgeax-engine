@@ -53,7 +53,7 @@ describe('cleanup.tiling: Delaunay flips and needle collapses on a triangle tili
   it('keeps feature curves: a sharp box keeps every sharp edge', { timeout: 120000 }, () => {
     const m = model();
     m.box({ size: [1, 0.2, 0.2], segments: [12, 3, 3] });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     m.triangulate(sel.all());
     const sharp = sharpEdges(m);
     m.cleanup.tiling(undefined, { maxError: 0.001 });

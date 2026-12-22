@@ -20,6 +20,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <sys/sysctl.h>
 #include <malloc/malloc.h>
 #include <pthread/qos.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@
 #elif defined(__ANDROID__)
 #include <android/api-level.h>
 #include <android/log.h>
+#include <unistd.h>
 #include <malloc.h>
 #include <stdlib.h>
 #include <sys/system_properties.h>
@@ -2962,6 +2964,27 @@ bool V8Host::InstallHostObject(v8::Local<v8::Context> ctx) {
             v8::String::NewFromUtf8(isolate_, HostArchName()).ToLocalChecked())
       .Check();
   unsigned int cores = std::thread::hardware_concurrency();
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+  if (!config_.is_worker) {
+    // Physical RAM is an observation, never a process allocation budget.
+    double ram_bytes = 0;
+#if defined(__ANDROID__)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) ram_bytes = static_cast<double>(pages) * page_size;
+#else
+    uint64_t total = 0;
+    size_t length = sizeof(total);
+    if (sysctlbyname("hw.memsize", &total, &length, nullptr, 0) == 0) ram_bytes = total;
+#endif
+    if (ram_bytes > 0) {
+      host_obj->Set(ctx, v8::String::NewFromUtf8Literal(isolate_, "memoryGiB"),
+                    v8::Number::New(isolate_, ram_bytes / 1073741824.0)).Check();
+    }
+    host_obj->Set(ctx, v8::String::NewFromUtf8Literal(isolate_, "observedLogicalCores"),
+                  v8::Integer::NewFromUnsigned(isolate_, cores)).Check();
+  }
+#endif
   if (cores == 0) cores = 2;
   host_obj
       ->Set(ctx,

@@ -1,3 +1,5 @@
+export * from './vsm-attribution.js';
+export * from './vsm-budget-feedback.js';
 export * from './vsm-controller.js';
 export * from './vsm-graph-passes.js';
 export * from './vsm-math.js';

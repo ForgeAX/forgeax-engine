@@ -1862,4 +1862,105 @@ mod tests {
             .unwrap_or_else(|error| panic!("{name} WGSL validation failed: {error}"));
         }
     }
+
+    #[test]
+    fn blas_prefer_update_refits_moved_vertices_on_real_gpu() {
+        let Ok(harness) = pollster::block_on(GpuHarness::create()) else {
+            return;
+        };
+        let vb = harness.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("refit test vb"),
+            size: std::mem::size_of_val(&UNIT_TRIANGLE) as u64,
+            usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        harness
+            .queue
+            .write_buffer(&vb, 0, bytemuck::cast_slice(&UNIT_TRIANGLE));
+        let size = unit_triangle_size(wgpu::AccelerationStructureGeometryFlags::OPAQUE);
+        let blas = harness.device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: Some("refit test blas"),
+                flags: wgpu::AccelerationStructureFlags::ALLOW_UPDATE
+                    | wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
+                update_mode: wgpu::AccelerationStructureUpdateMode::PreferUpdate,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles {
+                descriptors: vec![size.clone()],
+            },
+        );
+        let tlas = harness.make_default_tlas("refit test tlas", &blas, 7);
+
+        let make_entry = || wgpu::BlasBuildEntry {
+            blas: &blas,
+            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                size: &size,
+                vertex_buffer: &vb,
+                first_vertex: 0,
+                vertex_stride: 12,
+                index_buffer: None,
+                first_index: None,
+                transform_buffer: None,
+                transform_buffer_offset: None,
+            }]),
+        };
+
+        let ray_at = |x: f32| InputRay {
+            origin_t_min: [x, 0.0, 2.0, 0.01],
+            direction_t_max: [0.0, 0.0, -1.0, 10.0],
+            flags_mask: [0, 0xff, 0, 0],
+        };
+        let shift_x = |dx: f32| -> [f32; 9] {
+            let mut out = UNIT_TRIANGLE;
+            out[0] += dx;
+            out[3] += dx;
+            out[6] += dx;
+            out
+        };
+
+        let entry = make_entry();
+
+        // Frame 1: initial full Build centered at x = 0.
+        let obs1 = harness
+            .query_observations("refit frame1", &tlas, &[ray_at(0.0), ray_at(5.0)], None, |enc| {
+                enc.build_acceleration_structures(std::iter::once(&entry), std::iter::once(&tlas));
+            })
+            .expect("frame 1 build + trace must succeed");
+        assert_eq!(obs1[0].kind, 1, "frame 1 ray at x=0 must hit");
+        assert!((obs1[0].t - 2.0).abs() < 1e-3);
+        assert_eq!(obs1[1].kind, 0, "frame 1 ray at x=5 must miss");
+
+        // Frame 2: move vertices +5.0 along X and invoke hardware BLAS Update (refit).
+        let shifted5 = shift_x(5.0);
+        harness
+            .queue
+            .write_buffer(&vb, 0, bytemuck::cast_slice(&shifted5));
+        let obs2 = harness
+            .query_observations("refit frame2", &tlas, &[ray_at(0.0), ray_at(5.0)], None, |enc| {
+                enc.build_acceleration_structures(std::iter::once(&entry), std::iter::once(&tlas));
+            })
+            .expect("frame 2 refit + trace must succeed");
+        assert_eq!(obs2[0].kind, 0, "frame 2 ray at old x=0 must miss after refit");
+        assert_eq!(obs2[1].kind, 1, "frame 2 ray at shifted x=5 must hit after refit");
+        assert!((obs2[1].t - 2.0).abs() < 1e-3);
+
+        // Frame 3: BLAS-only refit pass (exercises Metal update_scratch_size == 0 path), then TLAS build.
+        let shifted10 = shift_x(10.0);
+        harness
+            .queue
+            .write_buffer(&vb, 0, bytemuck::cast_slice(&shifted10));
+        harness
+            .submit_checked("refit frame3 blas-only", |enc| {
+                enc.build_acceleration_structures(std::iter::once(&entry), std::iter::empty());
+            })
+            .expect("BLAS-only refit must succeed");
+        let obs3 = harness
+            .query_observations("refit frame3 tlas", &tlas, &[ray_at(5.0), ray_at(10.0)], None, |enc| {
+                enc.build_acceleration_structures(std::iter::empty(), std::iter::once(&tlas));
+            })
+            .expect("frame 3 trace after BLAS-only refit must succeed");
+        assert_eq!(obs3[0].kind, 0, "frame 3 ray at old x=5 must miss");
+        assert_eq!(obs3[1].kind, 1, "frame 3 ray at shifted x=10 must hit");
+        assert!((obs3[1].t - 2.0).abs() < 1e-3);
+    }
 }

@@ -32,15 +32,8 @@ freeform = [
     "forgeax-modeling-kernel/freeform",
     "forgeax-modeling-kernel-protocol/freeform",
 ]
-brep = [
-    "nurbs",
-    "quad",
-    "forgeax-modeling-kernel/brep",
-    "forgeax-modeling-kernel-protocol/brep",
-]
 quad = [
-    "nurbs",
-    "brep",
+    "runtime-poly",
     "forgeax-modeling-kernel/quad",
     "forgeax-modeling-kernel-protocol/quad",
 ]
@@ -49,21 +42,14 @@ drawing = [
     "forgeax-modeling-kernel/drawing",
     "forgeax-modeling-kernel-protocol/drawing",
 ]
-font = [
-    "runtime-poly",
-    "forgeax-modeling-kernel/font",
-    "forgeax-modeling-kernel-protocol/font",
-]
 full = [
     "runtime-poly",
     "rpc-mesh",
     "bake",
     "nurbs",
     "freeform",
-    "brep",
     "quad",
     "drawing",
-    "font",
     "forgeax-modeling-kernel-protocol/full",
 ]
 

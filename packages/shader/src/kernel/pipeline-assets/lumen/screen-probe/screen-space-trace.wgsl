@@ -36,7 +36,7 @@ fn trace_screen_space_hzb(
   if (p1_raw.w <= 0.05) {
     let denom = p0.w - p1_raw.w;
     if (denom > 1e-4) {
-      let scale = clamp((p0.w - 0.08) / denom, 0.0, 1.0);
+      let scale = saturate((p0.w - 0.08) / denom);
       end_t = max_dist * scale;
       p1 = mix(p0, p1_raw, scale);
     }
@@ -57,7 +57,7 @@ fn trace_screen_space_hzb(
 
   let max_mip = min(i32(textureNumLevels(t_hzb)) - 1, 3);
   var mip = 0;
-  var cur_px = 1.0 + clamp(jitter, 0.0, 1.0);
+  var cur_px = 1.0 + saturate(jitter);
   var prev_ray_z = ndc0.z;
   var saw_blocker = false;
   var exited_viewport = false;
@@ -103,20 +103,24 @@ fn trace_screen_space_hzb(
     // Mip 0 candidate hit: refine against full-res scene depth with world-space thickness check.
     let dp = clamp(vec2<i32>(uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
     let sd = textureLoad(t_depth, dp, 0);
-    if (sd > 0.0 && ray_z <= sd) {
-      let t_frac = (s * p0.w) / max(mix(p1.w, p0.w, s), 1e-5);
-      let t = end_t * t_frac;
-      let wp = origin_w + ray_dir * t;
-      let swp = lumen_reconstruct_world(uv, sd, u.inv_view_proj);
-      let world_err = length(swp - wp);
-      let thickness = clamp(0.03 + t * 0.025, 0.03, 0.20);
-      if (world_err < thickness && dot(swp - origin_w, ray_dir) > 0.015) {
-        res.hit = true;
-        res.uv = uv;
-        res.hit_dist = t;
-        res.hit_pos = swp;
-        res.cleared_dist = t;
-        return res;
+    if (sd > 0.0 && step_min_z <= sd) {
+      if (ray_z <= sd) {
+        let t_frac = (s * p0.w) / max(mix(p1.w, p0.w, s), 1e-5);
+        let t = end_t * t_frac;
+        let wp = origin_w + ray_dir * t;
+        let swp = lumen_reconstruct_world(uv, sd, u.inv_view_proj);
+        let world_err = length(swp - wp);
+        let thickness = clamp(0.03 + t * 0.025, 0.03, 0.20);
+        if (world_err < thickness && dot(swp - origin_w, ray_dir) > 0.015) {
+          res.hit = true;
+          res.uv = uv;
+          res.hit_dist = t;
+          res.hit_pos = swp;
+          // Preserve `res.cleared_dist` at the last unoccluded LastAboveSurface step (UE 5.9.0
+          // `LastVisibleHitUVz`) so if the caller rejects this hit (e.g. backface / history
+          // mismatch), HWRT resumes strictly before the rejected hit instead of skipping past it.
+          return res;
+        }
       }
       saw_blocker = true;
     }

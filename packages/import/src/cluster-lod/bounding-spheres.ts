@@ -12,7 +12,7 @@ function inflateRadiusF32(rawRadius: number): number {
   return Math.fround(rawRadius * F32_RELATIVE_PAD + F32_ABSOLUTE_PAD);
 }
 
-function findExtremalPair(positions: Float32Array, ids: readonly number[]): [number, number] {
+function findExtremalPair(positions: ArrayLike<number>, ids: readonly number[]): [number, number] {
   const first = ids[0] as number;
   let minX = first;
   let maxX = first;
@@ -58,7 +58,7 @@ function findExtremalPair(positions: Float32Array, ids: readonly number[]): [num
  * conservatively enclose every referenced vertex in `positions`.
  */
 export function computeVertexBoundingSphere(
-  positions: Float32Array,
+  positions: ArrayLike<number>,
   vertexIds: Iterable<number>,
 ): BoundingSphere {
   const ids = [...vertexIds];

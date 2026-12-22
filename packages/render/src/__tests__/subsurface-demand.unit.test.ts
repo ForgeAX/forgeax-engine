@@ -192,4 +192,41 @@ describe('subsurface publication demand & 16-profile compact ID assignment (Wave
     expect(recordedMaterials.get(Number(matB))?.compactSubsurfaceProfileId).toBe(1);
     ecsSource.dispose();
   });
+
+  it('discovers subsurface profiles from MeshAsset materialSlots[].defaultMaterial when MeshRenderer.materials is empty', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const sssMat = assets
+      .create(
+        Materials.standard({
+          baseColor: [1, 0.82, 0.76, 1],
+          profileShapeMm: [4.5, 1.8, 0.9],
+          scatterMask: 0.9,
+        }),
+      )
+      .unwrap();
+    const baseBox = createBoxGeometry(1, 1, 1).unwrap();
+    const boxWithDefaultMat = assets
+      .create({
+        ...baseBox,
+        materialSlots: [{ slotName: 'skin', defaultMaterial: sssMat }],
+      })
+      .unwrap();
+
+    world
+      .spawn(
+        { component: Transform, data: { pos: new Float32Array([0, 0, 0]) } },
+        { component: MeshFilter, data: { assetHandle: boxWithDefaultMat } },
+        { component: MeshRenderer, data: { materials: [] } },
+      )
+      .unwrap();
+
+    const source = new EcsSceneSource();
+    const profiles = source.extractSubsurfaceProfiles?.(world) ?? [];
+    expect(profiles).toHaveLength(1);
+    const parsed = readSubsurfaceMaterialKey(assets.read(sssMat).unwrap());
+    expect(parsed).toBeDefined();
+    expect(profiles[0]?.key).toBe(parsed?.key);
+    assets.dispose();
+  });
 });

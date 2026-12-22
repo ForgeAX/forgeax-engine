@@ -192,9 +192,9 @@ export function sourceAuthority(file) {
   const owner = file.split('/')[1];
   const sourceFile = file.replace('/dist/', '/src/').replace(/\.[cm]?js$/, '.ts');
   const engineFacade = /^packages\/engine\/dist\/facades\/(.+)\.mjs$/.exec(file)?.[1];
+  const engineCliEntry = file === 'packages/engine/dist/bin/forgeax.mjs';
   const engineToolEntry =
-    file === 'packages/engine/dist/bin/forgeax.mjs' ||
-    (engineFacade && isBuildTool(`@forgeax/engine/${engineFacade}`));
+    engineCliEntry || (engineFacade && isBuildTool(`@forgeax/engine/${engineFacade}`));
   const tool = TOOL_OWNERS.has(owner) || NODE_TOOL_ENTRIES.has(sourceFile);
   return {
     tools:
@@ -204,6 +204,7 @@ export function sourceAuthority(file) {
       [...TOOL_SOURCE_SCOPES.keys()].some((prefix) => sourceFile.startsWith(prefix)),
     environment:
       tool ||
+      engineCliEntry ||
       HOST_ENVIRONMENT_ENTRIES.has(sourceFile) ||
       [...NODE_SOURCE_SCOPES.keys()].some((prefix) => sourceFile.startsWith(prefix)),
     metadata: owner?.startsWith('vite-plugin-') === true,

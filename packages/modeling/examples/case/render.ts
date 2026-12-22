@@ -4,19 +4,9 @@ import {
   createMaterialLoader,
 } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import {
-  EditMesh,
-  encodeSnapshot,
-  type FaceSelector,
-  type Model,
-  measureUv,
-  model,
-  NONE,
-  type StandardMaterialOptions,
-  sel,
-  type TextureSink,
-  uvCheckerTexture,
-} from '@forgeax/engine-modeling';
+import { EditMesh, encodeSnapshot, measureUv, NONE } from '@forgeax/engine-modeling/recipes';
+import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type StandardMaterialOptions, type TextureSink, uvCheckerTexture } from '@forgeax/engine-modeling/bake';
 import { validateCookedMaterialRecord } from '@forgeax/engine-pack';
 import {
   createRuntimePackPublication,
@@ -133,7 +123,7 @@ export function frameSnapshot(snapshot: Uint8Array, direction?: readonly number[
 export function stateMesh(snapshot: Uint8Array, highlight?: FaceSelector): MeshAsset {
   const view = model();
   view.append(snapshot);
-  if (highlight !== undefined && view.count(highlight) > 0) view.assign(highlight, 'highlight');
+  if (highlight !== undefined && view.count(highlight) > 0) view.attributes(highlight, { material: 'highlight' });
   view.uv.project({ mode: 'box', scale: 0.5 });
   const out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });
   if (!out.ok) throw out.error;
@@ -149,7 +139,7 @@ export function labelMesh(m: Model): { mesh: MeshAsset; legend: string[] } {
     .inspect()
     .labels.filter((l) => Object.values(l.roles).some((n) => n > 0))
     .map((l) => l.label);
-  for (const label of legend) view.assign(sel.createdBy(label), `label:${label}`);
+  for (const label of legend) view.attributes(sel.createdBy(label), { material: `label:${label}` });
   view.uv.project({ mode: 'box', scale: 0.5 });
   const out = view.toMesh({ normals: { mode: 'weighted' } });
   if (!out.ok) throw out.error;
@@ -159,7 +149,7 @@ export function labelMesh(m: Model): { mesh: MeshAsset; legend: string[] } {
 export function highlighted(m: Model, selector: FaceSelector): MeshAsset {
   const view = model();
   view.append(m.snapshot());
-  view.assign(selector, 'highlight');
+  view.attributes(selector, { material: 'highlight' });
   view.uv.project({ mode: 'box', scale: 0.5 });
   const out = view.toMesh({ normals: { mode: 'weighted' } });
   if (!out.ok) throw out.error;
@@ -182,7 +172,7 @@ export function touched(step: RecordedStep): FaceSelector | undefined {
   return selector.domain === 'edge'
     ? (selector as unknown as { toFaces(): FaceSelector }).toFaces()
     : selector.domain === 'face'
-      ? (selector as FaceSelector)
+      ? (selector as unknown as FaceSelector)
       : undefined;
 }
 
@@ -200,7 +190,7 @@ export function checkerTexture(size = 1024, cells = 32): TextureAsset {
 export function checkerMesh(snapshot: Uint8Array): MeshAsset {
   const view = model();
   view.append(snapshot);
-  view.assign(sel.all(), CHECKER_SLOT);
+  view.attributes(sel.all(), { material: CHECKER_SLOT });
   const out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });
   if (!out.ok) throw out.error;
   return out.value.mesh;
@@ -782,7 +772,7 @@ export async function publishMaterials(
   return handles;
 }
 
-/** One history.json step, as examples/CASES.md describes it. */
+/** One history.json step, as examples/README.md describes it. */
 export function historyStep(step: RecordedStep & { readonly line: number }, n: number) {
   return {
     n,

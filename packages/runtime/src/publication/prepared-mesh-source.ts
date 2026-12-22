@@ -571,6 +571,14 @@ function extractInactiveMemberRow(
       ? {
           transforms: inst.value.transforms.slice(),
           instanceCount: Math.floor(inst.value.transforms.length / 16),
+          ...(inst.value.colors.length > 0 ? { colors: inst.value.colors.slice() } : {}),
+          ...(inst.value.numCustomDataFloats > 0
+            ? { numCustomDataFloats: inst.value.numCustomDataFloats }
+            : {}),
+          ...(inst.value.customData.length > 0
+            ? { customData: inst.value.customData.slice() }
+            : {}),
+          ...(inst.value.randomSeed > 0 ? { randomSeed: inst.value.randomSeed } : {}),
         }
       : undefined;
   const row: RenderableSnapshot = {

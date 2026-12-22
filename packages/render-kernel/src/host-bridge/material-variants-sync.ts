@@ -1,29 +1,23 @@
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
-
-// Built-in 4-BGL custom surface shader variants for ECS material features that
-// extend standard PBR / unlit shading without modifying the core render-kernel:
-//   - Triplanar world/object-space projection (albedo + normal)
-//   - Object-space normal map decoding with cofactor normal matrix
-//   - Unlit Matcap & view-space Normal / DisplayNormal shading modes
-//   - Energy-conserving thin-walled diffuse transmission (foliage)
-
-import { VERTEX_DISPLACEMENT_WGSL } from '@forgeax/engine-shader';
+import { RENDER_WGSL_ASSETS, VERTEX_DISPLACEMENT_WGSL } from '@forgeax/engine-shader';
+import { kernelLightWalkOpen } from '@forgeax/engine-shader/kernel-srp';
 import { type MaterialAsset, type MaterialValue, RenderQueue } from '@forgeax/engine-types';
 import {
   buildForwardDepthPrepassCustomWgsl,
   buildForwardScreenShadowReceiverWgsl,
   buildKernel4BglCustomDeferredGbufferWgsl,
   buildKernel4BglCustomShadowCasterWgsl,
-  buildKernel4BglCustomSurfaceWgsl,
   FORWARD_SHADOW_COLOR_ENTRY,
   type KernelCustomMaterialLayoutEntry,
   type KernelDepthStencilDesc,
   type KernelResourceKey,
   type KernelSceneSource,
   type KernelStencilFaceState,
-  kernelLightWalkOpen,
   LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
 } from '../core-index.js';
+import {
+  buildKernel4BglCustomSurfaceProgram,
+  type SceneShaderSource,
+} from '../pipeline/shaders.js';
 import type { CustomSurfaceResolution } from './custom-surface-sync.js';
 
 export interface MaterialStencilMeta {
@@ -211,10 +205,10 @@ const MATCAP_FS_WGSL = /* wgsl */ `
   let _mv_vn_raw = (u_view.view_mat * vec4<f32>(geom_n, 0.0)).xyz;
   let _mv_vn_len = length(_mv_vn_raw);
   let _mv_vn = select(vec3<f32>(0.0, 0.0, 1.0), _mv_vn_raw / _mv_vn_len, _mv_vn_len > 1e-6);
-  let _mv_mc_uv = clamp(vec2<f32>(_mv_vn.x * 0.5 + 0.5, 0.5 - _mv_vn.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let _mv_mc_uv = saturate(vec2<f32>(_mv_vn.x * 0.5 + 0.5, 0.5 - _mv_vn.y * 0.5));
   let _mv_mc = textureSample(t_albedo, s_albedo, _mv_mc_uv);
   base = _mv_mc.rgb * u_mat.albedo.rgb * in.tint.rgb;
-  alpha = clamp(_mv_mc.a * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+  alpha = saturate(_mv_mc.a * u_mat.albedo.a * in.tint.a);
 `;
 
 const LIGHT_FUNCTION_PREVIEW_FS_WGSL = /* wgsl */ `
@@ -224,7 +218,7 @@ const LIGHT_FUNCTION_PREVIEW_FS_WGSL = /* wgsl */ `
   let _mv_lf_alpha = smoothstep(0.015, 0.45, _mv_lf_luma);
   let _mv_lf_hue = select(vec3<f32>(0.0), _mv_lf / max(_mv_lf_peak, 1e-4), _mv_lf_peak > 1e-4);
   base = _mv_lf_hue * max(_mv_lf_peak, _mv_lf_luma * 1.25) * u_mat.albedo.rgb * in.tint.rgb;
-  alpha = clamp(_mv_lf_alpha * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+  alpha = saturate(_mv_lf_alpha * u_mat.albedo.a * in.tint.a);
 `;
 
 const LIGHT_FUNCTION_SPHERICAL_PREVIEW_FS_WGSL = /* wgsl */ `
@@ -240,7 +234,7 @@ const LIGHT_FUNCTION_SPHERICAL_PREVIEW_FS_WGSL = /* wgsl */ `
   let _mv_lf_alpha = smoothstep(0.015, 0.45, _mv_lf_luma);
   let _mv_lf_hue = select(vec3<f32>(0.0), _mv_lf / max(_mv_lf_peak, 1e-4), _mv_lf_peak > 1e-4);
   base = _mv_lf_hue * max(_mv_lf_peak, _mv_lf_luma * 1.25) * u_mat.albedo.rgb * in.tint.rgb;
-  alpha = clamp(_mv_lf_alpha * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+  alpha = saturate(_mv_lf_alpha * u_mat.albedo.a * in.tint.a);
 `;
 
 const VIEW_NORMAL_HELPERS_WGSL = RENDER_WGSL_ASSETS['ecs/material-variants/view-normal-helpers'];
@@ -249,14 +243,14 @@ const VIEW_NORMAL_FS_WGSL = /* wgsl */ `
   let _mv_vn_raw = (u_view.view_mat * vec4<f32>(geom_n, 0.0)).xyz;
   let _mv_vn_len = length(_mv_vn_raw);
   let _mv_vn = select(vec3<f32>(0.0, 0.0, 1.0), _mv_vn_raw / _mv_vn_len, _mv_vn_len > 1e-6);
-  let _mv_enc = clamp(_mv_vn * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+  let _mv_enc = saturate(_mv_vn * 0.5 + vec3<f32>(0.5));
   let _mv_lin = vec3<f32>(
     _mv_srgb_to_linear_ch(_mv_enc.x),
     _mv_srgb_to_linear_ch(_mv_enc.y),
     _mv_srgb_to_linear_ch(_mv_enc.z),
   );
   base = select(_mv_enc, _mv_lin, u_mat.extra[0].x > 2.5);
-  alpha = clamp(u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+  alpha = saturate(u_mat.albedo.a * in.tint.a);
 `;
 
 const TRIPLANAR_FS_WGSL = /* wgsl */ `
@@ -274,7 +268,7 @@ const TRIPLANAR_FS_WGSL = /* wgsl */ `
   let _tp_cz = textureSample(t_albedo, s_albedo, _tp_pos.xy);
   let _tp_c = _tp_cx * _tp_w.x + _tp_cy * _tp_w.y + _tp_cz * _tp_w.z;
   base = _tp_c.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  alpha = clamp(_tp_c.a * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+  alpha = saturate(_tp_c.a * u_mat.albedo.a * in.tint.a);
   let _tp_mrx = textureSample(t_metallic_roughness, s_albedo, _tp_pos.zy);
   let _tp_mry = textureSample(t_metallic_roughness, s_albedo, _tp_pos.xz);
   let _tp_mrz = textureSample(t_metallic_roughness, s_albedo, _tp_pos.xy);
@@ -318,7 +312,7 @@ const OBJECT_NORMAL_FS_WGSL = /* wgsl */ `
 
 const DIFFUSE_TRANSMISSION_FS_WGSL = /* wgsl */ `
   let _dt_mask_a = select(1.0, textureSample(t_occlusion, s_albedo, mat_uv).a, u_mat.extra[1].x > 0.5);
-  let _dt_factor = clamp(u_mat.extra[0].w * _dt_mask_a, 0.0, 1.0);
+  let _dt_factor = saturate(u_mat.extra[0].w * _dt_mask_a);
   let _dt_color = max(u_mat.extra[0].xyz, vec3<f32>(0.0));
   if (u_mat.extra[1].x > 0.5) {
     ao = 1.0;
@@ -340,7 +334,7 @@ ${kernelLightWalkOpen('_dt_i', '_dt_lt', 'in.world_pos')}
       let _dt_rng = _dt_lt.position_range.w;
       if (_dt_rng > 0.0 && _dt_rng < 1e8) {
         let _dt_ratio = _dt_d / _dt_rng;
-        let _dt_win = clamp(1.0 - _dt_ratio * _dt_ratio * _dt_ratio * _dt_ratio, 0.0, 1.0);
+        let _dt_win = saturate(1.0 - _dt_ratio * _dt_ratio * _dt_ratio * _dt_ratio);
         _dt_atten = _dt_atten * _dt_win * _dt_win;
       }
       if (_dt_kind == 2u) {
@@ -348,7 +342,7 @@ ${kernelLightWalkOpen('_dt_i', '_dt_lt', 'in.world_pos')}
         let _dt_cos = dot(-_dt_l, _dt_sdir);
         let _dt_outer = _dt_lt.color_outer_cos.w;
         let _dt_inner = max(_dt_outer + 0.001, _dt_lt.extra.x);
-        let _dt_t = clamp((_dt_cos - _dt_outer) / max(_dt_inner - _dt_outer, 1e-4), 0.0, 1.0);
+        let _dt_t = saturate((_dt_cos - _dt_outer) / max(_dt_inner - _dt_outer, 1e-4));
         _dt_atten = _dt_atten * _dt_t * _dt_t * (3.0 - 2.0 * _dt_t);
       }
     }
@@ -395,7 +389,7 @@ const PARALLAX_FS_WGSL = /* wgsl */ `
   let _px_uv = sample_uv + _px_delta;
   let _px_tex = textureSampleGrad(t_albedo, s_albedo, _px_uv, duv_dx, duv_dy);
   base = _px_tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  alpha = clamp(_px_tex.a * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+  alpha = saturate(_px_tex.a * u_mat.albedo.a * in.tint.a);
   if ((mat_flags & 4u) != 0u) {
     let _px_ns = textureSampleGrad(t_normal, s_albedo, mat_uv + _px_delta, duv_dx, duv_dy).xyz;
     n = decode_tangent_normal(_px_ns, u_mat.normal_extra.xy, geom_n, in.world_t, in.world_b, dpos_dx, dpos_dy, duv_dx, duv_dy, eff_front);
@@ -922,7 +916,7 @@ export class EcsMaterialVariantsSync {
     const colorKey = baseSig;
     const fsEntry = plan.hasVertexDisp ? 'fs_opaque' : 'fs_main';
     if (!this.registered.has(colorKey)) {
-      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+      const wgsl = buildKernel4BglCustomSurfaceProgram({
         skinned: plan.isSkinned,
         extraVec4Count: plan.extraVec4Count,
         unlit: plan.isUnlit,
@@ -1124,7 +1118,7 @@ export class EcsMaterialVariantsSync {
     const f = ds.stencilFront;
     const key = `ecs.variant:stencil:${isUnlit ? 'unlit' : 'pbr'}:${ds.depthWriteEnabled ? 1 : 0}:${ds.depthCompare}:${f?.compare}:${f?.failOp}:${f?.depthFailOp}:${f?.passOp}:${ds.stencilReadMask}:${ds.stencilWriteMask}`;
     if (!this.registered.has(key)) {
-      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+      const wgsl = buildKernel4BglCustomSurfaceProgram({
         skinned: false,
         extraVec4Count: 0,
         unlit: isUnlit,
@@ -1148,7 +1142,7 @@ export class EcsMaterialVariantsSync {
   ): CustomSurfaceResolution | undefined {
     const key = `ecs.variant:depthbias:${isUnlit ? 'unlit' : 'pbr'}:${ds.depthWriteEnabled ? 1 : 0}:${ds.depthCompare}:${ds.depthBias ?? 0}:${ds.depthBiasSlopeScale ?? 0}:${ds.depthBiasClamp ?? 0}`;
     if (!this.registered.has(key)) {
-      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+      const wgsl = buildKernel4BglCustomSurfaceProgram({
         skinned: false,
         extraVec4Count: 0,
         unlit: isUnlit,
@@ -1168,7 +1162,7 @@ export class EcsMaterialVariantsSync {
   private ensureRegistered(
     source: KernelSceneSource,
     key: KernelResourceKey,
-    wgsl: string,
+    wgsl: SceneShaderSource,
     skinned = false,
   ): boolean {
     const k = String(key);
@@ -1189,7 +1183,7 @@ export class EcsMaterialVariantsSync {
   ): CustomSurfaceResolution | undefined {
     const shading = readScalar(values.shading, 0);
     if (shading === 2) {
-      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+      const wgsl = buildKernel4BglCustomSurfaceProgram({
         skinned: false,
         extraVec4Count: 0,
         unlit: true,
@@ -1199,7 +1193,7 @@ export class EcsMaterialVariantsSync {
       return { customShaderKey: SHADER_MATCAP, extraParams: new Float32Array(0) };
     }
     if (shading === 1 || shading === 3) {
-      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+      const wgsl = buildKernel4BglCustomSurfaceProgram({
         skinned: false,
         extraVec4Count: 1,
         unlit: true,
@@ -1217,7 +1211,7 @@ export class EcsMaterialVariantsSync {
       const key = spherical
         ? SHADER_LIGHT_FUNCTION_SPHERICAL_PREVIEW
         : SHADER_LIGHT_FUNCTION_PREVIEW;
-      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+      const wgsl = buildKernel4BglCustomSurfaceProgram({
         skinned: false,
         extraVec4Count: 0,
         unlit: false,
@@ -1239,7 +1233,7 @@ export class EcsMaterialVariantsSync {
     values: Readonly<Record<string, MaterialValue | null | undefined>>,
     triplanarSpace: number,
   ): CustomSurfaceResolution | undefined {
-    const wgsl = buildKernel4BglCustomSurfaceWgsl({
+    const wgsl = buildKernel4BglCustomSurfaceProgram({
       skinned: false,
       extraVec4Count: 1,
       extraVaryings: [{ name: 'local_n', type: 'vec3<f32>' }],
@@ -1257,7 +1251,7 @@ export class EcsMaterialVariantsSync {
   }
 
   private resolveObjectNormal(source: KernelSceneSource): CustomSurfaceResolution | undefined {
-    const wgsl = buildKernel4BglCustomSurfaceWgsl({
+    const wgsl = buildKernel4BglCustomSurfaceProgram({
       skinned: false,
       extraVec4Count: 0,
       extraVaryings: [
@@ -1277,7 +1271,7 @@ export class EcsMaterialVariantsSync {
     source: KernelSceneSource,
     values: Readonly<Record<string, MaterialValue | null | undefined>>,
   ): CustomSurfaceResolution | undefined {
-    const wgsl = buildKernel4BglCustomSurfaceWgsl({
+    const wgsl = buildKernel4BglCustomSurfaceProgram({
       skinned: false,
       extraVec4Count: 2,
       fsSurfaceWgsl: DIFFUSE_TRANSMISSION_FS_WGSL,
@@ -1328,7 +1322,7 @@ export class EcsMaterialVariantsSync {
     const modName = passes?.[0]?.program?.module ?? '';
     const isSkinned = modName.includes('skin');
     const key = isSkinned ? SHADER_PARALLAX_SKINNED : SHADER_PARALLAX;
-    const wgsl = buildKernel4BglCustomSurfaceWgsl({
+    const wgsl = buildKernel4BglCustomSurfaceProgram({
       skinned: isSkinned,
       extraVec4Count: 3,
       extraVaryings: [
@@ -1449,7 +1443,7 @@ export class EcsMaterialVariantsSync {
     const shadowKey = isSkinned ? SHADER_VERTEX_DISP_SHADOW_SKINNED : SHADER_VERTEX_DISP_SHADOW;
     const gbufKey = isSkinned ? SHADER_VERTEX_DISP_GBUFFER_SKINNED : SHADER_VERTEX_DISP_GBUFFER;
     if (!this.registered.has(key)) {
-      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+      const wgsl = buildKernel4BglCustomSurfaceProgram({
         skinned: isSkinned,
         extraVec4Count: 3,
         extraGroup1BindingsWgsl: VERTEX_DISP_EXTRA_BINDINGS_WGSL,

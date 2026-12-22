@@ -1,6 +1,5 @@
 import { expect, it } from 'vitest';
 import { applyPoint, invertRigid } from '../affine';
-import { extractFaces } from '../boolean';
 import { exportMesh } from '../finish';
 import { model } from '../model';
 import { rig } from '../rig';
@@ -18,8 +17,10 @@ it('part meshes export exactly like the whole session with the other faces remov
     tag: 'fh',
   });
   m.box({ size: [0.06, 0.24, 0.006], center: [-0.038, 0, 0], label: 'fh-b', tag: 'fh-b' });
-  m.tag(sel.tag('fh-b'), 'fh');
+  m.attributes(sel.tag('fh-b'), { tag: 'fh' });
   m.box({ size: [0.2, 0.1, 0.1], center: [0.3, 0, 0], label: 'blk', material: 'paint' });
+  m.tessellate((u, v) => [u + 1, v, 0], { across: 2, along: 2, tag: 'fh-b' });
+  m.tessellate((u, v) => [u + 3, v, 0], { across: 2, along: 2 });
   m.uv.project({ mode: 'box', scale: 0.1 });
   const r = rig(m, {
     joints: [
@@ -37,27 +38,21 @@ it('part meshes export exactly like the whole session with the other faces remov
   r.bindRigid(sel.all(), 'root', { part: 'base' });
   r.bindRigid(sel.tag('fh-b'), 'b', { part: 'leaf' });
   const parts = r._resolve().unwrap();
+  const source = m.readSnapshot();
   for (const part of parts) {
     const mat = invertRigid(r.joints[part.joint]?.rest as number[]);
-    const old = m.editMesh.clone();
+    const old = source.clone();
     const keep = new Set(part.faces);
     for (const f of old.faces()) if (!keep.has(f)) old.removeFace(f);
     const a = old.compact().mesh;
     for (const v of a.vertices()) a.setPosition(v, ...applyPoint(mat, a.position(v)));
-    const b = extractFaces(m.editMesh, part.faces).compact().mesh;
-    for (const v of b.vertices()) b.setPosition(v, ...applyPoint(mat, b.position(v)));
-    const ea = exportMesh(a, {});
-    const eb = exportMesh(b, {});
-    if (!ea.ok || !eb.ok) throw new Error('export');
-    expect(Array.from(eb.value.mesh.indices as Uint16Array)).toEqual(
-      Array.from(ea.value.mesh.indices as Uint16Array),
-    );
-    for (const k of Object.keys(ea.value.mesh.attributes))
-      expect(
-        Array.from((eb.value.mesh.attributes as Record<string, Float32Array>)[k] as Float32Array),
-      ).toEqual(
-        Array.from((ea.value.mesh.attributes as Record<string, Float32Array>)[k] as Float32Array),
-      );
-    expect(eb.value.mesh.materialSlots).toEqual(ea.value.mesh.materialSlots);
+    const b = r.partMesh(source, part, mat);
+    // Domain ids stay unchanged. New patches start after the highest id on this part.
+    expect(b.patchCount).toBe(part.name === 'leaf' ? 1 : 2);
+    const expected = exportMesh(a, {}).unwrap();
+    const actual = exportMesh(b, {}).unwrap();
+    expect(actual.mesh).toStrictEqual(expected.mesh);
+    expect(actual.sidecar).toStrictEqual(expected.sidecar);
   }
+  m.dispose();
 });

@@ -1,3 +1,10 @@
+import {
+  type ClusterLodCpuSelectionMode,
+  type ClusterLodGpuTraversalMode,
+  type ClusterLodMotionHistoryMode,
+  DEFAULT_LIGHT_SHAFTS_PROFILE,
+  type KernelStandardLightShaftsProfile,
+} from '@forgeax/engine-shader/kernel-srp';
 import type { RenderPipelineAsset } from '@forgeax/engine-types';
 import { type AmbientOcclusionSettings, DEFAULT_AMBIENT_OCCLUSION_METHOD } from './ssao-config.js';
 export type RenderExtent = Readonly<
@@ -130,10 +137,18 @@ export type StandardLumenHwrtGi = {
   readonly lightingMode?: StandardGiLumenLightingMode | undefined;
   readonly surfaceCacheAtlasSize?: number | undefined;
   readonly surfaceCacheMaxCapturesPerFrame?: number | undefined;
+  readonly surfaceCacheMaxLightsPerTile?: 1 | 2 | 4 | 8 | 16 | 32 | undefined;
+  readonly radiosityEnabled?: boolean | undefined;
   readonly reflectionsEnabled?: boolean | undefined;
   readonly raysPerProbe?: 1 | 2 | 3 | 4 | undefined;
   readonly maxReflectionBounces?: 1 | 2 | undefined;
   readonly skyColor?: readonly [number, number, number] | undefined;
+  readonly farFieldEnabled?: boolean | undefined;
+  readonly farFieldOcclusionOnly?: boolean | undefined;
+  readonly farFieldMaxTraceDistance?: number | undefined;
+  readonly farFieldBias?: number | undefined;
+  readonly farFieldDitherScale?: number | undefined;
+  readonly nearFieldSceneRadius?: number | undefined;
 };
 export type StandardGiProfile = { readonly mode: 'off' } | StandardLumenHwrtGi;
 export interface StandardVolumetricFogProfile {
@@ -153,15 +168,57 @@ export type StandardAtmosphereProfile = {
   readonly [K in 'aerialPerspectiveStartM' | 'aerialPerspectiveRangeM']?: number;
 } & { readonly [K in 'traceSampleCountScale' | 'sampleCountMaxPerSlice']?: number } & {
   readonly aerialPerspectiveQuality?: 'fast' | 'rgb';
+  /** Stable physical skies can use the submitted diffuse projection. */
+  readonly diffuseIrradiance?: 'cube' | 'sh';
   readonly skyAtmosphereAffectsHeightFog?: boolean;
 };
+
+export type StandardLightShaftsProfile = KernelStandardLightShaftsProfile;
+
+export function resolveLightShaftsProfile(
+  input?: Partial<StandardLightShaftsProfile>,
+): StandardLightShaftsProfile {
+  return input === undefined
+    ? DEFAULT_LIGHT_SHAFTS_PROFILE
+    : { ...DEFAULT_LIGHT_SHAFTS_PROFILE, ...input };
+}
+
+export function validateLightShaftsProfile(
+  input?: Partial<StandardLightShaftsProfile>,
+): string | undefined {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input))
+    return 'lightShafts must be an object';
+  for (const key of Object.keys(input)) {
+    if (!Object.hasOwn(DEFAULT_LIGHT_SHAFTS_PROFILE, key)) return `Unknown lightShafts.${key}`;
+  }
+  const p = resolveLightShaftsProfile(input);
+  if (typeof p.enabled !== 'boolean') return 'lightShafts.enabled must be boolean';
+  for (const [field, min, max] of [
+    ['downSampleFactor', 1, 8],
+    ['blurPasses', 0, 6],
+    ['numSamples', 4, 32],
+    ['firstPassDistance', 0.01, 1],
+  ] as const) {
+    const value = p[field];
+    const integer = field !== 'firstPassDistance';
+    if (!(integer ? Number.isInteger(value) : Number.isFinite(value)) || value < min || value > max)
+      return `lightShafts.${field} must be ${integer ? 'an integer' : 'finite'} in [${min}, ${max}]`;
+  }
+  return undefined;
+}
+
 export type StandardProfile = {
   readonly [K in 'atmosphereLutModel' | 'cloudMode0Model']?: 'ue5-desktop';
 } & { readonly [K in 'realtimeSkyCapture' | 'featureReadOnlyDepthBatching']?: boolean } & {
-  readonly [K in 'forwardPrepass' | 'directOutput' | 'roughRefraction']?: boolean;
+  readonly [K in 'directOutput' | 'roughRefraction']?: boolean;
+} & {
+  /** Auto follows view dependencies. Explicit booleans force eligible Forward views on or off. */
+  readonly forwardPrepass?: import('@forgeax/engine-shader/kernel-srp').ForwardPrepassPolicy;
 } & {
   readonly [K in 'featureReadOnlyDepthBatchDiagnostic' | 'contactShadows']?: boolean;
 } & Readonly<Record<'pbr' | 'ibl', boolean>> & {
+    readonly lightShafts?: Partial<StandardLightShaftsProfile> | undefined;
     readonly gbufferBatchOrderDiagnostic?:
       | { readonly order: 'near' | 'far'; readonly programDigests: readonly string[] }
       | undefined;
@@ -175,6 +232,12 @@ export type StandardProfile = {
           readonly targetPixelsPerEdge?: number;
           readonly shadowTargetPixelsPerEdge?: number;
           readonly maxShadowInstances?: number;
+          readonly reuseShadowCuts?: boolean;
+          readonly twoPassOcclusion?: boolean | undefined;
+          readonly gpuTraversalMode?: ClusterLodGpuTraversalMode;
+          readonly motionHistoryMode?: ClusterLodMotionHistoryMode;
+          readonly cpuSelectionMode?: ClusterLodCpuSelectionMode;
+          readonly outputCapacityOverride?: number;
         };
     readonly quality?: import('./quality.js').RenderQualityBudgets;
     readonly outputContract?: StandardOutputContract;
@@ -188,19 +251,8 @@ export type StandardProfile = {
     readonly forwardShadowViewFade?: true;
     readonly forwardShadowSpotFilter?: 'gather';
     readonly subsurfaceQuality?: 'low' | 'high';
-    /** Opt-in WebGPU near-layer Virtual Shadow Map with dirty-page caching and CSM fallback. */
-    readonly virtualShadowMap?:
-      | boolean
-      | {
-          readonly enabled?: boolean;
-          readonly firstLevelExtent?: number;
-          readonly snapPages?: number;
-          readonly maxPhysicalPages?: number;
-          readonly maxPoolBytes?: number;
-          readonly maxRasterWindows?: number;
-          readonly maxWindowClusterIndices?: number;
-          readonly debugMode?: 'vsm-pages' | 'vsm-slots' | 'vsm-invalidation' | 'vsm-fallback';
-        };
+    /** Opt-in WebGPU multi-level Virtual Shadow Map with a shared dirty-page cache, exclusive with directional CSM. */
+    readonly virtualShadowMap?: boolean | import('../../core-index.js').VirtualShadowMapOptions;
     readonly gi?: StandardGiProfile | undefined;
     readonly ambientOcclusion: AmbientOcclusionSettings;
     readonly gpuOcclusion?: boolean | undefined;
@@ -208,6 +260,7 @@ export type StandardProfile = {
     readonly postStages: typeof STANDARD_POST_STAGE_NAMES;
   };
 export const DEFAULT_STANDARD_PROFILE: StandardProfile = Object.freeze({
+  lightShafts: DEFAULT_LIGHT_SHAFTS_PROFILE,
   forwardPrepass: true,
   directOutput: false,
   featureReadOnlyDepthBatching: true,
@@ -254,6 +307,8 @@ const LUMEN_FORWARDED_KEYS = [
   'lightingMode',
   'surfaceCacheAtlasSize',
   'surfaceCacheMaxCapturesPerFrame',
+  'surfaceCacheMaxLightsPerTile',
+  'radiosityEnabled',
   'reflectionsEnabled',
   'giIntensity',
   'reflectionsIntensity',
@@ -266,6 +321,12 @@ const LUMEN_FORWARDED_KEYS = [
   'aoIntensity',
   'skyColor',
   'skyIntensity',
+  'farFieldEnabled',
+  'farFieldOcclusionOnly',
+  'farFieldMaxTraceDistance',
+  'farFieldBias',
+  'farFieldDitherScale',
+  'nearFieldSceneRadius',
 ] as const;
 
 function pickDefinedLumenFields(src: Record<string, unknown>): Record<string, unknown> {
@@ -315,7 +376,6 @@ export function lumenOptionsFromStandardGi(
   return {
     giEnabled: true,
     mode: gi.gather ?? 'screen-probe',
-    hardwareRayQuery: true,
     ...pickDefinedLumenFields(g),
     reflectionsEnabled: g.reflections !== false && g.reflectionsEnabled !== false,
     ...(md !== undefined ? { maxDistance: md } : {}),

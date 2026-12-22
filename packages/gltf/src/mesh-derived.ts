@@ -1,13 +1,9 @@
 import { buildMeshCardLayout } from '@forgeax/engine-geometry';
-import {
-  cookMeshDistanceFieldProduct,
-  type MeshDistanceFieldProduct,
-} from '@forgeax/engine-import';
 import { AssetError, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import type { GltfMaterialIr, GltfMeshIr } from './parse-gltf.js';
 
 function derivedMeshFailure(
-  field: 'meshCards' | 'meshDistanceField',
+  field: 'meshCards',
   value: unknown,
   expected: string,
   hint: string,
@@ -111,53 +107,4 @@ export async function cookGltfMeshCards(
     triangleSidedness,
   });
   return built.ok ? ok({ ...mesh, cardLayout: built.value }) : built;
-}
-
-/** Opt-in Meta setting; material sidedness is sampled only by this build-time owner. */
-export async function cookGltfMeshDistanceField(
-  mesh: MeshAsset,
-  meshGuid: string,
-  primitives: readonly GltfMeshIr[],
-  materials: readonly GltfMaterialIr[],
-  settings: unknown,
-): Promise<Result<MeshDistanceFieldProduct | undefined, AssetError>> {
-  if (settings === undefined || settings === false) return ok(undefined);
-  const fail = (reason: string) =>
-    derivedMeshFailure(
-      'meshDistanceField',
-      settings,
-      'static triangle geometry and valid meshDistanceField source settings',
-      'Repair meshDistanceField in the source Meta or source geometry/material, then reimport the same mesh GUID.',
-      reason,
-    );
-  if (
-    !settings ||
-    typeof settings !== 'object' ||
-    Array.isArray(settings) ||
-    Object.keys(settings).some((key) => key !== 'voxelSize')
-  ) {
-    return fail('meshDistanceField must be false or { voxelSize } in source mesh units');
-  }
-  const voxelSize = (settings as { voxelSize?: unknown }).voxelSize;
-  if (typeof voxelSize !== 'number' || !Number.isFinite(voxelSize) || voxelSize <= 0) {
-    return fail('meshDistanceField requires an explicit positive finite voxelSize');
-  }
-  if (primitives.length !== mesh.submeshes.length) {
-    return fail('one primitive per mesh section is required');
-  }
-  const sidedness: (0 | 1)[] = [];
-  for (const primitive of primitives) {
-    const side = resolvePrimitiveSidedness(
-      primitive,
-      materials,
-      'translucent sections cannot use static visibility fields',
-    );
-    if (typeof side === 'string') return fail(side);
-    sidedness.push(side);
-  }
-  try {
-    return ok(await cookMeshDistanceFieldProduct(mesh, meshGuid, voxelSize, sidedness));
-  } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error));
-  }
 }

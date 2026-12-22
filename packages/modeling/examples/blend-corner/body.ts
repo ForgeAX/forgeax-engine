@@ -1,13 +1,5 @@
-import {
-  type FeatureLine,
-  type Model,
-  model,
-  type NurbsCurve,
-  type NurbsSurface,
-  type SurfaceBlend,
-  type SurfacePatch,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import { type FeatureLine, type Model, model, type SurfacePatch, type Tuple3 } from '@forgeax/engine-modeling';
+import type { NurbsCurve, NurbsSurface, SurfaceBlend } from '@forgeax/engine-modeling/surface';
 import type { SessionFactory } from '../case/record.ts';
 import fixture from './tail-fixture.json' with { type: 'json' };
 

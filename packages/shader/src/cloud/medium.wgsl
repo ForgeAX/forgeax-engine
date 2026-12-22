@@ -149,7 +149,7 @@ fn evaluate_reference_medium(
     // If_1 gates the extinction root, not the conservative payload.
     let heightGate = select(0.0, 1.0, cloud_in_layer(point.heightFraction)
         && abs(point.heightFraction - 0.5) <= 0.48);
-    let extinction = clamp(heightGate * density * controls.extinctionPerMeter
-        * cloud_distance_fade(point.cameraRelativeMeters), 0.0, 1.0);
+    let extinction = saturate(heightGate * density * controls.extinctionPerMeter
+        * cloud_distance_fade(point.cameraRelativeMeters));
     return MediumSample(extinction, controls.albedo.rgb, vec3f(0.0), controls.albedo.a);
 }

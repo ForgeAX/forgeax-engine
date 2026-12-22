@@ -198,6 +198,7 @@ export interface KernelRuntimeRenderer {
   /** What a kernel that owns its device reports about it; absent for an explicit kernel. */
   readonly kernelDeviceCaps?: KernelDeviceCaps | undefined;
   readonly outputFormat: GPUTextureFormat;
+  readonly surfaceProfile?: 'dual-view' | 'raw-only' | undefined;
   readonly outputColorSpaceReport?: OutputColorSpaceReport | undefined;
   readonly setOutputColorSpace?:
     | ((colorSpace: OutputColorSpace) => Result<OutputColorSpaceReport, RhiError>)
@@ -300,6 +301,7 @@ function wrapKernelRuntimeRenderer(params: {
   readonly backendSelection?: KernelBackendSelectionReport | undefined;
   readonly kernelDeviceCaps?: KernelDeviceCaps | undefined;
   readonly outputFormat: GPUTextureFormat;
+  readonly surfaceProfile?: 'dual-view' | 'raw-only' | undefined;
   readonly outputColorSpaceReport?: OutputColorSpaceReport | undefined;
   readonly reconfigureColorSpace?:
     | ((requested: OutputColorSpace) => Result<OutputColorSpaceReport, RhiError>)
@@ -331,6 +333,7 @@ function wrapKernelRuntimeRenderer(params: {
     ...(params.backendSelection === undefined ? {} : { backendSelection: params.backendSelection }),
     ...(params.kernelDeviceCaps === undefined ? {} : { kernelDeviceCaps: params.kernelDeviceCaps }),
     outputFormat: params.outputFormat,
+    surfaceProfile: params.surfaceProfile,
     get outputColorSpaceReport() {
       return outputColorSpaceReport;
     },
@@ -460,6 +463,7 @@ function isBrowserCanvas(canvas: unknown): canvas is HTMLCanvasElement | Offscre
 /** A host target's WebGPU context, configured on the kernel's device. */
 interface HostTargetBinding {
   readonly hostSurface: (device: GPUDevice) => () => GPUTexture;
+  profile?: 'dual-view' | 'raw-only';
   /** Set once the target is configured: reconfigures it in a colour space. */
   configure:
     | ((colorSpace: OutputColorSpace) => GPUCanvasConfiguration | null | undefined)
@@ -499,6 +503,7 @@ function bindHostTarget(
         viewFormats: resolveSurfaceViewFormats(format, false) as GPUTextureFormat[],
       };
       context.configure(base);
+      binding.profile = base.viewFormats?.length ? 'dual-view' : 'raw-only';
       binding.configure = (colorSpace) => {
         context.configure(colorSpace === 'display-p3' ? { ...base, colorSpace } : base);
         return (
@@ -753,6 +758,19 @@ async function createCanvasKernelRenderer(
     hostBinding?.configure !== undefined
       ? negotiateHostTargetColorSpace(hostBinding.configure, requested)
       : negotiateSurfaceColorSpace(owned, backend, surface, requested);
+  const outputColorSpaceReport = negotiateColorSpace(options.outputColorSpace ?? 'srgb');
+  // Use the configured presentation views. Format support alone cannot tell
+  // whether the owner actually requested an sRGB view of the raw surface.
+  const surfaceProfile = () => {
+    if (hostBinding?.profile !== undefined) return hostBinding.profile;
+    if (backend === 'webgl2') return 'raw-only' as const;
+    const context = surface?.getContext('webgpu') as GPUCanvasContext | null | undefined;
+    const configured = context?.getConfiguration?.();
+    if (!configured) return undefined;
+    return configured.viewFormats?.some((format) => format.endsWith('-srgb'))
+      ? ('dual-view' as const)
+      : ('raw-only' as const);
+  };
   return ok(
     wrapKernelRuntimeRenderer({
       host: owned.host,
@@ -770,7 +788,8 @@ async function createCanvasKernelRenderer(
       initialWidth: dims.width,
       initialHeight: dims.height,
       ...ownedDeviceSignals(owned, options.deviceFaults?.deviceLost?.()),
-      outputColorSpaceReport: negotiateColorSpace(options.outputColorSpace ?? 'srgb'),
+      outputColorSpaceReport,
+      surfaceProfile: surfaceProfile(),
       reconfigureColorSpace: (requested) => ok(negotiateColorSpace(requested)),
       onSubmittedWorkDone: () => owned.kernel.onSubmittedWorkDone(),
       ...(backend === 'webgpu' && capturedOwnedGpuDevice !== undefined

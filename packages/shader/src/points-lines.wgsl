@@ -211,7 +211,7 @@ fn shadePointsLines(input : PointsLinesFragment) -> vec4<f32> {
     // Project the fragment onto the centerline, not the miter's diagonal edge.
     // Undo perspective interpolation to recover the original local path distance.
     let delta = input.segmentPixels.zw - input.segmentPixels.xy;
-    let t = clamp(dot(input.position.xy - input.segmentPixels.xy, delta) / max(dot(delta, delta), 0.000001), 0.0, 1.0);
+    let t = saturate(dot(input.position.xy - input.segmentPixels.xy, delta) / max(dot(delta, delta), 0.000001));
     let localT = t * input.segmentDistances.z / max(mix(input.segmentDistances.w, input.segmentDistances.z, t), 0.000001);
     let distance = mix(input.segmentDistances.x, input.segmentDistances.y, localT) + input.dash.z;
     let phase = distance - floor(distance / period) * period;

@@ -1,5 +1,5 @@
 fn pack_rgba8_unorm_u32(v: vec4<f32>) -> u32 {
-  let b = vec4<u32>(round(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+  let b = vec4<u32>(round(saturate(v) * 255.0));
   return (b.x & 255u) | ((b.y & 255u) << 8u) | ((b.z & 255u) << 16u) | ((b.w & 255u) << 24u);
 }
 struct DeferredGBufferOut {

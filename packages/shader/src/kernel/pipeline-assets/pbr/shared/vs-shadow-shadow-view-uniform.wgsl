@@ -51,7 +51,7 @@ fn vs_shadow(
   out.alpha_mul = select(1.0, obj.params0.a, obj.params0.w > 0.0);
   out.world_pos = world_pos.xyz;
   out.local_pos = pos;
-  out.v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
+  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
   return out;
 }
 
@@ -70,7 +70,7 @@ fn fs_shadow_masked(in: ShadowMaskedVsOut) {
   );
   let eff_tex_a = select(tex_a, tex_a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.alpha_mul * v_a, 0.0, 1.0);
+  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.alpha_mul * v_a);
   let ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
   let ah_t = alphaHashThreshold(in.local_pos, ah_deriv);
   if (u_view.clip_meta.x > 0.5) {

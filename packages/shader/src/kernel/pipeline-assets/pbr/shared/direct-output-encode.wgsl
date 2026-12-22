@@ -6,7 +6,7 @@ fn kernel_encode_direct_output_rgba(
   direct_params: vec4<f32>,
   pixel_pos: vec2<f32>,
 ) -> vec4<f32> {
-  if (direct_params.x < 0.5) {
+  if (__FX_SIMPLE_VIEW__ || direct_params.x < 0.5) {
     return vec4<f32>(hdr_in, alpha_in);
   }
   let mode = u32(direct_params.x + 0.5) - 1u;
@@ -17,7 +17,7 @@ fn kernel_encode_direct_output_rgba(
   let use_premul = (flags & 4u) != 0u;
   let tone_in = select(max(hdr_in, vec3<f32>(0.0)), hdr_in, mode == 0u || mode == 2u);
   let ldr = mapTone(tone_in, 1.0, white_point, mode, gamut);
-  var out_rgb = clamp(toOutputGamut(ldr, gamut), vec3<f32>(0.0), vec3<f32>(1.0));
+  var out_rgb = saturate(toOutputGamut(ldr, gamut));
   if (direct_params.y > 0.5) {
     out_rgb = linearToSrgbOetf(out_rgb);
   }

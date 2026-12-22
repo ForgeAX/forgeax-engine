@@ -5,7 +5,7 @@ fn waterHeight(p: vec2<f32>) -> f32 {
   // Load physical FP32 heights before interpolation. Packed UNORM channels lose
   // precision through hardware filtering, especially across the zero crossing.
   let size = vec2<i32>(textureDimensions(heightField));
-  let texel = clamp(p * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(size) - 0.5;
+  let texel = saturate(p * 0.5 + 0.5) * vec2<f32>(size) - 0.5;
   let base = vec2<i32>(floor(texel));
   let f = fract(texel);
   let a = clamp(base, vec2<i32>(0), size - 1);

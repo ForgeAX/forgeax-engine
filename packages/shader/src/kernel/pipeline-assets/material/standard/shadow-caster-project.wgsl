@@ -19,7 +19,7 @@ fn project_shadow_clip(
   let l_raw = light_dir_pad.xyz;
   let l_len = length(l_raw);
   let to_l = select(vec3<f32>(0.0, 1.0, 0.0), -l_raw / l_len, l_len > 1e-6);
-  let cos_nl = clamp(abs(dot(world_n, to_l)), 0.0, 1.0);
+  let cos_nl = saturate(abs(dot(world_n, to_l)));
   let sin_nl = sqrt(max(1.0 - cos_nl * cos_nl, 0.0));
   let normal_offset = world_n * (caster_meta.y * sin_nl);
   let biased_wp = vec4<f32>(world_pos.xyz + normal_offset, 1.0);

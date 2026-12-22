@@ -1291,6 +1291,8 @@ export interface RetainedObjectTrackState<TObj = unknown, TGeo = unknown, TMat =
   skinned?: boolean;
   hasSpecialFlags?: boolean;
   instCount?: number | undefined;
+  instMatrixAttribute?: object | undefined;
+  instColorAttribute?: object | undefined;
   instMatVer?: number | undefined;
   instColVer?: number | undefined;
   hiddenFrames?: number;
@@ -3144,9 +3146,14 @@ export class RetainedTransformCache {
     return page.meta[mBase] === epoch ? (page.meta[mBase + 3] as number) : 0;
   }
 
-  getTrackedWorldVer(obj: TransformPropagatableNodeLike, epoch: number): number {
+  // A traversal version only proves matrix content for automatically maintained transforms.
+  getTrackedWorldVer(
+    obj: TransformPropagatableNodeLike,
+    epoch: number,
+    visitedVersion?: number,
+  ): number {
     if (obj.matrixAutoUpdate === false || obj.matrixWorldAutoUpdate === false) return 0;
-    return this.getVisitedWorldVer(obj, epoch);
+    return visitedVersion ?? this.getVisitedWorldVer(obj, epoch);
   }
 
   /**

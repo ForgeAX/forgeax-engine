@@ -92,7 +92,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
               let pg = textureLoad(t_gi_geom_hist, hp, 0);
               let exp_prev_d = max(length(swp - u_lumen.prev_cam_pos.xyz), 0.1);
               let vdir = normalize(u_lumen.cam_pos_maxdist.xyz - swp);
-              let ndv = clamp(dot(swn, vdir), 0.0, 1.0);
+              let ndv = saturate(dot(swn, vdir));
               let base_tol = exp_prev_d * 0.012 / max(mix(0.1, 1.0, ndv), 0.1);
               let d_tol = select(base_tol, base_tol * 3.0, reproj.has_obj_vel);
               let prev_nf = lumen_unpack_gi_frames(pg.w);

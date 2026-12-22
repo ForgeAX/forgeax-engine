@@ -65,7 +65,7 @@ edges meet there:
   any common scale, so only evening the widths out removes the crossing. Clamped
   edges, their actual widths and the smallest width are a `warn` diagnostic; a width that
   would fall to the tolerance is `model-degenerate`.
-- **Effect assertion** (hard, design 7.4): every selected edge is replaced by faces of
+- **Effect assertion** (hard): every selected edge is replaced by faces of
   non-zero area, otherwise `model-op-no-effect` (an edge whose ends have no room to slide).
   A selected boundary edge is `model-precondition`, as is a pinched
   vertex.
@@ -78,18 +78,9 @@ edges meet there:
   the first rail keeps the seam, and the strip ends are sharp only where the round ends
   against a face. New faces carry no corner values (re-project UVs); cut faces keep
   theirs, interpolated.
-- The spike set `src/__tests__/bevel-spike.ts` (design 16: 305 parametric hard-surface
-  variants: boxes, extruded L/U/T/star profiles, plates with pockets and bosses, frames,
-  revolved rims, apex junctions, triangulated parts, double bevels and holed plates from
-  `extrudePolygon` holes or `difference`, with widths past the clamp) records in
-  `baselines/bevel-spike.json` that every selected edge took effect in all 305 variants
-  (11979 edges, 36 clamped) and that all validate without an error or confirmed defect.
-  The same report's `booleanSet` bevels every crease above 30 degrees of all 290 boolean
-  spike results (width 15 % of the smallest extent, one to three segments): 97.9 % take
-  effect and validate (plate holes, slots, nested, coplanar, radial and radial
-  windows 100 %, freeform 88 %); both rates are gated at 95 %. The freeform misses are
-  clamps that reach the tolerance where tilted tools leave edges or wedges far narrower
-  than the width.
+- Check the result on the edges left by a cut. An angled tool can leave a
+  wedge too narrow for the requested bevel. The [bevel cases](../src/__tests__/bevel-spike.ts)
+  include pockets, thin plates and acute corners.
 
 Known limits: a bevel clamps rather than consuming a short unbevelled edge or an acute
 wedge narrower than its width, so it fails as `model-degenerate` where such features are
@@ -147,8 +138,7 @@ NURBS blend, or support loops (or a crease) on the subdivision route.
   vertex where they cross an isoparm or each other, the blend's columns adopt the outline
   vertices, its side vertices join the outline they run along (or weld to a kept vertex
   within the chord), and the cut cells along the seam stay quads where four corners remain
-  and carry `trim` (edge flow's own group, above; never `support`). `src/surface-seams.ts`
-  owns this seam conformity. An `info`
+  and carry `trim` (edge flow's own group, above; never `support`). An `info`
   diagnostic lists each blend's setback and gap, and a `warn` reports a gap above
   `tolerance / 2`; the recorded surfaces are the designed faces with their trim outlines
   (overlapping trims recorded as their union) and the blends (transition `{ kind: 'blend',
@@ -196,18 +186,17 @@ NURBS blend, or support loops (or a crease) on the subdivision route.
   in a thin 1:10 triangle) is `model-degenerate` `{ quad, angle, point, u, v }`; a G1 angle still above 0.1 degree (neighbour normals that
   disagree at the hole corners, listed in `cornerMismatch`) is `model-precondition` with the
   residuals. Pairwise matching cannot close the spokes around O; the simultaneous solve does.
-- **`m.supportLoops(edges, { offset })`**: one or two edge loops at `offset` meters (one
+- **`addSupportLoops(m, edges, { offset })`**: one or two edge loops at `offset` meters (one
   or two rising values) on both sides of the selected edges, measured along the rungs
-  leaving them; side faces split into strips tagged `support` (the edge-flow check exempts
-  them), faces beyond gain only the rung vertices. A side face holding two selected edges
+  leaving them; side faces split into strips tagged `support`, faces beyond gain only the rung vertices. A side face holding two selected edges
   (a corner, or a strip one face wide) and an offset reaching half a rung are
   `model-precondition`. Subdivision then keeps the edge crisp (a 40 degree crease of a
-  4 x 4 panel sags 5 times less with a 1 cm loop); `markSharp` is the infinitely sharp
+  4 x 4 panel sags 5 times less with a 1 cm loop); `m.attributes(edges, { sharp: true })` is the infinitely sharp
   alternative.
 
 ## Panel lines
 
-`panelLine(path, { width, depth, profile? })` cuts a groove into the surface. `path` is
+`cutPanelLine(m, path, { width, depth, profile? })` cuts a groove into the surface. `path` is
 an interior edge path (the strip is a flat `bevel` of `width / 2` on each side, so paths
 may branch, cross and close like bevels), or `{ faces, point, normal }`: the plane cuts
 the strip from the selected faces only (faces outside the selection only gain the cut
@@ -230,7 +219,7 @@ not merged with it.
 
 ## Shut lines (DTS)
 
-`m.shutLines({ table, step?, reach?, ends? })` (and `measureShutLines(mesh, options)`)
+`measureShutLines(mesh, { table, step?, reach?, ends? })`
 measures the shut lines of a DTS table: each row `{ id, parts: [tagA, tagB], zone?,
 limits?, mirror?, break?, exception? }` names two panels by face tag. Every face carrying a part's
 tag belongs to that part, whatever other tags it carries (a band tag over a panel's faces is its
@@ -263,7 +252,7 @@ less than 2 mm of skin, a wall within 45 degrees of its own skin line, a theoret
 3 mm from the physical one, the other edge's nearest point more than 45 degrees off the section
 square to the edge, past that panel's end, or an open side: an open skin edge of an edge chain
 with walls elsewhere, which is not a partner edge either) are `skipped`; `coverage` is the measured share. Limits come from the
-row's zone (`DTS_ZONES`, defaults from a proposed car shut-line table: A 3.5 +- 0.25 mm, flush /
+row's zone (built-in shut-line table defaults: A 3.5 +- 0.25 mm, flush /
 parallelism / symmetry 0.3 mm; B +- 0.4 and 0.5 mm; C +- 0.5 and 1 mm, no symmetry; `visualGap`,
 the band's top plus two of the table's largest edge radii A 1.2 / B 1.5 / C 0.5 mm: A 6.15, B 6.9,
 C 5.0 mm). `limits` may only tighten them: finite values inside the zone's (a gap band lo <= hi
@@ -304,7 +293,7 @@ half keeps the whole surface and trims away the other side plus its half of the 
 trim boundaries are offset lines of the cut, gap / 2 along the surface perpendicular to the
 cut in the tangent plane (not in parameters), sampled until each lies within 1 micrometer
 of its polyline, so the gap stays constant on doubly curved, skewed patches (tests: 3.5 mm
-+- 0.05 mm by `m.shutLines` after `m.surface` and `m.shell`). Tessellate the halves with
++- 0.05 mm by `measureShutLines` after `m.surface` and `m.shell`). Tessellate the halves with
 a `snap` well under the gap tolerance (the tests use 0.02 mm): the default, chord / 4, may
 move a trim vertex up to 0.25 mm onto a grid node. Half `a` lies on the lower
 parameter side of an iso cut, or left of the curve's direction in the (u, v) domain.
@@ -326,7 +315,7 @@ the shell's job, not the split's: a square or rounded flange (`radius`, `round`;
 through the `trim` faces, or on every open edge) builds on ringed halves with the gap kept
 (3.5 mm +- 0.05 in the tests). A ring narrower than the round's width (`radius +
 thickness`, or `round`) fails with the shell's no-clamp precondition. In zone A of
-`m.shutLines` a fold radius whose skin round (`radius + thickness`) exceeds the zone's edge
+`measureShutLines` a fold radius whose skin round (`radius + thickness`) exceeds the zone's edge
 radius fails `visual-gap`; a `round` of 1 mm passes.
 
 ## Holes and threads
@@ -355,72 +344,9 @@ diameter for pipe threads. Considerations:
 - A modeled bolt fits a modeled hole of the same size when both use the same `segments`; at a seat height `y` above the hole's face the bolt turns `360 y / pitch` degrees about Y, and a seat of a whole number of pitches needs no turn. Check the fit with `rig` interference rather than by eye.
 - A `through` bore cuts every component along its axis, so add an upper plate after the hole, not before.
 
-## Mechanical recipes
+## Mechanical parts
 
-`recipes.*` (also exported as plain functions) build parametric parts as ordinary
-sessions: each returns `Result<RecipePart>` with the `model`, named `anchors` (pin axes,
-seats) and derived `dimensions`, or the first `ModelingError`. Parameters are checked
-against declared ranges (`*_RANGES`; dependent limits scale with the main size and the
-error detail carries `min`/`max`). Labels are `<name>-<feature>`, every face is tagged
-`<name>`, crease edges are sharp, UVs are box-projected and material slots are named, so
-an assembly appends parts with `append(part.model, { translate, tag })` and turns them with
-`rotate(sel.tag(name), ...)`.
-
-| Recipe | Part | Labels (slots) |
-|:--|:--|:--|
-| `gear({ module, teeth, width, bore?, pressureAngle?, webHoles?, chamfer?, hubLength?, hubDiameter? })` | involute spur gear along Z (standard addendum and dedendum, radial flanks below the base circle), chamfered tooth rims and bore, optional hub standing out of both faces with chamfered rims | `<name>`, `-chamfer`, `-bore-chamfer`, `-hub`, `-hub-chamfer` (`steel`) |
-| `rack({ module, teeth, width, height?, pressureAngle?, backlash?, chamfer? })` | involute spur rack along X (straight flanks, pitch pi x module, teeth toward +Y, pitch line y = 0, each tooth thinned by `backlash`), chamfered tooth rims, caps cut at every tooth gap so a turned rack exports without slivers; pairs with `gear` of the same module: gear centre at ((k + 1/2) x pitch, module x teeth / 2), turned -90 degrees about Z, and a turn of theta rad moves the rack by r x theta along +X | `<name>`, `-chamfer` (`steel`) |
-| `hydraulicCylinder({ bore, rod, stroke, extension?, pin? })` | barrel with gland and seam groove, piston and rod at the extension, clevis eyes with pin holes along Z | `-barrel` (`paint`), `-rod` (`chrome`), `-eye`, `-rod-eye` (`steel`) |
-| `ballBearing({ bore, outer, width, balls? })` | deep-groove races and balls with 3 % groove clearance | `-inner`, `-outer` (`steel`), `-ball` (`chrome`) |
-| `hexBolt({ size, length, thread?, threadGeometry?, segments? })`, `hexNut({ size })`, `washer({ size })` | ISO M3 to M24 (diameter and pitch from the thread catalogue): chamfered hex head welded to the shank, cosmetic V thread rings (`panelLine`) or, with `threadGeometry: 'modeled'`, a swept helical ridge on a root-diameter shank (`-thread`), chamfered nut, plain washer | `-head`, `-shank`, `-thread`, `-chamfer` (`steel`) |
-| `coilSpring({ radius, wire, pitch, turns })` | helical wire: the section is extruded a little and screwed to every station | `<name>` (`spring`) |
-| `hinge({ length, leafWidth, thickness, pin, knuckles?, holes?, openAngle?, pinOverhang? })` | butt hinge: leaves with countersunk screw holes (`m.hole`, a true cone), alternating knuckles, headed pin; leaf B side tagged `<name>-b` | `-leaf-a`, `-leaf-b` (countersinks: role `countersink`), `-knuckle-a`, `-knuckle-b` (`steel`), `-pin` (`chrome`) |
-| `slideRail({ length, width, height?, carriage?, position?, holePitch? })` | rail with chamfered mounting holes and U ball tracks (`panelLine`), carriage with clearance and end seals | `-rail` (hole chamfers: role `bevel`), `-track` (`steel`), `-carriage` (`paint`), `-seal-a`, `-seal-b` (`rubber`) |
-| `pinJoint({ d, fit?, shear?, lug?: { e?, thickness?, length? }, wall?, gap?, retainer?, segments? })` | double-shear pin joint about +Y: a lug (body +X, rounded at `e` D, at least 1.5 D) in a clevis (cheeks and bridge, body -X; one cheek for `shear: 'single'`), a headed pin and, with `retainer: 'ring'`, a washer and a DIN 471-style ring in a pin groove; returns `contacts` (every pair a `fit`) | `-lug`, `-clevis`, `-washer`, `-ring` (`steel`), `-pin` (`chrome`) |
-| `lug({ d, fit?, e?, thickness?, length? })`, `clevis({ d, fit?, e?, wall?, slot?, shear? })` | the joint's lug and clevis alone | `<name>` (`steel`) |
-| `bushing({ d, fit?, outer?, length?, flange? })` | plain sleeve along +Y, bore at the fit's hole mid size, outside flats at `outer` / 2 for a line-to-line housing bore; length over diameter at most 2 | `<name>` (`bronze`) |
-| `rodEnd({ d, fit?, clearance?, shank? })` | spherical plain bearing: ball with bore in a housing whose race keeps `clearance` across facets at any tilt, shank along -X; returns the ball-housing `fit` | `-ball` (`chrome`), `-housing` (`steel`) |
-| `ratchet({ teeth, tipRadius, toothDepth, width, toothLand?, bore?, direction? })`, `pawl({ length, width, thickness, pivotRadius? })` | ratchet wheel about +Z with a radial locking face, a tip land and a ramp per tooth, and its pawl at the seated pose (tangent at the locking face, pivot one pawl length away); `direction` is the free drive; the pawl bar's reach past the face must fit within one pitch minus the land, otherwise `model-invalid-argument` (detail `clearance`, degrees). Anchors `hub`, `pawlPivot`, `pawlTip`; the wheel and pawl seat in `contacts` | `-wheel`, `-pawl` (`steel`) |
-| `sprocket({ teeth, pitch, width, rollerDiameter?, bore? })`, `chainLink({ pitch, kind, width, rollerDiameter?, plateThickness? })`, `chainPlacements({ links, pitch })`, `chainClosure(placements)` | sprocket with one roller seat per tooth on the pitch circle (radius p / (2 sin(pi / teeth))), each seat 1.05 x roller radius, a tip circle at seat/2 beyond the pitch circle (a simplified outline, not the ANSI topping curve); `chainLink` is an outer link (pins pressed in outer plates) or an inner link (rollers on clear pins between inner plates) along +X with pins at +-pitch/2; `chainPlacements` returns pin positions and link angles for a closed loop of N links on an N-tooth sprocket and returns placements only; `chainClosure` measures the pitch-polygon gap. Dimensions include `pitchRadius`, `outerRadius`, `seatRadius`, `toothHalfAngle`. Link parts `-plate-a`, `-plate-b`, `-pin-a`/`-pin-b` or `-roller-a`/`-roller-b`, contacts `fit`/`seat` | `<name>` (`steel`); link parts `-plate-*` (`steel`) |
-| `cam({ baseRadius, lift, motionShare, width, follower, rollerRadius?, maxPressureAngle?, bore? })` | translating cam about +Z on a cycloidal rise-dwell-return-dwell law (`motionShare` = rise and return share each, dwells fill the rest); `follower` is `flat` (face contact) or `roller` (pitch curve offset inward by `rollerRadius`). Pressure angle and radius of curvature are derived from the closed-form law, not the mesh; an undercut (`minCurvature <= 0`) or a pressure angle above `maxPressureAngle` (default 30) is refused with `model-invalid-argument` (detail `pressureAngle` or `minCurvature`). Dimensions include `maxPressureAngle`, `minCurvature`, `maxLift`. `cycloidal(t, motionShare)` exposes the lift fraction for tests and layout | `<name>` (`steel`) |
-| `escapementWheel({ scoops, outerRadius, rimWidth, hubRadius, spokeWidth, width, scoopDepth?, bore? })`, `steelyardStop({ scoops, armTrip, thickness, torque, width? })` | Su Song-style bucket wheel: one extruded face set with a scalloped rim (one cup per scoop) and `scoops` spoke openings as holes, no booleans; `stepAngle` = 360 / scoops per beat. The steelyard stop is the `pawl` bar with its trip mass from the moment balance `tripMass = torque / (g * armTrip)`, g = 9.80665 (`STANDARD_GRAVITY`). Refused with `model-invalid-argument` when the spoke openings leave less than 0.02 rad each or the hub reaches the rim. Anchors `hub`; stop anchors `pivot`, `trip` | `<name>` (`steel`) |
-| `overCenterLock({ span, overCentre, width, thickness, stopGap? })` | over-centre (toggle) lock at its locked pose: link A from pivot A (origin) to the middle pivot M, which rests `overCentre` past the line A-B (-Y), link B from M to B one thickness above, and a ground stop `stopGap` (0.2 mm) under link A; `overCentre <= 0` is refused (a toggle at or before its centre line is pushed open). Anchors `a`, `m`, `b`, `stop`; dimensions `linkLength`, `lockAngle`; the links' seat in `contacts` | `-a`, `-b`, `-stop` (`steel`) |
-| `pushClip(options)`, `weldNut(options)`, `blindRivet(options)`, `grommet(options)` | Panel hardware: a fir-tree trim clip, hex or square projection weld nut, installed blind rivet, and grooved rubber grommet or blanking plug. Linear dimensions are meters; counts are integers and the weld-nut `size` is a metric designation. Feature and dependent ranges are checked. Weld-nut height defaults to nominal size and projections to 3 hex / 4 square; its optional pilot locates the nut. Rivet head diameter, head height and upset bulb default to 2, 0.5 and 1.5 x shank diameter. Grommet flange diameter defaults to 1.8 x hole diameter and thickness to half the panel thickness; `bore: 0` makes a plug. | `<name>` (`nylon`: push clip; `steel`: weld nut and rivet; `rubber`: grommet) |
-| `tyreSize(code)`, `tyre(options)`, `wheelRim(options)` | Parses ISO metric tyre designations to meter dimensions, builds a hollow grooved tyre, or builds a barrel, drilled hub and straight-spoke rim. Both tyre and rim use axle +Y with contact at -Z. `tyreSize` accepts forms such as `225/45R17`; recipe dimensions are meters and tyre aspect ratio is a fraction. `wheelRim.offset` is ET toward the outboard/street side (+Y); `backspacing` is measured from the inboard flange inner face to the mounting plane. | `-tread`, `-sidewall`, `-bead`; `-barrel`, `-hub`, `-spoke-*` |
-| `catenary(a, b, { sag } \| { length }, options?)`, `cable(options)` | Computes a catenary from either positive sag or cable length and builds a cable bundle along a polyline, optionally with twisted strands, wrap and end fittings. Lengths are meters; catenary `down` defaults to `[0, -1, 0]` and sampling to 33 points. `cable` uses 16 polygon sides by default; strand counts 8 to 19 remain a single ring, leaving a central lumen rather than adding inner layers. | `-strand`, `-wrap`, `-fitting-*` |
-
-Multi-body parts keep their bodies apart by clearances (pins in bores, balls in grooves,
-eyes stand off their faces), so each recipe validates without errors or warnings across
-its declared ranges (`recipes.unit.test.ts` sweeps every range corner). Known limits:
-threads are rings, not helices; gear chamfers are 45 degree flats of one width (no tip
-relief), and a hub is a plain tube unioned with the web.
-
-**Fits.** `isoFit(d, fit)` returns the ISO 286 limits of the clearance fits
-`H7/h6`, `H7/g6`, `H8/f7` and `H11/c11` from 1 to 180 mm (hole basis, diameters in meters,
-diametral clearance and the mid-band sizes). The pin-joint recipes cut every bore at the
-hole mid size and turn pins at the shaft mid size, measured across flats: pin and bore share
-segment count and phase, so at rest their flats stand exactly `radialGap` apart, and
-`fitSegments` picks the fewest segments (at least 32) for which a turned pin's vertices take
-at most half the gap. Nothing penetrates: heads, washers and rings sit flush, the lug clears
-each cheek by `gap` and the bridge by a quarter diameter (`swing` is how far the lug turns
-before its corners reach the bridge). `contacts` declares the joint's own pairs as `fit`s;
-bind each label as a rig part of the same name (the lug on the moving joint) and pass them
-to `scan` and `validate`. A lug below e/D = 1.5 is refused: shear-out and hoop tension
-would govern it.
-
-## Timber construction
-
-Traditional Chinese timber parts (营造法式 卷四, 卷五) are sized in 分, the fen unit of
-the 材分制. `caiFen(grade)` (grades 1 to 8) returns the fen length and the 材, 栔 and 足材
-sizes in meters. The 15-fen 广 and the 10-fen 厚 are verified against 卷四; the eight-grade
-寸 table is secondary (zh.wikipedia 材分制) and the metric scale assumes 1 cun of 0.0316 m,
-which no checked source states. Every ratio is exact.
-
-| Helper | Output | Notes |
-|:--|:--|:--|
-| `caiFen(grade)` | `fen`, `width` (广, 15 fen), `depth` (厚, 10 fen), `xieWidth` / `xieDepth` (栔, 6 by 4 fen), `zuCai` (足材, 21 fen) | `CAI_GRADES` holds the 寸 table; grades outside 1..8 are refused with `model-invalid-argument` |
-| `timberJoint({ postWidth, kind?, beamHeight?, tenonLength?, clearance? })` | Post `<name>-post` (mortise cut) and beam tenon `<name>-beam`; `fit` contact band [clearance / 2, 2 clearance]; dimensions include `measuredClearance` from `partDistance` | `kind`: `through` or `blind` only; `dovetail` and `shoulder` are refused as not modeled. Default clearance 0.5 mm; `TIMBER_JOINT_RANGES` bounds every option; a blind tenon that would break the post's back is refused |
-| `dougong({ puzuo?, grade?, juanshaFen? })` | Lu dou `ludou`, per step `xie-hua-<k>-<±x>`, `huagong-<k>-<±x>`, `nidaogong-<k>-<±z>`, `san-dou-<k>-*`, `jiao-hu-dou-<k>`, then `xie-man` and `mangong`; anchors per placement and `seat-<k>`, `top` | `puzuo` 4 or 5 sets `steps = puzuo - 3`. Lu dou is 32 by 20 fen, huagong 72, nidaogong 62, mangong 92 fen (verified, vol. 4). San dou and jiao hu dou reuse the lu dou size (design choice). Stack height is 41 + 41 * steps fen. Members touch on coplanar faces and are declared `seat` contacts; no interior boolean |
-| `juzheRoof({ kind?, run?, spans?, length? })` | Closed prism `<name>` over the purlin polyline, ridge along Z from z = 0 to `length`; anchors `ridge`, `ridge-end`, `purlin-<p>-right` / `purlin-<p>-left` at z = 0 | `kind`: `pavilion` (ridge rise 1/3 of the run) or `hall` (1/4), both secondary. Each lower 架 has twice the rise of the one above (`juzhePurlins`, secondary zh.wikipedia summary). Equal runs per 架 are a design choice. Hip (歇山) ends and eave upturn (起翘, recorded as `eaveUpturn` 0) are not modeled; the 起翘 value is not located in the checked sources |
-| `tileRows({ purlins, length?, tileWidth?, exposure?, lap?, thickness?, ridgeHalf?, ridgeHeight?, coverWidth? })` | Pan plates `<name>-<R\|L><facet>-r<row>-c<col>` in sawtooth rows (bedding, head at one thickness, butt at two), mitred at every fold by the bisector of the two outward normals; cover strips `<name>-<R\|L><facet>-r<row>-k<col>` (loft of two planar end rings, half-round top); ridge cap `<name>-ridge`; `seat` contacts between neighbours | Input is one roof side from `juzhePurlins`. Closed form only: no tilted plates and no boolean. Row pitch is at most `exposure`; `lap` is the covered tail, a layout dimension, not a stacked volume, so overlapping shells are never modeled (`tileLength = pitchMax + lap`). Tile sizes are design choices. Eave end caps (瓦当, 滴水) are not modelled |
-| `latticePattern({ pattern?, width?, height?, thickness?, cell?, bar?, border?, seed? })` | Rectangular panel `<name>` extruded from z = 0, pierced by one lattice; anchors `origin` and `center` | `pattern`: `bubujin` (stepped squares, four corner notches), `guibeijin` (flat-top hexagons), `binglie` (seeded irregular rectangles; `seed` is required), `huiwen` (stepped squares with alternating diagonal notches). Openings sit `border + bar/2` inside the outline and share `bar` between neighbours. Dimensions include `openArea`, `openRatio` and `minBar`. Pattern names are design choices, not source values. Open area matches the kernel's volume-based measure within a relative 1e-9 of the panel area on every pattern (tests). |
+For a parametric bolt, bearing, hinge or rack, start with [the local hardware
+builders](../examples/local-hardware.ts). A project chooses the dimensions,
+clearances, material slots and attachment points. The [suspension
+example](../examples/suspension/) shows how to combine parts and measure travel.

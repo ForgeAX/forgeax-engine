@@ -2,6 +2,10 @@
 // shared with `standard-graph-passes.ts`.
 
 import {
+  encodeClusterLodPairedIndirectDraws,
+  prepareClusterLodRowSliceBindings,
+} from './cluster-lod/cluster-lod-graph-passes.js';
+import {
   COLOR_DOMAIN_LINEAR_HDR,
   DRAW_FLAG_INSTANCING,
   DRAW_FLAG_SEEDED_DEPTH,
@@ -12,7 +16,7 @@ import type {
   KernelGraphTextureHandle,
   KernelRenderGraphBuilderLike,
 } from './kernel-interfaces.js';
-import type { KernelError, Result, ShaderProgramId } from './kernel-primitives.js';
+import type { BindingSetId, KernelError, Result, ShaderProgramId } from './kernel-primitives.js';
 import { PASS_TAG_FORWARD_OPAQUE } from './kernel-primitives.js';
 import {
   addTransparentScenePass,
@@ -194,10 +198,15 @@ export function addGBufferPass(
   gbuf: StandardGBufferTargets,
   compact = false,
   depthAlreadySeeded = false,
+  decalAtlas?: KernelGraphTextureHandle,
 ): Result<void, KernelError> {
+  let decalBindings: BindingSetId | 0 = 0;
+  const clusterRows: BindingSetId[] = [];
+  let clusterWriters: Map<number, ShaderProgramId> | undefined;
   const attachId = compact ? 4 : 3;
   const depthHasStencil = depthFormatHasStencil(gbuf.depth.format);
   return builder.addRasterPass('standard-gbuffer', {
+    reads: decalAtlas ? [decalAtlas] : [],
     when: (frame) => !frame.compositeOnly,
     colorAttachments: [
       { target: gbuf.normal, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
@@ -213,18 +222,38 @@ export function addGBufferPass(
         ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
         : {}),
     },
+    prepare(frame, res) {
+      if (decalAtlas) {
+        // The same scene slot as Forward, with an explicit graph lifetime through this pass.
+        const bindings = res.beginBindingSet();
+        res.bindTexture(bindings, 2, decalAtlas);
+        decalBindings = bindings.finish();
+      }
+      prepareClusterLodRowSliceBindings(res, frame.clusterLodMainPlan?.draws, clusterRows);
+      clusterWriters?.clear();
+      if (clusterRows.length === 0 || !frame.customGBufferQueues) return;
+      for (const entry of frame.customGBufferQueues) {
+        if (entry.skinned) continue;
+        clusterWriters ??= new Map();
+        clusterWriters.set(entry.queue, entry.shaderId);
+      }
+    },
     encode(pass, frame) {
       if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
       applyPassViewportScissor(pass, frame);
       const mask = frame.camera.cullMask ?? 0xffff_ffff;
-      const gbufShader = compact ? frame.shaders.gbufferCompact : frame.shaders.gbuffer;
-      const gbufSkinnedShader = compact
-        ? frame.shaders.gbufferCompactSkinned
-        : frame.shaders.gbufferSkinned;
-      const drawFlags =
-        depthAlreadySeeded || frame.seededDepth === true
-          ? DRAW_FLAG_INSTANCING | DRAW_FLAG_SEEDED_DEPTH
-          : DRAW_FLAG_INSTANCING;
+      const shaders = frame.shaders;
+      const gbufShader = decalAtlas
+        ? compact
+          ? shaders.gbufferCompactDecal
+          : shaders.gbufferDecal
+        : compact
+          ? shaders.gbufferCompact
+          : shaders.gbuffer;
+      const seededDepth = depthAlreadySeeded || frame.seededDepth === true;
+      const drawFlags = seededDepth
+        ? DRAW_FLAG_INSTANCING | DRAW_FLAG_SEEDED_DEPTH
+        : DRAW_FLAG_INSTANCING;
       const customQueues = frame.customGBufferQueues ?? [];
       const emitBand = (
         minQ: number,
@@ -249,6 +278,7 @@ export function addGBufferPass(
               viewUniformOffset: frame.viewUniformOffset,
               viewUniformLength: frame.viewUniformLength,
               overrideShader,
+              extraBindings: decalBindings,
               passAttachmentId: attachId,
             });
           },
@@ -256,7 +286,16 @@ export function addGBufferPass(
       };
       emitBand(0, 2450, gbufShader, SORT_FRONT_TO_BACK);
       emitBand(2491, 2500, gbufShader, SORT_MATERIAL_PSO);
-      if (frame.skinnedObjectCount > 0) emitBand(2451, 2490, gbufSkinnedShader, SORT_MATERIAL_PSO);
+      if (frame.skinnedObjectCount > 0) {
+        const skinned = decalAtlas
+          ? compact
+            ? shaders.gbufferCompactDecalSkinned
+            : shaders.gbufferDecalSkinned
+          : compact
+            ? shaders.gbufferCompactSkinned
+            : shaders.gbufferSkinned;
+        emitBand(2451, 2490, skinned, SORT_MATERIAL_PSO);
+      }
       for (let i = 0; i < customQueues.length; i++) {
         const entry = customQueues[i];
         if (entry === undefined || (entry.skinned === true && frame.skinnedObjectCount <= 0))
@@ -273,6 +312,24 @@ export function addGBufferPass(
           viewUniformLength: frame.viewUniformLength,
           overrideShader: entry.shaderId,
           passAttachmentId: attachId,
+        });
+      }
+      if (clusterRows.length > 0) {
+        // Admitted rigid clusters leave the ordinary queues. Replay the opaque cut
+        // with the GBuffer writer for the material's original queue.
+        encodeClusterLodPairedIndirectDraws(pass, frame.clusterLodMainPlan?.draws, clusterRows, {
+          consumer: 'gbuffer',
+          viewUniformOffset: frame.viewUniformOffset,
+          extraBindings: decalBindings,
+          passAttachmentId: attachId,
+          seededDepth,
+          overrideShader: gbufShader,
+          resolveDrawShader: clusterWriters?.size
+            ? (draw) =>
+                draw.baseQueue === undefined
+                  ? gbufShader
+                  : (clusterWriters?.get(draw.baseQueue) ?? gbufShader)
+            : undefined,
         });
       }
     },

@@ -5,7 +5,7 @@
 // dependencies (P, Q sharing a producer/consumer group in different BVH nodes, or disabled
 // upstream groups) remain 100% identical to V2. Each BVH node carries:
 // - Tight local AABB (`boundsMin`, `boundsMax`) for frustum / HZB visibility culling.
-// - Conservative `lodSphere` enclosing every producer & consumer group sphere in its subtree,
+// - Conservative `lodSphere` enclosing producers and the full dependency closure of consumers,
 //   plus `minLodError` and `maxParentError` (set to +Infinity when any cluster's consumer
 //   cannot be accepted due to root status or a disabled upstream dependency).
 
@@ -87,6 +87,42 @@ export function computeGroupAcceptability(
   tables: ClusterLodAssetTables,
   levelRanges: readonly (readonly [number, number])[],
 ): Uint8Array {
+  return propagateGroupConstraints(tables, levelRanges);
+}
+
+/**
+ * Orthographic projected edge scale is one for every group in an instance.
+ * At positive k, all ancestors pass iff 1 > k * max(error in the dependency
+ * closure). Keep the strict product comparison, including exact equality.
+ * -1 excludes disabled chains and the beyond-root sentinel even at k = 0.
+ */
+export function buildOrthographicGroupErrors(
+  tables: ClusterLodAssetTables,
+  levelRanges: readonly (readonly [number, number])[],
+): Float32Array {
+  const errors = new Float32Array(tables.groupCount + 2).fill(-1);
+  errors[0] = 0;
+  propagateGroupConstraints(tables, levelRanges, errors);
+  return errors;
+}
+
+type LodSphere = [number, number, number, number];
+
+function groupSphere(groups: DataView, base: number): LodSphere {
+  return [
+    groups.getFloat32(base, true),
+    groups.getFloat32(base + 4, true),
+    groups.getFloat32(base + 8, true),
+    Math.max(0, groups.getFloat32(base + 12, true)),
+  ];
+}
+
+function propagateGroupConstraints(
+  tables: ClusterLodAssetTables,
+  levelRanges: readonly (readonly [number, number])[],
+  errors?: Float32Array,
+  spheres?: LodSphere[],
+): Uint8Array {
   const grpDv = new DataView(
     tables.groupsBytes.buffer,
     tables.groupsBytes.byteOffset,
@@ -108,6 +144,8 @@ export function computeGroupAcceptability(
     for (let i = 0; i < count; i++) {
       const g = firstGroup + i;
       const base = g * CLUSTER_LOD_GROUP_STRIDE_BYTES;
+      const sphere = spheres && groupSphere(grpDv, base);
+      let error = errors ? grpDv.getFloat32(base + 16, true) : 0;
       let ok = (grpDv.getUint32(base + 28, true) & CLUSTER_LOD_GROUP_FLAG_DISABLED) === 0;
       const inFirst = grpDv.getUint32(base + 20, true);
       const inCount = grpDv.getUint32(base + 24, true);
@@ -118,9 +156,19 @@ export function computeGroupAcceptability(
           break;
         }
         const prod = clDv.getUint32(cid * CLUSTER_LOD_CLUSTER_STRIDE_BYTES, true);
-        if (possible[prod] === 0) ok = false;
+        if (possible[prod] !== 1) {
+          ok = false;
+          break;
+        }
+        if (errors) error = Math.max(error, errors[prod] as number);
+        const dependency = spheres?.[prod];
+        if (sphere && dependency) mergeSphere(sphere, ...dependency);
       }
-      if (ok) possible[g + 1] = 1;
+      if (ok) {
+        possible[g + 1] = 1;
+        if (errors) errors[g + 1] = error;
+        if (spheres && sphere) spheres[g + 1] = sphere;
+      }
     }
   }
   return possible;
@@ -143,7 +191,11 @@ export function buildClusterLodHierarchy(
     tables.clustersBytes.byteOffset,
     tables.clustersBytes.byteLength,
   );
-  const possible = computeGroupAcceptability(tables, levelRanges);
+  // A consumer can only replace its inputs if every prerequisite passes.
+  // Include prerequisites outside this subtree in its coarse rejection bound.
+  const errors = new Float32Array(tables.groupCount + 2);
+  const spheres: LodSphere[] = [];
+  const possible = propagateGroupConstraints(tables, levelRanges, errors, spheres);
 
   const entries: BuildClusterEntry[] = [];
   let maxClusterIndices = 0;
@@ -177,15 +229,8 @@ export function buildClusterLodHierarchy(
 
     let maxParentError = CLUSTER_LOD_INFINITE_ERROR;
     if (cons > 0 && cons - 1 < tables.groupCount && possible[cons] !== 0) {
-      const gb = (cons - 1) * CLUSTER_LOD_GROUP_STRIDE_BYTES;
-      maxParentError = Math.max(0, grpDv.getFloat32(gb + 16, true));
-      mergeSphere(
-        lodSphere,
-        grpDv.getFloat32(gb, true),
-        grpDv.getFloat32(gb + 4, true),
-        grpDv.getFloat32(gb + 8, true),
-        Math.max(0, grpDv.getFloat32(gb + 12, true)),
-      );
+      maxParentError = errors[cons] as number;
+      mergeSphere(lodSphere, ...(spheres[cons] as LodSphere));
     }
 
     entries.push({

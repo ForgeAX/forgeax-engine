@@ -38,6 +38,7 @@ import {
   acquireStartLock,
   changedLiveOptions,
   exited,
+  inspectStartLock,
   type LiveOwnerOptions,
   liveDaemonOrphans,
   liveDaemonProcess,
@@ -267,6 +268,13 @@ interface LiveDevDaemonState {
   bridgeNextId: number;
   bridgePending: TargetRequests<number, BridgeRequestProgress>;
   projectProcess: ChildProcess | undefined;
+  projectReply:
+    | {
+        readonly generation: number;
+        readonly resolve: (outcome: 'ready' | 'restart-required') => void;
+        readonly reject: (error: unknown) => void;
+      }
+    | undefined;
   inputs: string | undefined;
   projectInputPaths: readonly string[] | undefined;
   inputCheck:
@@ -277,7 +285,10 @@ interface LiveDevDaemonState {
     | undefined;
   inputTimer: ReturnType<typeof setTimeout> | undefined;
   reloadInFlight: Promise<void> | undefined;
-  reloadRequested: false | 'inputs' | 'explicit';
+  reloadRequested: false | 'inputs' | 'coalesce-if-current' | 'explicit';
+  activeReloadReason: 'startup' | 'inputs' | 'explicit';
+  /** True once the active reload cycle has opened its replacement browser page. */
+  reloadPageOpened: boolean;
   /** When the current page's App bridge closed without a reconnect yet. */
   bridgeLostAt?: number | undefined;
   /** Serializes session file writes so the last write carries the latest state. */
@@ -776,6 +787,12 @@ function notifyLiveBridge(state: LiveDevDaemonState, message: BridgeNotification
   }
 }
 
+function recordedSessionFailure(state: LiveDevDaemonState): string | undefined {
+  const report = state.session?.report();
+  if (report === undefined) return undefined;
+  return report.pageErrors[0] ?? report.consoleErrors[0];
+}
+
 async function refreshBridgeStatus(state: LiveDevDaemonState): Promise<boolean> {
   if (state.bridge?.readyState !== WebSocket.OPEN) {
     state.status = { ...state.status, bridgeConnected: false };
@@ -789,11 +806,14 @@ async function refreshBridgeStatus(state: LiveDevDaemonState): Promise<boolean> 
     readonly execution?: unknown;
     readonly workers?: unknown;
   };
-  if (typeof record.worldIdentity !== 'string')
+  if (typeof record.worldIdentity !== 'string') {
+    const fatal = recordedSessionFailure(state);
+    if (fatal !== undefined) throw bridgeError('live-startup-failed', fatal);
     throw bridgeError(
       'live-world-identity-missing',
       'The App bridge did not publish a World identity.',
     );
+  }
   const worldReplaced =
     state.status.worldIdentity !== undefined && state.status.worldIdentity !== record.worldIdentity;
   state.status = {
@@ -1212,24 +1232,34 @@ function liveArtifactDirectory(revision: string): string {
   );
 }
 
-/** A kept project child already serves this generation; otherwise a fresh one replaces it. */
+type ProjectProcessMode = 'keep' | 'in-place' | 'replace';
+
+/** A kept project child already serves this generation; in-place refreshes it without restart. */
 async function ensureProjectProcess(
   state: LiveDevDaemonState,
-  keepProject: boolean,
+  mode: ProjectProcessMode = 'replace',
 ): Promise<void> {
-  if (keepProject) return;
+  if (mode === 'keep') return;
+  if (mode === 'in-place') {
+    const outcome = await traceDevStartup('project-process-refresh', () =>
+      refreshProjectProcess(state, state.status.generation),
+    );
+    if (outcome === 'ready') return;
+  }
   await traceDevStartup('project-process-ready', () =>
     replaceProjectProcess(state, state.status.generation),
   );
 }
 
 /**
- * Opens the page of a new generation. `keepProject` reuses the running project child
- * (its Vite server and built inputs) and only replaces the page.
+ * Opens the page of a new generation. `projectMode: 'keep'` reuses the running
+ * project child unchanged; `'in-place'` asks the running child to refresh
+ * edited modules/packs without restarting Node/Vite, falling back to full
+ * process replacement on structural changes.
  */
 async function openSession(
   state: LiveDevDaemonState,
-  options: { readonly keepProject?: boolean } = {},
+  options: { readonly projectMode?: ProjectProcessMode } = {},
 ): Promise<void> {
   const stopped = () => state.status.phase === 'stopped';
   if (stopped()) return;
@@ -1256,7 +1286,7 @@ async function openSession(
   };
   await writeSessionFile(state);
   try {
-    await ensureProjectProcess(state, options.keepProject === true);
+    await ensureProjectProcess(state, options.projectMode);
     if (stopped()) return;
     const { createBrowserCapture } = await traceDevStartup(
       'browser-module-import',
@@ -1288,6 +1318,7 @@ async function openSession(
             }),
       }),
     );
+    state.reloadPageOpened = true;
     if (stopped()) {
       await state.session.close();
       return;
@@ -1330,14 +1361,14 @@ async function openSession(
       (await traceDevStartup('bridge-status', () => refreshBridgeStatus(state).catch(() => false)));
     if (stopped()) return;
     if (!connected) {
-      const errors = state.session.report().pageErrors;
+      const firstError = recordedSessionFailure(state);
       state.status = {
         ...state.status,
-        phase: errors.length > 0 ? 'failed' : 'waiting',
+        phase: firstError !== undefined ? 'failed' : 'waiting',
         url: state.session.url,
         frameId: await submittedFrameId(state.session),
         error:
-          errors[0] ??
+          firstError ??
           'live-app-bridge-unavailable: the actual App execution realm has not connected',
       };
     } else {
@@ -1392,26 +1423,61 @@ async function inputsSuperseded(state: LiveDevDaemonState): Promise<boolean> {
  * running project child whose inputs are still current and opens only a fresh page
  * in the warm browser; any change, or a reload already under way, replaces both.
  */
+function nextReloadReason(state: LiveDevDaemonState): 'inputs' | 'explicit' {
+  return state.reloadRequested === 'inputs' ? 'inputs' : 'explicit';
+}
+
 async function reloadSession(
   state: LiveDevDaemonState,
-  options: { readonly pageOnly?: boolean } = {},
+  options: {
+    readonly pageOnly?: boolean;
+    readonly reason?: 'startup' | 'inputs' | 'explicit';
+  } = {},
 ): Promise<void> {
+  const incoming = options.reason ?? 'explicit';
   if (state.reloadInFlight !== undefined) {
-    state.reloadRequested = 'explicit';
+    // An explicit `dev reload` arriving while a file-watcher input reload is
+    // already compiling/booting before its replacement page has opened is
+    // satisfied once that reload settles cleanly on the exact latest disk
+    // inputs; avoid killing the freshly built server for an identical second
+    // cold reload. Initial startup and already-opened reloads stay explicit.
+    if (incoming === 'inputs') {
+      state.reloadRequested ||= 'inputs';
+    } else {
+      const canCoalesce =
+        state.activeReloadReason === 'inputs' &&
+        !state.reloadPageOpened &&
+        state.reloadRequested !== 'explicit';
+      state.reloadRequested = canCoalesce ? 'coalesce-if-current' : 'explicit';
+    }
     return state.reloadInFlight;
   }
   const operation = (async () => {
     let pageOnly = options.pageOnly === true;
+    let reason: 'startup' | 'inputs' | 'explicit' = incoming;
     do {
+      state.activeReloadReason = reason;
       state.reloadRequested = false;
       await reloadSessionOwned(state, pageOnly);
       pageOnly = false;
+      reason = nextReloadReason(state);
     } while (state.reloadRequested && state.status.phase !== 'stopped');
   })();
   state.reloadInFlight = operation.finally(() => {
     state.reloadInFlight = undefined;
   });
   return state.reloadInFlight;
+}
+
+/** The running project child process is still alive and reachable over stdin. */
+function projectChildAlive(state: LiveDevDaemonState): boolean {
+  const child = state.projectProcess;
+  return (
+    child !== undefined &&
+    child.exitCode == null &&
+    child.signalCode == null &&
+    child.stdin?.writable === true
+  );
 }
 
 /** The running project child still serves the inputs this reload scanned. */
@@ -1426,6 +1492,27 @@ function projectChildServes(state: LiveDevDaemonState, served: unknown): boolean
   );
 }
 
+function dischargeCoveredReloadRequest(state: LiveDevDaemonState, current: boolean): boolean {
+  const accepted =
+    state.status.bridgeConnected &&
+    state.status.frameId !== undefined &&
+    state.status.error === undefined;
+  const coverable =
+    state.reloadRequested === 'inputs' || state.reloadRequested === 'coalesce-if-current';
+  // Do not discharge a pending reload request while compilation/browser startup
+  // is still pending or failed, even if an edit has reverted to the old baseline.
+  if (current && accepted && coverable) {
+    logLiveInputTiming({
+      stage: 'input-reload-covered',
+      acceptedVersion: state.inputs,
+      inputPathCount: state.projectInputPaths?.length,
+      coveredRequest: state.reloadRequested,
+    });
+    state.reloadRequested = false;
+  }
+  return accepted;
+}
+
 async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): Promise<void> {
   if (state.status.phase === 'stopped') return;
   const served = state.inputs;
@@ -1438,6 +1525,7 @@ async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): 
     return;
   }
   const keepProject = pageOnly && projectChildServes(state, served);
+  const tryInPlace = !keepProject && !state.snapshot && projectChildAlive(state);
   if (isStopped(state)) return;
   state.observation = undefined;
   state.status = {
@@ -1453,7 +1541,7 @@ async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): 
     bridgeError('live-reload-cancelled', 'The previous App execution was destroyed by reload.'),
   );
   state.bridge?.close();
-  if (!keepProject) await stopProjectProcess(state);
+  if (!keepProject && !tryInPlace) await stopProjectProcess(state);
   await state.session?.close();
   state.session = undefined;
   state.evaluation = undefined;
@@ -1471,22 +1559,15 @@ async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): 
   }
   // This replacement will compile the version confirmed by both input scans.
   if (!keepProject && state.reloadRequested === 'inputs') state.reloadRequested = false;
-  await openSession(state, { keepProject });
+  state.reloadPageOpened = false;
+  const projectMode: ProjectProcessMode = keepProject
+    ? 'keep'
+    : tryInPlace
+      ? 'in-place'
+      : 'replace';
+  await openSession(state, { projectMode });
   const current = await reconcileProjectInputs(state);
-  const accepted =
-    state.status.bridgeConnected &&
-    state.status.frameId !== undefined &&
-    state.status.error === undefined;
-  // Do not discharge an input request while compilation/browser startup is
-  // still pending or failed, even if an edit has reverted to the old baseline.
-  if (current && accepted && state.reloadRequested === 'inputs') {
-    logLiveInputTiming({
-      stage: 'input-reload-covered',
-      acceptedVersion: state.inputs,
-      inputPathCount: state.projectInputPaths?.length,
-    });
-    state.reloadRequested = false;
-  }
+  const accepted = dischargeCoveredReloadRequest(state, current);
   if (current && accepted && !state.reloadRequested && state.status.phase === 'reloading')
     state.status = { ...state.status, phase: 'ready' };
   await writeSessionFile(state);
@@ -1563,7 +1644,10 @@ async function reconcileProjectInputs(state: LiveDevDaemonState): Promise<boolea
           inputPathCount: state.projectInputPaths?.length,
         });
       state.reloadRequested ||= 'inputs';
-    } else void reloadSession(state).catch((error) => failProjectInputs(state, error));
+    } else
+      void reloadSession(state, { reason: 'inputs' }).catch((error) =>
+        failProjectInputs(state, error),
+      );
   } catch (error) {
     failProjectInputs(state, error);
   }
@@ -1589,7 +1673,10 @@ function pollProjectInputs(state: LiveDevDaemonState, delayMs = 1_000): void {
 
 async function stopProjectProcess(state: LiveDevDaemonState): Promise<void> {
   const child = state.projectProcess;
+  const pending = state.projectReply;
   state.projectProcess = undefined;
+  state.projectReply = undefined;
+  pending?.reject(new Error('live project backend stopped'));
   // Wait for the exit after SIGKILL so a replacement can bind the released Vite port.
   if (child !== undefined) await stopChildProcess(child, 1_000);
 }
@@ -1633,6 +1720,120 @@ export async function startOnPreferredPort<T>(
   return start(0);
 }
 
+function waitForProjectReply(
+  state: LiveDevDaemonState,
+  generation: number,
+  budget: number | null,
+  onTimeout?: () => void,
+): Promise<'ready' | 'restart-required'> {
+  return new Promise<'ready' | 'restart-required'>((resolveReply, rejectReply) => {
+    let settled = false;
+    const finish = (action: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (state.projectReply === entry) state.projectReply = undefined;
+      action();
+    };
+    const timer =
+      budget === null
+        ? undefined
+        : setTimeout(() => {
+            onTimeout?.();
+            finish(() => rejectReply(new Error('live project backend build timed out')));
+          }, budget);
+    const entry: NonNullable<LiveDevDaemonState['projectReply']> = {
+      generation,
+      resolve: (outcome) => finish(() => resolveReply(outcome)),
+      reject: (error) => finish(() => rejectReply(error)),
+    };
+    state.projectReply = entry;
+  });
+}
+
+interface ProjectChildMessage {
+  readonly ready?: boolean;
+  readonly restartRequired?: boolean;
+  readonly reason?: string;
+  readonly error?: string;
+  readonly generation?: number;
+  readonly url?: string;
+  readonly inputPaths?: readonly string[];
+  readonly inputVersion?: string;
+  readonly inPlace?: boolean;
+}
+
+function parseProjectChildLine(line: string): ProjectChildMessage | undefined {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (parsed !== null && typeof parsed === 'object') return parsed as ProjectChildMessage;
+  } catch {
+    // Preserve non-JSON build diagnostics until a structured terminal line.
+  }
+  return undefined;
+}
+
+function handleProjectChildOutputLine(
+  state: LiveDevDaemonState,
+  child: ChildProcess,
+  line: string,
+  log: ReturnType<typeof createWriteStream>,
+): void {
+  const result = parseProjectChildLine(line);
+  log.write(
+    `${result?.inputPaths === undefined ? line : liveProjectReadyLogLine(state.executionRoot, result as Record<string, unknown>, state.snapshot ? undefined : state.projectInputPaths)}\n`,
+  );
+  const pending = state.projectProcess === child ? state.projectReply : undefined;
+  if (result === undefined || pending === undefined) return;
+  if (result.ready === true && result.generation === pending.generation) {
+    if (result.url !== undefined) state.projectUrl = result.url;
+    if (!state.snapshot && result.inputPaths && result.inputVersion) {
+      logLiveInputTiming({
+        stage: result.inPlace ? 'compiler-inputs-refreshed' : 'compiler-inputs-adopted',
+        previousVersion: state.inputs,
+        acceptedVersion: result.inputVersion,
+        previousPathCount: state.projectInputPaths?.length,
+        inputPathCount: result.inputPaths.length,
+        pendingReload: state.reloadRequested || 'none',
+      });
+      state.projectInputPaths = result.inputPaths;
+      state.inputs = result.inputVersion;
+    }
+    pending.resolve('ready');
+  } else if (result.restartRequired === true && result.generation === pending.generation) {
+    pending.resolve('restart-required');
+  } else if (
+    result.error !== undefined &&
+    (result.generation === undefined || result.generation === pending.generation)
+  ) {
+    pending.reject(new Error(result.error));
+  }
+}
+
+async function refreshProjectProcess(
+  state: LiveDevDaemonState,
+  generation: number,
+): Promise<'ready' | 'restart-required'> {
+  const child = state.projectProcess;
+  if (
+    child === undefined ||
+    child.exitCode != null ||
+    child.signalCode != null ||
+    child.stdin?.writable !== true
+  )
+    return 'restart-required';
+  const policy = await readStartupBudget(state.executionRoot, DEV_PREPARATION_TIMEOUT_MS);
+  if (!policy.ok) throw policy.error;
+  const reply = waitForProjectReply(state, generation, policy.value);
+  try {
+    child.stdin.write(`${JSON.stringify({ type: 'reload', generation })}\n`);
+  } catch {
+    state.projectReply = undefined;
+    return 'restart-required';
+  }
+  return reply;
+}
+
 async function replaceProjectProcess(state: LiveDevDaemonState, generation: number): Promise<void> {
   const policy = await readStartupBudget(state.executionRoot, DEV_PREPARATION_TIMEOUT_MS);
   if (!policy.ok) throw policy.error;
@@ -1668,7 +1869,7 @@ async function replaceProjectProcess(state: LiveDevDaemonState, generation: numb
         FORGEAX_ANIMATION_PLAYBACK: JSON.stringify(state.animation),
         ...(state.rhiCapture ? { FORGEAX_ENGINE_RHI_DEBUG: '1' } : {}),
       },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     },
   );
   state.projectProcess = child;
@@ -1679,83 +1880,29 @@ async function replaceProjectProcess(state: LiveDevDaemonState, generation: numb
     if (output.length > 0) log.write(output);
     log.end();
   });
-  await new Promise<void>((resolveReady, rejectReady) => {
-    // The backend child shares the project's preparation policy with its
-    // Host and CLI owner. A separate fixed timer must not reject an admitted
-    // cold asset build; null explicitly disables this wait's deadline.
-    let settled = false;
-    const timer =
-      budget === null
-        ? undefined
-        : setTimeout(() => {
-            settled = true;
-            // Keep an unterminated diagnostic fragment as evidence of the hang.
-            if (output.length > 0) log.write(`${output}\n`);
-            output = '';
-            rejectReady(new Error('live project backend build timed out'));
-          }, budget);
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      output += chunk;
-      const lines = output.split('\n');
-      output = lines.pop() ?? '';
-      for (const line of lines) {
-        let result:
-          | {
-              readonly ready?: boolean;
-              readonly error?: string;
-              readonly generation?: number;
-              readonly url?: string;
-              readonly inputPaths?: readonly string[];
-              readonly inputVersion?: string;
-            }
-          | undefined;
-        try {
-          const parsed: unknown = JSON.parse(line);
-          if (parsed !== null && typeof parsed === 'object') result = parsed as typeof result;
-        } catch {
-          // Preserve non-JSON build diagnostics until a structured terminal line.
-        }
-        log.write(
-          `${result?.inputPaths === undefined ? line : liveProjectReadyLogLine(state.executionRoot, result, state.snapshot ? undefined : state.projectInputPaths)}\n`,
-        );
-        if (result === undefined || settled) continue;
-        if (result.ready === true && result.generation === generation) {
-          settled = true;
-          clearTimeout(timer);
-          state.projectUrl = result.url;
-          if (!state.snapshot && result.inputPaths && result.inputVersion) {
-            logLiveInputTiming({
-              stage: 'compiler-inputs-adopted',
-              previousVersion: state.inputs,
-              acceptedVersion: result.inputVersion,
-              previousPathCount: state.projectInputPaths?.length,
-              inputPathCount: result.inputPaths.length,
-              pendingReload: state.reloadRequested || 'none',
-            });
-            state.projectInputPaths = result.inputPaths;
-            state.inputs = result.inputVersion;
-          }
-          resolveReady();
-        } else if (result.error !== undefined) {
-          settled = true;
-          clearTimeout(timer);
-          rejectReady(new Error(result.error));
-        }
-      }
-    });
-    child.once('error', (error) => {
-      clearTimeout(timer);
-      rejectReady(error);
-    });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      rejectReady(
+  child.stdout?.setEncoding('utf8');
+  child.stdout?.on('data', (chunk: string) => {
+    output += chunk;
+    const lines = output.split('\n');
+    output = lines.pop() ?? '';
+    for (const line of lines) handleProjectChildOutputLine(state, child, line, log);
+  });
+  child.once('error', (error) => {
+    if (state.projectProcess === child) state.projectReply?.reject(error);
+  });
+  child.once('exit', (code) => {
+    if (state.projectProcess === child) {
+      state.projectReply?.reject(
         new Error(
           `live project backend exited ${code} before readiness; inspect ${resolve(dirname(state.sessionPath), 'dev.log')}`,
         ),
       );
-    });
+    }
+  });
+  await waitForProjectReply(state, generation, budget, () => {
+    // Keep an unterminated diagnostic fragment as evidence of the hang.
+    if (output.length > 0) log.write(`${output}\n`);
+    output = '';
   });
 }
 
@@ -1775,6 +1922,12 @@ export async function runLiveProjectProcess(
   const { readProjectFacts } = await import('./project.js');
   const facts = await traceDevStartup('live-project-facts', () => readProjectFacts(root));
   let inputPaths: readonly string[] | undefined;
+  let sessionController:
+    | {
+        inputPaths(): readonly string[];
+        refreshInPlace?(): Promise<import('./host-binding.js').LiveProjectRefreshResult>;
+      }
+    | undefined;
   const built = facts.ok
     ? await traceDevStartup('host-module-import', () => import('./host.js')).then(
         ({ startDevProjectWithHost }) => {
@@ -1788,6 +1941,7 @@ export async function runLiveProjectProcess(
                   root,
                   json: true,
                   port,
+                  liveManaged: true,
                   // Children of one owner run one at a time; see startDevProjectWithHost.
                   reuse: {
                     generatedRoot: resolve(root, '.forgeax/generated/dev'),
@@ -1796,6 +1950,9 @@ export async function runLiveProjectProcess(
                 },
                 (paths) => {
                   inputPaths = paths;
+                },
+                (session) => {
+                  sessionController = session;
                 },
               ),
             ),
@@ -1828,8 +1985,73 @@ export async function runLiveProjectProcess(
   process.stdout.write(
     `${JSON.stringify({ ready: true, generation, url, inputPaths, inputVersion })}\n`,
   );
+  let stdinBuffer = '';
+  let reloadQueue = Promise.resolve();
+  const handleReloadCommand = async (nextGeneration: number): Promise<void> => {
+    const refresh = sessionController?.refreshInPlace;
+    if (!refresh) {
+      process.stdout.write(
+        `${JSON.stringify({ restartRequired: true, generation: nextGeneration, reason: 'in-place-refresh-unavailable' })}\n`,
+      );
+      return;
+    }
+    try {
+      const refreshed = await traceDevStartup('live-project-refresh-in-place', () => refresh());
+      if (refreshed.kind === 'restart-required') {
+        process.stdout.write(
+          `${JSON.stringify({ restartRequired: true, generation: nextGeneration, reason: refreshed.reason })}\n`,
+        );
+        return;
+      }
+      const nextInputVersion = await traceDevStartup('compiled-input-scan', () =>
+        readLiveProjectInputs(root, refreshed.inputPaths),
+      );
+      process.stdout.write(
+        `${JSON.stringify({
+          ready: true,
+          generation: nextGeneration,
+          url,
+          inputPaths: refreshed.inputPaths,
+          inputVersion: nextInputVersion,
+          inPlace: true,
+        })}\n`,
+      );
+    } catch (error) {
+      process.stderr.write(
+        `live project: in-place refresh failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
+      );
+      process.stdout.write(
+        `${JSON.stringify({
+          error: `${failureSummary(error)}; inspect ${resolve(root, '.forgeax/dev.log')}`,
+          generation: nextGeneration,
+        })}\n`,
+      );
+    }
+  };
+  if (process.stdin.readable) {
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk: string) => {
+      stdinBuffer += chunk;
+      const lines = stdinBuffer.split('\n');
+      stdinBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.trim().length === 0) continue;
+        let command: { readonly type?: unknown; readonly generation?: unknown } | undefined;
+        try {
+          command = JSON.parse(line) as typeof command;
+        } catch {
+          continue;
+        }
+        if (command?.type === 'reload' && typeof command.generation === 'number') {
+          const nextGeneration = command.generation;
+          reloadQueue = reloadQueue.then(() => handleReloadCommand(nextGeneration));
+        }
+      }
+    });
+  }
   await new Promise<void>((resolveExit) => {
     const stop = (): void => {
+      process.stdin.pause();
       void import('./host.js')
         .then(({ disposeDevKitHosts }) => disposeDevKitHosts())
         .finally(resolveExit);
@@ -1978,8 +2200,9 @@ function lookDriver(
   session: BrowserCaptureSession,
   outputDir: string,
 ): LookDriver {
+  // Heavy WebGPU frames or viewport resizes can block the main thread past 5 s.
   const camera = async (script: string): Promise<unknown> =>
-    bridgeCall(state, script, 5_000).promise;
+    bridgeCall(state, script, 30_000).promise;
   return {
     execution: session.execution ?? { kind: 'page', ownerPage: session.page, realm: session.page },
     outputDir,
@@ -2014,7 +2237,7 @@ function lookDriver(
       const pending = await bridgeEval(
         state,
         "return simulation.execution.inspectRenderer?.({ fields: ['reflectionProbes'] }).then((read) => read.ok ? read.value.reflectionProbes.acceptedCount - read.value.reflectionProbes.activeCount : 0) ?? 0;",
-        5_000,
+        15_000,
       );
       return typeof pending === 'number' && pending > 0 ? pending : 0;
     },
@@ -2898,12 +3121,15 @@ export async function runLiveDevDaemon(
     bridgeNextId: 1,
     bridgePending: new TargetRequests(),
     projectProcess: undefined,
+    projectReply: undefined,
     inputs: undefined,
     projectInputPaths: undefined,
     inputCheck: undefined,
     inputTimer: undefined,
     reloadInFlight: undefined,
     reloadRequested: false,
+    activeReloadReason: 'startup',
+    reloadPageOpened: false,
   };
   state.server = createServer((request, response) => void handleRequest(state, request, response));
   // Stop may close the control server while the first browser session is opening.
@@ -2936,7 +3162,7 @@ export async function runLiveDevDaemon(
           }
           state.executionRoot = state.inputSnapshot.root;
           state.status = { ...state.status, inputVersion: state.inputSnapshot.version };
-          await reloadSession(state);
+          await reloadSession(state, { reason: 'startup' });
           pollRunObservation(state);
         } catch (error) {
           if (isStopped(state)) return;
@@ -2945,7 +3171,7 @@ export async function runLiveDevDaemon(
         }
       } else {
         pollProjectInputs(state);
-        await reloadSession(state);
+        await reloadSession(state, { reason: 'startup' });
       }
     }
     options.onReady?.(statusSnapshot(state));
@@ -3423,11 +3649,17 @@ function startLockPath(root: string, snapshot: boolean): string {
     : resolve(root, '.forgeax', 'dev-start.lock');
 }
 
-function startTimeout(): CommandResult<never> {
+async function startTimeout(lockPath?: string): Promise<CommandResult<never>> {
+  const lock = lockPath === undefined ? undefined : await inspectStartLock(lockPath);
+  const holderHint =
+    lock?.holderPid === undefined
+      ? ''
+      : ` Start lock ${lock.lockPath} is held by pid ${lock.holderPid} (alive=${String(lock.holderAlive)}).`;
   return rejectCommand(
     commandError(
       'live-start-timeout',
-      'Startup did not finish before the deadline; dev status reports whether the owner is still running.',
+      `Startup did not finish before the deadline; dev status reports whether the owner is still running.${holderHint}`,
+      lock === undefined ? undefined : { startLock: lock },
     ),
   );
 }
@@ -3450,11 +3682,10 @@ export async function startLiveDev(
   const startupPolicy = await readStartupBudget(root, DEV_PREPARATION_TIMEOUT_MS);
   if (!startupPolicy.ok) return startupPolicy;
   const deadline = startupPolicy.value === null ? Infinity : Date.now() + startupPolicy.value;
+  const lockPath = startLockPath(root, options.snapshot === true);
   // Parallel starts for one project converge on one owner.
-  const release = await traceDevStartup('start-lock', () =>
-    acquireStartLock(startLockPath(root, options.snapshot === true), deadline),
-  );
-  if (release === undefined) return startTimeout();
+  const release = await traceDevStartup('start-lock', () => acquireStartLock(lockPath, deadline));
+  if (release === undefined) return startTimeout(lockPath);
   try {
     return await traceDevStartup('owner-ready', () => startLocked(root, options, deadline));
   } finally {

@@ -20,7 +20,10 @@ import type {
   KernelSceneSource,
   KernelStandardRenderObjectInput,
 } from '../../core-index.js';
-import { buildKernel4BglCustomSurfaceProgram } from '../../pipeline/shaders.js';
+import {
+  buildKernel4BglCustomCardCaptureWgsl,
+  buildKernel4BglCustomSurfaceProgram,
+} from '../../pipeline/shaders.js';
 import {
   type BakedTerrainLayerArrays,
   KernelTerrainLayerBaker,
@@ -136,6 +139,8 @@ type World = {
 const TERRAIN_ENTITY_BASE = 0x3000_0000;
 const TERRAIN_WEIGHTS_SHADER_KEY = 'ecs.terrain:baked-weights-4bgl';
 const TERRAIN_IDS_SHADER_KEY = 'ecs.terrain:baked-ids-4bgl';
+const TERRAIN_WEIGHTS_CARD_SHADER_KEY = 'ecs.terrain:baked-weights-4bgl:card';
+const TERRAIN_IDS_CARD_SHADER_KEY = 'ecs.terrain:baked-ids-4bgl:card';
 const TERRAIN_DEFAULT_WHITE_KEY = 'ecs.terrain:default-white';
 const TERRAIN_DEFAULT_DETAIL_KEY = 'ecs.terrain:default-detail';
 const TERRAIN_DEFAULT_WEIGHT_KEY = 'ecs.terrain:default-weight';
@@ -171,17 +176,7 @@ const TERRAIN_LAYER_SAMPLING_WGSL = RENDER_WGSL_ASSETS['ecs/terrain/layer-sampli
  * `@forgeax/engine-shader` `terrain-surface.wgsl` and `terrain-detail-surface.wgsl`.
  * Supports arbitrary >4 layer indices into the baked `rgba16float` `2d-array` textures.
  */
-function buildTerrainBakedWeights4BglShader(forwardExtras = true) {
-  // Slot mapping:
-  //   t_albedo = terrainWeightTexture (RGBA8 splatmap)
-  //   t_normal = terrainWeightDetail (optional RGBA8 weight-detail texture)
-  //   @binding(7..10) = baked terrainColor/NormalHeight/Orm/Emission `texture_2d_array<f32>`
-  //   @binding(11) = terrainLayerSampler (repeat, anisotropic)
-  // extra[0] = terrainLayerFrequencies (1 / period per slot 0..3)
-  // extra[1] = terrainLayerModes (0 = weight, 1 = height, 2 = alpha)
-  // extra[2] = terrainLayerIndices (author layer index 0..N-1, or -1 for neutral)
-  // extra[3] = terrainWeightDetailParams (1 / period, strength, enabledFlag, 0)
-  const fsSurfaceWgsl = /* wgsl */ `
+const TERRAIN_WEIGHTS_FS_SURFACE_WGSL = /* wgsl */ `
   var _trn_authored = _trn_authored_weights(in.uv);
   let _trn_metres = in.local_pos.xz;
   let _trn_ddx = dpdx(_trn_metres);
@@ -275,23 +270,28 @@ function buildTerrainBakedWeights4BglShader(forwardExtras = true) {
   emissive = _trn_em;
 `;
 
+function buildTerrainBakedWeights4BglShader(forwardExtras = true) {
   return buildKernel4BglCustomSurfaceProgram({
     skinned: false,
     forwardExtras,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
     extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
     helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
-    fsSurfaceWgsl,
+    fsSurfaceWgsl: TERRAIN_WEIGHTS_FS_SURFACE_WGSL,
   });
 }
 
-/**
- * Builds the 4-BGL GPU-baked Terrain Material-ID shader aligned with `@forgeax/engine-shader`
- * `terrain-id-surface.wgsl`: discrete mip-0 `textureLoad`, barycentric cell interpolation across
- * arbitrary layer IDs (>4 layers, up to 32+ active layers per section), and baked `2d-array` sampling.
- */
-function buildTerrainBakedIds4BglShader(forwardExtras = true) {
-  const fsSurfaceWgsl = /* wgsl */ `
+function buildTerrainBakedWeightsCardCaptureShader() {
+  return buildKernel4BglCustomCardCaptureWgsl({
+    skinned: false,
+    extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
+    extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
+    helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
+    fsSurfaceWgsl: TERRAIN_WEIGHTS_FS_SURFACE_WGSL,
+  });
+}
+
+const TERRAIN_IDS_FS_SURFACE_WGSL = /* wgsl */ `
   let _trn_size = textureDimensions(t_albedo, 0);
   let _trn_point = saturate(in.uv) * vec2<f32>(_trn_size - vec2<u32>(1u));
   let _trn_cell = min(vec2<u32>(_trn_point), max(_trn_size, vec2<u32>(2u)) - vec2<u32>(2u));
@@ -360,13 +360,24 @@ function buildTerrainBakedIds4BglShader(forwardExtras = true) {
   emissive = _trn_em;
 `;
 
+function buildTerrainBakedIds4BglShader(forwardExtras = true) {
   return buildKernel4BglCustomSurfaceProgram({
     skinned: false,
     forwardExtras,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
     extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
     helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
-    fsSurfaceWgsl,
+    fsSurfaceWgsl: TERRAIN_IDS_FS_SURFACE_WGSL,
+  });
+}
+
+function buildTerrainBakedIdsCardCaptureShader() {
+  return buildKernel4BglCustomCardCaptureWgsl({
+    skinned: false,
+    extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
+    extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
+    helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
+    fsSurfaceWgsl: TERRAIN_IDS_FS_SURFACE_WGSL,
   });
 }
 
@@ -1505,7 +1516,32 @@ export class EcsTerrainSync {
           customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
         },
       );
-      if (!regW.ok || !regIds.ok) return false;
+      const cardOpts = {
+        colorFormats: ['rgba8unorm', 'rgba8unorm', 'rgba16float'] as const,
+        colorTargets: [
+          { format: 'rgba8unorm' as const, blendMode: 'none' as const },
+          { format: 'rgba8unorm' as const, blendMode: 'none' as const },
+          { format: 'rgba16float' as const, blendMode: 'none' as const },
+        ],
+        depthStencil: {
+          format: 'depth32float' as const,
+          depthWriteEnabled: true,
+          depthCompare: 'greater' as const,
+        },
+        sampleCount: 1 as const,
+        customMaterialLayout: TERRAIN_BAKED_CUSTOM_LAYOUT,
+      };
+      const regWCard = this.source.registerCustomShader(
+        TERRAIN_WEIGHTS_CARD_SHADER_KEY,
+        buildTerrainBakedWeightsCardCaptureShader(),
+        cardOpts,
+      );
+      const regIdsCard = this.source.registerCustomShader(
+        TERRAIN_IDS_CARD_SHADER_KEY,
+        buildTerrainBakedIdsCardCaptureShader(),
+        cardOpts,
+      );
+      if (!regW.ok || !regIds.ok || !regWCard.ok || !regIdsCard.ok) return false;
     }
     this.shadersRegistered = true;
     return true;
@@ -1945,6 +1981,9 @@ export class EcsTerrainSync {
         emissiveTextureKey: TERRAIN_DEFAULT_WHITE_KEY,
         occlusionTextureKey: TERRAIN_DEFAULT_WHITE_KEY,
         customShaderKey: isIds ? TERRAIN_IDS_SHADER_KEY : TERRAIN_WEIGHTS_SHADER_KEY,
+        customCardCaptureShaderKey: isIds
+          ? TERRAIN_IDS_CARD_SHADER_KEY
+          : TERRAIN_WEIGHTS_CARD_SHADER_KEY,
         extraParams: extra,
         customBindings: [
           { binding: 7, kind: 'texture', textureKey: baked.colorTexKey },

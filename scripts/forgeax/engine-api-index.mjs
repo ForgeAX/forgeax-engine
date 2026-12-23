@@ -77,7 +77,7 @@ const DOMAINS = [
           'sceneEntity',
           'readPresentationWorldMatrix',
           'setTransformLookAt',
-          '+Name worldDespawnScene GlobalTransform ChildOf Children WaterZoneInstance WaterBodyInstance PropagateTransforms PropagateTransformsFixed',
+          '+Name worldDespawnScene GlobalTransform ChildOf Children PropagateTransforms PropagateTransformsFixed',
         ],
       ],
       [
@@ -160,14 +160,17 @@ const DOMAINS = [
     id: 'geometry',
     title: 'Geometry and runtime assets',
     covers:
-      'procedural mesh factories, MeshBuilder, vertex colors, extrusion/sweeps, AssetRegistry create/update/writeRange',
+      'procedural mesh factories, Shape2D, createShapeGeometry, arc-safe extrusion/sweeps, displaceGeometry/recomputeNormals, remapBoxFaceUvs, transform/merge, MeshBuilder, AssetRegistry',
     sections: [
       [
         'geometry',
         [
           'createBoxGeometry',
+          'createRoundedBoxGeometry',
           'createSphereGeometry',
           'createPlaneGeometry',
+          'createRingGeometry',
+          'createCircleGeometry',
           'createCylinderGeometry',
           'createCapsuleGeometry',
           'createConeGeometry',
@@ -177,12 +180,23 @@ const DOMAINS = [
           'createOctahedronGeometry',
           'createTetrahedronGeometry',
           'createEdgesGeometry',
+          'createShape2D',
+          'Shape2D: moveTo lineTo absarc arc quadraticCurveTo bezierCurveTo closePath getPoints getTuples',
+          'createShapeGeometry',
+          'ShapeGeometryOptions: *',
           'createRevolutionGeometry',
           'createExtrusionGeometry',
           'ExtrusionOptions: *',
           'createProfileSweepGeometry',
           'ProfileSweepOptions: *',
           'createSweepGeometry',
+          'SweepGeometryOptions: *',
+          'recomputeNormals',
+          'RecomputeNormalsOptions: *',
+          'displaceGeometry',
+          'remapBoxFaceUvs',
+          'transformGeometry',
+          'mergeGeometries',
           'PolygonShape: *',
           'Vec2Point: *',
           'Vec3Point',
@@ -207,9 +221,65 @@ const DOMAINS = [
     ],
     gotchas: [
       'Pack or runtime: build-time content (meshes, materials) is a `.pack.ts` output: `parameters` for variants, GUID `AssetGuid.derive(packageId, sourceKey)` from `@forgeax/engine/pack/guid`, `assets.load(guid, kind)`. Play-time content is `assets.create(mesh)`: bind the handle, then `release` it (the binding holds a reference). Change vertices with `writeRange` (same vertex count, per frame) or `replace` (new topology); material `values` never move vertices.',
-      'Multi-part / multi-material meshes: there is no `mergeGeometries` in `@forgeax/engine/geometry`; assemble sections with `createMeshBuilder` (multiple submeshes with `materialSlot` indices matching `MeshRenderer.materials`) or author editable meshes in `@forgeax/engine/modeling`. Use `withVertexColor` / `withVertexColors` to attach linear RGBA vertex colors.',
+      'Multi-part / multi-material meshes: use `transformGeometry` + `mergeGeometries` to combine compatible meshes into a single draw call, `createMeshBuilder` for multi-submesh `materialSlot` sections matching `MeshRenderer.materials`, or `@forgeax/engine/modeling` for editable faces, bevels, booleans, and UVs. Use `withVertexColor` / `withVertexColors` to attach linear RGBA vertex colors.',
       'Standard materials read normal, uv and a vec4 `tangent`. Geometry factories, `meshFromInterleaved` and `createMeshBuilder` (triangle lists) derive omitted ones; other topologies author them.',
       'Procedural variation is a pure function of a seed: a Pack `seed` parameter or math `rng.create(seed)`. Never `Math.random()` or `Date.now()` in a Pack `build`: its output is cached.',
+    ],
+  },
+  {
+    id: 'modeling',
+    title: 'Modeling: editable n-gon kernel, surfaces, recipes, and texture bakes',
+    covers:
+      'model()/sel/path, loadModelingKernelPoly, NURBS surfaces, recipes (arrays/pipes/panel lines), bakeMaps/textureFrom',
+    sections: [
+      [
+        'modeling',
+        [
+          'model',
+          'Model: box cylinder cone sphere torus plane polygon extrudePolygon revolve inset extrude bevel shell mirror boolean sweep loft subdivide transform attributes toMesh finish try',
+          'sel: all tag createdBy facing edges',
+          'path: polyline catmullRom arc helix curve sample',
+          'loadModelingKernel',
+          'loadModelingKernelPoly',
+          '+rig region2d sketch',
+        ],
+      ],
+      [
+        'modeling/surface',
+        [
+          'blendSurfaces',
+          'splitAlong',
+          'checkSurfaceQuality',
+          '+nurbs resolveLayout subdivisionLimit',
+        ],
+      ],
+      [
+        'modeling/recipes',
+        [
+          'arrayGeometry',
+          'buildPipeNetwork',
+          'addSupportLoops',
+          'cutPanelLine',
+          'growStrands',
+          'buildLowpoly',
+          '+extrudeDrawingContour intersectThreeView validateMesh',
+        ],
+      ],
+      [
+        'modeling/bake',
+        [
+          'bakeMaps',
+          'textureFrom',
+          'normalFromHeight',
+          'proceduralMaterials',
+          '+bakeLowpoly normalTexture decalTexture mipChain',
+        ],
+      ],
+    ],
+    gotchas: [
+      'Build-time vs runtime: in `*.pack.ts`, call `model()` and return `m.finish({ key })` (zero runtime WASM). In browser or Worker runtime code, initialize the WASM kernel once via `await loadModelingKernelPoly()`, then export via `m.toMesh().unwrap().mesh` and register with `assets.create(mesh)`.',
+      'Topology edits clear UVs on newly created faces: run `m.uv.project(...)` / `m.uv.unwrap(...)` / `m.uv.auto(...)` after the last topology edit (`finish()` and `toMesh()` require complete UVs for PBR).',
+      'Selectors (`sel.*`) re-evaluate at every operation; never cache raw face/edge indices. Empty selections fail closed with `model-selection-empty` and poison the session until reported by `finish()`/`toMesh()` (wrap speculative steps in `m.try(...)`).',
     ],
   },
   {
@@ -283,21 +353,21 @@ const DOMAINS = [
     id: 'water',
     title: 'Water: zones, bodies, waves, materials',
     covers:
-      'WaterZoneInput, WaterBodyInput, WaterWaveSetInput, buildWaterPackOutputs, buildWaterMaterialFamily, WaterContent, appWater',
+      'WaterZoneSourceInput, WaterBodySourceInput, WaterWaveSetSourceInput, buildWaterPackOutputs, createWaterMaterialAsset, createWaterMaterialFamilyClosure, WaterContent, appWater',
     sections: [
       [
         'water',
         [
-          'WaterZoneInput: kind extentM farExtentM farMaterialGuid farOwnerBodyGuid farWaterLevelM tileSizeM tessellationFactor lodScale waterInfo',
-          'WaterBodyInput: kind type zoneGuid waveSetGuid baseHeightM fixedWaterDepthM oceanExtentM spline surfaceMaterialGuid lodMaterialGuid underwaterPostProcessMaterialGuid flags collision',
-          'WaterWaveSetInput: kind waveSource depthMaskM maxWaveHeightM timeSource',
+          'WaterZoneSourceInput: kind extentM farExtentM farMaterialGuid farOwnerBodyGuid farWaterLevelM tileSizeM tessellationFactor lodScale waterInfo',
+          'WaterBodySourceInput: kind type zoneGuid waveSetGuid baseHeightM fixedWaterDepthM oceanExtentM spline surfaceMaterialGuid underwaterPostProcessMaterialGuid flags collision materialOverrides staticSwitches',
+          'WaterWaveSetSourceInput: kind waveSource maxWaveHeightM timeSource',
           'WaterSplinePointInput: positionM widthM depthM velocityMPerSec',
           'buildWaterPackOutputs',
-          'buildWaterMaterialFamily',
-          'waterMaterialFamilySlots',
+          'createWaterMaterialAsset',
+          'createWaterMaterialFamilyClosure',
           'stepWaterBuoyancy',
           'WaterSystem: queryBody',
-          '+SIMPLE_GERSTNER_WAVE_GENERATOR_ID SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION WATER_SURFACE_PARAMETERS',
+          '+WaterZoneInstance WaterBodyInstance WaterTerrainProvider WaterExclusionVolume WATER_SCENE_COMPONENTS SIMPLE_GERSTNER_WAVE_GENERATOR_ID SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION WATER_OCEAN_PARAMETERS WATER_LAKE_PARAMETERS WATER_RIVER_PARAMETERS',
         ],
       ],
       ['water/content', ['+WaterContent']],
@@ -306,9 +376,9 @@ const DOMAINS = [
       ['water/app', ['appWater: plugin kernel receivedWorld']],
     ],
     gotchas: [
-      "Cook water packs via `buildWaterPackOutputs(entries, { packageId })`; enable water in your build plugin via `ctx.provide('devkitAppOptions', { water: true })` (installs `appWater`).",
-      '`ocean` vs `lake`: `ocean` omits `spline` (defaults closed empty), defaults `oceanExtentM` to zone extent, and uses `WaterZoneInput.farExtentM`/`farMaterialGuid`/`farOwnerBodyGuid` for the horizon skirt; `lake` requires `spline: { closed: true, points: [{ positionM: [x, y, z] }, ...] }` (>= 3 points) plus `zoneGuid`.',
-      "`buildWaterMaterialFamily(pkgId, baseKey, surfaceParams, opts)` generates matched `{ ocean, lake, river, far, waterInfo, underwater }` materials; spread `waterMaterialFamilySlots(family, 'ocean' | 'lake' | 'river')` onto `WaterBodyInput`.",
+      'Cook water packs via `buildWaterPackOutputs(entries, { packageId })` (pass `sceneComponents: WATER_SCENE_COMPONENTS` to `definePack` for Pack `SceneAsset`s) and mount `"assetLibraries": ["@forgeax/engine/content"]` in `forge.json`; enable water in your build plugin via `ctx.provide(\'devkitAppOptions\', { water: true })` (installs `appWater`).',
+      '`ocean` vs `lake`: `ocean` omits `spline` (or passes a closed island cutout `spline`) and uses `WaterZoneSourceInput.farExtentM` for the horizon skirt; `lake` requires `spline: { closed: true, points: [{ positionM: [x, y, z] }, ...] }` (>= 3 points) plus `zoneGuid`.',
+      'Omitted material slots auto-populate from `WaterContent.materials` (`@forgeax/engine/water/content`); pass per-body `materialOverrides` / `staticSwitches` on `WaterBodySourceInput` or call `createWaterMaterialAsset` / `createWaterMaterialFamilyClosure` for custom material closures.',
     ],
   },
 ];
@@ -357,7 +427,7 @@ function createProgram(entries) {
   // Engine packages resolve to their sources (the same files their dist mirrors).
   host.resolveModuleNameLiterals = (literals, containing) =>
     literals.map(({ text }) => {
-      const engine = /^@forgeax\/engine[-/]([a-z0-9-]+)(?:\/(.+))?$/.exec(text);
+      const engine = /^@forgeax\/(?:engine[-/])?([a-z0-9-]+)(?:\/(.+))?$/.exec(text);
       if (engine === null) return ts.resolveModuleName(text, containing, options, host);
       const file = facadeSource(engine[1], engine[2]);
       return { resolvedModule: file && { resolvedFileName: file, extension: ts.Extension.Ts } };
@@ -558,7 +628,11 @@ class ApiIndexBuilder {
     if (declaration && ts.isVariableDeclaration(declaration)) {
       const value = declaration.initializer;
       const object = value && (ts.isAsExpression(value) ? value.expression : value);
-      if (object && ts.isObjectLiteralExpression(object)) {
+      if (
+        object &&
+        ts.isObjectLiteralExpression(object) &&
+        object.properties.every((property) => !ts.isSpreadAssignment(property))
+      ) {
         return new Map(object.properties.map((property) => [property.name.getText(), property]));
       }
     }

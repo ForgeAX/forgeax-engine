@@ -36,6 +36,7 @@ export function createPackageResponse(
 
 export * from './animation-clip-samples.js';
 export { validateArtifactPath } from './artifact-path.js';
+export * from './asset-extension-registry.js';
 export { decodePackBlob, type PackBlob, validatePackBlob } from './blob.js';
 export { projectPackageCatalog } from './catalog-projection.js';
 export {
@@ -56,6 +57,7 @@ export {
   isStringArray,
 } from './internal-json.js';
 export { decodeMaterialProgramWire, encodeMaterialProgramWire } from './material-program-wire.js';
+export * from './pack-generation-registry.js';
 export { validatePluginAsset } from './plugin-asset.js';
 export * from './program.js';
 export {

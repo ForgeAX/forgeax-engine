@@ -9,7 +9,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const digest = value => createHash('sha256').update(value).digest('hex');
 
 /** Derive a native binding from the exact publisher-provenanced WASM/glue pair. */
-export async function buildNativeWgpu({ out, pkgDirectory = join(root, 'pkg') }) {
+export async function buildNativeWgpu({ out, wechat = false, pkgDirectory = join(root, 'pkg', ...(wechat ? ['wechat'] : [])) }) {
   const canonical = await verifyArtifactProvenance({ pkgDirectory });
   if (canonical.dependencies.wasmBindgen !== '0.2.129') {
     throw new Error('native wgpu binding requires the qualified wasm-bindgen 0.2.129 ABI');
@@ -20,6 +20,9 @@ export async function buildNativeWgpu({ out, pkgDirectory = join(root, 'pkg') })
     readFile(fileURLToPath(import.meta.url)),
     readFile(join(pkgDirectory, 'render_wasm.d.ts'), 'utf8'),
   ]);
+  if (wechat && (!glue.includes('export class UiDocument') || !glue.includes('export class BlitzPainter'))) {
+    throw new Error('WeChat requires the linked Blitz and render kernel binding');
+  }
   const loader = '\nasync function __wbg_load(module, imports) {';
   if (glue.split(loader).length !== 2 ||
       !glue.includes('function __wbg_finalize_init(instance, module) {') ||

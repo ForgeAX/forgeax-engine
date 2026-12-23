@@ -167,6 +167,11 @@ const nextKey = new Float64Array(20);
 let hasCache = false;
 let cachedResult: readonly [number, number, number] = ZERO_RGB;
 
+const skyMeanCachedKey = new Float64Array(20);
+const skyMeanNextKey = new Float64Array(20);
+let hasSkyMeanCache = false;
+let cachedSkyMeanResult: readonly [number, number, number] = ZERO_RGB;
+
 function fillCacheKey(target: Float64Array, a: KernelStandardAtmosphereAerialInput): void {
   target[0] = a.sunDirection[0];
   target[1] = a.sunDirection[1];
@@ -202,6 +207,40 @@ function matchesCachedInputs(a: KernelStandardAtmosphereAerialInput): boolean {
 function commitCacheKey(): void {
   cachedKey.set(nextKey);
   hasCache = true;
+}
+
+function matchesSkyMeanCachedInputs(a: KernelStandardAtmosphereAerialInput): boolean {
+  fillCacheKey(skyMeanNextKey, a);
+  if (!hasSkyMeanCache) return false;
+  for (let i = 0; i < skyMeanNextKey.length; i++) {
+    if (skyMeanCachedKey[i] !== skyMeanNextKey[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Computes spherical-mean distant sky radiance (`1 / (4 * PI) * integral(L_sky dOmega)`) for
+ * physical Atmosphere skylight ambient inscattering (UE 5.9 `VolumetricFog.usf:1045-1065` /
+ * `SkyAtmosphere` distant sky light) without gating on height-fog aerial flags.
+ */
+export function computeAtmosphereSkyMeanRadiance(
+  aerial: KernelStandardAtmosphereAerialInput | undefined,
+): readonly [number, number, number] {
+  if (aerial === undefined) return ZERO_RGB;
+  const scale = Math.max(aerial.sunIntensity, 0) * Math.max(aerial.exposureScale, 0);
+  if (!(scale > 0)) return ZERO_RGB;
+  if (matchesSkyMeanCachedInputs(aerial)) return cachedSkyMeanResult;
+
+  const opt = toOpticsKm(aerial);
+  const distantUnit = evalDistantSkyUnit(opt);
+  const r = Math.max(0, distantUnit[0] * aerial.sunColor[0] * scale);
+  const g = Math.max(0, distantUnit[1] * aerial.sunColor[1] * scale);
+  const b = Math.max(0, distantUnit[2] * aerial.sunColor[2] * scale);
+
+  skyMeanCachedKey.set(skyMeanNextKey);
+  hasSkyMeanCache = true;
+  cachedSkyMeanResult = [r, g, b];
+  return cachedSkyMeanResult;
 }
 
 /**

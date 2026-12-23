@@ -57,6 +57,84 @@ var<private> volume_owner : u32;
 @group(0) @binding(24) var density9 : texture_3d<f32>;
 @group(0) @binding(25) var density10 : texture_3d<f32>;
 @group(0) @binding(26) var endpoint_distance : texture_storage_2d<r32float, write>;
+// UE 5.9.0 VolumetricFog Lumen GI injection (storage buffer avoids exceeding WebGPU's 16 sampled-texture cap).
+@group(0) @binding(27) var<storage, read> lumen_gi_volume : array<vec4<u32>>;
+
+fn unpack_lumen_gi_voxel(idx : u32) -> array<vec4<f32>, 2> {
+  let raw = lumen_gi_volume[idx];
+  let rg = unpack2x16float(raw.x);
+  let ba = unpack2x16float(raw.y);
+  let dxy = unpack2x16float(raw.z);
+  let dz0 = unpack2x16float(raw.w);
+  return array<vec4<f32>, 2>(vec4<f32>(rg, ba), vec4<f32>(dxy, dz0));
+}
+
+fn sample_lumen_volumetric_gi(
+  world_position : vec3<f32>,
+  ray_direction : vec3<f32>,
+  anisotropy : f32,
+) -> vec4<f32> {
+  let hdr = lumen_gi_volume[32768u];
+  let inv_ext = bitcast<f32>(hdr.w);
+  if (inv_ext <= 1e-6) {
+    return vec4<f32>(0.0);
+  }
+  let origin = vec3<f32>(bitcast<f32>(hdr.x), bitcast<f32>(hdr.y), bitcast<f32>(hdr.z));
+  let uvw = (world_position - origin) * inv_ext;
+  let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
+  if (edge <= 0.0) {
+    return vec4<f32>(0.0);
+  }
+  let gp = clamp(uvw * 32.0 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(31.0));
+  let p0 = vec3<u32>(floor(gp));
+  let p1 = min(p0 + vec3<u32>(1u), vec3<u32>(31u));
+  let f = fract(gp);
+
+  let i000 = (p0.z << 10u) | (p0.y << 5u) | p0.x;
+  let i100 = (p0.z << 10u) | (p0.y << 5u) | p1.x;
+  let i010 = (p0.z << 10u) | (p1.y << 5u) | p0.x;
+  let i110 = (p0.z << 10u) | (p1.y << 5u) | p1.x;
+  let i001 = (p1.z << 10u) | (p0.y << 5u) | p0.x;
+  let i101 = (p1.z << 10u) | (p0.y << 5u) | p1.x;
+  let i011 = (p1.z << 10u) | (p1.y << 5u) | p0.x;
+  let i111 = (p1.z << 10u) | (p1.y << 5u) | p1.x;
+
+  let v000 = unpack_lumen_gi_voxel(i000);
+  let v100 = unpack_lumen_gi_voxel(i100);
+  let v010 = unpack_lumen_gi_voxel(i010);
+  let v110 = unpack_lumen_gi_voxel(i110);
+  let v001 = unpack_lumen_gi_voxel(i001);
+  let v101 = unpack_lumen_gi_voxel(i101);
+  let v011 = unpack_lumen_gi_voxel(i011);
+  let v111 = unpack_lumen_gi_voxel(i111);
+
+  let irr00 = mix(v000[0], v100[0], f.x);
+  let irr10 = mix(v010[0], v110[0], f.x);
+  let irr01 = mix(v001[0], v101[0], f.x);
+  let irr11 = mix(v011[0], v111[0], f.x);
+  let irr = mix(mix(irr00, irr10, f.y), mix(irr01, irr11, f.y), f.z);
+
+  let dir00 = mix(v000[1].xyz, v100[1].xyz, f.x);
+  let dir10 = mix(v010[1].xyz, v110[1].xyz, f.x);
+  let dir01 = mix(v001[1].xyz, v101[1].xyz, f.x);
+  let dir11 = mix(v011[1].xyz, v111[1].xyz, f.x);
+  let l1_dir = mix(mix(dir00, dir10, f.y), mix(dir01, dir11, f.y), f.z);
+
+  let fade = smoothstep(0.0, 0.08, edge);
+  let cov = saturate(irr.a * fade);
+  if (cov <= 1e-4) {
+    return vec4<f32>(0.0);
+  }
+  let dir_len = length(l1_dir);
+  let iso_phase = 1.0 / FOUR_PI;
+  let dir_phase = select(
+    iso_phase,
+    hg(dot(l1_dir / max(dir_len, 1e-4), ray_direction), anisotropy),
+    dir_len > 1e-3,
+  );
+  let eff_phase = mix(iso_phase, dir_phase, saturate(dir_len));
+  return vec4<f32>(max(irr.rgb, vec3<f32>(0.0)) * eff_phase, cov);
+}
 
 fn evaluate_volume_light_function(world_position : vec3<f32>, lf_index : u32) -> vec3<f32> {
   if (lf_index == 0u || lf_index >= arrayLength(&lightFunctionInfoBuffer)) {
@@ -398,11 +476,12 @@ fn volume_optical_sample(position : vec3<f32>, world_time_seconds : f32) -> vec4
   return vec4<f32>(max(2.0 * grain - 1.0, 0.0));
 }
 
-fn packed_visibility_at(previous : vec4<f32>, current : vec4<f32>, next : vec4<f32>, channel : i32) -> f32 {
-  if (channel < 0) { return previous.w; }
-  if (channel > 3) { return next.x; }
-  return current[channel];
-}
+// Each owner enters and exits once along a ray. Toggling its bit at both
+// sorted boundaries also handles touching boxes without marching the gap.
+struct MediumBoundary {
+  distance : f32,
+  bit : u32,
+};
 
 @compute @workgroup_size(8, 8, 1)
 fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
@@ -414,65 +493,43 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   let origin = reconstruct_world(uv, 1.0);
   let far_point = reconstruct_world(uv, 0.5);
   let ray_direction = normalize(far_point - origin);
-  var interval = owner_interval(origin, ray_direction);
-  // An enclosing interval only clips the sorted member boundaries for a mixed scene.
-  if owner_count > 1u && volume_params.global_view_depth > 0.0 {
-    interval.y = max(interval.y, ray_box_interval(origin, ray_direction).y);
-  }
-  let ray_near = interval.x;
-  let ray_far = interval.y;
   let depth_size = textureDimensions(scene_depth);
   let pixel = min(vec2<u32>(uv * vec2<f32>(depth_size)), max(depth_size, vec2<u32>(1u)) - vec2<u32>(1u));
   let scene_depth_value = textureLoad(scene_depth, vec2<i32>(pixel), 0);
   let scene_world = reconstruct_world(uv, scene_depth_value);
-  let scene_distance = select(ray_far, max(dot(scene_world - origin, ray_direction), 0.0), scene_depth_value > 0.0);
-  let clipped_far = min(ray_far, scene_distance);
+  let scene_distance = select(1e30, max(dot(scene_world - origin, ray_direction), 0.0), scene_depth_value > 0.0);
+#ifdef VOLUME_KERNEL_PIPELINE
+  let owner_layers = u32(volume_set.scene.bounds_max.w);
+#else
   let owner_layers = textureNumLayers(froxel) / owner_count;
+#endif
   let visibility_depth = max(owner_layers * 4u, 1u);
-  // A single owner's ray interval and optical coefficients do not change
-  // during quadrature. Keep the multi-owner path local to its active owner.
-  let single_owner = owner_count == 1u;
-  var single_interval = vec2<f32>(0.0);
-  var single_span = EPSILON;
-  var single_phase = 0.0;
-  var single_sigma_scale = 0.0;
-  if (single_owner) {
-    volume_params = volume_set.members[0];
-    single_interval = interval;
-    single_span = max(single_interval.y - single_interval.x, EPSILON);
-    single_phase = hg(dot(-normalize(volume_params.light_direction.xyz), ray_direction), volume_params.optics.y);
-    single_sigma_scale = max(dot(volume_params.extinction.xyz, vec3<f32>(0.3333333)), 0.0);
-    volume_params = volume_set.scene;
-  }
   // Frame-independent spatial Interleaved Gradient Noise (IGN) breaks coherent
   // depth/height-slice horizontal banding into sub-pixel micro-dither resolved
   // by volume-composite's edge-aware bilateral filter (UE 5.9 VolumetricFog.usf spirit).
   let ray_ign = fract(52.9829189 * fract(dot(vec2<f32>(id.xy), vec2<f32>(0.06711056, 0.00583715))));
   let ray_step_count = 96u;
-  // Partition at local-volume boundaries so thin, separated volumes cannot
-  // disappear between samples of their much larger union. Single-volume
-  // sampling retains the upstream midpoint budget and final depth clip.
-  var boundaries : array<f32, 22>;
-  var boundary_count = 2u;
-  boundaries[0] = ray_near;
-  boundaries[1] = ray_far;
-  if (owner_count > 1u) {
-    boundary_count = 0u;
-    for (var owner = 0u; owner < owner_count; owner += 1u) {
-      volume_params = volume_set.members[owner];
-      let member = owner_interval(origin, ray_direction);
-      let end = min(member.y, scene_distance);
-      if (end > member.x) {
-        boundaries[boundary_count] = member.x;
-        boundaries[boundary_count + 1u] = end;
-        boundary_count += 2u;
-      }
-    }
+  // Keep the original interval for both visibility coordinates and the
+  // integration lattice. Clip the final step, not the lattice, at scene depth.
+  var boundaries : array<MediumBoundary, 22>;
+  var boundary_count = 0u;
+  var clipped_far = 0.0;
+  for (var owner = 0u; owner < owner_count; owner += 1u) {
+    volume_params = volume_set.members[owner];
+    let member = owner_interval(origin, ray_direction);
+    let end = min(member.y, scene_distance);
+    if (end <= member.x) { continue; }
+    clipped_far = max(clipped_far, end);
+    boundaries[boundary_count] = MediumBoundary(member.x, 1u << owner);
+    boundaries[boundary_count + 1u] = MediumBoundary(member.y, 1u << owner);
+    boundary_count += 2u;
+  }
+  if (boundary_count > 2u) {
     for (var i = 1u; i < boundary_count; i += 1u) {
       let value = boundaries[i];
       var j = i;
       while (j > 0u) {
-        if (boundaries[j - 1u] <= value) { break; }
+        if (boundaries[j - 1u].distance <= value.distance) { break; }
         boundaries[j] = boundaries[j - 1u];
         j -= 1u;
       }
@@ -481,10 +538,31 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   }
   var transmittance = 1.0;
   var scattering = vec3<f32>(0.0);
+#ifdef VOLUME_KERNEL_PIPELINE
+  let has_lumen_gi = arrayLength(&lumen_gi_volume) >= 32769u;
+#endif
+  var mask = 0u;
   for (var interval_index = 1u; interval_index < boundary_count; interval_index += 1u) {
-    let interval_start = boundaries[interval_index - 1u];
-    let interval_end = boundaries[interval_index];
-    if (interval_end <= interval_start) { continue; }
+    let boundary = boundaries[interval_index - 1u];
+    let interval_start = boundary.distance;
+    let interval_end = boundaries[interval_index].distance;
+    if (interval_start >= clipped_far) { break; }
+    mask ^= boundary.bit;
+    if (mask == 0u || interval_end <= interval_start) { continue; }
+
+    // Most rays cross only one owner at a time, even in multi-volume scenes.
+    let single_owner = (mask & (mask - 1u)) == 0u;
+    var single_interval = vec2<f32>(0.0);
+    var single_span = EPSILON;
+    var single_phase = 0.0;
+    var single_sigma_scale = 0.0;
+    if (single_owner) {
+      volume_params = volume_set.members[firstTrailingBit(mask)];
+      single_interval = owner_interval(origin, ray_direction);
+      single_span = max(single_interval.y - single_interval.x, EPSILON);
+      single_phase = hg(dot(-normalize(volume_params.light_direction.xyz), ray_direction), volume_params.optics.y);
+      single_sigma_scale = max(dot(volume_params.extinction.xyz, vec3<f32>(0.3333333)), 0.0);
+    }
     let ray_step = (interval_end - interval_start) / f32(ray_step_count);
     for (var step = 0u; step < ray_step_count; step = step + 1u) {
       let segment_start = interval_start + f32(step) * ray_step;
@@ -498,7 +576,8 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
         // increasing the whole-ray budget would waste work away from the source.
         let midpoint = origin + ray_direction * (segment_start + segment_length * 0.5);
         var nearest_light_squared = 1e20;
-        for (var owner = 0u; owner < owner_count; owner += 1u) {
+        for (var bits = mask; bits != 0u; bits &= bits - 1u) {
+          let owner = firstTrailingBit(bits);
           volume_params = volume_set.members[owner];
           let light_mode = u32(round(volume_params.optics.z));
           let point_slot = selected_cluster_light_slot(volume_params.emission.w);
@@ -520,7 +599,8 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
           var extinction = 0.0;
           var source = vec3<f32>(0.0);
           var emission = vec3<f32>(0.0);
-          for (var owner = 0u; owner < owner_count; owner += 1u) {
+          for (var bits = mask; bits != 0u; bits &= bits - 1u) {
+            let owner = firstTrailingBit(bits);
             volume_owner = owner;
             volume_params = volume_set.members[owner];
             var member_interval = single_interval;
@@ -529,7 +609,6 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
             var sigma_scale = single_sigma_scale;
             if (!single_owner) {
               member_interval = owner_interval(origin, ray_direction);
-              if sample_t < member_interval.x || sample_t > member_interval.y { continue; }
               member_span = max(member_interval.y - member_interval.x, EPSILON);
               phase = hg(dot(-normalize(volume_params.light_direction.xyz), ray_direction), volume_params.optics.y);
               sigma_scale = max(dot(volume_params.extinction.xyz, vec3<f32>(0.3333333)), 0.0);
@@ -598,9 +677,14 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
 #ifdef VOLUME_KERNEL_PIPELINE
             // UE 5.9 VolumetricFog.usf LightScatteringCS: local-light in-scattering uses
             // physical normalized HG phase * sigma_s directly (no legacy 4*PI boost),
-            // plus isotropic SkyLight ambient bounce (packed in volume_view.lightColor).
+            // plus live Lumen Translucency Volume GI (replacing flat SkyLight ambient where covered).
+            var ambient_inscatter = volume_view.lightColor;
+            if (has_lumen_gi) {
+              let lumen_gi = sample_lumen_volumetric_gi(world_position, ray_direction, volume_params.optics.y);
+              ambient_inscatter = mix(ambient_inscatter, lumen_gi.rgb, lumen_gi.a);
+            }
             source += (volume_local_lights_inscatter(world_position, ray_direction, volume_params.optics.y) +
-              volume_view.lightColor) * sigma_scatter;
+              ambient_inscatter) * sigma_scatter;
 #endif
             emission += volume_params.emission.xyz * density_value;
           }
@@ -623,7 +707,7 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   // actual surface, medium bounds or maximum distance that ended the integral.
   let endpoint = origin + ray_direction * clipped_far;
   let radius = distance(endpoint, volume_view.cameraPos);
-  let valid = finite && isFinite(radius) && clipped_far > ray_near;
+  let valid = finite && isFinite(radius) && clipped_far > 0.0;
   textureStore(endpoint_distance, id.xy, vec4<f32>(select(0.0, radius, valid)));
 #endif
 #ifndef VOLUME_KERNEL_PIPELINE

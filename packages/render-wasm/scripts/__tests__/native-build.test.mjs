@@ -9,14 +9,14 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-async function fixture(t) {
+async function fixture(t, wechat = false) {
   // A consumer installs only the public umbrella; transitive dependencies are
   // deliberately unavailable beside the generated output.
   const dir = await mkdtemp(join(tmpdir(), 'forgeax-wgpu-native-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'node_modules/@forgeax'), { recursive: true });
   await symlink(join(root, '../engine'), join(dir, 'node_modules/@forgeax/engine'), 'dir');
-  const { directory } = await buildNativeWgpu({ out: join(dir, 'output') });
+  const { directory } = await buildNativeWgpu({ out: join(dir, 'output'), wechat });
   const module = await import(pathToFileURL(join(directory, 'wgpu-native.mjs')));
   const bytes = new Uint8Array(await readFile(join(directory, 'wgpu.wasm')));
   return { dir, directory, module, bytes };
@@ -58,6 +58,27 @@ test('native binding instantiates the canonical WASM without browser globals and
   assert.equal(calls, 1);
   assert.equal(typeof globalThis.HTMLCanvasElement, 'undefined');
   await assert.rejects(module.initializeNativeWgpu({ ...host }), { operation: 'host-identity' });
+});
+
+test('WeChat links Blitz, Vello and the shader compiler into the kernel instance', async t => {
+  const { module, bytes } = await fixture(t, true);
+  let calls = 0;
+  const host = {
+    surfaces: [nativeSurface().canvas],
+    readWasm: async () => bytes,
+    instantiate: async imports => {
+      calls++;
+      return WebAssembly.instantiate(bytes, imports);
+    },
+  };
+  await Promise.all([module.initializeNativeWgpu(host), module.initializeNativeWgpu(host)]);
+  assert.equal(typeof module.createWasmWgpuKernelForCanvas, 'function');
+  assert.equal(typeof module.UiDocument.with_resources, 'function');
+  assert.equal(module.UiDocument.prototype.paint_gpu, undefined);
+  const painter = new module.BlitzPainter();
+  painter.free();
+  module.parse('@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }').free();
+  assert.equal(calls, 1);
 });
 
 test('corrupt native WASM is refused before instantiation and a corrected read can retry', async t => {

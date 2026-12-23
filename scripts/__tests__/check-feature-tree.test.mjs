@@ -77,6 +77,7 @@ test('validates a well-formed feature tree with per-package non-leaf nodes and r
                   status: 'stable',
                   summary: 'Mirrored-camera planar reflections for flat glossy surfaces.',
                   doc: 'packages/render/features/planar.md',
+                  exports: ['@forgeax/engine/render#PlanarReflection'],
                   skill: 'demo-skill',
                 },
               ],
@@ -96,6 +97,7 @@ test('validates a well-formed feature tree with per-package non-leaf nodes and r
     assert.ok(md.includes('**Rendering** (`rendering`)'));
     assert.ok(md.includes('  - **Standard Render Package** (`rendering.render`)'));
     assert.ok(md.includes('    - **Planar Reflections** (`rendering.render.planar`)'));
+    assert.ok(md.includes('exports: `@forgeax/engine/render` (`PlanarReflection`)'));
     assert.ok(md.includes('([doc](packages/render/features/planar.md))'));
   } finally {
     rmSync(root, { recursive: true, force: true });

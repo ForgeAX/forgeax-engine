@@ -140,7 +140,7 @@ describe('native build root process', () => {
         time,
         execution: { workers: { engine: false, render: false, kernels: false } },
         startupUi,
-        wechat: { maxRenderShortSide: 0 },
+        wechat: { maxRenderShortSide: 0, fontCoverage: 'all' },
         loadingLabels: {
           lang: 'en-GB',
           host: { game: 'Application', copyDiagnostics: 'Copy details' },
@@ -157,7 +157,7 @@ describe('native build root process', () => {
       time,
       execution: { workers: { engine: false, render: false, kernels: false } },
       startupUi,
-      wechat: { maxRenderShortSide: 0 },
+      wechat: { maxRenderShortSide: 0, fontCoverage: 'all' },
       loadingLabels: {
         lang: 'en-GB',
         host: { game: 'Application', copyDiagnostics: 'Copy details' },
@@ -220,6 +220,7 @@ describe('native build root process', () => {
     { startupUi: { failure: { html: 1 } } },
     { wechat: [] },
     { wechat: { unknown: 720 } },
+    { wechat: { fontCoverage: 'invalid' } },
     { wechat: { maxRenderShortSide: -1 } },
     { wechat: { maxRenderShortSide: 0.5 } },
     { wechat: { maxRenderShortSide: NaN } },

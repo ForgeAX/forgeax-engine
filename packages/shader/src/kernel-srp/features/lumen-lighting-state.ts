@@ -284,6 +284,8 @@ function mergeBoundingSphere(
 }
 
 function trackedLightDiffers(a: TrackedLocalLight, b: TrackedLocalLight): boolean {
+  // A disabled light has no GI footprint. Detect on/off transitions before the motion tolerances.
+  if (a.intensity === 0 || b.intensity === 0) return a.intensity !== b.intensity;
   if (a.kind !== b.kind || a.castShadow !== b.castShadow) return true;
   const dpx = a.px - b.px;
   const dpy = a.py - b.py;
@@ -400,6 +402,8 @@ function findTrackedLight(
 }
 
 function mergeLightSphere(sp: [number, number, number, number], light: TrackedLocalLight): void {
+  // On shutdown only the previous, illuminated position needs invalidation.
+  if (light.intensity === 0) return;
   mergeBoundingSphere(
     sp[0],
     sp[1],

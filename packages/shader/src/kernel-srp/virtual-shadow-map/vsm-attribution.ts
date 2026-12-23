@@ -109,6 +109,7 @@ import {
   VSM_PAGE_FLAG_WRITABLE,
   VSM_PAGE_TABLE_COUNT,
   VSM_PAGE_TABLE_DIM,
+  VSM_REFERENCED_VERTICES,
   VSM_TABLE_ENTRIES,
 } from './vsm-types.js';
 
@@ -152,6 +153,9 @@ export interface VirtualShadowMapClusterLevelAttribution {
   readonly unconvergedWindowChecks: number;
   readonly copiedIndices: number;
   readonly copiedIndexBytes: number;
+  /** Two-word records in the same storage pool, excluded from copiedIndexBytes. */
+  readonly referenceBytes: number;
+  /** Source triangles including referenced spans, excluding padded vertex lanes. */
   readonly duplicatedTriangles: number;
   readonly actualDepthRasterDraws: number;
 }
@@ -204,6 +208,7 @@ export interface VirtualShadowMapWindowAttribution {
   readonly copiedIndices: number;
   readonly copiedIndexBytes: number;
   readonly copiedTriangles: number;
+  readonly clusterReferences: number;
   /** A failed pair can leave other writable pages in this window intact. */
   readonly rolledBackByOverflow: boolean;
   /** Failed instance/window reservations by cause, when present. These are not page counts. */
@@ -342,6 +347,7 @@ export interface DecodeVirtualShadowMapAttributionInput {
   readonly clusterBatchSlices: readonly {
     readonly baseDrawOffsetU32: number;
     readonly batchSize: number;
+    readonly references?: boolean;
     readonly levelIndex?: 0 | 1 | 2 | undefined;
     readonly coarse?: boolean | undefined;
   }[];
@@ -643,14 +649,21 @@ function accumulateClusterWindowEmissions(
 ): {
   readonly perWindowClusterInstances: Uint32Array;
   readonly perWindowCopiedIndices: Uint32Array;
+  readonly perWindowReferences: Uint32Array;
   readonly perWindowFailures: readonly (ClusterPairFailures | undefined)[];
 } {
   const perWindowClusterInstances = new Uint32Array(activeWindowCount);
   const perWindowCopiedIndices = new Uint32Array(activeWindowCount);
+  const perWindowReferences = new Uint32Array(activeWindowCount);
   const perWindowFailures = new Array<ClusterPairFailures | undefined>(activeWindowCount);
   const words = input.clusterWinCountersWords;
   if (words === undefined || activeWindowCount === 0) {
-    return { perWindowClusterInstances, perWindowCopiedIndices, perWindowFailures };
+    return {
+      perWindowClusterInstances,
+      perWindowCopiedIndices,
+      perWindowFailures,
+      perWindowReferences,
+    };
   }
   const hdr = input.clusterWinCountersHeaderWords;
   for (const slice of input.clusterBatchSlices) {
@@ -658,7 +671,10 @@ function accumulateClusterWindowEmissions(
       for (let inst = 0; inst < slice.batchSize; inst++) {
         const base = hdr + (slice.baseDrawOffsetU32 + w * slice.batchSize + inst) * 3;
         const used = wordAt(words, base);
-        const failed = wordAt(words, base + 2);
+        const status = wordAt(words, base + 2);
+        const failed =
+          status & 255 ||
+          (slice.references && status >>> 8 !== used ? VSM_CLUSTER_PAIR_FAILURE.scatter : 0);
         if (failed !== 0) {
           // Failed slots hold a page mask, never a range of copied indices.
           const failures = perWindowFailures[w] ?? {
@@ -676,12 +692,21 @@ function accumulateClusterWindowEmissions(
         }
         if (used > 0) {
           perWindowClusterInstances[w] = (perWindowClusterInstances[w] ?? 0) + 1;
-          perWindowCopiedIndices[w] = (perWindowCopiedIndices[w] ?? 0) + used;
+          if (slice.references) {
+            perWindowReferences[w] = (perWindowReferences[w] ?? 0) + used / 2;
+          } else {
+            perWindowCopiedIndices[w] = (perWindowCopiedIndices[w] ?? 0) + used;
+          }
         }
       }
     }
   }
-  return { perWindowClusterInstances, perWindowCopiedIndices, perWindowFailures };
+  return {
+    perWindowClusterInstances,
+    perWindowCopiedIndices,
+    perWindowFailures,
+    perWindowReferences,
+  };
 }
 
 function buildLevelAttribution(args: {
@@ -699,6 +724,8 @@ function buildLevelAttribution(args: {
   readonly regularCandidateCount: number;
   readonly regularLevelDraws: number;
   readonly clusterInstanceCount: number;
+  readonly referenceBytes?: number;
+  readonly referencedVertices?: number;
 }): VirtualShadowMapLevelAttribution {
   const { idx, counters: c } = args;
   const t = (args.maxRasterWindows + idx.trailerIndex) * 8;
@@ -748,7 +775,8 @@ function buildLevelAttribution(args: {
     unconvergedWindowChecks: candClusters * args.totalActiveWindows,
     copiedIndices,
     copiedIndexBytes: copiedIndices * 4,
-    duplicatedTriangles: Math.floor(copiedIndices / 3),
+    referenceBytes: args.referenceBytes ?? 0,
+    duplicatedTriangles: Math.floor((copiedIndices + (args.referencedVertices ?? 0)) / 3),
     actualDepthRasterDraws: clusterDraws,
   };
 
@@ -821,6 +849,7 @@ function computeDistinctVertexIndicesLowerBound(
   input: DecodeVirtualShadowMapAttributionInput,
   activeWindowCount: number,
 ): number | null {
+  if (input.clusterBatchSlices.some((slice) => slice.references)) return null;
   const idxWords = input.clusterWindowIndicesWords;
   const cntWords = input.clusterWinCountersWords;
   if (idxWords === undefined || cntWords === undefined || activeWindowCount === 0) {
@@ -953,6 +982,17 @@ function buildCoverageAssessment(
   };
 }
 
+function sumReferenceBytesByLevel(
+  windowLevels: readonly VirtualShadowMapLevelId[],
+  counts: Uint32Array,
+) {
+  const bytes = { near: 0, middle: 0, outer: 0 };
+  for (const [w, level] of windowLevels.entries()) {
+    bytes[level] += (counts[w] ?? 0) * 8;
+  }
+  return bytes;
+}
+
 export function decodeVirtualShadowMapAttribution(
   input: DecodeVirtualShadowMapAttributionInput,
 ): VirtualShadowMapAttributionSnapshot {
@@ -984,6 +1024,7 @@ export function decodeVirtualShadowMapAttribution(
     windowLevels,
   );
   const clWin = accumulateClusterWindowEmissions(input, totalActive);
+  const referenceBytes = sumReferenceBytesByLevel(windowLevels, clWin.perWindowReferences);
 
   const nearFlags = countPageFlagsInRange(input.pageFlagsWords, 0, VSM_PAGE_TABLE_COUNT);
   const midFlags =
@@ -1009,6 +1050,8 @@ export function decodeVirtualShadowMapAttribution(
     receiverPixels: rxPixels,
     regularCandidateCount: regCandidates,
     regularLevelDraws: regWin.nearActualDraws,
+    referenceBytes: referenceBytes.near,
+    referencedVertices: wordAt(input.clusterWinCountersWords, VSM_REFERENCED_VERTICES.near),
     clusterInstanceCount: input.nearClusterInstanceCount,
   });
 
@@ -1024,6 +1067,8 @@ export function decodeVirtualShadowMapAttribution(
           receiverPixels: rxPixels,
           regularCandidateCount: regCandidates,
           regularLevelDraws: regWin.middleActualDraws,
+          referenceBytes: referenceBytes.middle,
+          referencedVertices: wordAt(input.clusterWinCountersWords, VSM_REFERENCED_VERTICES.middle),
           clusterInstanceCount: input.middleClusterInstanceCount ?? 0,
         })
       : null;
@@ -1040,6 +1085,8 @@ export function decodeVirtualShadowMapAttribution(
     receiverPixels: rxPixels,
     regularCandidateCount: regCandidates,
     regularLevelDraws: regWin.outerActualDraws,
+    referenceBytes: referenceBytes.outer,
+    referencedVertices: wordAt(input.clusterWinCountersWords, VSM_REFERENCED_VERTICES.outer),
     clusterInstanceCount: input.outerClusterInstanceCount,
   });
 
@@ -1077,6 +1124,7 @@ export function decodeVirtualShadowMapAttribution(
       copiedIndices,
       copiedIndexBytes: copiedIndices * 4,
       copiedTriangles: Math.floor(copiedIndices / 3),
+      clusterReferences: wordAt(clWin.perWindowReferences, w),
       rolledBackByOverflow: clWin.perWindowFailures[w] !== undefined,
       clusterPairFailures: clWin.perWindowFailures[w],
     });

@@ -67,7 +67,6 @@ const cases = [
 ] as const;
 
 it.each([
-  'single-layer-water',
   'single-layer-medium',
 ])('%s consumes the complete Skylight diffuse contract', async (name) => {
   const source = readFileSync(new URL(`${name}.wgsl`, root), 'utf8');

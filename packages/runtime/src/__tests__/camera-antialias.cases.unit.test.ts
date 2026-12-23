@@ -1,6 +1,16 @@
 // @ts-nocheck — remaining legacy assertions are migrated separately.
 // biome-ignore-all lint/complexity/noUselessLoneBlockStatements: source test block isolation
-import { ANTIALIAS_FXAA, ANTIALIAS_NONE, Camera } from '@forgeax/engine-render';
+import {
+  ANTIALIAS_FXAA,
+  ANTIALIAS_INHERIT,
+  ANTIALIAS_MSAA,
+  ANTIALIAS_MSAA_FXAA,
+  ANTIALIAS_NONE,
+  ANTIALIAS_SMAA,
+  ANTIALIAS_TAA,
+  ANTIALIAS_TSR,
+  Camera,
+} from '@forgeax/engine-render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 function componentFieldType(component: { fields: Record<string, { type: string }> }, name: string) {
@@ -21,18 +31,21 @@ afterEach(() => vi.restoreAllMocks());
       expect(componentFieldType(Camera, 'antialias')).toBe('f32');
     });
 
-    it('Camera defaults antialias to 0 (ANTIALIAS_NONE)', () => {
-      expect(componentFieldDefault(Camera, 'antialias')).toBe(0);
+    it('Camera defaults antialias to -1 (ANTIALIAS_INHERIT)', () => {
+      expect(componentFieldDefault(Camera, 'antialias')).toBe(ANTIALIAS_INHERIT);
     });
   });
 
   describe('ANTIALIAS constants', () => {
-    it('ANTIALIAS_NONE = 0', () => {
+    it('matches UE 5.9 EAntiAliasingMethod codes', () => {
+      expect(ANTIALIAS_INHERIT).toBe(-1);
       expect(ANTIALIAS_NONE).toBe(0);
-    });
-
-    it('ANTIALIAS_FXAA = 1', () => {
       expect(ANTIALIAS_FXAA).toBe(1);
+      expect(ANTIALIAS_TAA).toBe(2);
+      expect(ANTIALIAS_MSAA).toBe(3);
+      expect(ANTIALIAS_TSR).toBe(4);
+      expect(ANTIALIAS_SMAA).toBe(5);
+      expect(ANTIALIAS_MSAA_FXAA).toBe(6);
     });
   });
 }

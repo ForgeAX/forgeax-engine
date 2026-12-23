@@ -149,6 +149,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let max_dist = rec.accum_rad_maxd.w;
   var traced_rad = rec.accum_rad_maxd.xyz;
   if (ev.normal_flags.z == 0u) {
+    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, rec.meta0.x < arrayLength(&rt_instances));
     let surf = RtHitSurface(
       rt_effective_albedo(ev.albedo_roughness.rgb),
       clamp(ev.albedo_roughness.w, 0.04, 1.0),
@@ -158,6 +159,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       0.0,
       ev.subsurface,
       ev.normal_flags.y,
+      vec2<f32>(0.0),
+      mc_idx,
     );
     let hit_rad = lumen_eval_hit_lighting(
       hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, base_seed, true, true,
@@ -193,6 +196,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let max_dist = rec.accum_rad_maxd.w;
   var rad = vec3<f32>(0.0);
   if (ev.normal_flags.z == 0u) {
+    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, rec.meta0.x < arrayLength(&rt_instances));
     let surf = RtHitSurface(
       rt_effective_albedo(ev.albedo_roughness.rgb),
       clamp(ev.albedo_roughness.w, 0.04, 1.0),
@@ -202,6 +206,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       0.0,
       ev.subsurface,
       ev.normal_flags.y,
+      vec2<f32>(0.0),
+      mc_idx,
     );
     let stoch = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
     rad = lumen_eval_hit_lighting(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true);
@@ -232,6 +238,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let max_dist = rec.accum_rad_maxd.w;
   var out_val = vec4<f32>(0.0, 0.0, 0.0, -hit_t);
   if (ev.normal_flags.z == 0u) {
+    let mc_idx = select(SC_INVALID_MESH_CARDS, rt_instances[rec.meta0.x].tex_slots.w, rec.meta0.x < arrayLength(&rt_instances));
     let surf = RtHitSurface(
       rt_effective_albedo(ev.albedo_roughness.rgb),
       clamp(ev.albedo_roughness.w, 0.04, 1.0),
@@ -241,6 +248,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       0.0,
       ev.subsurface,
       ev.normal_flags.y,
+      vec2<f32>(0.0),
+      mc_idx,
     );
     let stoch = rec.throughput_hitd.xyz;
     let rad = lumen_eval_hit_lighting(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true);
@@ -293,6 +302,13 @@ ${RT_CUSTOM_HIT_SHARED_WGSL}
 @group(0) @binding(25) var t_sc_final: texture_2d<f32>;
 @group(0) @binding(26) var far_field_tlas: acceleration_structure;
 @group(0) @binding(27) var<storage, read> far_field_instances: array<SceneRtInstance>;
+@group(0) @binding(28) var t_light_function_atlas: texture_2d<f32>;
+@group(0) @binding(29) var<storage, read> s_light_function_info: array<LightFunctionAtlasLightInfo>;
+@group(0) @binding(30) var t_light_ies: texture_2d_array<f32>;
+@group(0) @binding(31) var t_light_cookie: texture_2d_array<f32>;
+@group(0) @binding(32) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
+@group(0) @binding(33) var s_light_modifier: sampler;
+@group(0) @binding(34) var t_sc_indirect: texture_2d<f32>;
 
 ${LUMEN_RT_HELPERS_WGSL}
 ${buildCustomHitShadeConsumerTailWgsl(consumer)}
@@ -1163,6 +1179,12 @@ export interface CustomHitPassContext {
   };
   readonly linearSampler: SamplerId;
   readonly repeatSampler: SamplerId;
+  readonly lightFunctionAtlas?: KernelGraphTextureHandle | undefined;
+  readonly bindLightMods: (
+    frame: KernelStandardPipelineFrame,
+    b: import('../kernel-interfaces.js').BindingSetBuilder,
+    startSlot: number,
+  ) => void;
   readonly targetTex?: KernelGraphTextureHandle | undefined;
   readonly targetBuf?: KernelGraphBufferHandle | undefined;
   readonly targetBufferId?: (() => BufferId) | undefined;
@@ -1322,11 +1344,15 @@ export function addCustomHitResolvePasses(
   let shadeSh: ShaderProgramId | 0 = 0;
   const pShade = builder.addComputePass(`${ctx.prefix}.custom-hit-shade`, {
     when: ctx.when,
-    textureReads: [ctx.rcTex.finalIrr, ctx.rcTex.occ],
+    textureReads: [
+      ctx.rcTex.finalIrr,
+      ctx.rcTex.occ,
+      ...(ctx.lightFunctionAtlas !== undefined ? [ctx.lightFunctionAtlas] : []),
+    ],
     ...(ctx.targetTex !== undefined ? { textureWrites: [ctx.targetTex] } : {}),
     bufferReads: [ctx.graphBufs.shadeIndirect, ctx.graphBufs.hits, ctx.graphBufs.evalSurfaces],
     ...(ctx.targetBuf !== undefined ? { bufferWrites: [ctx.targetBuf] } : {}),
-    prepare(_frame, res) {
+    prepare(frame, res) {
       const sh = ctx.getShaders();
       if (sh === undefined || ctx.bufs.ctrl === 0) {
         shadeBg = 0;
@@ -1359,7 +1385,18 @@ export function addCustomHitResolvePasses(
       } else if (ctx.targetTex !== undefined) {
         res.bindTexture(b, 18, ctx.targetTex);
       }
+      b.bindTextureView(20, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
+        dimension: 'cube',
+        baseArrayLayer: 0,
+      });
+      b.bindSceneScMeshCards(21);
+      b.bindSceneScCards(22);
+      b.bindSceneScPageTable(23);
+      b.bindSceneScDepthAtlas(24);
+      b.bindSceneScFinalAtlas(25);
       b.bindSceneFarFieldTlas(26);
+      ctx.bindLightMods(frame, b, 28);
+      b.bindSceneScIndirectAtlas(34);
       shadeBg = b.finish();
     },
     encode(pass) {

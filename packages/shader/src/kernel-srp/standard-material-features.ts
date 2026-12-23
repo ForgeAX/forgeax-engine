@@ -254,17 +254,19 @@ export const DEFERRED_ELIGIBLE_MODELS: ReadonlySet<KernelShadingModel> =
     'default-lit',
     'standard',
     'lambert',
+    'clear-coat',
     'subsurface',
     'preintegrated-skin',
     'subsurface-profile',
     'two-sided-foliage',
   ]);
 
-// The base GBuffer encodes foliage and subsurface data, but has no slots
-// for coat, sheen, cloth, anisotropy, iridescence or transmission.
-export const FORWARD_ONLY_LAYERS = 1 | 2 | 4 | 8 | 16 | 32;
+// The base GBuffer encodes clearcoat, foliage and subsurface data, but has no slots
+// for sheen, cloth, anisotropy, iridescence or transmission.
+export const FORWARD_ONLY_LAYERS = 2 | 4 | 8 | 16 | 32;
 
-const FORWARD_ONLY_TEXTURES = (1 << Slot.gradientMap) | (1 << Slot.matcap);
+const FORWARD_ONLY_TEXTURES =
+  (1 << Slot.gradientMap) | (1 << Slot.matcap) | (1 << Slot.clearcoatNormal);
 
 export function supportsStandardGBuffer(
   model: KernelShadingModel,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { build } from 'esbuild';
@@ -16,10 +16,14 @@ const source = await build({
 const { hostStartupDocument, hostStartupScript } = await import(
   `data:text/javascript;base64,${Buffer.from(source.outputFiles[0].text).toString('base64')}`
 );
-// Bootstrap modules also run from data URLs; minimal brand-free loading markup travels with the document.
+// Bootstrap modules also run from data URLs; vector bytes must travel with the code.
 const loadingDoc = hostStartupDocument('Logo transport');
 assert.match(loadingDoc, /id="forgeax-loading"/, 'the default Host document must carry its loading shell');
 assert.match(loadingDoc, /id="forgeax-loading-title">Logo transport</, 'the default Host document must carry its title');
+const logo = loadingDoc.match(/id="forgeax-loading-logo" src="data:image\/svg\+xml;base64,([^"]+)"/)?.[1];
+assert.ok(logo, 'the default Host document must carry its SVG logo');
+assert.equal(Buffer.from(logo, 'base64').toString('utf8'), await readFile(
+  resolve(import.meta.dirname, '../../../packages/app/src/forgeax-logo.svg'), 'utf8'));
 const context = new Context();
 const server = createServer((_request, response) => {
   response.writeHead(200, { 'content-type': 'text/html' });

@@ -36,7 +36,19 @@ ForgeAX CLI (`forgeax`) and developer backend powering project scaffolding, Pack
 
 ## WeChat mini-game
 
-- Supports packaging and diagnostic bridges for `@forgeax/engine-platform-wechat` targets; see [WeChat Skill](../../skills/forgeax-engine-wechat/SKILL.md).
+The generated host initializes the linked WeChat render module before mounting
+Blitz. The same module supplies shader compilation, UI painting and device
+submission. The package keeps the UI license and the linked module's provenance.
+
+After adding project-owned delivery artifacts, call `verifyDist(directory)` from `@forgeax/engine/devkit` to validate the final player against its manifest before serving it. Check the result before using the returned `DistManifest`.
+
+Use [the WeChat target](../platform-wechat/features/wechat-mini-game.md) for packaging and diagnostic bridges. The build deduplicates raw WGSL strings from the selected shader package by content. It stores them in the Brotli payload with their original source lines. The entry installs standards, reads the table through the native filesystem, then imports the host. An unavailable source stops startup with a diagnostic. The size check counts the entire distribution, including scripts, fonts, assets, native modules and the manifest.
+
+The generated host omits browser Worker bundles and selects font subsets from
+authored text. Use `devkitAppOptions.wechat.fontCoverage = 'all'` for remote or
+dynamic text. See [package contents](../platform-wechat/features/wechat-mini-game.md#package-contents)
+and the [optional GLX build](../platform-wechat/features/wechat-mini-game.md#optional-emscriptenglx)
+for the SDK version, activation and device checks.
 
 ## Verification
 

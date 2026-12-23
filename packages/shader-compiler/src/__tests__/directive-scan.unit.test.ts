@@ -42,9 +42,18 @@ fn helper() {}`;
   }
   const missing = { ...imports, 'test::extra': '#define_import_path test::extra\n#import absent' };
   compose.mockClear();
+  const unreachableOk = await compileShaderWithComposition(
+    source,
+    { imports: missing, defines: { EXTRA: false } },
+    compose,
+    compileShaderProgram,
+  );
+  expect(unreachableOk.ok).toBe(true);
+
+  compose.mockClear();
   const rejected = await compileShaderWithComposition(
     source,
-    { imports: missing },
+    { imports: missing, defines: { EXTRA: true } },
     compose,
     compileShaderProgram,
   );
@@ -144,14 +153,25 @@ it.each([
   }
 });
 
-it('validates directives around ordinary bodies without hiding unused missing imports', async () => {
+it('validates directives around ordinary bodies in reachable modules while isolating unreachable imports', async () => {
   const body = '// #import ignored::comment\n'.repeat(128);
-  const result = await compileShader(`${body}@compute @workgroup_size(1) fn main() {}`, {
+  const isolated = await compileShader(`${body}@compute @workgroup_size(1) fn main() {}`, {
     id: 'test::entry',
     imports: {
-      'test::unused': `#define_import_path test::unused\n${body}\t#import missing::module`,
+      'test::unreachable': `#define_import_path test::unreachable\n${body}\t#import missing::module`,
     },
   });
+  expect(isolated.ok).toBe(true);
+
+  const result = await compileShader(
+    `#import test::used\n${body}@compute @workgroup_size(1) fn main() {}`,
+    {
+      id: 'test::entry',
+      imports: {
+        'test::used': `#define_import_path test::used\n${body}\t#import missing::module`,
+      },
+    },
+  );
   expect(result.ok).toBe(false);
   if (!result.ok) {
     expect(result.error.code).toBe('shader-import-not-found');

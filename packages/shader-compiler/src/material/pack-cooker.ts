@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { readdir, readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -164,21 +165,93 @@ async function collectWgslFiles(root: string): Promise<readonly string[]> {
   }
 }
 
-export function materialShaderSourceRoots(): readonly string[] {
-  const roots: string[] = [];
-  for (const [packageName, relativePath, workspacePath] of [
-    ['@forgeax/engine-shader', 'src', 'packages/shader/src'],
-    ['@forgeax/engine-vfx', 'src/shaders', 'packages/vfx/src/shaders'],
-  ] as const) {
-    try {
-      roots.push(resolve(dirname(require.resolve(`${packageName}/package.json`)), relativePath));
-    } catch {
-      // Contributor-only packages may not be installed beside the compiler.
-      // A resolved package is authoritative even when the SDK cwd has a copy.
-      roots.push(resolve(process.cwd(), workspacePath));
+function findSiblingSnapshotPackageDir(
+  containerDir: string,
+  packageName: string,
+): string | undefined {
+  try {
+    for (const entry of readdirSync(containerDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const pkgJson = resolve(containerDir, entry.name, 'package.json');
+      if (!existsSync(pkgJson)) continue;
+      const parsed = JSON.parse(readFileSync(pkgJson, 'utf8')) as { readonly name?: unknown };
+      if (parsed.name === packageName) return resolve(containerDir, entry.name);
+    }
+  } catch {
+    // Ignore unreadable container directories.
+  }
+  return undefined;
+}
+
+function resolveMaterialShaderPackageSubdir(
+  packageName: string,
+  relativePath: string,
+  workspacePath: string,
+  shaderPackageDir: string | undefined,
+): string {
+  try {
+    return resolve(dirname(require.resolve(`${packageName}/package.json`)), relativePath);
+  } catch {
+    // Continue through workspace and isolated run-snapshot layouts.
+  }
+  const workspaceDirName = workspacePath.split('/')[1] ?? '';
+  if (shaderPackageDir !== undefined) {
+    const siblingWorkspace = resolve(shaderPackageDir, '..', workspaceDirName, relativePath);
+    if (existsSync(siblingWorkspace)) return siblingWorkspace;
+    const snapPkg = findSiblingSnapshotPackageDir(dirname(shaderPackageDir), packageName);
+    if (snapPkg !== undefined) {
+      const snapShaders = resolve(snapPkg, relativePath);
+      if (existsSync(snapShaders)) return snapShaders;
     }
   }
-  return [...new Set(roots)];
+  for (const start of [dirname(fileURLToPath(import.meta.url)), process.cwd()]) {
+    let current = resolve(start);
+    while (true) {
+      const candidate = resolve(current, workspacePath);
+      if (existsSync(candidate)) return candidate;
+      const manifest = resolve(current, 'package.json');
+      if (existsSync(manifest)) {
+        try {
+          const fromManifest = createRequire(manifest).resolve(`${packageName}/package.json`);
+          return resolve(dirname(fromManifest), relativePath);
+        } catch {
+          // Try resolving via @forgeax/engine when the project depends only on the umbrella SDK.
+          try {
+            const engineManifest = createRequire(manifest).resolve('@forgeax/engine/package.json');
+            const viaEngine = createRequire(engineManifest).resolve(`${packageName}/package.json`);
+            return resolve(dirname(viaEngine), relativePath);
+          } catch {
+            // Keep climbing ancestors.
+          }
+        }
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return resolve(process.cwd(), workspacePath);
+}
+
+export function materialShaderSourceRoots(): readonly string[] {
+  let shaderPackageDir: string | undefined;
+  try {
+    shaderPackageDir = dirname(require.resolve('@forgeax/engine-shader/package.json'));
+  } catch {
+    shaderPackageDir = undefined;
+  }
+  const roots = [
+    ['@forgeax/engine-shader', 'src', 'packages/shader/src'],
+    ['@forgeax/engine-vfx', 'src/shaders', 'packages/vfx/src/shaders'],
+    ['@forgeax/engine-water', 'src/shaders', 'packages/water/src/shaders'],
+  ] as const;
+  return [
+    ...new Set(
+      roots.map(([pkg, rel, ws]) =>
+        resolveMaterialShaderPackageSubdir(pkg, rel, ws, shaderPackageDir),
+      ),
+    ),
+  ];
 }
 
 /** Discover the exact WGSL file namespace used by the material producer. */

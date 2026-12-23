@@ -305,13 +305,19 @@ const U32_TO_TONEMAP = new Map<number, Tonemap>([
 export function tonemapFromF32(value: number): Tonemap {
   return U32_TO_TONEMAP.get(value) ?? 'none';
 }
+export const ANTIALIAS_INHERIT = -1;
 export const ANTIALIAS_NONE = 0;
 export const ANTIALIAS_FXAA = 1;
-export const ANTIALIAS_MSAA = 2;
-export const ANTIALIAS_TAA = 3;
-export const ANTIALIAS_SMAA = 4;
-export const ANTIALIAS_TSR = 5;
+export const ANTIALIAS_TAA = 2;
+export const ANTIALIAS_MSAA = 3;
+export const ANTIALIAS_TSR = 4;
+export const ANTIALIAS_SMAA = 5;
 export const ANTIALIAS_MSAA_FXAA = 6;
+export function resolveCameraAntialias(cameraAntialias: number, defaultAntialias?: number): number {
+  return cameraAntialias === ANTIALIAS_INHERIT || cameraAntialias < 0
+    ? (defaultAntialias ?? ANTIALIAS_NONE)
+    : cameraAntialias;
+}
 export const TRANSPARENCY_SORTED = 0;
 export const TRANSPARENCY_WEIGHTED_BLENDED = 1;
 export type BloomEnabled = 'off' | 'on';

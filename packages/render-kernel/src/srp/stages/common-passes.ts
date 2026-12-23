@@ -8,6 +8,8 @@ import {
   addDebugAndUiOverlayPasses,
   addDepthResolvePass,
   addGeometryRoutingDebugPass,
+  addKernelDepthPyramidPasses,
+  addKernelSsrSceneColorHistoryCapturePass,
   addLensFlarePasses,
   addLocalExposurePasses,
   addMotionBlurPass,
@@ -23,34 +25,1305 @@ import {
   addStandardTypedShadowPasses,
   addTransmissionScenePasses,
   addTransparentScenePass,
+  DRAW_FLAG_INSTANCING,
   depthFormatHasStencil,
   ensurePostProcessCoveragePass,
   ensureSharedPostSceneColorHalf,
+  extractProjectionNearFar,
+  FORWARD_INLINE_SSR_HZB_MIPS,
   finishRemainingPostAndBlit,
   hasFusedBeforePresentFeature,
+  importKernelForwardInlineSsrHistory,
+  installOptionalLumenSecondaryRefl,
+  type KernelCustomDeferredGbufferQueue,
+  type KernelDepthPyramidGraphOutput,
   type KernelStandardGraphTopology,
+  kernelMat4Invert,
   OIT_NON_ELIGIBLE_TRANSPARENT_QUEUE,
+  PASS_TAG_FORWARD_TRANSPARENT,
+  packSsrViewUbo,
   prepareFallbackOitDrawList,
+  resolveRenderScaledExtent,
+  SHARED_VIEW_HZB_EXTRA_KEY,
+  SORT_FRONT_TO_BACK,
   type StandardGraphTargets,
 } from '@forgeax/engine-shader/kernel-srp';
 import { COLOR_DOMAIN_LINEAR_HDR } from '../../command-stream.js';
 import { type KernelError, kernelErr, ok, type Result } from '../../errors.js';
 import type {
+  KernelGraphBufferHandle,
+  KernelGraphColorAttachment,
   KernelGraphTextureHandle,
+  KernelGraphTextureRef,
   KernelRenderFeature,
   KernelRenderFeatureStage,
   KernelRenderGraphBuilderLike,
+  MutableKernelPipelineTargets,
 } from '../../graph/types.js';
-import type { BindingSetId, TextureOrTempId } from '../../handles.js';
+import type { BindingSetId, ShaderProgramId, TextureId, TextureOrTempId } from '../../handles.js';
 import {
   filterExcludedFeatures,
   hasActiveStageFeature,
   hasTonemapReplacingPostFeature,
   type KernelStandardPipelineRuntimeDeps,
+  type KernelWaterSlwShaders,
+  type KernelWaterSlwTileBuffers,
+  resolveInternalSceneSizeDesc,
   runFeatureStages,
 } from './targets.js';
 
 export const STANDARD_FORWARD_OPAQUE_UNFOGGED_LABEL = 'standard-forward-opaque-unfogged';
+
+const WATER_SLW_COMPOSITE_UBO_BYTES = 240;
+const WATER_SLW_SSR_PARAMS_BYTES = 80;
+const FORWARD_SLW_VIEW_UNIFORM_BYTES = 2048;
+const FORWARD_SLW_SSR_PARAMS_X_F32_OFFSET = 468;
+const FORWARD_SLW_SSR_PROJ_META_W_F32_OFFSET = 475;
+const FORWARD_SLW_SUBSURFACE_META_W_U32_OFFSET = 511;
+const FORWARD_SLW_LUMEN_GI_BIT = 1;
+const FORWARD_SLW_LUMEN_SSR_BIT = 2;
+const FORWARD_SLW_LUMEN_HWRT_BIT = 8;
+const FORWARD_SLW_CURRENT_FRAME_SSR_BIT = 16;
+
+interface FrameResourcesWithUniformSlice {
+  readonly recorder?: {
+    readonly uniformDataSlice?: Uint8Array;
+  };
+}
+const WATER_SLW_IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+function selectSlwDeferredQueueShader(
+  entry: KernelCustomDeferredGbufferQueue,
+  compact: boolean,
+  withTemporal: boolean,
+): ShaderProgramId {
+  const src = withTemporal && entry.temporal !== undefined ? entry.temporal : entry;
+  if (compact) {
+    return src.compactShaderId ?? entry.compactShaderId ?? src.shaderId ?? entry.shaderId;
+  }
+  return src.shaderId || entry.shaderId;
+}
+
+function slwQueueSupportsTemporal(
+  queues: readonly KernelCustomDeferredGbufferQueue[],
+  compact: boolean,
+): boolean {
+  for (let i = 0; i < queues.length; i++) {
+    const q = queues[i];
+    if (q === undefined || q.temporal === undefined) return false;
+    const tid = compact ? (q.temporal.compactShaderId ?? q.temporal.shaderId) : q.temporal.shaderId;
+    if (tid === undefined || tid === 0) return false;
+  }
+  return queues.length > 0;
+}
+
+function packWaterSlwEnvRotation(
+  f32: Float32Array,
+  qRot: readonly [number, number, number, number] | undefined,
+): void {
+  if (qRot === undefined) {
+    f32.set(WATER_SLW_IDENTITY_MAT4, 16);
+    return;
+  }
+  // Pack conjugate/inverse rotation R(q^-1) so world-space reflection direction aligns with PBR & forward SLW.
+  const qx = -qRot[0];
+  const qy = -qRot[1];
+  const qz = -qRot[2];
+  const qw = qRot[3];
+  const xx = qx * qx;
+  const yy = qy * qy;
+  const zz = qz * qz;
+  const xy = qx * qy;
+  const xz = qx * qz;
+  const yz = qy * qz;
+  const wx = qw * qx;
+  const wy = qw * qy;
+  const wz = qw * qz;
+  f32[16] = 1 - 2 * (yy + zz);
+  f32[17] = 2 * (xy + wz);
+  f32[18] = 2 * (xz - wy);
+  f32[19] = 0;
+  f32[20] = 2 * (xy - wz);
+  f32[21] = 1 - 2 * (xx + zz);
+  f32[22] = 2 * (yz + wx);
+  f32[23] = 0;
+  f32[24] = 2 * (xz + wy);
+  f32[25] = 2 * (yz - wx);
+  f32[26] = 1 - 2 * (xx + yy);
+  f32[27] = 0;
+  f32[31] = 1;
+}
+
+function resolveWaterSlwVolFogMaxDist(
+  frame: KernelStandardPipelineFrame,
+  hasVolumetricFog3d: boolean,
+  waterUnderwater: boolean,
+): number {
+  if (!hasVolumetricFog3d || waterUnderwater) return 0;
+  const d = frame.volumetricFogMaxDist;
+  return d !== undefined && Number.isFinite(d) && d > 0 ? d : 0;
+}
+
+function packWaterSlwCompositeParams(
+  f32: Float32Array,
+  u32: Uint32Array,
+  invVpScratch: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  width: number,
+  height: number,
+  waterUnderwater: boolean,
+  ssrEnabled: boolean,
+  lumenHwrtEnabled: boolean,
+  hasVolumetricFog3d: boolean,
+): void {
+  f32.fill(0);
+  kernelMat4Invert(frame.camera.viewProj, invVpScratch);
+  f32.set(invVpScratch, 0);
+  packWaterSlwEnvRotation(f32, frame.envCubeRotation);
+  const { near, far, isOrtho } = extractProjectionNearFar(frame.camera);
+  f32[32] = near;
+  f32[33] = far;
+  f32[34] = isOrtho;
+  f32[35] =
+    frame.preExposure !== undefined && Number.isFinite(frame.preExposure) && frame.preExposure > 0
+      ? frame.preExposure
+      : 1.0;
+  f32[36] = frame.camera.position[0];
+  f32[37] = frame.camera.position[1];
+  f32[38] = frame.camera.position[2];
+  f32[39] = Math.max(0, (frame.envCubeMipCount ?? 1) - 1);
+  const safeW = Math.max(2, width);
+  const safeH = Math.max(2, height);
+  f32[40] = Math.min(0.5, 0.55 / safeW);
+  f32[41] = Math.min(0.5, 0.55 / safeH);
+  f32[42] = Math.max(0.5, (safeW - 0.55) / safeW);
+  f32[43] = Math.max(0.5, (safeH - 0.55) / safeH);
+  const hasEnvCube = frame.envCubeTextureId !== undefined && frame.envCubeTextureId !== 0;
+  f32[44] = frame.envCubeIntensity ?? 1.0;
+  f32[45] = frame.skylight?.intensity ?? 1.0;
+  f32[46] = frame.envCubeYInverted === true ? 1.0 : 0.0;
+  f32[47] = hasEnvCube ? 1.0 : 0.0;
+  const sky = frame.skylight;
+  if (sky !== undefined && (sky.intensity ?? 1) > 0) {
+    f32[48] = sky.skyColor[0];
+    f32[49] = sky.skyColor[1];
+    f32[50] = sky.skyColor[2];
+    f32[51] = 1.0;
+    const gnd = sky.groundColor ?? [0, 0, 0];
+    f32[52] = gnd[0];
+    f32[53] = gnd[1];
+    f32[54] = gnd[2];
+  }
+  const volFogMaxDist = resolveWaterSlwVolFogMaxDist(frame, hasVolumetricFog3d, waterUnderwater);
+  f32[55] = volFogMaxDist;
+  u32[56] = waterUnderwater ? 1 : 0;
+  u32[57] = ssrEnabled ? 1 : 0;
+  u32[58] = lumenHwrtEnabled ? 1 : 0;
+  u32[59] = volFogMaxDist > 0 ? 1 : 0;
+}
+
+function addWaterSsrClearPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  waterSsrRadiance: KernelGraphTextureHandle,
+): Result<void, KernelError> {
+  return builder.addRasterPass('water-ssr-clear', {
+    when: (frame) => !frame.compositeOnly,
+    colorAttachments: [
+      {
+        target: waterSsrRadiance,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearColor: [0, 0, 0, 0],
+      },
+    ],
+    encode() {},
+  });
+}
+
+function patchForwardSlwViewUniform(
+  fwdSlwViewBytes: Uint8Array,
+  fwdSlwViewF32: Float32Array,
+  fwdSlwViewU32: Uint32Array,
+  uniformSlice: Uint8Array,
+  viewUniformOffset: number,
+  hasLumenGi: boolean,
+  hasActiveWaterSec: boolean,
+): void {
+  fwdSlwViewBytes.set(
+    uniformSlice.subarray(viewUniformOffset, viewUniformOffset + FORWARD_SLW_VIEW_UNIFORM_BYTES),
+  );
+  // Protect R10ST-Fix3: disable pre-water seabed 2D SSAO multiplication on the water surface.
+  fwdSlwViewF32[FORWARD_SLW_SSR_PROJ_META_W_F32_OFFSET] = 0;
+  let metaBits = fwdSlwViewU32[FORWARD_SLW_SUBSURFACE_META_W_U32_OFFSET] ?? 0;
+  if (hasActiveWaterSec) {
+    if (hasLumenGi) {
+      metaBits |= FORWARD_SLW_LUMEN_GI_BIT;
+    } else {
+      metaBits &= ~FORWARD_SLW_LUMEN_GI_BIT;
+    }
+    metaBits |= FORWARD_SLW_LUMEN_HWRT_BIT;
+    metaBits &= ~(FORWARD_SLW_LUMEN_SSR_BIT | FORWARD_SLW_CURRENT_FRAME_SSR_BIT);
+  } else {
+    // Forward SLW disables inline SSR against pre-water HZB to prevent seabed tunneling
+    // when ScreenSpaceReflection is mounted.
+    fwdSlwViewF32[FORWARD_SLW_SSR_PARAMS_X_F32_OFFSET] = 0;
+    metaBits &= ~(FORWARD_SLW_LUMEN_SSR_BIT | FORWARD_SLW_LUMEN_HWRT_BIT);
+    if (hasLumenGi) {
+      metaBits |= FORWARD_SLW_LUMEN_GI_BIT | FORWARD_SLW_CURRENT_FRAME_SSR_BIT;
+    } else {
+      metaBits &= ~(FORWARD_SLW_LUMEN_GI_BIT | FORWARD_SLW_CURRENT_FRAME_SSR_BIT);
+    }
+  }
+  fwdSlwViewU32[FORWARD_SLW_SUBSURFACE_META_W_U32_OFFSET] = metaBits >>> 0;
+}
+
+function ensureWaterSlwPreWaterHzb(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  allocated: StandardGraphTargets,
+  waterOpaqueDepth: KernelGraphTextureHandle,
+  scaledW: number,
+  scaledH: number,
+  deps: KernelStandardPipelineRuntimeDeps,
+): Result<KernelDepthPyramidGraphOutput | undefined, KernelError> {
+  const existing = allocated.targets.extraMeta.waterSlwOpaqueHzb as
+    | KernelDepthPyramidGraphOutput
+    | undefined;
+  if (existing !== undefined || deps.depthPyramidShaders === undefined) {
+    return ok(existing);
+  }
+  return addKernelDepthPyramidPasses(builder, {
+    label: 'water-opaque-hzb',
+    depth: waterOpaqueDepth,
+    width: scaledW,
+    height: scaledH,
+    mipLevelLimit: FORWARD_INLINE_SSR_HZB_MIPS,
+    supportsCompute: true,
+    shaders: deps.depthPyramidShaders,
+    targets: allocated.targets as MutableKernelPipelineTargets,
+  });
+}
+
+function collectForwardSlwReads(
+  base: KernelGraphTextureHandle,
+  optional: readonly (KernelGraphTextureHandle | undefined)[],
+): KernelGraphTextureHandle[] {
+  const out: KernelGraphTextureHandle[] = [base];
+  for (const tex of optional) {
+    if (tex !== undefined && !out.includes(tex)) out.push(tex);
+  }
+  return out;
+}
+
+function addDeferredWaterSsrTracePass(opts: {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly preWaterHzb: KernelDepthPyramidGraphOutput;
+  readonly isCompact: boolean;
+  readonly dgbuf: NonNullable<StandardGraphTargets['deferredGbuffer']>;
+  readonly waterDepthView: KernelGraphTextureRef;
+  readonly sceneNoWaterDepthView: KernelGraphTextureRef;
+  readonly waterBackdrop: KernelGraphTextureHandle;
+  readonly waterSsrRadiance: KernelGraphTextureHandle;
+  readonly historyRead: KernelGraphTextureHandle;
+  readonly isHistoryValid: () => boolean;
+  readonly indirectBuf: KernelGraphBufferHandle;
+  readonly tileListBuf: KernelGraphBufferHandle;
+  readonly traceShader: ShaderProgramId;
+  readonly invVpScratch: Float32Array;
+}): Result<void, KernelError> {
+  const {
+    builder,
+    preWaterHzb,
+    isCompact,
+    dgbuf,
+    waterDepthView,
+    sceneNoWaterDepthView,
+    waterBackdrop,
+    waterSsrRadiance,
+    historyRead,
+    isHistoryValid,
+    indirectBuf,
+    tileListBuf,
+    traceShader,
+    invVpScratch,
+  } = opts;
+  const clearSsrRes = addWaterSsrClearPass(builder, waterSsrRadiance);
+  if (!clearSsrRes.ok) return clearSsrRes;
+
+  const hzbPyramidView = preWaterHzb.pyramidView;
+  const temporalRead = dgbuf.temporal ?? waterBackdrop;
+  const traceReads: KernelGraphTextureRef[] = [
+    waterDepthView,
+    sceneNoWaterDepthView,
+    hzbPyramidView,
+    dgbuf.normalPacked,
+    waterBackdrop,
+    temporalRead,
+    historyRead,
+    ...(isCompact ? [dgbuf.specular] : []),
+  ];
+  const viewUboF32 = new Float32Array(88);
+  const viewUboBytes = new Uint8Array(viewUboF32.buffer);
+  const waterParamsF32 = new Float32Array(WATER_SLW_SSR_PARAMS_BYTES / 4);
+  const waterParamsBytes = new Uint8Array(waterParamsF32.buffer);
+  const prevVp = new Float32Array(16);
+  const prevCamPos = new Float32Array(3);
+  let hasPrevCamera = false;
+  let traceBg: BindingSetId = 0 as BindingSetId;
+  return builder.addComputePass('water-ssr-trace', {
+    when: (frame) => !frame.compositeOnly,
+    textureReads: traceReads,
+    textureWrites: [waterSsrRadiance],
+    bufferReads: [indirectBuf, tileListBuf],
+    prepare(frame, res) {
+      const { width: w, height: h } = resolveRenderScaledExtent(
+        frame.width,
+        frame.height,
+        frame.renderScale,
+        frame.fixedSceneScale,
+      );
+      const histValid = hasPrevCamera && isHistoryValid();
+      packSsrViewUbo(
+        viewUboF32,
+        frame,
+        invVpScratch,
+        prevVp,
+        prevCamPos,
+        hasPrevCamera,
+        histValid,
+        w,
+        h,
+        1.0,
+        0,
+      );
+      waterParamsF32[0] = 1.0;
+      waterParamsF32[1] = 1.0;
+      waterParamsF32[2] = 0.0;
+      waterParamsF32[3] = 0.0;
+      waterParamsF32[4] = 0.5 / w;
+      waterParamsF32[5] = 0.5 / h;
+      waterParamsF32[6] = (w - 0.5) / w;
+      waterParamsF32[7] = (h - 0.5) / h;
+      waterParamsF32[8] = 1.0;
+      waterParamsF32[9] = 1.0;
+      waterParamsF32[10] = 0.0;
+      waterParamsF32[11] = 0.0;
+      waterParamsF32[12] = 0.5 / w;
+      waterParamsF32[13] = 0.5 / h;
+      waterParamsF32[14] = (w - 0.5) / w;
+      waterParamsF32[15] = (h - 0.5) / h;
+      waterParamsF32[16] = histValid ? 1.0 : 0.0;
+      waterParamsF32[17] =
+        frame.prevSceneColorPreExposureCorrection !== undefined &&
+        Number.isFinite(frame.prevSceneColorPreExposureCorrection) &&
+        frame.prevSceneColorPreExposureCorrection > 0
+          ? frame.prevSceneColorPreExposureCorrection
+          : 1.0;
+      waterParamsF32[18] = 1.0;
+      waterParamsF32[19] = 0.0;
+
+      const uView = res.writeUniform(viewUboBytes);
+      const uWater = res.writeUniform(waterParamsBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, uView.offset, uView.length);
+      b.bindUniformSlice(1, uWater.offset, uWater.length);
+      res.bindTexture(b, 2, waterDepthView);
+      res.bindTexture(b, 3, sceneNoWaterDepthView);
+      res.bindTexture(b, 4, hzbPyramidView);
+      res.bindTexture(b, 5, dgbuf.normalPacked);
+      res.bindTexture(b, 6, waterBackdrop);
+      res.bindTexture(b, 7, temporalRead);
+      res.bindTexture(b, 8, historyRead);
+      b.bindBuffer(9, res.buffer(tileListBuf));
+      res.bindTexture(b, 10, waterSsrRadiance);
+      if (isCompact) {
+        res.bindTexture(b, 11, dgbuf.specular);
+      }
+      traceBg = b.finish();
+
+      prevVp.set(frame.camera.viewProj);
+      prevCamPos[0] = frame.camera.position[0];
+      prevCamPos[1] = frame.camera.position[1];
+      prevCamPos[2] = frame.camera.position[2];
+      hasPrevCamera = true;
+    },
+    encode(pass, _frame, res) {
+      if (traceBg === 0) return;
+      pass.dispatchIndirect(traceShader, traceBg, res.buffer(indirectBuf), 0);
+    },
+  });
+}
+
+function addDeferredWaterTileClassifyPasses(opts: {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly isCompact: boolean;
+  readonly dgbuf: NonNullable<StandardGraphTargets['deferredGbuffer']>;
+  readonly slwShaders: KernelWaterSlwShaders;
+  readonly slwBuffers: KernelWaterSlwTileBuffers;
+}): Result<
+  {
+    readonly indirectBuf: KernelGraphBufferHandle;
+    readonly tileListBuf: KernelGraphBufferHandle;
+  },
+  KernelError
+> {
+  const { builder, isCompact, dgbuf, slwShaders, slwBuffers } = opts;
+  const indirectBufRes = builder.importBuffer(
+    'water-slw-tile-indirect',
+    () => slwBuffers.indirectArgsBuffer,
+  );
+  if (!indirectBufRes.ok) return indirectBufRes;
+  const tileListBufRes = builder.importBuffer(
+    'water-slw-tile-list',
+    () => slwBuffers.tileListBuffer,
+  );
+  if (!tileListBufRes.ok) return tileListBufRes;
+  const indirectBuf = indirectBufRes.value;
+  const tileListBuf = tileListBufRes.value;
+  let resetBg: BindingSetId = 0 as BindingSetId;
+  const resetRes = builder.addComputePass('water-tile-reset', {
+    when: (frame) => !frame.compositeOnly,
+    bufferWrites: [indirectBuf],
+    prepare(_frame, res) {
+      const b = res.beginBindingSet();
+      b.bindBuffer(0, res.buffer(indirectBuf));
+      resetBg = b.finish();
+    },
+    encode(pass) {
+      if (resetBg === 0) return;
+      pass.dispatch(slwShaders.tileReset, resetBg, 0, 0, 1, 1, 1);
+    },
+  });
+  if (!resetRes.ok) return resetRes;
+
+  const gbufPrimary = isCompact ? dgbuf.specular : dgbuf.normalPacked;
+  const classifyShader = isCompact ? slwShaders.tileClassifyCompact : slwShaders.tileClassifyFull;
+  let classifyBg: BindingSetId = 0 as BindingSetId;
+  const classifyRes = builder.addComputePass('water-tile-classify', {
+    when: (frame) => !frame.compositeOnly,
+    textureReads: [gbufPrimary],
+    bufferWrites: [indirectBuf, tileListBuf],
+    prepare(_frame, res) {
+      const b = res.beginBindingSet();
+      b.bindBuffer(0, res.buffer(indirectBuf));
+      b.bindBuffer(1, res.buffer(tileListBuf));
+      res.bindTexture(b, 2, gbufPrimary);
+      classifyBg = b.finish();
+    },
+    encode(pass, frame) {
+      if (classifyBg === 0) return;
+      const { width: w, height: h } = resolveRenderScaledExtent(
+        frame.width,
+        frame.height,
+        frame.renderScale,
+        frame.fixedSceneScale,
+      );
+      pass.dispatch(classifyShader, classifyBg, 0, 0, Math.ceil(w / 8), Math.ceil(h / 8), 1);
+    },
+  });
+  if (!classifyRes.ok) return classifyRes;
+  return ok({ indirectBuf, tileListBuf });
+}
+
+function addDeferredWaterReflectionCompositePass(opts: {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly topology: KernelStandardGraphTopology;
+  readonly allocated: StandardGraphTargets;
+  readonly dgbuf: NonNullable<StandardGraphTargets['deferredGbuffer']>;
+  readonly waterDepthView: KernelGraphTextureRef;
+  readonly sceneNoWaterDepthView: KernelGraphTextureRef;
+  readonly compositeReflTex: KernelGraphTextureHandle;
+  readonly compositeReflEnabled: boolean;
+  readonly lumenHwrtEnabled: boolean;
+  readonly isLumenHwrtActive?: (() => boolean) | undefined;
+  readonly compShader: ShaderProgramId;
+  readonly volFog3d?: KernelGraphTextureHandle | undefined;
+  readonly invVpScratch: Float32Array;
+}): Result<void, KernelError> {
+  const {
+    builder,
+    topology,
+    allocated,
+    dgbuf,
+    waterDepthView,
+    sceneNoWaterDepthView,
+    compositeReflTex,
+    compositeReflEnabled,
+    lumenHwrtEnabled,
+    isLumenHwrtActive,
+    compShader,
+    volFog3d,
+    invVpScratch,
+  } = opts;
+  const compParamBuf = new ArrayBuffer(WATER_SLW_COMPOSITE_UBO_BYTES);
+  const compParamF32 = new Float32Array(compParamBuf);
+  const compParamU32 = new Uint32Array(compParamBuf);
+  const compParamBytes = new Uint8Array(compParamBuf);
+  const compReads: KernelGraphTextureRef[] = [
+    dgbuf.normalPacked,
+    dgbuf.specular,
+    waterDepthView,
+    sceneNoWaterDepthView,
+    compositeReflTex,
+    ...(volFog3d !== undefined ? [volFog3d] : []),
+  ];
+  let compBg: BindingSetId = 0 as BindingSetId;
+  return builder.addRasterPass('water-reflection-composite', {
+    when: (frame) => !frame.compositeOnly,
+    reads: compReads,
+    colorAttachments: [
+      { target: allocated.targets.currentColor, loadOp: 'load', storeOp: 'store' },
+    ],
+    prepare(frame, res) {
+      const { width: w, height: h } = resolveRenderScaledExtent(
+        frame.width,
+        frame.height,
+        frame.renderScale,
+        frame.fixedSceneScale,
+      );
+      const activeLumen = lumenHwrtEnabled && (isLumenHwrtActive?.() ?? true);
+      const activeCompositeRefl = activeLumen || (!lumenHwrtEnabled && compositeReflEnabled);
+      packWaterSlwCompositeParams(
+        compParamF32,
+        compParamU32,
+        invVpScratch,
+        frame,
+        w,
+        h,
+        topology.waterUnderwater === true,
+        activeCompositeRefl,
+        activeLumen,
+        volFog3d !== undefined,
+      );
+      const u = res.writeUniform(compParamBytes);
+      const envCubeId: TextureId =
+        frame.envCubeTextureId !== undefined && frame.envCubeTextureId !== 0
+          ? frame.envCubeTextureId
+          : frame.defaultEnvCubeTexture;
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindTexture(b, 1, dgbuf.normalPacked);
+      res.bindTexture(b, 2, dgbuf.specular);
+      res.bindTexture(b, 3, waterDepthView);
+      res.bindTexture(b, 4, sceneNoWaterDepthView);
+      res.bindTexture(b, 5, compositeReflTex);
+      b.bindTextureView(6, envCubeId, { dimension: 'cube' });
+      b.bindSampler(7, frame.postSampler);
+      if (volFog3d !== undefined) {
+        res.bindTexture(b, 8, volFog3d);
+      }
+      compBg = b.finish();
+    },
+    encode(pass) {
+      if (compBg === 0) return;
+      pass.drawFullscreen(compShader, compBg);
+    },
+  });
+}
+
+function resolveWaterSlwScaledExtent(topology: KernelStandardGraphTopology): {
+  readonly width: number;
+  readonly height: number;
+  readonly isScaled: boolean;
+} {
+  const scaled = resolveRenderScaledExtent(
+    topology.surfaceWidth ?? 1,
+    topology.surfaceHeight ?? 1,
+    topology.renderScale,
+    topology.fixedSceneScale,
+  );
+  return {
+    width: Math.max(1, scaled.width),
+    height: Math.max(1, scaled.height),
+    isScaled: topology.renderScale !== undefined && topology.renderScale < 0.999,
+  };
+}
+
+function addDeferredWaterSlwInnerColorPass(opts: {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly topology: KernelStandardGraphTopology;
+  readonly allocated: StandardGraphTargets;
+  readonly dgbuf: NonNullable<StandardGraphTargets['deferredGbuffer']>;
+  readonly waterBackdrop: KernelGraphTextureHandle;
+  readonly waterOpaqueDepth: KernelGraphTextureHandle;
+  readonly slwQueues: readonly KernelCustomDeferredGbufferQueue[];
+  readonly isCompact: boolean;
+  readonly withTemporal: boolean;
+  readonly compositeOnly: boolean;
+}): Result<void, KernelError> {
+  const {
+    builder,
+    topology,
+    allocated,
+    dgbuf,
+    waterBackdrop,
+    waterOpaqueDepth,
+    slwQueues,
+    isCompact,
+    withTemporal,
+    compositeOnly,
+  } = opts;
+  const depthHasStencil =
+    topology.hasStencil === true || depthFormatHasStencil(allocated.mainDepth.format);
+  const slwAttachId = isCompact ? (withTemporal ? 29 : 28) : withTemporal ? 31 : 30;
+  const colorAttachments: KernelGraphColorAttachment<KernelStandardPipelineFrame>[] = [
+    { target: allocated.targets.currentColor, loadOp: 'load', storeOp: 'store' },
+    { target: dgbuf.normalPacked, loadOp: 'load', storeOp: 'store' },
+    { target: dgbuf.specular, loadOp: 'load', storeOp: 'store' },
+    ...(withTemporal && dgbuf.temporal !== undefined
+      ? [{ target: dgbuf.temporal, loadOp: 'load' as const, storeOp: 'store' as const }]
+      : []),
+  ];
+  const innerReads: KernelGraphTextureHandle[] = [waterBackdrop, waterOpaqueDepth];
+  for (const optTex of [
+    allocated.shadowDepth,
+    allocated.spotShadowDepth,
+    allocated.pointShadowDepth,
+    allocated.contactMask,
+    allocated.targets.extras.lumenHzbRaw,
+    allocated.targets.extras.lumenTranslucencyGi,
+  ]) {
+    if (optTex !== undefined && !innerReads.includes(optTex)) innerReads.push(optTex);
+  }
+  let slwExtraBg: BindingSetId | 0 = 0;
+  return builder.addRasterPass('water-slw-inner-color', {
+    ...(compositeOnly ? { when: () => false } : {}),
+    reads: innerReads,
+    colorAttachments,
+    depthAttachment: {
+      target: allocated.mainDepth,
+      loadOp: 'load',
+      storeOp: 'store',
+      ...(depthHasStencil
+        ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
+        : {}),
+    },
+    prepare(frame, res) {
+      const b = res.beginBindingSet();
+      if (allocated.shadowDepth !== undefined) res.bindTexture(b, 0, allocated.shadowDepth);
+      if (frame.envCubeTextureId !== undefined) b.bindTexture(1, frame.envCubeTextureId);
+      if (allocated.contactMask !== undefined) res.bindTexture(b, 2, allocated.contactMask);
+      if (allocated.targets.extras.lumenHzbRaw !== undefined) {
+        res.bindTexture(b, 3, allocated.targets.extras.lumenHzbRaw);
+      }
+      res.bindTexture(b, 4, waterBackdrop);
+      if (allocated.targets.extras.lumenTranslucencyGi !== undefined) {
+        res.bindTexture(b, 5, allocated.targets.extras.lumenTranslucencyGi);
+      }
+      slwExtraBg = b.finish();
+    },
+    encode(pass, frame) {
+      const vp = frame.camera.viewport;
+      if (vp !== undefined) pass.setViewport(vp[0], vp[1], vp[2], vp[3], 0, 1);
+      const sc = frame.camera.scissor;
+      if (sc !== undefined) pass.setScissor(sc[0], sc[1], sc[2], sc[3]);
+      if (frame.stencilRef !== undefined) pass.setStencilReference(frame.stencilRef);
+      const extraBindings = slwExtraBg !== 0 ? slwExtraBg : frame.shadowBindSet;
+      const mask = frame.camera.cullMask ?? 0xffffffff;
+      for (let i = 0; i < slwQueues.length; i++) {
+        const entry = slwQueues[i];
+        if (entry === undefined) continue;
+        if (entry.skinned === true && frame.skinnedObjectCount <= 0) continue;
+        const shaderId = selectSlwDeferredQueueShader(entry, isCompact, withTemporal);
+        if (shaderId === 0) continue;
+        pass.drawRenderers({
+          cullId: frame.mainCullId,
+          passTag: PASS_TAG_FORWARD_TRANSPARENT,
+          sortMode: SORT_FRONT_TO_BACK,
+          drawFlags: DRAW_FLAG_INSTANCING,
+          queueMin: entry.queue,
+          queueMax: entry.queue,
+          layerMask: mask,
+          viewUniformOffset: frame.viewUniformOffset,
+          viewUniformLength: frame.viewUniformLength,
+          extraBindings,
+          overrideShader: shaderId,
+          passAttachmentId: slwAttachId,
+        });
+      }
+    },
+  });
+}
+
+interface DeferredWaterSsrPhaseResult {
+  readonly ssrEnabled: boolean;
+  readonly waterSsrRadiance: KernelGraphTextureHandle | undefined;
+  readonly histHandles:
+    | {
+        readonly read: KernelGraphTextureHandle;
+        readonly write: KernelGraphTextureHandle;
+        readonly isHistoryValid: () => boolean;
+      }
+    | undefined;
+}
+
+function addDeferredWaterSsrPhase(opts: {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly topology: KernelStandardGraphTopology;
+  readonly allocated: StandardGraphTargets;
+  readonly dgbuf: NonNullable<StandardGraphTargets['deferredGbuffer']>;
+  readonly waterOpaqueDepth: KernelGraphTextureHandle;
+  readonly waterDepthView: KernelGraphTextureRef;
+  readonly sceneNoWaterDepthView: KernelGraphTextureRef;
+  readonly waterBackdrop: KernelGraphTextureHandle;
+  readonly indirectBuf: KernelGraphBufferHandle;
+  readonly tileListBuf: KernelGraphBufferHandle;
+  readonly slwShaders: KernelWaterSlwShaders;
+  readonly isCompact: boolean;
+  readonly scaledWidth: number;
+  readonly scaledHeight: number;
+  readonly isScaled: boolean;
+  readonly lumenHwrtEnabled: boolean;
+  readonly invVpScratch: Float32Array;
+  readonly deps: KernelStandardPipelineRuntimeDeps;
+}): Result<DeferredWaterSsrPhaseResult, KernelError> {
+  const {
+    builder,
+    topology,
+    allocated,
+    dgbuf,
+    waterOpaqueDepth,
+    waterDepthView,
+    sceneNoWaterDepthView,
+    waterBackdrop,
+    indirectBuf,
+    tileListBuf,
+    slwShaders,
+    isCompact,
+    scaledWidth,
+    scaledHeight,
+    isScaled,
+    lumenHwrtEnabled,
+    invVpScratch,
+    deps,
+  } = opts;
+  if (lumenHwrtEnabled) {
+    return ok({ ssrEnabled: false, waterSsrRadiance: undefined, histHandles: undefined });
+  }
+  const preWaterHzbRes = ensureWaterSlwPreWaterHzb(
+    builder,
+    allocated,
+    waterOpaqueDepth,
+    scaledWidth,
+    scaledHeight,
+    deps,
+  );
+  if (!preWaterHzbRes.ok) return preWaterHzbRes;
+  const preWaterHzb = preWaterHzbRes.value;
+  if (preWaterHzb === undefined) {
+    return ok({ ssrEnabled: false, waterSsrRadiance: undefined, histHandles: undefined });
+  }
+  const ssrTexRes = builder.createTexture('water-ssr-radiance', {
+    format: 'rgba16float',
+    colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+    ...(isScaled ? { width: scaledWidth, height: scaledHeight } : {}),
+  });
+  if (!ssrTexRes.ok) return ssrTexRes;
+  const waterSsrRadiance = ssrTexRes.value;
+  let histHandles: DeferredWaterSsrPhaseResult['histHandles'];
+  if (deps.historyPool !== undefined) {
+    const histRes = importKernelForwardInlineSsrHistory(
+      builder,
+      deps.historyPool,
+      topology.hdrFormat,
+      'water-slw.ssr-color-history',
+    );
+    if (!histRes.ok) return histRes;
+    histHandles = histRes.value;
+  }
+  const traceRes = addDeferredWaterSsrTracePass({
+    builder,
+    preWaterHzb,
+    isCompact,
+    dgbuf,
+    waterDepthView,
+    sceneNoWaterDepthView,
+    waterBackdrop,
+    waterSsrRadiance,
+    historyRead: histHandles?.read ?? waterBackdrop,
+    isHistoryValid: () => histHandles?.isHistoryValid() ?? false,
+    indirectBuf,
+    tileListBuf,
+    traceShader: isCompact ? slwShaders.ssrTraceCompact : slwShaders.ssrTraceFull,
+    invVpScratch,
+  });
+  if (!traceRes.ok) return traceRes;
+  return ok({ ssrEnabled: true, waterSsrRadiance, histHandles });
+}
+
+function addDeferredWaterPostSlwHzbPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  scaledWidth: number,
+  scaledHeight: number,
+  deps: KernelStandardPipelineRuntimeDeps,
+): Result<void, KernelError> {
+  if (
+    topology.hasTransparent !== true ||
+    allocated.targets.extras[SHARED_VIEW_HZB_EXTRA_KEY] === undefined ||
+    deps.depthPyramidShaders === undefined
+  ) {
+    return ok(undefined);
+  }
+  const postHzbRes = addKernelDepthPyramidPasses(builder, {
+    label: 'water-post-slw-hzb',
+    depth: allocated.mainDepth,
+    width: scaledWidth,
+    height: scaledHeight,
+    mipLevelLimit: FORWARD_INLINE_SSR_HZB_MIPS,
+    supportsCompute: true,
+    shaders: deps.depthPyramidShaders,
+    targets: allocated.targets as MutableKernelPipelineTargets,
+  });
+  if (!postHzbRes.ok) return postHzbRes;
+  allocated.targets.setExtra(SHARED_VIEW_HZB_EXTRA_KEY, postHzbRes.value.texture);
+  return ok(undefined);
+}
+
+function addDeferredWaterSlwPipelinePasses(opts: {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly topology: KernelStandardGraphTopology;
+  readonly allocated: StandardGraphTargets;
+  readonly waterBackdrop: KernelGraphTextureHandle;
+  readonly waterOpaqueDepth: KernelGraphTextureHandle;
+  readonly slwShaders: KernelWaterSlwShaders;
+  readonly slwBuffers: KernelWaterSlwTileBuffers;
+  readonly slwQueues: readonly KernelCustomDeferredGbufferQueue[];
+  readonly compositeOnly: boolean;
+  readonly deps: KernelStandardPipelineRuntimeDeps;
+}): Result<void, KernelError> {
+  const {
+    builder,
+    topology,
+    allocated,
+    waterBackdrop,
+    waterOpaqueDepth,
+    slwShaders,
+    slwBuffers,
+    slwQueues,
+    compositeOnly,
+    deps,
+  } = opts;
+  const dgbuf = allocated.deferredGbuffer;
+  if (dgbuf === undefined) return ok(undefined);
+
+  const isCompact = topology.compactGbuffer === true;
+  const withTemporal =
+    dgbuf.temporal !== undefined && slwQueueSupportsTemporal(slwQueues, isCompact);
+  const { width: scaledW, height: scaledH, isScaled } = resolveWaterSlwScaledExtent(topology);
+
+  // 1. Opaque SLW BasePass + Water GBuffer MRT (UE 5.8/5.9 SingleLayerWaterRendering.cpp:1889, 2255-2299)
+  const innerRes = addDeferredWaterSlwInnerColorPass({
+    builder,
+    topology,
+    allocated,
+    dgbuf,
+    waterBackdrop,
+    waterOpaqueDepth,
+    slwQueues,
+    isCompact,
+    withTemporal,
+    compositeOnly,
+  });
+  if (!innerRes.ok) return innerRes;
+
+  // 1b. Optional UE 5.9 Lumen HWRT SLW reflections reusing the rasterized Water GBuffer + mainDepth
+  // directly (zero passes when Lumen disabled; zero redundant vs_slw prepass; supports Quadtree + Gerstner WPO).
+  const waterSecRes = installOptionalLumenSecondaryRefl(
+    builder,
+    allocated.targets,
+    true,
+    'slw',
+    allocated.mainDepth,
+    [2550, 2550],
+    topology.renderScale,
+    { normalPacked: dgbuf.normalPacked, specular: dgbuf.specular, isCompact },
+  );
+  if (!waterSecRes.ok) return waterSecRes;
+  const waterSec = waterSecRes.value;
+
+  // 2. Water 8x8 Tile Reset + Classify (UE 5.8 SingleLayerWaterComposite.usf:283-387)
+  const tileRes = addDeferredWaterTileClassifyPasses({
+    builder,
+    isCompact,
+    dgbuf,
+    slwShaders,
+    slwBuffers,
+  });
+  if (!tileRes.ok) return tileRes;
+  const { indirectBuf, tileListBuf } = tileRes.value;
+
+  const waterDepthView = builder.view(allocated.mainDepth, { aspect: 'depth-only' });
+  const sceneNoWaterDepthView = builder.view(waterOpaqueDepth, { aspect: 'depth-only' });
+  const lumenHwrtEnabled = waterSec !== undefined;
+  const invVpScratch = new Float32Array(16);
+
+  // 3. Ensure Pre-Water Opaque HZB & Indirect Tiled Water HZB SSR Trace (skipped when Lumen HWRT drives SLW reflections)
+  const ssrPhaseRes = addDeferredWaterSsrPhase({
+    builder,
+    topology,
+    allocated,
+    dgbuf,
+    waterOpaqueDepth,
+    waterDepthView,
+    sceneNoWaterDepthView,
+    waterBackdrop,
+    indirectBuf,
+    tileListBuf,
+    slwShaders,
+    isCompact,
+    scaledWidth: scaledW,
+    scaledHeight: scaledH,
+    isScaled,
+    lumenHwrtEnabled,
+    invVpScratch,
+    deps,
+  });
+  if (!ssrPhaseRes.ok) return ssrPhaseRes;
+  const { ssrEnabled, waterSsrRadiance, histHandles } = ssrPhaseRes.value;
+
+  const compositeReflEnabled = lumenHwrtEnabled || ssrEnabled;
+  const compositeReflTex = waterSec?.reflTex ?? waterSsrRadiance ?? waterBackdrop;
+
+  // 4. Water Reflection + 3D Volumetric Fog Composite onto hdrColor (UE 5.8/5.9 SingleLayerWaterComposite.usf)
+  const volFog3d = allocated.targets.extras['volumetric-fog-integrated-3d'];
+  const volFogShader = isCompact
+    ? slwShaders.reflectionCompositeCompactVolFog
+    : slwShaders.reflectionCompositeFullVolFog;
+  const useVolFog = volFog3d !== undefined && volFogShader !== undefined && volFogShader !== 0;
+  const compRes = addDeferredWaterReflectionCompositePass({
+    builder,
+    topology,
+    allocated,
+    dgbuf,
+    waterDepthView,
+    sceneNoWaterDepthView,
+    compositeReflTex,
+    compositeReflEnabled,
+    lumenHwrtEnabled,
+    isLumenHwrtActive: waterSec?.isActive,
+    compShader: useVolFog
+      ? volFogShader
+      : isCompact
+        ? slwShaders.reflectionCompositeCompact
+        : slwShaders.reflectionCompositeFull,
+    ...(useVolFog ? { volFog3d } : {}),
+    invVpScratch,
+  });
+  if (!compRes.ok) return compRes;
+
+  if (histHandles !== undefined && ssrEnabled) {
+    const snapHistRes = addKernelSsrSceneColorHistoryCapturePass(builder, {
+      label: 'water-ssr-scene-color-history',
+      source: allocated.targets.currentColor,
+      destination: histHandles.write,
+      downsampleShader: slwShaders.hitColorDownsample,
+    });
+    if (!snapHistRes.ok) return snapHistRes;
+  }
+
+  // 5. Post-SLW HZB Rebuild for downstream transparent/particle passes (UE 5.8 SingleLayerWaterRendering.cpp:1925)
+  return addDeferredWaterPostSlwHzbPass(builder, topology, allocated, scaledW, scaledH, deps);
+}
+
+function ensureWaterSlwBackdrop(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  isMsaa: boolean,
+  pairedMediumBackdrop: KernelGraphTextureHandle | undefined,
+): Result<KernelGraphTextureHandle, KernelError> {
+  const existing = pairedMediumBackdrop ?? allocated.opaqueColorSnapshot;
+  if (existing !== undefined) return ok(existing);
+  const backdropRes = builder.createTexture('water-slw-backdrop', {
+    format: allocated.hdrColor.format,
+    colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+    ...resolveInternalSceneSizeDesc(topology),
+  });
+  if (!backdropRes.ok) return backdropRes;
+  const copyRes = builder.addCopyTexturePass('water-slw-backdrop-copy', {
+    source: isMsaa ? allocated.hdrColor : allocated.targets.currentColor,
+    destination: backdropRes.value,
+  });
+  if (!copyRes.ok) return copyRes;
+  return ok(backdropRes.value);
+}
+
+interface DeferredWaterSlwContext {
+  readonly slwShaders: KernelWaterSlwShaders;
+  readonly slwBuffers: KernelWaterSlwTileBuffers;
+  readonly slwQueues: readonly KernelCustomDeferredGbufferQueue[];
+  readonly deps: KernelStandardPipelineRuntimeDeps;
+}
+
+function resolveDeferredWaterSlwContext(
+  allocated: StandardGraphTargets,
+  deps: KernelStandardPipelineRuntimeDeps | undefined,
+): DeferredWaterSlwContext | undefined {
+  if (
+    allocated.deferredGbuffer === undefined ||
+    deps?.waterSlwShaders === undefined ||
+    deps.waterSlwBuffers === undefined ||
+    deps.slwDeferredQueues === undefined ||
+    deps.slwDeferredQueues.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    slwShaders: deps.waterSlwShaders,
+    slwBuffers: deps.waterSlwBuffers,
+    slwQueues: deps.slwDeferredQueues,
+    deps,
+  };
+}
+
+function emitDeferredWaterSlwSubphase(opts: {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly topology: KernelStandardGraphTopology;
+  readonly allocated: StandardGraphTargets;
+  readonly waterBackdrop: KernelGraphTextureHandle;
+  readonly deferredCtx: DeferredWaterSlwContext;
+  readonly compositeOnly: boolean;
+}): Result<void, KernelError> {
+  const { builder, topology, allocated, waterBackdrop, deferredCtx, compositeOnly } = opts;
+  let waterOpaqueDepth = allocated.opaqueDepthSnapshot;
+  if (waterOpaqueDepth === undefined) {
+    const { width, height, isScaled } = resolveWaterSlwScaledExtent(topology);
+    const depthTexRes = builder.createTexture('water-slw-opaque-depth', {
+      format: 'depth32float',
+      ...(isScaled ? { width, height } : {}),
+    });
+    if (!depthTexRes.ok) return depthTexRes;
+    waterOpaqueDepth = depthTexRes.value;
+    const depthCopyRes = addDepthResolvePass(
+      builder,
+      allocated.mainDepth,
+      waterOpaqueDepth,
+      'water-slw-depth-copy',
+      false,
+      { compositeOnly },
+    );
+    if (!depthCopyRes.ok) return depthCopyRes;
+  }
+  return addDeferredWaterSlwPipelinePasses({
+    builder,
+    topology,
+    allocated,
+    waterBackdrop,
+    waterOpaqueDepth,
+    slwShaders: deferredCtx.slwShaders,
+    slwBuffers: deferredCtx.slwBuffers,
+    slwQueues: deferredCtx.slwQueues,
+    compositeOnly,
+    deps: deferredCtx.deps,
+  });
+}
+
+function bindForwardWaterSlwExtraSet(
+  res: Parameters<
+    NonNullable<
+      Parameters<
+        KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
+      >[1]['prepare']
+    >
+  >[1],
+  frame: KernelStandardPipelineFrame,
+  shadowDepth: KernelGraphTextureHandle | undefined,
+  fwdSlot2Tex: KernelGraphTextureHandle | undefined,
+  fwdHzb: KernelGraphTextureHandle | undefined,
+  fwdSlot4Tex: KernelGraphTextureHandle,
+  fwdLumenGi: KernelGraphTextureHandle | undefined,
+  fwdVolFog3d: KernelGraphTextureHandle | undefined,
+): BindingSetId {
+  const b = res.beginBindingSet();
+  if (shadowDepth !== undefined) res.bindTexture(b, 0, shadowDepth);
+  if (frame.envCubeTextureId !== undefined) b.bindTexture(1, frame.envCubeTextureId);
+  if (fwdSlot2Tex !== undefined) res.bindTexture(b, 2, fwdSlot2Tex);
+  if (fwdHzb !== undefined) res.bindTexture(b, 3, fwdHzb);
+  res.bindTexture(b, 4, fwdSlot4Tex);
+  if (fwdLumenGi !== undefined) res.bindTexture(b, 5, fwdLumenGi);
+  if (fwdVolFog3d !== undefined) res.bindTexture(b, 9, fwdVolFog3d);
+  return b.finish();
+}
+
+function encodeForwardWaterSlwDraw(
+  pass: Parameters<
+    Parameters<
+      KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
+    >[1]['encode']
+  >[0],
+  frame: KernelStandardPipelineFrame,
+  fwdSlwViewOffset: number,
+  fwdSlwViewLength: number,
+  fwdSlwExtraBg: BindingSetId | 0,
+): void {
+  const vp = frame.camera.viewport;
+  if (vp !== undefined) pass.setViewport(vp[0], vp[1], vp[2], vp[3], 0, 1);
+  const sc = frame.camera.scissor;
+  if (sc !== undefined) pass.setScissor(sc[0], sc[1], sc[2], sc[3]);
+  if (frame.stencilRef !== undefined) pass.setStencilReference(frame.stencilRef);
+  pass.drawRenderers({
+    cullId: frame.mainCullId,
+    passTag: PASS_TAG_FORWARD_TRANSPARENT,
+    sortMode: SORT_FRONT_TO_BACK,
+    drawFlags: DRAW_FLAG_INSTANCING,
+    queueMin: 2550,
+    queueMax: 2550,
+    layerMask: frame.camera.cullMask ?? 0xffffffff,
+    viewUniformOffset: fwdSlwViewLength > 0 ? fwdSlwViewOffset : frame.viewUniformOffset,
+    viewUniformLength: fwdSlwViewLength > 0 ? fwdSlwViewLength : frame.viewUniformLength,
+    extraBindings: fwdSlwExtraBg !== 0 ? fwdSlwExtraBg : frame.shadowBindSet,
+    ...(frame.overrideShaderId !== 0 ? { overrideShader: frame.overrideShaderId } : {}),
+    passAttachmentId: 2,
+  });
+}
+
+function addForwardWaterSlwPass(opts: {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly topology: KernelStandardGraphTopology;
+  readonly allocated: StandardGraphTargets;
+  readonly isMsaa: boolean;
+  readonly compositeOnly: boolean;
+  readonly forwardScreenSurface: KernelGraphTextureHandle | undefined;
+  readonly forwardHzb: KernelGraphTextureHandle | undefined;
+  readonly waterBackdrop: KernelGraphTextureHandle;
+  readonly deps: KernelStandardPipelineRuntimeDeps | undefined;
+}): Result<void, KernelError> {
+  const {
+    builder,
+    topology,
+    allocated,
+    isMsaa,
+    compositeOnly,
+    forwardScreenSurface,
+    forwardHzb,
+    waterBackdrop,
+    deps,
+  } = opts;
+  const waterTargets =
+    allocated.sceneColorTargets.length > 1 || isMsaa
+      ? allocated.sceneColorTargets
+      : [allocated.targets.currentColor];
+  const waterResolve = isMsaa ? allocated.resolveColorTargets : undefined;
+  const hasImportedColor =
+    topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor;
+  const depthHasStencil =
+    topology.hasStencil === true || depthFormatHasStencil(allocated.mainDepth.format);
+  const allowLegacySlwSecRefl = !isMsaa && (deps?.slwDeferredQueues?.length ?? 0) === 0;
+  const waterSecRes = installOptionalLumenSecondaryRefl(
+    builder,
+    allocated.targets,
+    allowLegacySlwSecRefl,
+    'slw',
+    allocated.mainDepth,
+    [2550, 2550],
+    topology.renderScale,
+  );
+  if (!waterSecRes.ok) return waterSecRes;
+  const waterSec = waterSecRes.value;
+  const isLumenReflActive = allocated.targets.extraMeta?.lumenReflectionsActive as
+    | (() => boolean)
+    | undefined;
+  const fallbackFwdHzb = forwardHzb ?? allocated.targets.extras.lumenHzbRaw;
+  const fallbackSlot2Tex = resolveForwardSlwContactMask(
+    topology,
+    forwardScreenSurface,
+    allocated.contactMask,
+  );
+  const fwdLumenGi = allocated.targets.extras.lumenTranslucencyGi;
+  const fwdVolFog3d = allocated.targets.extras['volumetric-fog-integrated-3d'];
+  const fwdReads = collectForwardSlwReads(waterBackdrop, [
+    allocated.opaqueDepthSnapshot,
+    allocated.opaqueColorSnapshot,
+    allocated.shadowDepth,
+    allocated.spotShadowDepth,
+    allocated.pointShadowDepth,
+    fallbackSlot2Tex,
+    fallbackFwdHzb,
+    waterSec?.frontDepthTex,
+    waterSec?.reflTex,
+    fwdLumenGi,
+    fwdVolFog3d,
+  ]);
+  const fwdSlwViewBuf = new ArrayBuffer(FORWARD_SLW_VIEW_UNIFORM_BYTES);
+  const fwdSlwViewBytes = new Uint8Array(fwdSlwViewBuf);
+  const fwdSlwViewF32 = new Float32Array(fwdSlwViewBuf);
+  const fwdSlwViewU32 = new Uint32Array(fwdSlwViewBuf);
+  let fwdSlwExtraBg: BindingSetId | 0 = 0;
+  let fwdSlwViewOffset = 0;
+  let fwdSlwViewLength = 0;
+  const waterRes = builder.addRasterPass('water-slw-inner-color', {
+    ...(compositeOnly ? { when: () => false } : {}),
+    reads: fwdReads,
+    colorAttachments: waterTargets.map((target, idx) => {
+      const resolveTarget = waterResolve?.[idx];
+      return {
+        target,
+        ...(resolveTarget !== undefined ? { resolveTarget } : {}),
+        ...(hasImportedColor
+          ? {
+              arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer,
+              mipLevel: (frame: KernelStandardPipelineFrame) => frame.outputColorMipLevel,
+            }
+          : {}),
+        loadOp: 'load' as const,
+        storeOp: resolveTarget !== undefined ? ('auto' as const) : ('store' as const),
+      };
+    }),
+    depthAttachment: {
+      target: allocated.mainDepth,
+      loadOp: 'load',
+      storeOp: 'store',
+      ...(depthHasStencil
+        ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
+        : {}),
+    },
+    prepare(frame, res) {
+      const activeWaterSec =
+        waterSec !== undefined && isLumenReflActive?.() !== false ? waterSec : undefined;
+      fwdSlwExtraBg = bindForwardWaterSlwExtraSet(
+        res,
+        frame,
+        allocated.shadowDepth,
+        activeWaterSec !== undefined ? waterBackdrop : fallbackSlot2Tex,
+        activeWaterSec?.frontDepthTex ?? fallbackFwdHzb,
+        activeWaterSec?.reflTex ?? waterBackdrop,
+        fwdLumenGi,
+        fwdVolFog3d,
+      );
+
+      fwdSlwViewOffset = 0;
+      fwdSlwViewLength = 0;
+      const uniformSlice = (res as FrameResourcesWithUniformSlice).recorder?.uniformDataSlice;
+      if (
+        uniformSlice !== undefined &&
+        frame.viewUniformLength >= FORWARD_SLW_VIEW_UNIFORM_BYTES &&
+        frame.viewUniformOffset + FORWARD_SLW_VIEW_UNIFORM_BYTES <= uniformSlice.byteLength
+      ) {
+        patchForwardSlwViewUniform(
+          fwdSlwViewBytes,
+          fwdSlwViewF32,
+          fwdSlwViewU32,
+          uniformSlice,
+          frame.viewUniformOffset,
+          fwdLumenGi !== undefined,
+          activeWaterSec !== undefined,
+        );
+        const slwView = res.writeUniform(fwdSlwViewBytes);
+        fwdSlwViewOffset = slwView.offset;
+        fwdSlwViewLength = slwView.length;
+      }
+    },
+    encode(pass, frame) {
+      encodeForwardWaterSlwDraw(pass, frame, fwdSlwViewOffset, fwdSlwViewLength, fwdSlwExtraBg);
+    },
+  });
+  if (!waterRes.ok) return waterRes;
+  if (isMsaa) {
+    allocated.targets.setCurrentColor(allocated.hdrColor);
+  }
+  return ok(undefined);
+}
 
 export function buildStandardShadowAndSkyPhase(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
@@ -59,7 +1332,12 @@ export function buildStandardShadowAndSkyPhase(
   allocated: StandardGraphTargets,
 ): Result<void, KernelError> {
   if (topology.clusterLod === true) {
-    const clSel = addClusterLodSelectPass(builder);
+    const clSel = addClusterLodSelectPass(
+      builder,
+      allocated.targets,
+      topology.clusterLodProfileMain,
+      topology.clusterLodSplitCut,
+    );
     if (!clSel.ok) return clSel;
   }
   const preShadow = runFeatureStages(builder, features, allocated.targets, ['before-shadow']);
@@ -712,6 +1990,14 @@ export interface SrpMidAndTransparentInput {
   readonly deps?: KernelStandardPipelineRuntimeDeps | undefined;
 }
 
+function isPostWaterSkyFogFeature(f: KernelRenderFeature<KernelStandardPipelineFrame>): boolean {
+  return (
+    f.name === 'kernel.light-shaft-occlusion' ||
+    f.name === 'kernel.opaque-fog' ||
+    f.name.includes('atmosphere-sky')
+  );
+}
+
 function splitAfterOpaqueFeatures(
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
   excludedFeatures: readonly (KernelRenderFeature<KernelStandardPipelineFrame> | undefined)[],
@@ -719,16 +2005,21 @@ function splitAfterOpaqueFeatures(
   readonly midFeatures: readonly KernelRenderFeature<KernelStandardPipelineFrame>[];
   readonly cloudAfterOpaque: readonly KernelRenderFeature<KernelStandardPipelineFrame>[];
   readonly preFogAfterOpaque: readonly KernelRenderFeature<KernelStandardPipelineFrame>[];
+  readonly preWaterAfterOpaque: readonly KernelRenderFeature<KernelStandardPipelineFrame>[];
+  readonly postWaterSkyFogAfterOpaque: readonly KernelRenderFeature<KernelStandardPipelineFrame>[];
 } {
   const midFeatures = filterExcludedFeatures(features, excludedFeatures);
+  const preFogAfterOpaque = midFeatures.filter(
+    (f) => f.enabled !== false && f.stage === 'after-opaque' && !f.name.includes('cloud'),
+  );
   return {
     midFeatures,
     cloudAfterOpaque: midFeatures.filter(
       (f) => f.enabled !== false && f.stage === 'after-opaque' && f.name.includes('cloud'),
     ),
-    preFogAfterOpaque: midFeatures.filter(
-      (f) => f.enabled !== false && f.stage === 'after-opaque' && !f.name.includes('cloud'),
-    ),
+    preFogAfterOpaque,
+    preWaterAfterOpaque: preFogAfterOpaque.filter((f) => !isPostWaterSkyFogFeature(f)),
+    postWaterSkyFogAfterOpaque: preFogAfterOpaque.filter((f) => isPostWaterSkyFogFeature(f)),
   };
 }
 
@@ -739,10 +2030,67 @@ function addClusterLodDebugRasterIfNeeded(
   isMsaa: boolean,
 ): Result<void, KernelError> {
   if (isMsaa || topology.clusterLodDebug !== true) return ok(undefined);
-  const clDbg = addClusterLodDebugRasterPass(builder, allocated.mainDepth, topology.renderScale);
+  const clDbg = addClusterLodDebugRasterPass(
+    builder,
+    allocated.mainDepth,
+    topology.renderScale,
+    allocated.targets.extras['visibility-hit'],
+  );
   if (!clDbg.ok) return clDbg;
   allocated.targets.setExtra('cluster-lod-vis-id', clDbg.value);
   return ok(undefined);
+}
+
+function resolveForwardSlwContactMask(
+  topology: KernelStandardGraphTopology,
+  forwardScreenSurface: KernelGraphTextureHandle | undefined,
+  contactMask: KernelGraphTextureHandle | undefined,
+): KernelGraphTextureHandle | undefined {
+  return topology.forwardScreenRoute === 'route-b'
+    ? contactMask
+    : (forwardScreenSurface ?? contactMask);
+}
+
+function addMsaaColorResyncPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  srcColor: KernelGraphTextureHandle,
+  dstMsaa: KernelGraphTextureHandle,
+  passName: string,
+  compositeOnly: boolean,
+): Result<void, KernelError> {
+  let bg = 0;
+  return builder.addRasterPass(passName, {
+    when: compositeOnly ? () => false : (frame) => !frame.compositeOnly,
+    reads: [srcColor],
+    colorAttachments: [
+      {
+        target: dstMsaa,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearColor: [0, 0, 0, 1],
+      },
+    ],
+    prepare(frame, res) {
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, srcColor);
+      b.bindSampler(1, frame.postSampler);
+      bg = b.finish();
+    },
+    encode(pass, frame) {
+      const sid = frame.getPresentBlitMsaaShader?.(dstMsaa.format);
+      if (sid !== undefined && sid !== 0) {
+        pass.drawFullscreen(sid, bg as BindingSetId);
+      }
+    },
+  });
+}
+
+function readInitialMsaaHdrRevision(
+  builder: SrpMidAndTransparentInput['builder'],
+  hdrColor: SrpMidAndTransparentInput['allocated']['hdrColor'],
+  isMsaa: boolean,
+): number {
+  return isMsaa ? (builder.textureWriteRevision?.(hdrColor) ?? 0) : 0;
 }
 
 export function addSrpMidAndTransparentPhase(
@@ -763,13 +2111,44 @@ export function addSrpMidAndTransparentPhase(
   } = input;
   const clDbgRes = addClusterLodDebugRasterIfNeeded(builder, topology, allocated, isMsaa);
   if (!clDbgRes.ok) return clDbgRes;
-  const { midFeatures, cloudAfterOpaque, preFogAfterOpaque } = splitAfterOpaqueFeatures(
-    features,
-    excludedFeatures,
-  );
+  const {
+    midFeatures,
+    cloudAfterOpaque,
+    preFogAfterOpaque,
+    preWaterAfterOpaque,
+    postWaterSkyFogAfterOpaque,
+  } = splitAfterOpaqueFeatures(features, excludedFeatures);
 
-  const emitOpaqueFogAndUnfogged = (): Result<void, KernelError> =>
-    addStandardOpaqueFogAndUnfoggedPhase(
+  // Track writes to 1x hdrColor / currentColor so subsequent 4x MSAA passes
+  // (opaque fog, forward SLW, transparent) never load stale msaaColor and wipe out
+  // 1x after-opaque outputs such as volumetric clouds, aerial perspective, or decals.
+  let syncedHdrRev = readInitialMsaaHdrRevision(builder, allocated.hdrColor, isMsaa);
+  const syncCurrentColorToMsaaIfNeeded = (passName: string): Result<void, KernelError> => {
+    if (!isMsaa || allocated.msaaColor === undefined) return ok(undefined);
+    const curColor = allocated.targets.currentColor;
+    const hdrRev = builder.textureWriteRevision?.(allocated.hdrColor) ?? 0;
+    if (curColor.id === allocated.hdrColor.id && hdrRev === syncedHdrRev) {
+      return ok(undefined);
+    }
+    return addMsaaColorResyncPass(builder, curColor, allocated.msaaColor, passName, compositeOnly);
+  };
+  const markMsaaResolved = (): void => {
+    if (!isMsaa) return;
+    allocated.targets.setCurrentColor(allocated.hdrColor);
+    syncedHdrRev = builder.textureWriteRevision?.(allocated.hdrColor) ?? 0;
+  };
+
+  const emitOpaqueFogAndUnfogged = (): Result<void, KernelError> => {
+    const willRunOpaqueFog =
+      topology.hasOpaqueFog === true &&
+      topology.directTargetOutput !== true &&
+      !compositeOnly &&
+      deps?.opaqueFogShaders !== undefined;
+    if (willRunOpaqueFog) {
+      const syncRes = syncCurrentColorToMsaaIfNeeded('standard-msaa-color-resync-fog');
+      if (!syncRes.ok) return syncRes;
+    }
+    const res = addStandardOpaqueFogAndUnfoggedPhase(
       builder,
       topology,
       features,
@@ -813,81 +2192,83 @@ export function addSrpMidAndTransparentPhase(
         : undefined,
       isMsaa ? allocated.hdrColor : undefined,
     );
+    if (res.ok && willRunOpaqueFog) {
+      markMsaaResolved();
+    }
+    return res;
+  };
 
   const emitWaterSlwPhase = (
     pairedMediumBackdrop?: KernelGraphTextureHandle,
   ): Result<void, KernelError> => {
     if (topology.hasWaterSlw !== true || !topology.supportsScene4Bgl) return ok(undefined);
-    let waterBackdrop = pairedMediumBackdrop ?? allocated.opaqueColorSnapshot;
-    if (waterBackdrop === undefined) {
-      const backdropRes = builder.createTexture('water-slw-backdrop', {
-        format: allocated.hdrColor.format,
-        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-      });
-      if (!backdropRes.ok) return backdropRes;
-      waterBackdrop = backdropRes.value;
-      const copyRes = builder.addCopyTexturePass('water-slw-backdrop-copy', {
-        source: isMsaa ? allocated.hdrColor : allocated.targets.currentColor,
-        destination: waterBackdrop,
-      });
-      if (!copyRes.ok) return copyRes;
-    }
-    const waterTargets =
-      allocated.sceneColorTargets.length > 1 || isMsaa
-        ? allocated.sceneColorTargets
-        : [allocated.targets.currentColor];
-    const waterResolve = isMsaa ? allocated.resolveColorTargets : undefined;
-    const waterLumenHzb = allocated.targets.extras.lumenHzbRaw;
-    const waterLumenGi = allocated.targets.extras.lumenTranslucencyGi;
-    const waterLumenExtras =
-      waterLumenHzb !== undefined || waterLumenGi !== undefined
-        ? { hzb: waterLumenHzb, ssrBackdrop: waterBackdrop, translucencyGi: waterLumenGi }
-        : undefined;
-    const waterRes = addTransparentScenePass(
+    const backdropRes = ensureWaterSlwBackdrop(
       builder,
-      waterTargets,
-      waterResolve,
-      false,
-      allocated.mainDepth,
-      allocated.shadowDepth,
-      topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor,
+      topology,
+      allocated,
       isMsaa,
-      topology.hasStencil === true,
-      'water-slw-inner-color',
-      waterBackdrop,
-      undefined,
-      undefined,
-      allocated.contactMask,
-      allocated.opaqueDepthSnapshot,
-      allocated.opaqueColorSnapshot,
-      [2550, 2550],
-      compositeOnly,
-      allocated.spotShadowDepth,
-      allocated.pointShadowDepth,
-      undefined,
-      waterLumenExtras,
+      pairedMediumBackdrop,
     );
-    if (!waterRes.ok) return waterRes;
-    if (isMsaa) {
-      allocated.targets.setCurrentColor(allocated.hdrColor);
+    if (!backdropRes.ok) return backdropRes;
+    const waterBackdrop = backdropRes.value;
+    const deferredCtx = resolveDeferredWaterSlwContext(allocated, deps);
+    if (deferredCtx !== undefined) {
+      return emitDeferredWaterSlwSubphase({
+        builder,
+        topology,
+        allocated,
+        waterBackdrop,
+        deferredCtx,
+        compositeOnly,
+      });
     }
-    return ok(undefined);
+    const syncRes = syncCurrentColorToMsaaIfNeeded('standard-msaa-color-resync-water');
+    if (!syncRes.ok) return syncRes;
+    const slwRes = addForwardWaterSlwPass({
+      builder,
+      topology,
+      allocated,
+      isMsaa,
+      compositeOnly,
+      forwardScreenSurface,
+      forwardHzb,
+      waterBackdrop,
+      deps,
+    });
+    if (slwRes.ok) markMsaaResolved();
+    return slwRes;
   };
 
   const resolveLumenTransparentExtras = (
     existingBackdrop: KernelGraphTextureHandle | undefined,
+    frontLayerSec?: {
+      readonly reflTex: KernelGraphTextureHandle;
+      readonly frontDepthTex: KernelGraphTextureHandle;
+    },
   ): Result<
     | {
         readonly hzb?: KernelGraphTextureHandle | undefined;
         readonly ssrBackdrop?: KernelGraphTextureHandle | undefined;
         readonly translucencyGi?: KernelGraphTextureHandle | undefined;
+        readonly volumetricFog3d?: KernelGraphTextureHandle | undefined;
       }
     | undefined,
     KernelError
   > => {
     const lumenHzb = allocated.targets.extras.lumenHzbRaw;
     const lumenGi = allocated.targets.extras.lumenTranslucencyGi;
-    if (lumenHzb === undefined && lumenGi === undefined) return ok(undefined);
+    const volFog3d = allocated.targets.extras['volumetric-fog-integrated-3d'];
+    if (frontLayerSec !== undefined) {
+      return ok({
+        hzb: frontLayerSec.frontDepthTex,
+        ssrBackdrop: frontLayerSec.reflTex,
+        translucencyGi: lumenGi,
+        volumetricFog3d: volFog3d,
+      });
+    }
+    if (lumenHzb === undefined && lumenGi === undefined && volFog3d === undefined) {
+      return ok(undefined);
+    }
     let ssrBackdrop = existingBackdrop ?? allocated.opaqueColorSnapshot;
     if (
       ssrBackdrop === undefined &&
@@ -897,6 +2278,7 @@ export function addSrpMidAndTransparentPhase(
       const texRes = builder.createTexture('lumen-transparent-ssr-backdrop', {
         format: allocated.hdrColor.format,
         colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+        ...resolveInternalSceneSizeDesc(topology),
       });
       if (!texRes.ok) return texRes;
       const copyRes = builder.addCopyTexturePass('lumen-transparent-ssr-backdrop-copy', {
@@ -906,7 +2288,7 @@ export function addSrpMidAndTransparentPhase(
       if (!copyRes.ok) return copyRes;
       ssrBackdrop = texRes.value;
     }
-    return ok({ hzb: lumenHzb, ssrBackdrop, translucencyGi: lumenGi });
+    return ok({ hzb: lumenHzb, ssrBackdrop, translucencyGi: lumenGi, volumetricFog3d: volFog3d });
   };
 
   const resolveOitLumenExtras = () => {
@@ -920,6 +2302,7 @@ export function addSrpMidAndTransparentPhase(
             ? allocated.hdrColor
             : allocated.targets.currentColor
           : undefined,
+      volumetricFog3d: allocated.targets.extras['volumetric-fog-integrated-3d'],
     };
   };
 
@@ -927,6 +2310,62 @@ export function addSrpMidAndTransparentPhase(
     if (useOit) return [4000, 5000];
     if (topology.hasWaterSlw === true) return [2551, 5000];
     return undefined;
+  };
+
+  const emitTransparentMainPass = (
+    transpTargets: readonly KernelGraphTextureHandle[],
+    transpResolve: readonly KernelGraphTextureHandle[] | undefined,
+    pairedMediumBackdrop: KernelGraphTextureHandle | undefined,
+    useOit: boolean,
+    transparentQueueRange: readonly [number, number] | undefined,
+    frontLayerSec: ReturnType<typeof installOptionalLumenSecondaryRefl> extends Result<
+      infer T,
+      KernelError
+    >
+      ? T
+      : never,
+  ): Result<void, KernelError> => {
+    const useTransmission = topology.hasTransmission === true && topology.supportsScene4Bgl;
+    if (useTransmission) {
+      return addTransmissionScenePasses(
+        builder,
+        topology,
+        allocated,
+        transpTargets,
+        transpResolve,
+        isMsaa,
+        pairedMediumBackdrop,
+        useOit ? [OIT_NON_ELIGIBLE_TRANSPARENT_QUEUE, 5000] : undefined,
+      );
+    }
+    const transpLumenRes = topology.supportsScene4Bgl
+      ? resolveLumenTransparentExtras(pairedMediumBackdrop, frontLayerSec)
+      : ok(undefined);
+    if (!transpLumenRes.ok) return transpLumenRes;
+    return addTransparentScenePass(
+      builder,
+      transpTargets,
+      transpResolve,
+      false,
+      allocated.mainDepth,
+      allocated.shadowDepth,
+      topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor,
+      isMsaa,
+      topology.hasStencil === true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      allocated.contactMask,
+      allocated.opaqueDepthSnapshot,
+      allocated.opaqueColorSnapshot,
+      transparentQueueRange,
+      compositeOnly,
+      allocated.spotShadowDepth,
+      allocated.pointShadowDepth,
+      undefined,
+      transpLumenRes.value,
+    );
   };
 
   const emitTransparentPhase = (
@@ -939,48 +2378,29 @@ export function addSrpMidAndTransparentPhase(
         : [allocated.targets.currentColor];
     const transpResolve = isMsaa ? allocated.resolveColorTargets : undefined;
     const useOit = topology.oitEnabled === true && topology.directTargetOutput !== true;
-    const transpLumenRes =
-      topology.hasTransmission !== true && topology.supportsScene4Bgl
-        ? resolveLumenTransparentExtras(pairedMediumBackdrop)
-        : ok(undefined);
-    if (!transpLumenRes.ok) return transpLumenRes;
     const transparentQueueRange = resolveTransparentQueueRange(useOit);
-    const transp =
-      topology.hasTransmission === true && topology.supportsScene4Bgl
-        ? addTransmissionScenePasses(
-            builder,
-            topology,
-            allocated,
-            transpTargets,
-            transpResolve,
-            isMsaa,
-            pairedMediumBackdrop,
-            useOit ? [OIT_NON_ELIGIBLE_TRANSPARENT_QUEUE, 5000] : undefined,
-          )
-        : addTransparentScenePass(
-            builder,
-            transpTargets,
-            transpResolve,
-            false,
-            allocated.mainDepth,
-            allocated.shadowDepth,
-            topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor,
-            isMsaa,
-            topology.hasStencil === true,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            allocated.contactMask,
-            allocated.opaqueDepthSnapshot,
-            allocated.opaqueColorSnapshot,
-            transparentQueueRange,
-            compositeOnly,
-            allocated.spotShadowDepth,
-            allocated.pointShadowDepth,
-            undefined,
-            transpLumenRes.value,
-          );
+    const secRange: readonly [number, number] =
+      transparentQueueRange ?? (topology.hasWaterSlw === true ? [2551, 5000] : [2501, 5000]);
+    const frontLayerSecRes = installOptionalLumenSecondaryRefl(
+      builder,
+      allocated.targets,
+      !isMsaa && topology.supportsScene4Bgl,
+      'front-layer',
+      allocated.mainDepth,
+      secRange,
+      topology.renderScale,
+    );
+    if (!frontLayerSecRes.ok) return frontLayerSecRes;
+    const syncRes = syncCurrentColorToMsaaIfNeeded('standard-msaa-color-resync-transparent');
+    if (!syncRes.ok) return syncRes;
+    const transp = emitTransparentMainPass(
+      transpTargets,
+      transpResolve,
+      pairedMediumBackdrop,
+      useOit,
+      transparentQueueRange,
+      frontLayerSecRes.value,
+    );
     if (!transp.ok) return transp;
     if (useOit) {
       const oitRes = addStandardOitPasses(builder, {
@@ -1014,21 +2434,28 @@ export function addSrpMidAndTransparentPhase(
       });
       if (!oitRes.ok) return oitRes;
     }
-    if (isMsaa) {
-      allocated.targets.setCurrentColor(allocated.hdrColor);
-    }
+    markMsaaResolved();
     return ok(undefined);
   };
 
-  if (topology.waterUnderwater === true) {
+  const captureOpaqueSnapshots = (): Result<KernelGraphTextureHandle | undefined, KernelError> => {
+    const snapRes = addOptionalOpaqueSnapshots(builder, topology, allocated, isMsaa);
+    if (!snapRes.ok) return snapRes;
+    if (allocated.opaqueDepthSnapshot !== undefined) {
+      allocated.targets.setExtra?.('opaque-depth', allocated.opaqueDepthSnapshot);
+    }
+    return snapRes;
+  };
+
+  const runUnderwaterMidPhase = (): Result<void, KernelError> => {
     const preDepth = runFeatureStages(builder, midFeatures, allocated.targets, ['after-depth']);
     if (!preDepth.ok) return preDepth;
     const preOpaque = runFeatureStages(builder, preFogAfterOpaque, allocated.targets, [
       'after-opaque',
     ]);
     if (!preOpaque.ok) return preOpaque;
-    const fogRes = emitOpaqueFogAndUnfogged();
-    if (!fogRes.ok) return fogRes;
+    // UE 5.9 underwater fog decoupling: submerged views suppress air height fog & aerial
+    // perspective completely so underwater Beer-Lambert post-process is the sole medium.
     const cloudRes = runFeatureStages(builder, cloudAfterOpaque, allocated.targets, [
       'after-opaque',
     ]);
@@ -1039,14 +2466,53 @@ export function addSrpMidAndTransparentPhase(
     if (!preTransp.ok) return preTransp;
     const transpRes = emitTransparentPhase(undefined);
     if (!transpRes.ok) return transpRes;
-    const snapRes = addOptionalOpaqueSnapshots(builder, topology, allocated, isMsaa);
+    const snapRes = captureOpaqueSnapshots();
     if (!snapRes.ok) return snapRes;
-    if (allocated.opaqueDepthSnapshot !== undefined) {
-      allocated.targets.setExtra?.('opaque-depth', allocated.opaqueDepthSnapshot);
-    }
     const waterStage = runFeatureStages(builder, midFeatures, allocated.targets, ['before-medium']);
     if (!waterStage.ok) return waterStage;
     return emitWaterSlwPhase(snapRes.value);
+  };
+
+  if (topology.waterUnderwater === true) {
+    return runUnderwaterMidPhase();
+  }
+
+  if (topology.hasWaterSlw === true) {
+    // UE 5.9 DeferredShadingRenderer.cpp:3837-3890: above water, render Single-Layer Water
+    // (including Water_FarMesh and Deferred water reflection composite) BEFORE sky/fog/clouds
+    // so WaterDepth is in mainDepth when SkyAtmosphere aerial perspective, ExponentialHeightFog,
+    // light-shaft occlusion, and volumetric clouds compose, while opaque snapshots remain pre-fog
+    // (matching SceneWithoutWaterTextures so submerged seabeds are never double-fogged).
+    const preDepth = runFeatureStages(builder, midFeatures, allocated.targets, ['after-depth']);
+    if (!preDepth.ok) return preDepth;
+    const preOpaque = runFeatureStages(builder, preWaterAfterOpaque, allocated.targets, [
+      'after-opaque',
+    ]);
+    if (!preOpaque.ok) return preOpaque;
+    const preMedium = runFeatureStages(builder, midFeatures, allocated.targets, ['before-medium']);
+    if (!preMedium.ok) return preMedium;
+    const snapRes = captureOpaqueSnapshots();
+    if (!snapRes.ok) return snapRes;
+    const waterSlwRes = emitWaterSlwPhase(snapRes.value);
+    if (!waterSlwRes.ok) return waterSlwRes;
+    const postWaterSkyFog = runFeatureStages(
+      builder,
+      postWaterSkyFogAfterOpaque,
+      allocated.targets,
+      ['after-opaque'],
+    );
+    if (!postWaterSkyFog.ok) return postWaterSkyFog;
+    const fogRes = emitOpaqueFogAndUnfogged();
+    if (!fogRes.ok) return fogRes;
+    const cloudRes = runFeatureStages(builder, cloudAfterOpaque, allocated.targets, [
+      'after-opaque',
+    ]);
+    if (!cloudRes.ok) return cloudRes;
+    const preTransp = runFeatureStages(builder, midFeatures, allocated.targets, [
+      'before-transparent',
+    ]);
+    if (!preTransp.ok) return preTransp;
+    return emitTransparentPhase(snapRes.value);
   }
 
   const preDepth = runFeatureStages(builder, midFeatures, allocated.targets, ['after-depth']);
@@ -1064,13 +2530,8 @@ export function addSrpMidAndTransparentPhase(
     'before-transparent',
   ]);
   if (!mid.ok) return mid;
-  const snapRes = addOptionalOpaqueSnapshots(builder, topology, allocated, isMsaa);
+  const snapRes = captureOpaqueSnapshots();
   if (!snapRes.ok) return snapRes;
-  if (allocated.opaqueDepthSnapshot !== undefined) {
-    allocated.targets.setExtra?.('opaque-depth', allocated.opaqueDepthSnapshot);
-  }
-  const waterSlwRes = emitWaterSlwPhase(snapRes.value);
-  if (!waterSlwRes.ok) return waterSlwRes;
   return emitTransparentPhase(snapRes.value);
 }
 

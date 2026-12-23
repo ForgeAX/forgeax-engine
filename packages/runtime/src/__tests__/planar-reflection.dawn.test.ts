@@ -4,6 +4,9 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createPlaneGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import {
+  ANTIALIAS_MSAA,
+  ANTIALIAS_NONE,
+  ANTIALIAS_TAA,
   Camera,
   ClippingPlanes,
   clippingPlanesData,
@@ -66,11 +69,11 @@ async function verifyOrderedMediumViews(
 ) {
   const originalProfile = renderer.inspect().profile;
   const variants = [
-    { renderPath: 'forward', antialias: 0 },
-    { renderPath: 'deferred', antialias: 0 },
-    { renderPath: 'forward', antialias: 2 },
-    { renderPath: 'forward', antialias: 3 },
-    { renderPath: 'deferred', antialias: 3 },
+    { renderPath: 'forward', antialias: ANTIALIAS_NONE },
+    { renderPath: 'deferred', antialias: ANTIALIAS_NONE },
+    { renderPath: 'forward', antialias: ANTIALIAS_MSAA },
+    { renderPath: 'forward', antialias: ANTIALIAS_TAA },
+    { renderPath: 'deferred', antialias: ANTIALIAS_TAA },
   ] as const;
   const recorded = [];
   for (const { renderPath, antialias } of variants) {
@@ -88,14 +91,16 @@ async function verifyOrderedMediumViews(
     const names = inspection.perFramePassNames;
     expect(names).toContain('single-layer-medium-color');
     const opaquePair =
-      antialias === 2 ? 'single-layer-medium-opaque-resolve' : 'transmission-backdrop-copy';
+      antialias === ANTIALIAS_MSAA
+        ? 'single-layer-medium-opaque-resolve'
+        : 'transmission-backdrop-copy';
     expect(names.indexOf(opaquePair)).toBeGreaterThanOrEqual(0);
     expect(names.indexOf(opaquePair)).toBeLessThan(names.indexOf('single-layer-medium-color'));
-    if (antialias === 2) {
+    if (antialias === ANTIALIAS_MSAA) {
       expect(names).not.toContain('transmission-backdrop-copy');
       expectPairedMediumResolves(await captureView('ordered-medium-msaa'));
     }
-    if (antialias === 3)
+    if (antialias === ANTIALIAS_TAA)
       expect(names.indexOf('taa-resolve')).toBeGreaterThan(
         names.indexOf('single-layer-medium-color'),
       );

@@ -6,7 +6,7 @@ import {
   type WaterCausticsField,
   waterCausticsFieldPass,
   waterCausticsFieldResource,
-} from '@forgeax/engine/water/caustics';
+} from '../caustics-policy';
 import { POOL_FIELD, POOL_FIELD_SIZE, POOL_GRID } from './identity';
 
 interface PoolPrograms {

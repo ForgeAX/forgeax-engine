@@ -67,21 +67,23 @@ export function sampleWaterTileCrossing(options: {
     options.sectionOrigin,
   );
   if (cpuGroundHeightM === undefined || !submitted.ok) return submitted;
+  const binding = (options.waterBody as { readonly binding?: { readonly kind?: string; readonly zoneGeneration?: number } }).binding;
   const water = queryWaterBodySnapshot(
-    options.waterBody,
+    {
+      ...options.waterBody,
+      terrainResolver: () => ({
+        heightM: cpuGroundHeightM,
+        providerGuid: 'cpu-authored-terrain',
+        providerVersion: options.submittedIdentity.sourceGeneration,
+        zoneGeneration: binding?.kind === 'bound' ? (binding.zoneGeneration ?? 0) : 0,
+        groundGeneration: options.submittedIdentity.sourceGeneration,
+      }),
+    },
     {
       positionM: [x, cpuGroundHeightM, z],
       timeSeconds: options.timeSeconds,
       flags: WaterQueryFlags.ComputeLocation | WaterQueryFlags.ComputeDepth,
       expectedBodyGeneration: options.waterBody.sceneGeneration,
-    },
-    {
-      heightM: cpuGroundHeightM,
-      providerGuid: 'cpu-authored-terrain',
-      providerVersion: options.submittedIdentity.sourceGeneration,
-      zoneGeneration:
-        options.waterBody.binding.kind === 'bound' ? options.waterBody.binding.zoneGeneration : 0,
-      groundGeneration: options.submittedIdentity.sourceGeneration,
     },
   );
   if (!water.ok) return water;

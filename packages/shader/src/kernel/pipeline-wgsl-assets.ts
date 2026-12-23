@@ -258,7 +258,6 @@ import W_material_standard_lobes_base_eval from './pipeline-assets/material/stan
 import W_material_standard_lobes_base_parallax from './pipeline-assets/material/standard/lobes/base-parallax.wgsl?raw';
 import W_material_standard_lobes_base_tangent from './pipeline-assets/material/standard/lobes/base-tangent.wgsl?raw';
 import W_material_standard_lobes_base_world_pos from './pipeline-assets/material/standard/lobes/base-world-pos.wgsl?raw';
-import W_material_standard_lobes_build_full_gbuffer_pack_body from './pipeline-assets/material/standard/lobes/build-full-gbuffer-pack-body.wgsl?raw';
 import W_material_standard_lobes_build_per_light_direct_evaluation from './pipeline-assets/material/standard/lobes/build-per-light-direct-evaluation.wgsl?raw';
 import W_material_standard_lobes_build_vertex_displacement_block from './pipeline-assets/material/standard/lobes/build-vertex-displacement-block.wgsl?raw';
 import W_material_standard_lobes_built from './pipeline-assets/material/standard/lobes/built.wgsl?raw';
@@ -266,7 +265,6 @@ import W_material_standard_lobes_bump_block from './pipeline-assets/material/sta
 import W_material_standard_lobes_cc_normal_block_clearcoat from './pipeline-assets/material/standard/lobes/cc-normal-block-clearcoat.wgsl?raw';
 import W_material_standard_lobes_cc_normal_block_sheen from './pipeline-assets/material/standard/lobes/cc-normal-block-sheen.wgsl?raw';
 import W_material_standard_lobes_clearcoat from './pipeline-assets/material/standard/lobes/clearcoat.wgsl?raw';
-import W_material_standard_lobes_compact_build_compact_gbuffer_pack_body from './pipeline-assets/material/standard/lobes/compact-build-compact-gbuffer-pack-body.wgsl?raw';
 import W_material_standard_lobes_compact_standard_material_lobes from './pipeline-assets/material/standard/lobes/compact-standard-material-lobes.wgsl?raw';
 import W_material_standard_lobes_default_helper from './pipeline-assets/material/standard/lobes/default-helper.wgsl?raw';
 import W_material_standard_lobes_extra_bits from './pipeline-assets/material/standard/lobes/extra-bits.wgsl?raw';
@@ -303,7 +301,6 @@ import W_material_standard_normal_tangent_inputs_key_tangent_frame32 from './pip
 import W_material_standard_opaque_fog_expr from './pipeline-assets/material/standard/opaque-fog-expr.wgsl?raw';
 import W_material_standard_per_light from './pipeline-assets/material/standard/per-light.wgsl?raw';
 import W_material_standard_reconstruct_world_bitangent from './pipeline-assets/material/standard/reconstruct-world-bitangent.wgsl?raw';
-import W_material_standard_shadow_caster_project from './pipeline-assets/material/standard/shadow-caster-project.wgsl?raw';
 import W_material_standard_shadow_clip from './pipeline-assets/material/standard/shadow-clip.wgsl?raw';
 import W_material_standard_shadow_clip_and_alpha from './pipeline-assets/material/standard/shadow-clip-and-alpha.wgsl?raw';
 import W_material_standard_skin_inputs_u32 from './pipeline-assets/material/standard/skin-inputs-u32.wgsl?raw';
@@ -779,8 +776,6 @@ export const PIPELINE_WGSL_ASSETS = {
   'material/standard/lobes/base-parallax': W_material_standard_lobes_base_parallax,
   'material/standard/lobes/base-tangent': W_material_standard_lobes_base_tangent,
   'material/standard/lobes/base-world-pos': W_material_standard_lobes_base_world_pos,
-  'material/standard/lobes/build-full-gbuffer-pack-body':
-    W_material_standard_lobes_build_full_gbuffer_pack_body,
   'material/standard/lobes/build-per-light-direct-evaluation':
     W_material_standard_lobes_build_per_light_direct_evaluation,
   'material/standard/lobes/build-vertex-displacement-block':
@@ -791,8 +786,6 @@ export const PIPELINE_WGSL_ASSETS = {
     W_material_standard_lobes_cc_normal_block_clearcoat,
   'material/standard/lobes/cc-normal-block-sheen': W_material_standard_lobes_cc_normal_block_sheen,
   'material/standard/lobes/clearcoat': W_material_standard_lobes_clearcoat,
-  'material/standard/lobes/compact-build-compact-gbuffer-pack-body':
-    W_material_standard_lobes_compact_build_compact_gbuffer_pack_body,
   'material/standard/lobes/compact-standard-material-lobes':
     W_material_standard_lobes_compact_standard_material_lobes,
   'material/standard/lobes/default-helper': W_material_standard_lobes_default_helper,
@@ -850,7 +843,6 @@ export const PIPELINE_WGSL_ASSETS = {
   'material/standard/opaque-fog-expr': forwardViewTemplate(W_material_standard_opaque_fog_expr),
   'material/standard/per-light': W_material_standard_per_light,
   'material/standard/reconstruct-world-bitangent': W_material_standard_reconstruct_world_bitangent,
-  'material/standard/shadow-caster-project': W_material_standard_shadow_caster_project,
   'material/standard/shadow-clip': W_material_standard_shadow_clip,
   'material/standard/shadow-clip-and-alpha': W_material_standard_shadow_clip_and_alpha,
   'material/standard/skin-inputs-u32': W_material_standard_skin_inputs_u32,

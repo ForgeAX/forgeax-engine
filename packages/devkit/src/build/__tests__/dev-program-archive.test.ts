@@ -273,17 +273,29 @@ it('caches immutable Engine capability closures across reloads while preserving 
       'engine',
     );
     expect(first.archive.error).toBeUndefined();
-    expect(capabilityTransforms).toBeGreaterThan(0);
+    // Clean project-only plugin has no immutable/third-party modules, so immutable
+    // engine capability graph traversal is skipped on cold start.
+    expect(capabilityTransforms).toBe(0);
 
-    const transformsAfterFirst = capabilityTransforms;
-    // Subsequent capture on the same server must hit the capability closure cache
-    // (zero additional transformRequest calls) while still flagging shared deps.
+    // A plugin that imports an immutable third-party module triggers capability
+    // closure verification once and populates the closure cache.
     const violating = await captureDevPluginPrograms(
       server,
       new Map([['plugin', '/violating.js']]),
       'engine',
     );
     expect(violating.archive.error).toContain('Engine dependency');
+    expect(capabilityTransforms).toBeGreaterThan(0);
+
+    const transformsAfterFirst = capabilityTransforms;
+    // Subsequent capture on the same server must hit the capability closure cache
+    // (zero additional transformRequest calls) while still flagging shared deps.
+    const secondViolating = await captureDevPluginPrograms(
+      server,
+      new Map([['plugin', '/violating.js']]),
+      'engine',
+    );
+    expect(secondViolating.archive.error).toContain('Engine dependency');
     expect(capabilityTransforms).toBe(transformsAfterFirst);
 
     const secondClean = await captureDevPluginPrograms(

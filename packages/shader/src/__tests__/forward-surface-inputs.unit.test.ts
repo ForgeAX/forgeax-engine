@@ -401,7 +401,11 @@ describe('Forward surface inputs', () => {
     expect(stripped).not.toContain('t_ssao_mask');
     const mixed = buildKernel4BglPbrWgsl({ ...opaque, noDiscard: false });
     expect(mixed).toContain('_lumen_tr_gi = kernel_sample_lumen_translucency_gi(');
-    expect(mixed).toContain('let _lumen_tr_ssr = is_transparent');
+    expect(mixed).toContain('let _lumen_tr_ssr = (is_transparent || _curr_frame_ssr)');
+    expect(mixed).toContain(
+      'let _curr_frame_ssr = (u_view.subsurface_profile_meta.w & 32u) != 0u;',
+    );
+    expect(mixed).not.toContain('let _curr_frame_ssr = (u_view.subsurface_profile_meta.w & 16u)');
   });
   it('rejects out-of-bounds cascades before reading depth but keeps the next cascade fallback', () => {
     const start = code.indexOf('fn sample_cascade_pcf(');

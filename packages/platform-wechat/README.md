@@ -8,6 +8,17 @@ physics without creating a browser `performance` global. Its lifetime belongs
 to the WASM Host, so replacing a Platform instance does not invalidate the
 realm-local physics module's clock.
 
+Diagnostic builds can record frame receipts with the same Platform clock. A capture
+retains up to 600 completions and matches up to four outstanding submissions by
+frame ID and device generation. The reported interval describes completed frames.
+Inspect the ready count and rejected or unmatched submissions before interpreting
+latency. See [the build and inspection commands](features/wechat-mini-game.md).
+
+The [optional EmscriptenGLX adapter](features/wechat-mini-game.md#optional-emscriptenglx)
+connects the Rust wgpu WebGL2 imports to Tencent's native command buffer on
+supported devices. A diagnostic counter separates SDK batch delivery from the
+ordinary WebGL2 route used by DevTools.
+
 ## Bootstrap standards and published text
 
 Load `@forgeax/engine/platform-wechat/standards` in the generated bootstrap and call
@@ -34,6 +45,11 @@ rejects a non-text result. The build owner supplies the packaged path; loading a
 subpackage precedes any read from it.
 
 ## Packaged native graphics initialization
+
+Pass the initialized module's `UiDocument` to `createBlitzUi` after wgpu
+initialization. The [WeChat build](features/wechat-mini-game.md#host-contract)
+owns a single renderer and UI instance. Codec, optional GLX and selected physics
+libraries use their own native loaders.
 
 `createWechatWgpuHost(source, path, surfaces)` implements the native contract owned
 by `render-wasm/native-host`. `source` provides actual wx filesystem operations and
@@ -113,6 +129,10 @@ The narrow consumed native shape is defined in [wasm.ts](src/wasm.ts).
 | Failure | Original native cause, reverse startup rollback and all-resource teardown |
 | Subscribers | Independent leases; one throwing observer cannot suppress delivery to later live subscribers |
 | Input | `createWechatInputBackend(wx, platform)` implements the existing InputBackend; native down/move/up/cancel events retain contact identity and frame edges |
+
+The platform reuses the last validated window facts for up to one second. Show,
+hide, resize and orientation changes invalidate them immediately. Failed reads
+remain retryable. Each display query samples the current canvas drawing size.
 
 Window resize and device orientation notifications share the same validated
 `getWindowInfo()` projection. A successful native orientation change can emit

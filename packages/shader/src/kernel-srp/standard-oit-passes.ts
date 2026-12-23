@@ -61,6 +61,7 @@ export interface AddStandardOitPassesInput {
   readonly lumenHzb?: KernelGraphTextureHandle | undefined;
   readonly lumenSsrBackdrop?: KernelGraphTextureHandle | undefined;
   readonly lumenTranslucencyGi?: KernelGraphTextureHandle | undefined;
+  readonly volumetricFog3d?: KernelGraphTextureHandle | undefined;
   readonly prepareFallbackOit?: (
     frame: KernelStandardPipelineFrame,
     res: KernelGraphFrameResources,
@@ -273,7 +274,8 @@ export function addStandardOitPasses(
   const hasLumenOitExtras =
     input.lumenTranslucencyGi !== undefined ||
     input.lumenHzb !== undefined ||
-    input.lumenSsrBackdrop !== undefined;
+    input.lumenSsrBackdrop !== undefined ||
+    input.volumetricFog3d !== undefined;
   const reads = collectOitReads([
     input.shadowDepth,
     input.spotShadowDepth,
@@ -282,6 +284,7 @@ export function addStandardOitPasses(
     oitHzb,
     oitSsao,
     oitSsr,
+    input.volumetricFog3d,
   ]);
 
   let preparedFallback: readonly PreparedFallbackOitItem[] = [];
@@ -309,6 +312,7 @@ export function addStandardOitPasses(
             oitHzb,
             oitSsr,
             oitSsao,
+            input.volumetricFog3d,
           );
         } else {
           oitExtraBindSet = 0;

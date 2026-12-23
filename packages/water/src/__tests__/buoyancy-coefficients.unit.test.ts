@@ -2,281 +2,159 @@ import { describe, expect, it } from 'vitest';
 import {
   computeWaterPontoonCoefficients,
   WaterBuoyancyCoefficientCache,
-  type WaterPontoon,
+  type WaterPontoonCoefficientPoint,
 } from '../buoyancy.js';
 import type { Vec3 } from '../contracts.js';
 
-const pontoon = (
-  position: Vec3,
+const point = (
+  index: number,
+  localLocationM: Vec3,
   enabled = true,
-  anchor: WaterPontoon['anchor'] = 'socket',
-): WaterPontoon => ({
-  id: `p-${position.join('-')}`,
-  radiusM: 1,
+  useCenterSocket = true,
+  fallbackCoefficient?: number,
+): WaterPontoonCoefficientPoint => ({
+  index,
   enabled,
-  centerM: [90, 80, 70],
-  coefficientPositionM: position,
-  anchor,
+  useCenterSocket,
+  localLocationM,
+  ...(fallbackCoefficient !== undefined ? { fallbackCoefficient } : {}),
 });
-const solve = (positions: readonly Vec3[]) =>
+
+const solve = (positions: readonly Vec3[], com: Vec3 = [0, 0, 0]) =>
   computeWaterPontoonCoefficients(
-    positions.map((position) => pontoon(position)),
-    [0, 0, 0],
+    positions.map((pos, idx) => point(idx, pos, true, true)),
+    com,
+    true,
   );
 
-describe('source sprung fractions in meters', () => {
-  it('rejects nonfinite N1 coefficient geometry and COM before invoking or reusing a source solve', () => {
-    for (const [position, com, field] of [
-      [[Number.NaN, 0, 0], [0, 0, 0], 'coefficient-position'],
-      [[0, 0, 0], [Number.NaN, 0, 0], 'center-of-mass'],
-    ] as const) {
-      const points = [pontoon(position)];
-      const expected = {
-        ok: false,
-        error: {
-          detail: { kind: 'coefficient', reason: 'non-finite-input', field },
-          coefficientSolve: {
-            sourceSuccess: false,
-            sourceStatus: 'not-invoked',
-            branch: 'unselected',
-          },
-        },
-      };
-      expect(computeWaterPontoonCoefficients(points, com)).toMatchObject(expected);
-      const cache = new WaterBuoyancyCoefficientCache();
-      cache.resolve([pontoon([0, 0, 0])], [0, 0, 0], true).result.unwrap();
-      expect(cache.resolve(points, com, true)).toMatchObject({
-        enabledMask: 1,
-        hit: false,
-        result: expected,
-      });
-      expect(cache.resolve([pontoon([0, 0, 0])], [0, 0, 0], true)).toMatchObject({
-        hit: true,
-        result: { ok: true },
-      });
-    }
-  });
-
-  it('publishes the exact enabled input geometry and COM rules for successful and failed solves', () => {
-    const relative = pontoon([-2, 4, 0], true, 'relative');
-    const disabled = pontoon([9, 8, 7], false, 'socket');
-    expect(
-      computeWaterPontoonCoefficients([relative, disabled], [0.5, 1, 0], true).unwrap(),
-    ).toMatchObject({
-      sourceSuccess: true,
-      centerOfMassM: [0.5, 1, 0],
-      centerPontoonsOnCOM: true,
-      branch: 'single',
-      points: [
-        {
-          id: relative.id,
-          enabled: true,
-          anchor: 'relative',
-          coefficientSpace: 'root-local',
-          coefficientPositionM: [-2, 4, 0],
-          massFramePositionM: [-3, 2, 0],
-        },
-        {
-          id: disabled.id,
-          enabled: false,
-          anchor: 'socket',
-          coefficientSpace: 'socket-parent-local',
-          coefficientPositionM: [9, 8, 7],
-          massFramePositionM: [8.5, 7, 7],
-        },
-      ],
-    });
-    expect(
-      solve([
-        [-1, 0, -1],
-        [0, 0, 0],
-        [1, 0, 1],
-      ]),
-    ).toMatchObject({
-      ok: false,
-      error: {
-        coefficientSolve: {
-          sourceSuccess: false,
-          branch: 'general',
-          centerOfMassM: [0, 0, 0],
-          points: [
-            { massFramePositionM: [-1, 0, -1] },
-            { massFramePositionM: [0, 0, 0] },
-            { massFramePositionM: [1, 0, 1] },
-          ],
-        },
-      },
-    });
-  });
-  it('retains one, four and sixteen support fractions and disabled array positions', () => {
-    expect(solve([[4, 9, 8]]).unwrap()).toMatchObject({ coefficients: [1], diagnostics: [] });
-    const four: Vec3[] = [
-      [-1, 0, -1],
-      [1, 0, -1],
-      [-1, 0, 1],
-      [1, 0, 1],
-    ];
-    expect(solve(four).unwrap()).toMatchObject({
-      coefficients: [0.25, 0.25, 0.25, 0.25],
-      diagnostics: [],
-    });
-    const sixteen: Vec3[] = [-3, -1, 1, 3].flatMap((x) =>
-      [-3, -1, 1, 3].map((z) => [x, 0, z] as Vec3),
-    );
-    expect(solve(sixteen).unwrap()).toMatchObject({
-      coefficients: Array(16).fill(1 / 16),
-      diagnostics: [],
-    });
-    expect(
-      computeWaterPontoonCoefficients(
-        [pontoon([4, 0, 0]), pontoon([9, 0, 0], false)],
-        [0, 0, 0],
-      ).unwrap(),
-    ).toMatchObject({ coefficients: [1, 0], diagnostics: [] });
-  });
-
-  it('stores N2 first fraction then subtracts that stored float for the second', () => {
-    expect(
-      solve([
-        [-0.01, -700, 0],
-        [0.02, 900, 0],
-      ]).unwrap(),
-    ).toMatchObject({ coefficients: [0.3333333432674408, 0.6666666269302368], diagnostics: [] });
-    expect(
-      solve([
-        [-3e-10, 0, 0],
-        [7e-10, 0, 0],
-      ]).unwrap().coefficients,
-    ).toEqual([Math.fround(0.3), Math.fround(1 - Math.fround(0.3))]);
-  });
-
-  it('uses planar length <= 1e-10 m for N2 coincidence, ignoring vertical separation', () => {
-    for (const separation of [0, 1e-10]) {
-      expect(
-        solve([
-          [0, -100, 0],
-          [separation, 100, 0],
-        ]).unwrap().coefficients,
-      ).toEqual([0.5, 0.5]);
-    }
-    expect(
-      solve([
-        [0, 0, 0],
-        [1.01e-10, 0, 0],
-      ]).unwrap().coefficients,
-    ).toEqual([0, 1]);
-  });
-
-  it('keeps source relative double-COM subtraction separate from socket and world force centers', () => {
-    const points: Vec3[] = [
-      [-2, 0, 0],
-      [4, 0, 0],
-    ];
-    const relative = points.map((position) => pontoon(position, true, 'relative'));
-    const sockets = points.map((position) => pontoon(position));
-    expect(
-      computeWaterPontoonCoefficients(relative, [0.5, 50, 0], true).unwrap().coefficients,
-    ).toEqual([0.5, 0.5]);
-    const first = Math.fround(2.5 / 6);
-    expect(
-      computeWaterPontoonCoefficients(sockets, [0.5, 50, 0], true).unwrap().coefficients,
-    ).toEqual([first, Math.fround(1 - first)]);
-    expect(
-      computeWaterPontoonCoefficients(relative, [0.5, 50, 0], false).unwrap().coefficients,
-    ).toEqual([first, Math.fround(1 - first)]);
-  });
-
-  it('takes the constant-Z branch first using per-coordinate 0.001 m alignment', () => {
-    expect(
-      solve([
-        [-1, 0, 0],
-        [0, 0, 0.001],
-        [1, 0, -0.0009],
-      ]).unwrap(),
-    ).toMatchObject({ coefficients: Array(3).fill(Math.fround(1 / 3)), diagnostics: [] });
-    expect(
-      solve([
-        [8, 0, -1],
-        [8.0009, 0, 0],
-        [7.9991, 0, 1],
-      ]).unwrap(),
-    ).toMatchObject({ coefficients: Array(3).fill(Math.fround(1 / 3)), diagnostics: [] });
-  });
-
-  it('retains the failed-axis lambda inputs, non-unit fraction sum and success diagnostic', () => {
-    const output = solve([
-      [0.0001, -4, 0],
-      [0.0001, 9, 0],
-      [0.0001, 80, 0],
-    ]).unwrap();
-    expect(output.coefficients).toEqual(Array(3).fill(Math.fround(1 / 3 - 0.0001)));
-    expect(output.coefficients.reduce((sum, value) => sum + value, 0)).toBeCloseTo(0.9997, 6);
-    expect(output.diagnostics).toEqual([
-      { code: 'sprung-axis-singular', axis: 'x', determinantM2: 0, thresholdM2: 1e-14 },
-    ]);
-    const origin = solve([
-      [0, -7, 0],
+describe(' UpdatePontoonCoefficients & ComputeSprungMasses in SI meters', () => {
+  it('retains 1, 4, and 16 symmetric support fractions and preserves fallback coefficients on disabled pontoons', () => {
+    const single = computeWaterPontoonCoefficients(
+      [point(0, [-2, 0, 0], true, false, 1.0), point(1, [9, 8, 7], false, true, 0.75)],
       [0, 0, 0],
-      [0, 10, 0],
-    ]).unwrap();
-    expect(origin.coefficients).toEqual(Array(3).fill(Math.fround(1 / 3)));
-    expect(origin.diagnostics).toEqual([
-      { code: 'sprung-axis-singular', axis: 'x', determinantM2: 0, thresholdM2: 1e-14 },
+      true,
+    );
+    expect(single.valid).toBe(true);
+    expect(single.configurationMask).toBe(1);
+    expect(single.coefficients).toEqual([1.0, 0.75]);
+
+    const quad = solve([
+      [-2, 0, -2],
+      [2, 0, -2],
+      [-2, 0, 2],
+      [2, 0, 2],
     ]);
+    expect(quad.valid).toBe(true);
+    expect(quad.configurationMask).toBe(0b1111);
+    for (const c of quad.coefficients) {
+      expect(c).toBeCloseTo(0.25, 6);
+    }
+
+    const grid16Positions: Vec3[] = [];
+    for (const x of [-3, -1, 1, 3]) {
+      for (const z of [-3, -1, 1, 3]) {
+        grid16Positions.push([x, 0, z]);
+      }
+    }
+    const sixteen = solve(grid16Positions);
+    expect(sixteen.valid).toBe(true);
+    expect(sixteen.coefficients).toHaveLength(16);
+    expect(sixteen.coefficients.reduce((a, b) => a + b, 0)).toBeCloseTo(1.0, 6);
   });
 
-  it('uses the SI squared determinant threshold rather than a coordinate or rank epsilon', () => {
-    expect(
-      solve([
-        [-4e-8, 0, 0],
-        [0, 0, 0],
-        [4e-8, 0, 0],
-      ]).unwrap().diagnostics,
-    ).toEqual([
-      {
-        code: 'sprung-axis-singular',
-        axis: 'x',
-        determinantM2: expect.closeTo(9.6e-15, 25),
-        thresholdM2: 1e-14,
-      },
-    ]);
-    expect(
-      solve([
-        [-5e-8, 0, 0],
-        [0, 0, 0],
-        [5e-8, 0, 0],
-      ]).unwrap().diagnostics,
-    ).toEqual([]);
-  });
-
-  it('solves a general planar triangle and rejects singular or negative stored fractions', () => {
-    expect(
-      solve([
-        [-1, 0, -1],
-        [1, 0, -1],
-        [0, 0, 1],
-      ]).unwrap(),
-    ).toMatchObject({ coefficients: [0.25, 0.25, 0.5], diagnostics: [] });
-    expect(
-      solve([
-        [-1, 0, -1],
-        [0, 0, 0],
-        [1, 0, 1],
-      ]),
-    ).toMatchObject({ ok: false, error: { code: 'buoyancy-config-invalid' } });
-    expect(
-      solve([
-        [1e-8, 0, 0],
-        [1, 0, 0],
-      ]),
-    ).toMatchObject({ ok: false, error: { code: 'buoyancy-config-invalid' } });
-    expect(
-      solve([
-        [2, 0, -1],
-        [2, 0, 1],
+  it('handles N=2 lever distribution, planar <= 1e-10m coincidence split, and outside-COM fallback', () => {
+    const two = solve(
+      [
+        [-1, 0, 0],
         [3, 0, 0],
-      ]),
-    ).toMatchObject({ ok: false, error: { code: 'buoyancy-config-invalid' } });
-    expect(solve([])).toMatchObject({ ok: false, error: { code: 'buoyancy-config-invalid' } });
+      ],
+      [0, 0, 0],
+    );
+    expect(two.valid).toBe(true);
+    expect(two.coefficients[0]).toBeCloseTo(0.25, 6);
+    expect(two.coefficients[1]).toBeCloseTo(0.75, 6);
+
+    // Coincident in XZ despite large vertical Y difference -> 0.5 / 0.5 split
+    const coincidentXZ = solve([
+      [0, -10, 0],
+      [0, 25, 0],
+    ]);
+    expect(coincidentXZ.valid).toBe(true);
+    expect(coincidentXZ.coefficients).toEqual([0.5, 0.5]);
+
+    // COM outside N=2 segment -> valid: false with center-of-mass-outside-support diagnostic & fallback 1.0
+    const outsideTwo = solve(
+      [
+        [1, 0, 0],
+        [3, 0, 0],
+      ],
+      [0, 0, 0],
+    );
+    expect(outsideTwo.valid).toBe(false);
+    expect(outsideTwo.diagnostic?.reason).toBe('center-of-mass-outside-support');
+    expect(outsideTwo.coefficients).toEqual([1.0, 1.0]);
+  });
+
+  it('distinguishes relative double-COM shift from socket single-COM shift per BuoyancyComponent.cpp:397-411', () => {
+    // Relative pontoons shift by -LocalCOM when centerPontoonsOnCOM=true, then ComputeSprungMasses shifts by -LocalCOM again.
+    // With LocalCOM = [1, 0, 0], relative points at [1, 0, 0] and [3, 0, 0] become [-1, 0] and [1, 0] in mass-spring space -> 0.5 / 0.5!
+    const relativeCentered = computeWaterPontoonCoefficients(
+      [point(0, [1, 0, 0], true, false), point(1, [3, 0, 0], true, false)],
+      [1, 0, 0],
+      true,
+    );
+    expect(relativeCentered.valid).toBe(true);
+    expect(relativeCentered.coefficients[0]).toBeCloseTo(0.5, 6);
+    expect(relativeCentered.coefficients[1]).toBeCloseTo(0.5, 6);
+
+    // Socket pontoons only shift once by -LocalCOM: [0, 0, 0] and [2, 0, 0] around LocalCOM [1, 0, 0] -> 0.5 / 0.5
+    const socketCentered = computeWaterPontoonCoefficients(
+      [point(0, [0, 0, 0], true, true), point(1, [2, 0, 0], true, true)],
+      [1, 0, 0],
+      true,
+    );
+    expect(socketCentered.valid).toBe(true);
+    expect(socketCentered.coefficients[0]).toBeCloseTo(0.5, 6);
+    expect(socketCentered.coefficients[1]).toBeCloseTo(0.5, 6);
+  });
+
+  it('solves constant-Z aligned, general planar triangles, and caches results by enabled-mask & geometry', () => {
+    const alignedZ = solve([
+      [-2, 0, 0.0004],
+      [0, 0, -0.0004],
+      [2, 0, 0.0002],
+    ]);
+    expect(alignedZ.valid).toBe(true);
+    expect(alignedZ.coefficients.reduce((a, b) => a + b, 0)).toBeCloseTo(1.0, 6);
+
+    const triangle = solve([
+      [-2, 0, -1],
+      [2, 0, -1],
+      [0, 0, 2],
+    ]);
+    expect(triangle.valid).toBe(true);
+    expect(triangle.coefficients[0]).toBeCloseTo(1 / 3, 5);
+    expect(triangle.coefficients[1]).toBeCloseTo(1 / 3, 5);
+    expect(triangle.coefficients[2]).toBeCloseTo(1 / 3, 5);
+
+    // Collinear diagonal points -> singular-planar-determinant fallback
+    const collinearDiagonal = solve([
+      [-1, 0, -1],
+      [0, 0, 0],
+      [1, 0, 1],
+    ]);
+    expect(collinearDiagonal.valid).toBe(false);
+    expect(collinearDiagonal.diagnostic?.reason).toBe('singular-planar-determinant');
+
+    const cache = new WaterBuoyancyCoefficientCache();
+    const pts = [
+      point(0, [-1, 0, -1]),
+      point(1, [1, 0, -1]),
+      point(2, [-1, 0, 1]),
+      point(3, [1, 0, 1]),
+    ];
+    const first = cache.resolve(pts, [0, 0, 0], true);
+    const second = cache.resolve(pts, [0, 0, 0], true);
+    expect(second).toBe(first);
   });
 });

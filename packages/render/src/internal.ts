@@ -81,7 +81,6 @@ export {
   RenderFeatureRegistrationConflictError,
   RenderFeatureStageFailedError,
   type RenderFeatureVertexDataDescriptor,
-  type RenderFeatureWaterMaterialInput,
   type RenderTargetAdmissionLimits,
   RenderTargetCapabilityMissingError,
   RenderTargetDescriptorInvalidError,
@@ -118,6 +117,14 @@ export {
 } from './material-program-selection';
 export type { CameraSnapshot, MaterialDrawObservation } from './render-contract';
 export {
+  collectRenderWorldAssetDependencies,
+  getRegisteredRenderWorldExtensionComponents,
+  getRegisteredRenderWorldExtensionRevision,
+  type RenderWorldAssetDependencyCollector,
+  registerRenderWorldAssetDependencyCollector,
+  registerRenderWorldComponents,
+} from './render-world-registry';
+export {
   drawParameterComponent,
   type PublishedCanvasFrame,
   type ReceivedCanvasFrame,
@@ -136,13 +143,3 @@ export {
 export { isRenderTextureSourceToken, renderTextureSourceKey } from './textures/external-texture';
 export type { ValidatedVolumetricFog } from './volume/component';
 export type { PublishedSurfaceDynamicInput } from './water/dynamic-input-frame-source';
-export {
-  cameraNearPlaneCornerDistanceM,
-  captureMaterialSource,
-  materialProgramInputs,
-  materialSourceMatchesCurrent,
-  requireWaterBodyBakedSources,
-  waterMaterialEntryPointReferences,
-  waterProgramEntryPoints,
-} from './water/material-admission';
-export { WaterPublicationDependencies } from './water/publication-dependencies';

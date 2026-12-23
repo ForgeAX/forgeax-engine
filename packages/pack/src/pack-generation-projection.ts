@@ -9,6 +9,12 @@ import {
   transformSourceAst,
   walkSourceAst,
 } from './pack-authoring-literals.js';
+import {
+  getPackGenerationNamedImports,
+  registerPackGenerationNamedImports,
+} from './pack-generation-registry.js';
+
+export { getPackGenerationNamedImports, registerPackGenerationNamedImports };
 
 // These entry points contain pure authoring vocabulary/factories, with no filesystem or module loader.
 const imports = new Set([
@@ -36,70 +42,6 @@ const imports = new Set([
   '@forgeax/engine/import/mesh-lod-generator',
   '@forgeax/engine-import/mesh-lod-generator',
 ]);
-const namedImports = new Map<string, ReadonlySet<string>>();
-for (const [entry, names] of Object.entries({
-  render: new Set([
-    'Materials',
-    'Camera',
-    'CameraView',
-    'DynamicResolution',
-    'MeshFilter',
-    'MeshRenderer',
-    'DirectionalLight',
-    'PointLight',
-    'SpotLight',
-    'ReflectionProbe',
-    'REFLECTION_PROBE_UPDATE_ON_CHANGE',
-    'perspective',
-    'orthographic',
-    'ANTIALIAS_FXAA',
-    'ANTIALIAS_TAA',
-    'Atmosphere',
-    'VolumetricCloudLayer',
-    'Fog',
-    'FogModeValue',
-    'SKYBOX_MODE_CUBEMAP',
-    'SkyboxBackground',
-    'Skylight',
-    'TONEMAP_ACES_FILMIC',
-    'BLOOM_DISABLED',
-    'BLOOM_ENABLED',
-    'CAMERA_EXPOSURE_MODE_AUTO',
-    'CAMERA_EXPOSURE_MODE_MANUAL',
-  ]),
-  scene: new Set([
-    'Name',
-    'Transform',
-    'ChildOf',
-    'Children',
-    'Mobility',
-    'WaterZoneInstance',
-    'WaterBodyInstance',
-    'WaterTerrainProvider',
-  ]),
-  terrain: new Set(['Terrain']),
-  water: new Set([
-    'SIMPLE_GERSTNER_WAVE_GENERATOR_ID',
-    'WATER_MATERIAL_FAMILY_KEYS',
-    'WATER_SURFACE_PARAMETERS',
-    'WATER_UNDERWATER_PARAMETERS',
-    'buildWaterMaterialFamily',
-    'waterMaterialFamilySlots',
-  ]),
-  physics: new Set([
-    'CharacterController',
-    'Collider',
-    'ColliderShapeValue',
-    'RigidBody',
-    'RigidBodyTypeValue',
-  ]),
-  'geometry/skinning': new Set(['Skin']),
-  // The pointer-target marker is authored data; its plugin and resource are runtime.
-  'runtime/picking': new Set(['Pickable']),
-})) {
-  namedImports.set(`@forgeax/engine/${entry}`, names);
-  namedImports.set(`@forgeax/engine-${entry}`, names);
-}
 const ambient = new Set([
   'process',
   'global',
@@ -178,7 +120,7 @@ export function projectPackGenerationModules(
         specifier !== undefined &&
         (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
       ) {
-        const allowed = namedImports.get(specifier);
+        const allowed = getPackGenerationNamedImports(specifier);
         if (allowed) {
           const reason = namedImportRejection(node, specifier, allowed);
           if (reason) reject(reason);

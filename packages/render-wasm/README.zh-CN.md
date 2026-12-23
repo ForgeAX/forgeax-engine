@@ -9,6 +9,12 @@
 
 ## 包的边界
 
+浏览器和 Worker 使用根目录绑定。微信小游戏只加载 `pkg/wechat/` 生成的
+`wgpu.wasm.br`。同一个实例包含 Blitz 文档、Vello、Naga 和渲染内核。
+文档和渲染器必须属于同一实例。设备或目标纹理替换后，首次绘制会重建 UI 缓存。
+两种产物分别校验字节和绑定，共用覆盖两套源码的发布键。微信构建需要固定的
+wgpu 和 Blitz 源码、Rust 1.99.0 的 wasm32 目标和 wasm-bindgen CLI 0.2.129。
+
 `rhi.rs` 提供 wgpu 资源、设备、队列与命令绑定；`naga.rs` 提供解析、验证和反射。两者共用同一份 wgpu/Naga 源依赖和 WASM 生产链，避免重复维护原生实现。设计约束见[渐进披露与统一抽象](README.md#charter-propositions-progressive-disclosure-and-consistent-abstractions)。
 
 浏览器原生 WebGPU 路径不需要为该后端下载 WASM；非浏览器或显式选择对应路径时再延迟加载。普通用户不应直接调用 raw bindings，原因见[隐藏原始接口的边界](README.md#why-it-is-hidden-from-ai-engine-users)。

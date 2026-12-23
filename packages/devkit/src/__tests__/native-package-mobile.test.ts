@@ -187,10 +187,11 @@ describe('mobile native package planning & Zero-WASM staging', () => {
     expect(source.paint(12, target, 4, 2, true)).toBe('texture');
     expect(ui.setCompositorEnabled.mock.calls).toEqual([[false], [true]]);
     expect(ui.paint).not.toHaveBeenCalled();
-    expect(select('Gl').kind).toBe('rgba');
+    expect(select('Gl').kind).toBe('native');
     expect(select('Metal', false).kind).toBe('rgba');
     expect(select('Metal', true, false).kind).toBe('rgba');
     ui.paintBackend.mockReturnValue('cpu');
+    expect(select('Gl').kind).toBe('rgba');
     const fallback = select('Vulkan');
     expect(fallback.kind).toBe('rgba');
     fallback.paint(13);

@@ -37,6 +37,13 @@ __FX_TPL_2__
 @group(0) @binding(27) var<storage, read> far_field_instances: array<SceneRtInstance>;
 @group(0) @binding(28) var<storage, read_write> s_custom_ctrl: array<atomic<u32>>;
 @group(0) @binding(29) var<storage, read_write> s_custom_hits: array<RtCustomHitRecord>;
+@group(0) @binding(30) var t_light_function_atlas: texture_2d<f32>;
+@group(0) @binding(31) var<storage, read> s_light_function_info: array<LightFunctionAtlasLightInfo>;
+@group(0) @binding(32) var t_light_ies: texture_2d_array<f32>;
+@group(0) @binding(33) var t_light_cookie: texture_2d_array<f32>;
+@group(0) @binding(34) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
+@group(0) @binding(35) var s_light_modifier: sampler;
+@group(0) @binding(36) var t_sc_indirect: texture_2d<f32>;
 
 __FX_TPL_1__
 

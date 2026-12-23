@@ -916,28 +916,7 @@ impl WgpuKernelExecutor {
             #[cfg(feature = "vello-gpu")]
             {
                 self.ui_compositor.retire_for_texture(tex_id);
-                let retire_backdrop = self
-                    .retained_vello_ui
-                    .as_ref()
-                    .is_some_and(|ui| ui.tex_id == tex_id);
-                for slot in [&mut self.pending_vello_ui, &mut self.retained_vello_ui] {
-                    if slot.as_ref().is_some_and(|ui| ui.tex_id == tex_id) {
-                        if let Some(ui) = slot.take() {
-                            let _ = ui.recycle_tx.send((ui.scene, ui.resources));
-                        }
-                    }
-                }
-                if retire_backdrop {
-                    self.retained_vello_ui_rasterized = false;
-                    self.retained_vello_ui_had_live_backdrop = false;
-                    if let Some(host) = self.vello_gpu_host.as_mut() {
-                        if let Some(old) = host.backdrop.take() {
-                            self.frame_batch.defer_or_destroy_texture(old);
-                        }
-                        host.backdrop_view = None;
-                        host.backdrop_is_empty = false;
-                    }
-                }
+                self.retire_full_ui_output(tex_id);
             }
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {

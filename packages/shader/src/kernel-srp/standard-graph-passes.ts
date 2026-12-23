@@ -175,6 +175,8 @@ export interface KernelStandardGraphTopology {
   readonly mrtGBuffer?: boolean | undefined;
   readonly compactGbuffer?: boolean | undefined;
   readonly compactGbufferChannels?: boolean | undefined;
+  readonly clusterLodSplitCut?: boolean | undefined;
+  readonly clusterLodProfileMain?: boolean | undefined;
   readonly clusterLodTwoPass?: boolean | undefined;
   readonly clusterLod?: boolean | undefined;
   readonly clusterLodDebug?: boolean | undefined;
@@ -2159,13 +2161,15 @@ function resolveForwardSceneDrawFlags(
   frame: KernelStandardPipelineFrame,
   transparent: boolean,
   seeded: boolean,
-  seededFlag: number,
+  seededRetest: boolean,
 ): number {
-  if (transparent || seeded || !frame.occlusionCandidates) {
+  const seededFlag = seeded ? DRAW_FLAG_SEEDED_DEPTH : 0;
+  if (transparent || (seeded && !seededRetest) || !frame.occlusionCandidates) {
     return DRAW_FLAG_INSTANCING | seededFlag;
   }
   return (
     DRAW_FLAG_INSTANCING |
+    seededFlag |
     DRAW_FLAG_OCCLUSION_CANDIDATES |
     (frame.occlusionIndirect?.() === true ? DRAW_FLAG_OCCLUSION_INDIRECT : 0)
   );
@@ -2180,6 +2184,7 @@ function encodeScene4BglDraws(
   explicitQueueRange?: readonly [number, number],
   fogSplit: OpaqueFogSplitFilter = 'all',
   transmissionStage?: TransmissionSceneStage,
+  seededRetest = false,
 ): void {
   if (frame.skipScene4BglDraw) return;
   const layerMask = frame.camera.cullMask ?? 0xffff_ffff;
@@ -2203,9 +2208,8 @@ function encodeScene4BglDraws(
   const qMin = explicitQueueRange?.[0] ?? (transparent ? 2501 : 0);
   const qMax = explicitQueueRange?.[1] ?? (transparent ? 5000 : 2500);
   const seeded = !transparent && frame.seededDepth === true;
-  const seededFlag = seeded ? DRAW_FLAG_SEEDED_DEPTH : 0;
   const baseDrawFlags =
-    resolveForwardSceneDrawFlags(frame, transparent, seeded, seededFlag) |
+    resolveForwardSceneDrawFlags(frame, transparent, seeded, seededRetest) |
     (transparent
       ? 0
       : forwardLightVariant(
@@ -2371,6 +2375,7 @@ function buildScene4BglBindingSet(
   forwardSsaoMask: KernelGraphTextureHandle | undefined,
   spotShadowTextureId?: TextureId | undefined,
   pointShadowTextureId?: TextureId | undefined,
+  volumetricFog3d?: KernelGraphTextureHandle | undefined,
 ): BindingSetId {
   const b = res.beginBindingSet();
   if (shadowDepth !== undefined) res.bindTexture(b, 0, shadowDepth);
@@ -2381,6 +2386,7 @@ function buildScene4BglBindingSet(
   if (forwardSsaoMask !== undefined) res.bindTexture(b, 5, forwardSsaoMask);
   if (spotShadowTextureId !== undefined) b.bindTexture(6, spotShadowTextureId);
   if (pointShadowTextureId !== undefined) b.bindTexture(7, pointShadowTextureId);
+  if (volumetricFog3d !== undefined) res.bindTexture(b, 9, volumetricFog3d);
   return b.finish();
 }
 
@@ -2394,11 +2400,15 @@ export function prepareScene4BglBindings(
   forwardHzb?: KernelGraphTextureHandle | undefined,
   ssrHistoryRead?: KernelGraphTextureHandle | undefined,
   forwardSsaoMask?: KernelGraphTextureHandle | undefined,
+  volumetricFog3d?: KernelGraphTextureHandle | undefined,
 ): BindingSetId | 0 {
   const hasLocalShadows =
     frame.spotShadowTextureId !== undefined || frame.pointShadowTextureId !== undefined;
   const hasPassExtras =
-    forwardHzb !== undefined || ssrHistoryRead !== undefined || forwardSsaoMask !== undefined;
+    forwardHzb !== undefined ||
+    ssrHistoryRead !== undefined ||
+    forwardSsaoMask !== undefined ||
+    volumetricFog3d !== undefined;
   if (backdropTex !== undefined || (transparent && (hasPassExtras || hasLocalShadows))) {
     return buildScene4BglBindingSet(
       res,
@@ -2410,6 +2420,7 @@ export function prepareScene4BglBindings(
       forwardSsaoMask,
       frame.spotShadowTextureId,
       frame.pointShadowTextureId,
+      volumetricFog3d,
     );
   }
   if (transparent) return 0;
@@ -2430,6 +2441,7 @@ export function prepareScene4BglBindings(
         forwardSsaoMask,
         frame.spotShadowTextureId,
         frame.pointShadowTextureId,
+        volumetricFog3d,
       )
     : 0;
   return 0;
@@ -2488,6 +2500,8 @@ function sceneDrawCommands(
   spotShadowDepth?: KernelGraphTextureHandle,
   fogSplit: OpaqueFogSplitFilter = 'all',
   transmissionStage?: TransmissionSceneStage,
+  volumetricFog3d?: KernelGraphTextureHandle,
+  seededRetest = false,
 ): Pick<KernelGraphRasterPassDesc<KernelStandardPipelineFrame>, 'prepare' | 'encode'> {
   let fallbackBytes: Uint8Array | undefined;
   let fallbackScratch: Float32Array | undefined;
@@ -2659,6 +2673,7 @@ function sceneDrawCommands(
           forwardHzb,
           ssrHistoryRead,
           forwardSsaoMask,
+          volumetricFog3d,
         );
         passExtraBindSet = extra;
         return;
@@ -2758,6 +2773,7 @@ function sceneDrawCommands(
           explicitQueueRange,
           fogSplit,
           transmissionStage,
+          seededRetest,
         );
         if (!transparent && clusterRowSliceBgs.length > 0) {
           // Cluster draws bypass the ordinary queue split. Preserve its material
@@ -3793,6 +3809,8 @@ function addOpaqueTwoPhaseLatePass(
 }
 
 export interface AddOpaqueScenePassExtraOptions {
+  /** A seeded color list may reject rows only when this graph retests them on current depth. */
+  readonly seededRetest?: boolean;
   readonly passName?: string | undefined;
   readonly spotShadowDepth?: KernelGraphTextureHandle | undefined;
   readonly pointShadowDepth?: KernelGraphTextureHandle | undefined;
@@ -3879,6 +3897,9 @@ export function addOpaqueScenePass(
     forwardSsaoMask,
     extra?.spotShadowDepth,
     extra?.fogSplitFilter,
+    undefined,
+    undefined,
+    extra?.seededRetest,
   );
   const { depthLoadOp, stencilLoadOp, colorLoadOpForIndex } = resolveOpaquePassDepthAndColorOps(
     retest,
@@ -3946,6 +3967,7 @@ export interface TransparentLumenExtras {
   readonly hzb?: KernelGraphTextureHandle | undefined;
   readonly ssrBackdrop?: KernelGraphTextureHandle | undefined;
   readonly translucencyGi?: KernelGraphTextureHandle | undefined;
+  readonly volumetricFog3d?: KernelGraphTextureHandle | undefined;
 }
 
 function appendUniqueTextureRead(
@@ -3990,6 +4012,7 @@ export function addTransparentScenePass(
   appendUniqueTextureRead(reads, lumenExtras?.hzb);
   appendUniqueTextureRead(reads, lumenExtras?.ssrBackdrop);
   appendUniqueTextureRead(reads, lumenExtras?.translucencyGi);
+  appendUniqueTextureRead(reads, lumenExtras?.volumetricFog3d);
   return builder.addRasterPass(passName, {
     reads,
     ...(when !== undefined
@@ -4033,6 +4056,7 @@ export function addTransparentScenePass(
       spotShadowDepth,
       'all',
       transmissionStage,
+      lumenExtras?.volumetricFog3d,
     ),
   });
 }

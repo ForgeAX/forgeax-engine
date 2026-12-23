@@ -29,7 +29,6 @@ import {
   engineStage,
   fetchWithRetry,
   filesUnder,
-  filterConsumerCapabilities,
   isBundledEngineMemberName,
   localEngineDiscoveryLinks,
   normalizeLicenseReport,
@@ -675,9 +674,6 @@ try {
   );
   skillIds.sort();
 
-  const capabilityFacts = JSON.parse(
-    await readFile(resolve(root, 'schemas/engine-capabilities.json'), 'utf8'),
-  );
   const featureTree = loadFeatureTree(root);
   const authoringSkill = resolve(stage, 'skills', 'forgeax-engine-authoring');
   const references = resolve(authoringSkill, 'references');
@@ -693,11 +689,7 @@ try {
     consumerOnly: true,
     docHref: (node) => `features/${consumerFeatureDocFilename(node.id)}`,
   });
-  const consumerCapabilities = filterConsumerCapabilities(capabilityFacts.capabilities);
-  await writeFile(
-    resolve(references, 'feature-catalog.md'),
-    `${featureTreeMarkdown}\n## Capability checklist\n\nGeneration baseline commit: \`${capabilityFacts.generationBaselineCommit}\`\n\n| Name | Form |\n| --- | --- |\n${consumerCapabilities.map(({ name, form }) => `| ${name} | ${form} |`).join('\n')}\n`,
-  );
+  await writeFile(resolve(references, 'feature-catalog.md'), featureTreeMarkdown);
   for (const name of ['SKILL.md', 'SKILL.zh-CN.md']) {
     const path = resolve(authoringSkill, name);
     await writeFile(path, localEngineDiscoveryLinks(await readFile(path, 'utf8'), 'references/'));

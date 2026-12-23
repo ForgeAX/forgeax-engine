@@ -1,910 +1,993 @@
-// Structured Single-Layer Water frame binding layout (schema v3, slots 0..8), dirty-gated GPU buffer
-// pool aligned with UE 5.8 GerstnerWaterWaveSubsystem::bRebuildGPUData, and zero-scrape 4-BGL shader builders.
+// SI-metric ForgeaX Y-up GPU buffer & @group(1) SLW material binding manager:
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp (UpdateGPUBuffers, lines 107-367)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterQuadTree.cpp (FStagingInstanceData 2x float4, lines 70-95, 806-810)
 
 import {
   type BufferId,
-  buildKernel4BglCustomSurfaceWgsl,
+  GPU_BUF_COPY_DST,
+  GPU_BUF_STORAGE,
+  GPU_BUF_UNIFORM,
   type KernelAssetApi,
   type KernelCustomMaterialLayoutEntry,
+  type KernelResourceKey,
   type KernelStandardMaterialCustomBinding,
   type SamplerId,
+  TEXTURE_FORMAT_DEPTH32_FLOAT,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
+import type { Vec2, Vec3 } from '../contracts.js';
 import {
-  RENDER_WGSL_ASSETS,
-  SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL,
-  SINGLE_LAYER_WATER_OPTICS_KERNEL_WGSL,
-  SINGLE_LAYER_WATER_WAVES_KERNEL_WGSL,
-  SINGLE_LAYER_WATER_WGSL,
-  stripShaderDirectives,
-} from '@forgeax/engine-shader';
+  packWaterFarMeshTileInstance,
+  packWaterQuadTreeTileInstance,
+  WATER_MESH_INSTANCE_STRIDE_BYTES,
+  WATER_TILE_INSTANCE_FLAGS,
+  type WaterMeshInstanceDrawUpload,
+  type WaterQuadTreeTileInstanceInput,
+} from '../water-mesh.js';
 import {
   buildWaterWaveUploadPlan,
-  WATER_BAKED_DESCRIPTOR_STRIDE_BYTES,
+  isWaterBodyWaveSupported,
   WATER_BODY_DATA_STRIDE_BYTES,
+  WATER_GERSTNER_WAVE_STRIDE_BYTES,
   type WaterWaveUploadBody,
   type WaterWaveUploadPlan,
-  waterBodyOwnerKey,
-} from '../index.js';
-import {
-  createWaterMeshLayoutReceipt,
-  isWaterMeshLayoutReceiptValid,
-  WATER_MESH_INSTANCE_LAYOUT,
-  type WaterMeshLayoutReceipt,
-} from '../water-mesh.js';
-import { WATER_INFO_MAX_VELOCITY_M_PER_SEC } from './water-info-kernel-feature.js';
+  waterBodyMaxWaveHeightM,
+} from '../waves.js';
 
-export const WATER_SLW_SHADER_AUTHORITY = 'forgeax::single-layer-water' as const;
-export const WATER_SINGLE_LAYER_AUTHORITATIVE_WGSL = SINGLE_LAYER_WATER_WGSL;
-export const WATER_SLW_MAX_EXCLUSION_OBBS = 4;
-export const WATER_SLW_EXTRA_VEC4_COUNT = 25 + WATER_SLW_MAX_EXCLUSION_OBBS * 3;
+export const WATER_SLW_SHADER_AUTHORITY = 'forgeax_material::water_waves' as const;
 
-export const WATER_MATERIAL_FRAME_BINDINGS = Object.freeze({
-  bodyData: 0,
-  waves: 1,
-  waterInfo: 2,
-  waterInfoSampler: 3,
-  waterInfoDescriptor: 4,
-  drawData: 5,
-  waterMeshInstances: 6,
-  bakedDescriptors: 7,
-  bakedSamples: 8,
-});
+/**
+ * ABI-3 (packages/shader-compiler/src/material/cook.ts:875 SINGLE_LAYER_WATER_USER_BINDING_OFFSET = 23):
+ * User / extra SLW texture & sampler bindings start at @group(1) @binding(24), reserving 19..22 for VelocityRT / BakedSim.
+ */
+export const WATER_MATERIAL_USER_BINDING_START = 24;
 
-export const WATER_MATERIAL_GROUP1_OFFSET = 1;
-
+/**
+ * Compact @group(1) system binding slots (4 SSBOs total: bodyData [vertex-fragment],
+ * waves [vertex], waterMeshInstances [vertex], exclusionVolumes [fragment];
+ * 2 Fragment-stage SSBOs so 4-BGL total 7 + 2 = 9 <= 10 WebGPU per-stage limit).
+ * Strictly preserves ABI-2 (@binding(3) 2D WaterInfoTexture) and resource-contract.ts:28-64.
+ */
 export const WATER_MATERIAL_GROUP1_SLOTS = Object.freeze({
   bodyData: 1,
   waves: 2,
-  waterInfo: 3,
+  waterInfoTexture: 3,
   waterInfoSampler: 4,
   waterInfoDescriptor: 5,
   drawData: 6,
   waterMeshInstances: 7,
-  bakedDescriptors: 8,
-  bakedSamples: 9,
+  exclusionVolumes: 8,
   opaqueRawDepth: 10,
   foamTexture: 11,
   normalTexture: 12,
   fluidTexture: 13,
   oceanTexture: 14,
   oceanFoamTexture: 15,
-});
+  normalSampler: 16,
+  foamSampler: 17,
+  simDescriptor: 18,
+  fluidVelocityTexture: 19,
+  fluidVelocitySampler: 20,
+} as const);
 
-export const WATER_INFO_DESCRIPTOR_BYTES = 48;
-export const WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES = 256;
-export const WATER_MATERIAL_DRAW_DATA_BYTES = 16;
-export const WATER_MESH_INSTANCE_STRIDE_BYTES = WATER_MESH_INSTANCE_LAYOUT.strideBytes;
-export const WATER_MESH_INSTANCE_SCHEMA_VERSION = WATER_MESH_INSTANCE_LAYOUT.schemaVersion;
-export const WATER_MATERIAL_FRAME_LAYOUT_SCHEMA_VERSION = 3;
-export const WATER_BODY_ONLY_BINDING_KEY = 'water-body-frame';
+export {
+  packWaterFarMeshTileInstance,
+  packWaterQuadTreeTileInstance,
+  WATER_MESH_INSTANCE_STRIDE_BYTES,
+  WATER_TILE_INSTANCE_FLAGS,
+  type WaterMeshInstanceDrawUpload,
+  type WaterQuadTreeTileInstanceInput,
+};
 
-// Only `bodyData` and `waves` enter the fragment stage as storage buffers (<= 4 WebGPU stage limit);
-// `drawData` and `waterMeshInstances` / `bakedDescriptors` / `bakedSamples` stay strictly vertex-only.
-const FRAME_LAYOUT_SPECS: readonly (readonly [
-  number,
-  KernelCustomMaterialLayoutEntry['visibility'],
-  KernelCustomMaterialLayoutEntry['kind'],
-])[] = [
-  [WATER_MATERIAL_GROUP1_SLOTS.bodyData, 'vertex-fragment', 'read-only-storage-buffer'],
-  [WATER_MATERIAL_GROUP1_SLOTS.waves, 'vertex-fragment', 'read-only-storage-buffer'],
-  [WATER_MATERIAL_GROUP1_SLOTS.waterInfo, 'vertex-fragment', 'texture-2d'],
-  [WATER_MATERIAL_GROUP1_SLOTS.waterInfoSampler, 'fragment', 'sampler-filtering'],
-  [WATER_MATERIAL_GROUP1_SLOTS.waterInfoDescriptor, 'vertex-fragment', 'uniform-buffer'],
-  [WATER_MATERIAL_GROUP1_SLOTS.drawData, 'vertex', 'uniform-buffer'],
-  [WATER_MATERIAL_GROUP1_SLOTS.waterMeshInstances, 'vertex', 'read-only-storage-buffer'],
-  [WATER_MATERIAL_GROUP1_SLOTS.bakedDescriptors, 'vertex', 'read-only-storage-buffer'],
-  [WATER_MATERIAL_GROUP1_SLOTS.bakedSamples, 'vertex', 'read-only-storage-buffer'],
-  [WATER_MATERIAL_GROUP1_SLOTS.opaqueRawDepth, 'fragment', 'texture-depth-2d'],
-  [WATER_MATERIAL_GROUP1_SLOTS.foamTexture, 'fragment', 'texture-2d'],
-  [WATER_MATERIAL_GROUP1_SLOTS.normalTexture, 'fragment', 'texture-2d'],
-  [WATER_MATERIAL_GROUP1_SLOTS.fluidTexture, 'vertex-fragment', 'texture-2d'],
-  [WATER_MATERIAL_GROUP1_SLOTS.oceanTexture, 'vertex-fragment', 'texture-2d'],
-  [WATER_MATERIAL_GROUP1_SLOTS.oceanFoamTexture, 'fragment', 'texture-2d'],
-];
+/** 48 bytes (3 x vec4<f32>) for WaterZoneUniform (@group(1) @binding(5)). */
+export const WATER_ZONE_UNIFORM_BYTES = 48;
+
+/** 48 bytes (3 x vec4) for WaterMaterialDrawData (@group(1) @binding(6)). */
+export const WATER_MATERIAL_DRAW_DATA_BYTES = 48;
+
+/** 32 bytes (2 x vec4<f32>) for WaterSimDescriptor (@group(1) @binding(18)). */
+export const WATER_SIM_DESCRIPTOR_BYTES = 32;
+
+/** 64 bytes (4 x vec4<f32>) per WaterExclusionVolumeGpu row (@group(1) @binding(8)). */
+export const WATER_EXCLUSION_VOLUME_STRIDE_BYTES = 64;
+
+/** WebGPU minUniformBufferOffsetAlignment = 256 bytes for per-Zone and per-draw uniform slices. */
+export const WATER_UNIFORM_SLICE_ALIGNMENT_BYTES = 256;
+
+/** GPUTextureUsage.TEXTURE_BINDING (0x04) | GPUTextureUsage.RENDER_ATTACHMENT (0x10). */
+const DEPTH_FALLBACK_TEXTURE_USAGE = 0x14;
+
+export const WATER_DRAW_FLAGS = Object.freeze({
+  IS_QUADTREE: 1 << 0,
+  LOD_MORPHING_ENABLED: 1 << 1,
+} as const);
 
 export const WATER_MATERIAL_FRAME_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] =
-  Object.freeze(
-    FRAME_LAYOUT_SPECS.map(([binding, visibility, kind]) => ({ binding, visibility, kind })),
-  );
+  Object.freeze([
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.bodyData,
+      visibility: 'vertex-fragment',
+      kind: 'read-only-storage-buffer',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.waves,
+      visibility: 'vertex',
+      kind: 'read-only-storage-buffer',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.waterInfoTexture,
+      visibility: 'vertex-fragment',
+      kind: 'texture-2d',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.waterInfoSampler,
+      visibility: 'vertex-fragment',
+      kind: 'sampler-filtering',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.waterInfoDescriptor,
+      visibility: 'vertex-fragment',
+      kind: 'uniform-buffer',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.drawData,
+      visibility: 'vertex-fragment',
+      kind: 'uniform-buffer',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.waterMeshInstances,
+      visibility: 'vertex',
+      kind: 'read-only-storage-buffer',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.exclusionVolumes,
+      visibility: 'fragment',
+      kind: 'read-only-storage-buffer',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.opaqueRawDepth,
+      visibility: 'fragment',
+      kind: 'texture-depth-2d',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.foamTexture,
+      visibility: 'fragment',
+      kind: 'texture-2d',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.normalTexture,
+      visibility: 'fragment',
+      kind: 'texture-2d',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.fluidTexture,
+      visibility: 'vertex-fragment',
+      kind: 'texture-2d',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.oceanTexture,
+      visibility: 'vertex-fragment',
+      kind: 'texture-2d',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.oceanFoamTexture,
+      visibility: 'fragment',
+      kind: 'texture-2d',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.normalSampler,
+      visibility: 'fragment',
+      kind: 'sampler-filtering',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.foamSampler,
+      visibility: 'fragment',
+      kind: 'sampler-filtering',
+    },
+    {
+      binding: WATER_MATERIAL_GROUP1_SLOTS.simDescriptor,
+      visibility: 'vertex-fragment',
+      kind: 'uniform-buffer',
+    },
+  ]);
 
-export const WATER_MATERIAL_COMPACT_FALLBACK_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] =
-  Object.freeze(
-    WATER_MATERIAL_FRAME_LAYOUT.filter((entry) => entry.kind !== 'read-only-storage-buffer'),
-  );
-
-export interface WaterMeshTransitionTarget {
-  readonly instanceIndex: number;
-  readonly bodyGuid: string;
-  readonly bodyGeneration: number;
-  readonly zoneGeneration: number;
-}
-
-export interface WaterMeshInstanceDrawUpload {
-  readonly drawKey: string;
-  readonly bodyGuid: string;
-  readonly bodyGeneration: number;
-  readonly zoneGeneration: number;
-  readonly viewIdentity: string;
-  readonly transitionTargets: readonly WaterMeshTransitionTarget[];
-  readonly bytes: Uint8Array;
-  readonly coverageBytes: Uint8Array;
-  readonly layout: WaterMeshLayoutReceipt;
-}
-
-export interface WaterMeshInstanceUpload {
-  readonly bytes: Uint8Array;
-  readonly dynamicOffsets: ReadonlyMap<string, number>;
-  readonly transitionTargetsByDraw: ReadonlyMap<string, readonly WaterMeshTransitionTarget[]>;
-  readonly bindingSize: number;
-  readonly offsetAlignment: number;
-  readonly layout: WaterMeshLayoutReceipt;
-}
-
-function validateMeshDrawUpload(
-  draw: WaterMeshInstanceDrawUpload,
-  expectedView: string | undefined,
-  seenDrawKeys: ReadonlyMap<string, number>,
-): void {
-  const hasValidReceipt =
-    Boolean(draw.drawKey && draw.bodyGuid && draw.viewIdentity) &&
-    Number.isInteger(draw.bodyGeneration) &&
-    Number.isInteger(draw.zoneGeneration) &&
-    draw.bytes.byteLength > 0 &&
-    isWaterMeshLayoutReceiptValid(draw.layout, draw.bytes, draw.coverageBytes);
-  if (!hasValidReceipt) {
-    throw new RangeError(
-      `WaterMesh draw ${draw.drawKey} has a stale or invalid instance layout receipt`,
-    );
-  }
-  if (draw.viewIdentity !== expectedView) {
-    throw new RangeError('WaterMesh tile records cannot mix renderer views');
-  }
-  if (seenDrawKeys.has(draw.drawKey)) {
-    throw new RangeError(`Duplicate WaterMesh draw key ${draw.drawKey}`);
-  }
-}
-
-export function buildWaterMeshInstanceUpload(
-  draws: readonly WaterMeshInstanceDrawUpload[],
-  alignment = 256,
-): WaterMeshInstanceUpload {
-  if (!Number.isInteger(alignment) || alignment < 4 || (alignment & (alignment - 1)) !== 0) {
-    throw new RangeError('WaterMesh storage offsets require a power-of-two alignment');
-  }
-  const sortedDraws = [...draws].sort((left, right) => left.drawKey.localeCompare(right.drawKey));
-  const dynamicOffsets = new Map<string, number>();
-  const transitionTargetsByDraw = new Map<string, readonly WaterMeshTransitionTarget[]>();
-  const placedEntries: { draw: WaterMeshInstanceDrawUpload; offset: number }[] = [];
-  let cursor = alignment;
-  let bindingSize: number = WATER_MESH_INSTANCE_STRIDE_BYTES;
-  const expectedView = draws[0]?.viewIdentity;
-  let totalCoverageBytes = 0;
-
-  for (const draw of sortedDraws) {
-    validateMeshDrawUpload(draw, expectedView, dynamicOffsets);
-    cursor = Math.ceil(cursor / alignment) * alignment;
-    dynamicOffsets.set(draw.drawKey, cursor);
-    transitionTargetsByDraw.set(draw.drawKey, Object.freeze([...draw.transitionTargets]));
-    placedEntries.push({ draw, offset: cursor });
-    const drawSpanBytes = draw.bytes.byteLength + draw.coverageBytes.byteLength;
-    cursor += drawSpanBytes;
-    totalCoverageBytes += draw.coverageBytes.byteLength;
-    bindingSize = Math.max(bindingSize, drawSpanBytes);
-  }
-
-  const bytes = new Uint8Array(Math.max(WATER_MESH_INSTANCE_STRIDE_BYTES, cursor + bindingSize));
-  const coverageBytes = new Uint8Array(totalCoverageBytes);
-  let coverageOffset = 0;
-  for (const { draw, offset } of placedEntries) {
-    bytes.set(draw.bytes, offset);
-    bytes.set(draw.coverageBytes, offset + draw.bytes.byteLength);
-    coverageBytes.set(draw.coverageBytes, coverageOffset);
-    coverageOffset += draw.coverageBytes.byteLength;
-  }
-
-  return Object.freeze({
-    bytes,
-    dynamicOffsets,
-    transitionTargetsByDraw,
-    bindingSize,
-    offsetAlignment: alignment,
-    layout: createWaterMeshLayoutReceipt(bytes, coverageBytes),
-  });
+export function buildWaterSlwMaterialLayout(
+  extraEntries: readonly KernelCustomMaterialLayoutEntry[] = [],
+): readonly KernelCustomMaterialLayoutEntry[] {
+  if (extraEntries.length === 0) return WATER_MATERIAL_FRAME_LAYOUT;
+  return [...WATER_MATERIAL_FRAME_LAYOUT, ...extraEntries];
 }
 
 export interface WaterInfoDescriptorInput {
-  readonly sliceIndex?: number | undefined;
-  readonly widthPx: number;
-  readonly heightPx: number;
-  readonly waterYMinM: number;
-  readonly waterYMaxM: number;
-  readonly groundYMinM: number;
-  readonly maxVelocityMPerSec?: number | undefined;
-  readonly centerX: number;
-  readonly centerZ: number;
-  readonly extentX: number;
-  readonly extentZ: number;
+  /** Zone view center in world XZ meters (WaterDataFunctions:167 ZoneViewLocation). */
+  readonly locationXZ: Vec2;
+  /** Dynamic WaterInfo capture extent in world XZ meters (WaterViewExtension.cpp:190). */
+  readonly extentXZ: Vec2;
+  /** (WaterZMin, WaterZMax) in world Y meters (WaterViewExtension.cpp:191). */
+  readonly heightExtentM: Vec2;
+  /** GroundZMin in world Y meters (WaterViewExtension.cpp:192). */
+  readonly groundMinYM: number;
+  /** True when a valid 2D WaterInfoTexture is bound for this Zone. */
+  readonly hasWaterInfo: boolean;
+  /** True when this Zone uses a camera-sliding local tessellation window rather than static full-Zone bounds. */
+  readonly isLocalOnlyTessellation?: boolean;
+  /** Optional unit right/forward XZ axes for rotated WaterZones (defaults to [1, 0] / [0, 1]). */
+  readonly rightAxisXZ?: Vec2;
+  readonly forwardAxisXZ?: Vec2;
 }
 
-export function writeWaterInfoDescriptorBytes(
-  out: Uint8Array,
-  byteOffset: number,
-  info: WaterInfoDescriptorInput | undefined,
-): void {
-  if (!info || !(info.extentX > 0 && info.extentZ > 0)) {
-    out.fill(0, byteOffset, byteOffset + WATER_INFO_DESCRIPTOR_BYTES);
-    return;
-  }
-  const view = new DataView(out.buffer, out.byteOffset + byteOffset, WATER_INFO_DESCRIPTOR_BYTES);
-  view.setUint32(0, (info.sliceIndex ?? 0) >>> 0, true);
-  view.setUint32(4, Math.max(1, info.widthPx | 0) >>> 0, true);
-  view.setUint32(8, Math.max(1, info.heightPx | 0) >>> 0, true);
-  view.setUint32(12, 1, true);
-  view.setFloat32(16, info.waterYMinM, true);
-  view.setFloat32(20, info.waterYMaxM, true);
-  view.setFloat32(24, info.groundYMinM, true);
-  view.setFloat32(28, info.maxVelocityMPerSec ?? WATER_INFO_MAX_VELOCITY_M_PER_SEC, true);
-  view.setFloat32(32, info.centerX, true);
-  view.setFloat32(36, info.centerZ, true);
-  view.setFloat32(40, info.extentX, true);
-  view.setFloat32(44, info.extentZ, true);
+export interface WaterSimDescriptorInput {
+  /** (centerX, centerZ, extentX, extentZ) in meters; <= 0 extent disables fluid sampling. */
+  readonly fluidGridM?: readonly [number, number, number, number];
+  /** (domainLengthM, modeFlag, reserved, normalStrength) for OceanFFT patch sampling. */
+  readonly oceanMeta?: readonly [number, number, number, number];
 }
 
-export function writeWaterMaterialDrawDataBytes(
-  out: Uint8Array,
-  byteOffset: number,
-  bodyIndex: number,
-  viewOrigin: readonly [number, number, number] = [0, 0, 0],
-): void {
-  const view = new DataView(
-    out.buffer,
-    out.byteOffset + byteOffset,
-    WATER_MATERIAL_DRAW_DATA_BYTES,
-  );
-  view.setUint32(0, bodyIndex >>> 0, true);
-  view.setFloat32(4, viewOrigin[0], true);
-  view.setFloat32(8, viewOrigin[1], true);
-  view.setFloat32(12, viewOrigin[2], true);
+export interface WaterMaterialDrawSliceInput {
+  readonly bodyIndex: number;
+  readonly firstInstance?: number;
+  readonly numQuadsPerTileSide?: number;
+  readonly isQuadTree?: boolean;
+  readonly lodMorphingEnabled?: boolean;
+  readonly viewOriginM: Vec3;
+  readonly lodScale?: number;
+  readonly leafSizeM?: number;
+  readonly numDensities?: number;
+  readonly numQuadsLod0?: number;
+  readonly zoneIndex?: number;
+}
+
+export interface WaterTextureBindingSource {
+  readonly textureId?: TextureId;
+  readonly textureKey?: KernelResourceKey;
+}
+
+export interface WaterSamplerBindingSource {
+  readonly samplerId?: SamplerId;
+  readonly samplerKey?: KernelResourceKey;
 }
 
 export interface WaterDrawSurfaceTextures {
-  readonly waterInfoTexture?: { readonly textureId?: TextureId; readonly textureKey?: string };
-  readonly waterInfoSampler?: { readonly samplerId?: SamplerId; readonly samplerKey?: string };
-  readonly opaqueRawDepthTextureId?: TextureId | undefined;
-  readonly foamTextureKey: string;
-  readonly normalTextureKey: string;
-  readonly fluidTexture?: { readonly textureId?: TextureId; readonly textureKey?: string };
-  readonly oceanTexture?: { readonly textureId?: TextureId; readonly textureKey?: string };
-  readonly oceanFoamTexture?: { readonly textureId?: TextureId; readonly textureKey?: string };
+  readonly waterInfoTexture: WaterTextureBindingSource;
+  readonly waterInfoSampler?: WaterSamplerBindingSource;
+  readonly opaqueRawDepth?: WaterTextureBindingSource;
+  readonly foamTexture: WaterTextureBindingSource;
+  readonly normalTexture: WaterTextureBindingSource;
+  readonly fluidTexture?: WaterTextureBindingSource;
+  readonly fluidVelocityTexture?: WaterTextureBindingSource;
+  readonly fluidVelocitySampler?: WaterSamplerBindingSource;
+  readonly oceanTexture?: WaterTextureBindingSource;
+  readonly oceanFoamTexture?: WaterTextureBindingSource;
+  readonly normalSampler?: WaterSamplerBindingSource;
+  readonly foamSampler?: WaterSamplerBindingSource;
 }
 
-const GPU_BUFFER_USAGE_STORAGE_DST = 0x0088;
-const GPU_BUFFER_USAGE_UNIFORM_DST = 0x0048;
+/**
+ * Computes wave table upload signature across active bodies, including waveSet revision, maxWaveHeightM,
+ * and body maxWaveHeightOffsetM so runtime hot-reloads never stall (fixes V8-204).
+ */
+export function computeWaveUploadSignature(bodies: readonly WaterWaveUploadBody[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < bodies.length; i++) {
+    const body = bodies[i];
+    if (!body) continue;
+    const supportsWaves = isWaterBodyWaveSupported(body.bodyType);
+    const waveSet = supportsWaves ? body.waveSet : undefined;
+    const offsetM = body.maxWaveHeightOffsetM ?? 0;
+    if (waveSet === undefined) {
+      parts.push(`${body.bodyKey}:none:${offsetM}`);
+    } else {
+      parts.push(
+        `${body.bodyKey}:${waveSet.inputDigest}@${waveSet.revision ?? 0}:${waveSet.waves.length}:${waveSet.maxWaveHeightM}:${offsetM}`,
+      );
+    }
+  }
+  return parts.join('|');
+}
+
+/**
+ * Computes static WaterBodyData row layout signature, explicitly incorporating maxWaveHeightOffsetM,
+ * waveSet revision, and body constants (fixes V8-204).
+ */
+export function computeStaticWavePlanSignature(bodies: readonly WaterWaveUploadBody[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < bodies.length; i++) {
+    const body = bodies[i];
+    if (!body) continue;
+    const rowIndex = body.bodyRenderIndex ?? i + 1;
+    const waveSig =
+      body.waveSet === undefined
+        ? '0'
+        : `${body.waveSet.inputDigest}@${body.waveSet.revision ?? 0}:${body.waveSet.waves.length}:${body.waveSet.maxWaveHeightM}`;
+    parts.push(
+      [
+        rowIndex,
+        body.bodyKey,
+        body.bodyType,
+        body.waterZoneIndex,
+        body.bodyFlags,
+        body.targetWaveMaskDepthM,
+        body.fixedZHeightM,
+        body.fixedWaterDepthM,
+        body.maxFlowVelocityMPerSec ?? 10.24,
+        body.fixedVelocityMPerSec[0],
+        body.fixedVelocityMPerSec[1],
+        body.fixedVelocityMPerSec[2],
+        body.zOffsetM ?? 0,
+        body.maxWaveHeightOffsetM ?? 0,
+        waveSig,
+      ].join(':'),
+    );
+  }
+  return parts.join('|');
+}
+
+/**
+ * Updates per-frame timeSeconds, prevTimeSeconds, and effectiveMaxWaveHeightM (including maxWaveHeightOffsetM)
+ * in place on an existing bodyDataBytes buffer without rebuilding static wave tables (fixes V8-204).
+ */
+export function patchDynamicBodyRowsInPlace(
+  bodyDataBytes: Uint8Array,
+  bodies: readonly WaterWaveUploadBody[],
+): void {
+  const floatView = new Float32Array(
+    bodyDataBytes.buffer,
+    bodyDataBytes.byteOffset,
+    Math.floor(bodyDataBytes.byteLength / 4),
+  );
+  for (let i = 0; i < bodies.length; i++) {
+    const body = bodies[i];
+    if (!body) continue;
+    const rowIndex = Math.max(1, Math.trunc(body.bodyRenderIndex ?? i + 1));
+    const baseWord = rowIndex * 16;
+    if (baseWord + 15 >= floatView.length) continue;
+    const effectiveMaxWaveHeightM = waterBodyMaxWaveHeightM(
+      body.bodyType,
+      body.waveSet,
+      body.maxWaveHeightOffsetM ?? 0,
+    );
+    floatView[baseWord + 12] = body.timeSeconds;
+    floatView[baseWord + 13] = body.prevTimeSeconds;
+    floatView[baseWord + 14] = effectiveMaxWaveHeightM;
+  }
+}
+
+function packZoneUniformSlice(
+  targetBytes: Uint8Array,
+  byteOffset: number,
+  zone: WaterInfoDescriptorInput,
+): void {
+  const floatView = new Float32Array(targetBytes.buffer, targetBytes.byteOffset + byteOffset, 12);
+  const rightAxis = zone.rightAxisXZ ?? [1, 0];
+  const forwardAxis = zone.forwardAxisXZ ?? [0, 1];
+  floatView[0] = zone.locationXZ[0];
+  floatView[1] = zone.locationXZ[1];
+  floatView[2] = zone.extentXZ[0];
+  floatView[3] = zone.extentXZ[1];
+
+  floatView[4] = zone.heightExtentM[0];
+  floatView[5] = zone.heightExtentM[1];
+  floatView[6] = zone.groundMinYM;
+  floatView[7] = zone.hasWaterInfo ? (zone.isLocalOnlyTessellation ? 2.0 : 1.0) : 0.0;
+
+  floatView[8] = rightAxis[0];
+  floatView[9] = rightAxis[1];
+  floatView[10] = forwardAxis[0];
+  floatView[11] = forwardAxis[1];
+}
+
+function packDrawDataUniformSlice(
+  targetBytes: Uint8Array,
+  byteOffset: number,
+  slice: WaterMaterialDrawSliceInput,
+): void {
+  const u32View = new Uint32Array(targetBytes.buffer, targetBytes.byteOffset + byteOffset, 12);
+  const f32View = new Float32Array(targetBytes.buffer, targetBytes.byteOffset + byteOffset, 12);
+  const drawFlags =
+    (slice.isQuadTree === true ? WATER_DRAW_FLAGS.IS_QUADTREE : 0) |
+    (slice.lodMorphingEnabled !== false ? WATER_DRAW_FLAGS.LOD_MORPHING_ENABLED : 0);
+
+  u32View[0] = Math.max(0, Math.trunc(slice.bodyIndex)) >>> 0;
+  u32View[1] = Math.max(0, Math.trunc(slice.firstInstance ?? 0)) >>> 0;
+  u32View[2] = Math.max(0, Math.trunc(slice.numQuadsPerTileSide ?? 0)) >>> 0;
+  u32View[3] = drawFlags >>> 0;
+
+  f32View[4] = slice.viewOriginM[0];
+  f32View[5] = slice.viewOriginM[1];
+  f32View[6] = slice.viewOriginM[2];
+  f32View[7] = slice.lodScale ?? 1.0;
+
+  f32View[8] = slice.leafSizeM ?? 1.0;
+  u32View[9] = Math.max(1, Math.trunc(slice.numDensities ?? 1)) >>> 0;
+  u32View[10] = Math.max(1, Math.trunc(slice.numQuadsLod0 ?? slice.numQuadsPerTileSide ?? 1)) >>> 0;
+  u32View[11] = 0;
+}
+
+function packSimDescriptorSlice(
+  targetBytes: Uint8Array,
+  byteOffset: number,
+  sim: WaterSimDescriptorInput | undefined,
+): void {
+  const floatView = new Float32Array(
+    targetBytes.buffer,
+    targetBytes.byteOffset + byteOffset,
+    WATER_SIM_DESCRIPTOR_BYTES / 4,
+  );
+  const fluidGrid = sim?.fluidGridM ?? [0, 0, 0, 0];
+  const oceanMeta = sim?.oceanMeta ?? [0, 0, 0, 1];
+  floatView[0] = fluidGrid[0];
+  floatView[1] = fluidGrid[1];
+  floatView[2] = fluidGrid[2];
+  floatView[3] = fluidGrid[3];
+  floatView[4] = oceanMeta[0];
+  floatView[5] = oceanMeta[1];
+  floatView[6] = oceanMeta[2];
+  floatView[7] = oceanMeta[3];
+}
 
 interface ManagedGpuBuffer {
   id: BufferId | undefined;
-  capacity: number;
+  capacityBytes: number;
 }
 
-function ensureAndWriteBuffer(
-  assets: KernelAssetApi,
-  bufferSlot: ManagedGpuBuffer,
-  usage: number,
-  label: string,
-  bytes: Uint8Array,
-  minimumSize: number,
-): BufferId | undefined {
-  const neededBytes = Math.max(minimumSize, (bytes.byteLength + 15) & ~15);
-  if (bufferSlot.id === undefined || bufferSlot.capacity < neededBytes) {
-    if (bufferSlot.id !== undefined) assets.destroyBuffer(bufferSlot.id);
-    let nextCapacity = Math.max(minimumSize, bufferSlot.capacity || minimumSize);
-    while (nextCapacity < neededBytes) nextCapacity *= 2;
-    const created = assets.createBuffer({ size: nextCapacity, usage, label });
-    bufferSlot.id = created.ok ? created.value : undefined;
-    bufferSlot.capacity = created.ok ? nextCapacity : 0;
-    if (!created.ok) return undefined;
+export interface WaterMaterialFrameUploadInput {
+  readonly bodies: readonly WaterWaveUploadBody[];
+  readonly zones: readonly WaterInfoDescriptorInput[];
+  readonly drawSlices: readonly WaterMaterialDrawSliceInput[];
+  readonly meshInstances?: WaterMeshInstanceDrawUpload;
+  readonly exclusionVolumeBytes?: Uint8Array | undefined;
+  readonly simDescriptor?: WaterSimDescriptorInput;
+  /** Per-draw 256B-aligned WaterSimDescriptor slices isolating fluidGrid per water body ([P1-04]). */
+  readonly simSlices?: readonly WaterSimDescriptorInput[];
+}
+
+function pushTextureBinding(
+  bindings: KernelStandardMaterialCustomBinding[],
+  slot: number,
+  source: WaterTextureBindingSource,
+): void {
+  if (source.textureId !== undefined) {
+    bindings.push({ binding: slot, kind: 'texture', textureId: source.textureId });
+  } else if (source.textureKey !== undefined) {
+    bindings.push({ binding: slot, kind: 'texture', textureKey: source.textureKey });
   }
-  const id = bufferSlot.id;
-  if (id === undefined) return undefined;
-  if (bytes.byteLength > 0) {
-    let aligned = bytes;
-    if ((bytes.byteLength & 3) !== 0) {
-      aligned = new Uint8Array((bytes.byteLength + 3) & ~3);
-      aligned.set(bytes);
-    }
-    assets.writeBuffer(id, 0, aligned);
+}
+
+function pushSamplerBinding(
+  bindings: KernelStandardMaterialCustomBinding[],
+  slot: number,
+  source: WaterSamplerBindingSource | undefined,
+  fallbackId: SamplerId | undefined,
+): void {
+  if (source?.samplerId !== undefined) {
+    bindings.push({ binding: slot, kind: 'sampler', samplerId: source.samplerId });
+  } else if (source?.samplerKey !== undefined) {
+    bindings.push({ binding: slot, kind: 'sampler', samplerKey: source.samplerKey });
+  } else if (fallbackId !== undefined) {
+    bindings.push({ binding: slot, kind: 'sampler', samplerId: fallbackId });
   }
-  return id;
 }
 
-function computeFnv1aPairDigest(first: Uint8Array, second: Uint8Array): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < first.byteLength; i++) {
-    hash = Math.imul(hash ^ (first[i] as number), 0x01000193);
-  }
-  for (let i = 0; i < second.byteLength; i++) {
-    hash = Math.imul(hash ^ (second[i] as number), 0x01000193);
-  }
-  return `${first.byteLength}:${second.byteLength}:${hash >>> 0}`;
-}
+const DEFAULT_ZONE_DESCRIPTOR: WaterInfoDescriptorInput = Object.freeze({
+  locationXZ: Object.freeze([0, 0] as const),
+  extentXZ: Object.freeze([0, 0] as const),
+  heightExtentM: Object.freeze([0, 0] as const),
+  groundMinYM: 0,
+  hasWaterInfo: false,
+});
 
-function computeWaveUploadSignature(
-  bodies: readonly WaterWaveUploadBody[],
-  waveByteLength: number,
-): string {
-  const parts: string[] = [String(waveByteLength)];
-  for (const body of bodies) {
-    parts.push(
-      `${body.worldIdentity}|${body.bodyGuid}|${body.supportsWaves ? 1 : 0}|${body.waveSetGuid ?? ''}|${body.waveSet.inputDigest}`,
-    );
-  }
-  parts.sort();
-  return parts.join(';');
-}
+const DEFAULT_DRAW_SLICE: WaterMaterialDrawSliceInput = Object.freeze({
+  bodyIndex: 0,
+  viewOriginM: Object.freeze([0, 0, 0] as const),
+});
 
-const bakedGridObjectIds = new WeakMap<object, number>();
-let nextBakedGridObjectId = 1;
-
-function getBakedGridIdentityToken(bakedGrid: object): number {
-  let id = bakedGridObjectIds.get(bakedGrid);
-  if (id === undefined) {
-    id = nextBakedGridObjectId++;
-    bakedGridObjectIds.set(bakedGrid, id);
-  }
-  return id;
-}
-
-function describeHeightSourceStaticIdentity(body: WaterWaveUploadBody): string {
-  const hs = body.heightSource;
-  if (hs.kind === 'fixed') return 'fixed';
-  if (hs.kind === 'water-info') return `water-info:${hs.zoneIndex}:${hs.slice}`;
-  const grid = body.bakedGrid;
-  if (!grid) return `baked:${hs.zoneIndex}:${hs.slice}:none`;
-  const gridToken = getBakedGridIdentityToken(grid);
-  const sampleToken = getBakedGridIdentityToken(grid.samples as unknown as object);
-  return `baked:${hs.zoneIndex}:${hs.slice}:${gridToken}:${sampleToken}:${grid.samples.length}`;
-}
-
-function computeStaticWavePlanSignature(
-  bodies: readonly WaterWaveUploadBody[],
-): string | undefined {
-  const parts: string[] = [];
-  for (const body of bodies) {
-    const hs = body.heightSource;
-    const finite =
-      Number.isFinite(body.timeSeconds) &&
-      Number.isFinite(body.previousTimeSeconds) &&
-      Number.isFinite(body.baseHeightM) &&
-      Number.isFinite(body.tileOriginWorldXZ[0]) &&
-      Number.isFinite(body.tileOriginWorldXZ[1]) &&
-      body.tileLengthM > 0 &&
-      Number.isFinite(body.tileLengthM) &&
-      Number.isFinite(hs.fixedHeightM) &&
-      Number.isFinite(hs.fixedDepthM) &&
-      Number.isFinite(hs.fixedVelocityXZ[0]) &&
-      Number.isFinite(hs.fixedVelocityXZ[1]);
-    if (!finite) return undefined;
-
-    const ownerKey = waterBodyOwnerKey(
-      body.worldIdentity,
-      body.bodyGuid,
-      body.bodyGeneration,
-      body.zoneGeneration,
-    );
-    parts.push(
-      [
-        ownerKey,
-        body.supportsWaves ? 1 : 0,
-        body.usesFlatSurfaceHeight ? 1 : 0,
-        body.meshEdgeOverlayEnabled ? 1 : 0,
-        body.tileLengthM,
-        body.waveSetGuid ?? '',
-        body.waveSet.inputDigest,
-        body.waveSet.waves.length,
-        body.waveSet.depthMaskM,
-        body.waveSet.maxWaveHeightM,
-        describeHeightSourceStaticIdentity(body),
-        body.dynamicBoundsCenterExtentXZ ? body.dynamicBoundsCenterExtentXZ.join(',') : '',
-      ].join('|'),
-    );
-  }
-  return parts.join(';');
-}
-
-function patchDynamicBodyRowsInPlace(
-  bodyStaging: Uint8Array,
-  plan: WaterWaveUploadPlan,
-  bodies: readonly WaterWaveUploadBody[],
-): boolean {
-  const view = new DataView(bodyStaging.buffer, bodyStaging.byteOffset, bodyStaging.byteLength);
-  for (const body of bodies) {
-    const ownerKey = waterBodyOwnerKey(
-      body.worldIdentity,
-      body.bodyGuid,
-      body.bodyGeneration,
-      body.zoneGeneration,
-    );
-    const rowIndex = plan.bodyIndices.get(ownerKey);
-    if (rowIndex === undefined) return false;
-    const highX = Math.floor(body.tileOriginWorldXZ[0] / body.tileLengthM + 0.5) * body.tileLengthM;
-    const highZ = Math.floor(body.tileOriginWorldXZ[1] / body.tileLengthM + 0.5) * body.tileLengthM;
-    const byteBase = rowIndex * WATER_BODY_DATA_STRIDE_BYTES;
-    const hs = body.heightSource;
-    view.setFloat32(byteBase + 16, body.timeSeconds, true);
-    view.setFloat32(byteBase + 20, body.previousTimeSeconds, true);
-    view.setFloat32(byteBase + 32, highX, true);
-    view.setFloat32(byteBase + 36, highZ, true);
-    view.setFloat32(byteBase + 48, body.tileOriginWorldXZ[0] - highX, true);
-    view.setFloat32(byteBase + 52, body.tileOriginWorldXZ[1] - highZ, true);
-    view.setFloat32(byteBase + 72, body.baseHeightM, true);
-    view.setFloat32(byteBase + 80, hs.fixedHeightM, true);
-    view.setFloat32(byteBase + 84, hs.fixedDepthM, true);
-    view.setFloat32(byteBase + 88, hs.fixedVelocityXZ[0], true);
-    view.setFloat32(byteBase + 92, hs.fixedVelocityXZ[1], true);
-  }
-  return true;
-}
-
-function resolveTextureBinding(
-  binding: number,
-  reference: { readonly textureId?: TextureId; readonly textureKey?: string } | undefined,
-  fallbackKey: string,
-): KernelStandardMaterialCustomBinding {
-  return reference?.textureId !== undefined
-    ? { binding, kind: 'texture', textureId: reference.textureId }
-    : { binding, kind: 'texture', textureKey: reference?.textureKey ?? fallbackKey };
-}
-
-function createEmptyMeshInstanceBytes(): Uint8Array {
-  const emptyRecord = new Uint8Array(WATER_MESH_INSTANCE_STRIDE_BYTES);
-  const emptyCoverage = new Uint8Array(0);
-  return buildWaterMeshInstanceUpload([
-    {
-      drawKey: WATER_BODY_ONLY_BINDING_KEY,
-      bodyGuid: WATER_BODY_ONLY_BINDING_KEY,
-      bodyGeneration: 0,
-      zoneGeneration: 0,
-      viewIdentity: 'primary',
-      transitionTargets: [],
-      bytes: emptyRecord,
-      coverageBytes: emptyCoverage,
-      layout: createWaterMeshLayoutReceipt(emptyRecord, emptyCoverage),
-    },
-  ]).bytes;
-}
-
+/**
+ * Pooled GPU resource manager for @group(1) Water SLW bindings.
+ * - Eliminates bloated bakedSamples / coverageRings SSBOs (strictly 3 SSBOs in @group(1));
+ * - Guarantees a 1x1 depth32float fallback texture on @binding(10) when opaqueRawDepth is absent (fixes V8-403);
+ * - Automatically invalidates stale handles across GPU Device Lost / KernelAssetApi replacement;
+ * - Provides idempotent clear() / dispose() releasing all owned GPU buffers, sampler, and depth fallback texture.
+ */
 export class WaterKernelMaterialFramePool {
-  private readonly bodyBuffer: ManagedGpuBuffer = { id: undefined, capacity: 0 };
-  private readonly waveBuffer: ManagedGpuBuffer = { id: undefined, capacity: 0 };
-  private readonly infoDescriptorBuffer: ManagedGpuBuffer = { id: undefined, capacity: 0 };
-  private readonly drawDataBuffer: ManagedGpuBuffer = { id: undefined, capacity: 0 };
-  private readonly meshInstanceBuffer: ManagedGpuBuffer = { id: undefined, capacity: 0 };
-  private readonly bakedDescriptorBuffer: ManagedGpuBuffer = { id: undefined, capacity: 0 };
-  private readonly bakedSamplesBuffer: ManagedGpuBuffer = { id: undefined, capacity: 0 };
-  private bodyStaging = new Uint8Array(WATER_BODY_DATA_STRIDE_BYTES * 8);
-  private drawStaging = new Uint8Array(WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES * 8);
-  private infoStaging = new Uint8Array(WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES * 8);
-  private readonly emptyMeshBytes = createEmptyMeshInstanceBytes();
-  private meshInstancesUploaded = false;
-  private lastStaticPlanSignature: string | undefined;
-  private lastWaveSignature: string | undefined;
-  private lastBakedSignature: string | undefined;
-  private lastPlan: WaterWaveUploadPlan | undefined;
+  private boundAssets: KernelAssetApi | undefined;
+  private boundNativeDevice: unknown;
 
-  get currentPlan(): WaterWaveUploadPlan | undefined {
-    return this.lastPlan;
+  private readonly bodyBuffer: ManagedGpuBuffer = { id: undefined, capacityBytes: 0 };
+  private readonly waveBuffer: ManagedGpuBuffer = { id: undefined, capacityBytes: 0 };
+  private readonly instanceBuffer: ManagedGpuBuffer = { id: undefined, capacityBytes: 0 };
+  private readonly exclusionBuffer: ManagedGpuBuffer = { id: undefined, capacityBytes: 0 };
+  private readonly zoneUniformBuffer: ManagedGpuBuffer = { id: undefined, capacityBytes: 0 };
+  private readonly drawUniformBuffer: ManagedGpuBuffer = { id: undefined, capacityBytes: 0 };
+  private readonly simUniformBuffer: ManagedGpuBuffer = { id: undefined, capacityBytes: 0 };
+
+  private waterInfoSamplerId: SamplerId | undefined;
+  private linearRepeatSamplerId: SamplerId | undefined;
+  private opaqueDepthFallbackTexId: TextureId | undefined;
+
+  private cachedStaticSignature: string | undefined;
+  private cachedWaveSignature: string | undefined;
+  private cachedPlan: WaterWaveUploadPlan | undefined;
+  private zoneSliceCount = 1;
+  private drawSliceCount = 1;
+  private simSliceCount = 1;
+  private instanceBufferBytes = WATER_MESH_INSTANCE_STRIDE_BYTES;
+  private exclusionBufferBytes = WATER_EXCLUSION_VOLUME_STRIDE_BYTES;
+
+  private syncDeviceIdentity(assets: KernelAssetApi): void {
+    const nativeDevice = assets.nativeGpuDevice?.();
+    if (this.boundAssets === assets && this.boundNativeDevice === nativeDevice) {
+      return;
+    }
+    if (this.boundAssets !== undefined && this.boundAssets === assets) {
+      // Same KernelAssetApi wrapper after native GPUDevice lost/recreated: drop stale handles without double-freeing old device
+      this.resetHandlesOnly();
+    } else if (this.boundAssets !== undefined) {
+      this.clear();
+    }
+    this.boundAssets = assets;
+    this.boundNativeDevice = nativeDevice;
   }
 
-  private uploadStaticWaveAndBakedBuffers(
+  private resetHandlesOnly(): void {
+    this.bodyBuffer.id = undefined;
+    this.bodyBuffer.capacityBytes = 0;
+    this.waveBuffer.id = undefined;
+    this.waveBuffer.capacityBytes = 0;
+    this.instanceBuffer.id = undefined;
+    this.instanceBuffer.capacityBytes = 0;
+    this.exclusionBuffer.id = undefined;
+    this.exclusionBuffer.capacityBytes = 0;
+    this.zoneUniformBuffer.id = undefined;
+    this.zoneUniformBuffer.capacityBytes = 0;
+    this.drawUniformBuffer.id = undefined;
+    this.drawUniformBuffer.capacityBytes = 0;
+    this.simUniformBuffer.id = undefined;
+    this.simUniformBuffer.capacityBytes = 0;
+    this.waterInfoSamplerId = undefined;
+    this.linearRepeatSamplerId = undefined;
+    this.opaqueDepthFallbackTexId = undefined;
+    this.cachedStaticSignature = undefined;
+    this.cachedWaveSignature = undefined;
+    this.cachedPlan = undefined;
+  }
+
+  private writePooledBuffer(
+    assets: KernelAssetApi,
+    slot: ManagedGpuBuffer,
+    usage: number,
+    bytes: Uint8Array,
+    label: string,
+  ): BufferId | undefined {
+    const requiredBytes = Math.max(16, Math.ceil(bytes.byteLength / 16) * 16);
+    if (slot.id === undefined || slot.capacityBytes < requiredBytes) {
+      if (slot.id !== undefined) {
+        assets.destroyBuffer(slot.id);
+        slot.id = undefined;
+        slot.capacityBytes = 0;
+      }
+      const nextCapacity = Math.max(requiredBytes, 256);
+      const created = assets.createBuffer({
+        size: nextCapacity,
+        usage: usage | GPU_BUF_COPY_DST,
+        label,
+      });
+      if (!created.ok) return undefined;
+      slot.id = created.value;
+      slot.capacityBytes = nextCapacity;
+    }
+    const written = assets.writeBuffer(slot.id, 0, bytes);
+    if (!written.ok) return undefined;
+    return slot.id;
+  }
+
+  private ensureSamplersAndFallbacks(assets: KernelAssetApi): boolean {
+    if (this.waterInfoSamplerId === undefined) {
+      const samplerRes = assets.createSampler({
+        magFilter: 'linear',
+        minFilter: 'linear',
+        mipmapFilter: 'nearest',
+        addressModeU: 'clamp-to-edge',
+        addressModeV: 'clamp-to-edge',
+        label: 'water-info-linear-clamp-sampler',
+      });
+      if (!samplerRes.ok) return false;
+      this.waterInfoSamplerId = samplerRes.value;
+    }
+    if (this.linearRepeatSamplerId === undefined) {
+      const repeatRes = assets.createSampler({
+        magFilter: 'linear',
+        minFilter: 'linear',
+        mipmapFilter: 'linear',
+        addressModeU: 'repeat',
+        addressModeV: 'repeat',
+        label: 'water-surface-linear-repeat-sampler',
+      });
+      if (!repeatRes.ok) return false;
+      this.linearRepeatSamplerId = repeatRes.value;
+    }
+    // V8-403 fix: 1x1 depth32float dummy texture so @group(1) @binding(10) is never omitted
+    if (this.opaqueDepthFallbackTexId === undefined) {
+      const depthRes = assets.createTexture({
+        width: 1,
+        height: 1,
+        mipLevelCount: 1,
+        format: TEXTURE_FORMAT_DEPTH32_FLOAT,
+        usage: DEPTH_FALLBACK_TEXTURE_USAGE,
+        label: 'water-opaque-raw-depth-fallback-1x1',
+      });
+      if (!depthRes.ok) return false;
+      this.opaqueDepthFallbackTexId = depthRes.value;
+    }
+    return true;
+  }
+
+  private uploadWaveAndBodyBuffers(
     assets: KernelAssetApi,
     bodies: readonly WaterWaveUploadBody[],
-    plan: WaterWaveUploadPlan,
-  ): void {
-    const waveSignature = computeWaveUploadSignature(bodies, plan.waveBuffer.byteLength);
-    if (this.waveBuffer.id === undefined || waveSignature !== this.lastWaveSignature) {
-      const waveBytes = plan.waveBuffer.byteLength > 0 ? plan.waveBuffer : new Uint8Array(48);
-      if (
-        ensureAndWriteBuffer(
+  ): WaterWaveUploadPlan | undefined {
+    const nextWaveSig = computeWaveUploadSignature(bodies);
+    const nextStaticSig = computeStaticWavePlanSignature(bodies);
+
+    let plan = this.cachedPlan;
+    const waveChanged = nextWaveSig !== this.cachedWaveSignature || plan === undefined;
+    const staticChanged = nextStaticSig !== this.cachedStaticSignature || plan === undefined;
+
+    if (waveChanged || staticChanged || plan === undefined) {
+      const built = buildWaterWaveUploadPlan(bodies);
+      if (!built.ok) return undefined;
+      plan = built.value;
+      this.cachedPlan = plan;
+      this.cachedStaticSignature = nextStaticSig;
+      if (waveChanged || this.waveBuffer.id === undefined) {
+        const waveId = this.writePooledBuffer(
           assets,
           this.waveBuffer,
-          GPU_BUFFER_USAGE_STORAGE_DST,
-          'water.frame.gerstner-waves',
-          waveBytes,
-          48,
-        ) !== undefined
-      ) {
-        this.lastWaveSignature = waveSignature;
+          GPU_BUF_STORAGE,
+          plan.waveDataBytes,
+          'water-gerstner-waves-ssbo',
+        );
+        if (waveId === undefined) return undefined;
+        this.cachedWaveSignature = nextWaveSig;
       }
+    } else {
+      patchDynamicBodyRowsInPlace(plan.bodyDataBytes, bodies);
     }
 
-    const bakedSignature = computeFnv1aPairDigest(
-      plan.bakedDescriptorBuffer,
-      plan.bakedSamplesBuffer,
+    const bodyId = this.writePooledBuffer(
+      assets,
+      this.bodyBuffer,
+      GPU_BUF_STORAGE,
+      plan.bodyDataBytes,
+      'water-body-data-ssbo',
     );
-    if (
-      this.bakedDescriptorBuffer.id === undefined ||
-      this.bakedSamplesBuffer.id === undefined ||
-      bakedSignature !== this.lastBakedSignature
-    ) {
-      const descriptorId = ensureAndWriteBuffer(
-        assets,
-        this.bakedDescriptorBuffer,
-        GPU_BUFFER_USAGE_STORAGE_DST,
-        'water.frame.baked-descriptors',
-        plan.bakedDescriptorBuffer,
-        WATER_BAKED_DESCRIPTOR_STRIDE_BYTES,
-      );
-      const sampleBytes =
-        plan.bakedSamplesBuffer.byteLength > 0 ? plan.bakedSamplesBuffer : new Uint8Array(16);
-      const samplesId = ensureAndWriteBuffer(
-        assets,
-        this.bakedSamplesBuffer,
-        GPU_BUFFER_USAGE_STORAGE_DST,
-        'water.frame.baked-samples',
-        sampleBytes,
-        16,
-      );
-      if (descriptorId !== undefined && samplesId !== undefined) {
-        this.lastBakedSignature = bakedSignature;
-      }
-    }
+    return bodyId !== undefined ? plan : undefined;
   }
 
-  private resolveAndStagePlan(
+  private uploadZoneAndDrawUniforms(
     assets: KernelAssetApi,
-    bodies: readonly WaterWaveUploadBody[],
-  ): { plan: WaterWaveUploadPlan; bodyBytesLength: number } | undefined {
-    const staticSignature = computeStaticWavePlanSignature(bodies);
-    if (
-      staticSignature !== undefined &&
-      staticSignature === this.lastStaticPlanSignature &&
-      this.lastPlan !== undefined &&
-      this.waveBuffer.id !== undefined &&
-      this.bakedDescriptorBuffer.id !== undefined &&
-      this.bakedSamplesBuffer.id !== undefined &&
-      patchDynamicBodyRowsInPlace(this.bodyStaging, this.lastPlan, bodies)
-    ) {
-      return { plan: this.lastPlan, bodyBytesLength: this.lastPlan.bodyBuffer.byteLength };
+    input: WaterMaterialFrameUploadInput,
+  ): boolean {
+    const zones = input.zones.length > 0 ? input.zones : [DEFAULT_ZONE_DESCRIPTOR];
+    this.zoneSliceCount = zones.length;
+    const zoneBytes = new Uint8Array(zones.length * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES);
+    for (let i = 0; i < zones.length; i++) {
+      const zone = zones[i];
+      if (zone) packZoneUniformSlice(zoneBytes, i * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES, zone);
     }
+    const zoneBufId = this.writePooledBuffer(
+      assets,
+      this.zoneUniformBuffer,
+      GPU_BUF_UNIFORM,
+      zoneBytes,
+      'water-zone-uniform-ubo',
+    );
+    if (zoneBufId === undefined) return false;
 
-    const planResult = buildWaterWaveUploadPlan(bodies);
-    if (!planResult.ok) return undefined;
-    const plan = planResult.value;
-    this.lastPlan = plan;
-    this.lastStaticPlanSignature = staticSignature;
-    if (this.bodyStaging.byteLength < plan.bodyBuffer.byteLength) {
-      this.bodyStaging = new Uint8Array(plan.bodyBuffer.byteLength);
+    const drawSlices = input.drawSlices.length > 0 ? input.drawSlices : [DEFAULT_DRAW_SLICE];
+    this.drawSliceCount = drawSlices.length;
+    const drawBytes = new Uint8Array(drawSlices.length * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES);
+    for (let i = 0; i < drawSlices.length; i++) {
+      const slice = drawSlices[i];
+      if (slice) {
+        packDrawDataUniformSlice(drawBytes, i * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES, slice);
+      }
     }
-    this.bodyStaging.set(plan.bodyBuffer, 0);
-    this.uploadStaticWaveAndBakedBuffers(assets, bodies, plan);
-    return { plan, bodyBytesLength: plan.bodyBuffer.byteLength };
+    const drawBufId = this.writePooledBuffer(
+      assets,
+      this.drawUniformBuffer,
+      GPU_BUF_UNIFORM,
+      drawBytes,
+      'water-material-draw-data-ubo',
+    );
+    return drawBufId !== undefined;
+  }
+
+  private uploadInstanceExclusionAndSimBuffers(
+    assets: KernelAssetApi,
+    input: WaterMaterialFrameUploadInput,
+  ): boolean {
+    const rawInstances = input.meshInstances?.instanceBytes;
+    const instanceUploadBytes =
+      rawInstances !== undefined && rawInstances.byteLength >= WATER_MESH_INSTANCE_STRIDE_BYTES
+        ? rawInstances
+        : new Uint8Array(WATER_MESH_INSTANCE_STRIDE_BYTES);
+    this.instanceBufferBytes = instanceUploadBytes.byteLength;
+    const instBufId = this.writePooledBuffer(
+      assets,
+      this.instanceBuffer,
+      GPU_BUF_STORAGE,
+      instanceUploadBytes,
+      'water-mesh-instances-ssbo',
+    );
+    if (instBufId === undefined) return false;
+
+    const rawExclusions = input.exclusionVolumeBytes;
+    const exclusionUploadBytes =
+      rawExclusions !== undefined && rawExclusions.byteLength >= WATER_EXCLUSION_VOLUME_STRIDE_BYTES
+        ? rawExclusions
+        : new Uint8Array(WATER_EXCLUSION_VOLUME_STRIDE_BYTES);
+    this.exclusionBufferBytes = exclusionUploadBytes.byteLength;
+    const exclBufId = this.writePooledBuffer(
+      assets,
+      this.exclusionBuffer,
+      GPU_BUF_STORAGE,
+      exclusionUploadBytes,
+      'water-exclusion-volumes-ssbo',
+    );
+    if (exclBufId === undefined) return false;
+
+    const simSlices =
+      input.simSlices !== undefined && input.simSlices.length > 0
+        ? input.simSlices
+        : [input.simDescriptor ?? {}];
+    this.simSliceCount = simSlices.length;
+    const simBytes = new Uint8Array(simSlices.length * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES);
+    for (let i = 0; i < simSlices.length; i++) {
+      packSimDescriptorSlice(simBytes, i * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES, simSlices[i]);
+    }
+    const simBufId = this.writePooledBuffer(
+      assets,
+      this.simUniformBuffer,
+      GPU_BUF_UNIFORM,
+      simBytes,
+      'water-sim-descriptor-ubo',
+    );
+    return simBufId !== undefined;
   }
 
   uploadFrame(
     assets: KernelAssetApi,
-    bodies: readonly WaterWaveUploadBody[],
-    perBodyInfo: readonly (WaterInfoDescriptorInput | undefined)[],
-    viewOrigin: readonly [number, number, number] = [0, 0, 0],
-    meshDraws?: readonly WaterMeshInstanceDrawUpload[],
+    input: WaterMaterialFrameUploadInput,
   ): WaterWaveUploadPlan | undefined {
-    if (bodies.length === 0) return undefined;
-    const resolved = this.resolveAndStagePlan(assets, bodies);
-    if (!resolved) return undefined;
-    const { plan, bodyBytesLength } = resolved;
+    this.syncDeviceIdentity(assets);
+    if (!this.ensureSamplersAndFallbacks(assets)) return undefined;
 
-    ensureAndWriteBuffer(
-      assets,
-      this.bodyBuffer,
-      GPU_BUFFER_USAGE_STORAGE_DST,
-      'water.frame.body-data',
-      this.bodyStaging.subarray(0, bodyBytesLength),
-      WATER_BODY_DATA_STRIDE_BYTES,
-    );
+    const plan = this.uploadWaveAndBodyBuffers(assets, input.bodies);
+    if (plan === undefined) return undefined;
+    if (!this.uploadZoneAndDrawUniforms(assets, input)) return undefined;
+    if (!this.uploadInstanceExclusionAndSimBuffers(assets, input)) return undefined;
 
-    const strideTotal = Math.max(1, bodies.length) * WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES;
-    if (this.drawStaging.byteLength < strideTotal) {
-      this.drawStaging = new Uint8Array(strideTotal);
-      this.infoStaging = new Uint8Array(strideTotal);
-    }
-    this.drawStaging.fill(0, 0, strideTotal);
-    this.infoStaging.fill(0, 0, strideTotal);
-
-    for (let index = 0; index < bodies.length; index++) {
-      const body = bodies[index] as WaterWaveUploadBody;
-      const ownerKey = waterBodyOwnerKey(
-        body.worldIdentity,
-        body.bodyGuid,
-        body.bodyGeneration,
-        body.zoneGeneration,
-      );
-      const bodyRowIndex = plan.bodyIndices.get(ownerKey) ?? index;
-      const byteOffset = index * WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES;
-      writeWaterMaterialDrawDataBytes(this.drawStaging, byteOffset, bodyRowIndex, viewOrigin);
-      writeWaterInfoDescriptorBytes(this.infoStaging, byteOffset, perBodyInfo[index]);
-    }
-
-    ensureAndWriteBuffer(
-      assets,
-      this.drawDataBuffer,
-      GPU_BUFFER_USAGE_UNIFORM_DST,
-      'water.frame.draw-data',
-      this.drawStaging.subarray(0, strideTotal),
-      WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES,
-    );
-    ensureAndWriteBuffer(
-      assets,
-      this.infoDescriptorBuffer,
-      GPU_BUFFER_USAGE_UNIFORM_DST,
-      'water.frame.info-descriptor',
-      this.infoStaging.subarray(0, strideTotal),
-      WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES,
-    );
-
-    const meshBytes =
-      meshDraws && meshDraws.length > 0 ? buildWaterMeshInstanceUpload(meshDraws).bytes : undefined;
-    if (
-      meshBytes !== undefined ||
-      !this.meshInstancesUploaded ||
-      this.meshInstanceBuffer.id === undefined
-    ) {
-      ensureAndWriteBuffer(
-        assets,
-        this.meshInstanceBuffer,
-        GPU_BUFFER_USAGE_STORAGE_DST,
-        'water.frame.mesh-instances',
-        meshBytes ?? this.emptyMeshBytes,
-        WATER_MESH_INSTANCE_STRIDE_BYTES,
-      );
-      this.meshInstancesUploaded = true;
-    }
     return plan;
   }
 
-  buildMaterialBindings(
-    drawOrdinal: number,
-    textures: WaterDrawSurfaceTextures,
-    defaultNormalKey: string,
-    defaultBathymetryKey: string,
-    compactFallback = false,
-  ): readonly KernelStandardMaterialCustomBinding[] {
-    const sliceOffset = drawOrdinal * WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES;
-    const bindings: KernelStandardMaterialCustomBinding[] = [];
-    const appendBuffer = (binding: number, slot: ManagedGpuBuffer, size?: number) => {
-      if (slot.id === undefined) return;
-      bindings.push(
-        size === undefined
-          ? { binding, kind: 'buffer', bufferId: slot.id }
-          : { binding, kind: 'buffer', bufferId: slot.id, offset: sliceOffset, size },
-      );
-    };
+  getBodyDataBufferId(): BufferId | undefined {
+    return this.bodyBuffer.id;
+  }
 
-    if (!compactFallback) {
-      appendBuffer(WATER_MATERIAL_GROUP1_SLOTS.bodyData, this.bodyBuffer);
-      appendBuffer(WATER_MATERIAL_GROUP1_SLOTS.waves, this.waveBuffer);
+  getWaveDataBufferId(): BufferId | undefined {
+    return this.waveBuffer.id;
+  }
+
+  getMeshInstanceBufferId(): BufferId | undefined {
+    return this.instanceBuffer.id;
+  }
+
+  getOpaqueDepthFallbackTextureId(): TextureId | undefined {
+    return this.opaqueDepthFallbackTexId;
+  }
+
+  /**
+   * Builds complete @group(1) custom bindings for one SLW draw group.
+   * Always binds @binding(10) opaqueRawDepth using the owned 1x1 depth32float dummy when absent (fixes V8-403).
+   */
+  buildMaterialBindings(
+    drawSliceIndex: number,
+    zoneSliceIndex: number,
+    textures: WaterDrawSurfaceTextures,
+    extraBindings: readonly KernelStandardMaterialCustomBinding[] = [],
+  ): readonly KernelStandardMaterialCustomBinding[] {
+    if (
+      this.bodyBuffer.id === undefined ||
+      this.waveBuffer.id === undefined ||
+      this.zoneUniformBuffer.id === undefined ||
+      this.drawUniformBuffer.id === undefined ||
+      this.instanceBuffer.id === undefined ||
+      this.exclusionBuffer.id === undefined ||
+      this.simUniformBuffer.id === undefined
+    ) {
+      return [];
     }
-    bindings.push(
-      resolveTextureBinding(
-        WATER_MATERIAL_GROUP1_SLOTS.waterInfo,
-        textures.waterInfoTexture,
-        defaultBathymetryKey,
-      ),
+
+    const clampedZoneIdx = Math.max(
+      0,
+      Math.min(this.zoneSliceCount - 1, Math.trunc(zoneSliceIndex)),
     );
-    if (textures.waterInfoSampler?.samplerId !== undefined) {
-      bindings.push({
-        binding: WATER_MATERIAL_GROUP1_SLOTS.waterInfoSampler,
-        kind: 'sampler',
-        samplerId: textures.waterInfoSampler.samplerId,
-      });
-    } else if (textures.waterInfoSampler?.samplerKey !== undefined) {
-      bindings.push({
-        binding: WATER_MATERIAL_GROUP1_SLOTS.waterInfoSampler,
-        kind: 'sampler',
-        samplerKey: textures.waterInfoSampler.samplerKey,
-      });
-    }
-    appendBuffer(
-      WATER_MATERIAL_GROUP1_SLOTS.waterInfoDescriptor,
-      this.infoDescriptorBuffer,
-      WATER_INFO_DESCRIPTOR_BYTES,
+    const clampedDrawIdx = Math.max(
+      0,
+      Math.min(this.drawSliceCount - 1, Math.trunc(drawSliceIndex)),
     );
-    appendBuffer(
-      WATER_MATERIAL_GROUP1_SLOTS.drawData,
-      this.drawDataBuffer,
-      WATER_MATERIAL_DRAW_DATA_BYTES,
+    const clampedSimIdx = Math.max(0, Math.min(this.simSliceCount - 1, Math.trunc(drawSliceIndex)));
+    const bodyBytes = this.cachedPlan?.bodyDataBytes.byteLength ?? WATER_BODY_DATA_STRIDE_BYTES;
+    const waveBytes = this.cachedPlan?.waveDataBytes.byteLength ?? WATER_GERSTNER_WAVE_STRIDE_BYTES;
+
+    const bindings: KernelStandardMaterialCustomBinding[] = [
+      {
+        binding: WATER_MATERIAL_GROUP1_SLOTS.bodyData,
+        kind: 'buffer',
+        bufferId: this.bodyBuffer.id,
+        offset: 0,
+        size: bodyBytes,
+      },
+      {
+        binding: WATER_MATERIAL_GROUP1_SLOTS.waves,
+        kind: 'buffer',
+        bufferId: this.waveBuffer.id,
+        offset: 0,
+        size: waveBytes,
+      },
+      {
+        binding: WATER_MATERIAL_GROUP1_SLOTS.waterInfoDescriptor,
+        kind: 'buffer',
+        bufferId: this.zoneUniformBuffer.id,
+        offset: clampedZoneIdx * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES,
+        size: WATER_ZONE_UNIFORM_BYTES,
+      },
+      {
+        binding: WATER_MATERIAL_GROUP1_SLOTS.drawData,
+        kind: 'buffer',
+        bufferId: this.drawUniformBuffer.id,
+        offset: clampedDrawIdx * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES,
+        size: WATER_MATERIAL_DRAW_DATA_BYTES,
+      },
+      {
+        binding: WATER_MATERIAL_GROUP1_SLOTS.waterMeshInstances,
+        kind: 'buffer',
+        bufferId: this.instanceBuffer.id,
+        offset: 0,
+        size: this.instanceBufferBytes,
+      },
+      {
+        binding: WATER_MATERIAL_GROUP1_SLOTS.exclusionVolumes,
+        kind: 'buffer',
+        bufferId: this.exclusionBuffer.id,
+        offset: 0,
+        size: this.exclusionBufferBytes,
+      },
+      {
+        binding: WATER_MATERIAL_GROUP1_SLOTS.simDescriptor,
+        kind: 'buffer',
+        bufferId: this.simUniformBuffer.id,
+        offset: clampedSimIdx * WATER_UNIFORM_SLICE_ALIGNMENT_BYTES,
+        size: WATER_SIM_DESCRIPTOR_BYTES,
+      },
+    ];
+
+    pushTextureBinding(
+      bindings,
+      WATER_MATERIAL_GROUP1_SLOTS.waterInfoTexture,
+      textures.waterInfoTexture,
     );
-    if (!compactFallback) {
-      appendBuffer(WATER_MATERIAL_GROUP1_SLOTS.waterMeshInstances, this.meshInstanceBuffer);
-      appendBuffer(WATER_MATERIAL_GROUP1_SLOTS.bakedDescriptors, this.bakedDescriptorBuffer);
-      appendBuffer(WATER_MATERIAL_GROUP1_SLOTS.bakedSamples, this.bakedSamplesBuffer);
-    }
-    if (textures.opaqueRawDepthTextureId !== undefined) {
+    pushSamplerBinding(
+      bindings,
+      WATER_MATERIAL_GROUP1_SLOTS.waterInfoSampler,
+      textures.waterInfoSampler,
+      this.waterInfoSamplerId,
+    );
+
+    // V8-403 fix: guaranteed depth texture binding on @group(1) @binding(10)
+    if (
+      textures.opaqueRawDepth?.textureId !== undefined ||
+      textures.opaqueRawDepth?.textureKey !== undefined
+    ) {
+      pushTextureBinding(
+        bindings,
+        WATER_MATERIAL_GROUP1_SLOTS.opaqueRawDepth,
+        textures.opaqueRawDepth,
+      );
+    } else if (this.opaqueDepthFallbackTexId !== undefined) {
       bindings.push({
         binding: WATER_MATERIAL_GROUP1_SLOTS.opaqueRawDepth,
         kind: 'texture',
-        textureId: textures.opaqueRawDepthTextureId,
+        textureId: this.opaqueDepthFallbackTexId,
       });
     }
-    bindings.push(
-      resolveTextureBinding(
-        WATER_MATERIAL_GROUP1_SLOTS.foamTexture,
-        undefined,
-        textures.foamTextureKey,
-      ),
-      resolveTextureBinding(
-        WATER_MATERIAL_GROUP1_SLOTS.normalTexture,
-        undefined,
-        textures.normalTextureKey,
-      ),
-      resolveTextureBinding(
-        WATER_MATERIAL_GROUP1_SLOTS.fluidTexture,
-        textures.fluidTexture,
-        defaultNormalKey,
-      ),
-      resolveTextureBinding(
-        WATER_MATERIAL_GROUP1_SLOTS.oceanTexture,
-        textures.oceanTexture,
-        defaultNormalKey,
-      ),
-      resolveTextureBinding(
-        WATER_MATERIAL_GROUP1_SLOTS.oceanFoamTexture,
-        textures.oceanFoamTexture,
-        defaultNormalKey,
-      ),
+
+    pushTextureBinding(bindings, WATER_MATERIAL_GROUP1_SLOTS.foamTexture, textures.foamTexture);
+    pushTextureBinding(bindings, WATER_MATERIAL_GROUP1_SLOTS.normalTexture, textures.normalTexture);
+    pushTextureBinding(
+      bindings,
+      WATER_MATERIAL_GROUP1_SLOTS.fluidTexture,
+      textures.fluidTexture ?? textures.waterInfoTexture,
     );
+    if (
+      textures.fluidVelocityTexture?.textureId !== undefined ||
+      textures.fluidVelocityTexture?.textureKey !== undefined
+    ) {
+      pushTextureBinding(
+        bindings,
+        WATER_MATERIAL_GROUP1_SLOTS.fluidVelocityTexture,
+        textures.fluidVelocityTexture,
+      );
+      pushSamplerBinding(
+        bindings,
+        WATER_MATERIAL_GROUP1_SLOTS.fluidVelocitySampler,
+        textures.fluidVelocitySampler,
+        this.waterInfoSamplerId,
+      );
+    }
+    pushTextureBinding(
+      bindings,
+      WATER_MATERIAL_GROUP1_SLOTS.oceanTexture,
+      textures.oceanTexture ?? textures.normalTexture,
+    );
+    pushTextureBinding(
+      bindings,
+      WATER_MATERIAL_GROUP1_SLOTS.oceanFoamTexture,
+      textures.oceanFoamTexture ?? textures.foamTexture,
+    );
+    pushSamplerBinding(
+      bindings,
+      WATER_MATERIAL_GROUP1_SLOTS.normalSampler,
+      textures.normalSampler,
+      this.linearRepeatSamplerId,
+    );
+    pushSamplerBinding(
+      bindings,
+      WATER_MATERIAL_GROUP1_SLOTS.foamSampler,
+      textures.foamSampler,
+      this.linearRepeatSamplerId,
+    );
+
+    for (const extra of extraBindings) {
+      bindings.push(extra);
+    }
     return bindings;
   }
 
-  dispose(assets: KernelAssetApi | undefined): void {
-    for (const slot of [
-      this.bodyBuffer,
-      this.waveBuffer,
-      this.infoDescriptorBuffer,
-      this.drawDataBuffer,
-      this.meshInstanceBuffer,
-      this.bakedDescriptorBuffer,
-      this.bakedSamplesBuffer,
-    ]) {
-      if (slot.id !== undefined && assets) assets.destroyBuffer(slot.id);
-      slot.id = undefined;
-      slot.capacity = 0;
+  clear(): void {
+    const assets = this.boundAssets;
+    if (assets !== undefined) {
+      for (const slot of [
+        this.bodyBuffer,
+        this.waveBuffer,
+        this.instanceBuffer,
+        this.exclusionBuffer,
+        this.zoneUniformBuffer,
+        this.drawUniformBuffer,
+        this.simUniformBuffer,
+      ]) {
+        if (slot.id !== undefined) {
+          assets.destroyBuffer(slot.id);
+          slot.id = undefined;
+          slot.capacityBytes = 0;
+        }
+      }
+      if (this.waterInfoSamplerId !== undefined) {
+        assets.destroySampler(this.waterInfoSamplerId);
+      }
+      if (this.linearRepeatSamplerId !== undefined) {
+        assets.destroySampler(this.linearRepeatSamplerId);
+      }
+      if (this.opaqueDepthFallbackTexId !== undefined) {
+        assets.destroyTexture(this.opaqueDepthFallbackTexId);
+      }
     }
-    this.meshInstancesUploaded = false;
-    this.lastStaticPlanSignature = undefined;
-    this.lastWaveSignature = undefined;
-    this.lastBakedSignature = undefined;
-    this.lastPlan = undefined;
+    this.resetHandlesOnly();
+    this.boundAssets = undefined;
+    this.boundNativeDevice = undefined;
   }
-}
 
-export type WaterSlwMotionOutputMode = 'none' | 'velocity' | 'temporal';
-
-export interface WaterSlwShaderOptions {
-  readonly motionOutput?: WaterSlwMotionOutputMode | undefined;
-  readonly compactFallback?: boolean | undefined;
-  readonly forwardExtras?: boolean | undefined;
-}
-
-const SLW_INTERSTAGE_VARYINGS = [
-  { name: 'water_meta', type: 'vec4<f32>' },
-  { name: 'water_orig', type: 'vec4<f32>' },
-  { name: 'water_curr_clip', type: 'vec4<f32>' },
-  { name: 'water_prev_clip', type: 'vec4<f32>' },
-  { name: 'water_ids', type: 'vec4<u32>', interpolate: 'flat' as const },
-] as const;
-
-const FORWARD_MOTION_VARIANTS: Record<
-  WaterSlwMotionOutputMode,
-  { readonly structDefine?: string; readonly returnType?: string; readonly returnDefine: string }
-> = {
-  none: { returnDefine: 'WATER_SLW_OUT_RET_FWD' },
-  velocity: {
-    structDefine: 'WATER_SLW_OUT_STRUCT_VEL',
-    returnType: 'WaterForwardVelocityOut',
-    returnDefine: 'WATER_SLW_OUT_RET_VEL',
-  },
-  temporal: {
-    structDefine: 'WATER_SLW_OUT_STRUCT_TEMP',
-    returnType: 'WaterForwardTemporalOut',
-    returnDefine: 'WATER_SLW_OUT_RET_TEMP',
-  },
-};
-
-const DEFERRED_MOTION_DEFINES: Record<WaterSlwMotionOutputMode, readonly string[]> = {
-  none: [],
-  velocity: ['WATER_SLW_DEF_VEL'],
-  temporal: ['WATER_SLW_DEF_TEMP'],
-};
-
-function composeWaterSlw4BglWgsl(
-  compactFallback: boolean,
-  forwardExtras: boolean,
-  fsOutputPreambleWgsl: string | undefined,
-  fsReturnTypeWgsl: string | undefined,
-  fsReturnWgsl: string,
-): string {
-  const modeDefines = new Set<string>(compactFallback ? ['WATER_SLW_COMPACT'] : []);
-  const bindingsWgsl = compactFallback
-    ? RENDER_WGSL_ASSETS['ecs/water-slw/bindings']
-    : `${RENDER_WGSL_ASSETS['ecs/water-slw/bindings-standard']}\n${RENDER_WGSL_ASSETS['ecs/water-slw/bindings']}`;
-  const helperWgsl = [
-    compactFallback
-      ? RENDER_WGSL_ASSETS['ecs/water-slw/water-mesh-tile-vertex']
-      : SINGLE_LAYER_WATER_WAVES_KERNEL_WGSL,
-    SINGLE_LAYER_WATER_OPTICS_KERNEL_WGSL,
-    stripShaderDirectives(
-      RENDER_WGSL_ASSETS['ecs/water-slw/water-info-filtered-sample-at'],
-      modeDefines,
-    ),
-  ].join('\n');
-  const hookAsset = RENDER_WGSL_ASSETS['ecs/water-slw/hook-asset'];
-
-  return buildKernel4BglCustomSurfaceWgsl({
-    skinned: false,
-    forwardExtras,
-    skipAlphaClip: true,
-    extraVec4Count: WATER_SLW_EXTRA_VEC4_COUNT,
-    customGroup1BindingsWgsl: bindingsWgsl,
-    helperWgsl,
-    vsDeformWgsl: stripShaderDirectives(RENDER_WGSL_ASSETS['ecs/water-slw/vs-deform'], modeDefines),
-    extraVaryings: SLW_INTERSTAGE_VARYINGS,
-    vsExtraVaryingsWgsl: stripShaderDirectives(
-      RENDER_WGSL_ASSETS['ecs/water-slw/vs-deform'],
-      new Set(['WATER_SLW_VS_VARYINGS']),
-    ),
-    fsSurfaceWgsl: stripShaderDirectives(
-      RENDER_WGSL_ASSETS['ecs/water-slw/fs-surface'],
-      modeDefines,
-    ),
-    fsSpecularOverrideWgsl: stripShaderDirectives(hookAsset, new Set(['WATER_SLW_HOOK_SPECULAR'])),
-    fsDirectLightingDeltaWgsl: stripShaderDirectives(hookAsset, new Set(['WATER_SLW_HOOK_DIRECT'])),
-    allowBacklitDirectLighting: true,
-    fsIndirectLightingWgsl: stripShaderDirectives(hookAsset, new Set(['WATER_SLW_HOOK_INDIRECT'])),
-    ...(fsOutputPreambleWgsl !== undefined ? { fsOutputPreambleWgsl } : {}),
-    ...(fsReturnTypeWgsl !== undefined ? { fsReturnTypeWgsl } : {}),
-    fsReturnWgsl,
-  });
-}
-
-export function buildWaterSlw4BglShader(options: WaterSlwShaderOptions = {}): string {
-  const variant = FORWARD_MOTION_VARIANTS[options.motionOutput ?? 'none'];
-  const outputAsset = RENDER_WGSL_ASSETS['ecs/water-slw/output-asset'];
-  const outputPreamble = variant.structDefine
-    ? stripShaderDirectives(outputAsset, new Set([variant.structDefine]))
-    : undefined;
-  return composeWaterSlw4BglWgsl(
-    options.compactFallback === true,
-    options.forwardExtras !== false,
-    outputPreamble,
-    variant.returnType,
-    stripShaderDirectives(outputAsset, new Set([variant.returnDefine])),
-  );
-}
-
-export function buildWaterSlwDeferredGbufferShader(
-  compact: boolean,
-  options?: {
-    readonly ssrAdmitted?: boolean | undefined;
-    readonly motionOutput?: WaterSlwMotionOutputMode | undefined;
-    readonly compactFallback?: boolean | undefined;
-  },
-): string {
-  const outputAsset = RENDER_WGSL_ASSETS['ecs/water-slw/output-asset'];
-  const motionDefines = DEFERRED_MOTION_DEFINES[options?.motionOutput ?? 'none'];
-  const ssrDefines = options?.ssrAdmitted === true ? ['WATER_SLW_SSR_ADMITTED'] : [];
-  const structDefine = compact
-    ? 'WATER_SLW_OUT_STRUCT_DEF_COMPACT'
-    : 'WATER_SLW_OUT_STRUCT_DEF_FULL';
-  const returnDefine = compact ? 'WATER_SLW_OUT_RET_DEF_COMPACT' : 'WATER_SLW_OUT_RET_DEF_FULL';
-  const outputStructWgsl = stripShaderDirectives(
-    outputAsset,
-    new Set([structDefine, ...motionDefines]),
-  );
-  return composeWaterSlw4BglWgsl(
-    options?.compactFallback === true,
-    true,
-    `${SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL}\n${outputStructWgsl}`,
-    'WaterDeferredSlwOutput',
-    stripShaderDirectives(outputAsset, new Set([returnDefine, ...ssrDefines, ...motionDefines])),
-  );
+  dispose(): void {
+    this.clear();
+  }
 }

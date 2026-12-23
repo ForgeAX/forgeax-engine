@@ -4,6 +4,7 @@ import type {
 } from '@forgeax/engine-shader/kernel-srp';
 import {
   addContactShadowMaskPass,
+  addDeferredForwardOnlyGbufferPass,
   addDeferredForwardOpaquePass,
   addDeferredGBufferPass,
   addDeferredLightingPass,
@@ -34,6 +35,7 @@ import { PREPASS_DEPTH_PRIMED_EXTRA_KEY } from '../pipeline/features/scene-veloc
 import {
   findSubsurfaceScatterFeature,
   installDeferredSubsurfaceScatterFeature,
+  SUBSURFACE_SCATTER_FEATURE_NAME,
 } from '../pipeline/features/subsurface-scatter-feature.js';
 import {
   createSrpKernelGraphContext,
@@ -164,7 +166,16 @@ function addDeferredHzbAndAoPasses(
 ): Result<KernelDepthPyramidGraphOutput | undefined, KernelError> {
   // Deferred AO, SSGI and SSR share the existing per-view depth pyramid.
   let sharedHzb: KernelDepthPyramidGraphOutput | undefined;
-  if (topology.deferredAo === true || topology.deferredSsr === true || ssgiActive) {
+  const needWaterDeferredHzb =
+    topology.hasWaterSlw === true &&
+    deps?.waterSlwShaders !== undefined &&
+    (deps.slwDeferredQueues?.length ?? 0) > 0;
+  if (
+    topology.deferredAo === true ||
+    topology.deferredSsr === true ||
+    ssgiActive ||
+    needWaterDeferredHzb
+  ) {
     const hzbRes = ensureSharedViewHzb(
       builder,
       topology,
@@ -175,6 +186,7 @@ function addDeferredHzbAndAoPasses(
     );
     if (!hzbRes.ok) return hzbRes;
     sharedHzb = hzbRes.value;
+    allocated.targets.setExtraMeta?.('waterSlwOpaqueHzb', sharedHzb);
   }
 
   // Deferred AO: consumes GBuffer `normalPacked` + `temporal` + `mainDepth` + shared `hzb`.
@@ -274,6 +286,17 @@ function addDeferredForwardOnlySubphase(
       effectiveDgbuf.temporal,
     );
     if (!sdRes.ok) return sdRes;
+  }
+  const hasLumenFeature = features.some((f) => f.enabled !== false && f.name.includes('lumen'));
+  if (hasLumenFeature) {
+    const fwdGbufRes = addDeferredForwardOnlyGbufferPass(
+      builder,
+      allocated.mainDepth,
+      effectiveDgbuf,
+      topology.compactGbuffer === true,
+      topology.hasStencil === true,
+    );
+    if (!fwdGbufRes.ok) return fwdGbufRes;
   }
   return ok(undefined);
 }
@@ -462,6 +485,46 @@ function addDeferredSsrSubphase(
   });
 }
 
+function shouldDeferSubsurfaceAfterOpaque(
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): boolean {
+  return features.some(
+    (f) =>
+      f.enabled !== false &&
+      f.stage === 'after-opaque' &&
+      f.before?.includes(SUBSURFACE_SCATTER_FEATURE_NAME) === true,
+  );
+}
+
+function installDeferredSssAndTsr(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+): Result<
+  {
+    readonly sssFeature: KernelRenderFeature<KernelStandardPipelineFrame> | undefined;
+    readonly tsrOpaqueFeature: KernelRenderFeature<KernelStandardPipelineFrame> | undefined;
+  },
+  KernelError
+> {
+  const deferSssAfterOpaque = shouldDeferSubsurfaceAfterOpaque(features);
+  const sssInstalledRes = deferSssAfterOpaque
+    ? ok(false)
+    : installDeferredSubsurfaceScatterFeature(builder, features, allocated.targets);
+  if (!sssInstalledRes.ok) return sssInstalledRes;
+  const sssFeature = sssInstalledRes.value ? findSubsurfaceScatterFeature(features) : undefined;
+  const tsrOpaqueFeature = findActiveTsrOpaqueMeasureFeature(features);
+  if (tsrOpaqueFeature !== undefined) {
+    const tsrRes = builder.installFeatures(
+      tsrOpaqueFeature.stage,
+      [tsrOpaqueFeature],
+      allocated.targets,
+    );
+    if (!tsrRes.ok) return tsrRes;
+  }
+  return ok({ sssFeature, tsrOpaqueFeature });
+}
+
 function addDeferredGeometryLane(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -547,23 +610,9 @@ function addDeferredGeometryLane(
     if (!vsmDbgRes.ok) return vsmDbgRes;
   }
 
-  const sssInstalledRes = installDeferredSubsurfaceScatterFeature(
-    builder,
-    features,
-    allocated.targets,
-  );
-  if (!sssInstalledRes.ok) return sssInstalledRes;
-  const sssFeature = sssInstalledRes.value ? findSubsurfaceScatterFeature(features) : undefined;
-
-  const tsrOpaqueFeature = findActiveTsrOpaqueMeasureFeature(features);
-  if (tsrOpaqueFeature !== undefined) {
-    const tsrRes = builder.installFeatures(
-      tsrOpaqueFeature.stage,
-      [tsrOpaqueFeature],
-      allocated.targets,
-    );
-    if (!tsrRes.ok) return tsrRes;
-  }
+  const sssTsrRes = installDeferredSssAndTsr(builder, features, allocated);
+  if (!sssTsrRes.ok) return sssTsrRes;
+  const { sssFeature, tsrOpaqueFeature } = sssTsrRes.value;
 
   const ssrRes = addDeferredSsrSubphase(
     builder,
@@ -625,6 +674,15 @@ export function createDeferredKernelPipeline(
       const allocRes = allocateDeferredPipelineTargets(builder, defTopo, features, deps);
       if (!allocRes.ok) return allocRes;
       const allocated = allocRes.value;
+      // Let the existing depth prepass restore the indirect pair before GBuffer consumes it.
+      if (
+        defTopo.clusterLodTwoPass &&
+        allocated.deferredGbuffer !== undefined &&
+        !defTopo.hasExternalDepthTarget &&
+        !defTopo.visibilityBuffer
+      ) {
+        allocated.targets.setExtra?.('cluster-lod-occlusion-depth', allocated.mainDepth);
+      }
       const compositeOnly = defTopo.compositeOnly === true;
       const sceneScale =
         defTopo.renderScale !== undefined && defTopo.renderScale < 0.999

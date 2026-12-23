@@ -126,7 +126,9 @@ fn punctual_specular_source(
   }
   let r = reflect(-view_dir, normal);
   var closest = to_light;
-  let alpha = max(alpha_r, 0.002);
+  // Match d_ggx's a2 = max(alpha_r * alpha_r, 1e-6) floor (alpha = 0.001) so
+  // D_GGX * energy stays strictly energy-conserving on mirror-smooth surfaces (roughness < 0.045).
+  let alpha = max(alpha_r, 0.001);
   var energy = 1.0;
   let half_len = length(source.xyz);
   if (half_len > 0.0) {
@@ -391,6 +393,8 @@ fn eval_physical_brdf(
   anisotropy: f32,
   aniso_t: vec3<f32>,
   aniso_b: vec3<f32>,
+  cc_to_light: vec3<f32>,
+  cc_source_ext: vec4<f32>,
 ) -> vec3<f32> {
   let ndotl = max(dot(n, l), 0.0);
   let ndotl_s = max(dot(n, spec_l), 0.0);
@@ -402,30 +406,34 @@ fn eval_physical_brdf(
     n, v, l, spec_l, spec_energy, base_diff, f0, spec_f90, roughness, ndotv,
     ms_comp, kd_f0_d, kd_one_minus_m, anisotropy, aniso_t, aniso_b,
   );
-  if (sheen > 0.0 || clearcoat > 0.0) {
+  if (sheen > 0.0) {
     let h_raw = spec_l + v;
     let h_len = length(h_raw);
     let h = select(n, h_raw / h_len, h_len > 1e-5);
     let ndoth = max(dot(n, h), 0.0);
-    if (sheen > 0.0) {
-      let sheen_brdf = sheen_color * sheen * d_charlie(sheen_rough, ndoth) * v_neubelt(ndotv, max(ndotl, 1e-4)) * ndotl;
-      let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
-      let sheen_albedo = max(ibl_sheen_brdf(ndotv, sheen_rough), ibl_sheen_brdf(ndotl, sheen_rough));
-      let albedo_scale = saturate(1.0 - sheen * sheen_max * sheen_albedo);
-      out = out * albedo_scale + sheen_brdf;
-    }
-    if (clearcoat > 0.0) {
-      // UE 5.8.1 ClearCoatBxDF (ShadingModels.ush / BRDF.ush):
-      // GGX NDF + Vis_Kelemen(VoH) + F_Schlick(0.04, VoH), attenuating base by (1 - clearcoat * F(VoH)).
-      let hdotv = max(dot(h, v), 0.0);
-      let cc_r = max(cc_rough, 0.045);
-      let cc_a = cc_r * cc_r;
-      let cc_d = d_ggx(ndoth, cc_a);
-      let cc_v = 1.0 / (4.0 * hdotv * hdotv + 1e-5);
-      let cc_f = 0.04 + 0.96 * pow(saturate(1.0 - hdotv), 5.0);
-      let cc_spec = cc_d * cc_v * cc_f * spec_energy * ndotl_s;
-      out = out * (1.0 - clearcoat * cc_f) + vec3<f32>(clearcoat * cc_spec);
-    }
+    let sheen_brdf = sheen_color * sheen * d_charlie(sheen_rough, ndoth) * v_neubelt(ndotv, max(ndotl, 1e-4)) * ndotl;
+    let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
+    let sheen_albedo = max(ibl_sheen_brdf(ndotv, sheen_rough), ibl_sheen_brdf(ndotl, sheen_rough));
+    let albedo_scale = saturate(1.0 - sheen * sheen_max * sheen_albedo);
+    out = out * albedo_scale + sheen_brdf;
+  }
+  if (clearcoat > 0.0) {
+    // UE 5.9 ClearCoatBxDF (ShadingModels.ush:394-424): clearcoat computes its
+    // own representative-point direction & energy normalization from cc_rough.
+    let cc_r = max(cc_rough, 0.045);
+    let cc_a = cc_r * cc_r;
+    let cc_ps = punctual_specular_source(l, cc_to_light, cc_source_ext, n, v, cc_a);
+    let cc_h_raw = cc_ps.l + v;
+    let cc_h_len = length(cc_h_raw);
+    let cc_h = select(n, cc_h_raw / cc_h_len, cc_h_len > 1e-5);
+    let cc_ndoth = max(dot(n, cc_h), 0.0);
+    let cc_hdotv = max(dot(cc_h, v), 0.0);
+    let cc_ndotl = max(dot(n, cc_ps.l), 0.0);
+    let cc_d = d_ggx(cc_ndoth, cc_a);
+    let cc_v = 1.0 / (4.0 * cc_hdotv * cc_hdotv + 1e-5);
+    let cc_f = 0.04 + 0.96 * pow(saturate(1.0 - cc_hdotv), 5.0);
+    let cc_spec = cc_d * cc_v * cc_f * cc_ps.energy * cc_ndotl;
+    out = out * (1.0 - clearcoat * cc_f) + vec3<f32>(clearcoat * cc_spec);
   }
   return out;
 }

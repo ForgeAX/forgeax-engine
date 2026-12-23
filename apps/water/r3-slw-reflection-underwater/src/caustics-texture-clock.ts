@@ -32,16 +32,14 @@ export function createCausticsTextureClock() {
         angularFrequency = 0;
         if (waveSet?.timeSource === 'scene-clock') {
           const cooked = cookGerstnerWaveSet(waveSet);
-          if (cooked.ok) {
-            let energy = 0;
-            let weightedFrequency = 0;
-            for (const wave of cooked.value.waves) {
-              const weight = wave.amplitudeM ** 2;
-              energy += weight;
-              weightedFrequency += weight * wave.omegaPerSec;
-            }
-            angularFrequency = energy > 0 ? weightedFrequency / energy : 0;
+          let energy = 0;
+          let weightedFrequency = 0;
+          for (const wave of cooked.waves) {
+            const weight = wave.amplitudeM ** 2;
+            energy += weight;
+            weightedFrequency += weight * wave.waveSpeedRadPerSec;
           }
+          angularFrequency = energy > 0 ? weightedFrequency / energy : 0;
         }
       }
       sourceTimeSeconds = timeSeconds;

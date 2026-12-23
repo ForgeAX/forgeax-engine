@@ -1241,7 +1241,7 @@ beforeAll(async () => {
     'forgeax_material::thin_translucent': readSrc('thin-translucent.wgsl'),
     'forgeax_pbr::iridescence': readSrc('material/physical/iridescence.wgsl'),
     'forgeax_material::surface_v1': readSrc('surface_v1.wgsl'),
-    'forgeax_material::water_waves': readSrc('water-waves.wgsl'),
+    'forgeax_material::water_waves': fs.readFileSync(path.resolve(path.dirname(here), '..', '..', 'water', 'src', 'shaders', 'water-waves.wgsl'), 'utf8'),
     'forgeax_material::surface_sampling': readSrc('surface-sampling.wgsl'),
     'forgeax_material::default_standard_surface': readSrc('default_standard_surface.wgsl'),
     'forgeax_material::standard_physical_inputs': readSrc('material/standard-physical-inputs.wgsl'),

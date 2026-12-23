@@ -22,7 +22,6 @@ import soundsPack, { SOUND_SAMPLE_RATE, soundWav } from '../../../content/assets
 import impulseNoisePack from '../../../content/assets/water/impulse-noise.pack.ts';
 import waterMaterialsPack from '../../../content/assets/water/materials.pack.ts';
 import surfaceTexturesPack from '../../../content/assets/water/surface-textures.pack.ts';
-import volumeNoisePack from '../../../content/assets/water/volume-noise.pack.ts';
 import { FullEngineContent, type WaterContentTextureName, waterContentTextureGuid } from '../full';
 import {
   BASE_CONTENT_ASSET_PACKS,
@@ -38,12 +37,10 @@ import {
 import { impulseNoiseReference } from './impulse-noise-reference';
 
 const WATER_SURFACE_TEXTURES = [
-  ['normal', 'f030e1fd-5b3c-57a1-a60c-018ceef83acd', 1024, 'linear'],
-  ['river-diffuse', 'f9c181e7-9b0a-5297-9799-f2bc20b5f43a', 512, 'srgb'],
-  ['river-normal', '7b9c681f-731b-5180-9de3-d01351fffb49', 512, 'linear'],
-  ['foam', '19dbdb35-7706-50d8-97c4-b60fdf45bff5', 2048, 'srgb'],
-  ['foam-normal', '987bf773-9f95-55ad-b4f4-cd6c9f0f4498', 2048, 'linear'],
-  ['noise', '1f8cd962-b062-5604-94b1-9b7e2137720c', 64, 'linear'],
+  ['tiling-normal-height', '50035982-d31f-51a3-8b63-b9bac549b4a6', 512, 'linear'],
+  ['river-flow-normal', '7dd9a22a-f5c5-5a3c-b84d-21a6f18cffab', 512, 'linear'],
+  ['foam-tiled', '869e3012-5202-551d-9f53-c1ea0e620c98', 512, 'linear'],
+  ['low-res-noise', 'b79a7505-6a4e-58ea-b8c3-410e9c2761a6', 128, 'linear'],
 ] as const satisfies readonly (readonly [
   WaterContentTextureName,
   string,
@@ -77,7 +74,7 @@ describe('Engine Content', () => {
   let textureOutputs: Map<string, Record<string, unknown>>;
   beforeAll(async () => {
     textureOutputs = await outputs(checkerPack);
-    for (const pack of [surfaceTexturesPack, impulseNoisePack, volumeNoisePack])
+    for (const pack of [surfaceTexturesPack, impulseNoisePack])
       for (const [guid, asset] of await outputs(pack)) textureOutputs.set(guid, asset);
   });
 
@@ -105,55 +102,30 @@ describe('Engine Content', () => {
     }
   });
 
-  it('publishes the Water volume at its stable GUID as a byte-free, single-channel GPU texture', () => {
-    const guid = '8cfb3537-cbc8-5195-bc8c-c03f2513508f';
-    expect(FullEngineContent.water.textures['volume-noise']).toBe(guid);
-    const texture = textureOutputs.get(guid);
-    expect(texture).toEqual({
-      kind: 'gpu-texture',
-      shape: { viewDimension: '3d', extent: { width: 128, height: 128, depth: 128 } },
-      format: 'r8unorm',
-      colorSpace: 'linear',
-      mips: { kind: 'none' },
-      source: { kind: 'generated', generator: expect.any(String), output: 'noise' },
-    });
-    const source = texture?.source as { generator: string };
-    expect(textureOutputs.get(source.generator)).toMatchObject({
-      kind: 'texture-generator',
-      passes: [{ kind: 'compute-volume', writes: ['noise'] }],
-    });
-  });
-
-  it('publishes surf foam and flat opt-in Ocean materials through Water Content', async () => {
-    const texture = textureOutputs.get(FullEngineContent.water.textures['surf-foam']);
+  it('publishes procedural foam and flat UE 5.8 stock materials through Water Content', async () => {
+    const texture = textureOutputs.get(FullEngineContent.water.textures['foam-tiled']);
     expect(texture).toMatchObject({
       kind: 'gpu-texture',
       shape: { viewDimension: '2d', extent: { width: 512, height: 512 } },
-      format: 'rgba8unorm-srgb',
+      format: 'rgba8unorm',
       mips: { kind: 'generate' },
     });
     const generator = texture?.source as { generator: string };
     expect(textureOutputs.get(generator.generator)).toMatchObject({
       inputs: {},
-      values: { seed: 619 },
-      passes: [{ writes: ['relief'] }, { writes: ['surf-foam'] }],
+      values: {},
     });
     const materials = await outputs(waterMaterialsPack);
-    const oceanSurf = materials.get(FullEngineContent.water.materials['ocean-surf']);
-    expect(oceanSurf).not.toHaveProperty('parent');
-    expect(oceanSurf).toMatchObject({
+    const ocean = materials.get(FullEngineContent.water.materials.ocean);
+    expect(ocean).not.toHaveProperty('parent');
+    expect(ocean).toMatchObject({
       kind: 'material',
       values: {
-        waterFoamTexture: { texture: waterContentTextureGuid('surf-foam') },
-        foamScatteringFollowsCoverage: 1,
-        surfaceCrestFoamPersistenceSeconds: 0.8,
+        waterFoamTexture: {
+          texture: AssetGuid.format(waterContentTextureGuid('foam-tiled')),
+          sampler: FullEngineContent.water.sampler,
+        },
       },
-    });
-    const oceanSurfLod = materials.get(FullEngineContent.water.materials['ocean-surf-lod']);
-    expect(oceanSurfLod).not.toHaveProperty('parent');
-    expect(oceanSurfLod).toMatchObject({
-      kind: 'material',
-      staticSwitches: { waterInfo: false, waterVertexMapping: false },
     });
   });
 

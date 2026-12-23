@@ -209,10 +209,18 @@ describe('Real-time SkyLight cloud capture & atmosphere/water WGSL contracts', (
     expect(ATMOSPHERE_BACKGROUND_WGSL).toContain('let halfTexelY = 0.5 / max(skySize.y, 2.0);');
     expect(ATMOSPHERE_CUBEMAP_WGSL).toContain('atmosphere_cubemap_apply_lower_hemisphere');
 
-    const slwFs = RENDER_WGSL_ASSETS['ecs/water-slw/fs-surface'];
-    expect(slwFs).toContain('_slw_planar_self');
-    expect(slwFs).toContain('_slw_normal_mid_xy');
-    expect(slwFs).toContain('_slw_domain_warp');
+    const waterSurfaceSource = readFileSync(
+      resolve(import.meta.dirname, '../../../../water/src/shaders/water-surface.wgsl'),
+      'utf8',
+    );
+    expect(waterSurfaceSource).toContain('sampleWaterTextureWaves3Tap');
+    expect(waterSurfaceSource).toContain('distantWaterScaleM');
+    expect(waterSurfaceSource).toContain('distantNormalStrength');
+    const slwLoweringSource = readFileSync(
+      resolve(import.meta.dirname, '../../../../water/src/render/slw-material-lowering.ts'),
+      'utf8',
+    );
+    expect(slwLoweringSource).toContain('_slw_planar_self');
 
     // Cloud aerial transmittance must clamp observer radius above planet surface + 0.001 km
     // (UE 5.9 PLANET_RADIUS_OFFSET) so mirrored planar-reflection cameras below y = 0 still render clouds.
@@ -222,11 +230,11 @@ describe('Real-time SkyLight cloud capture & atmosphere/water WGSL contracts', (
 
     // Non-WaterInfo LOD water materials must not invert dynamic bounds containment.
     const waterWavesSource = readFileSync(
-      resolve(import.meta.dirname, '../../../../shader/src/water-waves.wgsl'),
+      resolve(import.meta.dirname, '../../../../water/src/shaders/water-waves.wgsl'),
       'utf8',
     );
     const boundsFnStart = waterWavesSource.indexOf('fn waterDynamicBoundsContains(');
-    const boundsFnEnd = waterWavesSource.indexOf('fn waterMeshWireColor(', boundsFnStart);
+    const boundsFnEnd = waterWavesSource.indexOf('fn waterFarMeshOutsideBounds(', boundsFnStart);
     expect(boundsFnStart).toBeGreaterThanOrEqual(0);
     const boundsFn = waterWavesSource.slice(boundsFnStart, boundsFnEnd);
     expect(boundsFn).not.toContain('!(all(worldPositionM.xz > minimum)');

@@ -21,7 +21,7 @@ struct SingleLayerWaterSurfaceInput {
 struct SingleLayerWaterSurfaceData {
   normalWS: vec3<f32>, roughness: f32, coverage: f32, foam: f32,
   absorption: vec3<f32>, scattering: vec3<f32>, physicalIor: f32, phaseG: f32,
-  maxDistanceMeters: f32, refractionPixelNormalStrength: f32, refractionDepthBias: f32,
+  refractionPixelNormalStrength: f32, refractionDepthBias: f32,
   colorScaleBehindWater: vec3<f32>,
   baseColor: vec3<f32>, opacity: f32, emissive: vec3<f32>,
 };

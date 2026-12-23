@@ -1,13 +1,19 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import type { AuthoredRuntimePack, EngineConfigurationDefinition } from '@forgeax/engine-app';
+import { resolveLoadProgressLabels } from '@forgeax/engine-types';
 import type { Plugin } from 'vite';
 import {
   engineConfigurationForAppOptions,
   nativeConfigurationControlSource,
 } from '../host/engine-configuration.js';
 import { gameProjectionSource } from '../host/game-projection-source.js';
-import { hostStartupScript, nativeStartupDocument } from '../host/startup-source.js';
+import {
+  hostStartupScript,
+  nativeStartupDocument,
+  STARTUP_PROGRESS_IMPORTS,
+  startupProgressSource,
+} from '../host/startup-source.js';
 import { type HostVersions, hostVersions } from '../host/versions.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { ProjectFacts } from '../types.js';
@@ -488,6 +494,7 @@ function playerSource(
   versions: HostVersions,
 ): string {
   const assembly = nativeHostSource(options, { target: 'player' });
+  const loadingLabels = resolveLoadProgressLabels(options.loadingLabels);
   const windowOptions = JSON.stringify({
     title: config.title,
     width: config.width,
@@ -498,6 +505,7 @@ function playerSource(
   return `import { decodeDocumentText } from '@forgeax/engine/codec';
 import { createNativeRenderKernel, loadNativeCanvas2DBinding, loadNativeUiDocumentBinding } from '@forgeax/engine/render-kernel/native-cabi';
 import { createNativeFileStore, createNativeFramePump, createNativeInput, createNativePackageFetcher, createNativePlatform, createNativePreferenceStorage, createNativeRecordStore, createNativeWindowRouter, createV8HostSpi, nativePackageUrl, nativeWindowDisplay } from '@forgeax/engine/platform-native';
+import { ${STARTUP_PROGRESS_IMPORTS} } from '@forgeax/engine/types';
 import { activate } from './player-game.ts';
 ${assembly.imports}
 
@@ -596,7 +604,7 @@ try {
   const display = value(platform.display());
   const canvas = { width: display.drawingWidth, height: display.drawingHeight };
   const useNativeUi = typeof WebAssembly === 'undefined' || !spi.assetExists('wasm/ui.wasm') || initialStats.adapterName !== 'mock';
-  const ui = await createBlitzUi({ ...(useNativeUi ? { native: value(loadNativeUiDocumentBinding()), nativeCanvas: value(loadNativeCanvas2DBinding()) } : { wasm: wasm('ui') }), html: ${JSON.stringify(nativeStartupDocument(facts.name, undefined, versions))}, font: spi.readAsset('ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2'), fontFamily: 'Noto Sans SC Variable', width: display.drawingWidth, height: display.drawingHeight, pixelRatio: display.pixelRatio, resources: { baseUrl: nativePackageUrl, read: async (url, signal) => { const response = await fetcher(url, { signal }); if (!response.ok) throw new Error('Cannot read UI resource: ' + url); return new Uint8Array(await response.arrayBuffer()); } } });
+  const ui = await createBlitzUi({ ...(useNativeUi ? { native: value(loadNativeUiDocumentBinding()), nativeCanvas: value(loadNativeCanvas2DBinding()) } : { wasm: wasm('ui') }), html: ${JSON.stringify(nativeStartupDocument(facts.name, loadingLabels, versions, options.startupUi))}, font: spi.readAsset('ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2'), fontFamily: 'Noto Sans SC Variable', width: display.drawingWidth, height: display.drawingHeight, pixelRatio: display.pixelRatio, resources: { baseUrl: nativePackageUrl, read: async (url, signal) => { const response = await fetcher(url, { signal }); if (!response.ok) throw new Error('Cannot read UI resource: ' + url); return new Uint8Array(await response.arrayBuffer()); } } });
   if (lifetime.signal.aborted) { ui.dispose(); throw lifetime.signal.reason; }
   releases.push(() => ui.dispose());
   const syncUiSafeArea = d => ui.setSafeAreaInsets({ top: d.safeArea.y, left: d.safeArea.x, right: Math.max(0, d.width - d.safeArea.x - d.safeArea.width), bottom: Math.max(0, d.height - d.safeArea.y - d.safeArea.height) });
@@ -609,8 +617,10 @@ try {
     return { os, device: spi.deviceModel || '', arch: spi.arch || '', runtime, backend: s?.backendName || 'Native', gpu: s?.adapterName || '', driver: formatNativeDriver(s) };
   };
   const host = { document: ui.document, events: ui.document, surface: () => canvas, now: () => platform.now().unwrap(), visible: () => platform.visible(), reducedMotion: false, reload: () => void close().catch(fail), environment: readNativeEnvironment };
-  startup = ${hostStartupScript(true, 'host', undefined, undefined, undefined, versions)};
-  releases.push(() => startup.destroy());
+  startup = ${hostStartupScript(true, 'host', loadingLabels, undefined, options.startupUi, versions)};
+  const startupCover = ${options.startupUi?.loading === 'none' ? 'undefined' : 'startup'};
+  ${startupProgressSource(options.loadingLabels)}
+  releases.push(() => { startupProgress?.dispose(); startup.destroy(); });
   input = createNativeInput(ui.input, locked => value(kernel.setPointerLock(locked)), { setImeArea: area => value(kernel.setImeArea(area)), touchCapable: isTouchDevice });
   startup.bindInput(enabled => input.setInputAllowed(enabled));
   releases.push(() => input.detach());
@@ -689,7 +699,7 @@ try {
   const fullscreen = canFullscreen ? { read: () => Boolean(windowFacts().fullscreen), set: next => value(kernel.setFullscreen(Boolean(next))) } : undefined;
   activation = activate({ app, graphics, canvas, ui, input, wasm, gameProjection, saves, files, fullscreen, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
   await activation; lifetime.signal.throwIfAborted();
-  ready = true; startup.prepare();
+  ready = true; startup.prepare(); startupProgress?.firstFrame();
 } catch (error) { if (!lifetime.signal.aborted) fail(error); }
 `;
 }

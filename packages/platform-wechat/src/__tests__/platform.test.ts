@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createWechatPlatform, type WechatHost, type WechatWindowInfo } from '../index.js';
+import {
+  createWechatFrameTrace,
+  createWechatPlatform,
+  type WechatHost,
+  type WechatWindowInfo,
+} from '../index.js';
 
 function nativeHost() {
   const calls: string[] = [];
@@ -116,6 +121,49 @@ describe('native Mini Game platform contract', () => {
     expect(platform.canvas).toBe(native.canvas);
     expect(native.calls).toEqual([]);
     platform.dispose();
+  });
+
+  it('reuses window information across touch-rate reads while keeping drawing-buffer dimensions live', () => {
+    const native = nativeHost();
+    const getWindowInfo = vi.spyOn(native.host.wx, 'getWindowInfo');
+    const platform = createWechatPlatform(native.host).unwrap();
+    try {
+      for (let index = 0; index < 120; index++) {
+        expect(platform.display().unwrap().width).toBe(400);
+      }
+      expect(getWindowInfo).toHaveBeenCalledTimes(1);
+      native.canvas.width = 640;
+      expect(platform.display().unwrap().drawingWidth).toBe(640);
+      expect(getWindowInfo).toHaveBeenCalledTimes(1);
+
+      native.setInfo({ windowWidth: 320, windowHeight: 800, pixelRatio: 2 });
+      for (const callback of native.resize) callback();
+      expect(platform.display().unwrap().width).toBe(320);
+      expect(getWindowInfo).toHaveBeenCalledTimes(2);
+      native.setInfo({ windowWidth: 360, windowHeight: 800, pixelRatio: 2 });
+      for (const callback of native.show) callback();
+      expect(platform.display().unwrap().width).toBe(360);
+      expect(getWindowInfo).toHaveBeenCalledTimes(3);
+
+      // A host that changes its window facts before delivering a native event
+      // still recovers through a bounded freshness interval.
+      native.setInfo({ windowWidth: 380, windowHeight: 800, pixelRatio: 2 });
+      native.setTime(2_100_000);
+      expect(platform.display().unwrap().width).toBe(380);
+      expect(getWindowInfo).toHaveBeenCalledTimes(4);
+      const before = platform.display().unwrap();
+      Object.assign(before.safeArea, { width: 0 });
+      expect(platform.display().unwrap().safeArea.width).toBe(380);
+      native.setTime(3_100_000);
+      getWindowInfo.mockImplementationOnce(() => {
+        throw new Error('window unavailable');
+      });
+      expect(platform.display().ok).toBe(false);
+      expect(platform.display().unwrap().width).toBe(380);
+      expect(getWindowInfo).toHaveBeenCalledTimes(6);
+    } finally {
+      platform.dispose();
+    }
   });
 
   it('cancels native frame zero once and fences late callbacks after cancellation or disposal', () => {
@@ -254,6 +302,12 @@ describe('native Mini Game platform contract', () => {
       kind: 'surface-lost',
       cause: expect.objectContaining({ code: 'platform-display-invalid' }),
     });
+    expect(platform.display()).toMatchObject({
+      ok: false,
+      error: { code: 'platform-display-invalid' },
+    });
+    native.setInfo({ windowWidth: 390, windowHeight: 844, pixelRatio: 2 });
+    expect(platform.display().unwrap()).toMatchObject({ width: 390, height: 844, pixelRatio: 2 });
     platform.dispose();
   });
 
@@ -442,4 +496,64 @@ describe('native Mini Game platform contract', () => {
     expect(callback).not.toHaveBeenCalled();
     platform.dispose();
   });
+});
+
+it.each([
+  'ios',
+  'devtools',
+])('reports normalized receipt intervals and matches the device generation on %s', (platformName) => {
+  const native = nativeHost();
+  native.host.wx.getDeviceInfo = () => ({ platform: platformName });
+  const set = (ms: number) => native.setTime(ms * (platformName === 'ios' ? 1000 : 1));
+  set(0);
+  const platform = createWechatPlatform(native.host).unwrap();
+  try {
+    const trace = createWechatFrameTrace(platform, 1);
+    expect(trace.state()).toEqual({ status: 'not-started' });
+    expect(trace.start()).toMatchObject({ ok: true, unit: 'milliseconds' });
+    expect(trace.start()).toMatchObject({ ok: false, error: 'capture-active' });
+    const frame = (deviceGeneration: number) => ({
+      frameId: 7,
+      deviceGeneration,
+      presentation: 'ready',
+    });
+    trace.submitted(frame(1));
+    set(2);
+    trace.submitted(frame(2));
+    set(6);
+    trace.completed(frame(2));
+    set(26);
+    trace.completed(frame(1));
+    expect(trace.state()).toMatchObject({
+      status: 'capturing',
+      completedFps: 50,
+      readyFps: 50,
+      frameIntervalMs: { mean: 20 },
+      submitToCompletionMs: { count: 2, mean: 15 },
+      deviceGenerations: [2, 1],
+    });
+    set(1027);
+    expect(trace.state()).toMatchObject({ status: 'stalled' });
+    expect(trace.stop()).toMatchObject({
+      ok: true,
+      state: { status: 'incomplete', stopReason: 'operator' },
+    });
+    expect(trace.start()).toMatchObject({ ok: true, captureId: '1-receipt-2' });
+    for (let i = 0; i < 5; i++) trace.submitted({ frameId: i, deviceGeneration: 1 });
+    for (let i = 0; i < 601; i++) {
+      set(1030 + i * 20);
+      trace.completed({ frameId: i, deviceGeneration: 1, presentation: i ? 'ready' : 'pending' });
+    }
+    expect(trace.state()).toMatchObject({
+      status: 'complete',
+      readyCount: 599,
+      sampleCount: 600,
+      readyFps: null,
+      completedFps: 50,
+      droppedCount: 1,
+      submissionMatchCount: 4,
+    });
+  } finally {
+    platform.dispose();
+  }
 });

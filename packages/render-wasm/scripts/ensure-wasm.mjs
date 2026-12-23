@@ -25,7 +25,8 @@ if (presenceMarkers.every(existsSync)) {
       const source = await resolveAsset();
       await verifyProvenance({ expectedSourceContentKey: `sha256-${source.sha256}` });
     } else {
-      await verifyArtifactProvenance();
+      const manifest = await verifyArtifactProvenance();
+      await verifyProvenance({ expectedSourceContentKey: manifest.sourceContentKey });
     }
     ready = true;
     process.stdout.write('[render-wasm] pkg/ WASM and provenance already present -- skipping fetch.\n');

@@ -525,23 +525,29 @@ export function appendLodChainVelocityDraws(
   }
 }
 
+/** A separate destination borrows its pose storage until this frame is settled.
+ * The standalone one-map API continues to return independent snapshots. */
 export function stepEntityVelocityPose(
   velocityPrev: Map<number, Float32Array>,
   eNum: number,
   curr: Float32Array,
+  prepared?: Map<number, Float32Array>,
 ): { readonly currModel: Float32Array; readonly prevModel: Float32Array; readonly moved: boolean } {
-  let prev = velocityPrev.get(eNum);
-  let moved = false;
-  if (!prev) {
-    prev = new Float32Array(curr);
-    velocityPrev.set(eNum, prev);
-  } else {
-    moved = velocityMatricesDiffer1e5(curr, prev, 16);
+  const prev = velocityPrev.get(eNum);
+  const moved = prev !== undefined && velocityMatricesDiffer1e5(curr, prev, 16);
+  if (prepared) {
+    let currModel = prepared.get(eNum);
+    if (currModel) currModel.set(curr);
+    else {
+      currModel = new Float32Array(curr);
+      prepared.set(eNum, currModel);
+    }
+    return { currModel, prevModel: prev ?? currModel, moved };
   }
-  const currModel = new Float32Array(curr);
-  const prevModel = new Float32Array(prev);
-  prev.set(curr);
-  return { currModel, prevModel, moved };
+  const prevModel = new Float32Array(prev ?? curr);
+  if (prev) prev.set(curr);
+  else velocityPrev.set(eNum, new Float32Array(curr));
+  return { currModel: new Float32Array(curr), prevModel, moved };
 }
 
 export function resolveMaterialVelocityCullMode(

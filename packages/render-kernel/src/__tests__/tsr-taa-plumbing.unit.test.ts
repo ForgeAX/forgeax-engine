@@ -298,6 +298,20 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
         suffix,
       ).toMatchObject(budget.inputExtent);
     }
+    const moire = compute ? budget.inputExtent : { width, height };
+    const dilated = compute ? budget.inputExtent : budget.historyExtent;
+    for (const side of ['read', 'write']) {
+      for (const [name, extent] of Object.entries({ guide: { width, height }, moire, dilated })) {
+        const label = `kernel.tsr.${name}-${side}`;
+        expect(
+          graph.resources.find((r) => r.name === label),
+          label,
+        ).toMatchObject(extent);
+      }
+    }
+    expect(budget.dilatedHistoryBytes).toBe(2 * dilated.width * dilated.height * 8);
+    expect(budget.guideHistoryBytes).toBe(2 * width * height * 8);
+    expect(budget.moireHistoryBytes).toBe(2 * moire.width * moire.height * 8);
     expect(targets.some((r) => r.name === 'tsr-rejection')).toBe(true);
     expect(targets.some((r) => r.name === 'tsr-half-color')).toBe(compute);
     expect(targets.some((r) => r.name === 'tsr-resolved-color')).toBe(history === 2);

@@ -386,12 +386,12 @@ export {
   SUBSURFACE_DIFFUSION_WGSL,
 } from './subsurface-source.js';
 export { SURFACE_HOST_WGSL } from './surface-host-source.js';
+export * as surfaceWgsl from './surface-wgsl.js';
 export * from './texture-generator-source.js';
 export { TONEMAP_PARAMS_LAYOUT, TONEMAP_SHADER_MODE } from './tonemap.js';
 /** Renderer-owned TSR analysis and reconstruction programs. */
 export * from './tsr-source';
 export { materialShaderAxes, materialShaderHasVariants } from './types.js';
-
 export {
   buildComposedVariantFeatureKey,
   type CachedComposedVariantPayload,
@@ -410,3 +410,4 @@ export {
   type RuntimeComposedVariantCacheOptions,
   type StoredComposedVariantRecord,
 } from './variant-cache.js';
+export * from './wgsl-tokens.js';

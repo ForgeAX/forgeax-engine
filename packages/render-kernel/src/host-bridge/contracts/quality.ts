@@ -1,3 +1,10 @@
+import {
+  ANTIALIAS_FXAA,
+  ANTIALIAS_MSAA,
+  ANTIALIAS_MSAA_FXAA,
+  ANTIALIAS_NONE,
+  ANTIALIAS_TSR,
+} from './camera-and-components.js';
 import type { RenderProfile } from './color-space.js';
 import { assertTextureMipSkip } from './device-resource-types.js';
 import type { SsaoParameterConfig } from './ssao-config.js';
@@ -25,6 +32,7 @@ export const RENDERING_REQUIREMENT_KEYS = [
   'outputContract',
   'atmosphere',
   'subsurfaceQuality',
+  'defaultAntialias',
   'volumetricFog',
 ] as const;
 export type RenderingRequirements = Partial<
@@ -246,6 +254,25 @@ function mobileAtmosphereSettings(source: RenderProfile): NonNullable<RenderProf
   };
 }
 
+function defaultAntialiasForQuality(source: RenderProfile, shading: RenderQualityLevel): number {
+  if (source.defaultAntialias !== undefined) return source.defaultAntialias;
+  if (shading === 'high') {
+    return source.directOutput === true
+      ? source.renderPath === 'forward'
+        ? ANTIALIAS_MSAA
+        : ANTIALIAS_NONE
+      : ANTIALIAS_TSR;
+  }
+  if (shading === 'medium') {
+    return source.renderPath === 'forward'
+      ? source.directOutput === true
+        ? ANTIALIAS_MSAA
+        : ANTIALIAS_MSAA_FXAA
+      : ANTIALIAS_FXAA;
+  }
+  return ANTIALIAS_NONE;
+}
+
 /** The native profile is derived from current author inputs, never the preceding tier. */
 export function renderProfileForQuality(
   authored: RenderProfile | undefined,
@@ -294,6 +321,7 @@ export function renderProfileForQuality(
       : source.ambientOcclusion,
     subsurfaceQuality:
       source.subsurfaceQuality === 'low' || groups.shading === 'low' ? 'low' : 'high',
+    defaultAntialias: defaultAntialiasForQuality(source, groups.shading),
     volumetricFog: volumetricFogForQuality(source, groups.volumetrics),
     ...(gi === undefined
       ? groups.globalIllumination === 'off'

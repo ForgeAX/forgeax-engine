@@ -1,6 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {
+  decodeCachedCookRecord,
+  encodeCachedCookRecord,
+} from '../native-sponza-cook-cache.mjs';
 import { createNativeSponzaKernelUi } from '../native-sponza-kernel-ui.mjs';
+import {
+  cameraViewpointById,
+  inferActiveScenePreset,
+  initialShadowMode,
+  nextCameraViewpoint,
+  recommendedTsrScaleForHeight,
+  SPONZA_CAMERA_VIEWPOINTS,
+  SPONZA_SCENE_PRESETS,
+} from '../native-sponza-presets.mjs';
+import {
+  initialOnOff,
+  ROUND1_SWITCH_KEYS,
+  round1CommandForKey,
+} from '../native-sponza-round1.mjs';
 import {
   cycleListValue,
   initialFarField,
@@ -50,6 +68,12 @@ test('UE 5.9.0 CLI option parsers validate closed domains and cycle deterministi
   assert.equal(initialIndirectIntensity('2.5'), 2.5);
   assert.throws(() => initialIndirectIntensity('-1'), /--indirect-intensity/);
 
+  assert.equal(initialShadowMode(undefined, 'on'), 'csm');
+  assert.equal(initialShadowMode(undefined, 'off'), 'off');
+  assert.equal(initialShadowMode('vsm', 'on'), 'vsm');
+  assert.equal(initialShadowMode('csm', 'off'), 'csm');
+  assert.throws(() => initialShadowMode('rt-only', 'on'), /--shadows/);
+
   assert.equal(cycleListValue(UE59_LIGHTING_MODES, 'surface-cache'), 'hit-lighting-for-reflections');
   assert.equal(cycleListValue(UE59_LIGHTING_MODES, 'hit-lighting'), 'surface-cache');
   assert.equal(cycleListValue(UE59_ORB_MODES, 'off'), 'moving');
@@ -58,6 +82,46 @@ test('UE 5.9.0 CLI option parsers validate closed domains and cycle deterministi
   assert.equal(cycleListValue(UE59_INDIRECT_STEPS, 0.5), 1.0);
   assert.equal(cycleListValue(UE59_SC_BUDGET_STEPS, 300), 16);
   assert.equal(cycleListValue(UE59_SC_BUDGET_STEPS, 16), 300);
+});
+
+test('Scene presets and camera viewpoints resolve deterministically', () => {
+  assert.deepEqual(Object.keys(SPONZA_SCENE_PRESETS), ['classic', 'water', 'showcase', 'dynamic']);
+  assert.equal(SPONZA_CAMERA_VIEWPOINTS.length, 4);
+  assert.equal(cameraViewpointById('pool').id, 'pool');
+  assert.equal(cameraViewpointById('unknown').id, 'courtyard');
+  assert.equal(nextCameraViewpoint('courtyard').id, 'pool');
+  assert.equal(nextCameraViewpoint('waterline').id, 'courtyard');
+
+  assert.equal(inferActiveScenePreset({}), 'classic');
+  assert.equal(inferActiveScenePreset({ r1Water: true }), 'water');
+  assert.equal(
+    inferActiveScenePreset({
+      r1Water: true,
+      r1Glass: true,
+      r1Clearcoat: true,
+      r1Fog: true,
+      r1IesLight: true,
+    }),
+    'showcase',
+  );
+  assert.equal(inferActiveScenePreset({ orbMode: 'moving' }), 'dynamic');
+  assert.equal(inferActiveScenePreset({ r1Water: true, r1Glass: true }), 'custom');
+
+  assert.equal(recommendedTsrScaleForHeight(2160), 0.5);
+  assert.equal(recommendedTsrScaleForHeight(2019, 3840), 0.5);
+  assert.equal(recommendedTsrScaleForHeight(1440), 0.75);
+  assert.equal(recommendedTsrScaleForHeight(1080), 1.0);
+
+  const sample = {
+    payload: { cooked: { programs: [{ artifact: { bytes: new Uint8Array([1, 2, 3, 255]) } }] } },
+    refs: [{ guid: 'g1' }],
+    artifacts: { a0: new Uint8Array([9, 8, 7]) },
+  };
+  const decoded = decodeCachedCookRecord(encodeCachedCookRecord(sample));
+  assert.ok(decoded.payload.cooked.programs[0].artifact.bytes instanceof Uint8Array);
+  assert.deepEqual([...decoded.payload.cooked.programs[0].artifact.bytes], [1, 2, 3, 255]);
+  assert.ok(decoded.artifacts.a0 instanceof Uint8Array);
+  assert.deepEqual([...decoded.artifacts.a0], [9, 8, 7]);
 });
 
 test('UE 5.9.0 hotkeys and orb trajectories stay bounded and distinct', () => {
@@ -81,7 +145,7 @@ test('UE 5.9.0 hotkeys and orb trajectories stay bounded and distinct', () => {
   }
 });
 
-test('Sponza kernel HUD renders UE 5.9.0 HWRT controls and reflects state changes', async () => {
+test('Sponza tabbed HUD renders presets, tabs, VSM/CSM shadows, and state updates cleanly', async () => {
   const commands = [];
   const errors = [];
   const hud = await createNativeSponzaKernelUi(
@@ -97,10 +161,17 @@ test('Sponza kernel HUD renders UE 5.9.0 HWRT controls and reflects state change
       lightingMode: 'surface-cache',
       renderPath: 'deferred',
       orbMode: 'off',
+      shadowMode: 'csm',
       lightShadows: true,
       indirectIntensity: 1.0,
       scMaxCaptures: 300,
       farFieldEnabled: true,
+      r1Water: false,
+      r1Glass: false,
+      r1Clearcoat: false,
+      r1Fog: false,
+      r1IesLight: false,
+      cameraViewId: 'courtyard',
       debugView: 'lit',
       rhiCaptureBusy: false,
       rhiCaptureStatus: '',
@@ -125,41 +196,68 @@ test('Sponza kernel HUD renders UE 5.9.0 HWRT controls and reflects state change
     assert.ok(hud.paint(0), 'initial HUD paint produces RGBA overlay');
 
     const byId = (id) => hud.ui.document.getElementById(id);
-    assert.match(byId('sp-lighting-mode').textContent, /Surface Cache/);
-    assert.match(byId('sp-render-path').textContent, /Deferred/);
+    assert.equal(hud.getActiveTab(), 'scene');
+    assert.equal(byId('sp-preset-classic').getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('sp-lm-sc').getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('sp-path-deferred').getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('sp-shadow-csm').getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('sp-tsr-75').getAttribute('aria-pressed'), 'true');
     assert.match(byId('sp-orbs').textContent, /OFF/);
-    assert.match(byId('sp-shadows').textContent, /ON/);
     assert.match(byId('sp-indirect').textContent, /1\.0x/);
     assert.match(byId('sp-sc-budget').textContent, /300\/f/);
     assert.match(byId('sp-far-field').textContent, /ON/);
+
+    hud.setActiveTab('quality');
+    assert.equal(hud.getActiveTab(), 'quality');
+    assert.equal(byId('sp-pane-quality').getAttribute('data-active'), 'true');
+    assert.equal(byId('sp-pane-scene').getAttribute('data-active'), 'false');
 
     hud.update(
       {
         ...baseState,
         lightingMode: 'hit-lighting',
         renderPath: 'forward',
+        shadowMode: 'vsm',
         orbMode: 'moving',
-        lightShadows: false,
         indirectIntensity: 2.0,
         scMaxCaptures: 16,
         farFieldEnabled: false,
+        cameraViewId: 'caustics',
+        tsrPercent: 50,
       },
       1000,
     );
     assert.ok(hud.paint(1000), 'updated UE 5.9.0 state triggers repaint');
-    assert.match(byId('sp-lighting-mode').textContent, /Hit Light WLG/);
-    assert.equal(byId('sp-lighting-mode').getAttribute('aria-pressed'), 'true');
-    assert.match(byId('sp-render-path').textContent, /Forward/);
+    assert.equal(byId('sp-preset-dynamic').getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('sp-lm-full').getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('sp-path-forward').getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('sp-shadow-vsm').getAttribute('aria-pressed'), 'true');
+    assert.equal(byId('sp-tsr-50').getAttribute('aria-pressed'), 'true');
+    assert.match(byId('sp-cam-cycle').textContent, /Caustics/);
     assert.match(byId('sp-orbs').textContent, /Moving/);
-    assert.match(byId('sp-shadows').textContent, /OFF/);
     assert.match(byId('sp-indirect').textContent, /2\.0x/);
     assert.match(byId('sp-sc-budget').textContent, /16\/f/);
     assert.match(byId('sp-far-field').textContent, /OFF/);
-    assert.match(byId('sponza-hud-status').textContent, /Hit Light WLG/);
     assert.match(byId('sponza-hud-status').textContent, /Forward/);
-    assert.match(byId('sponza-hud-status').textContent, /Orbs moving/);
+    assert.match(byId('sponza-hud-status').textContent, /VSM/);
+    assert.match(byId('sponza-hud-status').textContent, /TSR 50%/);
     assert.deepEqual(errors, []);
   } finally {
     hud.dispose();
   }
+});
+
+test('Round-1 CLI toggles, hotkeys, and HUD buttons work cleanly with default OFF', async () => {
+  assert.deepEqual(ROUND1_SWITCH_KEYS, ['water', 'glass', 'clearcoat', 'fog', 'iesLight']);
+  assert.equal(initialOnOff('water'), false);
+  assert.equal(initialOnOff('water', 'on'), true);
+  assert.equal(initialOnOff('water', 'off'), false);
+  assert.throws(() => initialOnOff('water', 'maybe'), /--water/);
+  assert.equal(round1CommandForKey('Digit4'), 'toggle-r1-all');
+  assert.equal(round1CommandForKey('Digit5'), 'toggle-r1-water');
+  assert.equal(round1CommandForKey('Digit6'), 'toggle-r1-glass');
+  assert.equal(round1CommandForKey('Digit7'), 'toggle-r1-clearcoat');
+  assert.equal(round1CommandForKey('Digit8'), 'toggle-r1-fog');
+  assert.equal(round1CommandForKey('Digit9'), 'toggle-r1-ies-light');
+  assert.equal(round1CommandForKey('Digit1'), undefined);
 });

@@ -694,13 +694,16 @@ describe.skipIf(SKIP_DAWN)(
           expect(c3L_fixed.tapeSummary?.passLabels).toContain('vsm-raster');
           expect(c3L_fixed.tapeSummary?.passLabels).toContain('vsm-directional-projection');
 
-          // Verify 2-level baseline alignment with design reference (1499/1024/475, 1499/1499/0, 1000/1000/0, 720/720/0)
+          // Verify 2-level baseline alignment with design reference (1499/1024/475, 1499/1499/0, 1000/1000/0, 720/720/0).
+          // Under center-out page allocation, the 475 missing pages spill peripheral regions to outer (>50k pixels)
+          // while protecting foreground floor and blue-cloth ROIs in near; 3-level still eliminates all missing pages.
           expect(c32_1024.attr.totalRequestedPages).toBe(1499);
           expect(c32_1024.attr.near.missingPages).toBe(475);
-          expect(c32_1024.attr.totalActiveWindowCount).toBe(34);
+          expect(c32_1024.attr.totalActiveWindowCount).toBe(35);
           expect(c32_1024.attr.pixelAttribution.unmappedPixels).toBe(0);
-          expect(c32_1024.floorAttr.sampledByLevel.outer).toBe(8856);
-          expect(c32_1024.clothAttr.sampledByLevel.outer).toBe(21384);
+          expect(c32_1024.attr.pixelAttribution.sampledByLevel.outer).toBeGreaterThan(50_000);
+          expect(c32_1024.floorAttr.sampledByLevel.near).toBe(8856);
+          expect(c32_1024.clothAttr.sampledByLevel.near).toBe(21384);
 
           expect(c32_2048.attr.totalRequestedPages).toBe(1499);
           expect(c32_2048.attr.near.missingPages).toBe(0);
@@ -2177,11 +2180,15 @@ describe.skipIf(SKIP_DAWN)(
             });
             expect(maskDiff.diffPixels).toBeGreaterThan(0);
 
-            // 3. Include skinned layer 0x8 ONLY in middle level (base 0x1, cascadeMasks [0x3, 0xf, 0x3]) -> VSM rejects with 'unsupported-caster-skinning'!
-            await renderMaskStep(0x1, [0x3, 0xf, 0x3], false);
+            // 3. Include skinned layer 0x8 ONLY in middle level (base 0x1, cascadeMasks [0x3, 0xf, 0x3]) -> VSM natively admits & rasterizes the skinned caster!
+            const stepSkin = await renderMaskStep(0x1, [0x3, 0xf, 0x3], true);
             const skinDiag = mustDefined(maskRenderer.getVirtualShadowMapDiagnostics());
-            expect(skinDiag.active).toBe(false);
-            expect(skinDiag.fallbackReason).toBe('unsupported-caster-skinning');
+            const middleRegular = mustDefined(stepSkin.attr?.middle).regular;
+            expect(skinDiag.active).toBe(true);
+            expect(skinDiag.fallbackReason).toBeUndefined();
+            expect(skinDiag.regularCasterCandidateCount).toBeGreaterThan(0);
+            expect(middleRegular.candidateInstances).toBeGreaterThan(0);
+            expect(clusterEnabled || middleRegular.uniqueInstancesEmitted > 0).toBe(true);
           } finally {
             maskRenderer.dispose();
           }

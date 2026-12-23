@@ -40,6 +40,8 @@ export interface ScriptablePackLoadTask {
   readonly transpiles?: readonly SnapshotTranspileText[] | undefined;
   /** Metadata loads compile only the statically imported closure. */
   readonly staticOnly?: boolean;
+  /** Metadata loads never invoke build(), so the worker releases the definition immediately. */
+  readonly metadataOnly?: boolean;
   readonly packageBinding?: ScriptablePackPackageBinding;
 }
 

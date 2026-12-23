@@ -26,7 +26,7 @@ describe('Standard layer plan contract', () => {
     expect(plan.layers).toEqual([
       { name: 'clearcoat', parameters: ['clearcoat', 'clearcoatRoughness'] },
     ]);
-    expect(plan.passFamily).toEqual(['forward', 'shadow']);
+    expect(plan.passFamily).toEqual(['forward', 'deferred', 'shadow']);
   });
 
   it('uses one canonical order for multiple declared layers', () => {
@@ -68,8 +68,16 @@ describe('Standard layer plan contract', () => {
     expect(
       deriveStandardLayerPlan([
         ...scalar,
+        { name: 'sheenColor', type: 'vec3' },
+        { name: 'sheenRoughness', type: 'f32' },
+      ]).passFamily,
+    ).toEqual(['forward', 'shadow']);
+    expect(
+      deriveStandardLayerPlan([
+        ...scalar,
         { name: 'clearcoat', type: 'f32' },
         { name: 'clearcoatRoughness', type: 'f32' },
+        { name: 'clearcoatNormalTexture', type: 'texture' },
       ]).passFamily,
     ).toEqual(['forward', 'shadow']);
     // The authored Two-Sided Foliage BxDF is evaluated by the Forward program only.

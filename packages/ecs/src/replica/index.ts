@@ -23,7 +23,7 @@ import {
   type StateProjection,
   type StateProjectionBatch,
 } from '../projection/state-projection';
-import { isRelationshipTarget } from '../relationship-index';
+import { isRelationshipTarget, relationshipRole } from '../relationship-index';
 import type { EcsError, World } from '../world';
 import { worldRead } from '../world-read';
 
@@ -539,6 +539,7 @@ class Replica implements WorldReplica {
   /** One value per packed field, and the row object written for a component without row fields. */
   private readonly cells: readonly (readonly TypedArrayFor<ScalarFieldType>[])[];
   private readonly packedRows: readonly Record<string, unknown>[];
+  private readonly linked: readonly { source: Component; target: Component; field: string }[];
   private readonly localBySlot = new Map<number, EntityHandle>();
   private readonly sourceBySlot = new Map<number, number>();
   private readonly sourceByLocal = new Map<EntityHandle, number>();
@@ -558,6 +559,12 @@ class Replica implements WorldReplica {
     options: WorldReplicaOptions,
   ) {
     this.declared = declaredComponents(components);
+    this.linked = this.declared.flatMap((source) => {
+      const role = relationshipRole(source);
+      return role?.kind === 'source' && role.linkedSpawn
+        ? [{ source, target: role.target, field: role.targetField }]
+        : [];
+    });
     this.names = this.declared.map((component) => component.name);
     this.references = this.declared.map((component) =>
       referenceFields(component, replicableFields(component)),
@@ -635,7 +642,11 @@ class Replica implements WorldReplica {
       }
       for (const slot of [...this.localBySlot.keys()]) if (this.forget(slot)) despawned++;
     }
-    for (const slot of delta.removed) if (this.forget(slot)) despawned++;
+    for (const slot of delta.removed) {
+      const removed = this.forgetChanged(slot);
+      if (!removed.ok) return removed;
+      if (removed.value) despawned++;
+    }
     // Entities exist before any value is written, so references resolve in one pass.
     const created = this.createEntities(delta);
     if (!created.ok) return created;
@@ -695,6 +706,29 @@ class Replica implements WorldReplica {
     return ok(this.deferred.size);
   }
 
+  // A delta retires old slots before applying new parent links. A replicated
+  // child may have moved to a new parent on the source already. Preserve its
+  // handle and unchanged rows until its own removal or link update arrives.
+  // Local-only children still follow ordinary World cascade rules.
+  private forgetChanged(slot: number): Result<boolean, WorldReplicaError> {
+    const local = this.localBySlot.get(slot);
+    if (local === undefined) return ok(false);
+    for (const { source, target, field } of this.linked) {
+      if (!this.world.hasComponent(local, target)) continue;
+      const mirror = this.world.get(local, target);
+      if (!mirror.ok) return writeFailed('a linked relationship mirror', mirror.error, target);
+      // World.get detaches the target list, so removal cannot invalidate this walk.
+      const children = (mirror.value as Record<string, unknown>)[field];
+      if (!(children instanceof Uint32Array)) continue;
+      for (const child of children) {
+        if (!this.sourceByLocal.has(child as EntityHandle)) continue;
+        const detached = this.world.removeChild(local, child as EntityHandle, source);
+        if (!detached.ok) return writeFailed('a linked child detach', detached.error, source);
+      }
+    }
+    return ok(this.forget(slot));
+  }
+
   private forget(slot: number): boolean {
     const local = this.localBySlot.get(slot);
     if (local === undefined) return false;
@@ -714,7 +748,11 @@ class Replica implements WorldReplica {
       for (const source of section.entities) {
         const slot = source & SLOT_MASK;
         if (this.sourceBySlot.get(slot) === source) continue;
-        if (this.forget(slot)) replaced++;
+        if (this.localBySlot.has(slot)) {
+          const removed = this.forgetChanged(slot);
+          if (!removed.ok) return removed;
+          if (removed.value) replaced++;
+        }
         const created = this.world.spawn();
         if (!created.ok) return writeFailed('an entity for a replicated row', created.error);
         this.localBySlot.set(slot, created.value);

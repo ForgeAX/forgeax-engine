@@ -4,7 +4,11 @@ import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import type { Asset, AssetKind } from '@forgeax/engine-types';
 import { ok } from '@forgeax/engine-types';
-import { buildWaterPackOutputs, waterAssetDecoderContributions } from '@forgeax/engine-water';
+import {
+  buildWaterPackOutputs,
+  type WaterBodySourceInput,
+  waterAssetDecoderContributions,
+} from '@forgeax/engine-water';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { normaliseForPack } from '../pack-value.js';
 import { createStandardAssetOutputProducerRegistry } from '../scriptable-pack-build.js';
@@ -31,7 +35,9 @@ const packageId = definePackageId('019a0000-0000-7000-8000-000000000301');
 const sourceKey = { material: 'material/root', zone: 'zone/main', body: 'river/main' } as const;
 const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));
 
-function bodySource() {
+function bodySource(): WaterBodySourceInput & {
+  readonly spline: NonNullable<WaterBodySourceInput['spline']>;
+} {
   return {
     kind: 'water-body',
     type: 'river',
@@ -39,12 +45,10 @@ function bodySource() {
       closed: false,
       points: [0, 1].map((inputKey) => ({
         inputKey,
-        positionM: [inputKey, 2, 0],
-        arriveTangentM: [1, 0, 0],
-        leaveTangentM: [1, 0, 0],
-        up: [0, 1, 0],
-        rollAngle: 0,
-        angleUnit: 'degrees',
+        positionM: [inputKey, 2, 0] as const,
+        arriveTangentM: [1, 0, 0] as const,
+        leaveTangentM: [1, 0, 0] as const,
+        up: [0, 1, 0] as const,
         widthM: 10,
         depthM: 1,
         velocityMPerSec: 1,
@@ -53,8 +57,11 @@ function bodySource() {
     },
     baseHeightM: 0,
     overlapPriority: 0,
-    maxWaveHeightM: 0,
     surfaceMaterialGuid: guid(sourceKey.material),
+    waterInfoMaterialGuid: guid(sourceKey.material),
+    underwaterPostProcessMaterialGuid: guid(sourceKey.material),
+    riverToLakeTransitionMaterialGuid: guid(sourceKey.material),
+    riverToOceanTransitionMaterialGuid: guid(sourceKey.material),
     zoneGuid: guid(sourceKey.zone),
     flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
     collision: { type: 'river-prism', enabled: true },
@@ -113,13 +120,13 @@ describe('water ScriptablePack production', () => {
 
   it('propagates missing Ocean authoring transforms as a structured Pack cook error', async () => {
     const point = (inputKey: number, x: number, z: number) => ({
-      ...bodySource().spline.points[0],
+      ...requiredFixtureValue(bodySource().spline.points[0]),
       inputKey,
-      positionM: [x, 0, z],
-      arriveTangentM: [0, 0, 0],
-      leaveTangentM: [0, 0, 0],
+      positionM: [x, 0, z] as const,
+      arriveTangentM: [0, 0, 0] as const,
+      leaveTangentM: [0, 0, 0] as const,
     });
-    const ocean = {
+    const ocean: WaterBodySourceInput = {
       ...bodySource(),
       type: 'ocean',
       spline: {
@@ -278,89 +285,35 @@ describe('water ScriptablePack production', () => {
               kind: 'predefined',
               waves: [{ directionXZ: [1, 0], wavelengthM: 2.5, amplitudeM: 1, steepness: 0.5 }],
             },
-            depthMaskM: 1,
             maxWaveHeightM: 1,
             timeSource: 'scene-clock',
           },
           'simulation/fluid': {
             kind: 'water-simulation-recipe',
-            system: 'fluid-simulation',
+            system: 'water-advanced',
             configurationVersion: 1,
-            solverMode: 'ripple',
-            terrainMode: 'none',
-            resolution: [64, 64],
-            virtualFps: 30,
-            maxStepsPerFrame: 5,
-            gridExtentM: [20, 20],
-            waveFoam: { resolution: 64, gridExtentM: 20 },
-            maxImpulses: 64,
-            impulseNoiseGuid: guid('texture/impulse-noise'),
-            targets: Object.fromEntries(
-              Object.entries({
-                height: 'ripple-height-m',
-                velocity: 'velocity-xz-m/s',
-                normalHeight: 'normal-xz-height-m',
-                forces: 'height-foam-mask',
-                velocityForces: 'velocity-xz-m/s',
-                wave: 'wave-foam',
-                foam: 'foam',
-              }).map(([key, channels]) => [
-                key,
-                {
-                  format: 'rgba16float',
-                  filter: 'linear',
-                  address: 'repeat',
-                  origin: 'top-left',
-                  channels,
-                  clear: [0, 0, 0, 1],
-                },
-              ]),
-            ),
-            injectionLimits: {
-              heightDeltaM: { encodedRange: [-2, 2], unit: 'm' },
-              foamStrength: { encodedRange: [0, 4], unit: 'unitless' },
+            enabledFeatures: ['oceanPatch'],
+            oceanPatchConfig: {
+              algorithm: 'ocean-spectrum-fft/2',
+              noiseTextureGuid: guid('texture/impulse-noise'),
+              fftResolution: 64,
+              domainLengthM: 2.5,
+              normalDomainSizeM: 1.5,
+              gravityMPerSec2: 9.8,
+              phillipsAmplitude: 3.0,
+              windAngleDegrees: 180,
+              windSpeedMPerSec: 0.55,
+              windAlignment: 1,
+              timeScale: 2.5,
+              slosh: 0,
+              chopHack: 0,
+              twiddle: 'positive',
+              normalization: 'none',
+              normalRtFormat: 'rgba16float',
+              gridMesh: null,
             },
-            parameters: {
-              travelSpeed: 0.95,
-              rippleDamping: 0.01,
-              rippleFoamDamping: 0.998,
-              rippleFoamErasure: 0.1,
-              fluidDampingPerSecond: 0.1,
-              gravityMPerSecSquared: 9.8,
-              shallowEdgeLengthM: 0.001,
-              shallowFadingBackPerSecond: 0.25,
-              terrainUseWaterDepthOnly: 0,
-              shallowFoamFadePerSecond: 2,
-              shallowFoamInjection: 0.5,
-              shallowVelocityForFoamMPerSecond: 1.28,
-              shallowFoamSlopeMinimum: 0.5,
-              shallowFoamSlopeRange: 0.05,
-              shallowNormalHeightScale: 5,
-              constantWaterDepthM: 2,
-              evaporationMPerSecond: 0,
-              maskThreshold: 0.5,
-              normalHeightScale: 1,
-              normalDefaultDepthM: 0,
-              normalFoamAmount: 0.01,
-              normalFoamHeightScale: 16,
-              normalEdgeFalloff: 0.2,
-              waveNormalAmount: 10,
-              waveNormalBias: 0,
-              waveMinimumHeightM: 0.48,
-              waveHeightDivisorM: 0.48,
-              waveEdgeFalloff: 0.2,
-              waveTimeBiasSeconds: 0,
-              foamFadePerFrame: 0,
-              foamDiffusion: 0.5,
-              foamEdgeFalloff: 0.2,
-              foamWetPerMeter: 2,
-              foamWetFadePerFrame: 0.001,
-              foamToneMapDensity: 0.1,
-            },
-            shallowFoamEnabled: true,
-            foamEnabled: true,
             materialGuids: [],
-            textureGuids: [],
+            textureGuids: [guid('texture/impulse-noise')],
           },
         },
         { packageId, readByGuid },
@@ -406,10 +359,9 @@ describe('water ScriptablePack production', () => {
           { positionM: [1, 2, 0], widthM: 10, depthM: 1, velocityMPerSec: 1, up: [0, 1, 0] },
         ],
       },
-      maxWaveHeightM: 0,
     });
     expect(bodyOutput?.payload).toMatchObject({ riverSegmentMeshGuids: [riverSegmentGuid] });
-    expect(bodyOutput?.refs.map((ref) => ref.guid).sort()).toEqual(
+    expect([...new Set(bodyOutput?.refs.map((ref) => ref.guid))].sort()).toEqual(
       [materialGuid, zoneGuid, riverSegmentGuid, waterInfoGuid, dilatedWaterInfoGuid].sort(),
     );
     const riverSegmentOutput = built.value.product.assets.find(
@@ -431,11 +383,13 @@ describe('water ScriptablePack production', () => {
       kind: 'water-wave-set',
       payload: { waves: [{ wavelengthM: 2.5, amplitudeM: 1 }] },
     });
-    expect(
-      built.value.product.assets
-        .find((asset) => asset.guid === guid('simulation/fluid'))
-        ?.refs.map((ref) => ref.guid),
-    ).toEqual([guid('texture/impulse-noise')]);
+    expect([
+      ...new Set(
+        built.value.product.assets
+          .find((asset) => asset.guid === guid('simulation/fluid'))
+          ?.refs.map((ref) => ref.guid),
+      ),
+    ]).toEqual([guid('texture/impulse-noise')]);
     expect(built.value.stagedOutputs.map((output) => AssetGuid.format(output.guid)).sort()).toEqual(
       [
         bodyGuid,
@@ -532,13 +486,16 @@ describe('water ScriptablePack production', () => {
     expect(fluidOutput?.refs).toContainEqual(
       expect.objectContaining({
         guid: guid('texture/impulse-noise'),
-        sourceField: { fieldName: 'impulseNoiseGuid' },
+        sourceField: { fieldName: 'oceanPatchConfig.noiseTextureGuid' },
       }),
     );
     const fluid = assets
       .read((await assets.load(fluidGuid, 'water-simulation-recipe')).unwrap())
       .unwrap();
-    expect(fluid).toMatchObject({ impulseNoiseGuid: guid('texture/impulse-noise') });
+    expect(fluid).toMatchObject({
+      system: 'water-advanced',
+      oceanPatchConfig: { noiseTextureGuid: guid('texture/impulse-noise') },
+    });
     const noise = assets
       .read((await assets.load(guid('texture/impulse-noise'), 'texture')).unwrap())
       .unwrap();
@@ -566,7 +523,7 @@ describe('water ScriptablePack production', () => {
     const insertedPoint = {
       ...requiredFixtureValue(source.spline.points[1]),
       inputKey: 2,
-      positionM: [2, 2, 0],
+      positionM: [2, 2, 0] as const,
     };
     const afterInsert = await build([...source.spline.points, insertedPoint]);
     const afterDelete = await build(source.spline.points);
@@ -621,7 +578,6 @@ describe('water ScriptablePack production', () => {
         kind: 'predefined',
         waves: [{ directionXZ: [0, 1], wavelengthM: 4, amplitudeM: 0.75, steepness: 0.4 }],
       },
-      depthMaskM: 2,
       maxWaveHeightM: 1.5,
       timeSource: 'fixed-step',
     } as const;
@@ -638,7 +594,6 @@ describe('water ScriptablePack production', () => {
       kind: 'water-wave-set',
       sourceMode: 'predefined',
       waves: [{ directionXZ: [0, 1], wavelengthM: 4, amplitudeM: 0.75 }],
-      depthMaskM: 2,
       maxWaveHeightM: 1.5,
     });
   });

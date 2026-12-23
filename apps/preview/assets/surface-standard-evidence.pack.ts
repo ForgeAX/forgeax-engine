@@ -147,7 +147,7 @@ const waterBody = (type: 'river' | 'lake' | 'ocean' | 'custom') => ({
           ? [waterSplinePoint(0, [-3, 0, -2]), waterSplinePoint(1, [3, 0, -2]), waterSplinePoint(2, [3, 0, 2]), waterSplinePoint(3, [-3, 0, 2])]
           : [waterSplinePoint(0, [-1.5, 0, 0]), waterSplinePoint(1, [1.5, 0, 0])],
   },
-  baseHeightM: 0, overlapPriority: type === 'ocean' ? -1 : 0, maxWaveHeightM: type === 'ocean' ? 1.1 : 0.4,
+  baseHeightM: 0, overlapPriority: type === 'ocean' ? -1 : 0, maxWaveHeightOffsetM: type === 'ocean' ? 1.1 : 0.4,
   surfaceMaterialGuid: waterDemoMaterialGuid, zoneGuid: waterDemoZoneGuid,
   ...(type === 'ocean' ? { oceanExtentM: [80, 60] as const, centerOnWaterZone: true, savedZoneLocationWorldXZ: [0, 0] as const } : {}),
   ...(type === 'lake' ? { waveSetGuid: waterDemoWaveSetGuid('calm') } : type === 'ocean' ? { waveSetGuid: waterDemoWaveSetGuid('windy') } : {}),

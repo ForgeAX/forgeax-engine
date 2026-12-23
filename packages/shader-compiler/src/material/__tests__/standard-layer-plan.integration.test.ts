@@ -8,13 +8,13 @@ describe('compiler Standard layer admission', () => {
       { name: 'baseColor', type: 'color' },
       { name: 'metallic', type: 'f32' },
       { name: 'roughness', type: 'f32' },
-      { name: 'clearcoat', type: 'f32' },
-      { name: 'clearcoatRoughness', type: 'f32' },
+      { name: 'sheenColor', type: 'vec3' },
+      { name: 'sheenRoughness', type: 'f32' },
     ];
     const plan = deriveStandardLayerPlan(parameters);
     expect(plan.mode).toBe('physical');
     expect(plan.passFamily).not.toContain('deferred');
-    expect(plan.layers[0]?.name).toBe('clearcoat');
+    expect(plan.layers[0]?.name).toBe('sheen');
   });
 
   it('preserves a stable identity independent of authored values', () => {

@@ -3,8 +3,16 @@
   "compilerOptions": {
     "tsBuildInfoFile": "./dist/.scene.tsbuildinfo"
   },
-  "include": ["src/scene.ts", "src/scene/**/*.ts"],
-  "exclude": ["src/**/__tests__/**"],
+  "include": [
+    "src/scene.ts",
+    "src/scene/**/*.ts",
+    "src/render/world-publication.ts"
+  ],
+  "exclude": [
+    "src/**/__tests__/**",
+    "src/scene/components.ts",
+    "src/scene/water-fluid-impulse-stream.ts"
+  ],
   "references": [
     {
       "path": "."

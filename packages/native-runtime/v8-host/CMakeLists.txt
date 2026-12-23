@@ -280,7 +280,7 @@ elseif(APPLE)
   )
 elseif(WIN32)
   list(APPEND FORGEAX_PLATFORM_SYS_LIBS
-    winmm dbghelp shlwapi ws2_32 user32 gdi32 bcrypt d3d12 dxgi ole32 advapi32 ntdll userenv imm32 dwmapi uxtheme psapi
+    winmm dbghelp shlwapi ws2_32 user32 gdi32 bcrypt d3d12 dxgi ole32 advapi32 ntdll userenv imm32 dwmapi uxtheme psapi shell32
   )
 else()
   list(APPEND FORGEAX_PLATFORM_SYS_LIBS pthread dl m)

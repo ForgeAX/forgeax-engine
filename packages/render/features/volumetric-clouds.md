@@ -45,8 +45,8 @@ Without a cooked `material` handle (`material` omitted or `0`), `VolumetricCloud
 |:--|:--|:--|
 | `EngineContent.clouds.*` | `material`, `cumulus`, `stratocumulus`, `overcast`, `wispy` | Cooked UE-aligned `M_SimpleVolumetricCloud`-equivalent presets from `@forgeax/engine/content` |
 | `bottomMeters` / `thicknessMeters` | `5000` / `10000` m | Cloud deck altitude above ground and vertical thickness (lower decks ~1200–2500 m read clearly at street/harbor camera pitches) |
-| `phaseG` / `phaseG2` / `phaseBlend` | `0.15` / `-0.2` / `0` | Dual Henyey-Greenstein forward/back scattering; positive `phaseG` + `phaseBlend` produces silver lining around sun or moon |
-| `multiScatteringOctaves` / `msContribution` / `msOcclusion` / `msEccentricity` | `2` / `0.5` / `0.5` / `0.5` | UE multi-scattering approximation lifting dark cloud interiors |
+| `phaseG` / `phaseG2` / `phaseBlend` | `0.15` / `-0.2` / `0` (`phaseG`/`phaseG2` in `(-1, 1)`, `phaseBlend` in `[0, 1]`) | Dual Henyey-Greenstein forward/back scattering; positive `phaseG` + `phaseBlend` produces silver lining around sun or moon |
+| `multiScatteringOctaves` / `msContribution` / `msOcclusion` / `msEccentricity` | `2` (`0..2` extra octaves = 1..3 total) / `0.5` / `0.5` / `0.5` (`[0, 1]`) | UE multi-scattering approximation lifting dark cloud interiors; values outside valid bounds fail layer extraction and log a `[forgeax/cloud]` warning |
 | `windOffsetMeters` | `[0, 0, 0]` m | World-space drift offset updated per frame for animated cloud movement |
 | `enableDistantSkyLightSampling` | `true` | Samples `Atmosphere` distant sky LUT when present, or the active `Skylight` isotropic SH DC / hemisphere radiance when using `SkyboxBackground` (night/overcast) |
 | `castCloudShadows` / `surfaceShadowStrength` | `true` / `1` | Projects cloud transmittance onto terrain, water, and world geometry |

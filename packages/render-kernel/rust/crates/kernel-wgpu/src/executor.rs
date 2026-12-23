@@ -147,11 +147,16 @@ pub struct GpuResourceCounts {
 }
 
 #[cfg(feature = "vello-gpu")]
+struct VelloUiDepth {
+    output: u32,
+    view: wgpu::TextureView,
+}
+
+#[cfg(feature = "vello-gpu")]
 struct VelloGpuHost {
     renderer: vello_gpu::Renderer,
-    depth_view: wgpu::TextureView,
-    width: u16,
-    height: u16,
+    // Only full-scene Vello uses depth. Recording slots and retained layers have no depth target.
+    depth: Option<VelloUiDepth>,
     /// Cached external UI textures keyed by slot id, storing `(texture, view, width, height, blob_id)`
     /// so unchanged images and canvases skip redundant `queue.write_texture` uploads.
     ext_textures: HashMap<u32, (wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
@@ -2283,7 +2288,7 @@ impl WgpuKernelExecutor {
             mat.param_dirty = false;
         });
         if stats.material_uploads > 0 {
-            self.scene_accel.mark_textures_dirty();
+            self.scene_accel.mark_material_params_dirty();
         }
         if mat_ubo_resized {
             self.invalidate_frame_bg_cache();
@@ -2972,7 +2977,7 @@ impl WgpuKernelExecutor {
             }
         }
         mat.param_generation = mat.param_generation.wrapping_add(1).max(1);
-        self.scene_accel.mark_textures_dirty();
+        self.scene_accel.mark_material_params_dirty();
         #[cfg(not(target_arch = "wasm32"))]
         self.surface_cache.mark_material_dirty(mat_id);
         Ok(())
@@ -3575,6 +3580,7 @@ impl WgpuKernelExecutor {
                             spot_spec,
                             point_spec,
                             planar_spec,
+                            vol_fog_spec,
                         ) = self
                             .frame_binding_sets
                             .get(&set_id)
@@ -3588,6 +3594,7 @@ impl WgpuKernelExecutor {
                                 let mut spot = None;
                                 let mut point = None;
                                 let mut planar = None;
+                                let mut vol_fog = None;
                                 for e in entries {
                                     if matches!(
                                         e.kind,
@@ -3605,13 +3612,14 @@ impl WgpuKernelExecutor {
                                             6 => spot = Some((e.handle, e.offset)),
                                             7 => point = Some((e.handle, e.offset)),
                                             8 => planar = Some((e.handle, e.offset)),
+                                            9 => vol_fog = Some((e.handle, e.offset)),
                                             _ => {}
                                         }
                                     }
                                 }
-                                (sh, env, backdrop, hzb, ssr, ssao, spot, point, planar)
+                                (sh, env, backdrop, hzb, ssr, ssao, spot, point, planar, vol_fog)
                             })
-                            .unwrap_or((None, None, None, None, None, None, None, None, None));
+                            .unwrap_or((None, None, None, None, None, None, None, None, None, None));
                         if shadow_spec.is_some()
                             || env_handle.is_some()
                             || backdrop_spec.is_some()
@@ -3621,6 +3629,7 @@ impl WgpuKernelExecutor {
                             || spot_spec.is_some()
                             || point_spec.is_some()
                             || planar_spec.is_some()
+                            || vol_fog_spec.is_some()
                         {
                             let bg_idx = if let Some(ref mut s4) = self.scene_4bgl {
                                 let lookup_tex = |h: u32| {
@@ -3710,6 +3719,14 @@ impl WgpuKernelExecutor {
                                 });
                                 let pl_view = pl_sub.as_ref().or_else(|| pl_tex.map(|t| &t.view));
 
+                                let vf_tex = vol_fog_spec.and_then(|(h, _)| lookup_tex(h));
+                                let vf_sub = vol_fog_spec.and_then(|(_, p)| {
+                                    vf_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
+                                });
+                                let vf_view = vf_sub.as_ref().or_else(|| vf_tex.map(|t| &t.view));
+
                                 let key_of = |spec: Option<(u32, u32)>| {
                                     spec.map(|(h, p)| h ^ p.rotate_left(13)).unwrap_or(0)
                                 };
@@ -3722,6 +3739,7 @@ impl WgpuKernelExecutor {
                                     || spot_view.is_some()
                                     || point_view.is_some()
                                     || pl_view.is_some()
+                                    || vf_view.is_some()
                                 {
                                     Some(s4.get_or_create_scene_bg_index_full(
                                         &self.device,
@@ -3743,6 +3761,8 @@ impl WgpuKernelExecutor {
                                         point_view,
                                         key_of(planar_spec),
                                         pl_view,
+                                        key_of(vol_fog_spec),
+                                        vf_view,
                                     ))
                                 } else {
                                     None

@@ -26,6 +26,7 @@ const maxGroupConcurrency = 3;
 const browserGroupTimeoutMs = 300_000;
 const directLightBrowserGroupTimeoutMs = 420_000;
 const executionModeEquivalenceBrowserGroupTimeoutMs = 420_000;
+const lightShaftsOutputBrowserGroupTimeoutMs = 420_000;
 const previewBrowserGroupTimeoutMs = 420_000;
 const surfaceProvenanceBrowserGroupTimeoutMs = 360_000;
 const generatedLodBrowserGroupTimeoutMs = 630_000;
@@ -75,6 +76,8 @@ const surfaceLifecycleBrowserFile =
   'packages/runtime/src/__tests__/surface-standard-lifecycle.browser.test.ts';
 const surfaceProvenanceBrowserFiles = [surfacePipelineBrowserFile, surfaceLifecycleBrowserFile];
 const generatedLodBrowserFile = 'packages/runtime/src/__tests__/generated-lod.browser.test.ts';
+const lightShaftsOutputBrowserFile =
+  'packages/runtime/src/__tests__/light-shafts-output.browser.test.ts';
 const lightingChannelReplayFiles = new Set(
   ['world', 'publication'].flatMap((mode) =>
     ['rigid', 'skin'].flatMap((receiver) =>
@@ -183,6 +186,7 @@ const browserProcessIsolatedFiles = new Set([
   // Heavy memory/duration owners that exceed shared group budgets.
   instancingStaticBrowserFile,
   generatedLodBrowserFile,
+  lightShaftsOutputBrowserFile,
   editorAssistanceBrowserFile,
   renderWorkerPressureBrowserFile,
   'packages/runtime/src/__tests__/tsr-renderer.browser.test.ts',
@@ -676,13 +680,15 @@ function browserGroupBudget(group, surfaceProvenance, startedAt) {
       ? directLightBrowserGroupTimeoutMs
       : group.includes(executionModeEquivalenceBrowserFile)
         ? executionModeEquivalenceBrowserGroupTimeoutMs
-        : surfaceProvenance
-          ? surfaceProvenanceBrowserGroupTimeoutMs
-          : group.includes(generatedLodBrowserFile)
-            ? generatedLodBrowserGroupTimeoutMs
-            : group.some((file) => file.startsWith('apps/preview/'))
-              ? previewBrowserGroupTimeoutMs
-              : browserGroupTimeoutMs;
+        : group.includes(lightShaftsOutputBrowserFile)
+          ? lightShaftsOutputBrowserGroupTimeoutMs
+          : surfaceProvenance
+            ? surfaceProvenanceBrowserGroupTimeoutMs
+            : group.includes(generatedLodBrowserFile)
+              ? generatedLodBrowserGroupTimeoutMs
+              : group.some((file) => file.startsWith('apps/preview/'))
+                ? previewBrowserGroupTimeoutMs
+                : browserGroupTimeoutMs;
   return startedAt === undefined
     ? budget
     : Math.max(1, budget - Math.ceil(performance.now() - startedAt));

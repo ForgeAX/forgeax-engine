@@ -1,7 +1,7 @@
 #define_import_path forgeax::vfx-render.particles.billboard-water-sphere
 #pragma variant_axis ATMOSPHERE_AVAILABLE
 #pragma variant_axis STORAGE_BUFFER_AVAILABLE
-#import forgeax_view::common::{View, view, viewDirectionToCamera}
+#import forgeax_view::common::{View, view, viewDirectionToCamera, viewPreExposure}
 #import forgeax_view::fog::{vertex_height_fog, ndc_world}
 #import forgeax_scene_temporal::{sceneViewZ}
 #import forgeax_pbr::tbn::{decodeTangentSpaceNormalRg}
@@ -185,5 +185,5 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     ),
     surfaceNormal,
   );
-  return vec4<f32>(surface.color.rgb * surface.color.a, surface.color.a);
+  return vec4<f32>(surface.color.rgb * surface.color.a * viewPreExposure(view), surface.color.a);
 }

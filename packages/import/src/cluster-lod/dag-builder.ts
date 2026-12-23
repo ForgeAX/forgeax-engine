@@ -6,6 +6,7 @@ import {
   CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK,
   CLUSTER_LOD_HEADER_FLAG_LOCKED_HARD_EDGES,
   CLUSTER_LOD_HEADER_FLAG_LOCKED_OPEN_BOUNDARY,
+  CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS,
   type ClusterLodClusterRecord,
   type ClusterLodGroupRecord,
   type ClusterLodLevelRecord,
@@ -90,6 +91,7 @@ function normalizeBuilderOptions(
     lockHardEdges: options.lockHardEdges === true,
     attributeWeight: options.attributeWeight ?? 0.05,
     allowMultiMaterial: options.allowMultiMaterial !== false,
+    rasterBounds: options.rasterBounds === true,
   };
 
   if (!isValidBuilderConfigRange(cfg)) {
@@ -119,6 +121,8 @@ function computeBuilderConfigDigest(
     lockOpen: cfg.lockOpenBoundary,
     lockHard: cfg.lockHardEdges,
     attrW: cfg.attributeWeight,
+    // Keep the original digest for unextended assets.
+    rasterBounds: cfg.rasterBounds || undefined,
   });
   return `sha256:${sha256(canonical)}`;
 }
@@ -592,6 +596,7 @@ function buildHeaderFlags(cfg: NormalizedClusterLodBuilderConfig): number {
   let flags = CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK;
   if (cfg.lockOpenBoundary) flags |= CLUSTER_LOD_HEADER_FLAG_LOCKED_OPEN_BOUNDARY;
   if (cfg.lockHardEdges) flags |= CLUSTER_LOD_HEADER_FLAG_LOCKED_HARD_EDGES;
+  if (cfg.rasterBounds) flags |= CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS;
   return flags;
 }
 

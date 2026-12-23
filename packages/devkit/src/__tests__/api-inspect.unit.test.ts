@@ -103,7 +103,7 @@ describe('forgeax api inspector', () => {
     expect(cloudVal.matches[0]?.declaration).toContain('function cloud');
   });
 
-  it('resolves symbols re-exported across multiple export statements from the same module (VolumetricFog & WaterZoneInput)', async () => {
+  it('resolves symbols re-exported across multiple export statements from the same module (VolumetricFog & WaterZoneSourceInput)', async () => {
     const fog = await apiInspectCommand({ root: REPO_ROOT, query: 'VolumetricFog' });
     expect(fog.ok).toBe(true);
     if (!fog.ok) return;
@@ -112,7 +112,7 @@ describe('forgeax api inspector', () => {
     expect(fogVal.matches[0]?.declaration).toContain('extinction');
     expect(fogVal.matches[0]?.declaration).toContain('anisotropy');
 
-    const water = await apiInspectCommand({ root: REPO_ROOT, query: 'WaterZoneInput' });
+    const water = await apiInspectCommand({ root: REPO_ROOT, query: 'WaterZoneSourceInput' });
     expect(water.ok).toBe(true);
     if (!water.ok) return;
     const waterVal = water.value as {
@@ -123,7 +123,7 @@ describe('forgeax api inspector', () => {
       }[];
     };
     expect(waterVal.matches[0]?.importPath).toBe('@forgeax/engine/water');
-    expect((waterVal.matches[0]?.relatedTypes ?? []).join('\n')).toContain('WaterZoneAsset');
+    expect((waterVal.matches[0]?.relatedTypes ?? []).join('\n')).toContain('WaterZoneSource');
   });
 
   it('returns structured errors with suggestions for unknown symbols, invalid facades, and missing engine', async () => {
@@ -196,14 +196,14 @@ describe('forgeax api inspector', () => {
 
     const withValues = await apiInspectCommand({
       root: REPO_ROOT,
-      query: 'WATER_SURFACE_PARAMETERS',
+      query: 'WATER_BASE_PARAMETERS',
       values: true,
     });
     expect(withValues.ok).toBe(true);
     if (withValues.ok) {
       const formatted = formatApiInspectOutput(withValues.value);
       expect(formatted).toContain('Runtime Value (--values)');
-      expect(formatted).toContain('absorptionPerM');
+      expect(formatted).toContain('absorptionDistanceM');
     }
   }, 30_000);
 
@@ -396,4 +396,347 @@ describe('forgeax api inspector', () => {
       expect(parsed.command).toBe('api');
     }
   }, 30_000);
+
+  it('strips verbose JSDoc comments by default (--docs opts in) and deduplicates shared related types across batches', async () => {
+    const compact = await apiInspectCommand({ root: REPO_ROOT, query: 'Materials.standard' });
+    const withDocs = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'Materials.standard',
+      docs: true,
+    });
+    expect(compact.ok).toBe(true);
+    expect(withDocs.ok).toBe(true);
+    if (!compact.ok || !withDocs.ok) return;
+    const compactText = formatApiInspectOutput(compact.value);
+    const docsText = formatApiInspectOutput(withDocs.value);
+    expect(compactText).not.toContain('/**');
+    expect(docsText).toContain('/**');
+    expect(compactText.length).toBeLessThan(docsText.length * 0.75);
+
+    const batch = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'Materials.standard,Materials.surface',
+    });
+    expect(batch.ok).toBe(true);
+    if (!batch.ok) return;
+    const batchText = formatApiInspectOutput(batch.value);
+    const occurrences = batchText.match(/\binterface StandardOpts\b/g)?.length ?? 0;
+    expect(occurrences).toBeLessThanOrEqual(1);
+    expect(parseApiFastPathArgs(['api', 'Materials.standard', '--docs']).options.docs).toBe(true);
+  });
+
+  it('formats ECS components as compact flat field blocks with inline defaults and compacts --values output', async () => {
+    const res = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'PlanarReflection,PointLight',
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const text = formatApiInspectOutput(res.value);
+    expect(text).toContain('Component PlanarReflection {');
+    expect(text).toContain('distortion: f32 = 5;');
+    expect(text).toContain('Component PointLight {');
+    expect(text).toContain('range: f32 = Infinity;');
+    expect(text).toContain('sourceRadius: f32 = 0;');
+    expect(text).toContain('color: array<f32, 3> = [1, 1, 1];');
+    expect(text).not.toContain('import("@forgeax/engine-ecs").Component<');
+
+    const withValues = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'PointLight',
+      values: true,
+    });
+    expect(withValues.ok).toBe(true);
+    if (!withValues.ok) return;
+    const valText = formatApiInspectOutput(withValues.value);
+    // Bypass A fix: compact ECS Component declarations already include every field default inline,
+    // so --values must not append a redundant 60-line JSON dump.
+    expect(valText).toContain('Component PointLight {');
+    expect(valText).toContain('range: f32 = Infinity;');
+    expect(valText).toContain('color: array<f32, 3> = [1, 1, 1];');
+    expect(valText).not.toContain('Runtime Value (--values)');
+    expect(JSON.stringify(withValues.value)).not.toContain('"arrayMeta"');
+  });
+
+  it('closes 8.8 KB budget bypasses across --values, --expand, and oversized unflagged batches', async () => {
+    // Bypass A: ECS Component with --values skips redundant JSON, while plain constant keeps --values.
+    const mixedValues = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'PointLight,DirectionalLight,WATER_BASE_PARAMETERS',
+      values: true,
+    });
+    expect(mixedValues.ok).toBe(true);
+    if (!mixedValues.ok) return;
+    const mixedText = formatApiInspectOutput(mixedValues.value);
+    expect(Buffer.byteLength(mixedText, 'utf8')).toBeLessThanOrEqual(8_800);
+    expect(mixedText).toContain('Component PointLight {');
+    expect(mixedText).toContain('Component DirectionalLight {');
+    expect(mixedText).toContain('Runtime Value (--values)');
+    expect(mixedText).toContain('absorptionDistanceM');
+    // Only one Runtime Value block (for WATER_BASE_PARAMETERS), not for the ECS Components.
+    expect(mixedText.match(/Runtime Value \(--values\)/g)?.length ?? 0).toBe(1);
+
+    // Bypass B: batched --expand strictly enforces <= 8,800 bytes and cleanly omits tail symbols.
+    const oversizedQueries = [
+      'Materials.standard',
+      'Materials.surface',
+      'StandardOptions',
+      'SurfaceMaterialOptions',
+      'VolumetricCloudLayer',
+      'DirectionalLight',
+      'Camera',
+      'PlanarReflection',
+      'VolumetricFog',
+      'PointLight',
+      'SpotLight',
+      'WaterZoneInput',
+      'WaterZoneSourceInput',
+      'WaterSurface',
+      'WATER_BASE_PARAMETERS',
+    ];
+    const expandedBatch = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: oversizedQueries.join(','),
+      docs: true,
+      expand: true,
+    });
+    expect(expandedBatch.ok).toBe(true);
+    if (!expandedBatch.ok) return;
+    const expandedText = formatApiInspectOutput(expandedBatch.value);
+    expect(Buffer.byteLength(expandedText, 'utf8')).toBeLessThanOrEqual(8_800);
+    expect(expandedText).toContain('to stay <= 8.8 KB:');
+    expect(expandedText).toContain('forgeax api <Symbol>');
+
+    // Bypass C: unflagged batch whose compacted primaries still exceed 8.8 KB cleanly omits tail
+    // symbols instead of overflowing past the ceiling.
+    const hugeSyntheticBatch = {
+      batch: true,
+      queryCount: 12,
+      results: Array.from({ length: 12 }, (_, idx) => {
+        const name = `SyntheticBigInterface${idx + 1}`;
+        const fields = Array.from(
+          { length: 28 },
+          (__, f) => `  readonly field${f}_alpha_beta_gamma: number;`,
+        ).join('\n');
+        return {
+          query: name,
+          matchCount: 1,
+          matches: [
+            {
+              name,
+              kind: 'interface',
+              facade: 'render',
+              importPath: '@forgeax/engine/render',
+              declaration: `export interface ${name} {\n${fields}\n}`,
+            },
+          ],
+        };
+      }),
+    };
+    const syntheticText = formatApiInspectOutput(hugeSyntheticBatch);
+    expect(Buffer.byteLength(syntheticText, 'utf8')).toBeLessThanOrEqual(8_800);
+    expect(syntheticText).toContain('SyntheticBigInterface1');
+    expect(syntheticText).toContain('SyntheticBigInterface12');
+    expect(syntheticText).toContain('to stay <= 8.8 KB:');
+    expect(syntheticText).toContain('forgeax api <Symbol>');
+    expect(syntheticText).not.toContain('export interface SyntheticBigInterface12');
+  }, 30_000);
+
+  it('compacts verbose nested Component AST descriptors and enforces <= 8.8 KB batch budget even with --docs', async () => {
+    const { formatCompactComponentDeclaration } = await import('../api-inspect/compact.js');
+    const verboseNested = [
+      '/**',
+      ' * Controls directional sun lighting and cascaded shadows.',
+      ' *',
+      ' * Long multi-paragraph explanation that should collapse to one line under --docs.',
+      ' * @example world.spawn(DirectionalLight, { intensity: 3 });',
+      ' */',
+      'export declare const DirectionalLight: import("@forgeax/engine-ecs").Component<"DirectionalLight", {',
+      '  /** World-space direction vector pointing from the sun. */',
+      '  readonly direction: {',
+      '    readonly type: "vec3";',
+      '    readonly default: readonly [0, -1, 0];',
+      '  };',
+      '  readonly color: {',
+      '    readonly type: "vec3";',
+      '    readonly default: readonly [1, 1, 1];',
+      '  };',
+      '  readonly intensity: {',
+      '    readonly type: "f32";',
+      '    readonly default: 1;',
+      '  };',
+      '}>;',
+    ].join('\n');
+
+    const compactNoDocs = formatCompactComponentDeclaration(verboseNested, undefined, false);
+    expect(compactNoDocs).toBe(
+      [
+        'Component DirectionalLight {',
+        '  direction: vec3 = [0, -1, 0];',
+        '  color: vec3 = [1, 1, 1];',
+        '  intensity: f32 = 1;',
+        '}',
+      ].join('\n'),
+    );
+
+    const compactWithDocs = formatCompactComponentDeclaration(verboseNested, undefined, true);
+    expect(compactWithDocs).toContain(
+      '/** Controls directional sun lighting and cascaded shadows. */',
+    );
+    expect(compactWithDocs).toContain(
+      '  direction: vec3 = [0, -1, 0]; // World-space direction vector pointing from the sun.',
+    );
+    expect(compactWithDocs).not.toContain('@example');
+
+    // Batched multi-symbol query with --docs stays strictly under 8,800 chars (formatted) and < 10 KB (JSON)
+    // while keeping 100% of every queried symbol.
+    const batchSymbols = [
+      'Materials.standard',
+      'Materials.surface',
+      'VolumetricCloudLayer',
+      'DirectionalLight',
+      'Camera',
+      'PlanarReflection',
+      'VolumetricFog',
+      'PointLight',
+      'SpotLight',
+    ];
+    const batchDocs = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: batchSymbols.join(','),
+      docs: true,
+    });
+    expect(batchDocs.ok).toBe(true);
+    if (!batchDocs.ok) return;
+    const formatted = formatApiInspectOutput(batchDocs.value);
+    const jsonEnvelope = JSON.stringify({
+      ok: true,
+      command: 'api',
+      value: batchDocs.value,
+      artifacts: [],
+    });
+    expect(formatted.length).toBeLessThanOrEqual(8_800);
+    expect(jsonEnvelope.length).toBeLessThan(10_000);
+    for (const sym of [
+      'Materials.standard',
+      'Materials.surface',
+      'Component VolumetricCloudLayer',
+      'Component DirectionalLight',
+      'Component Camera',
+      'Component PlanarReflection',
+      'Component VolumetricFog',
+      'Component PointLight',
+      'Component SpotLight',
+    ]) {
+      expect(formatted, `batch output must preserve ${sym}`).toContain(sym);
+    }
+
+    // Heavier --docs batch with large related option interfaces triggers progressive compaction,
+    // stays strictly <= 8,800 chars formatted and < 10 KB JSON, preserves every queried symbol,
+    // and appends the crisp 1-line omission note.
+    const heavyDocs = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: [
+        'Materials.standard',
+        'Materials.surface',
+        'StandardOptions',
+        'SurfaceMaterialOptions',
+        'VolumetricCloudLayer',
+        'DirectionalLight',
+        'Camera',
+        'PlanarReflection',
+        'SpotLight',
+      ].join(','),
+      docs: true,
+    });
+    expect(heavyDocs.ok).toBe(true);
+    if (!heavyDocs.ok) return;
+    const heavyFormatted = formatApiInspectOutput(heavyDocs.value);
+    const heavyJson = JSON.stringify({
+      ok: true,
+      command: 'api',
+      value: heavyDocs.value,
+      artifacts: [],
+    });
+    expect(heavyFormatted.length).toBeLessThanOrEqual(8_800);
+    expect(heavyJson.length).toBeLessThan(10_000);
+    for (const sym of [
+      'Materials.standard',
+      'Materials.surface',
+      'StandardOptions',
+      'SurfaceMaterialOptions',
+      'Component VolumetricCloudLayer',
+      'Component DirectionalLight',
+      'Component Camera',
+      'Component PlanarReflection',
+      'Component SpotLight',
+    ]) {
+      expect(heavyFormatted, `heavy batch must preserve ${sym}`).toContain(sym);
+    }
+    expect(heavyFormatted).toContain(
+      'Pass --expand or query one symbol for full JSDoc/related types',
+    );
+  }, 30_000);
+
+  it('reuses machine-local shared API index cache across separate projects and invalidates on .d.ts edits', async () => {
+    const sharedDir = mkdtempSync(join(tmpdir(), 'forgeax-api-shared-cache-'));
+    const projA = mkdtempSync(join(tmpdir(), 'forgeax-api-proj-a-'));
+    const projB = mkdtempSync(join(tmpdir(), 'forgeax-api-proj-b-'));
+    tempDirs.push(sharedDir, projA, projB);
+
+    const fixedMtime = new Date('2026-01-01T00:00:00.000Z');
+    const setupFakeEngine = (projRoot: string, dtsContent: string) => {
+      const engineDir = join(projRoot, 'node_modules/@forgeax/engine');
+      mkdirSync(join(engineDir, 'dist/facades'), { recursive: true });
+      const pkgPath = join(engineDir, 'package.json');
+      const dtsPath = join(engineDir, 'dist/facades/demo.d.ts');
+      writeFileSync(
+        pkgPath,
+        JSON.stringify({
+          name: '@forgeax/engine',
+          version: '9.9.9-shared-test',
+          exports: {
+            './*': { types: './dist/facades/*.d.ts', import: './dist/facades/*.mjs' },
+          },
+        }),
+      );
+      writeFileSync(dtsPath, dtsContent);
+      utimesSync(dtsPath, fixedMtime, fixedMtime);
+      return { pkgPath, dtsPath };
+    };
+
+    const { utimesSync } = await import('node:fs');
+    const { collectFacades, isDefaultPublicFacade, loadOrBuildApiIndex } = await import(
+      '../api-inspect/index-cache.js'
+    );
+
+    const a = setupFakeEngine(projA, 'export interface SharedWidget { readonly ok: boolean; }\n');
+    const b = setupFakeEngine(projB, 'export interface SharedWidget { readonly ok: boolean; }\n');
+
+    const prevEnv = process.env.FORGEAX_API_CACHE_DIR;
+    process.env.FORGEAX_API_CACHE_DIR = sharedDir;
+    try {
+      const facA = collectFacades(a.pkgPath);
+      const defA = facA.facades.filter((f) => isDefaultPublicFacade(f.facade));
+      const firstA = await loadOrBuildApiIndex(projA, a.pkgPath, facA.engineVersion, defA);
+      expect(firstA.cacheHit).toBe(false);
+
+      // Brand-new project B with identical engine package bytes hits the shared machine cache.
+      const facB = collectFacades(b.pkgPath);
+      const defB = facB.facades.filter((f) => isDefaultPublicFacade(f.facade));
+      const firstB = await loadOrBuildApiIndex(projB, b.pkgPath, facB.engineVersion, defB);
+      expect(firstB.cacheHit).toBe(true);
+      expect(firstB.index.facades.demo?.typesPath).toBe(b.dtsPath);
+
+      // Editing a facade in project B invalidates both caches cleanly.
+      writeFileSync(b.dtsPath, 'export interface UpdatedWidget { readonly v: number; }\n');
+      const afterEditB = await loadOrBuildApiIndex(projB, b.pkgPath, facB.engineVersion, defB);
+      expect(afterEditB.cacheHit).toBe(false);
+      expect(afterEditB.index.facades.demo?.symbols.UpdatedWidget).toBeDefined();
+      expect(afterEditB.index.facades.demo?.symbols.SharedWidget).toBeUndefined();
+    } finally {
+      if (prevEnv === undefined) delete process.env.FORGEAX_API_CACHE_DIR;
+      else process.env.FORGEAX_API_CACHE_DIR = prevEnv;
+    }
+  });
 });

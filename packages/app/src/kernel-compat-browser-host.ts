@@ -8,7 +8,7 @@ import type {
   BundlerOptions,
   RendererHostAssembly,
 } from '@forgeax/engine-render/internal/host-contract';
-import type { CreateKernelWater } from '@forgeax/engine-render/kernel';
+import type { CreateKernelSurfaceSubsystem } from '@forgeax/engine-render/kernel';
 import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { buildKernelCompatOptions } from '@forgeax/engine-runtime/internal/renderer-host';
 import type { AssetDecoderContributionRef } from '@forgeax/engine-types';
@@ -31,7 +31,7 @@ export async function constructKernelBrowserRendererHost(
   gpuDeviceObserver?: NonNullable<
     Parameters<typeof createKernelCompatRenderer>[1]
   >['gpuDeviceObserver'],
-  water?: CreateKernelWater,
+  water?: CreateKernelSurfaceSubsystem,
   assetDecoderContributions?: readonly AssetDecoderContributionRef[],
 ): Promise<Result<KernelCompatBrowserRendererHost, EngineEnvironmentError>> {
   try {

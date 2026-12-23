@@ -30,6 +30,65 @@ const definition = {
 } as const;
 
 describe('engine startup configuration', () => {
+  it('resolves the preset path before mobile defaults and does not couple it to individual groups', () => {
+    const config = {
+      renderPathByPreset: { low: 'forward', medium: 'forward', high: 'deferred' },
+    } as const;
+    const choose = (preset: 'low' | 'medium' | 'high') =>
+      resolveEngineStartup(config, ios, {
+        base: { kind: 'preset', preset },
+        groups: { shading: 'high' },
+      }).unwrap().rendering.profile;
+    expect(choose('low')).toMatchObject({ renderPath: 'forward', forwardPrepass: 'auto' });
+    expect(choose('medium').renderPath).toBe('forward');
+    expect(choose('high').renderPath).toBe('deferred');
+    expect(choose('high').forwardPrepass).toBe(DEFAULT_STANDARD_PROFILE.forwardPrepass);
+    expect(resolveEngineStartup({ renderPathByPreset: { high: 'auto' } }, ios).ok).toBe(false);
+    expect(resolveEngineStartup({ renderPathByPreset: { ultra: 'forward' } }, ios).ok).toBe(false);
+    const forced = { settings: { rendering: { renderPath: 'deferred' } } };
+    expect(
+      resolveEngineStartup({ ...config, ...forced }, ios).unwrap().rendering.profile.renderPath,
+    ).toBe('deferred');
+  });
+
+  it('persists a path switch for recreation even when texture budgets match', async () => {
+    const config = { renderPathByPreset: { high: 'deferred' } } as const;
+    const initial = resolveEngineStartup(config, ios).unwrap();
+    let stored: string | undefined;
+    const store = createEngineConfigurationStore({
+      read: () => stored,
+      write: (bytes) => {
+        stored = bytes;
+      },
+    });
+    let calls = 0;
+    const control = createEngineConfigurationControl(config, initial, {
+      store,
+      apply: async () => {
+        calls++;
+        return ok(undefined);
+      },
+    });
+    const change = await control.setQuality({
+      base: { kind: 'preset', preset: 'high' },
+      groups: { textures: initial.effectiveGroups.textures },
+    });
+    expect(change.ok ? undefined : change.error.code).toBe('configuration-recreate-required');
+    expect(calls).toBe(0);
+    expect(control.inspect().applied).toBe(initial);
+    expect(control.inspect().pendingRestart?.rendering.profile.renderPath).toBe('deferred');
+    const next = resolveEngineStartup(
+      config,
+      ios,
+      await store.read(),
+      initial.revision + 1,
+    ).unwrap();
+    expect(next.rendering.profile.renderPath).toBe('deferred');
+    control.adoptStartupPlan(next);
+    expect(control.inspect().pendingRestart).toBeUndefined();
+    control.dispose();
+  });
+
   it('resolves the named project AO settings independently from quality', () => {
     const defaultPlan = resolveEngineStartup({}, ios).unwrap();
     expect(defaultPlan.rendering.profile.ambientOcclusion).toMatchObject({

@@ -2569,26 +2569,20 @@ impl SurfaceCacheState {
 
         let inv_atlas = 1.0 / (self.atlas_size as f32);
 
-        let mut ordered_oids: Vec<CardOwner> = self.resident_by_object.keys().copied().collect();
-        // Order nearest-to-camera first (stable tie-break by oid).
-        ordered_oids.sort_unstable_by(|a, b| {
-            let da = self
-                .resident_by_object
-                .get(a)
-                .map_or(f32::INFINITY, |m| m.viewer_dist);
-            let db = self
-                .resident_by_object
-                .get(b)
-                .map_or(f32::INFINITY, |m| m.viewer_dist);
-            da.total_cmp(&db).then_with(|| a.cmp(b))
-        });
+        // Cache the distance once per owner instead of probing the map twice per comparison.
+        let mut ordered_oids: Vec<_> = self
+            .resident_by_object
+            .iter()
+            .map(|(&oid, mc)| (oid, mc.viewer_dist))
+            .collect();
+        ordered_oids.sort_unstable_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.cmp(b)));
 
         let mut total_mesh_cards = 0u32;
         let mut total_cards = 0u32;
         let mut total_pages = 0u32;
         let mut page_table_cursor = 0u32;
 
-        for oid in ordered_oids {
+        for (oid, _) in ordered_oids {
             let Some(mc) = self.resident_by_object.get_mut(&oid) else {
                 continue;
             };

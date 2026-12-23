@@ -151,6 +151,10 @@ export interface EngineConfigurationDefinition {
   readonly schemaVersion?: 1;
   readonly settings?: EngineSettings;
   readonly quality?: QualitySelection;
+  /** Project defaults keyed by the selected base tier. An explicit path or profile wins. */
+  readonly renderPathByPreset?: Readonly<
+    Partial<Record<QualityLevel, RenderProfile['renderPath']>>
+  >;
   readonly deviceProfiles?: readonly DeviceProfileDefinition[];
   readonly deviceProfile?: string;
 }
@@ -493,6 +497,9 @@ function ownEngineConfiguration(input: unknown): EngineConfigurationDefinition {
       schemaVersion: [1],
       settings: settingsRule,
       quality: selectionRule,
+      renderPathByPreset: Object.fromEntries(
+        QUALITY_LEVELS.map((level) => [level, ['forward', 'deferred'] as const]),
+      ),
       deviceProfile: 'string',
       deviceProfiles: 'profiles',
     },
@@ -622,7 +629,9 @@ function resolveQuality(
   selection: QualitySelection,
   intentSource: 'project' | 'user',
   sources: Record<string, string>,
-): Pick<EngineStartupPlan, 'requestedGroups' | 'effectiveGroups' | 'preset' | 'constraints'> {
+): Pick<EngineStartupPlan, 'requestedGroups' | 'effectiveGroups' | 'preset' | 'constraints'> & {
+  basePreset: QualityLevel;
+} {
   let presetSource = 'Default';
   const defaultGroupSources: Partial<Record<QualityGroup, string>> = {};
   let defaults: NonNullable<DeviceProfileDefinition['defaults']> = {};
@@ -672,7 +681,7 @@ function resolveQuality(
     QUALITY_LEVELS.find((level) =>
       QUALITY_GROUPS.every((group) => requestedGroups[group] === level),
     ) ?? 'custom';
-  return { requestedGroups, effectiveGroups, preset, constraints };
+  return { basePreset: base, requestedGroups, effectiveGroups, preset, constraints };
 }
 
 function validateDeviceFacts(facts: HostDeviceFacts): void {
@@ -735,7 +744,22 @@ export function resolveEngineStartup(
     recordSources(definition.settings, 'project', sources);
     const project = definition.quality;
     const { selection, useSaved } = selectStartupQuality(project, saved);
-    const quality = resolveQuality(chain, selection, useSaved ? 'user' : 'project', sources);
+    const { basePreset, ...quality } = resolveQuality(
+      chain,
+      selection,
+      useSaved ? 'user' : 'project',
+      sources,
+    );
+    const path = definition.renderPathByPreset?.[basePreset];
+    if (
+      path !== undefined &&
+      settings.rendering?.profile === undefined &&
+      settings.rendering?.renderPath === undefined
+    ) {
+      settings = { ...settings, rendering: { ...settings.rendering, renderPath: path } };
+      sources['rendering.renderPath'] = `renderPathByPreset.${basePreset}`;
+      validateDomainSettings(settings);
+    }
     if (useSaved && project?.groups) {
       for (const group of Object.keys(project.groups))
         sources[`quality.${group}`] = 'project-group';

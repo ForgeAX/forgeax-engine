@@ -29,6 +29,8 @@ import type {
   KernelMeshDesc,
   KernelMeshVertexStreamDesc,
   KernelOwnedAssetApi,
+  KernelSceneCulling,
+  KernelSceneLightModifierIds,
   PendingFrameSubmission,
 } from '../contract.js';
 import { pendingFrameSubmission, TEXTURE_FORMAT_R64_UINT } from '../contract.js';
@@ -43,6 +45,10 @@ import type {
   ShaderProgramId,
   TextureId,
 } from '../handles.js';
+import {
+  KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL,
+  kernelSceneLightModulationWgsl,
+} from '../pipeline/shared-shaders.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import { SceneDeltaWriter } from '../scene-delta.js';
 import type { NativeVideoDecoder } from './video.js';
@@ -415,6 +421,25 @@ export interface NativeThreadStats {
   readonly totalEncodeSubmitUs: number;
   readonly lastPlanUs: number;
   readonly lastEncodeSubmitUs: number;
+  /** Render-thread host intervals within encodeSubmit. Older addons may omit these counters. */
+  readonly totalSyncGpuUs?: number;
+  readonly totalEncodeUs?: number;
+  readonly totalVelloUiUs?: number;
+  readonly totalAcquireUs?: number;
+  readonly totalHalEncodeUs?: number;
+  readonly totalSubmitUs?: number;
+  readonly totalPresentUs?: number;
+  readonly totalGpuWaitUs?: number;
+  readonly lastSyncGpuUs?: number;
+  readonly lastEncodeUs?: number;
+  readonly lastVelloUiUs?: number;
+  readonly lastAcquireUs?: number;
+  readonly lastHalEncodeUs?: number;
+  readonly lastSubmitUs?: number;
+  readonly lastPresentUs?: number;
+  readonly lastGpuWaitUs?: number;
+  /** Tracked submission indices at the last frame boundary, including potentially completed work. */
+  readonly gpuInFlightCount?: number;
   readonly dirtyRowsUploaded: number;
   readonly dirtyRangeWrites: number;
   readonly materialUploads: number;
@@ -507,12 +532,21 @@ export interface NativeAddonHandle {
     temporalViewBytes: Uint8Array,
   ): void;
   supportsCompute?(): boolean;
+  supportsOcclusionDraws?(): boolean;
+  setSceneBoundsEnabled?(enabled: boolean): void;
+  sceneBoundsBytes?(): number;
+  setSceneOcclusionDrawsEnabled?(enabled: boolean): void;
+  sceneOcclusionDrawsBytes?(): number;
   supportsScene4Bgl?(): boolean;
   supportsSplitVertexStreams?(): boolean;
   supportsPrimitiveIndex?(): boolean;
   deviceLimits?(): number[];
   supportsForwardExtras?(): boolean;
   supportsExtendedLighting?(): boolean;
+  setSceneLightModifiers?(ies: number, cookie: number, sampler: number, info: number): void;
+  setSceneLightFunctionAtlas?(atlas: number, info: number): void;
+  setSceneCloudShadow?(map: number): void;
+  writeTextureLayer?(id: number, mipLevel: number, layer: number, bytes: Uint8Array): void;
   commitSceneDelta(bytes: Uint8Array): number;
   beginFrame(frameId: number, width: number, height: number): void;
   cull(
@@ -1095,6 +1129,7 @@ export interface NativeFrameReceipt extends FrameSubmitReceipt {
 }
 
 export interface NativeKernelAssetApi extends KernelOwnedAssetApi {
+  readonly sceneCulling?: KernelSceneCulling;
   setMeshExternalVertexBuffer(
     id: MeshId,
     bufferId: BufferId | undefined,
@@ -1249,6 +1284,7 @@ export class NativeRenderKernel {
   readonly version: string;
   readonly assets: NativeKernelAssetApi;
 
+  private indirectOcclusionSupported: boolean | undefined;
   private readonly handle: NativeAddonHandle;
   private readonly deltaWriter = new SceneDeltaWriter();
   private readonly sceneRowObjectIds: number[] = [];
@@ -1264,11 +1300,55 @@ export class NativeRenderKernel {
   private pendingFrameId = 0;
   private pendingWidth = 1;
   private pendingHeight = 1;
+  private sceneLightModulationWgsl: string | undefined;
+  private readonly boundLightModifiers = new Uint32Array(4);
+  private boundLightFunctionAtlas = 0;
+  private boundLightFunctionInfo = 0;
+  private boundCloudShadow = 0;
+  private disposed = false;
   private readonly pendingRhiCaptures = new Map<
     number,
     (res: Result<NativeRhiCaptureResult, KernelError>) => void
   >();
   private rhiCapturePollTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private createQueuedDisplayEnqueue(
+    enqueue: NonNullable<NativeAddonHandle['enqueueFrame']>,
+    finish: NonNullable<NativeAddonHandle['finishFrame']>,
+  ): NonNullable<NativeRenderKernel['enqueueFrame']> {
+    return (recorder, culls) => {
+      const queued = this.wrap('enqueueFrame', () =>
+        enqueue(
+          this.pendingFrameId,
+          this.pendingWidth,
+          this.pendingHeight,
+          packPipelinedCullsBinary(culls, this.cullBinaryScratch),
+          recorder.commandSlice,
+          recorder.uniformDataSlice,
+        ),
+      );
+      if (!queued.ok) return queued;
+      const expected = this.pendingFrameId;
+      return ok(
+        pendingFrameSubmission((wait) => {
+          const receipt = this.wrap('finishFrame', () => {
+            const value = finish(wait);
+            if (value === undefined) {
+              if (wait) throw new Error('Native frame join returned no receipt');
+              return undefined;
+            }
+            if (value.frameId !== expected) throw new Error('Native frame receipt mismatch');
+            return this.frameReceipt(value);
+          });
+          if (!receipt.ok || receipt.value !== undefined) {
+            if (this.pendingRhiCaptures.size > 0) this.pollPendingRhiCaptures();
+          }
+          if (!receipt.ok) return receipt;
+          return receipt.value === undefined ? undefined : ok(receipt.value);
+        }),
+      );
+    };
+  }
 
   constructor(
     private readonly addon: NativeAddonModule,
@@ -1287,38 +1367,7 @@ export class NativeRenderKernel {
     const enqueue = this.handle.enqueueFrame?.bind(this.handle);
     const finish = this.handle.finishFrame?.bind(this.handle);
     if (queueDisplaySubmission && window && enqueue && finish) {
-      this.enqueueFrame = (recorder, culls) => {
-        const queued = this.wrap('enqueueFrame', () =>
-          enqueue(
-            this.pendingFrameId,
-            this.pendingWidth,
-            this.pendingHeight,
-            packPipelinedCullsBinary(culls, this.cullBinaryScratch),
-            recorder.commandSlice,
-            recorder.uniformDataSlice,
-          ),
-        );
-        if (!queued.ok) return queued;
-        const expected = this.pendingFrameId;
-        return ok(
-          pendingFrameSubmission((wait) => {
-            const receipt = this.wrap('finishFrame', () => {
-              const value = finish(wait);
-              if (value === undefined) {
-                if (wait) throw new Error('Native frame join returned no receipt');
-                return undefined;
-              }
-              if (value.frameId !== expected) throw new Error('Native frame receipt mismatch');
-              return this.frameReceipt(value);
-            });
-            if (!receipt.ok || receipt.value !== undefined) {
-              if (this.pendingRhiCaptures.size > 0) this.pollPendingRhiCaptures();
-            }
-            if (!receipt.ok) return receipt;
-            return receipt.value === undefined ? undefined : ok(receipt.value);
-          }),
-        );
-      };
+      this.enqueueFrame = this.createQueuedDisplayEnqueue(enqueue, finish);
     }
     this.supportsScene4Bgl = this.handle.supportsScene4Bgl?.() ?? true;
     this.supportsCompute = this.handle.supportsCompute?.() ?? this.supportsScene4Bgl;
@@ -1332,6 +1381,8 @@ export class NativeRenderKernel {
     const setSkinJoints = this.handle.setSkinJoints?.bind(this.handle);
     const uploadVisibleSurfaceData = this.handle.uploadVisibleSurfaceData?.bind(this.handle);
     const splitVertexStreams = this.handle.supportsSplitVertexStreams?.() === true;
+    const sceneCulling = this.createSceneCullingApi();
+    const sceneLighting = this.createSceneLightingApi();
     this.assets = {
       supportsSplitVertexStreams: splitVertexStreams,
       createMesh: (desc, vertexBytes, indexBytes) => {
@@ -1479,10 +1530,18 @@ export class NativeRenderKernel {
             'the active device did not negotiate 64-bit image atomics',
           );
         }
-        const { vertexStreamMask: _nativeStreamMask, ...nativeDesc } = desc;
+        const modulation = this.sceneLightModulationWgsl;
+        const resolvedDesc =
+          modulation === undefined
+            ? desc
+            : {
+                ...desc,
+                code: desc.code.replace(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL, () => modulation),
+              };
+        const { vertexStreamMask: _nativeStreamMask, ...nativeDesc } = resolvedDesc;
         const effectiveDesc =
           this.assets.supportsSplitVertexStreams && _nativeStreamMask !== undefined
-            ? desc
+            ? resolvedDesc
             : nativeDesc;
         const noColorTargets =
           (effectiveDesc.colorFormats !== undefined || effectiveDesc.colorTargets !== undefined) &&
@@ -1526,6 +1585,120 @@ export class NativeRenderKernel {
               uploadVisibleSurfaceData(visibleSurfaceRows, prevObjectsBytes, temporalViewBytes);
             },
           }),
+      ...(sceneCulling !== undefined ? { sceneCulling } : {}),
+      ...(sceneLighting !== undefined ? { sceneLighting } : {}),
+    };
+  }
+
+  private createSceneCullingApi(): KernelSceneCulling | undefined {
+    const handle = this.handle;
+    const {
+      supportsOcclusionDraws,
+      setSceneBoundsEnabled,
+      sceneBoundsBytes,
+      setSceneOcclusionDrawsEnabled,
+      sceneOcclusionDrawsBytes,
+    } = handle;
+    // Older native libraries have no such port. Never advertise a partial implementation.
+    if (
+      !supportsOcclusionDraws ||
+      !setSceneBoundsEnabled ||
+      !sceneBoundsBytes ||
+      !setSceneOcclusionDrawsEnabled ||
+      !sceneOcclusionDrawsBytes
+    )
+      return undefined;
+    return {
+      // The capability query crosses the render queue. Resolve it once per device, on demand.
+      supportsIndirectDraws: () => {
+        if (this.disposed) return false;
+        this.indirectOcclusionSupported ??= supportsOcclusionDraws.call(handle);
+        return this.indirectOcclusionSupported;
+      },
+      setBoundsEnabled: (enabled) => {
+        if (!this.disposed) setSceneBoundsEnabled.call(handle, enabled);
+      },
+      boundsBytes: () => (this.disposed ? 0 : sceneBoundsBytes.call(handle)),
+      setIndirectDrawsEnabled: (enabled) => {
+        if (!this.disposed) setSceneOcclusionDrawsEnabled.call(handle, enabled);
+      },
+      indirectDrawsBytes: () => (this.disposed ? 0 : sceneOcclusionDrawsBytes.call(handle)),
+    };
+  }
+
+  private createSceneLightingApi(): KernelAssetApi['sceneLighting'] {
+    if (
+      !this.supportsExtendedLighting ||
+      typeof this.handle.setSceneLightModifiers !== 'function' ||
+      typeof this.handle.setSceneLightFunctionAtlas !== 'function' ||
+      typeof this.handle.writeTextureLayer !== 'function'
+    ) {
+      return undefined;
+    }
+    return {
+      setProjectionSource: (wgsl: string) => {
+        this.sceneLightModulationWgsl = kernelSceneLightModulationWgsl(wgsl);
+      },
+      setLightModifiers: (ids: KernelSceneLightModifierIds | undefined) => {
+        if (this.disposed) return;
+        const bound = this.boundLightModifiers;
+        const next = [ids?.ies ?? 0, ids?.cookie ?? 0, ids?.sampler ?? 0, ids?.info ?? 0];
+        if (next.every((id, i) => bound[i] === id)) return;
+        bound.set(next);
+        this.handle.setSceneLightModifiers?.(
+          next[0] as number,
+          next[1] as number,
+          next[2] as number,
+          next[3] as number,
+        );
+      },
+      setLightFunctionAtlas: (
+        ids: { readonly atlas: TextureId; readonly info: BufferId } | undefined,
+      ) => {
+        if (this.disposed) return;
+        const atlas = ids?.atlas ?? 0;
+        const info = ids?.info ?? 0;
+        if (atlas === this.boundLightFunctionAtlas && info === this.boundLightFunctionInfo) {
+          return;
+        }
+        this.boundLightFunctionAtlas = atlas;
+        this.boundLightFunctionInfo = info;
+        this.handle.setSceneLightFunctionAtlas?.(atlas, info);
+      },
+      getLightModifiers: (): KernelSceneLightModifierIds | undefined => {
+        const bound = this.boundLightModifiers;
+        if (bound[2] === 0 || bound[3] === 0) {
+          return undefined;
+        }
+        return {
+          ies: bound[0] !== 0 ? (bound[0] as TextureId) : undefined,
+          cookie: bound[1] !== 0 ? (bound[1] as TextureId) : undefined,
+          sampler: bound[2] as SamplerId,
+          info: bound[3] as BufferId,
+        };
+      },
+      getLightFunctionAtlas: ():
+        | { readonly atlas: TextureId; readonly info: BufferId }
+        | undefined => {
+        if (this.boundLightFunctionAtlas === 0 || this.boundLightFunctionInfo === 0) {
+          return undefined;
+        }
+        return {
+          atlas: this.boundLightFunctionAtlas as TextureId,
+          info: this.boundLightFunctionInfo as BufferId,
+        };
+      },
+      setCloudShadowMap: (id: TextureId | undefined) => {
+        if (this.disposed) return;
+        const map = id ?? 0;
+        if (map === this.boundCloudShadow) return;
+        this.boundCloudShadow = map;
+        this.handle.setSceneCloudShadow?.(map);
+      },
+      writeTextureLayer: (id: TextureId, mipLevel: number, layer: number, bytes: Uint8Array) =>
+        this.wrap('writeTextureLayer', () =>
+          this.handle.writeTextureLayer?.(id, mipLevel, layer, bytes),
+        ),
     };
   }
 
@@ -1819,6 +1992,7 @@ export class NativeRenderKernel {
   }
 
   private refreshNativeCapabilities(): void {
+    this.indirectOcclusionSupported = undefined;
     try {
       const stats = this.handle.stats?.();
       this.sceneAccelSupported = stats?.rayQuery === true;
@@ -2053,6 +2227,7 @@ export class NativeRenderKernel {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.rhiCapturePollTimer !== null) {
       clearTimeout(this.rhiCapturePollTimer);
       this.rhiCapturePollTimer = null;

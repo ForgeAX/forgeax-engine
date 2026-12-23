@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 import { runInNewContext } from 'node:vm';
+import * as load from '@forgeax/engine-types';
 import { parseHtmlAuthoring } from '@forgeax/engine-ui/authoring';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { hostStartupDocument, hostStartupScript } from '../host/startup-source.js';
+import {
+  hostStartupDocument,
+  hostStartupScript,
+  startupProgressSource,
+} from '../host/startup-source.js';
 import { type StartupUiOptions, validateStartupUi } from '../host/startup-ui.js';
 
 function fixture(ui: StartupUiOptions, browser = false) {
@@ -60,6 +65,49 @@ describe('project startup presentation', () => {
       }).diagnostics,
     ).toEqual([]);
   }, 5000);
+
+  it.each([
+    false,
+    true,
+  ])('shows measured load work until the ready frame (browser=%s)', (browser) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const page = fixture({}, browser);
+    const progress = runInNewContext(
+      `${startupProgressSource()}
+startupProgress`,
+      {
+        ...load,
+        startupCover: page.startup,
+      },
+    );
+    try {
+      const percent = () =>
+        Number(document.querySelector('#forgeax-loading-progress')?.getAttribute('aria-valuenow'));
+      load.addLoadWork('assets', { total: 2, done: 1 });
+      vi.advanceTimersByTime(150);
+      expect(percent()).toBeGreaterThan(0);
+      expect(percent()).toBeLessThan(100);
+      expect(document.querySelector<HTMLElement>('#forgeax-loading-fill')?.style.width).toBe(
+        `${percent()}%`,
+      );
+      load.addLoadWork('assets', { done: 1 });
+      page.startup.prepare();
+      progress.firstFrame();
+      page.present('world', 'pending');
+      expect(load.readLoadProgress()?.finished).toBe(false);
+      expect(percent()).toBeLessThan(100);
+      page.present();
+      expect(percent()).toBe(100);
+      expect(load.readLoadProgress()?.finished).toBe(true);
+      load.beginLoadSession('next', load.ENGINE_STARTUP_PHASES);
+      progress.dispose();
+      expect(load.readLoadProgress()?.finished).toBe(false);
+    } finally {
+      progress.dispose();
+      load.endLoadSession('next');
+      page.startup.destroy();
+    }
+  });
 
   it.each([
     false,
@@ -136,7 +184,9 @@ describe('project startup presentation', () => {
       ).toBe('rgb(16, 21, 27)');
       page.startup.progress({ percent: 42, activity: 'Textures', detail: 'x', elapsed: '1 s' });
       expect(document.querySelector('h1')?.textContent).toBe('42:loading:false');
-      await vi.advanceTimersByTimeAsync(15000);
+      await vi.advanceTimersByTimeAsync(59999);
+      expect(document.querySelector('h1')?.textContent).toBe('42:loading:false');
+      await vi.advanceTimersByTimeAsync(1);
       expect(document.querySelector('h1')?.textContent).toBe('42:loading:true');
       page.startup.fail({ code: 'assets-missing', hint: 'Upload pack' });
       expect(document.querySelector('#forgeax-loading')?.getAttribute('style')).toContain(

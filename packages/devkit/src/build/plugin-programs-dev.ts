@@ -12,9 +12,15 @@ interface CapabilityNodeRecord {
   readonly immutable: boolean;
 }
 
+interface CachedImmutableTransform {
+  readonly code: string;
+  readonly resourceUnsupported?: string;
+}
+
 interface CapabilityGraphCache {
   readonly closures: Map<string, ReadonlySet<string>>;
   readonly nodes: Map<string, CapabilityNodeRecord>;
+  readonly immutableTransforms: Map<string, CachedImmutableTransform>;
 }
 
 const capabilityGraphCaches = new WeakMap<ViteDevServer, CapabilityGraphCache>();
@@ -23,19 +29,36 @@ const CAPABILITY_PROTECT_CONCURRENCY = 16;
 function getCapabilityGraphCache(server: ViteDevServer): CapabilityGraphCache {
   let cache = capabilityGraphCaches.get(server);
   if (cache === undefined) {
-    cache = { closures: new Map(), nodes: new Map() };
+    cache = { closures: new Map(), nodes: new Map(), immutableTransforms: new Map() };
     capabilityGraphCaches.set(server, cache);
   }
   return cache;
 }
 
-function isImmutableCapabilityModuleId(id: string): boolean {
+export function isImmutableDevProgramModuleId(id: string): boolean {
   const normalized = id.replaceAll('\\', '/').split('?')[0] ?? id;
   return (
     normalized.includes('/node_modules/') ||
     /\/packages\/[^/]+\/dist\//.test(normalized) ||
     normalized.includes('/.forgeax/dev/vite/deps/')
   );
+}
+
+/** Evict any cached immutable module records matching explicitly changed files. */
+export function invalidateDevProgramImmutableCache(
+  server: ViteDevServer,
+  changedPaths: readonly string[],
+): void {
+  const cache = capabilityGraphCaches.get(server);
+  if (cache === undefined || changedPaths.length === 0) return;
+  const normalized = changedPaths.map((p) => p.replaceAll('\\', '/'));
+  for (const key of [...cache.immutableTransforms.keys()]) {
+    if (normalized.some((p) => key.includes(p))) cache.immutableTransforms.delete(key);
+  }
+}
+
+function isImmutableCapabilityModuleId(id: string): boolean {
+  return isImmutableDevProgramModuleId(id);
 }
 
 async function loadCapabilityNode(
@@ -162,6 +185,13 @@ async function verifyCapabilityProtection(
 ): Promise<string | undefined> {
   const cache = getCapabilityGraphCache(server);
   let unsupported: string | undefined;
+  let hasImmutablePluginModule = false;
+  for (const id of moduleIds) {
+    if (isImmutableCapabilityModuleId(id)) {
+      hasImmutablePluginModule = true;
+      break;
+    }
+  }
   const uncachedRoots: string[] = [];
   for (const url of capabilities) {
     const incoming = normalizeDevProgramUrl(local(url));
@@ -176,6 +206,15 @@ async function verifyCapabilityProtection(
       }
       continue;
     }
+    // When the plugin program contains only project-local modules (no node_modules
+    // or engine dist modules), an immutable engine capability root's transitive
+    // closure is strictly immutable and provably disjoint from `moduleIds`. Skip
+    // transforming hundreds of engine modules on cold dev start.
+    if (!hasImmutablePluginModule) {
+      const entry = await environment.moduleGraph.ensureEntryFromUrl(incoming).catch(() => null);
+      const entryId = entry?.id ? withDevProgramSession(entry.id, null) : undefined;
+      if (entryId !== undefined && isImmutableCapabilityModuleId(entryId)) continue;
+    }
     uncachedRoots.push(incoming);
   }
   if (uncachedRoots.length === 0) return unsupported;
@@ -184,6 +223,44 @@ async function verifyCapabilityProtection(
     unsupported ??= checkCapabilityClosure(root, resolvedNodes, moduleIds, cache);
   }
   return unsupported;
+}
+
+function isUnsupportedProgramResource(
+  environment: NonNullable<ViteDevServer['environments']['client']>,
+  id: string,
+  url: string,
+): boolean {
+  return (
+    Boolean(environment.pluginContainer.getModuleInfo(id)?.meta[devProgramResourceMeta]) ||
+    /^\/@vite\//.test(url) ||
+    id.includes('__vite-browser-external')
+  );
+}
+
+async function transformDevProgramModule(
+  environment: NonNullable<ViteDevServer['environments']['client']>,
+  graphCache: CapabilityGraphCache,
+  url: string,
+  id: string,
+  cleanUrl: string,
+  cleanId: string,
+): Promise<{ readonly code: string; readonly resourceUnsupported?: string }> {
+  const isImmutable = isImmutableDevProgramModuleId(cleanId);
+  const cached = isImmutable ? graphCache.immutableTransforms.get(cleanUrl) : undefined;
+  if (cached !== undefined) return cached;
+  const result = await environment.transformRequest(url);
+  if (!result) throw new TypeError(`plugin module unavailable: ${url}`);
+  // Read ModuleInfo after transform: Vite 8 does not copy transform metadata
+  // into the ModuleNode/resolveUrl metadata snapshot.
+  const resourceUnsupported = isUnsupportedProgramResource(environment, id, url)
+    ? `plugin program resource requires a portable producer: ${url}`
+    : undefined;
+  const entry: CachedImmutableTransform = {
+    code: result.code,
+    ...(resourceUnsupported === undefined ? {} : { resourceUnsupported }),
+  };
+  if (isImmutable) graphCache.immutableTransforms.set(cleanUrl, entry);
+  return entry;
 }
 
 /** Freeze the same final Vite modules consumed by page and plugin imports. */
@@ -201,80 +278,105 @@ export async function captureDevPluginPrograms(
   await environment.depsOptimizer?.scanProcessing;
   const base = server.config.base;
   const local = (url: string) => (url.startsWith(base) ? `/${url.slice(base.length)}` : url);
+  const graphCache = getCapabilityGraphCache(server);
   const responses = new Map<string, string>();
   const files = new Map<string, string>();
+  const pendingVisits = new Map<string, Promise<string>>();
   const imports: Record<string, { identity: string; url: string }> = {};
   const modules: Record<string, string> = {};
   const urls: Record<string, string> = {};
   const moduleIds = new Set<string>();
   const capabilities = new Set<string>();
   let unsupported: string | undefined;
-  const visit = async (requested: string): Promise<string> => {
+  const visit = (requested: string): Promise<string> => {
     const incoming = normalizeDevProgramUrl(local(requested));
     if (incoming.startsWith('/@vite/')) {
       unsupported ??= `plugin program resource requires a portable producer: ${incoming}`;
-      return incoming;
+      return Promise.resolve(incoming);
     }
     const request = incoming.startsWith('/@id/')
       ? incoming.slice(5).replace('__x00__', '\0')
       : incoming;
     const known = files.get(request);
-    if (known) return known;
-    const [url, id, meta] = await environment.moduleGraph.resolveUrl(request);
-    const capability = (meta as Record<string, unknown> | undefined)?.[engineCapabilityMeta] as
-      | EngineCapabilityMeta
-      | undefined;
-    if (capability) {
-      imports[capability.specifier] = { identity, url: `${base}${url.slice(1)}` };
-      capabilities.add(url);
-      return capability.specifier;
-    }
-    const nativeUrl =
-      url.includes('\0') || url.startsWith('virtual:')
-        ? `/@id/${url.replace('\0', '__x00__')}`
-        : url;
-    const filename = `modules/${sha256(withDevProgramSession(url, null))}.js`;
-    files.set(request, filename);
-    files.set(url, filename);
-    moduleIds.add(withDevProgramSession(id, null));
-    const delivered = session === undefined ? nativeUrl : withDevProgramSession(nativeUrl, session);
-    urls[filename] = `${base}${delivered.slice(1)}`;
-    const result = await environment.transformRequest(url);
-    if (!result) throw new TypeError(`plugin module unavailable: ${url}`);
-    // Read ModuleInfo after transform: Vite 8 does not copy transform metadata
-    // into the ModuleNode/resolveUrl metadata snapshot.
-    if (
-      environment.pluginContainer.getModuleInfo(id)?.meta[devProgramResourceMeta] ||
-      /^\/@vite\//.test(url) ||
-      id.includes('__vite-browser-external')
-    )
-      unsupported ??= `plugin program resource requires a portable producer: ${url}`;
-    const source = projectModuleSpecifiers(result.code, url);
-    const edges = new Map<string, string>();
-    for (const { specifier: dependency } of source.edges) {
-      if (!dependency.startsWith('/')) {
-        unsupported ??= `plugin program import requires a portable producer: ${dependency}`;
-        continue;
+    if (known) return Promise.resolve(known);
+    const inFlight = pendingVisits.get(request);
+    if (inFlight) return inFlight;
+    const task = (async (): Promise<string> => {
+      const [url, id, meta] = await environment.moduleGraph.resolveUrl(request);
+      const capability = (meta as Record<string, unknown> | undefined)?.[engineCapabilityMeta] as
+        | EngineCapabilityMeta
+        | undefined;
+      if (capability) {
+        imports[capability.specifier] = { identity, url: `${base}${url.slice(1)}` };
+        capabilities.add(url);
+        return capability.specifier;
       }
-      edges.set(dependency, await visit(dependency));
-    }
-    modules[filename] = source.rewrite((specifier) => {
-      const target = edges.get(specifier);
-      return target?.startsWith('modules/') ? `./${target.slice('modules/'.length)}` : target;
-    });
-    // JSON and foreign virtual modules are transformed under their original
-    // producer IDs. Only final HTTP locators acquire this Host's session tag.
-    responses.set(
-      delivered,
-      source.rewrite((specifier) => {
+      const existing = files.get(url);
+      if (existing) {
+        files.set(request, existing);
+        return existing;
+      }
+      const nativeUrl =
+        url.includes('\0') || url.startsWith('virtual:')
+          ? `/@id/${url.replace('\0', '__x00__')}`
+          : url;
+      const cleanUrl = withDevProgramSession(url, null);
+      const cleanId = withDevProgramSession(id, null);
+      const filename = `modules/${sha256(cleanUrl)}.js`;
+      files.set(request, filename);
+      files.set(url, filename);
+      moduleIds.add(cleanId);
+      const delivered =
+        session === undefined ? nativeUrl : withDevProgramSession(nativeUrl, session);
+      urls[filename] = `${base}${delivered.slice(1)}`;
+      const transformed = await transformDevProgramModule(
+        environment,
+        graphCache,
+        url,
+        id,
+        cleanUrl,
+        cleanId,
+      );
+      if (transformed.resourceUnsupported !== undefined) {
+        unsupported ??= transformed.resourceUnsupported;
+      }
+      const source = projectModuleSpecifiers(transformed.code, url);
+      const edges = new Map<string, string>();
+      const validDeps: string[] = [];
+      for (const { specifier: dependency } of source.edges) {
+        if (!dependency.startsWith('/')) {
+          unsupported ??= `plugin program import requires a portable producer: ${dependency}`;
+          continue;
+        }
+        validDeps.push(dependency);
+      }
+      const visitedDeps = await Promise.all(
+        validDeps.map(async (dependency) => [dependency, await visit(dependency)] as const),
+      );
+      for (const [dependency, target] of visitedDeps) edges.set(dependency, target);
+      modules[filename] = source.rewrite((specifier) => {
         const target = edges.get(specifier);
-        return target?.startsWith('modules/') ? urls[target] : undefined;
-      }),
-    );
-    return filename;
+        return target?.startsWith('modules/') ? `./${target.slice('modules/'.length)}` : target;
+      });
+      // JSON and foreign virtual modules are transformed under their original
+      // producer IDs. Only final HTTP locators acquire this Host's session tag.
+      responses.set(
+        delivered,
+        source.rewrite((specifier) => {
+          const target = edges.get(specifier);
+          return target?.startsWith('modules/') ? urls[target] : undefined;
+        }),
+      );
+      return filename;
+    })();
+    pendingVisits.set(request, task);
+    return task;
   };
   const entries = new Map<string, string>();
-  for (const [key, url] of selections) entries.set(key, await visit(url));
+  const resolvedEntries = await Promise.all(
+    [...selections].map(async ([key, url]) => [key, await visit(url)] as const),
+  );
+  for (const [key, filename] of resolvedEntries) entries.set(key, filename);
   unsupported ??= await verifyCapabilityProtection(
     server,
     environment,

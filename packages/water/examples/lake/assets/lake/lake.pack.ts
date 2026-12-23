@@ -11,14 +11,13 @@ import {
   MeshRenderer,
   Skylight,
 } from '@forgeax/engine/render';
+import { Transform, worldDespawnScene } from '@forgeax/engine/scene';
+import { ok, type SceneAsset } from '@forgeax/engine/types';
 import {
-  Transform,
+  buildWaterPackOutputs,
   WaterBodyInstance,
   WaterZoneInstance,
-  worldDespawnScene,
-} from '@forgeax/engine/scene';
-import { ok, type SceneAsset } from '@forgeax/engine/types';
-import { buildWaterPackOutputs } from '@forgeax/engine/water';
+} from '@forgeax/engine/water';
 
 const packageId = definePackageId('019bd2b6-9d9a-74ec-9432-f7c554beff1d');
 const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));

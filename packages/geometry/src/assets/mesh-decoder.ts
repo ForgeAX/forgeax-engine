@@ -83,6 +83,24 @@ async function attachDecodedClusterLod(
   return ok({ ...interleavedMesh(mesh), clusterLod: read.value });
 }
 
+async function attachDecodedClusterLodRootPack(
+  mesh: MeshAsset,
+  descriptor: ArtifactDescriptor,
+  artifacts: AssetArtifactReader,
+  invalid: (reason: string) => Result<MeshAsset, AssetLoadError>,
+): Promise<Result<MeshAsset, AssetLoadError>> {
+  const { assetCodec, integrity } = descriptor;
+  if (assetCodec?.name !== 'forgeax-cluster-lod-root' || assetCodec.version !== '1') {
+    return invalid('unsupported mesh cluster-lod-root artifact codec');
+  }
+  if (integrity === undefined) {
+    return invalid('mesh cluster-lod-root artifact integrity is missing');
+  }
+  const read = await artifacts.read(descriptor);
+  if (!read.ok) return read;
+  return ok({ ...interleavedMesh(mesh), clusterLodRootPack: read.value });
+}
+
 function decodeInlineMeshPayload(
   payload: Record<string, unknown>,
   guid: string,
@@ -130,18 +148,29 @@ export const meshAssetDecoder: AssetDecoder<MeshAsset> = {
     }
     if (mesh === undefined) return invalid('mesh geometry validation failed');
     const clusterDescriptor = envelope.artifacts['cluster-lod.bin'];
+    const clusterRootDescriptor = envelope.artifacts['cluster-lod-root.bin'];
     const fieldDescriptor = envelope.artifacts['distance-field.bin'];
     const fieldSnapshot = snapshotFieldArtifact(fieldDescriptor);
     let nextMesh = mesh;
     if (clusterDescriptor !== undefined) {
       const withCluster = await attachDecodedClusterLod(
-        mesh,
+        nextMesh,
         clusterDescriptor,
         artifacts,
         invalid,
       );
       if (!withCluster.ok) return withCluster;
       nextMesh = withCluster.value;
+    }
+    if (clusterRootDescriptor !== undefined) {
+      const withRoot = await attachDecodedClusterLodRootPack(
+        nextMesh,
+        clusterRootDescriptor,
+        artifacts,
+        invalid,
+      );
+      if (!withRoot.ok) return withRoot;
+      nextMesh = withRoot.value;
     }
     return attachDecodedDistanceField(
       nextMesh,

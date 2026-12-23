@@ -58,9 +58,12 @@ type SkinVelState = Readonly<{
   bufs: readonly [BufferId, BufferId];
   cap: number;
   prev: Float32Array;
+  pending: Float32Array;
 }> &
-  Record<'revision', number> &
-  Record<'hasPrev' | 'settled', boolean> & { parity: 0 | 1 };
+  Record<'revision' | 'pendingRevision' | 'pendingFloats', number> &
+  Record<'hasPrev' | 'pendingChanged' | 'prepared' | 'pendingCpuManaged', boolean> & {
+    parity: 0 | 1;
+  };
 export type SkinVelBufferApi = Pick<
   KernelOwnedAssetApi,
   'createBuffer' | 'writeBuffer' | 'destroyBuffer'
@@ -768,15 +771,20 @@ export class KernelSkinPaletteManager {
       cap,
       parity: 0,
       prev: new Float32Array(cap * 16),
+      pending: new Float32Array(cap * 16),
       hasPrev: false,
       revision: 0,
-      settled: false,
+      pendingRevision: 0,
+      pendingFloats: 0,
+      pendingChanged: false,
+      prepared: false,
+      pendingCpuManaged: false,
     };
     this.velocityStates.set(eNum, st);
     return st;
   }
-  private writeVelPalette(
-    st: SkinVelState,
+  private writeVelPaletteSlot(
+    buf: BufferId,
     assets: SkinVelBufferApi,
     matrices: Float32Array,
     jc: number,
@@ -792,8 +800,7 @@ export class KernelSkinPaletteManager {
       this.scratchPalette.byteOffset,
       floats * 4,
     );
-    assets.writeBuffer(st.bufs[st.parity], 0, bytes);
-    st.parity = st.parity === 0 ? 1 : 0;
+    assets.writeBuffer(buf, 0, bytes);
   }
   prepareVelocityDraw(
     eNum: number,
@@ -816,16 +823,15 @@ export class KernelSkinPaletteManager {
     if (jc <= 0) return undefined;
     const st = this.ensureVelState(eNum, jc, assets, supportsCompute);
     if (!st) return undefined;
+    const floats = jc * 16;
     let matrices: Float32Array;
     let changed: boolean;
     if (palette.cpuManaged) {
       if (palette.revision === 0) return undefined;
       matrices = palette.matrices;
-      changed = st.revision !== palette.revision;
-      st.revision = palette.revision;
+      changed = st.hasPrev && st.revision !== palette.revision;
     } else {
-      const floats = jc * 16;
-      matrices = new Float32Array(floats);
+      matrices = st.pending;
       for (let j = 0; j < jc; j++) {
         readJointWorld(palette.joints[j] ?? 0, this.jointScratch);
         multiplyColMajorAt(
@@ -838,29 +844,55 @@ export class KernelSkinPaletteManager {
         );
       }
       changed = st.hasPrev && matricesDiffer1e5(matrices, st.prev, floats);
-      st.prev.set(matrices, 0);
     }
-    let moved = false;
+    const prevIdx = st.parity;
+    const currIdx = (st.parity ^ 1) as 0 | 1;
+    let currBuf: BufferId;
+    const prevBuf = st.bufs[prevIdx];
     if (!st.hasPrev) {
-      this.writeVelPalette(st, assets, matrices, jc, supportsCompute);
-      this.writeVelPalette(st, assets, matrices, jc, supportsCompute);
-      st.hasPrev = true;
-      st.settled = true;
+      this.writeVelPaletteSlot(prevBuf, assets, matrices, jc, supportsCompute);
+      currBuf = prevBuf;
     } else if (changed) {
-      this.writeVelPalette(st, assets, matrices, jc, supportsCompute);
-      st.settled = false;
-      moved = true;
-    } else if (!st.settled) {
-      this.writeVelPalette(st, assets, matrices, jc, supportsCompute);
-      st.settled = true;
+      currBuf = st.bufs[currIdx];
+      this.writeVelPaletteSlot(currBuf, assets, matrices, jc, supportsCompute);
+    } else {
+      currBuf = prevBuf;
     }
-    const currIdx = st.parity === 0 ? 1 : 0;
+    st.pendingRevision = palette.revision;
+    st.pendingFloats = floats;
+    st.pendingChanged = changed;
+    st.pendingCpuManaged = palette.cpuManaged;
+    st.prepared = true;
     return {
-      currJointsBuf: st.bufs[currIdx],
-      prevJointsBuf: st.bufs[st.parity],
+      currJointsBuf: currBuf,
+      prevJointsBuf: prevBuf,
       jointCount: jc,
-      moved,
+      moved: changed,
     };
+  }
+  finishVelocity(submitted: boolean): void {
+    for (const [k, st] of this.velocityStates) {
+      if (!st.prepared) {
+        if (submitted) {
+          this.retainedAssets?.destroyBuffer(st.bufs[0]);
+          this.retainedAssets?.destroyBuffer(st.bufs[1]);
+          this.velocityStates.delete(k);
+        }
+        continue;
+      }
+      if (submitted) {
+        if (!st.hasPrev) {
+          st.hasPrev = true;
+          st.revision = st.pendingRevision;
+          if (!st.pendingCpuManaged) st.prev.set(st.pending.subarray(0, st.pendingFloats), 0);
+        } else if (st.pendingChanged) {
+          st.parity = (st.parity ^ 1) as 0 | 1;
+          st.revision = st.pendingRevision;
+          if (!st.pendingCpuManaged) st.prev.set(st.pending.subarray(0, st.pendingFloats), 0);
+        }
+      }
+      st.prepared = false;
+    }
   }
   pruneVelocityStates(seen?: ReadonlySet<number>): void {
     for (const [k, st] of this.velocityStates) {
@@ -1044,6 +1076,17 @@ function appendInstanceVelocityDraws(
   }
 }
 
+function pruneUnseenVelocityStates(
+  velocityPrev: Map<number, Float32Array>,
+  preparedPoses: Map<number, Float32Array> | undefined,
+  seen: ReadonlySet<number>,
+  skinCtx: VelocitySkinDrawContext | undefined,
+): void {
+  const destination = preparedPoses ?? velocityPrev;
+  for (const k of destination.keys()) if (!seen.has(k)) destination.delete(k);
+  if (!preparedPoses) skinCtx?.manager.pruneVelocityStates(seen);
+}
+
 export function buildVelocityDrawsFromGlobalSlabs<
   TEntry extends { readonly meshHandle: number } = { readonly meshHandle: number },
 >(
@@ -1064,6 +1107,7 @@ export function buildVelocityDrawsFromGlobalSlabs<
   resolveObjectId?: (eNum: number, entry: TEntry) => number | undefined,
   extra?: VelocityEntityExtraContext<TEntry>,
   resolveInstances?: (entity: number, base: SceneVelocityDrawItem) => VelocityInstances | undefined,
+  preparedPoses?: Map<number, Float32Array>,
 ): SceneVelocityDrawItem[] {
   const draws: SceneVelocityDrawItem[] = [];
   const seen = new Set<number>();
@@ -1074,7 +1118,12 @@ export function buildVelocityDrawsFromGlobalSlabs<
     const rec = curr === undefined ? undefined : (getMeshRec(scopeKey(eff)) ?? getMeshRec(eff));
     if (!curr || !rec) continue;
     seen.add(eNum);
-    const { currModel, prevModel, moved } = stepEntityVelocityPose(velocityPrev, eNum, curr);
+    const { currModel, prevModel, moved } = stepEntityVelocityPose(
+      velocityPrev,
+      eNum,
+      curr,
+      preparedPoses,
+    );
     const { alloc, skinDraw, customVel, cullMode, lodChain } = resolveEntityVelocitySurfaceAndLod(
       eNum,
       entry,
@@ -1124,7 +1173,6 @@ export function buildVelocityDrawsFromGlobalSlabs<
       appendInstanceVelocityDraws(draws, members, opaqueRanges);
     } else appendOpaqueVelocityDraws(draws, baseItem, opaqueRanges);
   }
-  for (const k of velocityPrev.keys()) if (!seen.has(k)) velocityPrev.delete(k);
-  skinCtx?.manager.pruneVelocityStates(seen);
+  pruneUnseenVelocityStates(velocityPrev, preparedPoses, seen, skinCtx);
   return draws;
 }

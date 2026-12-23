@@ -185,10 +185,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let distortion = u_planar.params.x;
   var has_lookup = false;
   var lookup_uv = vec2<f32>(0.5);
-  if (distortion > 1e-5) {
-    let probe = u_planar.refl_view_proj * vec4<f32>(wp + reflect(-view_dir, world_n) * distortion, 1.0);
+  let normal_tilt_sq = dot(world_n - plane_n, world_n - plane_n);
+  let eff_distortion = distortion * smoothstep(2.0e-6, 1.0e-5, normal_tilt_sq);
+  if (eff_distortion > 1e-5) {
+    let probe = u_planar.refl_view_proj * vec4<f32>(wp + reflect(-view_dir, world_n) * eff_distortion, 1.0);
     if (probe.w > 1e-4) {
-      lookup_uv = saturate(vec2<f32>(probe.x / probe.w * 0.5 + 0.5, 0.5 - probe.y / probe.w * 0.5));
+      lookup_uv = vec2<f32>(probe.x / probe.w * 0.5 + 0.5, 0.5 - probe.y / probe.w * 0.5);
       has_lookup = true;
     }
   }
@@ -198,14 +200,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       return base_col;
     }
     let r_ndc = clip.xyz / clip.w;
-    lookup_uv = saturate(vec2<f32>(r_ndc.x * 0.5 + 0.5, 0.5 - r_ndc.y * 0.5));
+    lookup_uv = vec2<f32>(r_ndc.x * 0.5 + 0.5, 0.5 - r_ndc.y * 0.5);
+  }
+  let edge_dist = min(min(lookup_uv.x, 1.0 - lookup_uv.x), min(lookup_uv.y, 1.0 - lookup_uv.y));
+  let edge_fade = smoothstep(0.0, 0.03, edge_dist);
+  if (edge_fade <= 0.0) {
+    return base_col;
   }
 
   let rough_fade = select(1.0 - smoothstep(0.2, max(max_rough, 0.3), roughness), 1.0, is_mipped);
   let ndotv = saturate(dot(world_n, view_dir));
   let f0 = surface_f0;
   let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndotv, 5.0);
-  let weight = saturate(dist_fade * angle_fade * rough_fade * u_planar.params.y);
+  let weight = saturate(dist_fade * angle_fade * rough_fade * edge_fade * u_planar.params.y);
 
   let planar_u = PlanarReflectionUniform(
     u_planar.refl_view_proj,
@@ -213,9 +220,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     vec4<f32>(u_planar.params.w, distortion, mip_count, 0.0),
     vec4<f32>(0.0),
   );
-  // G-Buffer roughness floor is 0.045; treat at or below floor as exact mirror.
-  let glossy_roughness = select(roughness, 0.0, roughness <= 0.045);
-  let refl_sample = samplePlanarGlossy(planar_u, t_planar, s_lin, lookup_uv, world_n, view_dir, glossy_roughness);
+  let refl_sample = samplePlanarGlossy(planar_u, t_planar, s_lin, lookup_uv, world_n, view_dir, roughness);
   let refl_cov = saturate(refl_sample.a);
   let refl_col = select(vec3<f32>(0.0), max(refl_sample.rgb, vec3<f32>(0.0)) / max(refl_cov, 1e-4), refl_cov > 1e-4);
   let refl_weight = weight * refl_cov;

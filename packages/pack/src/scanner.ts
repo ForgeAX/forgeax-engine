@@ -1,10 +1,16 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /** True when `candidate` stays equal to or inside `root` (no parent traversal or cross-root jump). */
 export function isPathWithin(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** True when a pack source resides inside an installed `node_modules/` package tree. */
+export function isImmutablePackagePath(filePath: string): boolean {
+  const normalized = filePath.replaceAll('\\', '/');
+  return normalized.includes('/node_modules/');
 }
 
 /** Normalize a relative path from `root` to `candidate` with forward slashes. */
@@ -44,6 +50,7 @@ import {
   type LoadScriptablePackOptions,
   loadScriptablePack,
   SCRIPTABLE_PACK_MODULE_TIMEOUT_MS,
+  type ScriptablePackModuleExecutorPool,
   scriptablePackBuildTimeoutMs,
 } from './scriptable-pack-node.js';
 import {
@@ -71,6 +78,165 @@ export interface ScanOptions {
   readonly scriptablePack?: ScriptablePackScanOptions;
   /** Explicit editor admission: omit malformed source declarations and report their original failure. */
   readonly onSourceFailure?: (sourcePath: string, error: PackError) => void;
+  /** Optional session-scoped incremental scan cache reusing unchanged per-pack entries. */
+  readonly scanCache?: PackScanCache;
+  /** Optional caller-owned persistent worker pool; borrowed without disposing. */
+  readonly executors?: ScriptablePackModuleExecutorPool;
+}
+
+interface PackScanStatEntry {
+  readonly path: string;
+  readonly mtimeMs: number;
+  readonly size: number;
+}
+
+type CachedScanEntry =
+  | {
+      readonly format: 'pack.json';
+      readonly sourcePath: string;
+      readonly immutable: boolean;
+      readonly statEntry: PackScanStatEntry;
+      readonly declaration: Extract<ScanSourceDeclaration, { readonly format: 'pack.json' }>;
+    }
+  | {
+      readonly format: 'meta.json';
+      readonly sourcePath: string;
+      readonly immutable: boolean;
+      readonly statEntry: PackScanStatEntry;
+      readonly expectedSourcePath: string;
+      readonly declaration: Extract<ScanSourceDeclaration, { readonly format: 'meta.json' }>;
+    }
+  | {
+      readonly format: 'pack.ts';
+      readonly sourcePath: string;
+      readonly immutable: boolean;
+      readonly packageBindingKey: string;
+      readonly closureStats: readonly PackScanStatEntry[];
+      readonly declaration: ScriptablePackSourceDeclaration;
+    };
+
+/**
+ * Session-scoped incremental scan cache. Immutable `node_modules/` packs are
+ * retained in memory for the lifetime of the cache; mutable project packs are
+ * reused whenever every `(path, mtimeMs, size)` entry in their closure is
+ * unchanged and has not been explicitly invalidated.
+ */
+export interface PackScanCache {
+  /** Invalidate packs whose source path or closure touches any path in `paths` (or all if omitted). */
+  invalidate(paths?: Iterable<string>): void;
+  /** Clear all cached pack entries. */
+  clear(): void;
+  /** Number of cached pack entries currently retained. */
+  readonly size: number;
+}
+
+interface InternalPackScanCache extends PackScanCache {
+  readonly entries: Map<string, CachedScanEntry>;
+}
+
+const PACK_SCAN_CACHE_INTERNAL = Symbol('forgeax.packScanCache.internal');
+
+type InternalPackScanCacheHandle = PackScanCache & {
+  readonly [PACK_SCAN_CACHE_INTERNAL]?: InternalPackScanCache;
+};
+
+/** Create a session-scoped incremental scan cache for `scanInventory` / `buildCatalogProjection`. */
+export function createPackScanCache(): PackScanCache {
+  const entries = new Map<string, CachedScanEntry>();
+  const internal: InternalPackScanCache = {
+    entries,
+    get size() {
+      return entries.size;
+    },
+    invalidate(paths) {
+      if (paths === undefined) {
+        entries.clear();
+        return;
+      }
+      const dirty = new Set<string>();
+      for (const path of paths) {
+        dirty.add(path);
+        dirty.add(resolve(path));
+      }
+      if (dirty.size === 0) return;
+      for (const [key, entry] of entries) {
+        if (dirty.has(key) || dirty.has(resolve(key))) {
+          entries.delete(key);
+          continue;
+        }
+        if (entry.format === 'meta.json') {
+          if (dirty.has(entry.expectedSourcePath) || dirty.has(resolve(entry.expectedSourcePath))) {
+            entries.delete(key);
+          }
+          continue;
+        }
+        if (entry.format === 'pack.ts') {
+          if (
+            entry.closureStats.some((item) => dirty.has(item.path) || dirty.has(resolve(item.path)))
+          ) {
+            entries.delete(key);
+          }
+        }
+      }
+    },
+    clear() {
+      entries.clear();
+    },
+  };
+  return Object.assign(
+    {
+      invalidate: (paths?: Iterable<string>) => internal.invalidate(paths),
+      clear: () => internal.clear(),
+      get size() {
+        return internal.size;
+      },
+    },
+    { [PACK_SCAN_CACHE_INTERNAL]: internal },
+  );
+}
+
+function unwrapScanCache(cache: PackScanCache | undefined): InternalPackScanCache | undefined {
+  return (cache as InternalPackScanCacheHandle | undefined)?.[PACK_SCAN_CACHE_INTERNAL];
+}
+
+async function statEntryOf(path: string): Promise<PackScanStatEntry | undefined> {
+  try {
+    const info = await stat(path);
+    if (!info.isFile()) return undefined;
+    return { path, mtimeMs: info.mtimeMs, size: info.size };
+  } catch {
+    return undefined;
+  }
+}
+
+async function statEntryMatches(entry: PackScanStatEntry): Promise<boolean> {
+  const current = await statEntryOf(entry.path);
+  return current !== undefined && current.mtimeMs === entry.mtimeMs && current.size === entry.size;
+}
+
+async function closureStatsOf(
+  sourcePath: string,
+  closure: readonly ScriptablePackSourceClosureEntry[],
+): Promise<readonly PackScanStatEntry[] | undefined> {
+  const paths = new Set<string>([resolve(sourcePath)]);
+  try {
+    paths.add(await realpath(sourcePath));
+  } catch {
+    // Keep resolved path when symlink resolution is unavailable.
+  }
+  for (const item of closure) paths.add(item.path);
+  const stats = await Promise.all([...paths].map(statEntryOf));
+  if (stats.some((item) => item === undefined)) return undefined;
+  return stats as PackScanStatEntry[];
+}
+
+async function closureStatsUnchanged(stats: readonly PackScanStatEntry[]): Promise<boolean> {
+  const results = await Promise.all(stats.map(statEntryMatches));
+  return results.every(Boolean);
+}
+
+function packageBindingKeyOf(binding: LoadScriptablePackOptions['packageBinding']): string {
+  return binding === undefined ? '' : `${binding.name}\0${resolve(binding.root)}`;
 }
 
 /** One bounded executor policy shared by ScriptablePack inventory and production. */
@@ -443,7 +609,34 @@ function packErrorAt(
   return makePackError(code, { path, ajvErrors: [{ instancePath, message }] });
 }
 
+function makeRevisionConflictError(error: PackAuthoringError, fallbackPath?: string): PackError {
+  const path = String(error.detail.sourcePath ?? fallbackPath ?? '');
+  const reason = typeof error.detail.reason === 'string' ? error.detail.reason : error.code;
+  return new PackError({
+    code: 'pack-source-revision-conflict',
+    expected: error.expected,
+    hint: error.hint,
+    detail: {
+      code: 'pack-source-revision-conflict',
+      path,
+      reason,
+    },
+    cause: error,
+  });
+}
+
+function isRevisionConflictError(value: unknown): value is PackAuthoringError {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    'code' in value &&
+    value.code === 'pack-source-revision-conflict'
+  );
+}
+
 function scriptableLoadError(sourcePath: string, error: PackAuthoringError): PackError {
+  if (error.code === 'pack-source-revision-conflict')
+    return makeRevisionConflictError(error, sourcePath);
   if (error.code === 'pack-module-not-found')
     return new PackError({
       code: error.code,
@@ -480,7 +673,9 @@ async function loadScriptableSource(
   let source: string;
   try {
     source = await sourceSnapshot.readText(sourcePath);
-  } catch {
+  } catch (cause) {
+    if (isRevisionConflictError(cause))
+      return packErr(makeRevisionConflictError(cause, sourcePath));
     return packErr(packErrorAt('pack-malformed-meta', sourcePath, '', 'Pack source read failed'));
   }
   const loaded = await loadScriptablePack(sourcePath, loaderOptions);
@@ -493,7 +688,9 @@ async function loadScriptableSource(
       undefined,
       sourceSnapshot,
     );
-  } catch {
+  } catch (cause) {
+    if (isRevisionConflictError(cause))
+      return packErr(makeRevisionConflictError(cause, sourcePath));
     return packErr(
       packErrorAt('pack-malformed-meta', sourcePath, '', 'Pack source closure read failed'),
     );
@@ -521,12 +718,15 @@ class PackScan {
   readonly packages = new Map<string, { path: string; kind: PackageKind }>();
   readonly failedPaths = new Set<string>();
   readonly inventory: InventoryDeclaration[] = [];
+  readonly pendingCacheEntries: CachedScanEntry[] = [];
 
   constructor(
     readonly opts: ScanOptions,
     readonly sourceSnapshot: ScriptablePackSourceSnapshot,
     readonly declarations: Map<string, ScanSourceDeclaration>,
     readonly metadataOnly: boolean,
+    readonly scanCache: InternalPackScanCache | undefined,
+    readonly snapshotPrePopulated: boolean,
   ) {}
 
   omitFailedSource(path: string, error: PackError): boolean {
@@ -575,6 +775,14 @@ class PackScan {
 
   /** Steps 2 + 3 for one .pack.json; undefined means registered or omitted. */
   async scanPackJson(packPath: string): Promise<PackError | undefined> {
+    const cached = !this.snapshotPrePopulated ? this.scanCache?.entries.get(packPath) : undefined;
+    if (
+      cached?.format === 'pack.json' &&
+      (cached.immutable || (await statEntryMatches(cached.statEntry)))
+    ) {
+      return this.commitPackJson(cached.declaration);
+    }
+    const statBefore = this.scanCache !== undefined ? await statEntryOf(packPath) : undefined;
     const loaded = await readAuthorJson(packPath, 'pack-malformed-pack', this.sourceSnapshot);
     if (!loaded.ok) return this.omitFailedSource(packPath, loaded.error) ? undefined : loaded.error;
     const { raw, parsed } = loaded.value;
@@ -583,7 +791,32 @@ class PackScan {
       const error = packErrorAt('pack-malformed-pack', packPath, '', authoring.error.hint);
       return this.omitFailedSource(packPath, error) ? undefined : error;
     }
-    const value = authoring.value;
+    const sourceRevision = await this.sourceSnapshot.digest(packPath);
+    const declaration = {
+      format: 'pack.json' as const,
+      sourcePath: packPath,
+      sourceRevision,
+      sourceText: raw,
+      value: authoring.value,
+    };
+    const error = this.commitPackJson(declaration);
+    if (error !== undefined) return error;
+    if (this.scanCache !== undefined && statBefore !== undefined) {
+      this.pendingCacheEntries.push({
+        format: 'pack.json',
+        sourcePath: packPath,
+        immutable: isImmutablePackagePath(packPath),
+        statEntry: statBefore,
+        declaration,
+      });
+    }
+    return undefined;
+  }
+
+  private commitPackJson(
+    declaration: Extract<ScanSourceDeclaration, { readonly format: 'pack.json' }>,
+  ): PackError | undefined {
+    const { sourcePath: packPath, sourceRevision, value } = declaration;
     const packageCollision = this.registerPackage(
       PackageId.format(value.packageId),
       packPath,
@@ -598,14 +831,7 @@ class PackScan {
       ]);
       if (collision !== undefined) return collision;
     }
-    const sourceRevision = await this.sourceSnapshot.digest(packPath);
-    this.declarations.set(packPath, {
-      format: 'pack.json',
-      sourcePath: packPath,
-      sourceRevision,
-      sourceText: raw,
-      value,
-    });
+    this.declarations.set(packPath, declaration);
     this.recordInventory(packPath, sourceRevision, assets);
     return undefined;
   }
@@ -649,6 +875,31 @@ class PackScan {
    * is resolved relative to the sidecar.
    */
   async scanMetaJson(metaPath: string): Promise<PackError | undefined> {
+    const cached = !this.snapshotPrePopulated ? this.scanCache?.entries.get(metaPath) : undefined;
+    if (
+      cached?.format === 'meta.json' &&
+      (cached.immutable || (await statEntryMatches(cached.statEntry)))
+    ) {
+      const registered = this.registerMetaWithRevision(
+        metaPath,
+        cached.declaration.value,
+        cached.declaration.sourceRevision,
+      );
+      if (registered !== undefined) return registered;
+      if (!cached.immutable) {
+        try {
+          await stat(cached.expectedSourcePath);
+        } catch {
+          this.scanCache?.entries.delete(metaPath);
+          return makePackError('pack-orphan-meta', {
+            metaPath,
+            expectedFile: cached.expectedSourcePath,
+          });
+        }
+      }
+      return undefined;
+    }
+    const statBefore = this.scanCache !== undefined ? await statEntryOf(metaPath) : undefined;
     const loaded = await readAuthorJson(metaPath, 'pack-malformed-meta', this.sourceSnapshot);
     if (!loaded.ok) return this.omitFailedSource(metaPath, loaded.error) ? undefined : loaded.error;
     const { parsed } = loaded.value;
@@ -668,6 +919,21 @@ class PackScan {
     } catch {
       return makePackError('pack-orphan-meta', { metaPath, expectedFile: expectedSourcePath });
     }
+    const declaration = this.declarations.get(metaPath);
+    if (
+      this.scanCache !== undefined &&
+      statBefore !== undefined &&
+      declaration?.format === 'meta.json'
+    ) {
+      this.pendingCacheEntries.push({
+        format: 'meta.json',
+        sourcePath: metaPath,
+        immutable: isImmutablePackagePath(metaPath),
+        statEntry: statBefore,
+        expectedSourcePath,
+        declaration,
+      });
+    }
     return undefined;
   }
 
@@ -675,9 +941,17 @@ class PackScan {
     metaPath: string,
     metaObj: MetaInventoryDocument,
   ): Promise<PackError | undefined> {
+    const sourceRevision = await this.sourceSnapshot.digest(metaPath);
+    return this.registerMetaWithRevision(metaPath, metaObj, sourceRevision);
+  }
+
+  private registerMetaWithRevision(
+    metaPath: string,
+    metaObj: MetaInventoryDocument,
+    sourceRevision: string,
+  ): PackError | undefined {
     const packageCollision = this.registerPackage(metaObj.packageId, metaPath, 'meta');
     if (packageCollision !== undefined) return packageCollision;
-    const sourceRevision = await this.sourceSnapshot.digest(metaPath);
     this.recordInventory(metaPath, sourceRevision, metaObj.subAssets);
     this.declarations.set(metaPath, {
       format: 'meta.json',
@@ -717,39 +991,130 @@ class PackScan {
    * remain serial. Commit declarations in source order, not completion order.
    */
   async scanScriptableSources(scriptablePaths: readonly string[]): Promise<PackError | undefined> {
-    const loaderOptions = {
+    const sharedExecutors = this.opts.executors ?? this.opts.scriptablePack?.executors;
+    const loaderOptions: LoadScriptablePackOptions = {
       ...(this.opts.scriptablePack ?? {}),
+      ...(sharedExecutors === undefined ? {} : { executors: sharedExecutors }),
       sourceSnapshot: this.sourceSnapshot,
       ...(this.metadataOnly ? { metadataOnly: true } : {}),
     };
+    const cacheEligible =
+      this.scanCache !== undefined &&
+      !this.snapshotPrePopulated &&
+      loaderOptions.metadataOnly === true &&
+      loaderOptions.executor === undefined;
+    const bindingKey = packageBindingKeyOf(loaderOptions.packageBinding);
+    const { cachedByPath, dirtyPaths } = await this.partitionCachedScriptableSources(
+      scriptablePaths,
+      bindingKey,
+      cacheEligible,
+    );
+    const loadedDirty = await this.loadDirtyScriptableBatches(dirtyPaths, loaderOptions);
+    if (!loadedDirty.ok) return loadedDirty.error;
+    return this.commitScriptableDeclarations(
+      scriptablePaths,
+      cachedByPath,
+      loadedDirty.value,
+      bindingKey,
+      cacheEligible,
+    );
+  }
+
+  private async partitionCachedScriptableSources(
+    scriptablePaths: readonly string[],
+    bindingKey: string,
+    cacheEligible: boolean,
+  ): Promise<{
+    readonly cachedByPath: Map<string, ScriptablePackSourceDeclaration>;
+    readonly dirtyPaths: string[];
+  }> {
+    const cachedByPath = new Map<string, ScriptablePackSourceDeclaration>();
+    const dirtyPaths: string[] = [];
+    const scanCache = cacheEligible ? this.scanCache : undefined;
+    if (scanCache === undefined) {
+      dirtyPaths.push(...scriptablePaths);
+      return { cachedByPath, dirtyPaths };
+    }
+    const checks = await Promise.all(
+      scriptablePaths.map(async (sourcePath) => {
+        const cached = scanCache.entries.get(sourcePath);
+        if (cached?.format !== 'pack.ts' || cached.packageBindingKey !== bindingKey) {
+          return undefined;
+        }
+        return cached.immutable || (await closureStatsUnchanged(cached.closureStats))
+          ? cached.declaration
+          : undefined;
+      }),
+    );
+    for (const [index, sourcePath] of scriptablePaths.entries()) {
+      const hit = checks[index];
+      if (hit !== undefined) cachedByPath.set(sourcePath, hit);
+      else dirtyPaths.push(sourcePath);
+    }
+    return { cachedByPath, dirtyPaths };
+  }
+
+  private async loadDirtyScriptableBatches(
+    dirtyPaths: readonly string[],
+    loaderOptions: LoadScriptablePackOptions,
+  ): Promise<ScanResult<Map<string, ScriptablePackSourceDeclaration>, PackError>> {
+    const loadedDirty = new Map<string, ScriptablePackSourceDeclaration>();
     const batchSize =
       loaderOptions.metadataOnly === true && loaderOptions.executor === undefined ? 4 : 1;
-    for (let start = 0; start < scriptablePaths.length; start += batchSize) {
-      // Even a failed read must settle every started sibling before returning.
+    for (let start = 0; start < dirtyPaths.length; start += batchSize) {
+      // Even a failed read must settle every started sibling before returning,
+      // and a non-omitted failure stops before launching the next batch.
+      const batch = dirtyPaths.slice(start, start + batchSize);
       const completed = await Promise.allSettled(
-        scriptablePaths
-          .slice(start, start + batchSize)
-          .map((sourcePath) =>
-            loadScriptableSource(sourcePath, this.sourceSnapshot, loaderOptions),
-          ),
+        batch.map((sourcePath) =>
+          loadScriptableSource(sourcePath, this.sourceSnapshot, loaderOptions),
+        ),
       );
       for (const [index, item] of completed.entries()) {
         if (item.status === 'rejected') throw item.reason;
+        const sourcePath = batch[index];
+        if (sourcePath === undefined) continue;
         if (!item.value.ok) {
-          const sourcePath = scriptablePaths[start + index];
-          if (sourcePath !== undefined && this.omitFailedSource(sourcePath, item.value.error))
-            continue;
-          return item.value.error;
+          if (this.omitFailedSource(sourcePath, item.value.error)) continue;
+          return packErr(item.value.error);
         }
-        const declaration = item.value.value;
-        const packageCollision = this.registerPackage(
-          PackageId.format(declaration.definition.packageId),
-          declaration.sourcePath,
-          'scriptable',
-        );
-        if (packageCollision !== undefined) return packageCollision;
-        this.declarations.set(declaration.sourcePath, declaration);
+        loadedDirty.set(sourcePath, item.value.value);
       }
+    }
+    return ok(loadedDirty);
+  }
+
+  private async commitScriptableDeclarations(
+    scriptablePaths: readonly string[],
+    cachedByPath: ReadonlyMap<string, ScriptablePackSourceDeclaration>,
+    loadedDirty: ReadonlyMap<string, ScriptablePackSourceDeclaration>,
+    bindingKey: string,
+    cacheEligible: boolean,
+  ): Promise<PackError | undefined> {
+    // Commit declarations in deterministic source order.
+    for (const sourcePath of scriptablePaths) {
+      const declaration = cachedByPath.get(sourcePath) ?? loadedDirty.get(sourcePath);
+      if (declaration === undefined) continue;
+      if (cacheEligible && this.scanCache !== undefined && !cachedByPath.has(sourcePath)) {
+        const closureStats = await closureStatsOf(sourcePath, declaration.sourceClosure);
+        if (closureStats !== undefined) {
+          this.pendingCacheEntries.push({
+            format: 'pack.ts',
+            sourcePath,
+            immutable: isImmutablePackagePath(sourcePath),
+            packageBindingKey: bindingKey,
+            closureStats,
+            declaration,
+          });
+        }
+      }
+      const packageCollision = this.registerPackage(
+        PackageId.format(declaration.definition.packageId),
+        declaration.sourcePath,
+        'scriptable',
+      );
+      if (packageCollision !== undefined) return packageCollision;
+      this.declarations.set(declaration.sourcePath, declaration);
     }
     return undefined;
   }
@@ -757,15 +1122,7 @@ class PackScan {
   async sourceSnapshotError(): Promise<PackError | undefined> {
     const current = await this.sourceSnapshot.verify();
     if (current.ok) return undefined;
-    return makePackError(
-      'pack-malformed-meta',
-      {
-        path: String(current.error.detail.sourcePath),
-        reason: current.error.code,
-        ajvErrors: [{ instancePath: '', message: current.error.code }],
-      },
-      current.error,
-    );
+    return makeRevisionConflictError(current.error);
   }
 }
 
@@ -794,9 +1151,18 @@ async function scanValidated(
   // the source path so CLI/Vite share one discovery set.
   const sourceSnapshot =
     opts.scriptablePack?.sourceSnapshot ?? createScriptablePackSourceSnapshot();
+  const snapshotPrePopulated = sourceSnapshot.inputs.size > 0;
+  const scanCache = unwrapScanCache(opts.scanCache);
   const rawPaths = await listPackSourcePaths(roots, opts);
   const declarations = new Map<string, ScanSourceDeclaration>();
-  const scan = new PackScan(opts, sourceSnapshot, declarations, metadataOnly);
+  const scan = new PackScan(
+    opts,
+    sourceSnapshot,
+    declarations,
+    metadataOnly,
+    scanCache,
+    snapshotPrePopulated,
+  );
   for (const packPath of rawPaths.filter((p) => p.endsWith('.pack.json'))) {
     const failure = await scan.scanPackJson(packPath);
     if (failure !== undefined) return packErr(failure);
@@ -825,6 +1191,9 @@ async function scanValidated(
     );
   const stale = await scan.sourceSnapshotError();
   if (stale !== undefined) return packErr(stale);
+  if (scanCache !== undefined) {
+    for (const entry of scan.pendingCacheEntries) scanCache.entries.set(entry.sourcePath, entry);
+  }
   const paths = rawPaths.filter((path) => !scan.failedPaths.has(path));
   const { inventory } = scan;
   // Validation visits direct Packs before sidecars. Each run already follows path order.

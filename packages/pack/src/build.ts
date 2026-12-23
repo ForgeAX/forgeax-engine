@@ -3,6 +3,7 @@
 
 export type { ArtifactPathContext } from './artifact-path.js';
 export { validateArtifactPath, visitPackArtifactDescriptors } from './artifact-path.js';
+export * from './asset-extension-registry.js';
 export * from './author-closure.js';
 export * from './catalog-builder.js';
 export { calculateCatalogDelta } from './catalog-delta.js';
@@ -81,7 +82,10 @@ export {
   stripRuntimePackLifecycle,
 } from './runtime-publication.js';
 export {
+  createPackScanCache,
   type InventoryDeclaration,
+  isImmutablePackagePath,
+  type PackScanCache,
   type ScanInventory,
   type ScanOptions,
   type ScanSourceDeclaration,

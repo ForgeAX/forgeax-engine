@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { AssetGuid, Result } from '@forgeax/engine-types';
@@ -28,6 +28,7 @@ import {
 } from './scriptable-pack-source-snapshot.js';
 import {
   type SnapshotTranspileText,
+  transpileTextDigest,
   validSnapshotTranspileText,
 } from './scriptable-pack-transpile-text.js';
 import {
@@ -45,6 +46,75 @@ const snapshotTranspiles = new WeakMap<
   ScriptablePackSourceSnapshot,
   Map<string, SnapshotTranspileText>
 >();
+
+// Content-addressed (SHA-256) transpile LRU shared across snapshots/pools in this
+// process. Keys include exact filename + SHA-256 of current captured bytes, so an
+// edited file (even same-size with preserved mtime) never reuses stale text while
+// unchanged files in a multi-file `.pack.ts` closure skip re-transpilation.
+const CONTENT_TRANSPILE_MAX_ENTRIES = 512;
+const CONTENT_TRANSPILE_MAX_BYTES = 16 * 1024 * 1024;
+const contentAddressedTranspiles = new Map<
+  string,
+  { readonly entry: SnapshotTranspileText; readonly size: number }
+>();
+let retainedContentTranspileBytes = 0;
+
+function contentTranspileLookupKey(filename: string, sourceDigest: string): string {
+  return `${filename}\0${sourceDigest}`;
+}
+
+function readContentAddressedTranspile(
+  filename: string,
+  sourceDigest: string,
+): SnapshotTranspileText | undefined {
+  const key = contentTranspileLookupKey(filename, sourceDigest);
+  const record = contentAddressedTranspiles.get(key);
+  if (record === undefined) return undefined;
+  contentAddressedTranspiles.delete(key);
+  contentAddressedTranspiles.set(key, record);
+  return record.entry;
+}
+
+function writeContentAddressedTranspile(entry: SnapshotTranspileText): void {
+  const size = entry.outputText.length * 2;
+  if (size > CONTENT_TRANSPILE_MAX_BYTES) return;
+  const key = contentTranspileLookupKey(entry.filename, entry.sourceDigest);
+  const existing = contentAddressedTranspiles.get(key);
+  if (existing !== undefined) {
+    contentAddressedTranspiles.delete(key);
+    retainedContentTranspileBytes -= existing.size;
+  }
+  while (
+    contentAddressedTranspiles.size >= CONTENT_TRANSPILE_MAX_ENTRIES ||
+    retainedContentTranspileBytes + size > CONTENT_TRANSPILE_MAX_BYTES
+  ) {
+    const oldest = contentAddressedTranspiles.entries().next().value;
+    if (oldest === undefined) break;
+    contentAddressedTranspiles.delete(oldest[0]);
+    retainedContentTranspileBytes -= oldest[1].size;
+  }
+  contentAddressedTranspiles.set(key, { entry, size });
+  retainedContentTranspileBytes += size;
+}
+
+function selectReusableTranspiles(
+  snapshot: ScriptablePackSourceSnapshot,
+  sources: Readonly<Record<string, string>>,
+): SnapshotTranspileText[] {
+  const byFile = new Map<string, SnapshotTranspileText>();
+  const snapshotCache = snapshotTranspiles.get(snapshot);
+  if (snapshotCache !== undefined) {
+    for (const entry of snapshotCache.values()) {
+      if (Object.hasOwn(sources, entry.filename)) byFile.set(entry.filename, entry);
+    }
+  }
+  for (const [filename, source] of Object.entries(sources)) {
+    if (byFile.has(filename) || filename.endsWith('?bytes') || filename.endsWith('.json')) continue;
+    const hit = readContentAddressedTranspile(filename, transpileTextDigest(source));
+    if (hit !== undefined) byFile.set(filename, hit);
+  }
+  return [...byFile.values()];
+}
 type ScriptablePackLoadResult = Result<Readonly<AnyScriptablePackDefinition>, PackAuthoringError>;
 
 export {
@@ -137,6 +207,14 @@ function scriptablePackWorkerUrl(): URL {
     : new URL('../dist/scriptable-pack-worker.mjs', import.meta.url);
 }
 
+/**
+ * Soft V8 heap ceiling for reusing a persistent ScriptablePack worker across
+ * tasks. Normal closures with cached `@forgeax/engine/*` modules stay well
+ * below 256 MB; closures that retain large module-level buffers retire cleanly
+ * on completion instead of accumulating toward the 1024 MB worker limit.
+ */
+const WORKER_REUSE_HEAP_LIMIT_BYTES = 256 * 1024 * 1024;
+
 class WorkerScriptablePackExecutor
   implements ScriptablePackModuleExecutor, WorkerBackedScriptablePackExecutor
 {
@@ -174,6 +252,8 @@ class WorkerScriptablePackExecutor
   private failed = false;
   private taskCount = 0;
   private released = false;
+  private lastHeapUsedBytes = 0;
+  private stagedJsonFiles: string[] = [];
 
   constructor(
     private readonly maxTasksPerWorker: number,
@@ -211,6 +291,7 @@ class WorkerScriptablePackExecutor
     transpiles?: readonly SnapshotTranspileText[],
     options: {
       readonly staticOnly?: boolean;
+      readonly metadataOnly?: boolean;
       readonly stageJson?: boolean;
       readonly packageBinding?: ScriptablePackPackageBinding;
     } = {},
@@ -239,6 +320,16 @@ class WorkerScriptablePackExecutor
         sources !== undefined && options.stageJson === true
           ? await stageCapturedJsonInputs(sources, compileRoot, loadId)
           : { sources, jsonInputs: undefined };
+      if (staged.jsonInputs !== undefined) {
+        const files = new Set<string>();
+        for (const entry of Object.values(staged.jsonInputs)) {
+          files.add(entry.raw.file);
+          if ('file' in entry.canonical) files.add(entry.canonical.file);
+        }
+        this.stagedJsonFiles = [...files].map((file) => join(compileRoot, file));
+      } else {
+        this.stagedJsonFiles = [];
+      }
       return { compileRoot, ...staged };
     });
     let prepared: Awaited<NonNullable<typeof this.preparation>>;
@@ -268,6 +359,7 @@ class WorkerScriptablePackExecutor
             ? {}
             : { packageBinding: options.packageBinding }),
           ...(options.staticOnly === true ? { staticOnly: true } : {}),
+          ...(options.metadataOnly === true ? { metadataOnly: true } : {}),
         } satisfies ScriptablePackLoadTask);
       } catch (error) {
         this.pendingLoad = undefined;
@@ -285,12 +377,15 @@ class WorkerScriptablePackExecutor
     this.disposal = Promise.resolve().then(async () => {
       const allocated = await this.compileRootReady;
       await this.preparation?.catch(() => undefined);
+      const stagedFiles = this.stagedJsonFiles;
+      this.stagedJsonFiles = [];
       const reusable =
         allocated.ok &&
         reason === 'complete' &&
         !this.failed &&
         !this.forceDispose &&
-        this.taskCount < this.maxTasksPerWorker;
+        this.taskCount < this.maxTasksPerWorker &&
+        this.lastHeapUsedBytes <= WORKER_REUSE_HEAP_LIMIT_BYTES;
       this.forceDispose = false;
       if (!reusable) {
         try {
@@ -299,6 +394,8 @@ class WorkerScriptablePackExecutor
           if (allocated.ok)
             await rm(allocated.value, { recursive: true, force: true, maxRetries: 5 });
         }
+      } else if (stagedFiles.length > 0) {
+        await Promise.all(stagedFiles.map((file) => rm(file, { force: true }).catch(() => {})));
       }
       this.released = true;
       if (reusable) this.disposal = undefined;
@@ -340,6 +437,9 @@ class WorkerScriptablePackExecutor
   private onMessage(message: unknown): void {
     if (message === null || typeof message !== 'object') return;
     const value = message as Record<string, unknown>;
+    if (typeof value.heapUsedBytes === 'number' && Number.isFinite(value.heapUsedBytes)) {
+      this.lastHeapUsedBytes = value.heapUsedBytes;
+    }
     const loading = this.pendingLoad;
     if (loading !== undefined && value.kind === 'loaded' && value.loadId === loading.id) {
       this.pendingLoad = undefined;
@@ -507,6 +607,8 @@ export interface LoadScriptablePackOptions {
   readonly timeoutMs?: number;
   readonly buildTimeoutMs?: number;
   readonly executor?: ScriptablePackModuleExecutor;
+  /** Caller-owned persistent worker pool; borrowed per load and never disposed by this call. */
+  readonly executors?: ScriptablePackModuleExecutorPool;
   /** Path-only scans must release the isolated loader before returning. */
   readonly metadataOnly?: boolean;
   readonly sourceSnapshot?: ScriptablePackSourceSnapshot;
@@ -668,17 +770,239 @@ export function loadScriptablePack(
   return snapshot.metadata(sourcePath, () => loadScriptablePackFresh(sourcePath, options));
 }
 
+function recordLoadedTranspiles(
+  snapshot: ScriptablePackSourceSnapshot | undefined,
+  loadedSources: Readonly<Record<string, string>> | undefined,
+  loaded: unknown,
+): void {
+  if (
+    snapshot === undefined ||
+    loadedSources === undefined ||
+    loaded === null ||
+    typeof loaded !== 'object' ||
+    !('transpiles' in loaded) ||
+    !Array.isArray(loaded.transpiles)
+  ) {
+    return;
+  }
+  let cache = snapshotTranspiles.get(snapshot);
+  if (cache === undefined) {
+    cache = new Map();
+    snapshotTranspiles.set(snapshot, cache);
+  }
+  for (const entry of loaded.transpiles) {
+    if (
+      entry === null ||
+      typeof entry !== 'object' ||
+      typeof entry.filename !== 'string' ||
+      typeof entry.recipeDigest !== 'string'
+    ) {
+      continue;
+    }
+    const source = loadedSources[entry.filename];
+    if (
+      source !== undefined &&
+      validSnapshotTranspileText(entry, entry.filename, source, entry.recipeDigest)
+    ) {
+      const frozen = Object.freeze(entry);
+      cache.set(entry.key, frozen);
+      writeContentAddressedTranspile(frozen);
+    }
+  }
+}
+
+async function loadModuleInExecutor(
+  executor: ScriptablePackModuleExecutor,
+  sourcePath: string,
+  options: LoadScriptablePackOptions,
+): Promise<{
+  readonly loaded: unknown;
+  readonly loadedSources: Readonly<Record<string, string>> | undefined;
+  readonly liveDeclaration: PackAuthoringDeclaration | undefined;
+}> {
+  const nativeExecutor = executor instanceof WorkerScriptablePackExecutor;
+  let snapshot = options.sourceSnapshot;
+  let liveDeclaration: PackAuthoringDeclaration | undefined;
+  if (nativeExecutor) {
+    const source = snapshot
+      ? await snapshot.readText(sourcePath)
+      : await readFile(sourcePath, 'utf8');
+    const declaration = readPackAuthoringDeclaration(sourcePath, source);
+    if (
+      declaration.ok &&
+      declaration.value.parameters.some((parameter) => typeof parameter.apply === 'object')
+    ) {
+      liveDeclaration = declaration.value;
+      snapshot ??= createScriptablePackSourceSnapshot();
+    }
+  }
+  const captured = await snapshot?.moduleSources(sourcePath);
+  const sources =
+    liveDeclaration && captured
+      ? projectPackGenerationModules(captured.entry, captured.sources, liveDeclaration)
+      : captured?.sources;
+  const loaded = await dispatchExecutorLoad(
+    executor,
+    sourcePath,
+    captured?.entry,
+    sources,
+    options,
+  );
+  return { loaded, loadedSources: sources, liveDeclaration };
+}
+
+function dispatchExecutorLoad(
+  executor: ScriptablePackModuleExecutor,
+  sourcePath: string,
+  capturedEntry: string | undefined,
+  sources: Readonly<Record<string, string>> | undefined,
+  options: LoadScriptablePackOptions,
+): Promise<unknown> {
+  if (!(executor instanceof WorkerScriptablePackExecutor)) {
+    return executor.load(capturedEntry ?? sourcePath, sources);
+  }
+  if (
+    options.sourceSnapshot === undefined ||
+    capturedEntry === undefined ||
+    sources === undefined
+  ) {
+    return executor.load(capturedEntry ?? sourcePath, sources, undefined, {
+      ...(options.metadataOnly === true ? { metadataOnly: true } : {}),
+      ...(options.packageBinding === undefined ? {} : { packageBinding: options.packageBinding }),
+    });
+  }
+  const entries = selectReusableTranspiles(options.sourceSnapshot, sources);
+  // A metadata-only load without a single caller executor never runs build(),
+  // so modules imported only on demand stay uncompiled (including on a shared pool).
+  return executor.load(capturedEntry, sources, entries, {
+    staticOnly: options.metadataOnly === true && options.executor === undefined,
+    metadataOnly: options.metadataOnly === true,
+    stageJson: true,
+    ...(options.packageBinding === undefined ? {} : { packageBinding: options.packageBinding }),
+  });
+}
+
+function wrapScriptableBuild(
+  definition: AnyScriptablePackDefinition,
+  executor: ScriptablePackModuleExecutor,
+  sourcePath: string,
+  buildTimeoutMs: number,
+  cancelled: Promise<never>,
+  removeCancellation: () => void,
+): AnyScriptablePackDefinition {
+  const build = definition.build as unknown as (
+    first: unknown,
+    context?: SerializedScriptablePackBuildContext,
+  ) => PackBuildResult;
+  const supportsParameters =
+    'supportsPackParameters' in executor &&
+    (executor as Partial<WorkerBackedScriptablePackExecutor>).supportsPackParameters === true;
+  return {
+    ...definition,
+    build: async (
+      context: PackBuildContextWithoutParameters,
+    ): Promise<Awaited<PackBuildResult>> => {
+      let buildTimedOut = false;
+      let buildTimeout: ReturnType<typeof setTimeout> | undefined;
+      const timeoutResult = scriptablePackLoadFailure(
+        sourcePath,
+        'timeout',
+        'build',
+        `ScriptablePack build exceeded ${buildTimeoutMs}ms`,
+        buildTimeoutMs,
+      );
+      try {
+        const invocation = supportsParameters
+          ? build(context.readByGuid, {
+              packageId: [...context.packageId],
+              ...('values' in context && context.values !== undefined
+                ? { values: context.values as Readonly<Record<string, unknown>> }
+                : {}),
+            })
+          : definition.build(context as never);
+        const built = await Promise.race([
+          cancelled,
+          Promise.resolve(invocation),
+          new Promise<Awaited<PackBuildResult>>((resolve) => {
+            buildTimeout = setTimeout(() => {
+              buildTimedOut = true;
+              resolve(timeoutResult as Awaited<PackBuildResult>);
+            }, buildTimeoutMs);
+          }),
+        ]);
+        await executor.dispose?.(buildTimedOut ? 'timeout' : 'complete');
+        return built;
+      } catch (error) {
+        await executor.dispose?.('failure');
+        throw error;
+      } finally {
+        removeCancellation();
+        if (buildTimeout !== undefined) clearTimeout(buildTimeout);
+      }
+    },
+  } as AnyScriptablePackDefinition;
+}
+
+function isDirectAuthoringFailure(error: unknown): error is PackAuthoringError {
+  return (
+    error !== null &&
+    typeof error === 'object' &&
+    'code' in error &&
+    (error.code === 'pack-module-not-found' || error.code === 'pack-source-mutation-unsupported')
+  );
+}
+
+async function acquireScriptableExecutor(
+  options: LoadScriptablePackOptions,
+): Promise<ScriptablePackModuleExecutor> {
+  if (options.executor !== undefined) return options.executor;
+  if (options.executors !== undefined) return options.executors.acquire();
+  return new WorkerScriptablePackExecutor(1, () => {}, undefined);
+}
+
+function validateLoadedPackModule(
+  loaded: unknown,
+  liveDeclaration: PackAuthoringDeclaration | undefined,
+  sourcePath: string,
+  nativeExecutor: boolean,
+): ScriptablePackLoadResult {
+  const loadedDefinition =
+    loaded !== null && typeof loaded === 'object' && 'default' in loaded
+      ? (loaded as { readonly default: unknown }).default
+      : undefined;
+  const moduleValue =
+    liveDeclaration && loadedDefinition !== null && typeof loadedDefinition === 'object'
+      ? { ...loadedDefinition, parameters: liveDeclaration.parameters }
+      : loadedDefinition;
+  const validated = validatePackDefinition(moduleValue, sourcePath);
+  if (!validated.ok) return validated;
+  if (
+    nativeExecutor &&
+    'parameters' in validated.value &&
+    validated.value.parameters.some((parameter) => typeof parameter.apply === 'object') &&
+    !liveDeclaration
+  ) {
+    return err(
+      packSourceFailure(sourcePath, 'live parameters require an isolated literal declaration'),
+    );
+  }
+  return validated;
+}
+
 async function loadScriptablePackFresh(
   sourcePath: string,
   options: LoadScriptablePackOptions,
 ): Promise<ScriptablePackLoadResult> {
-  const timeoutMs = options.timeoutMs ?? 15_000;
+  // Module initialization compiles/transpiles the full TypeScript import graph
+  // in a worker thread; allow 45s under concurrent host load while keeping the
+  // authored `build()` execution budget at 15s.
+  const timeoutMs = options.timeoutMs ?? 45_000;
   // Keep authored builds bounded, but give legitimate procedural packs the
   // same cold-start budget already used for module initialization. The old
   // five-second default rejected large production packs before they could
   // publish a result.
   const buildTimeoutMs = options.buildTimeoutMs ?? 15_000;
-  const executor = options.executor ?? new WorkerScriptablePackExecutor(1, () => {}, undefined);
+  const executor = await acquireScriptableExecutor(options);
   let cancel: (() => void) | undefined;
   const cancelled = new Promise<never>((_resolve, reject) => {
     cancel = () => {
@@ -690,68 +1014,20 @@ async function loadScriptablePackFresh(
   const removeCancellation = () => {
     if (cancel) options.signal?.removeEventListener('abort', cancel);
   };
-  let loadedSources: Readonly<Record<string, string>> | undefined;
-  let liveDeclaration: PackAuthoringDeclaration | undefined;
   const nativeExecutor = executor instanceof WorkerScriptablePackExecutor;
   let disposeReason: 'complete' | 'timeout' | 'failure' | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     options.signal?.throwIfAborted();
     const timeoutSignal = Symbol('scriptable-pack-module-timeout');
-    const loaded = await Promise.race([
+    const raceResult = await Promise.race([
       cancelled,
-      (async () => {
-        let snapshot = options.sourceSnapshot;
-        if (nativeExecutor) {
-          const source = snapshot
-            ? await snapshot.readText(sourcePath)
-            : await readFile(sourcePath, 'utf8');
-          const declaration = readPackAuthoringDeclaration(sourcePath, source);
-          if (
-            declaration.ok &&
-            declaration.value.parameters.some((parameter) => typeof parameter.apply === 'object')
-          ) {
-            liveDeclaration = declaration.value;
-            snapshot ??= createScriptablePackSourceSnapshot();
-          }
-        }
-        const captured = await snapshot?.moduleSources(sourcePath);
-        const sources =
-          liveDeclaration && captured
-            ? projectPackGenerationModules(captured.entry, captured.sources, liveDeclaration)
-            : captured?.sources;
-        loadedSources = sources;
-        if (
-          !(executor instanceof WorkerScriptablePackExecutor) ||
-          options.sourceSnapshot === undefined ||
-          captured === undefined ||
-          sources === undefined
-        )
-          return executor instanceof WorkerScriptablePackExecutor
-            ? executor.load(captured?.entry ?? sourcePath, sources, undefined, {
-                ...(options.packageBinding === undefined
-                  ? {}
-                  : { packageBinding: options.packageBinding }),
-              })
-            : executor.load(captured?.entry ?? sourcePath, sources);
-        const entries = [
-          ...(snapshotTranspiles.get(options.sourceSnapshot)?.values() ?? []),
-        ].filter((entry) => Object.hasOwn(sources, entry.filename));
-        // A metadata-only load with its own executor never runs build(), so
-        // modules imported only on demand stay uncompiled.
-        return executor.load(captured.entry, sources, entries, {
-          staticOnly: options.metadataOnly === true && options.executor === undefined,
-          stageJson: true,
-          ...(options.packageBinding === undefined
-            ? {}
-            : { packageBinding: options.packageBinding }),
-        });
-      })(),
+      loadModuleInExecutor(executor, sourcePath, options),
       new Promise<typeof timeoutSignal>((resolve) => {
         timeout = setTimeout(() => resolve(timeoutSignal), timeoutMs);
       }),
     ]);
-    if (loaded === timeoutSignal) {
+    if (raceResult === timeoutSignal) {
       disposeReason = 'timeout';
       return scriptablePackLoadFailure(
         sourcePath,
@@ -761,129 +1037,30 @@ async function loadScriptablePackFresh(
         timeoutMs,
       );
     }
-    const loadedDefinition =
-      loaded !== null && typeof loaded === 'object' && 'default' in loaded
-        ? (loaded as { readonly default: unknown }).default
-        : undefined;
-    const moduleValue =
-      liveDeclaration && loadedDefinition !== null && typeof loadedDefinition === 'object'
-        ? { ...loadedDefinition, parameters: liveDeclaration.parameters }
-        : loadedDefinition;
-    const validated = validatePackDefinition(moduleValue, sourcePath);
+    const { loaded, loadedSources, liveDeclaration } = raceResult;
+    const validated = validateLoadedPackModule(loaded, liveDeclaration, sourcePath, nativeExecutor);
     if (!validated.ok) {
       disposeReason = 'failure';
       return validated;
     }
-    if (
-      nativeExecutor &&
-      'parameters' in validated.value &&
-      validated.value.parameters.some((parameter) => typeof parameter.apply === 'object') &&
-      !liveDeclaration
-    ) {
-      disposeReason = 'failure';
-      return err(
-        packSourceFailure(sourcePath, 'live parameters require an isolated literal declaration'),
-      );
-    }
-    if (
-      nativeExecutor &&
-      options.sourceSnapshot !== undefined &&
-      loadedSources !== undefined &&
-      loaded !== null &&
-      typeof loaded === 'object' &&
-      'transpiles' in loaded &&
-      Array.isArray(loaded.transpiles)
-    ) {
-      let cache = snapshotTranspiles.get(options.sourceSnapshot);
-      if (cache === undefined) {
-        cache = new Map();
-        snapshotTranspiles.set(options.sourceSnapshot, cache);
-      }
-      for (const entry of loaded.transpiles) {
-        if (
-          entry === null ||
-          typeof entry !== 'object' ||
-          typeof entry.filename !== 'string' ||
-          typeof entry.recipeDigest !== 'string'
-        )
-          continue;
-        const source = loadedSources[entry.filename];
-        if (
-          source !== undefined &&
-          validSnapshotTranspileText(entry, entry.filename, source, entry.recipeDigest)
-        )
-          cache.set(entry.key, Object.freeze(entry));
-      }
-    }
+    if (nativeExecutor) recordLoadedTranspiles(options.sourceSnapshot, loadedSources, loaded);
     if (options.metadataOnly === true) {
       disposeReason = 'complete';
       return ok(validated.value);
     }
-    const definition = validated.value;
-    const build = definition.build as unknown as (
-      first: unknown,
-      context?: SerializedScriptablePackBuildContext,
-    ) => PackBuildResult;
-    return ok({
-      ...definition,
-      build: async (
-        context: PackBuildContextWithoutParameters,
-      ): Promise<Awaited<PackBuildResult>> => {
-        let buildTimedOut = false;
-        let buildTimeout: ReturnType<typeof setTimeout> | undefined;
-        const timeoutResult = scriptablePackLoadFailure(
-          sourcePath,
-          'timeout',
-          'build',
-          `ScriptablePack build exceeded ${buildTimeoutMs}ms`,
-          buildTimeoutMs,
-        );
-        try {
-          const invocation =
-            'supportsPackParameters' in executor &&
-            (executor as Partial<WorkerBackedScriptablePackExecutor>).supportsPackParameters ===
-              true
-              ? build(context.readByGuid, {
-                  packageId: [...context.packageId],
-                  ...('values' in context && context.values !== undefined
-                    ? { values: context.values as Readonly<Record<string, unknown>> }
-                    : {}),
-                })
-              : definition.build(context as never);
-          const built = await Promise.race([
-            cancelled,
-            Promise.resolve(invocation),
-            new Promise<Awaited<PackBuildResult>>((resolve) => {
-              buildTimeout = setTimeout(() => {
-                buildTimedOut = true;
-                resolve(timeoutResult as Awaited<PackBuildResult>);
-              }, buildTimeoutMs);
-            }),
-          ]);
-          if (buildTimedOut) {
-            await executor.dispose?.('timeout');
-            return built;
-          }
-          await executor.dispose?.('complete');
-          return built;
-        } catch (error) {
-          await executor.dispose?.('failure');
-          throw error;
-        } finally {
-          removeCancellation();
-          if (buildTimeout !== undefined) clearTimeout(buildTimeout);
-        }
-      },
-    } as AnyScriptablePackDefinition);
+    return ok(
+      wrapScriptableBuild(
+        validated.value,
+        executor,
+        sourcePath,
+        buildTimeoutMs,
+        cancelled,
+        removeCancellation,
+      ),
+    );
   } catch (error) {
     disposeReason = 'failure';
-    if (
-      error !== null &&
-      typeof error === 'object' &&
-      'code' in error &&
-      (error.code === 'pack-module-not-found' || error.code === 'pack-source-mutation-unsupported')
-    )
-      return err(error as PackAuthoringError);
+    if (isDirectAuthoringFailure(error)) return err(error);
     return scriptablePackLoadFailure(
       sourcePath,
       'module-load',
@@ -892,7 +1069,9 @@ async function loadScriptablePackFresh(
     );
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
-    if (disposeReason !== undefined) await executor.dispose?.(disposeReason);
-    if (disposeReason !== undefined) removeCancellation();
+    if (disposeReason !== undefined) {
+      await executor.dispose?.(disposeReason);
+      removeCancellation();
+    }
   }
 }

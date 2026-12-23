@@ -1,6 +1,15 @@
-import { type AssetRegistry, defineAssetKind } from '@forgeax/engine-assets-runtime';
+// SI-metric (m, m/s) & ForgeaX RH Y-up ECS Scene Plugin for Water lifecycle:
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp (lines 179-386, 417-456, 632-767)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp (lines 94-101, 277-451, 724-750)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp (lines 387-490)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyExclusionVolume.cpp (lines 33-141)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterTerrainComponent.cpp (lines 12-88)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/BuoyancyManager.cpp (lines 106-389)
+
+import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import {
   runtimeAssetReference,
+  runtimeAssetRegistry,
   runtimeAssetSource,
   runtimeAssets,
 } from '@forgeax/engine-assets-runtime/internal';
@@ -8,29 +17,92 @@ import {
   type Component,
   defineResource,
   defineSystem,
+  ENTITY_NULL_RAW,
   type EntityHandle,
+  FixedTime,
   FixedUpdate,
   fixedStepIsDeferred,
-  type QuerySpan,
-  type ScheduleToken,
-  type SystemToken,
+  Time,
   Update,
   type World,
 } from '@forgeax/engine-ecs';
+import { mat4 } from '@forgeax/engine-math';
 import {
-  Collider,
+  type DerivedPhysicsCandidate,
+  type DerivedPhysicsPublication,
   PhysicsSimulation,
   PhysicsSync,
   type PhysicsWorld,
   PhysicsWorldResource,
-  RigidBody,
+  type RigidBody,
   RigidBodyTypeValue,
 } from '@forgeax/engine-physics';
 import type { Plugin } from '@forgeax/engine-plugin';
-import type { ReceivedWorldSystems } from '@forgeax/engine-render';
 import {
+  Camera,
+  type InstallReceivedWorldSystems,
+  MeshFilter,
+  type ReceivedWorldSystems,
+  resolveVisibility,
+  type VisibilitySnapshot,
+} from '@forgeax/engine-render';
+import {
+  Children,
   GlobalTransform,
   PropagateTransforms,
+  PropagateTransformsFixed,
+  Transform,
+} from '@forgeax/engine-scene';
+import { Terrain } from '@forgeax/engine-terrain';
+import {
+  type AssetKind,
+  type AssetReferenceOwner,
+  type MaterialAsset,
+  type MeshAsset,
+  ok,
+  type TerrainAsset,
+} from '@forgeax/engine-types';
+import { waterAssetDecoderContributions, waterBodyReferences } from '../asset-decoder.js';
+import { WATER_OCEAN_DEFAULT_EXTENT_M } from '../body-geometry.js';
+import type { WaterSplashWakeEvent } from '../buoyancy.js';
+import {
+  type Vec2,
+  type Vec3,
+  WATER_BUOYANCY_RESOURCE,
+  WATER_MISSING_MATERIAL_ABI,
+  WATER_SYSTEM_RESOURCE,
+  type WaterBodyAsset,
+  WaterBuoyancy,
+  type WaterBuoyancyState,
+  type WaterDependencyLoadFailure,
+  type WaterDependencySnapshot,
+  type WaterMaterialSlotName,
+  type WaterMaterialSlotStatus,
+  WaterSceneCollisionReconcile,
+  WaterSceneReconcile,
+  type WaterZoneAsset,
+  type WaterZoneTerrainProviderInput,
+} from '../contracts.js';
+import { type WaterDependencyMeshView, waterDependencyMeshView } from '../dependency-mesh.js';
+import { SHALLOW_WATER_DEFAULT_IMPACT_TRACKER_ACTIVE_FOR_SECONDS } from '../fluid-simulation.js';
+import { SINGLE_LAYER_WATER_PASS_MODULE } from '../material-family.js';
+import { transformPoint } from '../mesh-transforms.js';
+import {
+  doWaterBoundsIntersectXZ,
+  type WaterExclusionVolumeRecord,
+  WaterSystem,
+} from '../system.js';
+import {
+  WATER_DEFAULT_TILE_SIZE_M,
+  WATER_LOCAL_TESSELLATION_EXTENT_M,
+  type WaterZoneBoundsXZ,
+  waterGridSnapM,
+} from '../zone-view-window.js';
+import {
+  registerWaterSceneComponents,
+  syncWaterOceanFftStateReplication,
+  syncWaterShallowColliderReplication,
+  syncWaterShallowWaterSettingsReplication,
   WaterBodyInstance,
   WaterExclusionMode,
   WaterExclusionVolume,
@@ -39,676 +111,2085 @@ import {
   WaterInfoOutputGenerations,
   WaterTerrainProvider,
   WaterZoneInstance,
-} from '@forgeax/engine-scene';
-import { WaterRenderSource } from '@forgeax/engine-scene/internal';
-import { terrainHeight, terrainTranslationValid } from '@forgeax/engine-terrain';
+} from './components.js';
 import {
-  type Asset,
-  type AssetHandle,
-  type AssetKind,
-  err,
-  materialPassLightMode,
-  type Result,
-  type TerrainAsset,
-  type WaterBodyAsset,
-  type WaterZoneAsset,
-} from '@forgeax/engine-types';
-import { waterAssetDecoderContributions, waterBodyReferences } from '../asset-decoder.js';
-import { WaterBuoyancy, WaterSceneCollisionReconcile, WaterSceneReconcile } from '../contracts.js';
+  isEntityVisibleAndEnabled as isEntityActiveInScene,
+  isEntityAlive,
+  isValidRawEntityNumber,
+  readAssetHandleVersion,
+  readEntityWorldMatrix,
+} from './ecs-helpers.js';
+import { installWaterBuoyancy, subscribeWaterBuoyancyEvents } from './water-buoyancy.js';
 import {
-  buildWaterPhysicsCandidateInput,
-  WATER_SYSTEM_RESOURCE,
-  type WaterBodySnapshot,
-  type WaterDependencySnapshot,
-  type WaterError,
-  type WaterExclusionVolumeSnapshot,
-  type WaterFluidError,
-  type WaterFluidInstanceInput,
-  type WaterFluidRecipe,
-  type WaterMaterialResolution,
-  type WaterMeshViewInput,
-  type WaterQueryBodySnapshot,
-  WaterSystem,
-  type WaterTerrainQuerySample,
-  type WaterZoneGroundQuerySnapshot,
-  type WaterZoneMeshPublication,
-  type WaterZoneTerrainProviderInput,
-  waterBodyQueryPrismParts,
-} from '../index.js';
-import { createWaterRenderSource } from '../system.js';
-import { installWaterBuoyancy } from './water-buoyancy.js';
-import { installWaterContactProbes } from './water-contact-probes.js';
-import { appendImpulseRows, freshImpulses } from './water-fluid-impulse-stream.js';
+  appendImpulseRows,
+  markWorldPublishesBuoyancyImpulses,
+  type ShallowWaterStreamImpactInput,
+} from './water-fluid-impulse-stream.js';
 
-declare module '@forgeax/engine-plugin' {
-  interface EngineContextServices {
-    assets?: AssetRegistry;
-  }
+export interface WaterSceneDependencyFailure {
+  readonly ownerGuid: string;
+  readonly ownerKind: 'water-body' | 'water-zone';
+  readonly entity?: number | undefined;
+  readonly dependencyGuid: string;
+  readonly expectedKind: string;
+  readonly field?: string | undefined;
+  readonly failure: WaterDependencyLoadFailure;
 }
 
-export type WaterSceneCollisionFailure = {
-  readonly entity: number;
-  readonly bodyGuid: string;
-  readonly stage: 'cook' | 'prepare' | 'admit' | 'retire';
-  readonly reason: string;
-  readonly code?: string;
-  readonly expected?: string;
-  readonly hint?: string;
-  readonly detail?: unknown;
-};
-
-export type WaterSceneGeometryMeshFailure = Readonly<{
-  guid: string;
-  code: string;
-  expected: string;
-  hint: string;
-  detail?: unknown;
-}>;
-
-export type WaterSceneDependencyFailure = Readonly<{
-  guid: string;
-  kind: string;
-  code: string;
-  expected: string;
-  hint: string;
-  detail?: unknown;
-}>;
-
-export type WaterSceneGeometryRecookRequired = Readonly<{
-  entity: number;
-  bodyGuid: string;
-  code: 'requires-recook';
-  expected: string;
-  hint: string;
-}>;
-
-export type WaterSceneStatus = {
-  duplicateZoneAssetGuids: readonly string[];
-  invalidBodyTransforms: readonly string[];
-  invalidZoneTransforms: readonly string[];
-  invalidExclusionTransforms: readonly string[];
-  invalidExclusionBodyEntities: readonly string[];
-  unsupportedCustomParticipation: readonly string[];
-  waterGeometryRecookRequired: readonly WaterSceneGeometryRecookRequired[];
-  waterGeometryMeshFailures: readonly WaterSceneGeometryMeshFailure[];
-  waterDependencyFailures: readonly WaterSceneDependencyFailure[];
-  waterCollisionFailures: readonly WaterSceneCollisionFailure[];
-  waterFluidFailures?: readonly WaterFluidError[];
-};
-
-export interface WaterSceneAssetAccess {
-  sourceGuid(handle: number): string | undefined;
-  version(handle: number): number | undefined;
-  read(handle: number): Asset | undefined;
-  publication?(handle: number): WaterBodySnapshot['sourcePublication'];
-  referenceKind?(guid: string): string | undefined;
-  dependency?(guid: string, kind: string): WaterDependencySnapshot | undefined;
-  syncWaterGeometryMeshes?(guids: readonly string[]): void;
-  disposeWaterGeometryMeshes?(): void;
-  syncBodyDependencies?(
-    dependencies: readonly Pick<WaterDependencySnapshot, 'guid' | 'kind'>[],
-  ): void;
-  disposeBodyDependencies?(): void;
+export interface WaterSceneStatus {
+  readonly sceneGeneration: number;
+  readonly activeZoneCount: number;
+  readonly implicitZoneActive: boolean;
+  readonly activeBodyCount: number;
+  readonly activeExclusionCount: number;
+  readonly activeTerrainProviderCount: number;
+  readonly pendingDependencyCount: number;
+  readonly dependencyFailures: readonly WaterSceneDependencyFailure[];
+  readonly collisionPublishedBodyCount: number;
+  readonly collisionFailureCount: number;
 }
 
 export interface WaterScenePluginOptions {
-  readonly fluidImpulses?: 'publish';
+  readonly fluidImpulses?: 'publish' | undefined;
 }
-
-type BoundsXZ = { minM: [number, number]; maxM: [number, number] };
-
-type BodyMountRecord = {
-  readonly entity: EntityHandle;
-  readonly handle: AssetHandle<'water-body'>;
-  readonly sourceAssetGuid: string;
-  readonly version: number;
-  readonly dependencies: readonly WaterDependencySnapshot[];
-  readonly collisionSignature?: string;
-};
-
-type ZoneRecord = {
-  readonly handle: AssetHandle<'water-zone'>;
-  readonly guid: string;
-  readonly generation: number;
-  readonly version: number;
-  readonly worldMatrixM: readonly number[];
-  readonly asset: WaterZoneAsset;
-};
-
-type EnumeratedZoneSummary = Readonly<{
-  guid: string;
-  generation: number;
-  asset: WaterZoneAsset;
-}>;
-
-type SceneLifecycleState = {
-  readonly bodies: Map<string, BodyMountRecord>;
-  readonly terrainBounds: Map<number, BoundsXZ>;
-  zones: Map<string, ZoneRecord>;
-  enumeratedZones: readonly EnumeratedZoneSummary[];
-  readonly zoneVersions: Map<
-    string,
-    {
-      handle: AssetHandle<'water-zone'>;
-      version: number;
-      generation: number;
-      worldMatrixM: readonly number[];
-    }
-  >;
-  assetOwner?: WaterSceneAssetAccess;
-  systems?: readonly (readonly [ScheduleToken, SystemToken])[];
-  disposing?: boolean;
-};
-
-type DesiredBodyTarget = {
-  entity: EntityHandle;
-  handle: AssetHandle<'water-body'>;
-  sourceAssetGuid: string;
-  version: number;
-  payload: WaterBodyAsset;
-  worldMatrixM: readonly number[];
-  exclusions: WaterExclusionVolumeSnapshot[];
-  dependencies: readonly WaterDependencySnapshot[];
-  publication?: WaterBodySnapshot['sourcePublication'];
-};
 
 export const WATER_SCENE_STATUS_RESOURCE = defineResource<WaterSceneStatus>('WaterSceneStatus');
-const EMPTY_FROZEN_LIST: readonly never[] = Object.freeze([]);
-const IDENTITY_MATRIX: readonly number[] = Object.freeze([
-  1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
-]);
-const scratchExclusionCorners = new Float64Array(24);
-const lifecycleByWorld = new WeakMap<World, SceneLifecycleState>();
-const fluidRoutesByWorld = new WeakMap<
-  World,
-  { readonly route: 'publish' | 'receive'; readonly applied: Map<number, number> }
->();
 
-function isFiniteSlice(
-  values: ArrayLike<number>,
-  expectedLength: number,
-  requirePositive = false,
-): boolean {
-  if (values.length !== expectedLength) return false;
-  for (let i = 0; i < expectedLength; i++) {
-    const value = Number(values[i]);
-    if (!Number.isFinite(value) || (requirePositive && value <= 0)) return false;
-  }
-  return true;
+const IMPLICIT_DEFAULT_WATER_ZONE_GUID = 'water-zone:implicit-default';
+const DEFAULT_IMPLICIT_ZONE_SPAN_M = 512.0;
+const MAX_IMPLICIT_ZONE_SPAN_M = 4096.0;
+const DEFAULT_ZONE_TESSELLATION_FACTOR = 6;
+const DEFAULT_ZONE_LOD_SCALE = 1.0;
+const DEFAULT_WATER_INFO_RES_PX = 512;
+const DEFAULT_WATER_INFO_BLUR_RADIUS = 1;
+const DEFAULT_NEAR_PLANE_CORNER_DISTANCE_M = 0.25;
+const MAX_HIERARCHY_DEPTH = 32;
+
+const EMPTY_WATER_SCENE_STATUS: WaterSceneStatus = Object.freeze({
+  sceneGeneration: 1,
+  activeZoneCount: 0,
+  implicitZoneActive: false,
+  activeBodyCount: 0,
+  activeExclusionCount: 0,
+  activeTerrainProviderCount: 0,
+  pendingDependencyCount: 0,
+  dependencyFailures: Object.freeze([]),
+  collisionPublishedBodyCount: 0,
+  collisionFailureCount: 0,
+});
+
+function readHandleRevision(owner: AssetReferenceOwner, handle: number): number {
+  return readAssetHandleVersion(runtimeAssets(owner), handle);
 }
 
-function areSlicesEqual(left: ArrayLike<number>, right: ArrayLike<number>): boolean {
-  if (left === right) return true;
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i++) {
-    if (left[i] !== right[i]) return false;
+function readHandleGuid(owner: AssetReferenceOwner, handle: number, prefix: string): string {
+  const fromSource = runtimeAssetSource(owner, handle);
+  if (fromSource && fromSource.length > 0) {
+    return fromSource;
   }
-  return true;
+  try {
+    const registry = runtimeAssetRegistry(owner);
+    const fromRegistry = registry.guidOf(handle);
+    if (fromRegistry && fromRegistry.length > 0) {
+      return fromRegistry;
+    }
+  } catch {
+    // Owner may be a lightweight test reader without full AssetRegistry wrapping.
+  }
+  return `${prefix}:${handle}`;
 }
 
-const isValidWorldMatrix = (matrix: readonly number[]): boolean => isFiniteSlice(matrix, 16);
-const areWorldMatricesEqual = (left: readonly number[], right: readonly number[]): boolean =>
-  left.length === 16 && areSlicesEqual(left, right);
-const freezeWorldMatrix = (matrix: readonly number[]): readonly number[] =>
-  Object.isFrozen(matrix) ? matrix : Object.freeze([...matrix]);
-
-function readEntityWorldMatrix(world: World, entity: EntityHandle): readonly number[] {
-  const transformResult = world.get(entity, GlobalTransform);
-  return transformResult.ok ? Array.from(transformResult.value.world) : IDENTITY_MATRIX;
+interface CookedMaterialAbiProjection {
+  readonly authored?: MaterialAsset | undefined;
+  readonly sourceClosure?: readonly string[] | undefined;
+  readonly programs?:
+    | readonly {
+        readonly selections?: readonly { readonly pass?: unknown }[] | undefined;
+      }[]
+    | undefined;
+  readonly resolved?:
+    | {
+        readonly passes?: readonly unknown[] | undefined;
+        readonly domain?: unknown;
+        readonly surface?: { readonly model?: unknown; readonly module?: unknown } | undefined;
+      }
+    | undefined;
 }
 
-function publishFrozenList<T>(
-  previous: readonly T[] | undefined,
-  next: readonly T[],
-  equals: (a: T, b: T) => boolean = Object.is,
-): readonly T[] {
-  if (next.length === 0) {
-    return previous && previous.length === 0 ? previous : EMPTY_FROZEN_LIST;
-  }
-  if (previous?.length === next.length && next.every((item, i) => equals(previous[i] as T, item))) {
-    return previous;
-  }
-  return Object.isFrozen(next) ? next : Object.freeze(next as T[]);
-}
-
-const publishSortedStrings = (previous: readonly string[], next: string[]): readonly string[] =>
-  publishFrozenList(previous, next.length > 1 ? next.sort() : next);
-
-const sameCollisionFailure = (a: WaterSceneCollisionFailure, b: WaterSceneCollisionFailure) =>
-  a.entity === b.entity &&
-  a.bodyGuid === b.bodyGuid &&
-  a.stage === b.stage &&
-  a.reason === b.reason &&
-  a.code === b.code;
-
-const sameFluidFailure = (a: WaterFluidError, b: WaterFluidError) =>
-  a.code === b.code &&
-  a.expected === b.expected &&
-  a.hint === b.hint &&
-  a.detail.instanceId === b.detail.instanceId &&
-  a.detail.reason === b.detail.reason;
-
-function arrayLikeIncludes(values: ArrayLike<number>, target: number): boolean {
-  for (let i = 0; i < values.length; i++) {
-    if (Number(values[i]) === target) return true;
-  }
-  return false;
-}
-
-const doBoundsOverlapXZ = (
-  left: { readonly minM: readonly [number, number]; readonly maxM: readonly [number, number] },
-  right: { readonly minM: readonly [number, number]; readonly maxM: readonly [number, number] },
-): boolean =>
-  left.minM[0] <= right.maxM[0] &&
-  left.maxM[0] >= right.minM[0] &&
-  left.minM[1] <= right.maxM[1] &&
-  left.maxM[1] >= right.minM[1];
-
-type SpanColumnsOf<C extends Component> =
-  QuerySpan<readonly [C]> extends { get(component: C): infer Cols } ? Cols : never;
-
-function forEachComponentSpan<C extends Component>(
-  world: World,
-  component: C,
-  visit: (entity: EntityHandle, index: number, columns: SpanColumnsOf<C>) => void,
-): void {
-  const spans = world
-    .query({ read: [component] })
-    .unwrap()
-    .spans()
-    .unwrap();
-  for (const span of spans) {
-    const columns = span.get(component);
-    for (let index = 0; index < span.length; index++) {
-      visit(span.entities[index] as EntityHandle, index, columns);
+function collectPassEntryTokens(passList: unknown, sink: Set<string>): void {
+  if (!Array.isArray(passList)) return;
+  for (const entry of passList) {
+    if (typeof entry === 'string' && entry.length > 0) {
+      sink.add(entry);
+      continue;
+    }
+    if (entry === null || typeof entry !== 'object') continue;
+    const rec = entry as {
+      readonly name?: unknown;
+      readonly pass?: unknown;
+      readonly program?: { readonly module?: unknown } | undefined;
+      readonly renderState?:
+        | { readonly tags?: { readonly LightMode?: unknown } | undefined }
+        | undefined;
+    };
+    if (typeof rec.name === 'string' && rec.name.length > 0) {
+      sink.add(rec.name);
+    }
+    if (typeof rec.pass === 'string' && rec.pass.length > 0) {
+      sink.add(rec.pass);
+    }
+    const lightMode = rec.renderState?.tags?.LightMode;
+    if (typeof lightMode === 'string' && lightMode.length > 0) {
+      sink.add(lightMode);
+    }
+    const progModule = rec.program?.module;
+    if (typeof progModule === 'string' && progModule.length > 0) {
+      sink.add(progModule);
     }
   }
 }
 
-export function resolveWaterSceneDependencyHandle(
-  kind: string,
-  guid: string,
-  meshHandles: ReadonlyMap<string, AssetHandle>,
-  dependencyHandles: ReadonlyMap<string, AssetHandle>,
-  fallback?: AssetHandle,
-): AssetHandle | undefined {
-  const lowerGuid = guid.toLowerCase();
-  const handle =
-    kind === 'mesh'
-      ? meshHandles.get(lowerGuid)
-      : dependencyHandles.get(`${kind.toLowerCase()}\u0000${lowerGuid}`);
-  return handle ?? fallback;
+function extractMaterialCookedProjection(
+  material: MaterialAsset,
+): CookedMaterialAbiProjection | undefined {
+  const cooked = (material as { readonly cooked?: unknown }).cooked;
+  return cooked !== null && typeof cooked === 'object'
+    ? (cooked as CookedMaterialAbiProjection)
+    : undefined;
 }
 
-function computeTransformedBoundsXZ(
-  matrix: readonly number[],
-  minX: number,
-  minZ: number,
-  maxX: number,
-  maxZ: number,
-): BoundsXZ | undefined {
-  if (
-    !isValidWorldMatrix(matrix) ||
-    !Number.isFinite(minX) ||
-    !Number.isFinite(minZ) ||
-    !Number.isFinite(maxX) ||
-    !Number.isFinite(maxZ) ||
-    minX > maxX ||
-    minZ > maxZ
-  ) {
-    return undefined;
-  }
-  let lowX = Infinity;
-  let lowZ = Infinity;
-  let highX = -Infinity;
-  let highZ = -Infinity;
+function extractMaterialPassNames(material: MaterialAsset): readonly string[] {
+  const names = new Set<string>();
+  collectPassEntryTokens(material.passes, names);
 
-  for (let corner = 0; corner < 4; corner++) {
-    const localX = corner < 2 ? minX : maxX;
-    const localZ = corner % 2 === 0 ? minZ : maxZ;
-    const worldX = (matrix[0] ?? 0) * localX + (matrix[8] ?? 0) * localZ + (matrix[12] ?? 0);
-    const worldZ = (matrix[2] ?? 0) * localX + (matrix[10] ?? 0) * localZ + (matrix[14] ?? 0);
-    if (!Number.isFinite(worldX) || !Number.isFinite(worldZ)) return undefined;
-    lowX = Math.min(lowX, worldX);
-    highX = Math.max(highX, worldX);
-    lowZ = Math.min(lowZ, worldZ);
-    highZ = Math.max(highZ, worldZ);
-  }
-  return { minM: [lowX, lowZ], maxM: [highX, highZ] };
-}
-
-function createAsyncDependencyPool<TFailure>(
-  assets: AssetRegistry,
-  createFailure: (
-    guid: string,
-    kind: string,
-    error: { code: string; hint?: string; message?: string; detail?: unknown },
-  ) => TFailure,
-  publishFailures: (failures: readonly TFailure[]) => void,
-) {
-  const handles = new Map<string, AssetHandle>();
-  const inFlight = new Set<string>();
-  const failures = new Map<string, TFailure>();
-
-  return {
-    handles,
-    inFlight,
-    failures,
-    sync(entries: readonly { key: string; guid: string; kind: string }[]) {
-      if (handles.size > 0) {
-        const desiredKeys = new Set(entries.map((entry) => entry.key));
-        for (const [key, handle] of handles) {
-          if (!desiredKeys.has(key)) {
-            assets.release(handle);
-            handles.delete(key);
+  const cooked = extractMaterialCookedProjection(material);
+  if (cooked !== undefined) {
+    collectPassEntryTokens(cooked.resolved?.passes, names);
+    collectPassEntryTokens(cooked.authored?.passes, names);
+    if (Array.isArray(cooked.programs)) {
+      for (const prog of cooked.programs) {
+        if (prog && Array.isArray(prog.selections)) {
+          for (const sel of prog.selections) {
+            if (sel && typeof sel.pass === 'string' && sel.pass.length > 0) {
+              names.add(sel.pass);
+            }
           }
         }
       }
-      for (const { key, guid, kind } of entries) {
-        if (handles.has(key) || inFlight.has(key)) continue;
-        inFlight.add(key);
-        void assets.load(guid, defineAssetKind(kind)).then((result) => {
-          inFlight.delete(key);
-          let changed = false;
-          if (result.ok) {
-            changed = failures.delete(key);
-            handles.set(key, result.value);
-          } else {
-            failures.set(key, createFailure(guid, kind, result.error));
-            changed = true;
-          }
-          if (changed) {
-            publishFailures(
-              failures.size === 0 ? EMPTY_FROZEN_LIST : Object.freeze([...failures.values()]),
-            );
-          }
+    }
+  }
+
+  const rasterSources = (
+    material as { readonly rasterSources?: { readonly passes?: unknown } | undefined }
+  ).rasterSources;
+  if (rasterSources !== undefined) {
+    collectPassEntryTokens(rasterSources.passes, names);
+  }
+
+  return Object.freeze([...names]);
+}
+
+function isSurfaceSlotAbiSupported(
+  surfaceDecl: { readonly model?: unknown; readonly module?: unknown } | undefined,
+  closure: readonly string[],
+  passes: readonly string[],
+): boolean {
+  return (
+    surfaceDecl?.model === 'single-layer-water' ||
+    surfaceDecl?.module === SINGLE_LAYER_WATER_PASS_MODULE ||
+    closure.includes(SINGLE_LAYER_WATER_PASS_MODULE) ||
+    closure.includes('forgeax_material::single_layer_water_surface_v1') ||
+    passes.includes(SINGLE_LAYER_WATER_PASS_MODULE) ||
+    passes.includes('single-layer-water') ||
+    passes.includes('surface') ||
+    passes.includes('forward')
+  );
+}
+
+function isWaterInfoSlotAbiSupported(
+  closure: readonly string[],
+  passes: readonly string[],
+): boolean {
+  return (
+    passes.includes('water-info') ||
+    passes.includes('WaterInfo') ||
+    passes.includes('forgeax_material::water_info_raster_water') ||
+    closure.includes('forgeax_material::water_info_raster_water') ||
+    passes.includes('forward')
+  );
+}
+
+function isPostProcessSlotAbiSupported(
+  domain: unknown,
+  closure: readonly string[],
+  passes: readonly string[],
+): boolean {
+  return (
+    domain === 'post-process' ||
+    closure.includes('forgeax_material::water_underwater') ||
+    passes.includes('post-process') ||
+    passes.includes('PostProcess') ||
+    passes.includes('after-transparent')
+  );
+}
+
+function isMaterialSlotAbiSupported(
+  slot: WaterMaterialSlotName,
+  material: MaterialAsset,
+  passes: readonly string[],
+): boolean {
+  const cooked = extractMaterialCookedProjection(material);
+  const closure = Array.isArray(cooked?.sourceClosure) ? cooked.sourceClosure : [];
+  const surfaceDecl = material.surface ?? cooked?.resolved?.surface ?? cooked?.authored?.surface;
+  const domain = material.domain ?? cooked?.resolved?.domain ?? cooked?.authored?.domain;
+
+  if (
+    slot === 'surface' ||
+    slot === 'river-to-lake-transition' ||
+    slot === 'river-to-ocean-transition'
+  ) {
+    return isSurfaceSlotAbiSupported(surfaceDecl, closure, passes);
+  }
+  if (slot === 'water-info') {
+    return isWaterInfoSlotAbiSupported(closure, passes);
+  }
+  return isPostProcessSlotAbiSupported(domain, closure, passes);
+}
+
+/**
+ * Resolves and validates a referenced material asset against Water material slot contracts.
+ */
+export function registryWaterMaterialReference(
+  registry: AssetReferenceOwner | undefined,
+  slot: WaterMaterialSlotName,
+  guid: string,
+): WaterMaterialSlotStatus {
+  if (!registry || guid.length === 0) {
+    return Object.freeze({
+      slot,
+      guid,
+      reference: 'unavailable',
+      waterAbi: 'unsupported',
+      missingAbi: WATER_MISSING_MATERIAL_ABI[slot],
+    });
+  }
+
+  const handle = runtimeAssetReference(registry, guid);
+  if (handle === undefined || handle <= 0) {
+    return Object.freeze({
+      slot,
+      guid,
+      reference: 'unavailable',
+      waterAbi: 'unsupported',
+      missingAbi: WATER_MISSING_MATERIAL_ABI[slot],
+    });
+  }
+
+  const records = runtimeAssets(registry);
+  const stored = records.resolveStoredAsset<MaterialAsset>(handle);
+  if (!stored.ok) {
+    return Object.freeze({
+      slot,
+      guid,
+      reference: 'unavailable',
+      waterAbi: 'unsupported',
+      missingAbi: WATER_MISSING_MATERIAL_ABI[slot],
+    });
+  }
+  if ((stored.value as { readonly kind?: string }).kind !== 'material') {
+    return Object.freeze({
+      slot,
+      guid,
+      reference: 'invalid-kind',
+      waterAbi: 'unsupported',
+      missingAbi: WATER_MISSING_MATERIAL_ABI[slot],
+    });
+  }
+
+  const mat = stored.value;
+  const passes = extractMaterialPassNames(mat);
+  const form: 'root' | 'child' =
+    (mat as { readonly parent?: unknown }).parent !== undefined ? 'child' : 'root';
+  const supported = isMaterialSlotAbiSupported(slot, mat, passes);
+
+  return Object.freeze({
+    slot,
+    guid,
+    reference: 'valid',
+    material: Object.freeze({
+      form,
+      ...(typeof mat.surface === 'string' ? { surfaceModel: mat.surface } : {}),
+      passes,
+    }),
+    waterAbi: supported ? 'supported' : 'unsupported',
+    ...(supported ? {} : { missingAbi: WATER_MISSING_MATERIAL_ABI[slot] }),
+  });
+}
+
+interface HeldAsyncHandle {
+  readonly key: string;
+  readonly guid: string;
+  readonly kind: string;
+  readonly handle: number;
+}
+
+interface CachedLoadFailure {
+  readonly catalogSignature: string;
+  readonly failure: WaterDependencyLoadFailure;
+}
+
+/**
+ * Managed async dependency loader with catalog-version failure gating, stale-key eviction,
+ * and strict `disposed` guards so missing assets never trigger 60Hz load storms and late
+ * promise completions never leak `AssetRegistry` reference counts.
+ */
+class WaterAsyncDependencyPool {
+  private readonly loadedHandles = new Map<string, HeldAsyncHandle>();
+  private readonly inFlightKeys = new Set<string>();
+  private readonly failures = new Map<string, CachedLoadFailure>();
+  private desiredKeys = new Set<string>();
+  private passDesiredKeys = new Set<string>();
+  private disposed = false;
+
+  beginPass(): void {
+    this.passDesiredKeys = new Set<string>();
+  }
+
+  resolveDependency(
+    owner: AssetReferenceOwner | undefined,
+    guid: string,
+    expectedKind: string,
+    field?: string,
+  ): WaterDependencySnapshot {
+    if (!owner || this.disposed) {
+      return Object.freeze({
+        guid,
+        kind: expectedKind,
+        ...(field !== undefined ? { field } : {}),
+        status: 'unavailable',
+      });
+    }
+
+    const key = `${expectedKind}:${guid.toLowerCase()}`;
+    this.passDesiredKeys.add(key);
+
+    // 1. Synchronous borrow from already-adopted registry records (zero async load overhead).
+    const existingHandle = runtimeAssetReference(owner, guid);
+    if (existingHandle !== undefined && existingHandle > 0) {
+      return this.inspectAdoptedHandle(owner, existingHandle, guid, expectedKind, field);
+    }
+
+    const held = this.loadedHandles.get(key);
+    if (held !== undefined) {
+      return this.inspectAdoptedHandle(owner, held.handle, guid, expectedKind, field);
+    }
+
+    let registry: AssetRegistry | undefined;
+    try {
+      registry = runtimeAssetRegistry(owner);
+    } catch {
+      registry = undefined;
+    }
+
+    if (!registry) {
+      return Object.freeze({
+        guid,
+        kind: expectedKind,
+        ...(field !== undefined ? { field } : {}),
+        status: 'unavailable',
+      });
+    }
+
+    // 2. Catalog-signature failure cooldown: never re-issue assets.load() at 60Hz until catalog mutates.
+    const catSig = this.readCatalogSignature(registry, guid);
+    const cachedFailure = this.failures.get(key);
+    if (cachedFailure !== undefined) {
+      if (cachedFailure.catalogSignature === catSig) {
+        return Object.freeze({
+          guid,
+          kind: expectedKind,
+          ...(field !== undefined ? { field } : {}),
+          status: 'failed',
+          failure: cachedFailure.failure,
         });
       }
-    },
-    dispose() {
-      for (const handle of handles.values()) assets.release(handle);
-      handles.clear();
-      failures.clear();
-    },
-  };
-}
-
-function createRegistryAccess(
-  assets: AssetRegistry,
-  status: WaterSceneStatus,
-): WaterSceneAssetAccess {
-  const meshPool = createAsyncDependencyPool<WaterSceneGeometryMeshFailure>(
-    assets,
-    (guid, _kind, error) => ({
-      guid,
-      code: error.code,
-      expected: 'cooked Water geometry MeshAsset',
-      hint: error.hint ?? error.message ?? error.code,
-      detail: error.detail,
-    }),
-    (failures) => {
-      status.waterGeometryMeshFailures = failures;
-    },
-  );
-
-  const dependencyPool = createAsyncDependencyPool<WaterSceneDependencyFailure>(
-    assets,
-    (guid, kind, error) => ({
-      guid,
-      kind,
-      code: error.code,
-      expected: `valid ${kind} dependency`,
-      hint: error.hint ?? error.message ?? error.code,
-      detail: error.detail,
-    }),
-    (failures) => {
-      status.waterDependencyFailures = failures;
-    },
-  );
-
-  const payloadCache = new Map<number, { readonly version: number; readonly payload: Asset }>();
-  const readVersion = (handle: number): number | undefined => {
-    try {
-      const result = runtimeAssets(assets).version(handle as AssetHandle);
-      return result.ok ? result.value : undefined;
-    } catch {
-      return undefined;
+      this.failures.delete(key);
     }
-  };
-  const readCachedPayload = (handle: number): Asset | undefined => {
-    const version = readVersion(handle);
-    if (version !== undefined) {
-      const cached = payloadCache.get(handle);
-      if (cached?.version === version) return cached.payload;
-    }
-    try {
-      const result = assets.read(handle as AssetHandle);
-      if (!result.ok) {
-        payloadCache.delete(handle);
-        return undefined;
-      }
-      const payload = result.value as Asset;
-      if (version !== undefined) payloadCache.set(handle, { version, payload });
-      return payload;
-    } catch {
-      return undefined;
-    }
-  };
 
-  return {
-    sourceGuid: (handle) => runtimeAssetSource(assets, handle),
-    referenceKind: (guid) => assets.catalogEntry(guid)?.kind,
-    version: readVersion,
-    read: readCachedPayload,
-    publication: (handle) => {
-      try {
-        const pub = assets.source(handle as AssetHandle).unwrapOr(undefined)?.publication;
-        return pub
-          ? {
-              sourceRevision: pub.sourceRevision,
-              generation: pub.generation,
-              digest: pub.digest,
-              outputSetDigest: pub.outputSetDigest,
+    // 3. Kick off single in-flight async load.
+    if (!this.inFlightKeys.has(key)) {
+      this.inFlightKeys.add(key);
+      const activeRegistry = registry;
+      void activeRegistry
+        .load(guid, { kind: expectedKind } as AssetKind<unknown, string>)
+        .then((res) => {
+          this.inFlightKeys.delete(key);
+          if (this.disposed || !this.desiredKeys.has(key)) {
+            if (res.ok) {
+              activeRegistry.release(res.value);
             }
-          : undefined;
+            return;
+          }
+          if (res.ok) {
+            this.failures.delete(key);
+            this.loadedHandles.set(key, {
+              key,
+              guid,
+              kind: expectedKind,
+              handle: Number(res.value),
+            });
+          } else {
+            const errRec = res.error as {
+              readonly code?: unknown;
+              readonly hint?: unknown;
+              readonly message?: unknown;
+            };
+            this.failures.set(key, {
+              catalogSignature: this.readCatalogSignature(activeRegistry, guid),
+              failure: Object.freeze({
+                code: typeof errRec.code === 'string' ? errRec.code : 'dependency-load-failed',
+                expected: `${expectedKind} asset ${guid}`,
+                hint:
+                  typeof errRec.hint === 'string'
+                    ? errRec.hint
+                    : typeof errRec.message === 'string'
+                      ? errRec.message
+                      : 'Verify asset catalog entry',
+              }),
+            });
+          }
+        })
+        .catch((cause: unknown) => {
+          this.inFlightKeys.delete(key);
+          if (this.disposed || !this.desiredKeys.has(key)) {
+            return;
+          }
+          this.failures.set(key, {
+            catalogSignature: this.readCatalogSignature(activeRegistry, guid),
+            failure: Object.freeze({
+              code: 'dependency-load-exception',
+              expected: `${expectedKind} asset ${guid}`,
+              hint: cause instanceof Error ? cause.message : String(cause),
+            }),
+          });
+        });
+    }
+
+    return Object.freeze({
+      guid,
+      kind: expectedKind,
+      ...(field !== undefined ? { field } : {}),
+      status: 'pending',
+    });
+  }
+
+  endPass(owner: AssetReferenceOwner | undefined): void {
+    this.desiredKeys = this.passDesiredKeys;
+
+    for (const failedKey of [...this.failures.keys()]) {
+      if (!this.desiredKeys.has(failedKey)) {
+        this.failures.delete(failedKey);
+      }
+    }
+
+    let registry: AssetRegistry | undefined;
+    if (owner !== undefined) {
+      try {
+        registry = runtimeAssetRegistry(owner);
       } catch {
-        return undefined;
+        registry = undefined;
       }
-    },
-    dependency: (guid, kind) => {
-      const catalogKind = assets.catalogEntry(guid)?.kind;
-      if (catalogKind !== undefined && catalogKind !== kind) {
-        return { guid, kind, status: 'invalid-kind', actualKind: catalogKind };
+    }
+
+    for (const [key, held] of [...this.loadedHandles.entries()]) {
+      if (!this.desiredKeys.has(key)) {
+        this.loadedHandles.delete(key);
+        registry?.release(held.handle);
       }
-      const handle = resolveWaterSceneDependencyHandle(
-        kind,
+    }
+  }
+
+  readDependencyRevision(
+    owner: AssetReferenceOwner | undefined,
+    guid: string | undefined,
+    expectedKind: string,
+  ): number | undefined {
+    if (!owner || !guid || guid.length === 0) {
+      return undefined;
+    }
+    const existingHandle = runtimeAssetReference(owner, guid);
+    if (existingHandle !== undefined && existingHandle > 0) {
+      return readHandleRevision(owner, existingHandle);
+    }
+    const held = this.loadedHandles.get(`${expectedKind}:${guid.toLowerCase()}`);
+    if (held !== undefined && held.handle > 0) {
+      return readHandleRevision(owner, held.handle);
+    }
+    return undefined;
+  }
+
+  dispose(owner: AssetReferenceOwner | undefined): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    let registry: AssetRegistry | undefined;
+    if (owner !== undefined) {
+      try {
+        registry = runtimeAssetRegistry(owner);
+      } catch {
+        registry = undefined;
+      }
+    }
+
+    for (const held of this.loadedHandles.values()) {
+      registry?.release(held.handle);
+    }
+    this.loadedHandles.clear();
+    this.inFlightKeys.clear();
+    this.failures.clear();
+    this.desiredKeys.clear();
+    this.passDesiredKeys.clear();
+  }
+
+  private readCatalogSignature(registry: AssetRegistry, guid: string): string {
+    const entry = registry.catalogEntry(guid);
+    if (!entry) {
+      return 'catalog:absent';
+    }
+    const entryRecord = entry as unknown as {
+      readonly kind?: unknown;
+      readonly sourceKey?: unknown;
+      readonly hash?: unknown;
+    };
+    return `catalog:${String(entryRecord.kind ?? '')}:${String(entryRecord.sourceKey ?? '')}:${String(entryRecord.hash ?? '')}`;
+  }
+
+  private inspectAdoptedHandle(
+    owner: AssetReferenceOwner,
+    handle: number,
+    guid: string,
+    expectedKind: string,
+    field: string | undefined,
+  ): WaterDependencySnapshot {
+    const records = runtimeAssets(owner);
+    const kindRes = records.kind(handle);
+    if (!kindRes.ok) {
+      return Object.freeze({
         guid,
-        meshPool.handles,
-        dependencyPool.handles,
-        runtimeAssetReference(assets, guid),
-      );
-      const lowerGuid = guid.toLowerCase();
-      const poolKey = kind === 'mesh' ? lowerGuid : `${kind.toLowerCase()}\u0000${lowerGuid}`;
-      if (handle === undefined) {
-        const activePool = kind === 'mesh' ? meshPool : dependencyPool;
-        if (activePool.inFlight.has(poolKey)) return { guid, kind, status: 'pending' };
-        const failure = activePool.failures.get(poolKey);
-        return failure
-          ? { guid, kind, status: 'failed', failure }
-          : { guid, kind, status: 'unavailable' };
+        kind: expectedKind,
+        ...(field !== undefined ? { field } : {}),
+        status: 'unavailable',
+      });
+    }
+    if (kindRes.value !== expectedKind) {
+      return Object.freeze({
+        guid,
+        kind: expectedKind,
+        ...(field !== undefined ? { field } : {}),
+        actualKind: kindRes.value,
+        status: 'invalid-kind',
+      });
+    }
+    const stored = records.resolveStoredAsset(handle);
+    if (!stored.ok) {
+      return Object.freeze({
+        guid,
+        kind: expectedKind,
+        ...(field !== undefined ? { field } : {}),
+        status: 'unavailable',
+      });
+    }
+    return Object.freeze({
+      guid,
+      kind: expectedKind,
+      ...(field !== undefined ? { field } : {}),
+      actualKind: kindRes.value,
+      payload: stored.value,
+      status: 'valid',
+    });
+  }
+}
+
+interface CollisionBodyRecord {
+  readonly entity: number;
+  readonly bodyGuid: string;
+  collisionGeneration: number;
+  credential: DerivedPhysicsPublication | DerivedPhysicsCandidate;
+}
+
+/**
+ * Coordinates 3D Boolean-subtracted physics sensor shapes in `FixedUpdate` strictly before
+ * `waterBuoyancy` and `PhysicsSimulation`.
+ */
+/**
+ * Ensures every active collision-enabled `WaterBodyInstance` entity owns a static `RigidBody`
+ * host (`Transform` + `RigidBody(static)`) when a `PhysicsWorld` is present, using
+ * `ocean WaterBody` / `lake WaterBody` / `river WaterBody` / `custom WaterBody` out-of-the-box
+ * collision components (`WaterBodyComponent.cpp:108`, `WaterBodyOceanComponent.cpp:595-675`).
+ */
+function ensureWaterCollisionHostRigidBodies(world: World): void {
+  if (!world.hasResource(PhysicsWorldResource)) {
+    return;
+  }
+  const owner = world.assets;
+  if (!owner) {
+    return;
+  }
+  const rbComp = world.components.resolve('RigidBody') as typeof RigidBody | undefined;
+  if (!rbComp) {
+    return;
+  }
+  const query = world.query({ read: [WaterBodyInstance] });
+  if (!query.ok) {
+    return;
+  }
+  const visibility = resolveVisibility(world);
+  const records = runtimeAssets(owner);
+  const missingHostEntities: EntityHandle[] = [];
+
+  query.value.forEach((row) => {
+    if (!isEntityActiveInScene(world, row.entity, visibility)) return;
+    if (world.hasComponent(row.entity, rbComp)) return;
+    const handle = Number(row.get(WaterBodyInstance).body);
+    if (handle <= 0) return;
+    const resolved = records.resolveStoredAsset<WaterBodyAsset>(handle);
+    if (!resolved.ok || resolved.value.kind !== 'water-body') return;
+    if (!resolved.value.collision.enabled || resolved.value.collision.type === 'none') return;
+    missingHostEntities.push(row.entity);
+  });
+
+  if (missingHostEntities.length === 0) {
+    return;
+  }
+
+  const txComp =
+    (world.components.resolve('Transform') as typeof Transform | undefined) ?? Transform;
+  const gtxComp =
+    (world.components.resolve('GlobalTransform') as typeof GlobalTransform | undefined) ??
+    GlobalTransform;
+  const scratchPos = new Float32Array(3);
+  const scratchQuat = new Float32Array([0, 0, 0, 1]);
+  const scratchScale = new Float32Array([1, 1, 1]);
+
+  for (const entity of missingHostEntities) {
+    if (!world.hasComponent(entity, txComp)) {
+      if (world.hasComponent(entity, gtxComp)) {
+        const gtx = world.get(entity, gtxComp);
+        if (gtx.ok) {
+          mat4.decompose(
+            scratchPos as unknown as Parameters<typeof mat4.decompose>[0],
+            scratchQuat as unknown as Parameters<typeof mat4.decompose>[1],
+            scratchScale as unknown as Parameters<typeof mat4.decompose>[2],
+            gtx.value.world,
+          );
+          world
+            .addComponent(entity, {
+              component: txComp,
+              data: {
+                pos: new Float32Array(scratchPos),
+                quat: new Float32Array(scratchQuat),
+                scale: new Float32Array(scratchScale),
+              },
+            })
+            .unwrap();
+        } else {
+          world.addComponent(entity, { component: txComp, data: {} }).unwrap();
+        }
+      } else {
+        world.addComponent(entity, { component: txComp, data: {} }).unwrap();
       }
-      const payload = readCachedPayload(handle);
-      if (payload === undefined) return { guid, kind, status: 'unavailable' };
-      return payload.kind === kind
-        ? { guid, kind, status: 'valid', payload }
-        : { guid, kind, status: 'invalid-kind', actualKind: payload.kind };
-    },
-    syncWaterGeometryMeshes: (guids) =>
-      meshPool.sync(guids.map((guid) => ({ key: guid.toLowerCase(), guid, kind: 'mesh' }))),
-    disposeWaterGeometryMeshes: () => {
-      payloadCache.clear();
-      meshPool.dispose();
-    },
-    syncBodyDependencies: (dependencies) =>
-      dependencyPool.sync(
-        dependencies.map((dep) => ({
-          key: `${dep.kind.toLowerCase()}\u0000${dep.guid.toLowerCase()}`,
-          guid: dep.guid,
-          kind: dep.kind,
-        })),
-      ),
-    disposeBodyDependencies: () => {
-      payloadCache.clear();
-      dependencyPool.dispose();
-    },
-  };
+    }
+    if (!world.hasComponent(entity, rbComp)) {
+      world
+        .addComponent(entity, {
+          component: rbComp,
+          data: { type: RigidBodyTypeValue.static },
+        })
+        .unwrap();
+    }
+  }
 }
 
-function leaseWaterDecoders(assets: AssetRegistry): () => void {
-  const leases = waterAssetDecoderContributions.map((contribution) =>
-    assets.installDecoder(contribution.kind as AssetKind<unknown>, contribution.decoder),
-  );
-  return () => {
-    for (const lease of leases) lease.dispose();
-  };
+class WaterCollisionCoordinator {
+  private readonly activeByEntity = new Map<number, CollisionBodyRecord>();
+  private lastFailureCount = 0;
+
+  get publishedCount(): number {
+    return this.activeByEntity.size;
+  }
+
+  get failureCount(): number {
+    return this.lastFailureCount;
+  }
+
+  reconcile(world: World, water: WaterSystem): void {
+    if (!world.hasResource(PhysicsWorldResource)) {
+      this.activeByEntity.clear();
+      this.lastFailureCount = 0;
+      return;
+    }
+    ensureWaterCollisionHostRigidBodies(world);
+    const physics = world.getResource<PhysicsWorld>(PhysicsWorldResource);
+    if (!physics.prepareDerivedShapeCandidate || !physics.admitDerivedShapeCandidate) {
+      this.lastFailureCount = 0;
+      return;
+    }
+
+    const desiredEntities = new Set<number>();
+    let failures = 0;
+    for (const bodySnap of water.snapshots()) {
+      const outcome = this.reconcileSingleBodyCollision(world, water, physics, bodySnap);
+      if (outcome === 'active') {
+        if (bodySnap.instanceEntity !== undefined) {
+          desiredEntities.add(bodySnap.instanceEntity);
+        }
+      } else if (outcome === 'failed') {
+        failures += 1;
+      }
+    }
+
+    this.retireStaleBodyCollisions(physics, desiredEntities);
+    this.lastFailureCount = failures;
+  }
+
+  private reconcileSingleBodyCollision(
+    world: World,
+    water: WaterSystem,
+    physics: PhysicsWorld,
+    bodySnap: ReturnType<WaterSystem['snapshots']>[number],
+  ): 'skipped' | 'active' | 'failed' {
+    const entity = bodySnap.instanceEntity;
+    if (
+      entity === undefined ||
+      !bodySnap.asset.collision.enabled ||
+      bodySnap.asset.collision.type === 'none'
+    ) {
+      return 'skipped';
+    }
+
+    const collisionGen = bodySnap.collisionGeneration ?? bodySnap.sceneGeneration;
+    const existing = this.activeByEntity.get(entity);
+    if (
+      existing !== undefined &&
+      existing.bodyGuid === bodySnap.guid &&
+      existing.collisionGeneration === collisionGen
+    ) {
+      const latestPub = physics.getDerivedPublication?.(entity);
+      if (latestPub !== undefined) {
+        existing.credential = latestPub;
+      }
+      return 'active';
+    }
+    if (existing !== undefined && existing.bodyGuid !== bodySnap.guid) {
+      this.activeByEntity.delete(entity);
+      const prevPub = physics.getDerivedPublication?.(entity);
+      void physics.retireDerivedSource?.(prevPub ?? existing.credential);
+    }
+
+    const candidateInputRes = water.physicsCandidate(bodySnap.guid);
+    if (!candidateInputRes.ok) {
+      return 'failed';
+    }
+    const candidateInput = candidateInputRes.value;
+    if (!candidateInput || candidateInput.shapes.length === 0) {
+      return 'skipped';
+    }
+    if (!physics.prepareDerivedShapeCandidate || !physics.admitDerivedShapeCandidate) {
+      return 'skipped';
+    }
+
+    const prepared = physics.prepareDerivedShapeCandidate({
+      ...candidateInput,
+      bodyType: 'static',
+      worldIdentity: world,
+    });
+    if (!prepared.ok) {
+      return 'failed';
+    }
+
+    const admitted = physics.admitDerivedShapeCandidate(prepared.value, () => ok(undefined));
+    if (!admitted.ok) {
+      physics.cancelDerivedShapeCandidate?.(prepared.value);
+      return 'failed';
+    }
+
+    const publication = physics.getDerivedPublication?.(entity);
+    this.activeByEntity.set(entity, {
+      entity,
+      bodyGuid: bodySnap.guid,
+      collisionGeneration: collisionGen,
+      credential: publication ?? admitted.value,
+    });
+    return 'active';
+  }
+
+  private retireStaleBodyCollisions(
+    physics: PhysicsWorld,
+    desiredEntities: ReadonlySet<number>,
+  ): void {
+    for (const [entity, record] of [...this.activeByEntity.entries()]) {
+      if (!desiredEntities.has(entity)) {
+        this.activeByEntity.delete(entity);
+        const latestPub = physics.getDerivedPublication?.(entity);
+        void physics.retireDerivedSource?.(latestPub ?? record.credential);
+      }
+    }
+  }
+
+  dispose(world: World): void {
+    const physics = world.hasResource(PhysicsWorldResource)
+      ? world.getResource<PhysicsWorld>(PhysicsWorldResource)
+      : undefined;
+    if (physics?.retireDerivedSource) {
+      for (const [entity, record] of this.activeByEntity.entries()) {
+        const latestPub = physics.getDerivedPublication?.(entity);
+        void physics.retireDerivedSource(latestPub ?? record.credential);
+      }
+    }
+    this.activeByEntity.clear();
+    this.lastFailureCount = 0;
+  }
 }
 
-function createEmptySceneStatus(): WaterSceneStatus {
+interface DiscoveredZoneEntity {
+  readonly entity: number;
+  readonly guid: string;
+  readonly version: number;
+  readonly worldMatrixM: readonly number[];
+  readonly asset: WaterZoneAsset;
+}
+
+interface DiscoveredBodyEntity {
+  readonly entity: number;
+  readonly guid: string;
+  readonly sourceAssetGuid: string;
+  readonly version: number;
+  readonly worldMatrixM: readonly number[];
+  readonly asset: WaterBodyAsset;
+}
+
+function collectAuthoredZones(
+  world: World,
+  visibility: VisibilitySnapshot,
+): readonly DiscoveredZoneEntity[] {
+  const owner = world.assets;
+  if (!owner) return Object.freeze([]);
+  const query = world.query({ read: [WaterZoneInstance] });
+  if (!query.ok) return Object.freeze([]);
+
+  const records = runtimeAssets(owner);
+  const byGuid = new Map<string, DiscoveredZoneEntity>();
+  const duplicateGuids = new Set<string>();
+
+  query.value.forEach((row) => {
+    if (!isEntityActiveInScene(world, row.entity, visibility)) return;
+    const handle = Number(row.get(WaterZoneInstance).zone);
+    if (handle <= 0) return;
+    const resolved = records.resolveStoredAsset<WaterZoneAsset>(handle);
+    if (!resolved.ok || resolved.value.kind !== 'water-zone') return;
+    const guid = readHandleGuid(owner, handle, 'water-zone');
+    if (duplicateGuids.has(guid)) return;
+    if (byGuid.has(guid)) {
+      byGuid.delete(guid);
+      duplicateGuids.add(guid);
+      return;
+    }
+    byGuid.set(guid, {
+      entity: Number(row.entity),
+      guid,
+      version: readHandleRevision(owner, handle),
+      worldMatrixM: readEntityWorldMatrix(world, row.entity),
+      asset: resolved.value,
+    });
+  });
+
+  return Object.freeze([...byGuid.values()]);
+}
+
+function collectAuthoredBodies(
+  world: World,
+  visibility: VisibilitySnapshot,
+): readonly DiscoveredBodyEntity[] {
+  const owner = world.assets;
+  if (!owner) return Object.freeze([]);
+  const query = world.query({ read: [WaterBodyInstance] });
+  if (!query.ok) return Object.freeze([]);
+
+  const records = runtimeAssets(owner);
+  const out: DiscoveredBodyEntity[] = [];
+  const usedGuids = new Set<string>();
+
+  query.value.forEach((row) => {
+    if (!isEntityActiveInScene(world, row.entity, visibility)) return;
+    const handle = Number(row.get(WaterBodyInstance).body);
+    if (handle <= 0) return;
+    const resolved = records.resolveStoredAsset<WaterBodyAsset>(handle);
+    if (!resolved.ok || resolved.value.kind !== 'water-body') return;
+
+    const entityNum = Number(row.entity);
+    const sourceAssetGuid = readHandleGuid(owner, handle, 'water-body');
+    const guid = usedGuids.has(sourceAssetGuid)
+      ? `${sourceAssetGuid}#entity-${entityNum}`
+      : sourceAssetGuid;
+    usedGuids.add(guid);
+
+    out.push({
+      entity: entityNum,
+      guid,
+      sourceAssetGuid,
+      version: readHandleRevision(owner, handle),
+      worldMatrixM: readEntityWorldMatrix(world, row.entity),
+      asset: resolved.value,
+    });
+  });
+
+  out.sort((left, right) => left.entity - right.entity);
+  return Object.freeze(out);
+}
+
+function estimateBodyFootprintXZ(body: DiscoveredBodyEntity): WaterZoneBoundsXZ {
+  const { asset, worldMatrixM } = body;
+  if (asset.type === 'ocean') {
+    const ext = asset.oceanExtentM ?? WATER_OCEAN_DEFAULT_EXTENT_M;
+    const origin = transformPoint(worldMatrixM, [0, 0, 0]);
+    const hx = Math.max(1.0, Math.abs(ext[0]) * 0.5);
+    const hz = Math.max(1.0, Math.abs(ext[1]) * 0.5);
+    return {
+      minM: [origin[0] - hx, origin[2] - hz],
+      maxM: [origin[0] + hx, origin[2] + hz],
+    };
+  }
+
+  const ring = asset.geometrySnapshot?.queryFootprint.outer ?? asset.queryFootprint;
+  if (ring.length > 0) {
+    let minX = Number.POSITIVE_INFINITY;
+    let minZ = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxZ = Number.NEGATIVE_INFINITY;
+    for (const pt of ring) {
+      const wp = transformPoint(worldMatrixM, [pt[0], asset.baseHeightM, pt[1]]);
+      if (wp[0] < minX) minX = wp[0];
+      if (wp[0] > maxX) maxX = wp[0];
+      if (wp[2] < minZ) minZ = wp[2];
+      if (wp[2] > maxZ) maxZ = wp[2];
+    }
+    return { minM: [minX, minZ], maxM: [maxX, maxZ] };
+  }
+
+  const origin = transformPoint(worldMatrixM, [0, 0, 0]);
   return {
-    duplicateZoneAssetGuids: EMPTY_FROZEN_LIST,
-    invalidBodyTransforms: EMPTY_FROZEN_LIST,
-    invalidZoneTransforms: EMPTY_FROZEN_LIST,
-    invalidExclusionTransforms: EMPTY_FROZEN_LIST,
-    invalidExclusionBodyEntities: EMPTY_FROZEN_LIST,
-    unsupportedCustomParticipation: EMPTY_FROZEN_LIST,
-    waterGeometryRecookRequired: EMPTY_FROZEN_LIST,
-    waterGeometryMeshFailures: EMPTY_FROZEN_LIST,
-    waterDependencyFailures: EMPTY_FROZEN_LIST,
-    waterCollisionFailures: EMPTY_FROZEN_LIST,
+    minM: [origin[0] - 64.0, origin[2] - 64.0],
+    maxM: [origin[0] + 64.0, origin[2] + 64.0],
   };
+}
+
+/**
+ * Synthesizes an implicit default `WaterZone` using C++ defaults
+ * (`WaterZoneActor.cpp:94-101`) whenever the scene contains QuadTree-eligible water bodies
+ * without any authored `WaterZoneInstance`.
+ */
+function buildImplicitDefaultZone(
+  bodies: readonly DiscoveredBodyEntity[],
+): { readonly asset: WaterZoneAsset; readonly worldMatrixM: readonly number[] } | undefined {
+  const autoZonedBodies = bodies.filter(
+    (b) =>
+      b.asset.type !== 'custom' &&
+      b.asset.flags.affectsWaterMesh !== false &&
+      b.asset.customMeshOverrideGuid === undefined &&
+      (b.asset.zoneGuid === undefined || b.asset.zoneGuid.length === 0),
+  );
+  if (autoZonedBodies.length === 0) {
+    return undefined;
+  }
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (const body of autoZonedBodies) {
+    const box = estimateBodyFootprintXZ(body);
+    if (box.minM[0] < minX) minX = box.minM[0];
+    if (box.minM[1] < minZ) minZ = box.minM[1];
+    if (box.maxM[0] > maxX) maxX = box.maxM[0];
+    if (box.maxM[1] > maxZ) maxZ = box.maxM[1];
+  }
+
+  const centerX = waterGridSnapM((minX + maxX) * 0.5, WATER_DEFAULT_TILE_SIZE_M);
+  const centerZ = waterGridSnapM((minZ + maxZ) * 0.5, WATER_DEFAULT_TILE_SIZE_M);
+  const spanXM = Math.min(
+    MAX_IMPLICIT_ZONE_SPAN_M,
+    Math.max(
+      DEFAULT_IMPLICIT_ZONE_SPAN_M,
+      Math.ceil((maxX - minX + WATER_DEFAULT_TILE_SIZE_M * 2.0) / WATER_DEFAULT_TILE_SIZE_M) *
+        WATER_DEFAULT_TILE_SIZE_M,
+    ),
+  );
+  const spanZM = Math.min(
+    MAX_IMPLICIT_ZONE_SPAN_M,
+    Math.max(
+      DEFAULT_IMPLICIT_ZONE_SPAN_M,
+      Math.ceil((maxZ - minZ + WATER_DEFAULT_TILE_SIZE_M * 2.0) / WATER_DEFAULT_TILE_SIZE_M) *
+        WATER_DEFAULT_TILE_SIZE_M,
+    ),
+  );
+
+  const asset: WaterZoneAsset = Object.freeze({
+    kind: 'water-zone',
+    extentM: Object.freeze({ spanXM, spanZM }),
+    tileSizeM: WATER_DEFAULT_TILE_SIZE_M,
+    tessellationFactor: DEFAULT_ZONE_TESSELLATION_FACTOR,
+    lodScale: DEFAULT_ZONE_LOD_SCALE,
+    waterInfo: Object.freeze({
+      resolution: Object.freeze({
+        widthPx: DEFAULT_WATER_INFO_RES_PX,
+        heightPx: DEFAULT_WATER_INFO_RES_PX,
+      }),
+      format: 'rgba16f',
+      blurRadius: DEFAULT_WATER_INFO_BLUR_RADIUS,
+      localTessellation: false,
+      localExtentM: WATER_LOCAL_TESSELLATION_EXTENT_M,
+    }),
+  });
+
+  const worldMatrixM = Object.freeze([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, centerX, 0, centerZ, 1]);
+
+  return { asset, worldMatrixM };
+}
+
+function computeMeshViewBoundsXZ(
+  meshView: WaterDependencyMeshView,
+  worldMatrixM: readonly number[],
+): WaterZoneBoundsXZ | undefined {
+  const { position } = meshView;
+  if (position.count <= 0) return undefined;
+  let minLX = Number.POSITIVE_INFINITY;
+  let minLY = Number.POSITIVE_INFINITY;
+  let minLZ = Number.POSITIVE_INFINITY;
+  let maxLX = Number.NEGATIVE_INFINITY;
+  let maxLY = Number.NEGATIVE_INFINITY;
+  let maxLZ = Number.NEGATIVE_INFINITY;
+
+  for (let v = 0; v < position.count; v += 1) {
+    const base = position.offset + v * position.stride;
+    const x = Number(position.data[base] ?? 0);
+    const y = Number(position.data[base + 1] ?? 0);
+    const z = Number(position.data[base + 2] ?? 0);
+    if (x < minLX) minLX = x;
+    if (y < minLY) minLY = y;
+    if (z < minLZ) minLZ = z;
+    if (x > maxLX) maxLX = x;
+    if (y > maxLY) maxLY = y;
+    if (z > maxLZ) maxLZ = z;
+  }
+
+  let minWX = Number.POSITIVE_INFINITY;
+  let minWZ = Number.POSITIVE_INFINITY;
+  let maxWX = Number.NEGATIVE_INFINITY;
+  let maxWZ = Number.NEGATIVE_INFINITY;
+
+  for (let mask = 0; mask < 8; mask += 1) {
+    const lx = (mask & 1) === 0 ? minLX : maxLX;
+    const ly = (mask & 2) === 0 ? minLY : maxLY;
+    const lz = (mask & 4) === 0 ? minLZ : maxLZ;
+    const wp = transformPoint(worldMatrixM, [lx, ly, lz]);
+    if (wp[0] < minWX) minWX = wp[0];
+    if (wp[0] > maxWX) maxWX = wp[0];
+    if (wp[2] < minWZ) minWZ = wp[2];
+    if (wp[2] > maxWZ) maxWZ = wp[2];
+  }
+
+  return Object.freeze({
+    minM: Object.freeze<Vec2>([minWX, minWZ]),
+    maxM: Object.freeze<Vec2>([maxWX, maxWZ]),
+  });
+}
+
+function computeTerrainBoundsXZ(
+  terrain: TerrainAsset,
+  worldMatrixM: readonly number[],
+): WaterZoneBoundsXZ | undefined {
+  if (terrain.columns < 2 || terrain.rows < 2 || !(terrain.spacing > 0)) {
+    return undefined;
+  }
+  const minY = Number(terrain.heightRange?.[0] ?? 0);
+  const maxY = Number(terrain.heightRange?.[1] ?? 0);
+  const maxLX = (terrain.columns - 1) * terrain.spacing;
+  const maxLZ = (terrain.rows - 1) * terrain.spacing;
+
+  let minWX = Number.POSITIVE_INFINITY;
+  let minWZ = Number.POSITIVE_INFINITY;
+  let maxWX = Number.NEGATIVE_INFINITY;
+  let maxWZ = Number.NEGATIVE_INFINITY;
+
+  for (let mask = 0; mask < 8; mask += 1) {
+    const lx = (mask & 1) === 0 ? 0 : maxLX;
+    const ly = (mask & 2) === 0 ? minY : maxY;
+    const lz = (mask & 4) === 0 ? 0 : maxLZ;
+    const wp = transformPoint(worldMatrixM, [lx, ly, lz]);
+    if (wp[0] < minWX) minWX = wp[0];
+    if (wp[0] > maxWX) maxWX = wp[0];
+    if (wp[2] < minWZ) minWZ = wp[2];
+    if (wp[2] > maxWZ) maxWZ = wp[2];
+  }
+
+  return Object.freeze({
+    minM: Object.freeze<Vec2>([minWX, minWZ]),
+    maxM: Object.freeze<Vec2>([maxWX, maxWZ]),
+  });
+}
+
+interface CollectedGroundProvider {
+  readonly zoneOverride: string | undefined;
+  readonly input: WaterZoneTerrainProviderInput;
+}
+
+function expandProviderSubtreeEntities(
+  world: World,
+  rootEntity: EntityHandle,
+  outEntities: EntityHandle[],
+  visited: Set<number>,
+  depth = 0,
+): void {
+  if (depth > MAX_HIERARCHY_DEPTH || !isEntityAlive(world, rootEntity)) return;
+  const id = Number(rootEntity);
+  if (visited.has(id)) return;
+  visited.add(id);
+  outEntities.push(rootEntity);
+
+  if (!world.hasComponent(rootEntity, Children)) return;
+  const childrenRead = world.get(rootEntity, Children);
+  if (!childrenRead.ok) return;
+  const list = childrenRead.value.entities;
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const childRaw = Number(list[idx] ?? ENTITY_NULL_RAW);
+    if (isValidRawEntityNumber(childRaw)) {
+      expandProviderSubtreeEntities(
+        world,
+        childRaw as EntityHandle,
+        outEntities,
+        visited,
+        depth + 1,
+      );
+    }
+  }
+}
+
+/**
+ * 1:1 `WaterTerrainProvider::GetTerrainPrimitives` (`WaterTerrainComponent.cpp:12-44`) +
+ * `WaterZone::bAutoIncludeLandscapesAsTerrain = true` (`WaterZoneActor.cpp:724-750`).
+ * Recursively traverses `ChildOf` / `Children` subtrees under every `WaterTerrainProvider`.
+ */
+function collectSceneGroundProviders(
+  world: World,
+  visibility: VisibilitySnapshot,
+): readonly CollectedGroundProvider[] {
+  const owner = world.assets;
+  if (!owner) return Object.freeze([]);
+  const records = runtimeAssets(owner);
+  const collected: CollectedGroundProvider[] = [];
+  const seenKeys = new Set<string>();
+
+  const admitTerrainHandle = (
+    entityNum: number,
+    handle: number,
+    worldMatrixM: readonly number[],
+    zoneOverride: string | undefined,
+  ) => {
+    if (handle <= 0) return;
+    const res = records.resolveStoredAsset<TerrainAsset>(handle);
+    if (!res.ok || res.value.kind !== 'terrain') return;
+    const boundsXZ = computeTerrainBoundsXZ(res.value, worldMatrixM);
+    if (!boundsXZ) return;
+    const terrainGuid = readHandleGuid(owner, handle, 'terrain');
+    const dedup = `terrain:${entityNum}:${terrainGuid}:${zoneOverride ?? '*'}`;
+    if (seenKeys.has(dedup)) return;
+    seenKeys.add(dedup);
+    collected.push({
+      zoneOverride,
+      input: Object.freeze({
+        entity: entityNum,
+        terrainGuid,
+        terrainVersion: readHandleRevision(owner, handle),
+        worldMatrixM,
+        boundsXZ,
+        terrainAsset: res.value,
+        sourceKind: 'terrain' as const,
+      }),
+    });
+  };
+
+  const admitMeshHandle = (
+    entityNum: number,
+    handle: number,
+    worldMatrixM: readonly number[],
+    zoneOverride: string | undefined,
+  ) => {
+    if (handle <= 0) return;
+    const res = records.resolveStoredAsset<MeshAsset>(handle);
+    if (!res.ok || res.value.kind !== 'mesh') return;
+    const view = waterDependencyMeshView(res.value);
+    if (!view) return;
+    const boundsXZ = computeMeshViewBoundsXZ(view, worldMatrixM);
+    if (!boundsXZ) return;
+    const meshGuid = readHandleGuid(owner, handle, 'mesh');
+    const dedup = `mesh:${entityNum}:${meshGuid}:${zoneOverride ?? '*'}`;
+    if (seenKeys.has(dedup)) return;
+    seenKeys.add(dedup);
+    collected.push({
+      zoneOverride,
+      input: Object.freeze({
+        entity: entityNum,
+        terrainGuid: meshGuid,
+        terrainVersion: readHandleRevision(owner, handle),
+        worldMatrixM,
+        boundsXZ,
+        sourceKind: 'mesh' as const,
+      }),
+    });
+  };
+
+  const meshFilterComp =
+    (world.components.resolve('MeshFilter') as Component | undefined) ?? MeshFilter;
+  const terrainComp =
+    (world.components.resolve('Terrain') as typeof Terrain | undefined) ?? Terrain;
+
+  const providerQuery = world.query({ read: [WaterTerrainProvider] });
+  if (providerQuery.ok) {
+    providerQuery.value.forEach((row) => {
+      if (!isEntityActiveInScene(world, row.entity, visibility)) return;
+      const val = row.get(WaterTerrainProvider);
+      const rawOverride = String(val.waterZoneOverride ?? '').trim();
+      const zoneOverride = rawOverride.length > 0 ? rawOverride : undefined;
+
+      const directTerrainHandle = Number(val.terrain ?? 0);
+      if (directTerrainHandle > 0) {
+        admitTerrainHandle(
+          Number(row.entity),
+          directTerrainHandle,
+          readEntityWorldMatrix(world, row.entity),
+          zoneOverride,
+        );
+      }
+
+      const subtree: EntityHandle[] = [];
+      expandProviderSubtreeEntities(world, row.entity, subtree, new Set<number>());
+      for (const member of subtree) {
+        if (!isEntityActiveInScene(world, member, visibility)) continue;
+        const memberNum = Number(member);
+        const memberMatrix = readEntityWorldMatrix(world, member);
+
+        if (world.hasComponent(member, terrainComp)) {
+          const trRead = world.get(member, terrainComp);
+          if (trRead.ok) {
+            admitTerrainHandle(
+              memberNum,
+              Number((trRead.value as { readonly asset?: unknown }).asset ?? 0),
+              memberMatrix,
+              zoneOverride,
+            );
+          }
+        }
+        if (world.hasComponent(member, meshFilterComp)) {
+          const mfRead = world.get(member, meshFilterComp);
+          if (mfRead.ok) {
+            admitMeshHandle(
+              memberNum,
+              Number((mfRead.value as { readonly assetHandle?: unknown }).assetHandle ?? 0),
+              memberMatrix,
+              zoneOverride,
+            );
+          }
+        }
+      }
+    });
+  }
+
+  //  WaterZone::bAutoIncludeLandscapesAsTerrain = true (WaterZoneActor.cpp:724-750).
+  const autoTerrainQuery = world.query({ read: [terrainComp] });
+  if (autoTerrainQuery.ok) {
+    autoTerrainQuery.value.forEach((row) => {
+      if (!isEntityActiveInScene(world, row.entity, visibility)) return;
+      const trRead = world.get(row.entity, terrainComp);
+      if (!trRead.ok) return;
+      const handle = Number((trRead.value as { readonly asset?: unknown }).asset ?? 0);
+      admitTerrainHandle(
+        Number(row.entity),
+        handle,
+        readEntityWorldMatrix(world, row.entity),
+        undefined,
+      );
+    });
+  }
+
+  return Object.freeze(collected);
+}
+
+function collectSceneExclusionVolumes(
+  world: World,
+  visibility: VisibilitySnapshot,
+): readonly WaterExclusionVolumeRecord[] {
+  const query = world.query({ read: [WaterExclusionVolume] });
+  if (!query.ok) return Object.freeze([]);
+
+  const out: WaterExclusionVolumeRecord[] = [];
+  query.value.forEach((row) => {
+    if (!isEntityActiveInScene(world, row.entity, visibility)) return;
+    const data = row.get(WaterExclusionVolume);
+    const modeNum = Number(data.mode);
+    const mode =
+      modeNum === WaterExclusionMode.addListedBodiesToExclusion
+        ? 'addListedBodiesToExclusion'
+        : 'removeListedBodiesFromExclusion';
+    const cx = Number(data.centerM[0] ?? 0);
+    const cy = Number(data.centerM[1] ?? 0);
+    const cz = Number(data.centerM[2] ?? 0);
+    const hx = Math.max(0, Math.abs(Number(data.halfExtentsM[0] ?? 1)));
+    const hy = Math.max(0, Math.abs(Number(data.halfExtentsM[1] ?? 1)));
+    const hz = Math.max(0, Math.abs(Number(data.halfExtentsM[2] ?? 1)));
+
+    const listedEntities: number[] = [];
+    for (let idx = 0; idx < data.waterBodies.length; idx += 1) {
+      const target = Number(data.waterBodies[idx] ?? ENTITY_NULL_RAW);
+      if (isValidRawEntityNumber(target)) {
+        listedEntities.push(target);
+      }
+    }
+
+    out.push(
+      Object.freeze({
+        entity: Number(row.entity),
+        mode,
+        waterBodies: Object.freeze(listedEntities),
+        centerM: Object.freeze<Vec3>([
+          Number.isFinite(cx) ? cx : 0,
+          Number.isFinite(cy) ? cy : 0,
+          Number.isFinite(cz) ? cz : 0,
+        ]),
+        halfExtentsM: Object.freeze<Vec3>([
+          Number.isFinite(hx) ? hx : 1,
+          Number.isFinite(hy) ? hy : 1,
+          Number.isFinite(hz) ? hz : 1,
+        ]),
+        worldMatrixM: readEntityWorldMatrix(world, row.entity),
+      }),
+    );
+  });
+
+  out.sort((left, right) => left.entity - right.entity);
+  return Object.freeze(out);
 }
 
 function collectBodyDependencies(
-  asset: WaterBodyAsset,
-  assets: WaterSceneAssetAccess,
+  pool: WaterAsyncDependencyPool,
+  owner: AssetReferenceOwner | undefined,
+  body: DiscoveredBodyEntity,
+  failuresOut: WaterSceneDependencyFailure[],
+  counter: { pending: number },
 ): readonly WaterDependencySnapshot[] {
-  const references = waterBodyReferences(asset, 'scene');
-  if (references.length === 0) return EMPTY_FROZEN_LIST;
-  return references.map(({ guid, kind, field }) => ({
-    ...(assets.dependency?.(guid, kind) ?? { guid, kind, status: 'unavailable' as const }),
-    field,
-  }));
-}
-
-function sampleWaterTerrainForQuery(
-  body: WaterQueryBodySnapshot,
-  ground: WaterZoneGroundQuerySnapshot | undefined,
-  positionM: readonly [number, number, number],
-  water: WaterSystem,
-): WaterTerrainQuerySample | undefined {
-  if (body.binding.kind !== 'bound' || ground?.zoneGuid !== body.binding.zoneGuid) {
-    return undefined;
-  }
-  const fullGround = water.zoneGroundSnapshot(ground.zoneGuid);
-  if (!fullGround) return undefined;
-  for (const provider of fullGround.providers) {
-    if (
-      positionM[0] < provider.boundsXZ.minM[0] ||
-      positionM[0] > provider.boundsXZ.maxM[0] ||
-      positionM[2] < provider.boundsXZ.minM[1] ||
-      positionM[2] > provider.boundsXZ.maxM[1] ||
-      !provider.terrainAsset
-    ) {
+  const deps: WaterDependencySnapshot[] = [];
+  for (const ref of waterBodyReferences(body.asset, 'scene')) {
+    if (body.asset.flags.affectsWaterMesh && ref.field.startsWith('riverSegmentMeshGuids')) {
       continue;
     }
-    const localHeight = terrainHeight(
-      provider.terrainAsset,
-      positionM[0] - Number(provider.worldMatrixM[12]),
-      positionM[2] - Number(provider.worldMatrixM[14]),
-    );
-    const heightM =
-      localHeight === undefined ? undefined : localHeight + Number(provider.worldMatrixM[13]);
-    if (heightM !== undefined && Number.isFinite(heightM)) {
-      return {
-        heightM,
-        providerGuid: provider.terrainGuid,
-        providerVersion: provider.terrainVersion,
-        zoneGeneration: fullGround.zoneGeneration,
-        groundGeneration: fullGround.generation,
-      };
+    const snap = pool.resolveDependency(owner, ref.guid, ref.kind, ref.field);
+    deps.push(snap);
+    if (snap.status === 'pending') {
+      counter.pending += 1;
+    } else if (snap.status === 'failed') {
+      failuresOut.push(
+        Object.freeze({
+          ownerGuid: body.guid,
+          ownerKind: 'water-body',
+          entity: body.entity,
+          dependencyGuid: ref.guid,
+          expectedKind: ref.kind,
+          field: ref.field,
+          failure: snap.failure,
+        }),
+      );
     }
   }
-  return undefined;
+  return Object.freeze(deps);
 }
 
-function mountWaterSceneCore(world: World, assets: AssetRegistry) {
-  const status = createEmptySceneStatus();
-  const access = createRegistryAccess(assets, status);
-  const state: SceneLifecycleState = {
-    bodies: new Map(),
-    terrainBounds: new Map(),
-    zones: new Map(),
-    enumeratedZones: EMPTY_FROZEN_LIST,
-    zoneVersions: new Map(),
-    assetOwner: access,
+function evaluateAuthoritativePrimaryCameraView(
+  world: World,
+  water: WaterSystem,
+  visibility: VisibilitySnapshot,
+  traceGeneration: number,
+): void {
+  const camComp = (world.components.resolve('Camera') as typeof Camera | undefined) ?? Camera;
+  const query = world.query({ read: [camComp] });
+  if (!query.ok) return;
+
+  let primaryCamEntity: EntityHandle | undefined;
+  let nearPlaneCornerDistanceM = DEFAULT_NEAR_PLANE_CORNER_DISTANCE_M;
+
+  query.value.forEach((row) => {
+    if (primaryCamEntity !== undefined) return;
+    if (!isEntityActiveInScene(world, row.entity, visibility)) return;
+    primaryCamEntity = row.entity;
+
+    const camData = row.get(camComp) as {
+      readonly fov?: unknown;
+      readonly aspect?: unknown;
+      readonly near?: unknown;
+    };
+    const nearM = Math.max(1e-4, Number(camData.near ?? 0.1));
+    const fovRad = Number(camData.fov ?? Math.PI / 3);
+    const aspect = Math.max(0.1, Number(camData.aspect ?? 1.777));
+    if (Number.isFinite(nearM) && Number.isFinite(fovRad) && fovRad > 0 && fovRad < Math.PI) {
+      const halfH = nearM * Math.tan(fovRad * 0.5);
+      const halfW = halfH * aspect;
+      nearPlaneCornerDistanceM = Math.hypot(nearM, halfW, halfH);
+    }
+  });
+
+  if (primaryCamEntity === undefined) return;
+  const camMatrix = readEntityWorldMatrix(world, primaryCamEntity);
+  const positionM: Vec3 = [
+    Number(camMatrix[12] ?? 0),
+    Number(camMatrix[13] ?? 0),
+    Number(camMatrix[14] ?? 0),
+  ];
+
+  water.updateViewState({
+    viewId: 'main',
+    viewKind: 'primary',
+    traceGeneration,
+    positionM,
+    timeSeconds: water.getWaterTimeSeconds(),
+    nearPlaneCornerDistanceM,
+    postProcessEnabled: true,
+  });
+}
+
+interface MountedWaterSceneRuntime {
+  readonly world: World;
+  readonly isReplicaWorld: boolean;
+  readonly water: WaterSystem;
+  readonly dependencyPool: WaterAsyncDependencyPool;
+  readonly collisionCoordinator: WaterCollisionCoordinator;
+  readonly outputGenerationByBodyEntity: Map<number, number>;
+  traceGeneration: number;
+  disposed: boolean;
+  enqueueFluidSplashEvent(event: WaterSplashWakeEvent): void;
+  prepareCollisionHosts(): void;
+  reconcileUpdate(): void;
+  reconcileFixedCollisions(): void;
+  dispose(): void;
+}
+
+function readWorldDeltaSeconds(world: World): number {
+  if (!world.hasResource(Time)) return 0.0;
+  const timeRes = world.getResource(Time) as {
+    readonly dt?: unknown;
+    readonly delta?: unknown;
+    readonly elapsed?: unknown;
   };
-  lifecycleByWorld.set(world, state);
-
-  const system: WaterSystem = new WaterSystem(
-    (guid) => state.zones.get(guid),
-    (asset) => collectBodyDependencies(asset, access),
-    () => state.enumeratedZones,
-    (body, ground, positionM) => sampleWaterTerrainForQuery(body, ground, positionM, system),
-  );
-
-  world.insertResource(WATER_SYSTEM_RESOURCE, system);
-  world.insertResource(WaterRenderSource, createWaterRenderSource(system));
-  world.insertResource(WATER_SCENE_STATUS_RESOURCE, status);
-  world.insertResource(
-    WaterInfoOutputGenerations,
-    (entity) => waterSceneSnapshot(world, entity)?.sceneGeneration,
-  );
-  return { status, access, state, system };
+  const dt = Number(timeRes.dt ?? timeRes.delta ?? 0.0);
+  return Number.isFinite(dt) && dt > 0.0 ? dt : 0.0;
 }
 
-function disposeWaterScene(world: World, water: WaterSystem): void {
-  const state = lifecycleByWorld.get(world);
-  if (!state) return;
-  state.disposing = true;
-  for (const snapshot of water.snapshots()) water.unmountBody(snapshot.guid);
-  state.assetOwner?.disposeWaterGeometryMeshes?.();
-  state.assetOwner?.disposeBodyDependencies?.();
-  for (const [schedule, systemToken] of state.systems ?? []) {
-    world.removeSystem(schedule, systemToken);
+function readFixedElapsedSeconds(world: World): number {
+  if (world.hasResource(Time)) {
+    const elapsed = Number(world.getResource(Time).elapsed);
+    if (Number.isFinite(elapsed)) return elapsed;
   }
-  world.removeResource(WATER_SYSTEM_RESOURCE);
-  world.removeResource(WaterRenderSource);
-  world.removeResource(WATER_SCENE_STATUS_RESOURCE);
-  world.removeResource(WaterInfoOutputGenerations);
-  lifecycleByWorld.delete(world);
+  if (world.hasResource(FixedTime)) {
+    const fixed = world.getResource(FixedTime) as { readonly elapsed?: unknown };
+    const elapsed = Number(fixed.elapsed ?? 0.0);
+    if (Number.isFinite(elapsed)) return elapsed;
+  }
+  return 0.0;
 }
 
+interface ActiveFluidSimTarget {
+  readonly simEntity: EntityHandle;
+  readonly bodyEntityNum: number | undefined;
+  readonly enabled: boolean;
+}
+
+function collectActiveFluidSimTargets(
+  world: World,
+  visibility: VisibilitySnapshot,
+): ActiveFluidSimTarget[] {
+  const simQuery = world.query({ read: [WaterFluidSimulation] });
+  if (!simQuery.ok) return [];
+  const spans = simQuery.value.spans();
+  if (!spans.ok) return [];
+
+  const simTargets: ActiveFluidSimTarget[] = [];
+  for (const span of spans.value) {
+    const col = span.get(WaterFluidSimulation);
+    for (let idx = 0; idx < span.length; idx += 1) {
+      const simEntity = span.entities[idx] as EntityHandle | undefined;
+      if (simEntity === undefined || !isEntityActiveInScene(world, simEntity, visibility)) {
+        continue;
+      }
+      const rawBody = Number(col.body[idx] ?? ENTITY_NULL_RAW);
+      simTargets.push({
+        simEntity,
+        bodyEntityNum: isValidRawEntityNumber(rawBody) ? rawBody : undefined,
+        enabled: col.enabled[idx] !== 0,
+      });
+    }
+  }
+  return simTargets;
+}
+
+function ensureFluidImpulseStreamComponents(
+  world: World,
+  simTargets: readonly ActiveFluidSimTarget[],
+): void {
+  // Ensure every active WaterFluidSimulation owns a WaterFluidImpulseStream outside QuerySpan iteration.
+  for (const target of simTargets) {
+    if (!world.hasComponent(target.simEntity, WaterFluidImpulseStream)) {
+      world
+        .addComponent(target.simEntity, {
+          component: WaterFluidImpulseStream,
+          data: {
+            sequence: 0,
+            rows: new Float32Array(0),
+          },
+        })
+        .unwrap();
+    }
+  }
+}
+
+function buildSplashStreamImpact(
+  evt: WaterSplashWakeEvent,
+): ShallowWaterStreamImpactInput | undefined {
+  if (!evt.waterBodyGuid || evt.contact.kind !== 'water-plane-intersection') return undefined;
+  const contact = evt.contact;
+  const vx = Number(contact.relativeVelocityMps[0] ?? 0);
+  const vy = Number(contact.relativeVelocityMps[1] ?? 0);
+  const vz = Number(contact.relativeVelocityMps[2] ?? 0);
+  const relSpeed = Math.hypot(vx, vy, vz);
+  if (!Number.isFinite(relSpeed) || relSpeed < 0.15) return undefined;
+  return {
+    positionM: {
+      x: Number(contact.positionM[0] ?? 0),
+      y: Number(contact.positionM[1] ?? 0),
+      z: Number(contact.positionM[2] ?? 0),
+    },
+    velocityMps: { x: vx, y: vy, z: vz },
+    radiusM: Math.max(0.15, Number(contact.radiusM ?? 0.25)),
+    lifetimeSeconds: SHALLOW_WATER_DEFAULT_IMPACT_TRACKER_ACTIVE_FOR_SECONDS,
+    kind: 'splash',
+    startOffsetSeconds: 0,
+  };
+}
+
+function collectSplashStreamImpacts(splashEvents: readonly WaterSplashWakeEvent[]): {
+  readonly allImpacts: ShallowWaterStreamImpactInput[];
+  readonly impactsByBodyGuid: Map<string, ShallowWaterStreamImpactInput[]>;
+} {
+  const impactsByBodyGuid = new Map<string, ShallowWaterStreamImpactInput[]>();
+  const allImpacts: ShallowWaterStreamImpactInput[] = [];
+  for (const evt of splashEvents) {
+    const impact = buildSplashStreamImpact(evt);
+    if (impact === undefined) continue;
+    allImpacts.push(impact);
+    if (evt.waterBodyGuid === undefined) continue;
+    const list = impactsByBodyGuid.get(evt.waterBodyGuid);
+    if (list) list.push(impact);
+    else impactsByBodyGuid.set(evt.waterBodyGuid, [impact]);
+  }
+  return { allImpacts, impactsByBodyGuid };
+}
+
+function resolveFluidSimTargetImpacts(
+  target: ActiveFluidSimTarget,
+  simTargetCount: number,
+  water: WaterSystem,
+  impactsByBodyGuid: ReadonlyMap<string, readonly ShallowWaterStreamImpactInput[]>,
+  allImpacts: readonly ShallowWaterStreamImpactInput[],
+): readonly ShallowWaterStreamImpactInput[] | undefined {
+  if (target.bodyEntityNum !== undefined) {
+    const snap = water.snapshotByEntity(target.bodyEntityNum);
+    if (snap !== undefined) {
+      return impactsByBodyGuid.get(snap.guid) ?? impactsByBodyGuid.get(snap.sourceAssetGuid);
+    }
+    return impactsByBodyGuid.get(`scene-entity:${target.bodyEntityNum}`);
+  }
+  const sameEntityNum = Number(target.simEntity);
+  const sameEntitySnap = water.snapshotByEntity(sameEntityNum);
+  if (sameEntitySnap !== undefined) {
+    return (
+      impactsByBodyGuid.get(sameEntitySnap.guid) ??
+      impactsByBodyGuid.get(sameEntitySnap.sourceAssetGuid)
+    );
+  }
+  return (
+    impactsByBodyGuid.get(`scene-entity:${sameEntityNum}`) ??
+    (simTargetCount === 1 ? allImpacts : undefined)
+  );
+}
+
+function publishWaterFluidImpulseStreams(
+  world: World,
+  water: WaterSystem,
+  visibility: VisibilitySnapshot,
+  splashEvents: readonly WaterSplashWakeEvent[],
+): void {
+  const simTargets = collectActiveFluidSimTargets(world, visibility);
+  if (simTargets.length === 0) return;
+
+  ensureFluidImpulseStreamComponents(world, simTargets);
+  if (splashEvents.length === 0) return;
+
+  const { allImpacts, impactsByBodyGuid } = collectSplashStreamImpacts(splashEvents);
+  if (allImpacts.length === 0) return;
+
+  for (const target of simTargets) {
+    if (!target.enabled) continue;
+    const matched = resolveFluidSimTargetImpacts(
+      target,
+      simTargets.length,
+      water,
+      impactsByBodyGuid,
+      allImpacts,
+    );
+    if (!matched || matched.length === 0) continue;
+
+    const existing = world.get(target.simEntity, WaterFluidImpulseStream);
+    const currentSeq = existing.ok ? Number(existing.value.sequence) >>> 0 : 0;
+    const currentRows = existing.ok ? existing.value.rows : new Float32Array(0);
+    const nextRows = appendImpulseRows(currentRows, matched);
+    world
+      .set(target.simEntity, WaterFluidImpulseStream, {
+        sequence: (currentSeq + matched.length) >>> 0,
+        rows: new Float32Array(nextRows),
+      })
+      .unwrap();
+  }
+}
+
+function mountWaterSceneCore(
+  world: World,
+  options: {
+    readonly isReplicaWorld: boolean;
+    readonly explicitAssets?: AssetRegistry | undefined;
+    readonly publishFluidImpulses?: boolean | undefined;
+  },
+): MountedWaterSceneRuntime {
+  const getAssetOwner = (): AssetReferenceOwner | undefined =>
+    options.explicitAssets ?? world.assets;
+
+  const dependencyPool = new WaterAsyncDependencyPool();
+  const collisionCoordinator = new WaterCollisionCoordinator();
+  const outputGenerationByBodyEntity = new Map<number, number>();
+  const queuedFluidSplashEvents: WaterSplashWakeEvent[] = [];
+  const queuedFluidSplashSet = new Set<WaterSplashWakeEvent>();
+  let lastPublishedSplashEventsRef: readonly WaterSplashWakeEvent[] | undefined;
+
+  const water = new WaterSystem({
+    isGameWorld: true,
+    dependencyResolver: (guid, kind, field) =>
+      dependencyPool.resolveDependency(getAssetOwner(), guid, kind, field),
+    materialReferenceResolver: (slot, guid) =>
+      registryWaterMaterialReference(getAssetOwner(), slot, guid),
+  });
+
+  const disposeComponents = registerWaterSceneComponents(world);
+  world.insertResource(WATER_SYSTEM_RESOURCE, water);
+  world.insertResource(WATER_SCENE_STATUS_RESOURCE, EMPTY_WATER_SCENE_STATUS);
+  world.insertResource(WaterInfoOutputGenerations, (bodyEntity: number) =>
+    outputGenerationByBodyEntity.get(bodyEntity),
+  );
+
+  const syncZonesPhase = (
+    authoredZones: readonly DiscoveredZoneEntity[],
+    authoredBodies: readonly DiscoveredBodyEntity[],
+    owner: AssetReferenceOwner | undefined,
+    includeAsyncDependencies: boolean,
+    failures: WaterSceneDependencyFailure[],
+    pendingCounter: { pending: number },
+    pendingZoneGuids: Set<string>,
+  ): boolean => {
+    const activeZoneGuids = new Set<string>();
+    let implicitZoneActive = false;
+
+    if (authoredZones.length > 0) {
+      for (const zone of authoredZones) {
+        activeZoneGuids.add(zone.guid);
+        if (includeAsyncDependencies && zone.asset.farMaterialGuid) {
+          const farSnap = dependencyPool.resolveDependency(
+            owner,
+            zone.asset.farMaterialGuid,
+            'material',
+            'farMaterialGuid',
+          );
+          if (farSnap.status === 'pending') {
+            pendingCounter.pending += 1;
+            pendingZoneGuids.add(zone.guid);
+          } else if (farSnap.status === 'failed') {
+            failures.push(
+              Object.freeze({
+                ownerGuid: zone.guid,
+                ownerKind: 'water-zone',
+                entity: zone.entity,
+                dependencyGuid: zone.asset.farMaterialGuid,
+                expectedKind: 'material',
+                field: 'farMaterialGuid',
+                failure: farSnap.failure,
+              }),
+            );
+          }
+        }
+        water.upsertZone({
+          guid: zone.guid,
+          entity: zone.entity,
+          sourceVersion: zone.version,
+          worldMatrixM: zone.worldMatrixM,
+          asset: zone.asset,
+        });
+      }
+    } else {
+      const implicit = buildImplicitDefaultZone(authoredBodies);
+      if (implicit !== undefined) {
+        implicitZoneActive = true;
+        activeZoneGuids.add(IMPLICIT_DEFAULT_WATER_ZONE_GUID);
+        water.upsertZone({
+          guid: IMPLICIT_DEFAULT_WATER_ZONE_GUID,
+          sourceVersion: 1,
+          worldMatrixM: implicit.worldMatrixM,
+          asset: implicit.asset,
+        });
+      }
+    }
+
+    for (const existingZone of water.zoneSnapshots()) {
+      if (!activeZoneGuids.has(existingZone.guid)) {
+        water.removeZone(existingZone.guid);
+      }
+    }
+    return implicitZoneActive;
+  };
+
+  const syncGroundPhase = (visibility: VisibilitySnapshot): number => {
+    const allGroundProviders = collectSceneGroundProviders(world, visibility);
+    for (const zoneSnap of water.zoneSnapshots()) {
+      const zoneBounds = zoneSnap.boundsXZ;
+      const matching: WaterZoneTerrainProviderInput[] = [];
+      for (const entry of allGroundProviders) {
+        if (entry.zoneOverride !== undefined && entry.zoneOverride !== zoneSnap.guid) {
+          continue;
+        }
+        if (
+          zoneBounds !== undefined &&
+          !doWaterBoundsIntersectXZ(entry.input.boundsXZ, zoneBounds)
+        ) {
+          continue;
+        }
+        matching.push(entry.input);
+      }
+      water.setZoneGroundProviders(zoneSnap.guid, matching);
+    }
+    return allGroundProviders.length;
+  };
+
+  const syncBodiesPhase = (
+    authoredBodies: readonly DiscoveredBodyEntity[],
+    owner: AssetReferenceOwner | undefined,
+    includeAsyncDependencies: boolean,
+    failures: WaterSceneDependencyFailure[],
+    pendingCounter: { pending: number },
+    pendingZoneGuids: Set<string>,
+  ): void => {
+    const activeBodyGuids = new Set<string>();
+    outputGenerationByBodyEntity.clear();
+
+    for (const body of authoredBodies) {
+      activeBodyGuids.add(body.guid);
+      const waveSetRev = dependencyPool.readDependencyRevision(
+        owner,
+        body.asset.waveSetGuid,
+        'water-wave-set',
+      );
+      const sourceVersion: string | number =
+        waveSetRev !== undefined && waveSetRev > 1
+          ? `${body.version}:ws${waveSetRev}`
+          : body.version;
+      const existingSnap = water.snapshot(body.guid);
+      const sourceRevChanged =
+        existingSnap !== undefined && existingSnap.sourceVersion !== String(sourceVersion);
+      const dependencies =
+        includeAsyncDependencies || sourceRevChanged
+          ? collectBodyDependencies(dependencyPool, owner, body, failures, pendingCounter)
+          : (existingSnap?.dependencies ?? Object.freeze([]));
+
+      const mounted = water.upsertBody({
+        guid: body.guid,
+        sourceAssetGuid: body.sourceAssetGuid,
+        instanceEntity: body.entity,
+        worldMatrixM: body.worldMatrixM,
+        sourceVersion,
+        asset: body.asset,
+        dependencies,
+      });
+
+      const hasPendingDep = dependencies.some((dep) => dep.status === 'pending');
+      if (hasPendingDep && mounted.binding.kind === 'bound') {
+        pendingZoneGuids.add(mounted.binding.zoneGuid);
+      }
+      if (includeAsyncDependencies && !hasPendingDep) {
+        water.acknowledgeBodyDirty(mounted.guid);
+      }
+
+      if (
+        mounted.binding.kind === 'bound' &&
+        mounted.asset.type !== 'custom' &&
+        mounted.asset.flags.affectsWaterInfo &&
+        mounted.asset.flags.affectsWaterMesh
+      ) {
+        const zoneSnap = water.zoneSnapshot(mounted.binding.zoneGuid);
+        outputGenerationByBodyEntity.set(
+          body.entity,
+          zoneSnap?.waterInfoGeneration ?? zoneSnap?.generation ?? 1,
+        );
+      }
+    }
+
+    for (const existingBody of water.snapshots()) {
+      if (!activeBodyGuids.has(existingBody.guid)) {
+        water.unmountBody(existingBody.guid);
+      }
+    }
+  };
+
+  const syncSceneGraphToWaterSystem = (
+    includeAsyncDependencies: boolean,
+  ): {
+    readonly implicitZoneActive: boolean;
+    readonly groundProviderCount: number;
+    readonly pendingCount: number;
+    readonly failures: readonly WaterSceneDependencyFailure[];
+  } => {
+    const visibility = resolveVisibility(world);
+    const owner = getAssetOwner();
+    const failures: WaterSceneDependencyFailure[] = [];
+    const pendingCounter = { pending: 0 };
+
+    if (includeAsyncDependencies) {
+      dependencyPool.beginPass();
+    }
+
+    const pendingZoneGuids = new Set<string>();
+    const authoredZones = collectAuthoredZones(world, visibility);
+    const authoredBodies = collectAuthoredBodies(world, visibility);
+    const implicitZoneActive = syncZonesPhase(
+      authoredZones,
+      authoredBodies,
+      owner,
+      includeAsyncDependencies,
+      failures,
+      pendingCounter,
+      pendingZoneGuids,
+    );
+    const groundProviderCount = syncGroundPhase(visibility);
+    syncBodiesPhase(
+      authoredBodies,
+      owner,
+      includeAsyncDependencies,
+      failures,
+      pendingCounter,
+      pendingZoneGuids,
+    );
+    water.setExclusionVolumes(collectSceneExclusionVolumes(world, visibility));
+
+    if (includeAsyncDependencies) {
+      for (const zoneSnap of water.zoneSnapshots()) {
+        if (
+          !pendingZoneGuids.has(zoneSnap.guid) &&
+          water.zoneGroundQuerySnapshot(zoneSnap.guid)?.pending !== true
+        ) {
+          water.acknowledgeZoneRebuild(zoneSnap.guid);
+        }
+      }
+      dependencyPool.endPass(owner);
+    }
+
+    return {
+      implicitZoneActive,
+      groundProviderCount,
+      pendingCount: pendingCounter.pending,
+      failures: Object.freeze(failures),
+    };
+  };
+
+  const runtime: MountedWaterSceneRuntime = {
+    world,
+    isReplicaWorld: options.isReplicaWorld,
+    water,
+    dependencyPool,
+    collisionCoordinator,
+    outputGenerationByBodyEntity,
+    traceGeneration: 0,
+    disposed: false,
+
+    enqueueFluidSplashEvent(event: WaterSplashWakeEvent): void {
+      if (this.disposed || !options.publishFluidImpulses) return;
+      if (!queuedFluidSplashSet.has(event)) {
+        queuedFluidSplashSet.add(event);
+        queuedFluidSplashEvents.push(event);
+      }
+    },
+
+    prepareCollisionHosts(): void {
+      if (this.disposed || this.isReplicaWorld || fixedStepIsDeferred(world)) {
+        return;
+      }
+      ensureWaterCollisionHostRigidBodies(world);
+    },
+
+    reconcileFixedCollisions(): void {
+      if (this.disposed || this.isReplicaWorld || fixedStepIsDeferred(world)) {
+        return;
+      }
+      water.setFixedStepTimeSeconds(readFixedElapsedSeconds(world));
+      syncSceneGraphToWaterSystem(false);
+      collisionCoordinator.reconcile(world, water);
+    },
+
+    reconcileUpdate(): void {
+      if (this.disposed) return;
+
+      const deltaSeconds = readWorldDeltaSeconds(world);
+      if (world.hasResource(Time)) {
+        const elapsed = Number(world.getResource(Time).elapsed);
+        if (Number.isFinite(elapsed)) {
+          water.setSmoothedWorldTimeSeconds(elapsed);
+        }
+      }
+
+      const syncSummary = syncSceneGraphToWaterSystem(true);
+
+      if (!this.isReplicaWorld) {
+        ensureWaterCollisionHostRigidBodies(world);
+        const visibility = resolveVisibility(world);
+        this.traceGeneration += 1;
+        evaluateAuthoritativePrimaryCameraView(world, water, visibility, this.traceGeneration);
+        syncWaterShallowColliderReplication(world);
+        syncWaterOceanFftStateReplication(world, true);
+        syncWaterShallowWaterSettingsReplication(world, true);
+        if (options.publishFluidImpulses) {
+          markWorldPublishesBuoyancyImpulses(world);
+          if (world.hasResource(WATER_BUOYANCY_RESOURCE)) {
+            const buoyancy = world.getResource<WaterBuoyancyState>(WATER_BUOYANCY_RESOURCE);
+            if (buoyancy.splashWakeEvents !== lastPublishedSplashEventsRef) {
+              lastPublishedSplashEventsRef = buoyancy.splashWakeEvents;
+              for (const evt of buoyancy.splashWakeEvents) {
+                if (!queuedFluidSplashSet.has(evt)) {
+                  queuedFluidSplashSet.add(evt);
+                  queuedFluidSplashEvents.push(evt);
+                }
+              }
+            }
+          }
+          const drainedSplashEvents =
+            queuedFluidSplashEvents.length > 0 ? queuedFluidSplashEvents.splice(0) : [];
+          queuedFluidSplashSet.clear();
+          publishWaterFluidImpulseStreams(world, water, visibility, drainedSplashEvents);
+        }
+      }
+
+      water.tick(deltaSeconds);
+
+      const status: WaterSceneStatus = Object.freeze({
+        sceneGeneration: water.sceneGeneration,
+        activeZoneCount: water.numWaterZones,
+        implicitZoneActive: syncSummary.implicitZoneActive,
+        activeBodyCount: water.numWaterBodies,
+        activeExclusionCount: water.exclusionVolumes().length,
+        activeTerrainProviderCount: syncSummary.groundProviderCount,
+        pendingDependencyCount: syncSummary.pendingCount,
+        dependencyFailures: syncSummary.failures,
+        collisionPublishedBodyCount: collisionCoordinator.publishedCount,
+        collisionFailureCount: collisionCoordinator.failureCount,
+      });
+      world.insertResource(WATER_SCENE_STATUS_RESOURCE, status);
+    },
+
+    dispose(): void {
+      if (this.disposed) return;
+      this.disposed = true;
+
+      const owner = getAssetOwner();
+      dependencyPool.dispose(owner);
+      collisionCoordinator.dispose(world);
+      outputGenerationByBodyEntity.clear();
+      water.clear();
+
+      if (world.hasResource(WaterInfoOutputGenerations)) {
+        world.removeResource(WaterInfoOutputGenerations);
+      }
+      if (world.hasResource(WATER_SCENE_STATUS_RESOURCE)) {
+        world.removeResource(WATER_SCENE_STATUS_RESOURCE);
+      }
+      if (world.hasResource(WATER_SYSTEM_RESOURCE)) {
+        world.removeResource(WATER_SYSTEM_RESOURCE);
+      }
+      disposeComponents();
+    },
+  };
+
+  return runtime;
+}
+
+function leaseWaterAssetDecoders(assets: AssetRegistry | undefined): () => void {
+  if (!assets) {
+    return () => {};
+  }
+  const leases: { dispose(): void }[] = [];
+  type InstallDecoderArgs = Parameters<AssetRegistry['installDecoder']>;
+  for (const contribution of waterAssetDecoderContributions) {
+    try {
+      leases.push(
+        assets.installDecoder(
+          contribution.kind as InstallDecoderArgs[0],
+          contribution.decoder as InstallDecoderArgs[1],
+        ),
+      );
+    } catch {
+      // Decoder may already be pre-installed by explicit realm bootstrap.
+    }
+  }
+  return () => {
+    for (let idx = leases.length - 1; idx >= 0; idx -= 1) {
+      leases[idx]?.dispose();
+    }
+  };
+}
+
+/**
+ * Installs Water ECS systems onto an authoritative `World`:
+ * 1. `FixedUpdate`: `waterSceneCollisionReconcile` (`after: [PhysicsSync], before: [WaterBuoyancy, PhysicsSimulation]`)
+ * 2. `FixedUpdate`: `waterBuoyancy` & `waterBuoyancyCompletion` (`S2B`)
+ * 3. `Update`: `waterSceneReconcile` (`after: [PropagateTransforms]`)
+ */
 export function waterScenePlugin(options: WaterScenePluginOptions = {}): Plugin {
   return {
     name: 'water-scene',
-    inject: ['world', 'assets'],
-    apply(context) {
-      if (!context.assets) return;
-      const { assets, world } = context;
-      context.effect(() => leaseWaterDecoders(assets), 'water/asset-decoders');
-      const { status, access, state, system } = mountWaterSceneCore(world, assets);
-      if (options.fluidImpulses === 'publish') {
-        fluidRoutesByWorld.set(world, { route: 'publish', applied: new Map() });
-      }
+    inject: ['world'],
+    apply(ctx) {
+      const world = ctx.world;
+      const explicitAssets = ctx.get('assets', false) as AssetRegistry | undefined;
+      const disposeDecoders = leaseWaterAssetDecoders(explicitAssets);
+      const runtime = mountWaterSceneCore(world, {
+        isReplicaWorld: false,
+        explicitAssets,
+        publishFluidImpulses: options.fluidImpulses === 'publish',
+      });
 
-      const releaseBuoyancy = installWaterBuoyancy(world, system, (entity) =>
-        waterSceneSnapshot(world, entity),
-      );
-      const releaseProbes = installWaterContactProbes(world, system, (entity) =>
-        waterSceneSnapshot(world, entity),
-      );
-      context.effect(() => () => releaseBuoyancy(), 'water/buoyancy-lifecycle');
-      context.effect(() => () => releaseProbes(), 'water/contact-probes-lifecycle');
+      const collisionHostPrepSystem = defineSystem({
+        name: 'waterSceneCollisionHostPrep',
+        before: [PropagateTransformsFixed, PhysicsSync],
+        queries: [],
+        fn: () => runtime.prepareCollisionHosts(),
+      });
 
       const collisionSystem = defineSystem({
         name: 'waterSceneCollisionReconcile',
@@ -716,920 +2197,68 @@ export function waterScenePlugin(options: WaterScenePluginOptions = {}): Plugin 
         after: [PhysicsSync],
         before: [WaterBuoyancy, PhysicsSimulation],
         queries: [],
-        fn: () => reconcileWaterSceneCollisions(world, system, status),
+        fn: () => runtime.reconcileFixedCollisions(),
       });
-      const reconcileSystem = defineSystem({
+
+      const sceneReconcileSystem = defineSystem({
         name: 'waterSceneReconcile',
         sets: [WaterSceneReconcile],
         after: [PropagateTransforms],
         queries: [],
-        fn: () => {
-          if (!lifecycleByWorld.get(world)?.disposing) {
-            reconcileWaterScene(world, access, system, status);
-          }
-        },
+        fn: () => runtime.reconcileUpdate(),
       });
+
+      world.addSystem(FixedUpdate, collisionHostPrepSystem).unwrap();
       world.addSystem(FixedUpdate, collisionSystem).unwrap();
-      world.addSystem(Update, reconcileSystem).unwrap();
-      state.systems = [
-        [FixedUpdate, collisionSystem],
-        [Update, reconcileSystem],
-      ];
-      context.effect(() => () => disposeWaterScene(world, system), 'water/scene-lifecycle');
-    },
-  };
-}
-
-export function installWaterRenderWorld(world: World, assets: AssetRegistry): ReceivedWorldSystems {
-  const releaseDecoders = leaseWaterDecoders(assets);
-  const { status, access, system } = mountWaterSceneCore(world, assets);
-  fluidRoutesByWorld.set(world, { route: 'receive', applied: new Map() });
-  return {
-    reconcile: () => {
-      if (!lifecycleByWorld.get(world)?.disposing) {
-        reconcileWaterScene(world, access, system, status);
-      }
-    },
-    dispose: async () => {
-      disposeWaterScene(world, system);
-      releaseDecoders();
-    },
-  };
-}
-
-function syncSingleBodyCollision(
-  world: World,
-  physics: PhysicsWorld,
-  state: SceneLifecycleState,
-  guid: string,
-  mount: BodyMountRecord,
-  snapshot: WaterBodySnapshot,
-): WaterSceneCollisionFailure | undefined {
-  const collisionRevision = snapshot.collisionGeneration ?? snapshot.sceneGeneration;
-  const collisionSignature = `${collisionRevision}:${snapshot.asset.collision.enabled}`;
-  const { entity } = mount;
-  if (mount.collisionSignature === collisionSignature && physics.hasBody(entity)) {
-    return undefined;
-  }
-  const fail = (
-    stage: WaterSceneCollisionFailure['stage'],
-    reason: string,
-    code?: string,
-  ): WaterSceneCollisionFailure => ({
-    entity,
-    bodyGuid: guid,
-    stage,
-    reason,
-    ...(code ? { code } : {}),
-  });
-
-  if (!world.hasComponent(entity, RigidBody) && !world.hasComponent(entity, Collider)) {
-    const added = world.addComponent(entity, {
-      component: RigidBody,
-      data: { type: RigidBodyTypeValue.static },
-    });
-    if (!added.ok) return fail('prepare', String(added.error));
-  }
-  if (
-    !physics.hasBody(entity) ||
-    !physics.prepareDerivedShapeCandidate ||
-    !physics.admitDerivedShapeCandidate
-  ) {
-    return undefined;
-  }
-
-  const candidateResult = buildWaterPhysicsCandidateInput({
-    entity,
-    sourceKey: `water:${guid}`,
-    revision: collisionRevision,
-    body: snapshot.asset,
-    bodyWorldMatrixM: snapshot.worldMatrixM,
-    exclusionVolumes: snapshot.exclusionVolumes,
-  });
-  if (!candidateResult.ok) {
-    return fail('cook', candidateResult.error.hint, candidateResult.error.code);
-  }
-
-  const { bodyType: _unusedBodyType, ...candidateInput } = candidateResult.value;
-  const prepared = physics.prepareDerivedShapeCandidate(candidateInput);
-  if (!prepared.ok) return fail('prepare', prepared.error.message, prepared.error.code);
-  const admitted = physics.admitDerivedShapeCandidate(prepared.value);
-  if (!admitted.ok) return fail('admit', admitted.error.message, admitted.error.code);
-
-  state.bodies.set(guid, { ...mount, collisionSignature });
-  return undefined;
-}
-
-export function reconcileWaterSceneCollisions(
-  world: World,
-  water: WaterSystem,
-  status?: WaterSceneStatus,
-): void {
-  if (fixedStepIsDeferred(world) || !world.hasResource(PhysicsWorldResource)) return;
-  const state = lifecycleByWorld.get(world);
-  if (!state || state.disposing) return;
-  const physics = world.getResource<PhysicsWorld>(PhysicsWorldResource);
-  if (!physics.prepareDerivedShapeCandidate || !physics.admitDerivedShapeCandidate) return;
-
-  const failures: WaterSceneCollisionFailure[] = [];
-  for (const [guid, mount] of state.bodies) {
-    const bodySnapshot = water.snapshot(guid);
-    const failure = bodySnapshot
-      ? syncSingleBodyCollision(world, physics, state, guid, mount, bodySnapshot)
-      : undefined;
-    if (failure) failures.push(failure);
-  }
-  if (status) {
-    status.waterCollisionFailures = publishFrozenList(
-      status.waterCollisionFailures,
-      failures,
-      sameCollisionFailure,
-    );
-  }
-}
-
-export function intersectWaterTerrainProvidersWithZones(
-  zones: readonly {
-    readonly guid: string;
-    readonly boundsXZ: {
-      readonly minM: readonly [number, number];
-      readonly maxM: readonly [number, number];
-    };
-  }[],
-  providers: readonly WaterZoneTerrainProviderInput[],
-): ReadonlyMap<string, readonly WaterZoneTerrainProviderInput[]> {
-  const matchedByZone = new Map<string, WaterZoneTerrainProviderInput[]>();
-  if (zones.length === 0 || providers.length === 0) return matchedByZone;
-  for (const zone of [...zones].sort((left, right) => left.guid.localeCompare(right.guid))) {
-    const overlapping = providers
-      .filter((provider) => doBoundsOverlapXZ(provider.boundsXZ, zone.boundsXZ))
-      .sort((left, right) => left.entity - right.entity);
-    if (overlapping.length > 0) matchedByZone.set(zone.guid, overlapping);
-  }
-  return matchedByZone;
-}
-
-function collectActiveZones(
-  state: SceneLifecycleState,
-  world: World,
-  assets: WaterSceneAssetAccess,
-  status: WaterSceneStatus | undefined,
-  readWorldMatrix: (entity: EntityHandle) => readonly number[],
-): Map<string, ZoneRecord> {
-  const previousZones = state.zones;
-  const nextZones = new Map<string, ZoneRecord>();
-  const seenGuids = new Set<string>();
-  const duplicateGuids: string[] = [];
-  const invalidTransforms: string[] = [];
-
-  forEachComponentSpan(world, WaterZoneInstance, (entity, index, columns) => {
-    const handle = columns.zone.get(index) as AssetHandle<'water-zone'>;
-    const guid = assets.sourceGuid(handle);
-    const version = assets.version(handle);
-    const payload = assets.read(handle);
-    if (!guid || version === undefined || payload?.kind !== 'water-zone') return;
-    if (seenGuids.has(guid)) {
-      duplicateGuids.push(guid);
-      nextZones.delete(guid);
-      return;
-    }
-    seenGuids.add(guid);
-
-    const worldMatrixM = readWorldMatrix(entity);
-    if (!isValidWorldMatrix(worldMatrixM)) {
-      invalidTransforms.push(`scene-entity:${entity}`);
-      return;
-    }
-
-    const previousVersion = state.zoneVersions.get(guid);
-    const unchanged =
-      previousVersion?.handle === handle &&
-      previousVersion.version === version &&
-      areWorldMatricesEqual(previousVersion.worldMatrixM, worldMatrixM);
-    const generation = unchanged
-      ? previousVersion.generation
-      : (previousVersion?.generation ?? 0) + 1;
-    const frozenMatrix = unchanged ? previousVersion.worldMatrixM : freezeWorldMatrix(worldMatrixM);
-    if (!unchanged) {
-      state.zoneVersions.set(guid, { handle, version, generation, worldMatrixM: frozenMatrix });
-    }
-    const zoneAsset = payload as WaterZoneAsset;
-    const previousRecord = previousZones.get(guid);
-    const zoneRecord =
-      unchanged && previousRecord?.generation === generation && previousRecord.asset === zoneAsset
-        ? previousRecord
-        : {
-            handle,
-            guid,
-            generation,
-            version,
-            worldMatrixM: frozenMatrix,
-            asset: zoneAsset,
-          };
-    nextZones.set(guid, zoneRecord);
-  });
-
-  if (status) {
-    status.duplicateZoneAssetGuids = publishSortedStrings(
-      status.duplicateZoneAssetGuids,
-      duplicateGuids,
-    );
-    status.invalidZoneTransforms = publishSortedStrings(
-      status.invalidZoneTransforms,
-      invalidTransforms,
-    );
-  }
-  return nextZones;
-}
-
-function reconcileZonesAndTerrain(
-  state: SceneLifecycleState,
-  world: World,
-  assets: WaterSceneAssetAccess,
-  water: WaterSystem,
-  status: WaterSceneStatus | undefined,
-  readWorldMatrix: (entity: EntityHandle) => readonly number[],
-): void {
-  const previousZones = state.zones;
-  const nextZones = collectActiveZones(state, world, assets, status, readWorldMatrix);
-  const zonesIdentical =
-    previousZones.size === nextZones.size &&
-    [...previousZones].every(([guid, record]) => nextZones.get(guid) === record);
-  if (!zonesIdentical) {
-    state.zones = nextZones;
-    state.enumeratedZones =
-      nextZones.size === 0
-        ? EMPTY_FROZEN_LIST
-        : Object.freeze(
-            [...nextZones.values()].map(({ guid, generation, asset }) =>
-              Object.freeze({ guid, generation, asset }),
-            ),
-          );
-  }
-
-  const zoneBoundsByGuid = new Map<string, BoundsXZ>();
-  for (const zone of state.zones.values()) {
-    const halfSpanX = zone.asset.extentM.spanXM / 2;
-    const halfSpanZ = zone.asset.extentM.spanZM / 2;
-    const bounds = computeTransformedBoundsXZ(
-      zone.worldMatrixM,
-      -halfSpanX,
-      -halfSpanZ,
-      halfSpanX,
-      halfSpanZ,
-    );
-    if (bounds) zoneBoundsByGuid.set(zone.guid, bounds);
-  }
-
-  const readyTerrains: WaterZoneTerrainProviderInput[] = [];
-  const pendingTerrainBounds: BoundsXZ[] = [];
-  const liveTerrainEntities = new Set<number>();
-
-  forEachComponentSpan(world, WaterTerrainProvider, (entity, index, columns) => {
-    const handle = columns.terrain.get(index) as AssetHandle<'terrain'>;
-    const matrix = readWorldMatrix(entity);
-    liveTerrainEntities.add(entity);
-
-    const guid = assets.sourceGuid(handle);
-    const version = assets.version(handle);
-    const payload = guid && version !== undefined ? assets.read(handle) : undefined;
-    if (
-      !guid ||
-      version === undefined ||
-      payload?.kind !== 'terrain' ||
-      !terrainTranslationValid(payload as TerrainAsset, matrix)
-    ) {
-      const retainedBounds =
-        state.terrainBounds.get(entity) ??
-        (isValidWorldMatrix(matrix)
-          ? {
-              minM: [matrix[12] ?? 0, matrix[14] ?? 0] as [number, number],
-              maxM: [matrix[12] ?? 0, matrix[14] ?? 0] as [number, number],
-            }
-          : undefined);
-      if (retainedBounds) pendingTerrainBounds.push(retainedBounds);
-      return;
-    }
-
-    const terrain = payload as TerrainAsset;
-    const bounds = computeTransformedBoundsXZ(
-      matrix,
-      0,
-      0,
-      (terrain.columns - 1) * terrain.spacing,
-      (terrain.rows - 1) * terrain.spacing,
-    );
-    if (bounds) {
-      state.terrainBounds.set(entity, bounds);
-      readyTerrains.push({
-        entity,
-        terrainGuid: guid,
-        terrainVersion: version,
-        worldMatrixM: matrix,
-        boundsXZ: bounds,
-        terrainAsset: terrain,
-      });
-    }
-  });
-
-  for (const entity of state.terrainBounds.keys()) {
-    if (!liveTerrainEntities.has(entity)) state.terrainBounds.delete(entity);
-  }
-
-  const providersByZone =
-    readyTerrains.length > 0 && zoneBoundsByGuid.size > 0
-      ? intersectWaterTerrainProvidersWithZones(
-          [...zoneBoundsByGuid].map(([guid, boundsXZ]) => ({ guid, boundsXZ })),
-          readyTerrains,
-        )
-      : undefined;
-  for (const [zoneGuid, zone] of state.zones) {
-    const zoneBounds = zoneBoundsByGuid.get(zoneGuid);
-    const hasPendingTerrain =
-      zoneBounds !== undefined &&
-      pendingTerrainBounds.some((pendingBounds) => doBoundsOverlapXZ(pendingBounds, zoneBounds));
-    if (hasPendingTerrain) {
-      water.markZoneGroundInputsPending(zoneGuid, zone.generation);
-    } else {
-      water.reconcileZoneGroundInputs(
-        zoneGuid,
-        zone.generation,
-        providersByZone?.get(zoneGuid) ?? EMPTY_FROZEN_LIST,
+      world.addSystem(Update, sceneReconcileSystem).unwrap();
+      const disposeBuoyancy = installWaterBuoyancy(world, runtime.water, (entity) =>
+        runtime.water.snapshotByEntity(entity),
       );
-    }
-  }
+      const disposeBuoyancySplashSub =
+        options.fluidImpulses === 'publish'
+          ? subscribeWaterBuoyancyEvents(world, {
+              onEnteredWater: (evt) => runtime.enqueueFluidSplashEvent(evt),
+              onExitedWater: (evt) => runtime.enqueueFluidSplashEvent(evt),
+            })
+          : () => {};
 
-  if (previousZones !== state.zones) {
-    for (const zoneGuid of previousZones.keys()) {
-      if (!state.zones.has(zoneGuid)) {
-        water.unobserveZoneGround(zoneGuid);
-        water.retireWaterMeshZone(zoneGuid);
-      }
-    }
-  }
-}
-
-function computeVerticesAabbXZ(vertices: ArrayLike<number>, matrix: readonly number[]): BoundsXZ {
-  let minX = Infinity;
-  let minZ = Infinity;
-  let maxX = -Infinity;
-  let maxZ = -Infinity;
-
-  for (let index = 0; index + 2 < vertices.length; index += 3) {
-    const x = Number(vertices[index]);
-    const y = Number(vertices[index + 1]);
-    const z = Number(vertices[index + 2]);
-    const worldX =
-      (matrix[0] ?? 0) * x + (matrix[4] ?? 0) * y + (matrix[8] ?? 0) * z + (matrix[12] ?? 0);
-    const worldZ =
-      (matrix[2] ?? 0) * x + (matrix[6] ?? 0) * y + (matrix[10] ?? 0) * z + (matrix[14] ?? 0);
-    minX = Math.min(minX, worldX);
-    maxX = Math.max(maxX, worldX);
-    minZ = Math.min(minZ, worldZ);
-    maxZ = Math.max(maxZ, worldZ);
-  }
-  return { minM: [minX, minZ], maxM: [maxX, maxZ] };
-}
-
-export function waterExclusionIntersectsBody(
-  body: WaterBodyAsset,
-  bodyWorldMatrixM: readonly number[],
-  centerM: readonly number[],
-  halfExtentsM: readonly number[],
-  exclusionWorldMatrixM: readonly number[],
-): boolean {
-  if (
-    !isValidWorldMatrix(bodyWorldMatrixM) ||
-    !isValidWorldMatrix(exclusionWorldMatrixM) ||
-    centerM.length !== 3 ||
-    halfExtentsM.length !== 3
-  ) {
-    return false;
-  }
-  const prismParts = waterBodyQueryPrismParts(body);
-  if (!prismParts.ok) return false;
-
-  const [cx, cy, cz] = [Number(centerM[0]), Number(centerM[1]), Number(centerM[2])];
-  const [hx, hy, hz] = [Number(halfExtentsM[0]), Number(halfExtentsM[1]), Number(halfExtentsM[2])];
-
-  let offset = 0;
-  for (const signX of [-1, 1]) {
-    for (const signY of [-1, 1]) {
-      for (const signZ of [-1, 1]) {
-        scratchExclusionCorners[offset++] = cx + signX * hx;
-        scratchExclusionCorners[offset++] = cy + signY * hy;
-        scratchExclusionCorners[offset++] = cz + signZ * hz;
-      }
-    }
-  }
-  const exclusionBoxXZ = computeVerticesAabbXZ(scratchExclusionCorners, exclusionWorldMatrixM);
-  return prismParts.value.some((vertices) =>
-    doBoundsOverlapXZ(computeVerticesAabbXZ(vertices, bodyWorldMatrixM), exclusionBoxXZ),
-  );
-}
-
-function syncFluidImpulses(
-  world: World,
-  water: WaterSystem,
-  entity: EntityHandle,
-  instanceId: string,
-): void {
-  const routeState = fluidRoutesByWorld.get(world);
-  if (!routeState) return;
-  if (routeState.route === 'publish') {
-    const pendingImpulses = water.fluid.takePendingImpulses(instanceId);
-    const existing = world.hasComponent(entity, WaterFluidImpulseStream)
-      ? world.get(entity, WaterFluidImpulseStream)
-      : undefined;
-    if (existing === undefined) {
-      world.addComponent(entity, { component: WaterFluidImpulseStream, data: {} }).unwrap();
-    }
-    if (pendingImpulses.length === 0) return;
-    const prevSeq = existing?.ok ? existing.value.sequence : 0;
-    const prevRows = existing?.ok ? existing.value.rows : [];
-    world
-      .set(entity, WaterFluidImpulseStream, {
-        sequence: (prevSeq + pendingImpulses.length) >>> 0,
-        rows: appendImpulseRows(prevRows, pendingImpulses),
-      })
-      .unwrap();
-    return;
-  }
-
-  if (!world.hasComponent(entity, WaterFluidImpulseStream)) return;
-  const stream = world.get(entity, WaterFluidImpulseStream);
-  if (!stream.ok) return;
-  const fresh = freshImpulses(
-    stream.value.sequence,
-    stream.value.rows,
-    routeState.applied.get(entity),
-  );
-  routeState.applied.set(entity, stream.value.sequence);
-  for (const impulse of fresh) water.fluid.enqueueImpulse(instanceId, impulse);
-}
-
-function reconcileFluidSimulations(
-  world: World,
-  assets: WaterSceneAssetAccess,
-  water: WaterSystem,
-  status?: WaterSceneStatus,
-): void {
-  const fluidInputs: WaterFluidInstanceInput[] = [];
-  const fluidTargets: { readonly entity: EntityHandle; readonly instanceId: string }[] = [];
-  forEachComponentSpan(world, WaterFluidSimulation, (entity, index, columns) => {
-    const handle = columns.recipe.get(index) as AssetHandle<'water-simulation-recipe'>;
-    const recipeGuid = assets.sourceGuid(handle);
-    const recipeVersion = assets.version(handle);
-    const recipe = assets.read(handle);
-    if (
-      !recipeGuid ||
-      recipeVersion === undefined ||
-      recipe?.kind !== 'water-simulation-recipe' ||
-      recipe.system !== 'fluid-simulation'
-    ) {
-      return;
-    }
-    const bodyGuid = `scene-entity:${Number(columns.body[index])}`;
-    const bodySnapshot = water.snapshot(bodyGuid);
-    if (!bodySnapshot) return;
-
-    const matrix = readEntityWorldMatrix(world, entity);
-    const waveFoamCenterM = world.get(entity, WaterFluidSimulation).unwrap().waveFoamCenterM;
-    const noiseKind =
-      assets.referenceKind?.(recipe.impulseNoiseGuid) === 'gpu-texture' ? 'gpu-texture' : 'texture';
-    const impulseNoiseDependency = assets.dependency?.(recipe.impulseNoiseGuid, noiseKind) ?? {
-      guid: recipe.impulseNoiseGuid,
-      kind: noiseKind,
-      status: 'unavailable' as const,
-    };
-    const instanceId = `scene-entity:${entity}`;
-    fluidTargets.push({ entity, instanceId });
-    fluidInputs.push({
-      instanceId,
-      recipeGuid,
-      recipeVersion: String(recipeVersion),
-      recipe: recipe as WaterFluidRecipe,
-      bodyGuid,
-      bodyGeneration: bodySnapshot.sceneGeneration,
-      centerM: [Number(matrix[12]), Number(matrix[13]), Number(matrix[14])],
-      waveFoamCenterM: [
-        Number(waveFoamCenterM[0]),
-        Number(waveFoamCenterM[1]),
-        Number(waveFoamCenterM[2]),
-      ],
-      enabled: columns.enabled[index] !== 0,
-      resetRevision: Number(columns.resetRevision[index]),
-      impulseNoiseDependency,
-    });
-  });
-
-  const reconcileResult = water.fluid.reconcile(fluidInputs);
-  for (const target of fluidTargets) {
-    syncFluidImpulses(world, water, target.entity, target.instanceId);
-  }
-  if (status) {
-    status.waterFluidFailures = publishFrozenList(
-      status.waterFluidFailures,
-      reconcileResult.ok ? EMPTY_FROZEN_LIST : [reconcileResult.error],
-      sameFluidFailure,
-    );
-  }
-}
-
-function collectDesiredBodies(
-  world: World,
-  assets: WaterSceneAssetAccess,
-  readWorldMatrix: (entity: EntityHandle) => readonly number[],
-) {
-  const invalidBodyTransforms: string[] = [];
-  const unsupportedCustomParticipation: string[] = [];
-  const liveBodyEntities = new Set<number>();
-  const desiredBodies = new Map<string, DesiredBodyTarget>();
-
-  forEachComponentSpan(world, WaterBodyInstance, (entity, index, columns) => {
-    const bodyId = `scene-entity:${entity}`;
-    const handle = columns.body.get(index) as AssetHandle<'water-body'>;
-    const sourceAssetGuid = assets.sourceGuid(handle);
-    const version = assets.version(handle);
-    const payload = assets.read(handle);
-    if (!sourceAssetGuid || version === undefined || payload?.kind !== 'water-body') return;
-
-    const bodyAsset = payload as WaterBodyAsset;
-    if (
-      bodyAsset.type === 'custom' &&
-      bodyAsset.flags.affectsWaterInfo &&
-      !(bodyAsset.customMeshOverrideGuid && bodyAsset.waterInfoMeshGuid)
-    ) {
-      unsupportedCustomParticipation.push(bodyId);
-    }
-
-    const worldMatrixM = readWorldMatrix(entity);
-    if (!isValidWorldMatrix(worldMatrixM)) {
-      invalidBodyTransforms.push(bodyId);
-      return;
-    }
-
-    liveBodyEntities.add(entity);
-    desiredBodies.set(bodyId, {
-      entity,
-      handle,
-      sourceAssetGuid,
-      version,
-      payload: bodyAsset,
-      worldMatrixM,
-      exclusions: [],
-      dependencies: EMPTY_FROZEN_LIST,
-      publication: assets.publication?.(handle),
-    });
-  });
-
-  return {
-    desiredBodies,
-    liveBodyEntities,
-    invalidBodyTransforms,
-    unsupportedCustomParticipation,
+      ctx.effect(
+        () => () => {
+          disposeBuoyancySplashSub();
+          disposeBuoyancy();
+          world.removeSystem(FixedUpdate, collisionHostPrepSystem);
+          world.removeSystem(FixedUpdate, collisionSystem);
+          world.removeSystem(Update, sceneReconcileSystem);
+          runtime.dispose();
+          disposeDecoders();
+        },
+        'water/scene-plugin',
+      );
+    },
   };
-}
-
-function collectSceneExclusions(
-  world: World,
-  desiredBodies: Map<string, DesiredBodyTarget>,
-  liveBodyEntities: ReadonlySet<number>,
-  readWorldMatrix: (entity: EntityHandle) => readonly number[],
-) {
-  const invalidExclusionTransforms: string[] = [];
-  const invalidExclusionBodyEntities: string[] = [];
-
-  forEachComponentSpan(world, WaterExclusionVolume, (entity, index, columns) => {
-    const exclusionId = `scene-entity:${entity}`;
-    const volume = world.get(entity, WaterExclusionVolume).unwrap();
-    const matrix = readWorldMatrix(entity);
-    if (
-      !isValidWorldMatrix(matrix) ||
-      !isFiniteSlice(volume.centerM, 3) ||
-      !isFiniteSlice(volume.halfExtentsM, 3, true)
-    ) {
-      invalidExclusionTransforms.push(exclusionId);
-      return;
-    }
-
-    const targetBodies = volume.waterBodies;
-    for (let i = 0; i < targetBodies.length; i++) {
-      const targetEntity = Number(targetBodies[i]);
-      if (!liveBodyEntities.has(targetEntity)) {
-        invalidExclusionBodyEntities.push(`${exclusionId}->scene-entity:${targetEntity}`);
-      }
-    }
-
-    const centerM: [number, number, number] = [
-      Number(volume.centerM[0]),
-      Number(volume.centerM[1]),
-      Number(volume.centerM[2]),
-    ];
-    const halfExtentsM: [number, number, number] = [
-      Number(volume.halfExtentsM[0]),
-      Number(volume.halfExtentsM[1]),
-      Number(volume.halfExtentsM[2]),
-    ];
-    const isAdditive = columns.mode[index] === WaterExclusionMode.addListedBodiesToExclusion;
-    let frozenMatrix: readonly number[] | undefined;
-
-    for (const desired of desiredBodies.values()) {
-      const listed = arrayLikeIncludes(targetBodies, desired.entity);
-      if (
-        (isAdditive ? listed : !listed) &&
-        waterExclusionIntersectsBody(
-          desired.payload,
-          desired.worldMatrixM,
-          centerM,
-          halfExtentsM,
-          matrix,
-        )
-      ) {
-        frozenMatrix ??= freezeWorldMatrix(matrix);
-        desired.exclusions.push({ entity, centerM, halfExtentsM, worldMatrixM: frozenMatrix });
-      }
-    }
-  });
-
-  for (const desired of desiredBodies.values()) {
-    if (desired.exclusions.length > 1) {
-      desired.exclusions.sort((left, right) => left.entity - right.entity);
-    }
-  }
-  return { invalidExclusionTransforms, invalidExclusionBodyEntities };
 }
 
 /**
- * Zero-allocation deep numeric equality for `WaterExclusionVolumeSnapshot[]`, fixing in-place
- * translation/rotation/scale/extents edits (`WaterBodyExclusionVolume.cpp:203-246`).
+ * Installs read-only Water scene reconciliation onto a Split-Worker Render `replicaWorld`.
  */
-function areExclusionVolumesEqual(
-  previousList: readonly WaterExclusionVolumeSnapshot[],
-  nextList: readonly WaterExclusionVolumeSnapshot[],
-): boolean {
-  if (previousList.length !== nextList.length) return false;
-  for (let i = 0; i < previousList.length; i++) {
-    const left = previousList[i];
-    const right = nextList[i];
-    if (
-      !left ||
-      !right ||
-      left.entity !== right.entity ||
-      !areSlicesEqual(left.centerM, right.centerM) ||
-      !areSlicesEqual(left.halfExtentsM, right.halfExtentsM) ||
-      !areSlicesEqual(left.worldMatrixM, right.worldMatrixM)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function applyDesiredBodies(
-  state: SceneLifecycleState,
-  water: WaterSystem,
-  desiredBodies: Map<string, DesiredBodyTarget>,
-): void {
-  for (const [bodyId, desired] of desiredBodies) {
-    const currentMount = state.bodies.get(bodyId);
-    const currentSnapshot = water.snapshot(bodyId);
-    const bodyCoreUnchanged =
-      currentMount !== undefined &&
-      currentSnapshot !== undefined &&
-      currentMount.handle === desired.handle &&
-      currentMount.version === desired.version &&
-      currentMount.sourceAssetGuid === desired.sourceAssetGuid &&
-      areWorldMatricesEqual(currentSnapshot.worldMatrixM, desired.worldMatrixM) &&
-      currentMount.dependencies.length === desired.dependencies.length &&
-      currentMount.dependencies.every(
-        (dep, i) =>
-          dep.status === desired.dependencies[i]?.status &&
-          dep.payload === desired.dependencies[i]?.payload,
-      );
-
-    if (!bodyCoreUnchanged) {
-      const reloadResult = water.hotReloadBody(
-        bodyId,
-        String(desired.version),
-        desired.payload,
-        desired.sourceAssetGuid,
-        desired.worldMatrixM,
-        desired.exclusions,
-        desired.dependencies,
-        desired.publication,
-        desired.entity,
-      );
-      if (reloadResult.ok) {
-        state.bodies.set(bodyId, {
-          entity: desired.entity,
-          handle: desired.handle,
-          sourceAssetGuid: desired.sourceAssetGuid,
-          version: desired.version,
-          dependencies: reloadResult.value.dependencies,
-        });
-      }
-    } else if (
-      currentSnapshot &&
-      !areExclusionVolumesEqual(currentSnapshot.exclusionVolumes, desired.exclusions)
-    ) {
-      water.setExclusionVolumes(bodyId, desired.exclusions);
-    }
-  }
-
-  for (const bodyId of state.bodies.keys()) {
-    if (!desiredBodies.has(bodyId)) {
-      water.unmountBody(bodyId);
-      state.bodies.delete(bodyId);
-    }
-  }
-}
-
-export function reconcileWaterScene(
+export const installWaterRenderWorld: InstallReceivedWorldSystems = (
   world: World,
-  assets: WaterSceneAssetAccess,
-  water: WaterSystem,
-  status?: WaterSceneStatus,
-  readWorldMatrix?: (entity: number) => readonly number[],
-): void {
-  const state = lifecycleByWorld.get(world);
-  if (!state) return;
-  const resolveWorldMatrix: (entity: EntityHandle) => readonly number[] =
-    readWorldMatrix ?? ((entity) => readEntityWorldMatrix(world, entity));
-
-  reconcileZonesAndTerrain(state, world, assets, water, status, resolveWorldMatrix);
-  const { desiredBodies, liveBodyEntities, invalidBodyTransforms, unsupportedCustomParticipation } =
-    collectDesiredBodies(world, assets, resolveWorldMatrix);
-
-  if (assets.syncWaterGeometryMeshes || assets.syncBodyDependencies) {
-    const meshGuids = new Set<string>();
-    const dependencyRefs = new Map<string, { guid: string; kind: string }>();
-    for (const desired of desiredBodies.values()) {
-      for (const ref of waterBodyReferences(desired.payload, 'scene')) {
-        if (ref.kind === 'mesh') meshGuids.add(ref.guid);
-        else dependencyRefs.set(`${ref.kind}:${ref.guid}`, { guid: ref.guid, kind: ref.kind });
-      }
-    }
-    for (const zone of state.zones.values()) {
-      if (zone.asset.farMaterialGuid) {
-        dependencyRefs.set(`material:${zone.asset.farMaterialGuid}`, {
-          guid: zone.asset.farMaterialGuid,
-          kind: 'material',
-        });
-      }
-    }
-    assets.syncWaterGeometryMeshes?.(
-      meshGuids.size === 0 ? EMPTY_FROZEN_LIST : [...meshGuids].sort(),
-    );
-    assets.syncBodyDependencies?.(
-      dependencyRefs.size === 0 ? EMPTY_FROZEN_LIST : [...dependencyRefs.values()],
-    );
-  }
-  for (const desired of desiredBodies.values()) {
-    desired.dependencies = collectBodyDependencies(desired.payload, assets);
-  }
-
-  const { invalidExclusionTransforms, invalidExclusionBodyEntities } = collectSceneExclusions(
-    world,
-    desiredBodies,
-    liveBodyEntities,
-    resolveWorldMatrix,
-  );
-  applyDesiredBodies(state, water, desiredBodies);
-  reconcileFluidSimulations(world, assets, water, status);
-
-  if (status) {
-    status.invalidBodyTransforms = publishSortedStrings(
-      status.invalidBodyTransforms,
-      invalidBodyTransforms,
-    );
-    status.invalidExclusionTransforms = publishSortedStrings(
-      status.invalidExclusionTransforms,
-      invalidExclusionTransforms,
-    );
-    status.invalidExclusionBodyEntities = publishSortedStrings(
-      status.invalidExclusionBodyEntities,
-      invalidExclusionBodyEntities,
-    );
-    status.unsupportedCustomParticipation = publishSortedStrings(
-      status.unsupportedCustomParticipation,
-      unsupportedCustomParticipation,
-    );
-    if (status.waterGeometryRecookRequired.length !== 0) {
-      status.waterGeometryRecookRequired = EMPTY_FROZEN_LIST;
-    }
-  }
-}
-
-export function registryWaterMaterialReference(
   assets: AssetRegistry,
-  guid: string,
-): WaterMaterialResolution {
-  const handle = runtimeAssetReference(assets, guid);
-  if (handle === undefined) return { kind: 'unavailable' };
-  const readResult = assets.read(handle as AssetHandle);
-  if (!readResult.ok || (readResult.value as Asset).kind !== 'material') {
-    return { kind: readResult.ok ? 'invalid-kind' : 'unavailable' };
-  }
-
-  const materialAsset = readResult.value as Extract<Asset, { kind: 'material' }>;
-  const projection = assets.getMaterialProjectionForPayload(materialAsset);
-  const publishedPasses = projection?.passes.flatMap((projectedPass) => {
-    const authoredPass = materialAsset.passes?.find((entry) => entry.name === projectedPass.name);
-    const lightMode = authoredPass ? materialPassLightMode(authoredPass) : undefined;
-    return lightMode
-      ? [
-          {
-            lightMode,
-            abis: projectedPass.programs.flatMap((program) => (program.abi ? [program.abi] : [])),
-          },
-        ]
-      : [];
+): ReceivedWorldSystems => {
+  const disposeDecoders = leaseWaterAssetDecoders(assets);
+  const runtime = mountWaterSceneCore(world, {
+    isReplicaWorld: true,
+    explicitAssets: assets,
   });
 
   return {
-    kind: 'valid',
-    asset: materialAsset,
-    ...(publishedPasses === undefined ? {} : { publishedPasses }),
+    reconcile(): void {
+      runtime.reconcileUpdate();
+    },
+    dispose(): Promise<void> | undefined {
+      runtime.dispose();
+      disposeDecoders();
+      return undefined;
+    },
   };
-}
-
-const getWaterSystemResource = (world: World): WaterSystem | undefined =>
-  world.hasResource(WATER_SYSTEM_RESOURCE) ? world.getResource(WATER_SYSTEM_RESOURCE) : undefined;
-
-const unboundWaterSystemError = (): Result<never, WaterError> =>
-  err({ code: 'zone-unbound', expected: 'WaterSystem resource', hint: 'install waterScenePlugin' });
-
-export function waterSceneSnapshot(world: World, entity: number): WaterBodySnapshot | undefined {
-  return getWaterSystemResource(world)?.snapshot(`scene-entity:${entity}`);
-}
-
-export function waterSceneZoneSnapshot(world: World, zoneGuid: string) {
-  return getWaterSystemResource(world)
-    ?.zoneSnapshots()
-    .find((zone) => zone.guid === zoneGuid);
-}
-
-export function waterSceneZoneGround(world: World, zoneGuid: string) {
-  return getWaterSystemResource(world)?.zoneGroundSnapshot(zoneGuid);
-}
-
-export function invalidateWaterSceneZoneGround(
-  world: World,
-  zoneGuid: string,
-  zoneGeneration: number,
-): Result<unknown, WaterError> {
-  return (
-    getWaterSystemResource(world)?.invalidateZoneGround(zoneGuid, zoneGeneration) ??
-    unboundWaterSystemError()
-  );
-}
-
-export function acceptWaterSceneZoneGround(
-  world: World,
-  zoneGuid: string,
-  groundGeneration: number,
-): Result<boolean, WaterError> {
-  return (
-    getWaterSystemResource(world)?.acceptZoneGround(zoneGuid, groundGeneration) ??
-    unboundWaterSystemError()
-  );
-}
-
-export function waterSceneBuildMeshView(
-  world: World,
-  zoneGuid: string,
-  view: WaterMeshViewInput,
-): Result<WaterZoneMeshPublication, WaterError> {
-  const zone = waterSceneZoneSnapshot(world, zoneGuid);
-  if (!zone) {
-    return err({
-      code: 'zone-unbound',
-      expected: `mounted WaterZone ${zoneGuid}`,
-      hint: 'spawn WaterZoneInstance first',
-    });
-  }
-  return world
-    .getResource(WATER_SYSTEM_RESOURCE)
-    .buildZoneMeshView(zone.guid, zone.generation, zone.asset, view);
-}
-
-export function waterSceneBuildMeshViews(
-  world: World,
-  view: WaterMeshViewInput,
-): readonly WaterZoneMeshPublication[] {
-  const waterSystem = getWaterSystemResource(world);
-  if (!waterSystem) return EMPTY_FROZEN_LIST;
-  return waterSystem.zoneSnapshots().flatMap((zone) => {
-    const built = waterSystem.buildZoneMeshView(zone.guid, zone.generation, zone.asset, view);
-    return built.ok ? [built.value] : [];
-  });
-}
-
-export function waterSceneMeshView(
-  world: World,
-  zoneGuid: string,
-  viewId: string,
-): WaterZoneMeshPublication | undefined {
-  return getWaterSystemResource(world)?.zoneMeshView(zoneGuid, viewId);
-}
+};

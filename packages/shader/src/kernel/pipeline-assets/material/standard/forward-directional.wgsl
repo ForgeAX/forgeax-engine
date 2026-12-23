@@ -5,6 +5,7 @@
       let spec_energy = 1.0;
       var solar_trans = vec3<f32>(1.0);
       let l = -light.direction_intensity.xyz;
+      let to_l = vec3<f32>(0.0);
       let spec_l = l;
       let _needs_dir_sh = __FX_TPL_1__;
       if (_needs_dir_sh && recv_shadow && (light.flags_meta.y & 1u) != 0u && u_view.light_meta.y != 0u) {

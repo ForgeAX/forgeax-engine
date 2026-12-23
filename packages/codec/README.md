@@ -49,7 +49,10 @@ publisher. The tarball contains the whole `pkg/` tree:
 The runtime transcoder uses Embind AOT invokers (`DYNAMIC_EXECUTION=0`,
 `EMBIND_AOT=1`), so its glue initializes without `eval` or `new Function` in
 hosts that restrict dynamic code execution. A host-specific WASM loader must
-still pass the imports supplied by the generated glue.
+still pass the imports supplied by the generated glue. The native factory build
+checks that the cached transcoder can register its bindings with dynamic function
+construction disabled. Older glue can share the same WASM bytes. Refresh a stale
+pair with `pnpm -F @forgeax/engine-codec fetch-wasm` or rebuild it locally.
 
 Native path-based targets select the `forgeax-native` bundler condition and call
 `await initBasisTranscoder(host)` through `@forgeax/engine/codec` before loading

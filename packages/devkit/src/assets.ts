@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, extname, relative, resolve } from 'node:path';
 import { decodeDocumentText } from '@forgeax/engine-codec';
@@ -53,7 +53,7 @@ import { createDefaultCloudCookers } from './cloud-cookers.js';
 import { verifyDist } from './dist.js';
 import { readEngineBuildCache } from './engine-authoring.js';
 import { enginePackageRuntimeIdentity, projectEngineSourceOptions } from './engine-binding.js';
-import { isFilesystemPathWithin } from './filesystem-path.js';
+import { isFilesystemPathWithin, writeFileAtomic } from './filesystem-path.js';
 import { DEFAULT_IMPORTERS } from './importers.js';
 import { commandError, readProjectFacts } from './project.js';
 import {
@@ -574,6 +574,146 @@ async function runScriptableSceneChecks(
   return resultsByPath;
 }
 
+const DIRECT_PACK_CHECK_CACHE_SCHEMA_VERSION = 1 as const;
+
+interface DirectPackCheckCacheDoc {
+  readonly schemaVersion: typeof DIRECT_PACK_CHECK_CACHE_SCHEMA_VERSION;
+  readonly passedKeys: readonly string[];
+}
+
+async function readDirectPackCheckCache(cacheFile: string): Promise<Set<string>> {
+  try {
+    const parsed = JSON.parse(
+      await readFile(cacheFile, 'utf8'),
+    ) as Partial<DirectPackCheckCacheDoc>;
+    if (
+      parsed?.schemaVersion === DIRECT_PACK_CHECK_CACHE_SCHEMA_VERSION &&
+      Array.isArray(parsed.passedKeys)
+    ) {
+      return new Set(parsed.passedKeys.filter((k): k is string => typeof k === 'string'));
+    }
+  } catch {
+    // Missing or unreadable cache; start fresh.
+  }
+  return new Set();
+}
+
+async function writeDirectPackCheckCache(
+  cacheFile: string,
+  keys: ReadonlySet<string>,
+): Promise<void> {
+  try {
+    await mkdir(dirname(cacheFile), { recursive: true });
+    await writeFileAtomic(
+      cacheFile,
+      JSON.stringify({
+        schemaVersion: DIRECT_PACK_CHECK_CACHE_SCHEMA_VERSION,
+        passedKeys: [...keys].slice(-4096),
+      } satisfies DirectPackCheckCacheDoc),
+    );
+  } catch {
+    // Best-effort cache write.
+  }
+}
+
+function resolveDirectPackCooker(
+  kind: string,
+  cookers: Map<string, NativeCooker>,
+  factories: ReadonlyMap<string, () => NativeCooker>,
+): NativeCooker | undefined {
+  const existing = cookers.get(kind);
+  if (existing !== undefined) return existing;
+  const created = factories.get(kind)?.();
+  if (created !== undefined) cookers.set(kind, created);
+  return created;
+}
+
+async function computeDirectPackCacheKey(
+  cooker: NativeCooker,
+  cookerIdentities: Map<string, string>,
+  pack: string,
+  sourceRevision: string,
+  asset: { readonly sourceKey: string; readonly kind: string },
+  cookInput: unknown,
+): Promise<string | undefined> {
+  let cookerId = cookerIdentities.get(cooker.key);
+  if (cookerId === undefined) {
+    cookerId = cooker.cacheIdentity ? await cooker.cacheIdentity() : '';
+    cookerIdentities.set(cooker.key, cookerId);
+  }
+  if (cookerId.length === 0) return undefined;
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        cooker.key,
+        cookerId,
+        pack,
+        sourceRevision,
+        asset.sourceKey,
+        asset.kind,
+        cookInput,
+      ]),
+    )
+    .digest('hex');
+}
+
+async function checkDirectPackDeclaration(args: {
+  readonly path: string;
+  readonly pack: string;
+  readonly sourceRevision: string;
+  readonly value: Parameters<typeof projectDirectPackJson>[0];
+  readonly cookers: Map<string, NativeCooker>;
+  readonly factories: ReadonlyMap<string, () => NativeCooker>;
+  readonly cookerIdentities: Map<string, string>;
+  readonly directCache: Set<string> | undefined;
+}): Promise<{
+  readonly checked: number;
+  readonly failures: AssetCheckFailure[];
+  readonly cacheDirty: boolean;
+}> {
+  const { path, pack, sourceRevision, value, cookers, factories, cookerIdentities, directCache } =
+    args;
+  const failures: AssetCheckFailure[] = [];
+  let checked = 0;
+  let cacheDirty = false;
+  for (const asset of projectDirectPackJson(value).assets) {
+    try {
+      const cooker = resolveDirectPackCooker(asset.kind, cookers, factories);
+      if (cooker === undefined) continue;
+      const cookInput = directPackCookInput(asset, path);
+      const cacheKey =
+        directCache === undefined
+          ? undefined
+          : await computeDirectPackCacheKey(
+              cooker,
+              cookerIdentities,
+              pack,
+              sourceRevision,
+              asset,
+              cookInput,
+            );
+      if (cacheKey !== undefined && directCache?.has(cacheKey)) {
+        checked++;
+        continue;
+      }
+      await cooker.cook(cookInput);
+      if (cacheKey !== undefined && directCache !== undefined) {
+        directCache.add(cacheKey);
+        cacheDirty = true;
+      }
+      checked++;
+    } catch (cause) {
+      failures.push({
+        pack,
+        key: asset.sourceKey,
+        kind: asset.kind,
+        message: messageOf(cause),
+      });
+    }
+  }
+  return { checked, failures, cacheDirty };
+}
+
 /** Dry-cook direct declarations and validate ScriptablePack scene outputs offline. */
 export async function checkProjectAssets(
   projectRoot: string,
@@ -582,16 +722,25 @@ export async function checkProjectAssets(
   options: {
     readonly sourceSnapshot?: ScriptablePackSourceSnapshot;
     readonly productCache?: ScriptablePackBuildProductCache;
+    readonly buildCacheRoot?: string;
   } = {},
 ) {
   const cookers = new Map<string, NativeCooker>(
-    createDefaultCloudCookers().map((cooker) => [cooker.key, cooker]),
+    createDefaultCloudCookers(undefined, roots).map((cooker) => [cooker.key, cooker]),
   );
   const factories = new Map<string, () => NativeCooker>([
     ['material', () => createMaterialPackCooker(roots)],
     ['texture-generator', () => createTextureGeneratorPackCooker(roots)],
     ['particle-effect', () => createParticleCodeNativeCookerFromRoots(roots)],
   ]);
+  const cookerIdentities = new Map<string, string>();
+  const directCacheFile =
+    options.buildCacheRoot === undefined
+      ? undefined
+      : resolve(options.buildCacheRoot, 'direct-pack-dry-cook-v1.json');
+  const directCache =
+    directCacheFile === undefined ? undefined : await readDirectPackCheckCache(directCacheFile);
+  let directCacheDirty = false;
   const skipped: string[] = [];
   const failures: AssetCheckFailure[] = [];
   let checked = 0;
@@ -621,25 +770,22 @@ export async function checkProjectAssets(
       continue;
     }
     if (declaration?.format !== 'pack.json' || declaration.value.format !== 'direct') continue;
-    for (const asset of projectDirectPackJson(declaration.value).assets) {
-      try {
-        let cooker = cookers.get(asset.kind);
-        if (cooker === undefined) {
-          cooker = factories.get(asset.kind)?.();
-          if (cooker === undefined) continue;
-          cookers.set(asset.kind, cooker);
-        }
-        await cooker.cook(directPackCookInput(asset, path));
-        checked++;
-      } catch (cause) {
-        failures.push({
-          pack,
-          key: asset.sourceKey,
-          kind: asset.kind,
-          message: messageOf(cause),
-        });
-      }
-    }
+    const directReport = await checkDirectPackDeclaration({
+      path,
+      pack,
+      sourceRevision: declaration.sourceRevision,
+      value: declaration.value,
+      cookers,
+      factories,
+      cookerIdentities,
+      directCache,
+    });
+    checked += directReport.checked;
+    failures.push(...directReport.failures);
+    if (directReport.cacheDirty) directCacheDirty = true;
+  }
+  if (directCacheDirty && directCacheFile !== undefined && directCache !== undefined) {
+    await writeDirectPackCheckCache(directCacheFile, directCache);
   }
   return { checked, skipped, failures };
 }
@@ -702,6 +848,7 @@ export async function checkProjectSources(facts: ProjectFacts) {
       scanned.value,
       {
         sourceSnapshot,
+        buildCacheRoot,
         ...(productCache === undefined ? {} : { productCache }),
       },
     );

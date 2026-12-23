@@ -686,6 +686,10 @@ export function createTaaKernelFeature(
               velParamsF32[10] = resolveTaaPreExposureCorrection(
                 frame.prevSceneColorPreExposureCorrection,
               );
+              velParamsF32[11] = Math.max(
+                0.05,
+                Math.min(0.85, frame.camera.postOpaqueReactivity ?? 0.05),
+              );
               const currVp = frame.camera.unjitteredViewProj ?? frame.camera.viewProj;
               pendingCommitVp.set(currVp, 0);
               pendingVelState = slots.state;

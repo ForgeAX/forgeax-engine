@@ -174,6 +174,7 @@ export function createTorusGeometry(
   tube: number,
   radialSegments: number = 8,
   tubularSegments: number = 24,
+  arc: number = Math.PI * 2,
 ): Result<MeshAsset, AssetError> {
   if (radius <= 0) return err(degenerate(`radius=${radius}`));
   if (tube <= 0) return err(degenerate(`tube=${tube}`));
@@ -181,7 +182,10 @@ export function createTorusGeometry(
   const ts = tubularSegments | 0;
   if (rs < 3) return err(degenerate(`radialSegments=${rs}; minimum 3`));
   if (ts < 3) return err(degenerate(`tubularSegments=${ts}; minimum 3`));
+  if (!Number.isFinite(arc) || arc <= 0 || arc > Math.PI * 2 + 1e-6)
+    return err(degenerate(`arc=${arc}; must be in (0, 2*PI]`));
 
+  const clampedArc = Math.min(arc, Math.PI * 2);
   const attributes = createPrimitiveAttributes((rs + 1) * (ts + 1));
   const indices = new Uint32Array(rs * ts * 6);
 
@@ -191,7 +195,7 @@ export function createTorusGeometry(
     const cosV = Math.cos(v);
     const sinV = Math.sin(v);
     for (let i = 0; i <= ts; i++) {
-      const u = (i / ts) * Math.PI * 2;
+      const u = (i / ts) * clampedArc;
       const cosU = Math.cos(u);
       const sinU = Math.sin(u);
       const x = (radius + tube * cosV) * cosU;

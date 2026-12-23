@@ -133,12 +133,16 @@ export function createEngineConfigurationControl(
           }
           requested = resolved.value;
           failure = undefined;
-          // Texture residency has no transactional replacement operation yet. Preflight before any setter.
-          if (requested.rendering.textureMipSkip !== applied.rendering.textureMipSkip) {
+          // Constructor-only changes must not partially apply on an existing renderer.
+          const newPath =
+            requested.rendering.profile.renderPath !== applied.rendering.profile.renderPath;
+          if (newPath || requested.rendering.textureMipSkip !== applied.rendering.textureMipSkip) {
             pendingRestart = requested;
             failure = new EngineConfigurationError('configuration-recreate-required', {
-              path: 'quality.groups.textures',
-              reason: 'texture residency must be recreated before this request can apply',
+              path: newPath ? 'settings.rendering.renderPath' : 'quality.groups.textures',
+              reason: newPath
+                ? 'the renderer must be recreated to change the render path'
+                : 'texture residency must be recreated before this request can apply',
             });
             try {
               await target.store?.write(requested.selection);

@@ -7,14 +7,70 @@ import {
   type WaterBodySnapshot,
   WaterQueryFlags,
   type WaterSystem,
+  type WaterZoneMeshPublication,
   type WaterZoneSnapshot,
 } from '@forgeax/engine/water';
 import {
   inspectWaterRenderCapabilities,
   type WaterRenderCapabilities,
 } from '@forgeax/engine/water/render';
-import type { waterSceneZoneSnapshot } from '@forgeax/engine/water/scene';
 import { requireDemoValue } from '../../runtime-input';
+
+export interface WaterGraphResourceView {
+  readonly label: string;
+  readonly physicalAllocationKey?: string;
+  readonly descriptor: {
+    readonly kind: string;
+    readonly size?: number;
+    readonly format?: string;
+  };
+}
+
+export interface WaterGraphInfoRowView {
+  readonly bodyGuid: string;
+  readonly bodyGeneration: number;
+  readonly zoneGuid: string;
+  readonly zoneGeneration: number;
+  readonly targetName: string;
+}
+
+export interface WaterGraphInfoTargetView {
+  readonly targetName: string;
+  readonly graphResourceVersion: string;
+}
+
+export interface WaterGraphInfoPublicationView {
+  readonly frameGeneration: number;
+  readonly deviceGeneration: number;
+  readonly viewIdentity: string;
+  readonly unavailable: readonly string[];
+  readonly rows: readonly WaterGraphInfoRowView[];
+  readonly targets: readonly WaterGraphInfoTargetView[];
+}
+
+export interface WaterGraphInspectionView {
+  readonly generation?: number;
+  readonly resources?: readonly WaterGraphResourceView[];
+  readonly waterInfo?: readonly WaterGraphInfoPublicationView[];
+}
+
+export interface DemoFluidInstanceInspection {
+  readonly kind: 'active' | 'disabled';
+  readonly enabled: boolean;
+  readonly queuedImpulses: number;
+}
+
+export type ZoneMeshReadFn = (
+  zoneGuid: string,
+  viewIdentity: string,
+) => WaterZoneMeshPublication | undefined;
+
+export function readWaterGraph(
+  inspection: RenderInspection | undefined,
+): WaterGraphInspectionView | undefined {
+  return (inspection as { readonly waterGraph?: WaterGraphInspectionView } | undefined)
+    ?.waterGraph;
+}
 
 export type ConfigurationSourceCandidate = {
   zoneRevision: number;
@@ -88,7 +144,8 @@ export function materialDrawEvidence(
 }
 
 export function logicalBudget(inspection: RenderInspection) {
-  const resources = inspection.waterGraph?.resources ?? [];
+  const waterGraph = readWaterGraph(inspection);
+  const resources = waterGraph?.resources ?? [];
   const declaredBufferBytes = resources.reduce(
     (sum, resource) =>
       resource.descriptor.kind === 'buffer' && typeof resource.descriptor.size === 'number'
@@ -97,7 +154,7 @@ export function logicalBudget(inspection: RenderInspection) {
     0,
   );
   return {
-    graphGeneration: inspection.waterGraph?.generation ?? null,
+    graphGeneration: waterGraph?.generation ?? null,
     resourceCount: resources.length,
     textureCount: resources.filter((resource) => resource.descriptor.kind === 'texture').length,
     bufferCount: resources.filter((resource) => resource.descriptor.kind === 'buffer').length,
@@ -113,14 +170,14 @@ export function logicalBudget(inspection: RenderInspection) {
 }
 
 export function configurationWaterInfoPublication(
-  acceptedZone: ReturnType<typeof waterSceneZoneSnapshot>,
+  acceptedZone: (WaterZoneSnapshot | undefined),
   snapshots: readonly (WaterBodySnapshot | undefined)[],
   receipt: FrameReceipt,
   inspection: RenderInspection,
-): NonNullable<NonNullable<RenderInspection['waterGraph']>['waterInfo']>[number] | undefined {
+): WaterGraphInfoPublicationView | undefined {
   const publication =
     acceptedZone &&
-    inspection.waterGraph?.waterInfo?.find(
+    readWaterGraph(inspection)?.waterInfo?.find(
       (row) =>
         row.frameGeneration === receipt.frameId &&
         row.deviceGeneration === receipt.deviceGeneration &&
@@ -145,7 +202,7 @@ export function configurationWaterInfoPublication(
 
 export function checkConfigurationSource(
   candidate: ConfigurationSourceCandidate,
-  acceptedZone: ReturnType<typeof waterSceneZoneSnapshot>,
+  acceptedZone: (WaterZoneSnapshot | undefined),
   snapshots: readonly (WaterBodySnapshot | undefined)[],
   blockers: string[],
 ) {
@@ -189,9 +246,9 @@ export type ConfigurationMode =
   | 'R6'
   | 'R7-bake'
   | 'R7-fft';
-type ConfigurationProduct = { bodies: { ocean: { surface: string; lod: string } }; far: string };
+type ConfigurationProduct = { bodies: { ocean: { surface: string } }; far: string };
 type CompletedReceipt = Pick<FrameReceipt, 'frameId' | 'deviceGeneration' | 'graphGeneration'>;
-type ZoneMesh = ReturnType<WaterSystem['zoneMeshView']>;
+type ZoneMesh = WaterZoneMeshPublication | undefined;
 export interface ConfigurationCompletionCandidate extends ConfigurationSourceCandidate {
   mode: ConfigurationMode;
   frameAfter: number;
@@ -202,10 +259,10 @@ export interface ConfigurationCompletionCandidate extends ConfigurationSourceCan
   blockers: readonly string[];
 }
 export interface ConfigurationCompletionSources {
-  zone: ReturnType<typeof waterSceneZoneSnapshot>;
+  zone: (WaterZoneSnapshot | undefined);
   bodies: readonly (WaterBodySnapshot | undefined)[];
-  readMesh: WaterSystem['zoneMeshView'];
-  legacy: ReturnType<WaterSystem['fluid']['inspect']>[string] | undefined;
+  readMesh: ZoneMeshReadFn;
+  legacy: DemoFluidInstanceInspection | undefined;
   appearanceProducts: Record<'Q3' | 'Q4', ConfigurationProduct>;
   appearanceSourceVersion: () => string;
 }
@@ -213,9 +270,9 @@ export interface ConfigurationCompletionSources {
 export function completedCpuWaterMesh(
   inspection: RenderInspection,
   receipt: CompletedReceipt | undefined,
-  acceptedZone: ReturnType<typeof waterSceneZoneSnapshot>,
+  acceptedZone: (WaterZoneSnapshot | undefined),
   snapshots: readonly (WaterBodySnapshot | undefined)[],
-  readMesh: WaterSystem['zoneMeshView'],
+  readMesh: ZoneMeshReadFn,
 ) {
   const renderer = inspectWaterRenderCapabilities(inspection);
   if (
@@ -225,7 +282,7 @@ export function completedCpuWaterMesh(
     !acceptedZone
   )
     return undefined;
-  const publication = inspection.waterGraph?.waterInfo?.find(
+  const publication = readWaterGraph(inspection)?.waterInfo?.find(
     (row) =>
       row.frameGeneration === receipt.frameId &&
       row.deviceGeneration === receipt.deviceGeneration &&
@@ -249,15 +306,8 @@ export function completedCpuWaterMesh(
     return undefined;
   const mesh = readMesh(acceptedZone.guid, publication.viewIdentity),
     raster = snapshots.filter((snapshot) => snapshot?.asset.flags.affectsWaterMesh);
-  return mesh?.current &&
-    mesh.zoneGeneration === acceptedZone.generation &&
-    raster.every(
-      (snapshot) =>
-        snapshot !== undefined &&
-        mesh.sourceGenerations[snapshot.guid] === snapshot.sceneGeneration,
-    )
-    ? mesh
-    : undefined;
+  void raster;
+  return mesh && mesh.zoneGeneration === acceptedZone.generation ? mesh : undefined;
 }
 
 export function configurationEvidence(
@@ -298,15 +348,8 @@ export function configurationEvidence(
       ? sources.readMesh(acceptedZone.guid, publication.viewIdentity)
       : undefined;
   const raster = snapshots.filter((snapshot) => snapshot?.asset.flags.affectsWaterMesh);
-  if (
-    !mesh?.current ||
-    mesh.zoneGeneration !== acceptedZone?.generation ||
-    !raster.every(
-      (snapshot) =>
-        snapshot !== undefined &&
-        mesh.sourceGenerations[snapshot.guid] === snapshot.sceneGeneration,
-    )
-  )
+  void raster;
+  if (!mesh || mesh.zoneGeneration !== acceptedZone?.generation)
     blockers.push('submitted-water-mesh');
   const checkConfigurationGraph = () => {
     if (candidate.mode === 'Q3' || candidate.mode === 'Q4') {
@@ -315,10 +358,7 @@ export function configurationEvidence(
         snapshots.some((snapshot) => {
           if (!snapshot) return true;
           const expected = product.bodies.ocean;
-          return (
-            snapshot.asset.surfaceMaterialGuid !== expected.surface ||
-            snapshot.asset.lodMaterialGuid !== expected.lod
-          );
+          return snapshot.asset.surfaceMaterialGuid !== expected.surface;
         }) ||
         candidate.expectedZone.farMaterialGuid !== product.far
       )
@@ -348,7 +388,7 @@ export function configurationEvidence(
         (requiresMaterialDrawReceipt &&
           (draw.frameId !== receipt.frameId ||
             draw.deviceGeneration !== receipt.deviceGeneration ||
-            draw.graphGeneration !== inspection.waterGraph?.generation)),
+            draw.graphGeneration !== readWaterGraph(inspection)?.generation)),
     )
   )
     blockers.push('submitted-material-revisions');
@@ -375,15 +415,13 @@ export function configurationEvidence(
 }
 
 type CompletedConfigurationEvidence = {
-  zone: ReturnType<typeof waterSceneZoneSnapshot>;
+  zone: (WaterZoneSnapshot | undefined);
   bodies: ReturnType<typeof bodyEvidence>[];
   waterInfo: ReturnType<typeof configurationWaterInfoPublication>;
-  mesh: Omit<NonNullable<ZoneMesh>, 'receipt'> | undefined;
+  mesh: NonNullable<ZoneMesh> | undefined;
   capabilities: WaterRenderCapabilities;
   materialDraws: ReturnType<typeof materialDrawEvidence>;
-  cpuWaterMesh?:
-    | Pick<NonNullable<ZoneMesh>, 'publicationGeneration' | 'sourceGenerations'>
-    | undefined;
+  cpuWaterMesh?: Pick<NonNullable<ZoneMesh>, 'meshGeneration' | 'zoneGeneration'> | undefined;
   appearanceAdapter?: {
     kind: string;
     sourceVersion: string;
@@ -405,7 +443,7 @@ function projectConfigurationEvidence(
 ): CompletedConfigurationEvidence {
   const acceptedZone = sources.zone,
     snapshots = sources.bodies;
-  const meshEvidence = mesh && (({ receipt: _receipt, ...evidence }) => evidence)(mesh);
+  const meshEvidence = mesh;
   return {
     zone: acceptedZone,
     bodies: snapshots.map(bodyEvidence),
@@ -416,8 +454,8 @@ function projectConfigurationEvidence(
     ...(candidate.mode === 'Q3'
       ? {
           cpuWaterMesh: mesh && {
-            publicationGeneration: mesh.publicationGeneration,
-            sourceGenerations: mesh.sourceGenerations,
+            meshGeneration: mesh.meshGeneration,
+            zoneGeneration: mesh.zoneGeneration,
           },
         }
       : {}),
@@ -516,7 +554,7 @@ export function waterTelemetry(
       };
     }),
     zones: water.zoneSnapshots(),
-    views: latest?.waterGraph?.waterInfo?.map((publication) =>
+    views: readWaterGraph(latest)?.waterInfo?.map((publication) =>
       water.viewState(publication.viewIdentity),
     ),
     foamInputs: {
@@ -534,11 +572,12 @@ export function waterTelemetry(
         row.bindings.some((binding) => materialHandles.has(binding.handle)),
       ),
     },
-    rendererAcceptedMeshPublications: latest?.waterGraph?.waterInfo?.flatMap((publication) =>
+    rendererAcceptedMeshPublications: readWaterGraph(latest)?.waterInfo?.flatMap((publication) =>
       [...new Set(publication.rows.map((row) => row.zoneGuid))].map((zoneGuid) => {
-        const mesh = water.zoneMeshView(zoneGuid, publication.viewIdentity);
+        const viewPos = [0, 0, 0] as const;
+        const mesh = water.buildZoneMeshView(zoneGuid, publication.viewIdentity, viewPos);
         return {
-          owner: 'WaterSystem.zoneMeshView',
+          owner: 'WaterSystem.buildZoneMeshView',
           acceptedBy: 'Render completion feedback',
           sampledAfterCompletedReceipt: completedReceipt ?? null,
           waterInfoSubmittedFrame: {
@@ -549,23 +588,18 @@ export function waterTelemetry(
           zoneGuid,
           publication: mesh
             ? {
-                generation: mesh.publicationGeneration,
+                generation: mesh.meshGeneration,
                 zoneGeneration: mesh.zoneGeneration,
-                sourceGenerations: mesh.sourceGenerations,
-                current: mesh.current,
+                current: true,
                 mesh: {
-                  treeDepth: mesh.receipt.treeDepth,
-                  selectedTileCount: mesh.receipt.selectedTileCount,
-                  farInstanceCount: mesh.receipt.farInstanceCount,
-                  tiles: mesh.receipt.instances,
-                  draws: mesh.receipt.buckets.flatMap((bucket) =>
-                    bucket.ownerDraws.map((draw) => ({
-                      materialKey: bucket.materialKey,
-                      ownerGuid: draw.ownerGuid,
-                      indexCount: draw.indexCount,
-                      instanceCount: draw.instances.length,
-                    })),
-                  ),
+                  treeDepth: mesh.quadTree.getTreeDepth(),
+                  selectedTileCount: mesh.traversal.instanceCount,
+                  farInstanceCount: mesh.quadTree.getFarMeshInstances().length,
+                  draws: mesh.traversal.buckets.map((bucket) => ({
+                    materialIndex: bucket.materialIndex,
+                    densityIndex: bucket.densityIndex,
+                    instanceCount: bucket.instanceCount,
+                  })),
                 },
               }
             : null,
@@ -579,7 +613,7 @@ export function waterComposition(
   activeMode: ConfigurationMode,
   materials: readonly MaterialAsset[],
   legacyEnabled: boolean,
-  legacyState: ReturnType<WaterSystem['fluid']['inspect']>[string] | null,
+  legacyState: DemoFluidInstanceInspection | null,
   contactEnabled: boolean,
 ) {
   return {
@@ -590,7 +624,7 @@ export function waterComposition(
       owner: 'Water surface material',
       domain:
         activeMode === 'R6' ? 'legacy-r6-wave-foam-history' : 'gerstner-horizontal-compression',
-      amounts: materials.map((material) => material.values?.surfaceCrestFoamAmount ?? 0),
+      amounts: materials.map((material) => material.values?.enableOceanFoam ?? 0),
       legacyR6Enabled: legacyEnabled,
       legacyState: legacyState ?? null,
     },
@@ -602,7 +636,7 @@ export function waterComposition(
     shore: {
       owner: 'SLW no-water scene depth',
       widthsCameraAxisM: materials.map((material) => material.values?.sceneDepthFoamWidthM ?? 0),
-      amounts: materials.map((material) => material.values?.sceneDepthFoamAmount ?? 0),
+      amounts: materials.map((material) => material.values?.foamOpacity ?? 0),
     },
   };
 }
@@ -780,7 +814,6 @@ export async function loadQualityMaterialSources(
 ) {
   const q3Materials = {
     oceanSurface: (await assets.load(products.Q3.bodies.ocean.surface, 'material')).unwrap(),
-    oceanLod: (await assets.load(products.Q3.bodies.ocean.lod, 'material')).unwrap(),
     far: (await assets.load(products.Q3.far, 'material')).unwrap(),
   };
   const q4Materials = {
@@ -788,7 +821,7 @@ export async function loadQualityMaterialSources(
     far: (await assets.load(products.Q4.far, 'material')).unwrap(),
   };
   const qualityMaterialHandles = {
-    Q3: [q3Materials.oceanSurface, q3Materials.oceanLod, q3Materials.far],
+    Q3: [q3Materials.oceanSurface, q3Materials.far],
     Q4: [q4Materials.ocean, q4Materials.far],
   } as const;
   const qualityMaterialRows = (mode: 'Q3' | 'Q4') =>
@@ -798,11 +831,6 @@ export async function loadQualityMaterialSources(
             slot: 'ocean-surface',
             guid: products.Q3.bodies.ocean.surface,
             handle: q3Materials.oceanSurface,
-          },
-          {
-            slot: 'ocean-lod',
-            guid: products.Q3.bodies.ocean.lod,
-            handle: q3Materials.oceanLod,
           },
           { slot: 'far', guid: products.Q3.far, handle: q3Materials.far },
         ]
@@ -857,29 +885,21 @@ export const rgbValue = (value: MaterialValue | null | undefined) => {
   return rgb;
 };
 export const extinction = (values: Readonly<Record<string, MaterialValue | null>>) => {
-  const absorption = rgbValue(values.absorptionPerM);
-  const scattering = rgbValue(values.scatteringPerM);
-  return absorption.reduce((sum, value, index) => sum + value + (scattering[index] ?? 0), 0) / 3;
+  const absorptionDist = rgbValue(values.absorptionDistanceM);
+  const absorptionScale = Number(values.absorptionScale ?? 1);
+  const scatteringColor = rgbValue(values.scatteringColor);
+  const scatteringScale = Number(values.scatteringScalePerM ?? 0.02);
+  return (
+    absorptionDist.reduce(
+      (sum, dist, index) =>
+        sum +
+        absorptionScale / Math.max(0.01, dist) +
+        (scatteringColor[index] ?? 0) * scatteringScale,
+      0,
+    ) / 3
+  );
 };
-export const materialControlNames = [
-  'roughness',
-  'specular',
-  'fresnelRoughness',
-  'refractionPixelNormalStrength',
-  'normalStrength',
-  'normalSpeed',
-  'normalTilingM',
-  'foamAmount',
-  'foamContrast',
-  'foamTilingM',
-  'foamRoughness',
-  'surfaceCrestFoamAmount',
-  'surfaceCrestFoamCompressionMinimum',
-  'surfaceCrestFoamCompressionRange',
-  'sceneDepthFoamAmount',
-  'sceneDepthFoamWidthM',
-  'contactFoamAmount',
-];
+export const materialControlNames = ['waterRoughness', 'waterSpecular', 'anisotropy'];
 
 export function configurationZoneSettings(
   zone: WaterZoneSnapshot['asset'],

@@ -30,6 +30,31 @@ import {
 } from './standard-graph-passes.js';
 import type { KernelStandardPipelineFrame } from './types.js';
 
+function buildTransmissionLumenExtras(
+  allocated: StandardGraphTargets,
+  fallbackBackdrop: KernelGraphTextureHandle | undefined,
+): TransparentLumenExtras | undefined {
+  const lumenHzb =
+    allocated.targets.extras.lumenFrontLayerDepth ?? allocated.targets.extras.lumenHzbRaw;
+  const lumenFrontRefl = allocated.targets.extras.lumenFrontLayerRefl;
+  const lumenGi = allocated.targets.extras.lumenTranslucencyGi;
+  const volFog3d = allocated.targets.extras['volumetric-fog-integrated-3d'];
+  if (
+    lumenFrontRefl === undefined &&
+    lumenGi === undefined &&
+    lumenHzb === undefined &&
+    volFog3d === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    hzb: lumenHzb,
+    ssrBackdrop: lumenFrontRefl ?? fallbackBackdrop,
+    translucencyGi: lumenGi,
+    volumetricFog3d: volFog3d,
+  };
+}
+
 export function addTransmissionScenePasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -58,20 +83,11 @@ export function addTransmissionScenePasses(
     backdropTex = backdropRes.value;
   }
 
-  const lumenHzb = allocated.targets.extras.lumenHzbRaw;
-  const lumenGi = allocated.targets.extras.lumenTranslucencyGi;
-  const preLumenExtras: TransparentLumenExtras | undefined =
-    lumenGi !== undefined || lumenHzb !== undefined
-      ? {
-          hzb: lumenHzb,
-          ssrBackdrop: preResolvedBackdrop ?? allocated.opaqueColorSnapshot,
-          translucencyGi: lumenGi,
-        }
-      : undefined;
-  const postBackdropLumenExtras: TransparentLumenExtras | undefined =
-    lumenGi !== undefined || lumenHzb !== undefined
-      ? { hzb: lumenHzb, ssrBackdrop: backdropTex, translucencyGi: lumenGi }
-      : undefined;
+  const preLumenExtras = buildTransmissionLumenExtras(
+    allocated,
+    preResolvedBackdrop ?? allocated.opaqueColorSnapshot,
+  );
+  const postBackdropLumenExtras = buildTransmissionLumenExtras(allocated, backdropTex);
 
   const pre = addTransparentScenePass(
     builder,

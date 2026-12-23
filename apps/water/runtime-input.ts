@@ -1,5 +1,5 @@
 import type { InputShapeOf, SchemaOf } from '@forgeax/engine/ecs';
-import type { WaterContactProbeSet, WaterPontoonSet } from '@forgeax/engine/scene';
+import type { WaterPontoonSet } from '@forgeax/engine/water';
 
 /** A missing scene member is an authoring failure, not a silently usable value. */
 export function requireDemoValue<T>(value: T | null | undefined, subject: string): T {
@@ -59,7 +59,7 @@ export function pontoonInput(
 
 export function contactProbeInput(
   value: Record<string, unknown>,
-): InputShapeOf<SchemaOf<typeof WaterContactProbeSet>> {
+): Record<string, unknown> {
   const read = (key: string) => {
     const input = value[key];
     if (!Array.isArray(input) && !ArrayBuffer.isView(input))
@@ -80,5 +80,5 @@ export function contactProbeInput(
     throw new Error(
       'Contact probes require 1–128 positive radii and three center coordinates per radius',
     );
-  return value as InputShapeOf<SchemaOf<typeof WaterContactProbeSet>>;
+  return value;
 }

@@ -506,6 +506,12 @@ export interface ScDirectPassContext {
   readonly linearSampler: SamplerId;
   readonly repeatSampler: SamplerId;
   readonly atmoIblCube?: KernelGraphTextureHandle | undefined;
+  readonly lightFunctionAtlas?: KernelGraphTextureHandle | undefined;
+  readonly bindLightMods: (
+    frame: KernelStandardPipelineFrame,
+    b: import('../kernel-interfaces.js').BindingSetBuilder,
+    startSlot: number,
+  ) => void;
   readonly getLumenUbo: () => { readonly offset: number; readonly length: number };
   readonly isActive: () => boolean;
   readonly isRadiosityActive: () => boolean;
@@ -673,6 +679,7 @@ function buildScheduleSpecs(
 }
 
 function buildDirectSpecs(
+  ctx: ScDirectPassContext,
   s: ScDirectShaders,
   h: ScDirectGraphHandles,
   bf: (k: ScDirectBufferKey) => BufferId,
@@ -764,9 +771,10 @@ function buildDirectSpecs(
     {
       tag: 'sc-batch-direct',
       shader: s.batchDirect,
+      ...(ctx.lightFunctionAtlas !== undefined ? { texR: [ctx.lightFunctionAtlas] } : {}),
       bufR: [h.cardTiles, h.tileLightCounts, h.tileLightRefs, h.shadowMaskTiles, h.indirectArgsB],
       bufW: [h.updateCtx],
-      bind: (_f, b, res, u) => {
+      bind: (f, b, res, u) => {
         b.bindUniformSlice(0, u.offset, u.length);
         b.bindSceneScCards(1);
         b.bindSceneScCardPages(2);
@@ -779,6 +787,7 @@ function buildDirectSpecs(
         b.bindSceneScNormalAtlas(9);
         b.bindSceneScTileShadowDs(10);
         b.bindSceneScDirectStorage(11);
+        ctx.bindLightMods(f, b, 12);
       },
       indirectBuf: 'indirectArgsB',
       indirectOffset: 16,
@@ -808,7 +817,7 @@ function buildRadiositySpecs(
   ctx: ScDirectPassContext,
   bf: (k: ScDirectBufferKey) => BufferId,
 ): readonly ScCompSpec[] {
-  const { sc, h, linearSampler, atmoIblCube, getLumenUbo, isRadiosityActive } = ctx;
+  const { sc, h, linearSampler, repeatSampler, atmoIblCube, getLumenUbo, isRadiosityActive } = ctx;
   const s = sc.shaders;
   const skyRead = atmoIblCube !== undefined ? [atmoIblCube] : [];
   return [
@@ -843,6 +852,8 @@ function buildRadiositySpecs(
         b.bindBuffer(16, bf('radProbePos'), 0);
         b.bindBuffer(17, bf('radProbeNrm'), 0);
         b.bindBuffer(18, bf('radTraceRad'), 0);
+        res.bindSceneRtTexTable(b, 19);
+        b.bindSampler(20, repeatSampler);
       },
       indirectBuf: 'indirectArgsB',
       indirectOffset: 16,
@@ -976,7 +987,7 @@ export function addScDirectLightingGraphPasses(
 
   const directRes = addScDirectPassBatch(builder, ctx, () => directUbo, onFirstDirect, [
     ...buildScheduleSpecs('sc', s, h, bf),
-    ...buildDirectSpecs(s, h, bf, linearSampler, repeatSampler),
+    ...buildDirectSpecs(ctx, s, h, bf, linearSampler, repeatSampler),
   ]);
   if (!directRes.ok) return directRes;
 

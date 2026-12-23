@@ -43,7 +43,7 @@ export const game: Plugin.Object<Record<string, never>> = {
 ## Limits & Diagnostics
 
 - Never create a parallel `requestAnimationFrame` loop or secondary canvas; register `Update` / `FixedUpdate` systems instead.
-- Read presented Render FPS via `subscribeBrowserFrameCompleted(canvas, fn)` (`event.presentation === 'ready'`), not ECS `Update` tick counts (which continue ticking when Render Worker is GPU-bound).
+- Read presented Render FPS via `subscribeBrowserFrameCompleted(canvas, fn)` (`event.presentation === 'ready'`), not main-thread `requestAnimationFrame` or ECS `Update` tick counts (both keep ticking at display/fixed rate when Render Worker is GPU-bound).
 - `app.stop()` pauses frame scheduling; `app.dispose()` drains the Cordis realm and releases simulation/host/renderer ownership.
 - On renderer device loss, App pauses frame admission until `renderer.recover()` succeeds; `faulted` requires dispose + recreate (`app.execution.rebuild()` after poisoned Worker state).
 - Inspect live worker/render health via `pnpm exec forgeax dev status --detail --json`, `markLoadTimeline` / `collectLoadTimeline`, and `packages/engine/examples/app-takeoff.ts`.

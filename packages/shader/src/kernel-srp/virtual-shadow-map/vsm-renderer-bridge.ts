@@ -26,7 +26,11 @@ import type { KernelSceneObjects } from '../scene-objects.js';
 import type { KernelSceneSource } from '../scene-source.js';
 import type { ChangedShadowBoundsTracker } from '../shadow-cache.js';
 import type { KernelStandardGraphTopology } from '../standard-graph-passes.js';
-import type { CachedMaterialRecord, CachedMeshRecord } from '../standard-renderer-resources.js';
+import type {
+  CachedCustomShaderRecord,
+  CachedMaterialRecord,
+  CachedMeshRecord,
+} from '../standard-renderer-resources.js';
 import type {
   KernelResourceKey,
   KernelStandardFrameInput,
@@ -123,6 +127,7 @@ export interface RendererVirtualShadowMapHost {
   readonly meshesById: ReadonlyMap<MeshId, CachedMeshRecord>;
   readonly materials: ReadonlyMap<KernelResourceKey, CachedMaterialRecord>;
   readonly materialMetaById: ReadonlyMap<MaterialId, DirectRowIndirectMaterialMeta>;
+  readonly customShaders?: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord> | undefined;
   readonly clusterController: ClusterLodController;
   readonly defaultWhiteTexture: TextureId;
   readonly defaultMaterialSampler: SamplerId;
@@ -208,6 +213,7 @@ export class RendererVirtualShadowMapState {
         meshesById: h.meshesById,
         materials: h.materials,
         materialMetaById: h.materialMetaById,
+        customShaders: h.customShaders,
         clusterController: h.clusterController,
       });
     if (plan?.active) return ok(plan);
@@ -408,6 +414,7 @@ export class RendererVirtualShadowMapState {
     readonly meshesById: ReadonlyMap<MeshId, CachedMeshRecord>;
     readonly materials: ReadonlyMap<KernelResourceKey, CachedMaterialRecord>;
     readonly materialMetaById: ReadonlyMap<MaterialId, DirectRowIndirectMaterialMeta>;
+    readonly customShaders?: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord> | undefined;
     readonly clusterController: ClusterLodController;
   }): PreparedVirtualShadowMapPlan | undefined {
     const opt = args.input.virtualShadowMap;
@@ -450,6 +457,7 @@ export class RendererVirtualShadowMapState {
       materialsByKey: args.materials,
       materialsById: this.materialsById,
       materialMetaById: args.materialMetaById,
+      customShaders: args.customShaders,
       clusterController: args.clusterController,
       clusterConfig: resolveClusterLodConfig(args.input.clusterLod),
     });

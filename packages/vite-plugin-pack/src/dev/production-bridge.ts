@@ -10,11 +10,17 @@ import {
   type CatalogBuildResult,
   type CatalogProducerVisibility,
   calculateCatalogDelta,
+  createPackScanCache,
   metaPathForGuid,
   STANDARD_SCRIPTABLE_PACK_SCAN_OPTIONS,
 } from '@forgeax/engine-pack/build';
 import { declaredSourceGuids } from '@forgeax/engine-pack/scanner';
-import type { ScriptablePackSourceSnapshot } from '@forgeax/engine-pack/source-node';
+import {
+  createScriptablePackMetadataCache,
+  createScriptablePackSourceSnapshot,
+  type ScriptablePackModuleExecutorPool,
+  type ScriptablePackSourceSnapshot,
+} from '@forgeax/engine-pack/source-node';
 import {
   err,
   ok,
@@ -167,6 +173,7 @@ export interface ProductionBridge {
     initial: boolean,
     session?: ProductionSession<ProductionGenerationState>,
   ) => Promise<CatalogInventory>;
+  readonly invalidateScanPaths: (paths: Iterable<string>) => void;
   readonly replaceSession: () => ProductionSession<ProductionGenerationState>;
 }
 
@@ -185,6 +192,7 @@ interface ProductionBridgeContext {
   readonly roots: () => readonly string[];
   readonly state: PluginServerState;
   readonly callbacks: PluginServerCallbacks;
+  readonly scriptablePackExecutors?: () => ScriptablePackModuleExecutorPool;
 }
 
 function metaAlreadyMaterialized(
@@ -218,8 +226,11 @@ export function createProductionBridge(context: ProductionBridgeContext): Produc
     roots,
     state,
     callbacks,
+    scriptablePackExecutors,
   } = context;
   const readiness = parseProducerReadiness(producerReadiness);
+  const scanCache = createPackScanCache();
+  const metadataCache = createScriptablePackMetadataCache();
   let startupSnapshot = takeInitialSourceSnapshot;
   const startupTiming = (
     stage: string,
@@ -241,6 +252,7 @@ export function createProductionBridge(context: ProductionBridgeContext): Produc
       // identity so unrelated lazy imports reuse prepared HTTP representations.
       devArtifactBodies: new Map(state.devArtifactBodies),
       authoredPublications: state.authoredPublications,
+      publishedAuthoredPacks: state.publishedAuthoredPacks ?? new Map(),
       pendingImportPublications: new Map(),
     };
   };
@@ -289,8 +301,10 @@ export function createProductionBridge(context: ProductionBridgeContext): Produc
         const inventoryStartedAt = performance.now();
         // The preparation snapshot is a one-shot candidate. Its scanner
         // verification rejects any intervening edit; a retry observes disk anew.
-        const sourceSnapshot = startupSnapshot?.();
+        const handedOffSnapshot = startupSnapshot?.();
         startupSnapshot = undefined;
+        const sourceSnapshot =
+          handedOffSnapshot ?? createScriptablePackSourceSnapshot({ metadataCache });
         const scanOptions = {
           // Catalog inventory needs source metadata only. Authored publication
           // reacquires a fresh build lease for every producer pass.
@@ -300,8 +314,12 @@ export function createProductionBridge(context: ProductionBridgeContext): Produc
             ...(enginePackageRoot === undefined
               ? {}
               : { packageBinding: { name: '@forgeax/engine', root: enginePackageRoot } }),
-            ...(sourceSnapshot === undefined ? {} : { sourceSnapshot }),
+            sourceSnapshot,
           },
+          scanCache,
+          ...(scriptablePackExecutors === undefined
+            ? {}
+            : { executors: scriptablePackExecutors() }),
           ...(ignorePath === undefined ? {} : { ignorePath }),
         };
         const inventory = await buildCatalogProjection(sourceKeys, {
@@ -545,7 +563,12 @@ export function createProductionBridge(context: ProductionBridgeContext): Produc
       }
       return inventory;
     },
+    invalidateScanPaths: (paths) => {
+      scanCache.invalidate(paths);
+    },
     replaceSession: () => {
+      scanCache.clear();
+      metadataCache.clear();
       session = createSession();
       return session;
     },

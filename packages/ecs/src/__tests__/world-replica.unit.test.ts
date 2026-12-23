@@ -5,6 +5,7 @@ import { type AssetReferenceOwner, ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { type Component, defineComponent } from '../component';
 import type { EntityHandle } from '../entity-handle';
+import { defineRelationship } from '../relationship-index';
 import { createWorldReplica, createWorldReplicaSource } from '../replica/index';
 import { World } from '../world';
 
@@ -392,4 +393,53 @@ describe('World replica', () => {
     expect(applied.ok).toBe(false);
     if (!applied.ok) expect(applied.error.code).toBe('replica-component-set-mismatch');
   });
+});
+
+it('keeps a reparented child and its unchanged rows across removal and immediate reuse of the old parent', () => {
+  const pair = defineRelationship({
+    sourceName: 'ReplicaChildOf',
+    sourceField: 'parent',
+    targetName: 'ReplicaChildren',
+    targetField: 'children',
+    linkedSpawn: true,
+  });
+  const components = [Pose, Flag, pair.source] as unknown as readonly Component[];
+  const source = new World();
+  const target = new World();
+  const old = source.spawn({ component: Pose, data: { speed: 2 } }).unwrap();
+  const next = source.spawn({ component: Pose, data: { speed: 3 } }).unwrap();
+  const child = source
+    .spawn(
+      { component: Pose, data: { speed: 4 } },
+      { component: Flag, data: { on: true } },
+      { component: pair.source, data: { parent: old } },
+    )
+    .unwrap();
+  const src = createWorldReplicaSource(source, components);
+  const replica = createWorldReplica(target, components);
+  function sync() {
+    const read = src.read();
+    replica.apply(structuredClone(read.delta)).unwrap();
+    read.accept();
+  }
+  sync();
+  const before = replica.entity(child);
+  if (before === undefined) throw new Error('Child missing after baseline');
+  source.set(child, pair.source, { parent: next }).unwrap();
+  source.set(child, Pose, { speed: 5 }).unwrap();
+  source.despawn(old).unwrap();
+  const replacement = source.spawn({ component: Pose, data: { speed: 6 } }).unwrap();
+  sync();
+  expect(replica.entity(child)).toBe(before);
+  expect(target.get(before, Pose).unwrap().speed).toBe(5);
+  expect(target.get(before, Flag).unwrap().on).toBe(true);
+  expect(target.get(before, pair.source).unwrap().parent).toBe(replica.entity(next));
+  expect(replica.entity(old)).toBeUndefined();
+  const fresh = replica.entity(replacement);
+  if (fresh === undefined) throw new Error('Replacement missing after slot reuse');
+  expect(target.get(fresh, Pose).unwrap().speed).toBe(6);
+  source.despawn(next).unwrap();
+  sync();
+  expect(replica.entity(child)).toBeUndefined();
+  expect(replica.size).toBe(1);
 });

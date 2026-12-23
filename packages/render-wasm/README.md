@@ -201,6 +201,19 @@ limitation. No mapping bytes persist in a parallel buffer catalogue.
 
 ## Building or Fetching pkg/
 
+The release contains two target builds. Browser and Worker use the root bindings.
+WeChat selects only `pkg/wechat/`. Its [link crate](wechat/lib.rs) links this crate,
+Blitz, Vello and the same Rust kernel into a single wasm-bindgen instance. The game
+loads one `wgpu.wasm.br` for DOM, painting, shader compilation and rendering.
+A document and its renderer must belong to that instance. The renderer returns
+the Vello scene to its painter after encoding. Replacing the renderer or target
+invalidates the document's cached GPU images and forces repaint.
+
+The source build needs the pinned wgpu and Blitz checkouts, the browser toolchain
+below, Rust 1.99.0 with `wasm32-unknown-unknown` and wasm-bindgen CLI 0.2.129.
+Keep the Cargo targets separate. Both bindings have their own byte and glue
+digests and share a release key covering both source trees.
+
 `pkg/` contains wasm-pack output (`render_wasm_bg.wasm`, `render_wasm.js` glue, two `.d.ts` files and `package.json`) and is **not tracked in Git**, following the ufbx-style release model in `packages/fbx/`. Two preparation paths exist:
 
 The package's `files` explicitly lists these artifacts plus README and provenance.

@@ -3,6 +3,7 @@ import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/e
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import { halfFloat } from '@forgeax/engine-math';
 import {
+  ANTIALIAS_TAA,
   Camera,
   DirectionalLight,
   Materials,
@@ -56,7 +57,7 @@ it.each([
           bottom: -2,
           near: 0.1,
           far: 10,
-          antialias: 3,
+          antialias: ANTIALIAS_TAA,
           bloom: 0,
           tonemap: 1,
         },

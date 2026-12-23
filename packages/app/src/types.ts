@@ -32,7 +32,7 @@ import type {
 } from '@forgeax/engine-render';
 import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import type { BundlerOptions as RenderBundlerOptions } from '@forgeax/engine-render/internal/host-contract';
-import type { CreateKernelWater } from '@forgeax/engine-render/kernel';
+import type { CreateKernelSurfaceSubsystem } from '@forgeax/engine-render/kernel';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import type { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import type {
@@ -162,7 +162,7 @@ export interface AppWater {
   /** The World install, with its fluid impulse route when a render Worker steps the fluid. */
   readonly plugin: (options: { readonly fluidImpulses?: 'publish' }) => Plugin;
   /** What a kernel render host draws and simulates for water. */
-  readonly kernel: CreateKernelWater;
+  readonly kernel: CreateKernelSurfaceSubsystem;
   /** Features an Engine Worker publishes when a render Worker owns the Renderer. */
   readonly sourceFeatures: () => readonly RenderFeature<unknown>[];
   /** The reconcile a render Worker runs on the World it receives. */

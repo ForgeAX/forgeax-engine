@@ -261,6 +261,25 @@ export class BodyMotionReadback {
   private pending = new Set<number>();
   private active = new Set<number>();
   private readonly packedScratch = new PackedPoseScratch();
+  private readonly listeners = new Set<(entity: number) => void>();
+
+  subscribe(listener: (entity: number) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  readonly notify = (entity: number): void => {
+    if (!this.listeners.size) return;
+    for (const listener of this.listeners) {
+      try {
+        listener(entity);
+      } catch (cause) {
+        console.error('Physics motion observer failed', cause);
+      }
+    }
+  };
 
   enroll(entity: number, followingStep = false): void {
     this.pending.add(entity);
@@ -283,10 +302,15 @@ export class BodyMotionReadback {
     const results: BodyMotionWriteback[] = [],
       pending = this.pending,
       active = this.active;
+    const observing = this.listeners.size !== 0;
     raw.forEachActiveRigidBody(
       (body: { userData: unknown; handle: number; bodyType(): number }) => {
         const entity = body.userData as number;
         if (entities.get(entity)?.bodyHandle !== body.handle) return;
+        // Preserve the original writeback route when no consumer subscribes.
+        // Position kinematics with observers use explicit current/following writes;
+        // Rapier may report them active indefinitely even while unchanged.
+        if (observing && body.bodyType() === types.KinematicPositionBased) return;
         active.add(entity);
         pending.add(entity);
       },
@@ -296,6 +320,7 @@ export class BodyMotionReadback {
       if (record === undefined) continue;
       const body = raw.bodies.get(record.bodyHandle) as RapierRigidBody | null;
       if (!body) continue;
+      this.notify(entity);
       if (body.bodyType() !== types.Dynamic || body.isSoftFrame?.() === true) continue;
       const translation = body.translation(),
         rotation = body.rotation();
@@ -320,6 +345,7 @@ export class BodyMotionReadback {
     const active = this.active;
     const scratch = this.packedScratch;
     scratch.reset();
+    const observing = this.listeners.size !== 0;
     if (typeof raw.writebackPackedPoses === 'function') {
       const packed = raw.writebackPackedPoses(
         pending,
@@ -328,6 +354,14 @@ export class BodyMotionReadback {
         entities,
         types,
       ) as PackedPoseBuffer;
+      // The native writer moves verified active handles out of pending.
+      // Retain the last sample when a body sleeps or was explicitly moved.
+      if (observing) {
+        for (const entity of active) this.notify(entity);
+        for (const entity of pending) {
+          if (entities.has(entity) && !active.has(entity)) this.notify(entity);
+        }
+      }
       pending.clear();
       this.pending = active;
       this.active = pending;
@@ -337,6 +371,7 @@ export class BodyMotionReadback {
       (body: { userData: unknown; handle: number; bodyType(): number }) => {
         const entity = body.userData as number;
         if (entities.get(entity)?.bodyHandle !== body.handle) return;
+        if (observing && body.bodyType() === types.KinematicPositionBased) return;
         active.add(entity);
         pending.add(entity);
       },
@@ -346,6 +381,7 @@ export class BodyMotionReadback {
       if (record === undefined) continue;
       const body = raw.bodies.get(record.bodyHandle) as RapierRigidBody | null;
       if (!body) continue;
+      this.notify(entity);
       if (body.bodyType() !== types.Dynamic || body.isSoftFrame?.() === true) continue;
       const translation = body.translation();
       const rotation = body.rotation();
@@ -367,6 +403,7 @@ export class BodyMotionReadback {
   }
 
   clear(): void {
+    this.listeners.clear();
     this.pending.clear();
     this.active.clear();
     this.packedScratch.reset();

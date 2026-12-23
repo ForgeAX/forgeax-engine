@@ -36,7 +36,7 @@ export default definePack({
       'texture/eye': texture(eyeColor), 'texture/lids': texture(skin),
       'material/lids': Materials.standard({ baseColor: '#ffffff', baseColorTexture: eyeStudyGuid('texture/lids'), roughness: 0.65 }),
       'material/eye-study': Materials.surface({ shadingModel: 'eye', ...optics, irisRegion: [0.5, 0.5, 0.1414] }),
-      'material/eye-study-zero': { kind: 'material' as const, parent: eyeStudyGuid('material/eye-study'), values: { irisDepth: 0 } },
+      'material/eye-study-zero': Materials.surface({ shadingModel: 'eye', ...optics, irisRegion: [0.5, 0.5, 0.1414], irisDepth: 0 }),
       'material/eye-study-base': Materials.surface({ shadingModel: 'default-lit', ...optics }),
     });
   },

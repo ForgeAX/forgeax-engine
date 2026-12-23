@@ -345,7 +345,7 @@ describe('material runtime readiness', () => {
       standard: {
         mode: 'physical',
         layers: [{ name: 'clearcoat', parameters: ['clearcoat', 'clearcoatRoughness'] }],
-        passFamily: ['forward', 'shadow'],
+        passFamily: ['forward', 'deferred', 'shadow'],
       },
       parameterContract: { values: { clearcoat: 0 } },
     });

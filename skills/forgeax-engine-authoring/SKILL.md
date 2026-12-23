@@ -14,7 +14,7 @@ description: >-
 - **Feature Tree & per-feature docs (start here)**: [Feature catalog](references/feature-catalog.md) (hierarchical map linking to focused per-feature docs under `references/features/`).
 - **Project rules & commands**: game-root `AGENTS.md`.
 - **Capabilities & defaults**: [Engine overview](ENGINE-OVERVIEW.md).
-- **Import paths & signatures**: [API index](references/api-index.md) or live `.d.ts`/WGSL query via `pnpm exec forgeax api <Symbol>` — supports dotted members (`Materials.standard`, `mat4.lookAt`), comma-separated batches (`forgeax api "Atmosphere,Fog,PlanarReflection"`), runtime constant tables (`--values`), symbol/member/augmentation search (`--search <term>`), WGSL surface contracts (`--wgsl SurfaceInput`), and `--facade <name>` instead of grepping `node_modules`.
+- **Import paths & signatures**: [API index](references/api-index.md) or live `.d.ts`/WGSL query via `pnpm exec forgeax api <Symbol>` — supports dotted members (`Materials.standard`, `mat4.lookAt`), comma-separated batches (`forgeax api "Atmosphere,Fog,PlanarReflection"` — batch all needed symbols into 1–2 calls; related types are deduplicated and JSDoc is stripped by default, pass `--docs` if needed), runtime constant tables (`--values`), symbol/member/augmentation search (`--search <term>`), WGSL surface contracts (`--wgsl SurfaceInput`), and `--facade <name>` instead of grepping `node_modules`.
 - **CLI flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`.
 
 Create a new project outside the Engine install by selecting a template (`game-3d` for a runnable 3D starter, `empty` for a blank starting point; omitting `--template` returns `engine-template-required`):

@@ -10,6 +10,16 @@
 import { err, type PackErrorCode, type PackErrorDetail } from '@forgeax/engine-types';
 import type { PackAuthoringError, PackAuthoringErrorCode } from './pack-authoring.js';
 
+export type PackScannerErrorCode = PackErrorCode | 'pack-source-revision-conflict';
+
+export type PackScannerErrorDetail =
+  | PackErrorDetail
+  | {
+      readonly code: 'pack-source-revision-conflict';
+      readonly path: string;
+      readonly reason: string;
+    };
+
 export function authoringError(
   code: PackAuthoringErrorCode,
   expected: string,
@@ -36,9 +46,12 @@ export function authoringFailure(
   return err(authoringError(code, expected, hint, detail, actual));
 }
 
-function sourceModuleContext(detail: PackErrorDetail): string {
-  if (!('code' in detail) || detail.code !== 'pack-module-not-found') return '';
-  return `; import ${JSON.stringify(detail.specifier)} from ${JSON.stringify(detail.sourcePath)}`;
+function sourceModuleContext(detail: PackScannerErrorDetail): string {
+  if (!('code' in detail)) return '';
+  if (detail.code === 'pack-module-not-found')
+    return `; import ${JSON.stringify(detail.specifier)} from ${JSON.stringify(detail.sourcePath)}`;
+  if (detail.code === 'pack-source-revision-conflict') return `; ${detail.reason} (${detail.path})`;
+  return '';
 }
 
 /**
@@ -58,17 +71,17 @@ function sourceModuleContext(detail: PackErrorDetail): string {
  * ```
  */
 export class PackError extends Error {
-  readonly code: PackErrorCode;
+  readonly code: PackScannerErrorCode;
   readonly expected: string;
   readonly hint: string;
-  readonly detail: PackErrorDetail;
+  readonly detail: PackScannerErrorDetail;
   override readonly cause?: PackAuthoringError;
 
   constructor(args: {
-    code: PackErrorCode;
+    code: PackScannerErrorCode;
     expected: string;
     hint: string;
-    detail: PackErrorDetail;
+    detail: PackScannerErrorDetail;
     cause?: PackAuthoringError;
   }) {
     super(

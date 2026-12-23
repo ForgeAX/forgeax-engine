@@ -1,4 +1,4 @@
-import { Camera, CameraView, DynamicResolution } from '@forgeax/engine-render';
+import { ANTIALIAS_TAA, Camera, CameraView, DynamicResolution } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { json, scene } from './taa-maturity.fixture';
@@ -9,7 +9,7 @@ it('keeps asynchronous GPU budgets isolated across independently culled views an
 }, async () => {
   const carrier = await scene(256, 128, { timing: true });
   const { world, camera, renderer } = carrier;
-  world.set(camera, Camera, { antialias: 3 }).unwrap();
+  world.set(camera, Camera, { antialias: ANTIALIAS_TAA }).unwrap();
   world
     .addComponent(camera, { component: CameraView, data: { viewport: [0, 0, 0.5, 1], order: 0 } })
     .unwrap();
@@ -32,7 +32,7 @@ it('keeps asynchronous GPU budgets isolated across independently culled views an
           bottom: -1.5,
           near: 0.1,
           far: 20,
-          antialias: 3,
+          antialias: ANTIALIAS_TAA,
           bloom: 0,
           tonemap: 7,
         },

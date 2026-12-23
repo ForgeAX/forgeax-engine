@@ -4,6 +4,12 @@
 
 import type { KernelFrameReadbackPoolStats } from '../kernel-interfaces.js';
 import type { BufferId } from '../kernel-primitives.js';
+import type {
+  NormalizedVirtualShadowMapSmrtOptions,
+  VirtualShadowMapSmrtOptions,
+} from './vsm-smrt-wgsl.js';
+
+export type { NormalizedVirtualShadowMapSmrtOptions, VirtualShadowMapSmrtOptions };
 
 /** Texels per virtual/physical page edge (`2^7 = 128`). */
 export const VSM_PAGE_SIZE = 128;
@@ -22,7 +28,7 @@ export const VSM_COARSE_DIM = 16;
 
 export type VirtualShadowMapClipmapLevelCount = 2 | 3;
 
-export const VSM_DEFAULT_CLIPMAP_LEVELS: VirtualShadowMapClipmapLevelCount = 2;
+export const VSM_DEFAULT_CLIPMAP_LEVELS: VirtualShadowMapClipmapLevelCount = 3;
 export const VSM_MIN_CLIPMAP_LEVELS = 2;
 export const VSM_MAX_CLIPMAP_LEVELS = 3;
 
@@ -67,12 +73,12 @@ export const VSM_WINDOW_GRID_DIM = VSM_PAGE_TABLE_DIM / VSM_WINDOW_PAGES;
 /** Virtual texels covered by one `8 x 8`-page raster window (`1,024` texels, within WebGPU 8192 2D limit). */
 export const VSM_WINDOW_TEXELS = VSM_WINDOW_PAGES * VSM_PAGE_SIZE;
 
-/** Default bounded physical page pool capacity (`256` pages = `16 MiB`). */
-export const VSM_DEFAULT_MAX_PHYSICAL_PAGES = 256;
-/** Hard upper cap on physical page slots (`2,048` pages = `128 MiB`). */
-export const VSM_HARD_MAX_PHYSICAL_PAGES = 2048;
-/** Default near-layer world-space coverage width in meters (`32m` -> `~1.95 mm/texel`). */
-export const VSM_DEFAULT_FIRST_LEVEL_EXTENT = 32;
+/** Default bounded physical page pool capacity (`1024` pages = `64 MiB`, auto-clamped to device/pool limits). */
+export const VSM_DEFAULT_MAX_PHYSICAL_PAGES = 1024;
+/** Hard upper cap on physical page slots (`4,096` pages = `256 MiB`, subject to device limits). */
+export const VSM_HARD_MAX_PHYSICAL_PAGES = 4096;
+/** Default near-layer world-space coverage width in meters (`64m` -> `0.50m/page`, `~3.9 mm/texel`). */
+export const VSM_DEFAULT_FIRST_LEVEL_EXTENT = 64;
 /** Default ratio of middle-layer extent to near-layer extent in 3-level mode (`2.0` -> `64m` for `32m` near). */
 export const VSM_DEFAULT_MIDDLE_LEVEL_SCALE = 2;
 /** Default base selection radius ratio (`0.21 * firstLevelExtent = 6.72m` around the forward-led clipmap origin for `32m` near). */
@@ -85,8 +91,8 @@ export const VSM_MAX_FIRST_LEVEL_EXTENT = 8192;
 /** Default page-grid snap quantum in pages (`1` page = integer page translation without sub-texel drift). */
 export const VSM_DEFAULT_SNAP_PAGES = 1;
 export const VSM_MAX_SNAP_PAGES = 64;
-/** Default bounded active dirty-page raster windows per frame (`32` windows). */
-export const VSM_DEFAULT_MAX_RASTER_WINDOWS = 32;
+/** Default bounded active dirty-page raster windows per frame (`64` windows). */
+export const VSM_DEFAULT_MAX_RASTER_WINDOWS = 64;
 export const VSM_HARD_MAX_RASTER_WINDOWS = 256;
 /** Trailer records appended after `s_windows[0 .. maxRasterWindows - 1]` for `[near, middle, outer]` bounds. */
 export const VSM_WINDOW_LEVEL_TRAILER_COUNT = 3;
@@ -98,6 +104,9 @@ export const VSM_DEFAULT_MAX_WINDOW_INDEX_POOL_BYTES = 33_554_432;
 /** Each world-space box can invalidate one rectangle per active clipmap level (`128 * 3 = 384`). */
 export const VSM_MAX_INVALID_BOXES = 128;
 export const VSM_MAX_INVALID_RECTS = VSM_MAX_INVALID_BOXES * VSM_MAX_CLIPMAP_LEVELS;
+
+/** Logical vertices pulled per level in the existing cluster work header. */
+export const VSM_REFERENCED_VERTICES = { outer: 5, near: 6, middle: 7 } as const;
 
 // Third word of each (cluster instance, raster window) reservation.
 export const VSM_CLUSTER_PAIR_FAILURE = {
@@ -115,12 +124,15 @@ export const VSM_PAGE_FLAG_INVALIDATED = 1 << 2;
 export const VSM_PAGE_FLAG_CACHE_HIT = 1 << 3;
 export const VSM_PAGE_FLAG_WRITABLE = 1 << 4;
 export const VSM_PAGE_FLAG_OVERFLOW_MISSING = 1 << 5;
+export const VSM_PAGE_FLAG_STATIC_WRITABLE = 1 << 6;
+export const VSM_PAGE_FLAG_INVALIDATED_STATIC = 1 << 7;
 export const VSM_PAGE_REASON_SHIFT = 8;
 export const VSM_PAGE_REASON_MASK = 0xf << VSM_PAGE_REASON_SHIFT;
 
 // `s_slot_meta.stateFlags` bit layout
 export const VSM_SLOT_FLAG_OCCUPIED = 1 << 0;
 export const VSM_SLOT_FLAG_DIRTY = 1 << 1;
+export const VSM_SLOT_FLAG_STATIC_DIRTY = 1 << 2;
 
 // `u_vsm.coarse_meta.w` frame mode bit layout
 export const VSM_FRAME_FLAG_DIRTY_NEAR = 1 << 0;
@@ -129,6 +141,10 @@ export const VSM_FRAME_FLAG_DISABLE_BOUNDS_CONVERGENCE = 1 << 3;
 export const VSM_FRAME_FLAG_DIRTY_MIDDLE = 1 << 4;
 export const VSM_FRAME_FLAG_RESET_MIDDLE_ONLY = 1 << 5;
 export const VSM_FRAME_FLAG_ATTRIBUTION_STATS = 1 << 6;
+export const VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE = 1 << 7;
+
+/** High bit of `s_invalid_rects[i].x` marking a static shadow-caster invalidation rectangle. */
+export const VSM_INVALID_RECT_STATIC_BIT = 0x8000_0000;
 
 // Invalidation reason codes (recorded in `s_page_flags` bits 8..11 and CPU telemetry)
 export const VSM_INVALIDATION_NONE = 0;
@@ -475,8 +491,12 @@ export interface VirtualShadowMapOptions {
   readonly snapPages?: number | undefined;
   /** Maximum `8x8`-page dirty raster windows processed per frame before overflow leaves pages unmapped (default `32`). */
   readonly maxRasterWindows?: number | undefined;
-  /** Maximum compacted `u32` indices per `(clusterInstance, window)` before overflow leaves pages unmapped (default `65536`). */
+  /** Explicitly cap packed indices per instance/window and retain indexed draws.
+   * The default budget is 65536 u32 words. Overflow leaves affected pages unmapped. */
   readonly maxWindowClusterIndices?: number | undefined;
+  /** Allow dense casters to use two-word source references on all virtual levels.
+   * Off by default. Explicit maxWindowClusterIndices always forces indexed draws. */
+  readonly fineClusterReferences?: boolean | undefined;
   /** Optional debug visualization mode rendered through the viewport output pipeline. */
   readonly debugMode?: VirtualShadowMapDebugMode | undefined;
   /** Enables fine-grained per-caster, per-cluster, and per-pixel attribution atomic counters on the GPU (default `false`). */
@@ -489,6 +509,10 @@ export interface VirtualShadowMapOptions {
   readonly levelSelectionPolicy?: VirtualShadowMapLevelSelectionPolicy | undefined;
   /** Optional asynchronous GPU page-budget feedback controller (disabled by default; zero readbacks when disabled). */
   readonly dynamicBudget?: boolean | VirtualShadowMapDynamicBudgetOptions | undefined;
+  /** Optional UE 5.9 Shadow Map Ray Tracing (SMRT) penumbra settings (auto-enabled on `shadowFilter` 4/5). */
+  readonly smrt?: boolean | VirtualShadowMapSmrtOptions | undefined;
+  /** Enables UE 5.9 separate static/dynamic physical depth caching when both static and dynamic casters exist (default `true`). */
+  readonly separateStaticCache?: boolean | undefined;
 }
 
 export interface NormalizedVirtualShadowMapOptions {
@@ -502,6 +526,7 @@ export interface NormalizedVirtualShadowMapOptions {
   readonly maxPoolBytes: number | undefined;
   readonly maxRasterWindows: number;
   readonly maxWindowClusterIndices: number;
+  readonly fineClusterReferences: boolean;
   readonly belowMinimumCoverageCapacity: boolean;
   readonly debugMode: VirtualShadowMapDebugMode | undefined;
   readonly boundsConvergenceEnabled: boolean;
@@ -509,6 +534,8 @@ export interface NormalizedVirtualShadowMapOptions {
   readonly captureProjectedShadowEnabled: boolean;
   readonly levelSelectionPolicy: VirtualShadowMapLevelSelectionPolicy | undefined;
   readonly dynamicBudget: NormalizedVirtualShadowMapDynamicBudgetOptions;
+  readonly smrt: boolean | VirtualShadowMapSmrtOptions | undefined;
+  readonly separateStaticCache: boolean;
 }
 
 export interface VirtualShadowMapInspectionBuffers {
@@ -671,6 +698,8 @@ export interface VirtualShadowMapFrameDiagnostics {
   };
   readonly dynamicBudget: VirtualShadowMapDynamicBudgetDiagnostics;
   readonly cacheMode: VirtualShadowMapCacheMode;
+  /** True when UE 5.9 separate static/dynamic physical depth caching is active on this frame. */
+  readonly separateStaticCacheActive?: boolean | undefined;
   readonly dirtyLevelMask: number;
   readonly boundsConvergenceEnabled: boolean;
   readonly costAccounting: VirtualShadowMapCostAccounting;
@@ -772,7 +801,7 @@ function resolveMaxPoolBytes(raw: number | undefined): {
 function resolveClipmapLevelCount(
   raw: VirtualShadowMapClipmapLevelCount | undefined,
 ): VirtualShadowMapClipmapLevelCount {
-  return raw === 3 ? 3 : 2;
+  return raw === 2 ? 2 : VSM_DEFAULT_CLIPMAP_LEVELS;
 }
 
 export function normalizeVirtualShadowMapDynamicBudgetOptions(
@@ -868,6 +897,8 @@ export function normalizeVirtualShadowMapOptions(
       1,
       VSM_HARD_MAX_RASTER_WINDOWS,
     ),
+    fineClusterReferences:
+      rec.fineClusterReferences === true && rec.maxWindowClusterIndices === undefined,
     maxWindowClusterIndices: clampFiniteInt(
       rec.maxWindowClusterIndices,
       VSM_DEFAULT_MAX_WINDOW_CLUSTER_INDICES,
@@ -881,6 +912,8 @@ export function normalizeVirtualShadowMapOptions(
     captureProjectedShadowEnabled: rec.captureProjectedShadow === true,
     levelSelectionPolicy: rec.levelSelectionPolicy,
     dynamicBudget: normalizeVirtualShadowMapDynamicBudgetOptions(rec.dynamicBudget),
+    smrt: rec.smrt,
+    separateStaticCache: rec.separateStaticCache !== false,
   };
 }
 

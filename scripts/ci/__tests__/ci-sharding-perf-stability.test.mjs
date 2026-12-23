@@ -11,6 +11,7 @@ import {
   assignBrowserGroupsToShards,
   browserExecutionFiles,
   browserGroupRequiresExclusiveRunner,
+  browserGroupRunOrder,
   browserGroupWeight,
   ciBrowserShardTailSeconds,
   planBrowserGroups,
@@ -50,8 +51,13 @@ test('vitest-browser configures 8 balanced shards and isolates heavy equivalence
     });
     const laneTotals = Array.from({ length: 8 }, (_, shard) => {
       const lanes = [0, 0];
-      const shardGroups = groups.filter((_, index) => assignment[index] === shard);
-      for (const group of shardGroups) {
+      const shardIndexes = groups
+        .map((_, index) => index)
+        .filter((index) => assignment[index] === shard);
+      const order =
+        browserGroupRunOrder(groups, shardIndexes, 2) ?? shardIndexes.map((_, pos) => pos);
+      for (const pos of order) {
+        const group = groups[shardIndexes[pos]];
         const weight = browserGroupWeight(group);
         if (browserGroupRequiresExclusiveRunner(group)) {
           const finish = Math.max(lanes[0], lanes[1]) + weight;

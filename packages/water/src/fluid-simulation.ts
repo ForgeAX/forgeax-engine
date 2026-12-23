@@ -1,540 +1,264 @@
-// Single-pass conservative shallow-water fluid planner and impulse queue aligned with UE 5.8.
-import { err, ok, type Result, type WaterFluidSimulationSource } from '@forgeax/engine-types';
-import type { Vec3, WaterDependencySnapshot } from './contracts.js';
-import {
-  anyVal,
-  arr,
-  bool,
-  closedRecord,
-  enumOf,
-  fieldsOf,
-  finite,
-  finiteVec,
-  hasText,
-  lit,
-  nonnegative,
-  numRange,
-  openRecord,
-  positive,
-  positiveVec2,
-  safeInt,
-  type ValidationRule,
-  vec,
-} from './validation-schema.js';
+/**
+ * Pure 1:1 SI-metric (m, m/s, m/s^2, s) & ForgeaX RH Y-up data contracts and defaults of
+ * Shallow-water fluid simulation runtime:
+ * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Public/ShallowWaterCommon.h (lines 10-30)
+ * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Public/ShallowWaterSettings.h (lines 17-64)
+ * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterSettings.cpp (lines 7-18)
+ * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterSubsystem.cpp (lines 35-83, 677)
+ * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Public/ShallowWaterRiverActor.h (lines 50-143)
+ * - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterRiverActor.cpp (lines 61-62, 584-602)
+ *
+ * Coordinate convention: ForgeaX right-handed Y-up:
+ * - Horizontal world plane: (x, z), forward -z, right +x
+ * - Vertical elevation & upward surface normal: +y (1 m = 100 cm)
+ * - 2D fluid simulation grid vectors (ShallowWaterVector2M): (x -> world X, y -> world Z)
+ */
 
-export type WaterFluidRecipe = WaterFluidSimulationSource & { kind: 'water-simulation-recipe' };
+/**  FShallowWaterSimParameters::WorldGridSize = 2000.f cm -> 20.0 m (ShallowWaterCommon.h:18). */
+export const SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M = 20.0;
 
-export type WaterFluidErrorCode =
-  | 'fluid-recipe-invalid'
-  | 'fluid-instance-invalid'
-  | 'fluid-force-invalid'
-  | 'fluid-force-capacity'
-  | 'fluid-instance-missing'
-  | 'fluid-step-stale';
+/**  FShallowWaterSimParameters::ResolutionMaxAxis = 512 (ShallowWaterCommon.h:20). */
+export const SHALLOW_WATER_DEFAULT_RESOLUTION_MAX_AXIS = 512;
 
-export interface WaterFluidError {
-  readonly code: WaterFluidErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: Readonly<Record<string, unknown>>;
+/**  ShallowWaterSettings MPC & RT parameter names (ShallowWaterSettings.h:36-48). */
+export const SHALLOW_WATER_GRID_CENTER_MPC_NAME = 'SimLocation';
+export const SHALLOW_WATER_WORLD_GRID_SIZE_MPC_NAME = 'FluidSimSize';
+export const SHALLOW_WATER_RESOLUTION_MAX_AXIS_MPC_NAME = 'FluidSimResolution';
+export const SHALLOW_WATER_NORMAL_RT_MATERIAL_NAME = 'NormalAndHeight';
+export const SHALLOW_WATER_VELOCITY_RT_MATERIAL_NAME = 'Velocity';
+export const SHALLOW_WATER_NORMAL_RT_NAME = 'NormalRT';
+export const SHALLOW_WATER_VELOCITY_RT_NAME = 'VelocityRT';
+
+/**  ShallowWaterSettings interaction budgets (ShallowWaterSettings.h:55-57). */
+export const SHALLOW_WATER_DEFAULT_MAX_ACTIVE_PAWN_NUM = 6;
+export const SHALLOW_WATER_DEFAULT_MAX_IMPULSE_FORCE_NUM = 6;
+
+/**  CVars & tracker defaults (ShallowWaterSubsystem.cpp:43-55). */
+export const SHALLOW_WATER_DEFAULT_REMAIN_ACTIVE_FOR_SECONDS = 15.0;
+export const SHALLOW_WATER_DEFAULT_IMPACT_TRACKER_ACTIVE_FOR_SECONDS = 5.0;
+
+/**
+ *  ShallowWater subsystem::RegisterImpact vertical line trace half-height along ForgeaX +Y/-Y:
+ * +-10.f cm -> +-0.10 m (ShallowWaterSubsystem.cpp:677).
+ */
+export const SHALLOW_WATER_IMPACT_TRACE_HALF_HEIGHT_M = 0.1;
+
+/**
+ * Verbatim SI-metric GPU solver constants decoded from shallow-water body solver
+ * (SimStage[3..12], Exp[2226..2228, 2870]) and SampleFluidSimulation (@ 0x20dcd).
+ */
+export const SHALLOW_WATER_BODY_SIM_DEFAULTS = Object.freeze({
+  worldGridSizeM: SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M,
+  resolutionMaxAxis: SHALLOW_WATER_DEFAULT_RESOLUTION_MAX_AXIS,
+  gravityMps2: 9.8,
+  numSubsteps: 2,
+  defaultFrameDeltaSeconds: 1.0 / 60.0,
+  maxFrameDeltaSeconds: 1.0 / 90.0,
+  maxDepthM: 100.0,
+  maxVelocityMps: 20.0,
+  manningFriction: 0.1,
+  velocityDissipation: 0.999,
+  flowVelocityForceGain: 3.0,
+  integrationDepthMaxVelocityMps: 2.0,
+  fadeOutShallowStartDxFactor: 0.1,
+  fadeOutShallowSpeedMps: 0.05,
+  unitSpaceRadialFalloffStart: 0.499,
+  borderWidthCells: 2,
+  sdfSoftCollisionFalloffM: 0.3,
+  colliderMinRelativeSpeedMps: 0.3,
+  impactSoftCollisionFalloffRatio: 0.8,
+  overlapDistributeHalfWidth: 2,
+  overlapDistributeGain: 10.0,
+  overlapDistributeTimeScale: 30.0,
+  velocityExtrapolateHalfWidth: 1,
+  heightExtrapolateHalfWidth: 2,
+  foamStrength: 0.05,
+  foamDamping: 0.75,
+  foamHeightOffsetM: 0.01,
+  renderSmoothHalfWidth: 2,
+  renderSmoothingHeightCutoffM: 0.5,
+  maxFluidDisplacementM: 10.24,
+  destroyFadeDurationSeconds: 1.0,
+  defaultFlatRestDepthM: 2.56,
+} as const);
+
+/**
+ * Verbatim SI-metric defaults from ShallowWaterRiver
+ * (ShallowWaterRiverActor.h:50-143, ShallowWaterRiverActor.cpp:61-62).
+ */
+export const SHALLOW_WATER_RIVER_DEFAULTS = Object.freeze({
+  resolutionMaxAxis: 512,
+  sourceSizeM: 10.0,
+  simSpeed: 10.0,
+  numSteps: 10,
+  matchSpline: true,
+  matchSplineHeightAmount: 2.0,
+  removeOutsideSplineAmount: 50.0,
+  smoothingWidth: 5,
+  smoothingCutoffM: 5.0,
+  bottomContourCaptureOffsetM: 150.0,
+  bottomContourCollisionDilationM: 0.0,
+} as const);
+
+/**
+ * 2D horizontal grid vector in SI meters: (x -> ForgeaX world X, y -> ForgeaX world Z).
+ */
+export interface ShallowWaterVector2M {
+  readonly x: number;
+  readonly y: number;
 }
 
-export interface WaterFluidInstanceInput {
-  readonly instanceId: string;
-  readonly recipeGuid: string;
-  readonly recipeVersion: string;
-  readonly bodyGuid: string;
-  readonly recipe: WaterFluidRecipe;
-  readonly bodyGeneration: number;
-  readonly resetRevision: number;
-  readonly centerM: Vec3;
-  readonly waveFoamCenterM?: Vec3 | undefined;
-  readonly enabled: boolean;
-  readonly impulseNoiseDependency?: WaterDependencySnapshot | undefined;
+/**
+ * 3D ForgeaX RH Y-up vector in SI meters: (x -> right +X, y -> vertical elevation +Y, z -> +Z / -forward).
+ */
+export interface ShallowWaterVector3M {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
 }
 
-export interface WaterFluidDrawImpulse {
-  readonly positionM: Vec3;
+export interface ShallowWaterIntVector2 {
+  readonly x: number;
+  readonly y: number;
+}
+
+/**
+ * Implementation of ShallowWaterRiver::Rebuild() grid resolution sizing
+ * (ShallowWaterRiverActor.cpp:584-602) in SI meters across horizontal (X, Z) span.
+ */
+export function computeShallowWaterRiverGridResolution(
+  worldGridSizeXZ: ShallowWaterVector2M,
+  resolutionMaxAxis: number,
+): ShallowWaterIntVector2 {
+  const resMax = Math.max(1, Math.trunc(resolutionMaxAxis));
+  const spanX = Math.max(1e-6, worldGridSizeXZ.x);
+  const spanZ = Math.max(1e-6, worldGridSizeXZ.y);
+  const cellSizeM = Math.max(spanX, spanZ) / resMax;
+  const smallNumber = 1e-8;
+
+  let resX = resMax;
+  let resZ = Math.floor((resMax * spanZ) / spanX);
+  if (spanZ > spanX) {
+    resX = Math.floor((resMax * spanX) / spanZ);
+    resZ = resMax;
+  }
+  if (spanX > spanZ && Math.abs(cellSizeM * resZ - spanZ) > smallNumber) {
+    resZ += 1;
+  }
+  if (spanX < spanZ && Math.abs(cellSizeM * resX - spanX) > smallNumber) {
+    resX += 1;
+  }
+  return {
+    x: Math.max(1, resX),
+    y: Math.max(1, resZ),
+  };
+}
+
+/**
+ * 1:1 translation of FShallowWaterSimParameters (ShallowWaterCommon.h:13-21) in SI meters.
+ */
+export interface ShallowWaterSimParametersInit {
+  readonly worldGridSizeM?: number;
+  readonly resolutionMaxAxis?: number;
+}
+
+export class ShallowWaterSimParameters {
+  public worldGridSizeM: number;
+  public resolutionMaxAxis: number;
+
+  public constructor(init?: ShallowWaterSimParametersInit) {
+    this.worldGridSizeM = init?.worldGridSizeM ?? SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M;
+    this.resolutionMaxAxis = init?.resolutionMaxAxis ?? SHALLOW_WATER_DEFAULT_RESOLUTION_MAX_AXIS;
+  }
+}
+
+/**
+ * Procedural impact record for NDC_ShallowWater
+ * (ShallowWaterSettings.h:28, ShallowWaterSubsystem.cpp:712-728) in ForgeaX RH Y-up SI meters.
+ */
+export interface ShallowWaterImpactRecord {
+  readonly positionM: ShallowWaterVector3M;
+  readonly velocityMps: ShallowWaterVector3M;
   readonly radiusM: number;
-  readonly heightDeltaM: number;
-  readonly foamStrength: number;
 }
 
-export type WaterFluidImpulse = Readonly<
-  WaterFluidDrawImpulse & {
-    readonly lifetimeSeconds: number;
-  } & (
-      | { readonly kind: 'direct' }
-      | {
-          readonly kind: 'splash';
-          readonly startOffsetSeconds: number;
-          readonly strengthOverLifePower: number;
-        }
-    )
->;
-
-export type WaterFluidQueuedImpulse = Readonly<WaterFluidImpulse & { readonly sequence: number }>;
-
-export type WaterFluidActiveImpulse = Readonly<
-  WaterFluidQueuedImpulse & { readonly elapsedSeconds: number }
->;
-
-export interface WaterFluidStep {
-  readonly dt: number;
-  readonly centerM: Vec3;
-  readonly previousCenterM: Vec3;
+/**
+ * Implementation of ShallowWaterSettings (ShallowWaterSettings.h:17-64, ShallowWaterSettings.cpp:7-18).
+ */
+export interface ShallowWaterSettingsInit {
+  readonly defaultShallowWaterSimulation?: { readonly id: string } | null;
+  readonly defaultShallowWaterCollisionNdc?: Record<string, unknown> | null;
+  readonly defaultOceanPatchSystem?: { readonly id: string } | null;
+  readonly shallowWaterSimParameters?: ShallowWaterSimParametersInit;
+  readonly waterMpc?: Record<string, unknown> | null;
+  readonly gridCenterMpcName?: string;
+  readonly worldGridSizeMpcName?: string;
+  readonly resolutionMaxAxisMpcName?: string;
+  readonly normalRtMaterialName?: string;
+  readonly velocityRtMaterialName?: string;
+  readonly normalRtName?: string;
+  readonly velocityRtName?: string;
+  readonly useDefaultShallowWaterSubsystem?: boolean;
+  readonly outputVelocity?: boolean;
+  readonly maxActivePawnNum?: number;
+  readonly maxImpulseForceNum?: number;
+  readonly physicsAssetProxiesDataAsset?: Record<string, unknown> | null;
+  readonly visualizeActivePawn?: boolean;
 }
 
-export type WaterFluidCursor = readonly [
-  timeSeconds: number,
-  accumulatorSeconds: number,
-  appliedSequence: number,
-  fixedStepCount: number,
-];
+export class ShallowWaterSettings {
+  public defaultShallowWaterSimulation: { readonly id: string } | null;
+  public defaultShallowWaterCollisionNdc: Record<string, unknown> | null;
+  public defaultOceanPatchSystem: { readonly id: string } | null;
+  public shallowWaterSimParameters: ShallowWaterSimParameters;
+  public waterMpc: Record<string, unknown> | null;
+  public gridCenterMpcName: string;
+  public worldGridSizeMpcName: string;
+  public resolutionMaxAxisMpcName: string;
+  public normalRtMaterialName: string;
+  public velocityRtMaterialName: string;
+  public normalRtName: string;
+  public velocityRtName: string;
+  public useDefaultShallowWaterSubsystem: boolean;
+  public outputVelocity: boolean;
+  public maxActivePawnNum: number;
+  public maxImpulseForceNum: number;
+  public physicsAssetProxiesDataAsset: Record<string, unknown> | null;
+  public visualizeActivePawn: boolean;
 
-export interface WaterFluidFrame {
-  readonly instance: WaterFluidInstanceInput;
-  readonly sourceFrame: number;
-  readonly initialize: boolean;
-  readonly simulationGeneration: number;
-  readonly deviceGeneration: number;
-  readonly previousCenterM: Vec3;
-  readonly steps: readonly WaterFluidStep[];
-  readonly impulses: readonly WaterFluidDrawImpulse[];
-  readonly cursor: WaterFluidCursor;
-  readonly active: readonly WaterFluidActiveImpulse[];
-}
-
-export interface WaterFluidRuntimeState {
-  readonly kind: 'disabled' | 'initializing' | 'active';
-  readonly simulationGeneration: number;
-  readonly fixedStep: number;
-  readonly queuedImpulses: number;
-  readonly centerM: Vec3;
-}
-
-interface FluidInstanceSlot {
-  input: WaterFluidInstanceInput;
-  signature: string;
-  generation: number;
-  nextSequence: number;
-  pendingImpulses: WaterFluidQueuedImpulse[];
-  activeImpulses: readonly WaterFluidActiveImpulse[];
-  submittedFrame?: WaterFluidFrame;
-}
-
-const isSafeInteger = safeInt();
-const cloneVec3 = (v: Vec3): Vec3 => [v[0], v[1], v[2]];
-const fluidFailure = (
-  code: WaterFluidErrorCode,
-  detail: Readonly<Record<string, unknown>> = {},
-): Result<never, WaterFluidError> =>
-  err({ code, detail, expected: code, hint: 'repair fluid input and retry' });
-
-function computeInstanceSignature(input: WaterFluidInstanceInput): string {
-  const { recipe } = input;
-  return [
-    input.instanceId,
-    input.recipeGuid,
-    input.recipeVersion,
-    input.bodyGuid,
-    input.bodyGeneration,
-    input.enabled,
-    input.resetRevision,
-    recipe.solverMode,
-    recipe.configurationVersion,
-    recipe.terrainMode,
-    recipe.resolution[0],
-    recipe.gridExtentM[0],
-    recipe.virtualFps,
-    recipe.maxStepsPerFrame,
-    recipe.maxImpulses,
-    recipe.targets.height.format,
-    Object.values(recipe.parameters).join(','),
-  ].join('|');
-}
-
-const targetRule = (channels: string, allowTwoChannel = false): ValidationRule =>
-  closedRecord({
-    format: allowTwoChannel
-      ? enumOf('rgba16float', 'rgba32float', 'rg16float', 'rg32float')
-      : enumOf('rgba16float', 'rgba32float'),
-    filter: enumOf('nearest', 'linear'),
-    address: enumOf('clamp-to-edge', 'repeat'),
-    origin: lit('top-left'),
-    channels: lit(channels),
-    clear: vec(4),
-  });
-
-const injectionLimitRule = (unit: string): ValidationRule =>
-  closedRecord(
-    { encodedRange: vec(2), unit: lit(unit) },
-    (r) =>
-      r.encodedRange[0] < r.encodedRange[1] && r.encodedRange[0] <= 0 && r.encodedRange[1] >= 0,
-  );
-
-const squareVec2 =
-  (baseRule: ValidationRule): ValidationRule =>
-  (value) =>
-    Array.isArray(value) && baseRule(value) && value[0] === value[1];
-
-const HEIGHT_TARGET_RULES = {
-  ripple: targetRule('ripple-height-m'),
-  shallow: targetRule('shallow-depth-bed-m'),
-} as const;
-
-const fluidRecipeSchema = closedRecord(
-  {
-    kind: lit('water-simulation-recipe'),
-    system: lit('fluid-simulation'),
-    configurationVersion: enumOf(1, 2),
-    solverMode: enumOf('ripple', 'shallow'),
-    terrainMode: enumOf('constant-depth', 'water-info'),
-    resolution: squareVec2(vec(2, safeInt(4))),
-    gridExtentM: squareVec2(positiveVec2),
-    virtualFps: positive,
-    maxStepsPerFrame: safeInt(1, 16),
-    maxImpulses: safeInt(1),
-    impulseNoiseGuid: hasText,
-    waveFoam: closedRecord({ resolution: safeInt(4), gridExtentM: positive }),
-    shallowFoamEnabled: bool,
-    foamEnabled: bool,
-    materialGuids: arr(anyVal, 0, 0),
-    textureGuids: arr(anyVal, 0, 0),
-    injectionLimits: closedRecord({
-      heightDeltaM: injectionLimitRule('m'),
-      foamStrength: injectionLimitRule('unitless'),
-    }),
-    targets: closedRecord({
-      height: anyVal,
-      velocity: targetRule('velocity-xz-m/s', true),
-      velocityForces: targetRule('velocity-xz-m/s', true),
-      normalHeight: targetRule('normal-xz-height-m'),
-      forces: targetRule('height-foam-mask'),
-      wave: targetRule('wave-foam'),
-      foam: targetRule('foam'),
-    }),
-    parameters: closedRecord({
-      ...fieldsOf(
-        numRange(0, 1),
-        'travelSpeed rippleDamping rippleFoamDamping terrainUseWaterDepthOnly foamFadePerFrame foamDiffusion foamWetFadePerFrame',
-      ),
-      ...fieldsOf(
-        nonnegative,
-        'rippleFoamErasure fluidDampingPerSecond gravityMPerSecSquared shallowFadingBackPerSecond shallowFoamFadePerSecond shallowFoamInjection shallowNormalHeightScale evaporationMPerSecond normalHeightScale normalDefaultDepthM normalFoamAmount normalFoamHeightScale waveNormalAmount foamWetPerMeter foamToneMapDensity',
-      ),
-      ...fieldsOf(
-        positive,
-        'shallowEdgeLengthM shallowVelocityForFoamMPerSecond shallowFoamSlopeRange constantWaterDepthM waveHeightDivisorM',
-      ),
-      ...fieldsOf(
-        finite,
-        'shallowFoamSlopeMinimum waveNormalBias waveMinimumHeightM waveTimeBiasSeconds',
-      ),
-      ...fieldsOf(numRange(0, 0.5, true), 'normalEdgeFalloff waveEdgeFalloff foamEdgeFalloff'),
-      maskThreshold: numRange(0, 1, false, true),
-    }),
-  },
-  (recipe) => HEIGHT_TARGET_RULES[recipe.solverMode as 'ripple' | 'shallow'](recipe.targets.height),
-);
-
-export function validWaterFluidConfiguration(value: unknown): value is WaterFluidRecipe {
-  return fluidRecipeSchema(value);
-}
-
-function cloneInstanceInput(
-  input: WaterFluidInstanceInput,
-  cloneRecipe: boolean,
-): WaterFluidInstanceInput {
-  return {
-    ...input,
-    centerM: cloneVec3(input.centerM),
-    ...(input.waveFoamCenterM ? { waveFoamCenterM: cloneVec3(input.waveFoamCenterM) } : {}),
-    ...(cloneRecipe
-      ? { recipe: { ...input.recipe, parameters: { ...input.recipe.parameters } } }
-      : {}),
-  };
-}
-
-function advanceActiveImpulses(
-  runningImpulses: readonly WaterFluidActiveImpulse[],
-  outerDeltaSeconds: number,
-): { impulses: WaterFluidDrawImpulse[]; active: WaterFluidActiveImpulse[] } {
-  const impulses: WaterFluidDrawImpulse[] = [];
-  const active: WaterFluidActiveImpulse[] = [];
-  for (const impulse of runningImpulses) {
-    const startOffset = impulse.kind === 'splash' ? impulse.startOffsetSeconds : 0;
-    const activeAgeSeconds = impulse.elapsedSeconds - startOffset;
-    if (activeAgeSeconds >= 0) {
-      const normalizedLife = Math.min(Math.max(activeAgeSeconds / impulse.lifetimeSeconds, 0), 1);
-      const lifeWeight =
-        impulse.kind === 'direct' ? 1 : normalizedLife ** impulse.strengthOverLifePower;
-      impulses.push({
-        positionM: cloneVec3(impulse.positionM),
-        radiusM: impulse.radiusM,
-        heightDeltaM: impulse.heightDeltaM * lifeWeight,
-        foamStrength: impulse.foamStrength,
-      });
-    }
-    if (impulse.lifetimeSeconds > activeAgeSeconds + outerDeltaSeconds) {
-      active.push({
-        ...impulse,
-        positionM: cloneVec3(impulse.positionM),
-        elapsedSeconds: impulse.elapsedSeconds + outerDeltaSeconds,
-      });
-    }
-  }
-  return { impulses, active };
-}
-
-export function prepareWaterFluidFrame(
-  input: WaterFluidInstanceInput,
-  simulationGeneration: number,
-  timeSeconds: number,
-  deviceGeneration: number,
-  sourceFrame: number,
-  pendingImpulses: readonly WaterFluidQueuedImpulse[],
-  submittedFrame?: WaterFluidFrame,
-  initialActiveImpulses: readonly WaterFluidActiveImpulse[] = [],
-): WaterFluidFrame {
-  const initialize =
-    !submittedFrame ||
-    submittedFrame.deviceGeneration !== deviceGeneration ||
-    submittedFrame.simulationGeneration !== simulationGeneration;
-  const activeBase = initialize ? undefined : submittedFrame;
-  const sameGenerationPrior =
-    submittedFrame?.simulationGeneration === simulationGeneration ? submittedFrame : undefined;
-
-  const fixedStepSeconds = 1 / input.recipe.virtualFps;
-  const outerDeltaSeconds = activeBase ? Math.max(0, timeSeconds - activeBase.cursor[0]) : 0;
-  let accumulatorSeconds =
-    (activeBase?.cursor[1] ?? 0) +
-    Math.min(outerDeltaSeconds, fixedStepSeconds * input.recipe.maxStepsPerFrame);
-  let previousCenterM = cloneVec3(activeBase?.previousCenterM ?? input.centerM);
-  let fixedStepCount = activeBase?.cursor[3] ?? 0;
-
-  const baselineSequence = sameGenerationPrior?.cursor[2] ?? 0;
-  const freshImpulses = pendingImpulses.filter((impulse) => impulse.sequence > baselineSequence);
-  const { impulses, active } = advanceActiveImpulses(
-    [
-      ...(sameGenerationPrior?.active ?? initialActiveImpulses),
-      ...freshImpulses.map((impulse) => ({ ...impulse, elapsedSeconds: 0 })),
-    ],
-    outerDeltaSeconds,
-  );
-
-  const targetCenterM = cloneVec3(input.centerM);
-  const steps: WaterFluidStep[] = [];
-  for (
-    let index = 0;
-    index < input.recipe.maxStepsPerFrame && accumulatorSeconds > fixedStepSeconds;
-    index++
-  ) {
-    steps.push({ dt: fixedStepSeconds, centerM: targetCenterM, previousCenterM });
-    previousCenterM = targetCenterM;
-    accumulatorSeconds -= fixedStepSeconds;
-    fixedStepCount++;
+  public constructor(init?: ShallowWaterSettingsInit) {
+    this.defaultShallowWaterSimulation =
+      init?.defaultShallowWaterSimulation === undefined
+        ? { id: 'ShallowWaterBodySim' }
+        : init.defaultShallowWaterSimulation;
+    this.defaultShallowWaterCollisionNdc = init?.defaultShallowWaterCollisionNdc ?? null;
+    this.defaultOceanPatchSystem =
+      init?.defaultOceanPatchSystem === undefined
+        ? { id: 'Grid2D_OceanPatch' }
+        : init.defaultOceanPatchSystem;
+    this.shallowWaterSimParameters = new ShallowWaterSimParameters(init?.shallowWaterSimParameters);
+    this.waterMpc = init?.waterMpc ?? null;
+    this.gridCenterMpcName = init?.gridCenterMpcName ?? SHALLOW_WATER_GRID_CENTER_MPC_NAME;
+    this.worldGridSizeMpcName =
+      init?.worldGridSizeMpcName ?? SHALLOW_WATER_WORLD_GRID_SIZE_MPC_NAME;
+    this.resolutionMaxAxisMpcName =
+      init?.resolutionMaxAxisMpcName ?? SHALLOW_WATER_RESOLUTION_MAX_AXIS_MPC_NAME;
+    this.normalRtMaterialName = init?.normalRtMaterialName ?? SHALLOW_WATER_NORMAL_RT_MATERIAL_NAME;
+    this.velocityRtMaterialName =
+      init?.velocityRtMaterialName ?? SHALLOW_WATER_VELOCITY_RT_MATERIAL_NAME;
+    this.normalRtName = init?.normalRtName ?? SHALLOW_WATER_NORMAL_RT_NAME;
+    this.velocityRtName = init?.velocityRtName ?? SHALLOW_WATER_VELOCITY_RT_NAME;
+    this.useDefaultShallowWaterSubsystem = init?.useDefaultShallowWaterSubsystem ?? false;
+    this.outputVelocity = init?.outputVelocity ?? false;
+    this.maxActivePawnNum = init?.maxActivePawnNum ?? SHALLOW_WATER_DEFAULT_MAX_ACTIVE_PAWN_NUM;
+    this.maxImpulseForceNum =
+      init?.maxImpulseForceNum ?? SHALLOW_WATER_DEFAULT_MAX_IMPULSE_FORCE_NUM;
+    this.physicsAssetProxiesDataAsset = init?.physicsAssetProxiesDataAsset ?? null;
+    this.visualizeActivePawn = init?.visualizeActivePawn ?? false;
   }
 
-  return {
-    instance: cloneInstanceInput(input, false),
-    sourceFrame,
-    simulationGeneration,
-    deviceGeneration,
-    initialize,
-    previousCenterM,
-    steps,
-    impulses,
-    cursor: [
-      timeSeconds,
-      Math.max(0, accumulatorSeconds),
-      freshImpulses.at(-1)?.sequence ?? baselineSequence,
-      fixedStepCount,
-    ],
-    active,
-  };
-}
-
-const validInstanceHeader = openRecord({
-  instanceId: hasText,
-  recipeGuid: hasText,
-  recipeVersion: hasText,
-  bodyGuid: hasText,
-  resetRevision: isSafeInteger,
-  bodyGeneration: isSafeInteger,
-  centerM: vec(3),
-});
-
-function validFluidImpulse(impulse: WaterFluidImpulse, recipe: WaterFluidRecipe): boolean {
-  const [minHeight, maxHeight] = recipe.injectionLimits.heightDeltaM.encodedRange;
-  const [minFoam, maxFoam] = recipe.injectionLimits.foamStrength.encodedRange;
-  const validBase =
-    finiteVec(impulse.positionM, 3) &&
-    positive(impulse.radiusM) &&
-    nonnegative(impulse.lifetimeSeconds) &&
-    impulse.heightDeltaM >= minHeight &&
-    impulse.heightDeltaM <= maxHeight &&
-    impulse.foamStrength >= minFoam &&
-    impulse.foamStrength <= maxFoam;
-  return (
-    validBase &&
-    (impulse.kind === 'direct' ||
-      (impulse.lifetimeSeconds > 0 &&
-        nonnegative(impulse.startOffsetSeconds) &&
-        nonnegative(impulse.strengthOverLifePower)))
-  );
-}
-
-export class WaterFluidSimulationSystem {
-  private readonly slots = new Map<string, FluidInstanceSlot>();
-  private nextGeneration = 1;
-
-  private upsertSlot(rawInput: WaterFluidInstanceInput): void {
-    const signature = computeInstanceSignature(rawInput);
-    const existing = this.slots.get(rawInput.instanceId);
-    if (existing?.signature === signature) {
-      existing.input = {
-        ...existing.input,
-        centerM: cloneVec3(rawInput.centerM),
-        waveFoamCenterM: rawInput.waveFoamCenterM ? cloneVec3(rawInput.waveFoamCenterM) : undefined,
-      };
-      return;
-    }
-    const preserveHistory =
-      existing?.input.bodyGuid === rawInput.bodyGuid &&
-      existing.input.bodyGeneration === rawInput.bodyGeneration &&
-      existing.input.resetRevision === rawInput.resetRevision;
-    this.slots.set(rawInput.instanceId, {
-      input: cloneInstanceInput(rawInput, true),
-      signature,
-      generation: this.nextGeneration++,
-      nextSequence: preserveHistory ? existing.nextSequence : 1,
-      pendingImpulses: preserveHistory ? existing.pendingImpulses : [],
-      activeImpulses: preserveHistory
-        ? (existing.submittedFrame?.active ?? existing.activeImpulses)
-        : [],
-    });
-  }
-
-  reconcile(inputs: readonly WaterFluidInstanceInput[]): Result<void, WaterFluidError> {
-    const seenInstanceIds = new Set<string>();
-    const activeBodyGuids = new Set<string>();
-    for (const input of inputs) {
-      if (
-        !validInstanceHeader(input) ||
-        seenInstanceIds.has(input.instanceId) ||
-        (input.enabled && activeBodyGuids.has(input.bodyGuid))
-      ) {
-        return fluidFailure('fluid-instance-invalid', { instanceId: input.instanceId });
-      }
-      if (!fluidRecipeSchema(input.recipe)) return fluidFailure('fluid-recipe-invalid');
-      seenInstanceIds.add(input.instanceId);
-      if (input.enabled) activeBodyGuids.add(input.bodyGuid);
-    }
-    for (const rawInput of inputs) this.upsertSlot(rawInput);
-    for (const instanceId of this.slots.keys()) {
-      if (!seenInstanceIds.has(instanceId)) this.slots.delete(instanceId);
-    }
-    return ok(undefined);
-  }
-
-  enqueueImpulse(instanceId: string, impulse: WaterFluidImpulse): Result<number, WaterFluidError> {
-    const slot = this.slots.get(instanceId);
-    if (!slot) return fluidFailure('fluid-instance-missing', { instanceId });
-    if (!slot.input.enabled) return fluidFailure('fluid-force-invalid', { reason: 'disabled' });
-    const { recipe } = slot.input;
-    if (!validFluidImpulse(impulse, recipe)) return fluidFailure('fluid-force-invalid');
-    const activeCount = (slot.submittedFrame?.active ?? slot.activeImpulses).length;
-    if (slot.pendingImpulses.length + activeCount >= recipe.maxImpulses) {
-      return fluidFailure('fluid-force-capacity');
-    }
-    const solverCenterM = slot.submittedFrame?.previousCenterM ?? slot.input.centerM;
-    const distanceSqXZ =
-      (impulse.positionM[0] - solverCenterM[0]) ** 2 +
-      (impulse.positionM[2] - solverCenterM[2]) ** 2;
-    if (distanceSqXZ > recipe.gridExtentM[0] ** 2) {
-      return fluidFailure('fluid-force-invalid', { reason: 'outside-admission-circle' });
-    }
-    const sequence = slot.nextSequence++;
-    slot.pendingImpulses.push({
-      ...impulse,
-      positionM: cloneVec3(impulse.positionM),
-      sequence,
-    });
-    return ok(sequence);
-  }
-
-  takePendingImpulses(instanceId: string): readonly WaterFluidImpulse[] {
-    return this.slots.get(instanceId)?.pendingImpulses.splice(0) ?? [];
-  }
-
-  prepare(
-    timeSeconds: number,
-    deviceGeneration = 0,
-    sourceFrame = 0,
-  ): Result<readonly WaterFluidFrame[], WaterFluidError> {
-    if (!finite(timeSeconds) || !isSafeInteger(deviceGeneration) || !isSafeInteger(sourceFrame)) {
-      return fluidFailure('fluid-instance-invalid');
-    }
-    const frames: WaterFluidFrame[] = [];
-    for (const slot of this.slots.values()) {
-      if (slot.input.enabled) {
-        frames.push(
-          prepareWaterFluidFrame(
-            slot.input,
-            slot.generation,
-            timeSeconds,
-            deviceGeneration,
-            sourceFrame,
-            slot.pendingImpulses,
-            slot.submittedFrame,
-            slot.activeImpulses,
-          ),
-        );
-      }
-    }
-    return ok(frames);
-  }
-
-  submit(frame: WaterFluidFrame): Result<void, WaterFluidError> {
-    const slot = this.slots.get(frame.instance.instanceId);
-    const priorSubmitted = slot?.submittedFrame;
-    const isStaleCursor =
-      priorSubmitted?.deviceGeneration === frame.deviceGeneration &&
-      (frame.cursor[0] < priorSubmitted.cursor[0] ||
-        (frame.steps.length === 0 && frame.sourceFrame <= priorSubmitted.sourceFrame));
-    if (
-      !slot ||
-      slot.generation !== frame.simulationGeneration ||
-      slot.signature !== computeInstanceSignature(frame.instance) ||
-      frame.deviceGeneration < (priorSubmitted?.deviceGeneration ?? 0) ||
-      isStaleCursor
-    ) {
-      return fluidFailure('fluid-step-stale');
-    }
-    slot.submittedFrame = frame;
-    slot.activeImpulses = frame.active;
-    slot.pendingImpulses = slot.pendingImpulses.filter(
-      (queued) => queued.sequence > frame.cursor[2],
-    );
-    return ok(undefined);
-  }
-
-  inspect(): Readonly<Record<string, WaterFluidRuntimeState>> {
-    const states: Record<string, WaterFluidRuntimeState> = {};
-    for (const [instanceId, slot] of this.slots) {
-      states[instanceId] = {
-        kind: !slot.input.enabled ? 'disabled' : slot.submittedFrame ? 'active' : 'initializing',
-        simulationGeneration: slot.generation,
-        fixedStep: slot.submittedFrame?.cursor[3] ?? 0,
-        queuedImpulses: slot.pendingImpulses.length,
-        centerM: slot.submittedFrame?.previousCenterM ?? slot.input.centerM,
-      };
-    }
-    return states;
-  }
-
-  clear(): void {
-    this.slots.clear();
+  /**  ShallowWaterSettings::GetCategoryName() (ShallowWaterSettings.cpp:15-18). */
+  public getCategoryName(): string {
+    return 'Plugins';
   }
 }

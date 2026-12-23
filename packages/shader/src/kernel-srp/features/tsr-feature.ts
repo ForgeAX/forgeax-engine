@@ -2288,6 +2288,37 @@ export function createTsrKernelFeature(
         }
       };
 
+      const acquireAnalysisSlot = (
+        vs: TsrViewState,
+        key: string,
+        label: string,
+        width: number,
+        height: number,
+      ): TemporalHistorySlot | undefined => {
+        const acquired = historyPool.acquire(
+          key,
+          {
+            width,
+            height,
+            format: TEXTURE_FORMAT_RGBA16_FLOAT,
+            usage: historyUsage,
+            labelPrefix: vs.labelSuffix + label,
+            seedZeros: true,
+          },
+          vs.scopeViewKey,
+          !frameSkipTemporal,
+        );
+        if (!acquired.ok) return undefined;
+        const slot = acquired.value;
+        if (slot.historyValid || !colorSlot?.historyValid || frameResetReason !== undefined)
+          return slot;
+
+        // DRS can resize the write pair without invalidating the last submitted input.
+        // The pool retains that read until submission and discards the new pair on abort.
+        const previous = historyPool.peek(key, vs.scopeViewKey);
+        return previous?.historyValid ? { ...slot, read: previous.read, historyValid: true } : slot;
+      };
+
       const acquireFrameHistorySlots = (
         vs: TsrViewState,
         inW: number,
@@ -2324,59 +2355,23 @@ export function createTsrKernelFeature(
           vs.scopeViewKey,
           touch,
         );
-        const [dilTargetW, dilTargetH] = resolveTsrStageExtent(
-          { historyDomain: !leanTemporal, outputDomain: leanTemporal },
-          inW,
-          inH,
-          outW,
-          outH,
-          histW,
-          histH,
-        );
-        const dRes = historyPool.acquire(
-          vs.dilatedKey,
-          {
-            width: dilTargetW,
-            height: dilTargetH,
-            format: TEXTURE_FORMAT_RGBA16_FLOAT,
-            usage: historyUsage,
-            labelPrefix: `${vs.labelSuffix}tsr-history-dilated-`,
-            seedZeros: true,
-          },
-          vs.scopeViewKey,
-          touch,
-        );
-        const gRes = historyPool.acquire(
-          vs.guideKey,
-          {
-            width: outW,
-            height: outH,
-            format: TEXTURE_FORMAT_RGBA16_FLOAT,
-            usage: historyUsage,
-            labelPrefix: `${vs.labelSuffix}tsr-guide-`,
-            seedZeros: true,
-          },
-          vs.scopeViewKey,
-          touch,
-        );
-        const mRes = historyPool.acquire(
-          vs.moireKey,
-          {
-            width: outW,
-            height: outH,
-            format: TEXTURE_FORMAT_RGBA16_FLOAT,
-            usage: historyUsage,
-            labelPrefix: `${vs.labelSuffix}tsr-moire-`,
-            seedZeros: true,
-          },
-          vs.scopeViewKey,
-          touch,
-        );
         colorSlot = cRes.ok ? cRes.value : undefined;
         stabSlot = sRes.ok ? sRes.value : undefined;
-        dilatedSlot = dRes.ok ? dRes.value : undefined;
-        guideSlot = gRes.ok ? gRes.value : undefined;
-        moireSlot = mRes.ok ? mRes.value : undefined;
+        dilatedSlot = acquireAnalysisSlot(
+          vs,
+          vs.dilatedKey,
+          'tsr-history-dilated-',
+          leanTemporal ? inW : histW,
+          leanTemporal ? inH : histH,
+        );
+        guideSlot = acquireAnalysisSlot(vs, vs.guideKey, 'tsr-guide-', outW, outH);
+        moireSlot = acquireAnalysisSlot(
+          vs,
+          vs.moireKey,
+          'tsr-moire-',
+          leanTemporal ? inW : outW,
+          leanTemporal ? inH : outH,
+        );
         coverageSlot = graphThinGeometryActive
           ? thinGeometryController.acquireCoverageSlot(
               historyPool,
@@ -2522,14 +2517,20 @@ export function createTsrKernelFeature(
       };
 
       const resSourceIdx = () => frameResSource ?? ((frameResStoreSlot === 0 ? 1 : 0) as 0 | 1);
-      const { historyColor, historyMetadata, guideHistory, dilatedHistory, snapshotGuide } =
-        tsrHistoryDescriptors(
-          targets,
-          hdrFormat,
-          installedHistoryScale,
-          leanTemporal,
-          resurrection,
-        );
+      const {
+        historyColor,
+        historyMetadata,
+        guideHistory,
+        moireHistory,
+        dilatedHistory,
+        snapshotGuide,
+      } = tsrHistoryDescriptors(
+        targets,
+        hdrFormat,
+        installedHistoryScale,
+        leanTemporal,
+        resurrection,
+      );
       const importedRes = importBatch([
         [
           'histColorRead',
@@ -2569,8 +2570,8 @@ export function createTsrKernelFeature(
         ],
         ['guideRead', `${name}.guide-read`, guideHistory, () => guideSlot?.read ?? (0 as never)],
         ['guideWrite', `${name}.guide-write`, guideHistory, () => guideSlot?.write ?? (0 as never)],
-        ['moireRead', `${name}.moire-read`, guideHistory, () => moireSlot?.read ?? (0 as never)],
-        ['moireWrite', `${name}.moire-write`, guideHistory, () => moireSlot?.write ?? (0 as never)],
+        ['moireRead', `${name}.moire-read`, moireHistory, () => moireSlot?.read ?? (0 as never)],
+        ['moireWrite', `${name}.moire-write`, moireHistory, () => moireSlot?.write ?? (0 as never)],
         [
           'resGuideSrc',
           `${name}.res-source-guide`,

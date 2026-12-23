@@ -690,6 +690,8 @@ export interface KernelSceneLighting {
   setLightFunctionAtlas(
     ids: { readonly atlas: TextureId; readonly info: BufferId } | undefined,
   ): void;
+  getLightModifiers?(): KernelSceneLightModifierIds | undefined;
+  getLightFunctionAtlas?(): { readonly atlas: TextureId; readonly info: BufferId } | undefined;
   /**
    * Binds the cloud layer's Beer shadow map for surfaces, or none. The view's
    * `cloudShadow` input says whether and how a surface reads it.
@@ -1376,6 +1378,8 @@ export type KernelRenderFeatureStage =
 /** Named logical pipeline targets exposed to `KernelRenderFeature` authors. */
 export interface KernelPipelineTargets {
   readonly sceneColor: KernelGraphTextureHandle;
+  /** Multisampled HDR scene color target (`4x MSAA`) when Forward MSAA is active (UE 5.9 `SceneTextures.Color.Target`). */
+  readonly msaaColor?: KernelGraphTextureHandle;
   readonly sceneDepth?: KernelGraphTextureHandle;
   /** Single-sample resolved depth (`depth32float`) when `sceneDepth` is multisampled (4x MSAA). */
   readonly resolvedDepth?: KernelGraphTextureHandle;
@@ -1563,4 +1567,5 @@ export interface KernelRenderGraphBuilderLike<Frame> {
     features: readonly KernelRenderFeature<Frame>[],
     targets: KernelPipelineTargets,
   ): Result<void, KernelError>;
+  textureWriteRevision?(texture: KernelGraphTextureHandle): number;
 }

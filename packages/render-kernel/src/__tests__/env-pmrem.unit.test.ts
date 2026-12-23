@@ -194,7 +194,7 @@ describe('prefilterEnvironmentCubemapRgba16f (GGX PMREM + cosine irradiance)', (
     for (const source of [WGSL_KERNEL_4BGL_PBR, custom]) {
       expect(source).not.toContain('let hemi_kd = eval_dielectric_diffuse_kd');
       expect(source).not.toContain('ambient = ambient + eval_ibl_multiscatter');
-      expect(source).toContain('env_rad, env_irr, env_irr + base_hemi_irr');
+      expect(source).toContain('env_rad, _spec_irr, env_irr + base_hemi_irr');
       expect(source).toContain('env_irr * multi * ao');
       expect(source).toContain('base_diff * kd * diffuse_irr * ao');
     }

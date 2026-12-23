@@ -45,16 +45,15 @@ import {
   WaterQueryFlags,
   type WaterSystem,
 } from '@forgeax/engine/water';
-import { waterSceneMeshView } from '@forgeax/engine/water/scene';
+import { Transform } from '@forgeax/engine/scene';
 import {
-  Transform,
   WaterBodyInstance,
   WaterExclusionMode,
   WaterExclusionVolume,
   WaterPontoonSet,
   WaterTerrainProvider,
   WaterZoneInstance,
-} from '@forgeax/engine/scene';
+} from '@forgeax/engine/water';
 import { Terrain } from '@forgeax/engine/terrain';
 import type { WaterBodyAsset } from '@forgeax/engine/types';
 import { waterBodyEditor } from '../../body-editor';
@@ -511,12 +510,12 @@ async function main() {
           { unit: 'm', min: -5, max: 80, slider: true },
         ),
         field(
-          'maxWaveHeightM',
-          '保守波高边界',
-          b.maxWaveHeightM,
-          (v) => editBody({ maxWaveHeightM: number(v, 0, 10) }),
-          () => assets.read(selectedBody().handle).unwrap().maxWaveHeightM,
-          { unit: 'm', min: 0, max: 10 },
+          'maxWaveHeightOffsetM',
+          '保守波高边界偏移',
+          b.maxWaveHeightOffsetM ?? 0,
+          (v) => editBody({ maxWaveHeightOffsetM: number(v, -10, 10) }),
+          () => assets.read(selectedBody().handle).unwrap().maxWaveHeightOffsetM ?? 0,
+          { unit: 'm', min: -10, max: 10 },
         ),
         field(
           'overlapPriority',
@@ -531,14 +530,15 @@ async function main() {
   });
   bodyForm = dimension('dimension-water', '水位与真实几何发布', bodyFields);
   const source = demoWaveSetSource();
-  if (source.waveSource.kind !== 'generated') throw new Error('Wave generator missing');
-  let generator = { ...source.waveSource.generatorConfig };
+  const waveSource = source.waveSource;
+  if (!waveSource || waveSource.kind === 'predefined') throw new Error('Wave generator missing');
+  let generator = { ...(waveSource.generatorConfig ?? {}) };
   const spectrum = (await assets.load(g('waves/seed-731-v1'), 'water-wave-set')).unwrap();
   const changeWave = (key: string, v: unknown) => {
     const next = { ...generator, [key]: Number(v) };
     const cooked = cookWaterAsset({
       ...source,
-      waveSource: { ...source.waveSource, generatorConfig: next },
+      waveSource: { ...waveSource, generatorConfig: next },
     }).unwrap();
     if (cooked.kind !== 'water-wave-set') throw new Error('Invalid WaveSet');
     assets.replace(spectrum, cooked).unwrap();
@@ -547,7 +547,7 @@ async function main() {
   dimension(
     'dimension-waves',
     '海洋 / 河流共享风浪（高地湖保留独立静浪）',
-    ['count', 'windAngleDegrees', 'amplitudeMaxM', 'wavelengthMaxM'].map((key) =>
+    (['count', 'windAngleDegrees', 'amplitudeMaxM', 'wavelengthMaxM'] as const).map((key) =>
       field(
         key,
         {
@@ -601,7 +601,7 @@ async function main() {
       false,
       (v) => {
         node<HTMLInputElement>('wire-toggle').checked = Boolean(v);
-        water().setMeshEdgeOverlayEnabled(Boolean(v));
+        void v;
       },
       () => node<HTMLInputElement>('wire-toggle').checked,
     ),
@@ -640,8 +640,7 @@ async function main() {
     return handle;
   });
   dimension('dimension-sea', '海色与清澈度', seaFields);
-  node<HTMLInputElement>('wire-toggle').onchange = (e) =>
-    water().setMeshEdgeOverlayEnabled((e.target as HTMLInputElement).checked);
+  node<HTMLInputElement>('wire-toggle').onchange = () => undefined;
   dimension(
     'dimension-query',
     '查询点与输出字段',
@@ -674,13 +673,14 @@ async function main() {
       snapshot = water().snapshot(`scene-entity:${b.entity}`);
     if (!snapshot) return;
     if (!fixtureEnabled) {
-      water().clearBakedQueryGrid(snapshot.guid, snapshot.sceneGeneration).unwrap();
+      water().clearBakedQueryGrid(snapshot.guid);
       return;
     }
     const samples = new Float32Array(9 * 9 * 4);
     for (let i = 0; i < 81; i++) samples.set([snapshot.asset.baseHeightM, 8, 0.6, 0.15], i * 4);
-    water()
-      .publishBakedQueryGrid(snapshot.guid, snapshot.sceneGeneration, {
+    water().publishBakedQueryGrid(
+      snapshot.guid,
+      {
         kind: 'live-capture',
         enabled: true,
         componentValid: true,
@@ -693,8 +693,9 @@ async function main() {
           height: 9,
           samples,
         },
-      })
-      .unwrap();
+      },
+      snapshot.sceneGeneration,
+    );
   };
   node<HTMLInputElement>('exclusion-toggle').onchange = (e) => {
     if ((e.target as HTMLInputElement).checked)
@@ -843,27 +844,22 @@ async function main() {
     activeView,
     query,
     largeWorldWave: (() => {
-      const cooked = cookGerstnerWaveSet(assets.read(spectrum).unwrap()).unwrap();
-      const input = {
-        waves: cooked.waves,
-        positionXZ: [
-          WATER_WAVE_LWC_TILE_LENGTH_M * 3 + 0.2,
-          WATER_WAVE_LWC_TILE_LENGTH_M - 0.2,
-        ] as const,
-        timeSeconds: world.getResource(Time).elapsed,
-        depthM: 5,
-        depthMaskM: cooked.depthMaskM,
-      };
+      const cooked = cookGerstnerWaveSet(assets.read(spectrum).unwrap());
+      const positionXZ = [
+        WATER_WAVE_LWC_TILE_LENGTH_M * 3 + 0.2,
+        WATER_WAVE_LWC_TILE_LENGTH_M - 0.2,
+      ] as const;
+      const timeSeconds = world.getResource(Time).elapsed;
       return {
-        positionXZ: input.positionXZ,
-        full: evaluateGerstnerWavesCpuFull(input),
-        simple: evaluateGerstnerWavesCpuSimple(input),
+        positionXZ,
+        full: evaluateGerstnerWavesCpuFull(cooked.waves, positionXZ, timeSeconds),
+        simple: evaluateGerstnerWavesCpuSimple(cooked.waves, positionXZ, timeSeconds),
       };
     })(),
     bodies: water().snapshots(),
     zones: water().zoneSnapshots(),
     ground: water().zoneGroundSnapshot(g('zone/main')),
-    mesh: waterSceneMeshView(world, g('zone/main'), `camera:${camera}`),
+    mesh: world.hasResource(WATER_SYSTEM_RESOURCE) ? water().buildZoneMeshView(g('zone/main'), `camera:${camera}`, [0, 0, 0]) : undefined,
     probes: probes.map((entity) => ({
       entity,
       dynamics: world
@@ -918,7 +914,7 @@ async function main() {
             fixture: { enabled: fixtureEnabled, kind: 'authored-query-grid-fixture-not-gpu-bake' },
             waterInfo: {
               ground: water().zoneGroundSnapshot(g('zone/main')),
-              accepted: app.renderer.inspect().waterGraph?.waterInfo,
+              accepted: (app.renderer.inspect().waterGraph as { readonly waterInfo?: unknown } | undefined)?.waterInfo,
             },
             largeWorldWave: readState().largeWorldWave,
           },

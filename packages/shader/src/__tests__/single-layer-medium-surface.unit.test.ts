@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { buildKernel4BglCustomSurfaceWgsl } from '../kernel/core-pipeline-wgsl';
 
 function source(file: string): string {
   return readFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), 'utf8');
@@ -25,7 +26,7 @@ describe('single-layer medium shader model', () => {
     expect(template).toContain('return surfaceDirectAddress.frameBase + instanceIndex;');
     const vertexSource = template.replace(/\s+/g, ' ');
     expect(vertexSource).toContain(
-      'return surfaceVertex(vertex, meshes[0u].worldFromLocal, instances[transformIndex].localFromInstance, meshes[0u].previousWorldFromLocal, instances[transformIndex].previousLocalFromInstance, view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5, surfaceInstanceIndex, 0u, meshMotionValid(meshes[0u].temporal.y));',
+      'return surfaceVertex(vertex, meshes[0u].worldFromLocal, instances[instanceIndex].localFromInstance, meshes[0u].previousWorldFromLocal, instances[instanceIndex].previousLocalFromInstance, view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5, surfaceInstanceIndex, 0u, meshMotionValid(meshes[0u].temporal.y));',
     );
     expect(vertexSource).toContain(
       'return surfaceVertex(vertex, draw.world, SCENE_INDEX_LOCAL_IDENTITY, draw.previousWorld, SCENE_INDEX_LOCAL_IDENTITY, view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5, visibleItem.z, visibleItem.y, meshMotionValid(draw.temporal.y));',
@@ -38,7 +39,7 @@ describe('single-layer medium shader model', () => {
     expect(template).not.toContain('materialAlpha');
     expect(template).toContain('surfaceFrameInputs[index].words');
     expect(template).toContain(
-      'let shaded = foamColor * (1.0 - fresnel) + reflection * fresnel + glint;',
+      'let shaded = foamColor * (1.0 - fresnel) + reflection * fresnel + directSpecular;',
     );
     expect(template).toContain('surface.roughness');
     expect(template).toContain('surface.phaseG');
@@ -117,11 +118,11 @@ describe('single-layer medium shader model', () => {
 describe('single-layer medium sun, sky and fog', () => {
   const template = source('single-layer-medium.wgsl');
 
-  it('adds a footprint-aware sun glint from the main DirectionalLight', () => {
-    expect(template).toContain('fn mediumSunGlint(');
+  it('adds footprint-aware GGX direct sun specular from the main DirectionalLight', () => {
+    expect(template).toContain('fn mediumDirectSpecularGGX(');
     expect(template).toContain('fwidth(orientedNormal)');
-    expect(template).toContain('* fresnel * view.lightColor * directionalShadow * (1.0 - foam)');
-    expect(template).toContain('reflect(-lightDirection, normal)');
+    expect(template).toContain('* fresnel * directSunColor * directionalShadow * (1.0 - foam)');
+    expect(template).toContain('let halfSum = lightDirection + viewDirection;');
     expect(template).toContain('footprintVariance');
   });
 
@@ -152,10 +153,17 @@ describe('single-layer medium sun, sky and fog', () => {
     );
   });
 
-  it('routes single-layer-water aerial transport through combined view_fog (height fog + atmosphere)', () => {
+  it('routes single-layer-water bilateral refraction and forced inline fog + atmospheric aerial transport', () => {
     const slw = source('single-layer-water.wgsl');
-    expect(slw).toContain('#import forgeax_view::fog::{view_fog}');
-    expect(slw).toContain('let fog = view_fog(view, input.positionWS);');
-    expect(slw).toContain('let air = AtmosphereTransport(fog.inscatter, fog.transmittance);');
+    expect(slw).toContain('#define_import_path forgeax::single-layer-water');
+    expect(slw).toContain('fn waterRefractedSceneSampleBilateralInRect(');
+    const lowered = buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      extraVec4Count: 0,
+      fsSurfaceWgsl: '',
+      forceInlineFogAndAerial: true,
+    });
+    expect(lowered).toContain('apply_transparent_aerial(lit_raw, in.world_pos, is_additive)');
+    expect(lowered).toContain('apply_view_fog(');
   });
 });

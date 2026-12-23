@@ -27,12 +27,8 @@ function required<T>(
 const VOLUME_FIXTURE_SURFACE = { width: 64, height: 64 } as const;
 const VOLUME_LOGICAL_DEPTH = 64;
 const VOLUME_FIXTURE_EXTENT = { ...VOLUME_FIXTURE_SURFACE, depth: VOLUME_LOGICAL_DEPTH } as const;
-const VOLUME_FROXEL_XY_PACKING = 2;
-const VOLUME_FROXEL_Z_PACKING = 4;
-const VOLUME_FROXEL_BYTES_PER_TEXEL = 4;
-const VOLUME_RESOLVED_XY_PACKING = 4;
-const VOLUME_RESOLVED_BYTES_PER_PIXEL = 8;
-const VOLUME_HISTORY_SLOT_COUNT = 2;
+const VOLUME_FROXEL_XY_DIVISOR = 4;
+const VOLUME_FROXEL_RGBA16F_BYTES = 8;
 /** One scene block plus eleven owner blocks, each with nine vec4 lanes. */
 const VOLUME_PARAMETER_BLOCK_COUNT = 1 + 11;
 const VOLUME_PARAMETER_VEC4_COUNT = 9;
@@ -95,18 +91,17 @@ function expectedVolumeResourceFacts(densityAsset: TextureAsset) {
   }
   const densityVoxelCount = width * height * depth;
   const densityBytesPerVoxel = densityAsset.data.byteLength / densityVoxelCount;
-  const froxelWidth = Math.ceil(VOLUME_FIXTURE_SURFACE.width / VOLUME_FROXEL_XY_PACKING);
-  const froxelHeight = Math.ceil(VOLUME_FIXTURE_SURFACE.height / VOLUME_FROXEL_XY_PACKING);
-  const froxelDepth = Math.ceil(VOLUME_LOGICAL_DEPTH / VOLUME_FROXEL_Z_PACKING);
-  const sampleCount = froxelWidth * froxelHeight * froxelDepth * VOLUME_FROXEL_Z_PACKING;
-  const resolvedPixelCount =
-    Math.ceil(VOLUME_FIXTURE_SURFACE.width / VOLUME_RESOLVED_XY_PACKING) *
-    Math.ceil(VOLUME_FIXTURE_SURFACE.height / VOLUME_RESOLVED_XY_PACKING);
-  const scratchBytes = froxelWidth * froxelHeight * froxelDepth * VOLUME_FROXEL_BYTES_PER_TEXEL;
-  const currentBytes = resolvedPixelCount * VOLUME_RESOLVED_BYTES_PER_PIXEL;
-  const historyBytes =
-    (currentBytes + resolvedPixelCount * Float32Array.BYTES_PER_ELEMENT) *
-    VOLUME_HISTORY_SLOT_COUNT;
+  const froxelWidth = Math.ceil(VOLUME_FIXTURE_SURFACE.width / VOLUME_FROXEL_XY_DIVISOR);
+  const froxelHeight = Math.ceil(VOLUME_FIXTURE_SURFACE.height / VOLUME_FROXEL_XY_DIVISOR);
+  const froxelDepth = VOLUME_LOGICAL_DEPTH;
+  const sampleCount = froxelWidth * froxelHeight * froxelDepth;
+  const resolvedPixelCount = froxelWidth * froxelHeight;
+  const volume3dBytes = sampleCount * VOLUME_FROXEL_RGBA16F_BYTES;
+  // Two 3D material VBuffers (vbuffer-a + vbuffer-b), one 3D integrated grid,
+  // and one 3D temporal history grid imported per frame on the render graph.
+  const scratchBytes = volume3dBytes * 2;
+  const currentBytes = volume3dBytes;
+  const historyBytes = volume3dBytes;
   const bufferBytes =
     VOLUME_PARAMETER_BLOCK_COUNT * VOLUME_PARAMETER_VEC4_COUNT * VOLUME_PARAMETER_VEC4_BYTES;
   return {

@@ -31,6 +31,10 @@ import {
 import { decodeMaterialProgramWire, validatePluginAsset } from '@forgeax/engine-pack/runtime';
 import { declaredPackAssets } from '@forgeax/engine-pack/scanner';
 import {
+  createScriptablePackModuleExecutorPool,
+  type ScriptablePackModuleExecutorPool,
+} from '@forgeax/engine-pack/source-node';
+import {
   type AssetPublicationEnvelope,
   type CatalogEntry,
   type PackIndexEntry,
@@ -42,7 +46,10 @@ import {
 import type { UserConfig } from 'vite';
 import { createPluginBuild } from './build/plugin-build.js';
 import { projectPackIndexUrl, resolvePackBuildInputs } from './build-inputs.js';
-import { publishAuthoredDevPacks as publishAuthoredDevPacksOwner } from './dev/authored-pack-publication.js';
+import {
+  defaultAuthoredPackConcurrency,
+  publishAuthoredDevPacks as publishAuthoredDevPacksOwner,
+} from './dev/authored-pack-publication.js';
 import {
   type PreparedMetaImport,
   prepareMetaImport,
@@ -212,8 +219,30 @@ export function createPluginPackInternal(
     artifactCompression: new HttpArtifactCompression(),
     catalogProjection: emptyCatalogProjection(),
     authoredPublications: new Map(),
+    publishedAuthoredPacks: new Map(),
+    scriptablePackExecutors: undefined,
     metaPackBodies: new Map(),
     devArtifactBodies: new Map(),
+  };
+  // Session-scoped persistent worker pool shared across scanInventory and
+  // publishAuthoredDevPacks so bare `@forgeax/engine/*` ESM modules stay warm
+  // in V8's module cache across consecutive edits while local `.pack.ts` / `.ts`
+  // files execute fresh on every task via unique `?load=<loadId>`.
+  const getOrCreateSessionExecutors = (): ScriptablePackModuleExecutorPool => {
+    state.scriptablePackExecutors ??= createScriptablePackModuleExecutorPool({
+      maxWorkers: defaultAuthoredPackConcurrency(),
+      maxTasksPerWorker: 32,
+    });
+    return state.scriptablePackExecutors;
+  };
+  const sharedScriptablePackExecutors: ScriptablePackModuleExecutorPool = {
+    acquire: () => getOrCreateSessionExecutors().acquire(),
+    dispose: () => Promise.resolve(),
+  };
+  const disposeSessionExecutors = async (): Promise<void> => {
+    const pool = state.scriptablePackExecutors;
+    state.scriptablePackExecutors = undefined;
+    if (pool !== undefined) await pool.dispose();
   };
   let refreshAuthoredSource: (url: string) => Promise<void> = async () => {};
   let publishCatalogDelta:
@@ -291,6 +320,7 @@ export function createPluginPackInternal(
   }
   function resetDevState(): void {
     state.catalogProjection = emptyCatalogProjection();
+    state.publishedAuthoredPacks = new Map();
     state.metaPackBodies.clear();
     state.devArtifactBodies.clear();
     invalidateBindingModules();
@@ -365,6 +395,7 @@ export function createPluginPackInternal(
       currentProjection: COOKED_CURRENT_PROJECTION,
       directProjection: DIRECT_CURRENT_PROJECTION,
       authoredCookedProjection: AUTHORED_COOKED_CURRENT_PROJECTION,
+      executors: sharedScriptablePackExecutors,
     });
   }
   function scopedPackageUrl(binding: RuntimeAssetBinding, packageUrl: string): string {
@@ -608,6 +639,8 @@ export function createPluginPackInternal(
     scopedCatalogEntry,
     scopedCatalogBody,
     state,
+    scriptablePackExecutors: () => sharedScriptablePackExecutors,
+    disposeExecutors: disposeSessionExecutors,
     setSourceRefresh: (refresh) => {
       refreshAuthoredSource = refresh;
     },

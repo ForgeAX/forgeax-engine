@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import type { ImportPublicationInput, RunImportMeta } from '@forgeax/engine-import';
 import type { CatalogBuildResult, CatalogProducerVisibility } from '@forgeax/engine-pack/build';
+import type { ScriptablePackModuleExecutorPool } from '@forgeax/engine-pack/source-node';
 import type {
   AssetPublicationEnvelope,
   CatalogDelta,
@@ -18,6 +19,7 @@ import {
 } from '../errors.js';
 import type { HttpArtifactCompression } from '../http-artifact.js';
 import type { PluginPackInternalOptions, PluginPackSourceProgress } from '../plugin-contract.js';
+import type { PublishedAuthoredPackRecord } from './authored-pack-publication.js';
 import type { DispatcherServer, MiddlewareDispatcher } from './dispatcher.js';
 import { createMiddlewareDispatcher } from './dispatcher.js';
 import type { PreparedMetaImport } from './meta-import.js';
@@ -92,6 +94,8 @@ export interface PluginServerState {
   readonly artifactCompression?: HttpArtifactCompression;
   catalogProjection: CatalogBuildResult;
   authoredPublications: ReadonlyMap<string, AssetPublicationEnvelope>;
+  publishedAuthoredPacks?: ReadonlyMap<string, PublishedAuthoredPackRecord>;
+  scriptablePackExecutors?: ScriptablePackModuleExecutorPool | undefined;
   metaPackBodies: Map<string, DevPackBody>;
   devArtifactBodies: Map<string, { readonly bytes: Uint8Array; readonly mimeType: string }>;
 }
@@ -158,6 +162,8 @@ export interface PluginServerContext {
   readonly state: PluginServerState;
   readonly callbacks: PluginServerCallbacks;
   readonly setSourceRefresh: (refresh: (url: string) => Promise<void>) => void;
+  readonly scriptablePackExecutors?: () => ScriptablePackModuleExecutorPool;
+  readonly disposeExecutors?: () => Promise<void>;
 }
 
 function stalePackBody(guid: string): PluginPackFailure {
@@ -215,6 +221,9 @@ export function createPluginServer(context: PluginServerContext) {
     roots: () => lifecycle.roots,
     state,
     callbacks,
+    ...(context.scriptablePackExecutors === undefined
+      ? {}
+      : { scriptablePackExecutors: context.scriptablePackExecutors }),
   });
   const configureServer = createConfigureServer({
     context,
@@ -252,6 +261,7 @@ export function createPluginServer(context: PluginServerContext) {
     lifecycle.watchEpoch += 1;
     await stopPreviousWatcher();
     await previousSession?.close();
+    await context.disposeExecutors?.();
     productionBridge.replaceSession();
     context.resetState();
     configureServerForGeneration(server, nextRoots, binding);
@@ -296,6 +306,7 @@ export function createPluginServer(context: PluginServerContext) {
       if (cleanupError !== undefined) {
         throw appendPluginPackCleanup(failedRebindFailure, cleanupError);
       }
+      await context.disposeExecutors?.();
       productionBridge.replaceSession();
       context.resetState();
       lifecycle.roots = previousRoots;
@@ -352,6 +363,7 @@ export function createPluginServer(context: PluginServerContext) {
         lifecycle.devSession?.close() ?? productionBridge.session.close(),
         lifecycle.stopWatcher(),
       ]);
+      await context.disposeExecutors?.();
       configuredServers.clear();
       context.resetState();
       lifecycle.configuredServer = undefined;

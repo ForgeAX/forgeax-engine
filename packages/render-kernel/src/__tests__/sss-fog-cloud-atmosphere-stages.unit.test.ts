@@ -190,6 +190,7 @@ function createCapturingBuilder() {
     readonly width?: number | undefined;
     readonly height?: number | undefined;
     readonly scale?: number | undefined;
+    readonly arrayLayerCount?: number | undefined;
   }> = [];
   const importedTextures: Array<{ readonly name: string; readonly format: GPUTextureFormat }> = [];
   const rasterPasses: CapturedRasterPass[] = [];
@@ -220,6 +221,7 @@ function createCapturingBuilder() {
         readonly width?: number;
         readonly height?: number;
         readonly scale?: number;
+        readonly arrayLayerCount?: number;
       },
     ) {
       createdTextures.push({
@@ -228,6 +230,7 @@ function createCapturingBuilder() {
         width: desc.width,
         height: desc.height,
         scale: desc.scale,
+        arrayLayerCount: desc.arrayLayerCount,
       });
       return ok(makeHandle(name, desc.format));
     },
@@ -513,7 +516,7 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
         }),
       )
       .unwrap();
-    const key = `${fog.featureName}.endpoint-history`;
+    const key = `${fog.featureName}.scatter3d-history`;
     const frame = makeDummyFrame();
     const prepare = (historyVersion: number) => {
       expect(
@@ -527,7 +530,7 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
     expect(pool.peekEntryLifecycle(key).committedBytes).toBe(0);
     expect(prepare(0)).toBe(false);
     pool.advanceFrame();
-    expect(pool.peekEntryLifecycle(key).committedBytes).toBe(256 * 144 * 4 * 2);
+    expect(pool.peekEntryLifecycle(key).committedBytes).toBe(256 * 144 * 64 * 8 * 2);
     expect(prepare(0)).toBe(true);
     pool.discardPendingFrame();
     expect(prepare(0)).toBe(false);
@@ -542,6 +545,74 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
     fog.dispose();
     expect(pool.peekEntryLifecycle(key).committedBytes).toBe(0);
     pool.dispose();
+  });
+
+  it('bounds packed layers per medium and rejects history across a depth-only resize', () => {
+    const { assets } = createMockAssets();
+    const pool = new TemporalHistoryPool(assets);
+    const medium = {
+      lightKind: 'directional',
+      lightDirection: [0, -1, 0],
+      extinction: [0.02, 0.02, 0.02],
+      albedo: [1, 1, 1],
+      anisotropy: 0,
+      maxDistance: 40,
+    } as const;
+    const fog = createFroxelVolumetricFogFeature(assets, {
+      historyPool: pool,
+      initialMedia: [medium],
+    }).unwrap();
+    const install = (depth3d: number) => {
+      const cap = createCapturingBuilder();
+      fog.feature
+        .install(
+          cap.builder,
+          createPipelineTargets({
+            sceneColor: cap.makeHandle('hdr', 'rgba16float'),
+            sceneDepth: cap.makeHandle('depth', 'depth32float'),
+            outputTarget: cap.makeHandle('out', 'rgba8unorm'),
+          }),
+        )
+        .unwrap();
+      expect(cap.createdTextures.find((t) => t.name === 'volume-vbuffer-a')?.arrayLayerCount).toBe(
+        depth3d,
+      );
+      expect(
+        cap.createdTextures.find((t) => t.name === 'volume-integrated-3d')?.arrayLayerCount,
+      ).toBe(depth3d);
+      return () => {
+        expect(cap.computePasses[0]?.desc?.when?.(makeDummyFrame())).toBe(true);
+        pool.advanceFrame();
+        return fog.inspect().historyValid;
+      };
+    };
+    try {
+      const initial = install(64);
+      expect(initial()).toBe(false);
+      expect(initial()).toBe(true);
+      expect(fog.configureExtent(64, 64, 33)).toBe(true);
+      const resized = install(33);
+      expect(resized()).toBe(false);
+      expect(resized()).toBe(true);
+      const key = () => fog.feature.topologyKey?.({});
+      const single = key();
+      expect(fog.setMedia([{ ...medium, anisotropy: 0.4 }])).toBe(false);
+      expect(key()).toBe(single);
+      expect(resized()).toBe(false);
+      expect(fog.setMedia(Array.from({ length: 12 }, () => medium))).toBe(true);
+      expect(key()).not.toBe(single);
+      expect(fog.inspect().ownerCount).toBe(11);
+      install(33);
+      fog.configureExtent(64, 64, 128);
+      install(128);
+      expect(fog.setGlobalFog({ density: 0.1 })).toBe(true);
+      install(128);
+      fog.configureExtent(64, 64, 4);
+      install(4);
+    } finally {
+      fog.dispose();
+      pool.dispose();
+    }
   });
 
   it('projects and restores volume-composite scissors in the HDR attachment coordinates', () => {
@@ -643,13 +714,17 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
     fog.feature.install(cap.builder, targets).unwrap();
     expect(cap.computePasses.map((p) => p.name)).toEqual([
       'volume-inject',
-      'volume-integrate',
       'volume-temporal',
+      'volume-integrate',
     ]);
     expect(cap.rasterPasses.map((p) => p.name)).toEqual(['volume-composite']);
-    expect(cap.importedTextures.filter((tex) => tex.name.startsWith('volume-endpoint'))).toEqual([
-      { name: 'volume-endpoint-history', format: 'r32float' },
-      { name: 'volume-endpoint-current', format: 'r32float' },
+    expect(
+      cap.importedTextures.filter(
+        (tex) => tex.name === 'volume-scatter-history' || tex.name === 'volume-temporal',
+      ),
+    ).toEqual([
+      { name: 'volume-scatter-history', format: 'rgba16float' },
+      { name: 'volume-temporal', format: 'rgba16float' },
     ]);
     expect(noComputeCap.importedTextures).toHaveLength(0);
 
@@ -1581,5 +1656,51 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
     sss.dispose();
     opaqueFogFeature.dispose();
     cache.dispose();
+  });
+
+  it('decouples 3D volumetric fog underwater and avoids duplicate passes when compute + opaqueComposite companions are installed', () => {
+    const mock = createMockAssets();
+    const fog = createFroxelVolumetricFogFeature(mock.assets, {
+      supportsCompute: true,
+      initialMedia: [
+        {
+          boundsMin: [-10, -10, -10],
+          boundsMax: [10, 10, 10],
+          extinction: [0.05, 0.05, 0.05],
+          albedo: [1, 1, 1],
+          anisotropy: 0.2,
+          maxDistance: 40,
+          lightKind: 'directional',
+          lightDirection: [0, -1, 0],
+          lightColor: [1, 1, 1],
+        },
+      ],
+    }).unwrap();
+    try {
+      const cap = createCapturingBuilder();
+      const targets = createPipelineTargets({
+        sceneColor: cap.makeHandle('color', 'rgba16float'),
+        sceneDepth: cap.makeHandle('depth', 'depth32float'),
+        outputTarget: cap.makeHandle('out', 'rgba8unorm'),
+      });
+      fog.computeFeature.install(cap.builder, targets).unwrap();
+      expect(targets.extras?.['volumetric-fog-integrated-3d']).toBeDefined();
+      fog.opaqueCompositeFeature.install(cap.builder, targets).unwrap();
+      fog.feature.install(cap.builder, targets).unwrap();
+      expect(cap.computePasses.map((p) => p.name)).toEqual([
+        'volume-inject',
+        'volume-temporal',
+        'volume-integrate',
+      ]);
+      expect(cap.rasterPasses.map((p) => p.name)).toEqual(['volume-composite']);
+      expect(cap.computePasses[0]?.desc?.when?.(makeDummyFrame({ waterUnderwater: true }))).toBe(
+        false,
+      );
+      expect(cap.computePasses[0]?.desc?.when?.(makeDummyFrame({ waterUnderwater: false }))).toBe(
+        true,
+      );
+    } finally {
+      fog.dispose();
+    }
   });
 });

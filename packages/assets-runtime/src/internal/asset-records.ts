@@ -686,8 +686,12 @@ function objectFields(value: unknown): Record<string, unknown> {
   return isObjectFields(value) ? value : {};
 }
 
-function failure(code: AssetErrorCode, expected: string): AssetError {
-  return new AssetError({ code, expected });
+function failure(code: AssetErrorCode, expected: string, hint?: string): AssetError {
+  return new AssetError(hint === undefined ? { code, expected } : { code, expected, hint });
+}
+
+function kindMismatchHint(actualKind: string, expectedKind: string): string {
+  return `actual asset kind '${actualKind}' does not match expected kind '${expectedKind}'`;
 }
 
 function meshCpuUnavailable(
@@ -1211,7 +1215,13 @@ export class AssetRecords implements AssetReferenceOwner {
         if (!found.ok) return found;
         return target === undefined || found.value.target === target
           ? ok(undefined)
-          : err(failure('asset-reference-invalid', 'a candidate dependency of the selected kind'));
+          : err(
+              failure(
+                'asset-reference-invalid',
+                'a candidate dependency of the selected kind',
+                kindMismatchHint(found.value.target, target),
+              ),
+            );
       },
     };
   }
@@ -1385,7 +1395,13 @@ export class AssetRecords implements AssetReferenceOwner {
     if (!found.ok) return found;
     return found.value.target === target
       ? ok(undefined)
-      : err(failure('asset-reference-invalid', 'a live source identity of the same kind'));
+      : err(
+          failure(
+            'asset-reference-invalid',
+            'a live source identity of the same kind',
+            kindMismatchHint(found.value.target, target),
+          ),
+        );
   }
 
   private retainAdoptionEdges(
@@ -2450,7 +2466,13 @@ export class AssetRecords implements AssetReferenceOwner {
     const found = this.entry(handle);
     if (!found.ok) return found;
     if (target !== undefined && found.value.target !== target)
-      return err(failure('asset-reference-invalid', `${target} owned by ${this.identity}`));
+      return err(
+        failure(
+          'asset-reference-invalid',
+          `${target} owned by ${this.identity}`,
+          kindMismatchHint(found.value.target, target),
+        ),
+      );
     return ok(undefined);
   }
 

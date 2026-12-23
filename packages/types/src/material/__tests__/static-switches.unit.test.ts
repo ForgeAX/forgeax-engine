@@ -28,16 +28,22 @@ const root: MaterialAsset = {
 };
 
 describe('material static switches', () => {
-  it('admits vertex mapping independently of Water fragment input choices', () => {
-    expect(isMaterialStaticSwitches({ waterVertexMapping: false, waterInfo: true })).toBe(true);
-    expect(isMaterialStaticSwitches({ waterVertexMapping: true, waterWaves: false })).toBe(true);
-    expect(isMaterialStaticSwitches({ waterVertexMapping: 0 })).toBe(false);
+  it('admits UE 5.8 WaterAdvanced static switches independently of Standard choices', () => {
+    expect(
+      isMaterialStaticSwitches({ waterBakedSimulation: false, waterFluidSimulation: true }),
+    ).toBe(true);
+    expect(isMaterialStaticSwitches({ waterOceanPatch: true, waterFluidSimulation: false })).toBe(
+      true,
+    );
+    expect(isMaterialStaticSwitches({ waterFluidSimulation: 0 })).toBe(false);
   });
 
-  it('admits the independent Water dynamic bounds choice as a closed Boolean', () => {
-    expect(isMaterialStaticSwitches({ waterDynamicBoundsClip: true, waterInfo: false })).toBe(true);
-    expect(isMaterialStaticSwitches({ waterDynamicBoundsClip: false, waterInfo: true })).toBe(true);
-    expect(isMaterialStaticSwitches({ waterDynamicBoundsClip: 'true' })).toBe(false);
+  it('admits WaterOceanPatch and WaterBakedSimulation as closed Booleans and rejects retired keys', () => {
+    expect(isMaterialStaticSwitches({ waterOceanPatch: true, waterBakedSimulation: false })).toBe(
+      true,
+    );
+    expect(isMaterialStaticSwitches({ waterOceanPatch: 'true' })).toBe(false);
+    expect(isMaterialStaticSwitches({ waterDynamicBoundsClip: true })).toBe(false);
   });
 
   it('removes alpha clipping only after an explicit author choice', () => {

@@ -38,7 +38,6 @@ import {
   Mobility,
   MorphWeights,
   Transform,
-  WaterBodyInstance,
 } from '@forgeax/engine-scene';
 import {
   assertSceneRosterObservation,
@@ -50,6 +49,7 @@ import {
 import { Terrain } from '@forgeax/engine-terrain';
 import { type AssetHandle, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
+import { readCandidateSkinBinding } from './candidate-skin-binding';
 import { DynamicGeometryError } from './dynamic-geometry';
 import { MaterialResource, ownDetachedMaterialSnapshot } from './material-resource';
 import { capturePublicationProgram } from './programs';
@@ -119,7 +119,6 @@ export class ScenePoseWriter {
 export const RENDERABLE_SOURCE_COMPONENTS = [
   ChildOf,
   Terrain,
-  WaterBodyInstance,
   Cloth,
   Flesh,
   GlyphText,
@@ -245,6 +244,18 @@ export function captureMeshPipelinePreparation(input: {
       ),
     );
   }
+  // The source host guards this exact binding until the physical release
+  // fence. A rigid snapshot cannot describe a moving palette mesh.
+  const skinBinding = readCandidateSkinBinding(input.world, input.entity, input.mesh);
+  if (skinBinding === false) {
+    return err(
+      new DynamicGeometryError(
+        'dynamic-geometry-invalid',
+        'the candidate has a live skeleton, joints and compatible skin attributes',
+        'prepare again with a complete palette and finite joint transforms',
+      ),
+    );
+  }
   const mr = input.world.get(ent, MeshRenderer);
   const matHandles =
     mr.ok && mr.value.materials.length > 0 ? Array.from(mr.value.materials, (v) => Number(v)) : [0];
@@ -285,6 +296,7 @@ export function captureMeshPipelinePreparation(input: {
     template: {
       snapshot: {
         assetHandle: Number(input.meshHandle),
+        ...(skinBinding === undefined ? {} : { skinBinding }),
         material: 1,
         materials: materials.map((m) => m.id),
       } as never,

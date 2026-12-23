@@ -22,6 +22,7 @@ import {
   MeshFilter,
   MeshRenderer,
   MotionBlur,
+  Outline,
   PlanarReflection,
   PointLight,
   PointLightShadow,
@@ -41,6 +42,10 @@ import {
   VolumetricFog,
 } from '@forgeax/engine-render';
 import { GlyphText } from '@forgeax/engine-render/authoring';
+import {
+  getRegisteredRenderWorldExtensionComponents,
+  getRegisteredRenderWorldExtensionRevision,
+} from '@forgeax/engine-render/internal';
 import * as pkg0 from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
 export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
@@ -52,12 +57,6 @@ export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
   pkg0.Flesh,
   pkg0.Mobility,
   pkg0.MorphWeights,
-  pkg0.WaterBodyInstance,
-  pkg0.WaterZoneInstance,
-  pkg0.WaterTerrainProvider,
-  pkg0.WaterExclusionVolume,
-  pkg0.WaterFluidImpulseStream,
-  pkg0.WaterFluidSimulation,
   Skin,
   Terrain,
   AmbientOcclusion,
@@ -82,6 +81,7 @@ export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
   MeshFilter,
   MeshRenderer,
   MotionBlur,
+  Outline,
   PlanarReflection,
   PointLight,
   PointLightShadow,
@@ -100,3 +100,19 @@ export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
   VolumetricCloudLayer,
   VolumetricFog,
 ] as Component[]);
+
+let cachedExtensionRev = -1;
+let cachedResolvedComponents: readonly Component[] = RENDER_WORLD_COMPONENTS;
+
+export function getRenderWorldComponents(): readonly Component[] {
+  const rev = getRegisteredRenderWorldExtensionRevision();
+  if (rev !== cachedExtensionRev) {
+    const ext = getRegisteredRenderWorldExtensionComponents();
+    cachedResolvedComponents =
+      ext.length === 0
+        ? RENDER_WORLD_COMPONENTS
+        : Object.freeze([...RENDER_WORLD_COMPONENTS, ...ext]);
+    cachedExtensionRev = rev;
+  }
+  return cachedResolvedComponents;
+}

@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { readPackAuthoringDeclaration } from '../pack-authoring-literals.js';
-import { projectPackGenerationModules } from '../pack-generation-projection.js';
+import {
+  projectPackGenerationModules,
+  registerPackGenerationNamedImports,
+} from '../pack-generation-projection.js';
+
+registerPackGenerationNamedImports('water', [
+  'WaterZoneInstance',
+  'WaterBodyInstance',
+  'WaterTerrainProvider',
+  'SIMPLE_GERSTNER_WAVE_GENERATOR_ID',
+]);
 
 const source = (
   specifier: string,
@@ -68,10 +78,12 @@ describe('live generation isolation imports', () => {
   it('admits pure Terrain and Water scene authoring descriptors while rejecting runtime water plugins', () => {
     const sceneWater = source('@forgeax/engine/scene').replace(
       "import { model, sel } from '@forgeax/engine/scene';",
-      `import { WaterZoneInstance, WaterBodyInstance, WaterTerrainProvider } from '@forgeax/engine/scene';\nimport { Terrain } from '@forgeax/engine/terrain';\nimport { SIMPLE_GERSTNER_WAVE_GENERATOR_ID, waterMaterialFamilySlots } from '@forgeax/engine/water';`,
+      `import { Terrain } from '@forgeax/engine/terrain';\nimport { WaterZoneInstance, WaterBodyInstance, WaterTerrainProvider, SIMPLE_GERSTNER_WAVE_GENERATOR_ID } from '@forgeax/engine/water';`,
     );
     expect(() => project(sceneWater)).not.toThrow();
-    expect(() => project(sceneWater.replace('waterMaterialFamilySlots', 'waterPlugin'))).toThrow();
+    expect(() =>
+      project(sceneWater.replace('SIMPLE_GERSTNER_WAVE_GENERATOR_ID', 'waterScenePlugin')),
+    ).toThrow();
   });
 
   it('rejects retired timer, tween, orbitPosition and CharacterMotor imports', () => {

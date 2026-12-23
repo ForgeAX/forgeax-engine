@@ -60,8 +60,18 @@ export function tsrHistoryDescriptors(
   };
   const historyColor = { format: hdrFormat, ...historyExtent };
   const historyMetadata = { format: 'rgba8unorm' as const, ...historyExtent };
+  // The guide uses normalized Catmull-Rom sampling. Keep its original texture grid.
   const guideHistory = { format: 'rgba16float' as const };
-  const dilatedHistory = leanTemporal ? guideHistory : { ...guideHistory, ...historyExtent };
-  const snapshotGuide = resurrection ? { ...guideHistory, ...targets.sceneExtent } : guideHistory;
-  return { historyColor, historyMetadata, guideHistory, dilatedHistory, snapshotGuide };
+  const input = { ...guideHistory, ...targets.sceneExtent };
+  const moireHistory = leanTemporal ? input : guideHistory;
+  const dilatedHistory = leanTemporal ? input : { ...guideHistory, ...historyExtent };
+  const snapshotGuide = resurrection ? input : guideHistory;
+  return {
+    historyColor,
+    historyMetadata,
+    guideHistory,
+    moireHistory,
+    dilatedHistory,
+    snapshotGuide,
+  };
 }

@@ -8,12 +8,13 @@
   "wasmBindgen": "0.2.129",
   "paint": "vello_gpu@0.3.0/portable; anyrender_vello_cpu@0.18.0/reference",
   "profile": "release",
-  "sourceDigest": "a3112fffb9595fd53d6732c843e960dae6f9b69c7ca24f669d4bf879ceefdc92",
+  "sourceDigest": "a294b4a089be661aac1022d7b589dc80896ceda628158d8b36a071193fe6eb4c",
   "inputs": {
     "packages/ui-blitz/Cargo.lock": "87f785f25969e61697fc6728fc2fd81afa9c1e2b3f266f701121ecb24859b440",
     "packages/ui-blitz/Cargo.toml": "50be72c51131ce89fd9336094306ed7422f7a3271abccb5b0ff021427f21cc03",
     "packages/ui-blitz/rust/canvas2d.rs": "869ec0961e4eac8fc5d5636151ebaa827fe2c66895ddff743a425cc0eea72023",
-    "packages/ui-blitz/rust/compositor.rs": "9f4b952c3fdd3d740bdddede26610c22ed7eaa345ce3a350076497f57d6420c5",
+    "packages/ui-blitz/rust/compositor.rs": "03777f5beda4d7d161340894d491d187c92cbb265d5158ede8f295597ae4a829",
+    "packages/ui-blitz/rust/compositor_shelf.rs": "63c7b4c519528da1ad42c3ffbe69d0b6661e4ed206a67118a61877fa9268e455",
     "packages/ui-blitz/rust/compositor_util.rs": "30767ba592a0c623c9bd43165567498c44cc5f1680085d50c3279aecc81972f9",
     "packages/ui-blitz/rust/control_tests.rs": "98e3d3c62b2f88e43b8068694a2bf75651aff8307c5bc25a7a2d811605e1f613",
     "packages/ui-blitz/rust/focus_tests.rs": "edb3359f2b921a6f032c64aa924759479a472e24a84a4825b30b66a8bff9ec52",
@@ -21,7 +22,7 @@
     "packages/ui-blitz/rust/gpu.rs": "c89164f85828fb8398a6938b9e91e4730d461a8d8f0915f116e8a06f0c311810",
     "packages/ui-blitz/rust/idle_stylo_tests.rs": "3a064cc1e12d65f0b629e3339d1cfef29a36bc21b0a40291ac098d925c1da331",
     "packages/ui-blitz/rust/image_tests.rs": "0e6ffe0862c70043338c965757ae05bbce9f07e69c7fe2adf6472560bfde7c01",
-    "packages/ui-blitz/rust/lib.rs": "e42694768e6b5f87b4b3216a01576dc6ee60c406fb2f5ad732e8558a88ed6017",
+    "packages/ui-blitz/rust/lib.rs": "e74721fd78ba9364910f9ce1fbf2478daaddbe13e771534d93886043e7ddeb48",
     "packages/ui-blitz/rust/oracle.rs": "6cf3b95eab4a0268611d1ab77d72e87fbf4e6f6ec690b85b51ad651c444e17ab",
     "packages/ui-blitz/rust/resource_tests.rs": "1eb20143e0cd71de58cd955d06c75ef527753dea313860b5b74827f138610bf5",
     "packages/ui-blitz/rust/resources.rs": "4eb442f543d0b33343e2262d46554f5046617918cca53d11d60d2ca642fbb4f1",
@@ -2348,8 +2349,8 @@
   ],
   "outputs": {
     "ui_blitz_bg.wasm": {
-      "bytes": 17699049,
-      "sha256": "55a25fe49a8c3c382a42f04f449d482bdf00825ead86fe40edadd6fa91fe04bb"
+      "bytes": 17697630,
+      "sha256": "e3da68d6f1101e35cf1eb023a8d44323b3632df8550e13a2096aa671baba5039"
     },
     "ui_blitz_bg.wasm.d.ts": {
       "bytes": 11123,
@@ -2365,7 +2366,7 @@
     },
     "ui-native.mjs": {
       "bytes": 54875,
-      "sha256": "7ebd5e98530b5c7d0d1f4aff82cab7053951981c89e10ca2ecd1b33875ce9fea"
+      "sha256": "2d76a81fcf8b285a13f5e2bcbe8b04b31d03c13402340cdc08057e292e540558"
     },
     "ui-native.d.mts": {
       "bytes": 8249,

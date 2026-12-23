@@ -43,8 +43,9 @@ fn planarDirectionUv(planar : PlanarReflectionUniform, direction : vec3<f32>) ->
 fn samplePlanarGlossy(planar : PlanarReflectionUniform, reflection : texture_2d<f32>,
   linearSampler : sampler, lookup : vec2<f32>, normal : vec3<f32>, toEye : vec3<f32>,
   roughness : f32) -> vec4<f32> {
-  // The 0.04 roughness floor of analytic lights (alpha 0.0016) is a mirror here.
-  let alpha = max(roughness * roughness - 0.0016, 0.0);
+  // Match the 0.045 PBR roughness floor (alpha 0.002025) continuously so Forward,
+  // Deferred, and Composite all reach exact mirror LOD 0 smoothly without snapping.
+  let alpha = max(roughness * roughness - 0.002025, 0.0);
   if (alpha <= 0.0 || planar.capture.z <= 1.0) {
     return textureSampleLevel(reflection, linearSampler, lookup, 0.0);
   }
@@ -126,19 +127,18 @@ fn samplePlanarReflection(planar : PlanarReflectionUniform, reflection : texture
 
   // Approximate the intersection by projecting the reflected ray at the
   // authored sphere radius in the capture's mirrored camera space (UE 5.9
-  // PlanarReflectionShared.ush:37-51). Clamp lookup UV to [0, 1] rather than
-  // hard-rejecting `position` at `uv > 1.0`, which otherwise cuts a sharp
-  // horizontal seam across receivers slightly below the reflection plane near
-  // the bottom of the viewport.
+  // PlanarReflectionShared.ush:37-51). Smoothstep the normal-tilt quantization
+  // guard just above 10-bit G-Buffer `(0,1,0)` quantization error (`~1.91e-6`)
+  // so flat Deferred mirrors remain jitter-free while subtle water ripples
+  // perturb the reflection smoothly without a binary cliff.
   var hasLookup = false;
   var lookup = vec2<f32>(0.5);
-  // Skip virtual-sphere offset when shading normal matches the reflection plane within
-  // G-Buffer octahedral quantization tolerance, preventing sub-degree quantization jitter
-  // on flat Deferred mirrors from stretching grazing reflections.
   let normalTiltSq = dot(normal - planar.plane.xyz, normal - planar.plane.xyz);
-  if (planar.capture.y > 0.0 && normalTiltSq > 1.6e-5) {
+  let tiltBlend = smoothstep(2.0e-6, 1.0e-5, normalTiltSq);
+  let effDistortion = planar.capture.y * tiltBlend;
+  if (effDistortion > 0.0) {
     let probe = planar.viewProjection *
-      vec4<f32>(position + reflect(-toEye, normal) * planar.capture.y, 1.0);
+      vec4<f32>(position + reflect(-toEye, normal) * effDistortion, 1.0);
     if (probe.w > 0.0) {
       lookup = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
       hasLookup = true;
@@ -149,9 +149,15 @@ fn samplePlanarReflection(planar : PlanarReflectionUniform, reflection : texture
     if (clip.w <= 0.0) { return vec4<f32>(0.0); }
     lookup = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
   }
+  // Smoothly feather capture coverage to 0 across a 3% border inside [0, 1] and
+  // return 0 outside bounds so off-frustum rays fall back cleanly to SSR,
+  // ReflectionProbe, or Skylight IBL instead of stretching edge texels.
+  let edgeDist = min(min(lookup.x, 1.0 - lookup.x), min(lookup.y, 1.0 - lookup.y));
+  let edgeFade = smoothstep(0.0, 0.03, edgeDist);
+  if (edgeFade <= 0.0) { return vec4<f32>(0.0); }
   let rawReflected = samplePlanarGlossy(planar, reflection, linearSampler,
-    saturate(lookup), normal, toEye, saturate(roughness));
+    lookup, normal, toEye, saturate(roughness));
   let reflected = select(vec4<f32>(0.0), max(rawReflected, vec4<f32>(0.0)), rawReflected.a > 1e-4);
-  return vec4<f32>(reflected.rgb, saturate(reflected.a)) * weight;
+  return vec4<f32>(reflected.rgb, saturate(reflected.a)) * (weight * edgeFade);
 }
 

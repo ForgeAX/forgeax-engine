@@ -1,0 +1,235 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { collectFacades, loadOrBuildApiIndex } from '../api-inspect/index-cache.js';
+import { apiInspectCommand, formatApiInspectOutput } from '../api-inspect.js';
+import { detectFastPathCommand, parseFastPathArgs, runFastPathCli } from '../cli-fast-path.js';
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('CLI fast-path dispatch', () => {
+  it('detects hot built-in commands and falls back for help, input, and other commands', () => {
+    expect(detectFastPathCommand(['dev', 'status', '--json'])).toBe('dev status');
+    expect(detectFastPathCommand(['dev', 'look', '--hide-ui', '--json'])).toBe('dev look');
+    expect(detectFastPathCommand(['dev', 'reload', '--force'])).toBe('dev reload');
+    expect(detectFastPathCommand(['dev', 'stop'])).toBe('dev stop');
+    expect(detectFastPathCommand(['dev', 'start', '--headless', 'true'])).toBe('dev start');
+    expect(detectFastPathCommand(['project', 'check', '--json'])).toBe('project check');
+
+    expect(detectFastPathCommand(['dev', 'status', '--help'])).toBeUndefined();
+    expect(detectFastPathCommand(['dev', 'look', '-h'])).toBeUndefined();
+    expect(detectFastPathCommand(['dev', 'look', '--input', '{}'])).toBeUndefined();
+    expect(detectFastPathCommand(['help', 'dev'])).toBeUndefined();
+    expect(detectFastPathCommand(['project', 'build'])).toBeUndefined();
+  });
+
+  it('parses and coerces flags strictly matching tool schemas', () => {
+    const look = parseFastPathArgs([
+      'dev',
+      'look',
+      '--root',
+      '/tmp/proj',
+      '--hide-ui',
+      '--cameras',
+      '[{"position":[0,2,5],"target":[0,0,0]}]',
+      '--samples',
+      '[[100,200]]',
+      '--ready-timeout-ms',
+      '5000',
+      '--json',
+    ]);
+    expect(look).toMatchObject({
+      command: 'dev look',
+      json: true,
+      args: {
+        hideUi: true,
+        cameras: [{ position: [0, 2, 5], target: [0, 0, 0] }],
+        samples: [[100, 200]],
+        readyTimeoutMs: 5000,
+      },
+    });
+
+    const start = parseFastPathArgs([
+      'dev',
+      'start',
+      '--headless',
+      'true',
+      '--port',
+      '5174',
+      '--backend',
+      'software',
+    ]);
+    expect(start.args).toEqual({ headless: true, port: 5174, backend: 'software' });
+
+    expect(() => parseFastPathArgs(['dev', 'status', '--bogus'])).toThrow(/unknown command flag/);
+    expect(() => parseFastPathArgs(['dev', 'start', '--port', '99999'])).toThrow(/<= 65535/);
+    expect(() => parseFastPathArgs(['dev', 'look', '--samples', 'not-json'])).toThrow(
+      /expects JSON/,
+    );
+  });
+
+  it('executes dev status directly without Cordis startup overhead', async () => {
+    const projRoot = mkdtempSync(join(tmpdir(), 'forgeax-fast-cli-'));
+    tempDirs.push(projRoot);
+
+    const first = await runFastPathCli(['dev', 'status', '--root', projRoot, '--json']);
+    expect(first).toMatchObject({
+      ok: true,
+      command: 'dev status',
+      value: { root: projRoot, phase: 'stopped' },
+    });
+
+    // Warm direct dispatch (no Cordis startup or ToolClient schema registration) runs in milliseconds.
+    const started = performance.now();
+    const res = await runFastPathCli(['dev', 'status', '--root', projRoot, '--json']);
+    const elapsedMs = performance.now() - started;
+
+    expect(res).toMatchObject({
+      ok: true,
+      command: 'dev status',
+      value: { root: projRoot, phase: 'stopped' },
+    });
+    expect(elapsedMs).toBeLessThan(200);
+  });
+});
+
+describe('api-inspect content-keyed shared cache & warm query speed', () => {
+  it('reuses the shared cache across fresh installs with different mtimes and serves warm queries rapidly', async () => {
+    const sharedCacheDir = mkdtempSync(join(tmpdir(), 'forgeax-api-shared-'));
+    const projA = mkdtempSync(join(tmpdir(), 'forgeax-api-proj-a-'));
+    const projB = mkdtempSync(join(tmpdir(), 'forgeax-api-proj-b-'));
+    tempDirs.push(sharedCacheDir, projA, projB);
+
+    const makeFakeEngine = (root: string, mtimeOffsetSec: number): void => {
+      const engineDir = join(root, 'node_modules/@forgeax/engine');
+      mkdirSync(join(engineDir, 'dist/facades'), { recursive: true });
+      const pkgPath = join(engineDir, 'package.json');
+      const facadePath = join(engineDir, 'dist/facades/render.d.ts');
+      writeFileSync(
+        pkgPath,
+        JSON.stringify({
+          name: '@forgeax/engine',
+          version: '9.9.9-test',
+          exports: {
+            './*': { types: './dist/facades/*.d.ts', import: './dist/facades/*.mjs' },
+          },
+        }),
+      );
+      writeFileSync(
+        facadePath,
+        'export interface Camera { readonly fov: number; readonly near: number; }\n' +
+          'export interface DirectionalLight { readonly intensity: number; }\n',
+      );
+      const t = new Date(Date.now() - mtimeOffsetSec * 1000);
+      utimesSync(pkgPath, t, t);
+      utimesSync(facadePath, t, t);
+    };
+
+    makeFakeEngine(projA, 120);
+    makeFakeEngine(projB, 10);
+
+    const prevCacheDir = process.env.FORGEAX_API_CACHE_DIR;
+    process.env.FORGEAX_API_CACHE_DIR = sharedCacheDir;
+    try {
+      // Cold build on Project A populates the shared cache keyed by content hash.
+      const first = await apiInspectCommand({ root: projA, query: 'Camera,DirectionalLight' });
+      expect(first.ok).toBe(true);
+
+      // Project B has completely different file mtimes -> must still hit shared cache!
+      const pkgB = join(projB, 'node_modules/@forgeax/engine/package.json');
+      const { engineVersion, facades } = collectFacades(pkgB);
+      const sharedCheck = await loadOrBuildApiIndex(projB, pkgB, engineVersion, facades);
+      expect(sharedCheck.cacheHit).toBe(true);
+
+      const second = await apiInspectCommand({ root: projB, query: 'Camera,DirectionalLight' });
+      expect(second.ok).toBe(true);
+
+      // Subsequent warm query on Project B hits in-memory/disk cache cleanly.
+      const warmStart = performance.now();
+      const third = await apiInspectCommand({ root: projB, query: 'Camera' });
+      const warmElapsedMs = performance.now() - warmStart;
+      expect(third.ok).toBe(true);
+      expect(warmElapsedMs).toBeLessThan(1_000);
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.FORGEAX_API_CACHE_DIR;
+      else process.env.FORGEAX_API_CACHE_DIR = prevCacheDir;
+    }
+  });
+
+  it('caches ECS Component defaults in the disk index so warm queries never dynamically import runtime .mjs', async () => {
+    const sharedCacheDir = mkdtempSync(join(tmpdir(), 'forgeax-api-comp-shared-'));
+    const projRoot = mkdtempSync(join(tmpdir(), 'forgeax-api-comp-proj-'));
+    tempDirs.push(sharedCacheDir, projRoot);
+
+    const engineDir = join(projRoot, 'node_modules/@forgeax/engine');
+    mkdirSync(join(engineDir, 'dist/facades'), { recursive: true });
+    writeFileSync(
+      join(engineDir, 'package.json'),
+      JSON.stringify({
+        name: '@forgeax/engine',
+        version: '9.9.10-comp-test',
+        exports: {
+          './*': { types: './dist/facades/*.d.ts', import: './dist/facades/*.mjs' },
+        },
+      }),
+    );
+    writeFileSync(
+      join(engineDir, 'dist/facades/render.d.ts'),
+      [
+        'export type Component<Name extends string, Fields> = { readonly name: Name; readonly fields: Fields };',
+        'export declare const Camera: Component<"Camera", { readonly fov: { readonly type: "f32" }; readonly near: { readonly type: "f32" }; }>;',
+        'export declare const DirectionalLight: Component<"DirectionalLight", { readonly intensity: { readonly type: "f32" }; readonly range: { readonly type: "f32" }; readonly color: { readonly type: "vec3" }; }>;',
+      ].join('\n'),
+    );
+    const runtimePath = join(engineDir, 'dist/facades/render.mjs');
+    writeFileSync(
+      runtimePath,
+      [
+        'export const Camera = { fields: { fov: { default: 1.047198 }, near: { default: 0.1 } } };',
+        'export const DirectionalLight = { fields: { intensity: { default: 3.5 }, range: { default: Infinity }, color: { default: new Float32Array([1, 0.95, 0.9]) } } };',
+      ].join('\n'),
+    );
+
+    const prevCacheDir = process.env.FORGEAX_API_CACHE_DIR;
+    process.env.FORGEAX_API_CACHE_DIR = sharedCacheDir;
+    try {
+      // Cold query extracts Component defaults from render.mjs and persists them to disk cache.
+      const first = await apiInspectCommand({
+        root: projRoot,
+        query: 'Camera,DirectionalLight',
+      });
+      expect(first.ok).toBe(true);
+      const firstText = first.ok ? formatApiInspectOutput(first.value) : '';
+      expect(firstText).toContain('fov: f32 = 1.047198');
+      expect(firstText).toContain('near: f32 = 0.1');
+      expect(firstText).toContain('intensity: f32 = 3.5');
+      expect(firstText).toContain('range: f32 = Infinity');
+      expect(firstText).toContain('color: vec3 = [1, 0.95, 0.9]');
+
+      const diskCache = JSON.parse(
+        readFileSync(join(projRoot, '.forgeax/cache/api-inspect-v1.json'), 'utf8'),
+      ) as { componentDefaults?: Record<string, unknown> };
+      expect(diskCache.componentDefaults?.['render::Camera']).toBeDefined();
+      expect(diskCache.componentDefaults?.['render::DirectionalLight']).toBeDefined();
+
+      // Remove runtime .mjs on disk: a warm query MUST produce identical defaults from cache
+      // without attempting any dynamic import of runtime .mjs!
+      rmSync(runtimePath);
+      const second = await apiInspectCommand({
+        root: projRoot,
+        query: 'Camera,DirectionalLight',
+      });
+      expect(second.ok).toBe(true);
+      const secondText = second.ok ? formatApiInspectOutput(second.value) : '';
+      expect(secondText).toBe(firstText);
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.FORGEAX_API_CACHE_DIR;
+      else process.env.FORGEAX_API_CACHE_DIR = prevCacheDir;
+    }
+  });
+});

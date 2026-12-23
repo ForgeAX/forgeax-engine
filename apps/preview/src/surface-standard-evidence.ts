@@ -42,15 +42,15 @@ const CELLS = [
     id: 'default-physical',
     guid: surfaceEvidenceGuid(DEFAULT_PHYSICAL_SOURCE_KEY),
     sourceKey: 'apps/preview/assets/surface-standard-evidence.pack.ts#material/painted-evidence',
-    pass: 'forward',
-    rootPlan: 'physical-forward',
+    pass: 'deferred',
+    rootPlan: 'physical-deferred',
   },
   {
     id: 'custom-physical',
     guid: surfaceEvidenceGuid(RUSTED_IRON_EVIDENCE.physical),
     sourceKey: `${RUSTED_IRON_EVIDENCE.sources[0]}#${RUSTED_IRON_EVIDENCE.physical}`,
-    pass: 'forward',
-    rootPlan: 'physical-forward',
+    pass: 'deferred',
+    rootPlan: 'physical-deferred',
   },
 ] as const;
 

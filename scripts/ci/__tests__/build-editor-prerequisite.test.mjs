@@ -158,7 +158,7 @@ test('Editor action keeps the source-only contract while Engine CI owns its fast
     'utf8',
   );
   const coreStart = workflow.indexOf('  core-build:');
-  const nextJob = workflow.indexOf('\n  app-shard-0:', coreStart);
+  const nextJob = workflow.indexOf('\n  primary-pnpm:', coreStart);
   const coreBuild = workflow.slice(coreStart, nextJob);
   assert.doesNotMatch(coreBuild, /build-editor-prerequisite\.mjs/);
   assert.match(coreBuild, /uses: \.\/\.github\/actions\/prepare-render-wasm/);
@@ -166,14 +166,18 @@ test('Editor action keeps the source-only contract while Engine CI owns its fast
   assert.match(coreBuild, /uses: \.\/\.github\/actions\/prepare-codec-wasm/);
   assert.match(coreBuild, /Build package JavaScript once/);
   assert.match(coreBuild, /Stage core artifact classes[\s\S]*packages\/\*\/dist/);
-  assert.match(coreBuild, /for source in[^\n]*packages\/devkit\/assets\/canonical-kit/);
-  assert.match(coreBuild, /engineDistPaths = \[[\s\S]*'packages\/devkit\/assets\/canonical-kit'/);
-  assert.ok(
-    JSON.parse(
-      readFileSync(resolve(ENGINE_ROOT, 'scripts/ci/build-artifact-contract.json'), 'utf8'),
-    ).artifactClasses['engine-dist'].fileClasses.includes('packages/devkit/assets/canonical-kit'),
+  const classes = JSON.parse(
+    readFileSync(resolve(ENGINE_ROOT, 'scripts/ci/build-artifact-contract.json'), 'utf8'),
+  ).artifactClasses;
+  const staged = /for source in ([^;]+); do/.exec(coreBuild)?.[1].split(' ');
+  for (const name of ['engine-dist', 'wasm-runtime']) {
+    for (const path of classes[name].fileClasses) assert.ok(staged?.includes(path), path);
+  }
+  assert.match(
+    coreBuild,
+    /engine-prerequisite-build-manifest\.json[\s\S]*engineSha: process\.env\.EXPECTED_PRODUCT_SHA/,
   );
-  assert.match(coreBuild, /Bind core artifact to the checked-out Engine source/);
+  assert.match(action, /tool: wasm-bindgen-cli@0\.2\.129/);
   assert.match(action, /build-editor-prerequisite\.mjs/);
   assert.match(action, /--source-only/);
   assert.match(action, /--engine-sha "\$ENGINE_SHA"/);

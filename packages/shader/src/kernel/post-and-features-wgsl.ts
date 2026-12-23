@@ -15,6 +15,8 @@ import {
   GPU_DRIVEN_OCCLUSION_CULL_WGSL,
   HZB_OCCLUSION_DOWNSAMPLE_WGSL,
   HZB_OCCLUSION_MIP0_WGSL,
+  LIGHT_FUNCTION_PROJECTION_WGSL,
+  LIGHT_MODIFIER_PROJECTION_WGSL,
   PIPELINE_WGSL_ASSETS,
   preprocessWgslDefines,
   SCENE_TEMPORAL_WGSL,
@@ -443,9 +445,12 @@ export const LUMEN_SURFACE_CACHE_FINAL_SAMPLING_WGSL =
   PIPELINE_WGSL_ASSETS['lumen/surface-cache/final-sampling'];
 export const LUMEN_SC_DIRECT_COMMON_WGSL =
   PIPELINE_WGSL_ASSETS['lumen/surface-cache/direct-common'];
+const LUMEN_LIGHT_MOD_HELPERS_WGSL = `${LIGHT_FUNCTION_PROJECTION_WGSL}\n${LIGHT_MODIFIER_PROJECTION_WGSL}`;
+
 export const LUMEN_RT_HELPERS_WGSL = PIPELINE_WGSL_ASSETS['lumen/common/rt-helpers']
   .replaceAll('__FX_TPL_0__', String(LUMEN_RC_SAMPLING_WGSL))
-  .replaceAll('__FX_TPL_1__', String(LUMEN_SURFACE_CACHE_FINAL_SAMPLING_WGSL));
+  .replaceAll('__FX_TPL_1__', String(LUMEN_SURFACE_CACHE_FINAL_SAMPLING_WGSL))
+  .replaceAll('__FX_TPL_2__', LUMEN_LIGHT_MOD_HELPERS_WGSL);
 
 const scDirectCommon = String(LUMEN_SC_DIRECT_COMMON_WGSL);
 
@@ -485,9 +490,9 @@ export const WGSL_LUMEN_SC_DIRECT_HWRT = PIPELINE_WGSL_ASSETS[
   'lumen/surface-cache/direct-hwrt'
 ].replaceAll('__FX_TPL_0__', scDirectCommon);
 
-export const WGSL_LUMEN_SC_BATCH_DIRECT = PIPELINE_WGSL_ASSETS[
-  'lumen/surface-cache/batch-direct'
-].replaceAll('__FX_TPL_0__', scDirectCommon);
+export const WGSL_LUMEN_SC_BATCH_DIRECT = PIPELINE_WGSL_ASSETS['lumen/surface-cache/batch-direct']
+  .replaceAll('__FX_TPL_0__', scDirectCommon)
+  .replaceAll('__FX_TPL_1__', LUMEN_LIGHT_MOD_HELPERS_WGSL);
 
 export const WGSL_LUMEN_SC_COMBINE = PIPELINE_WGSL_ASSETS['lumen/surface-cache/combine'].replaceAll(
   '__FX_TPL_0__',

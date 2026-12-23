@@ -85,6 +85,8 @@ const ALLOWED_NESTED_DISCARD: Readonly<Record<string, string>> = {
     'Deferred overflow writes only matching pixels with a positive box weight',
   'standard-deferred-lighting.wgsl:loadDeferredSurface':
     'deferred resolve helper; discard leaves the lighting target untouched by design',
+  'water-reflection-composite.wgsl:evaluateWaterReflectionComposite':
+    'deferred SLW reflection composite helper; discard leaves non-water pixels untouched by design',
 };
 
 describe('shipped WGSL discard placement', () => {

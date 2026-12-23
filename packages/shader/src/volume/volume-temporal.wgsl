@@ -42,7 +42,10 @@ fn bilinear(prior_uv : vec2<f32>, size : vec2<u32>, expected : f32, support : f3
       total += weight;
     }
   }
-  if (total > 0.0) { return sum / total; }
+  // Do not normalize UV roundoff into a full history sample after rejecting
+  // the other taps. Convert one f32 epsilon to texels on the longer axis.
+  let uv_roundoff = f32(max(size.x, size.y)) * 1.1920929e-7;
+  if (total > uv_roundoff) { return sum / total; }
   return center;
 }
 

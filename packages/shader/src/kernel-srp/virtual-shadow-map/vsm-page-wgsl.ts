@@ -107,22 +107,29 @@ import {
   VSM_FRAME_FLAG_DIRTY_OUTER,
   VSM_FRAME_FLAG_DISABLE_BOUNDS_CONVERGENCE,
   VSM_FRAME_FLAG_RESET_MIDDLE_ONLY,
+  VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE,
+  VSM_HARD_MAX_PHYSICAL_PAGES,
+  VSM_INVALID_RECT_STATIC_BIT,
   VSM_INVALIDATION_LEVEL_DIRTY,
   VSM_MAX_INVALID_RECTS,
   VSM_PAGE_FLAG_CACHE_HIT,
   VSM_PAGE_FLAG_INVALIDATED,
+  VSM_PAGE_FLAG_INVALIDATED_STATIC,
   VSM_PAGE_FLAG_OVERFLOW_MISSING,
   VSM_PAGE_FLAG_REQ_ANY,
   VSM_PAGE_FLAG_REQ_NEIGHBOR,
   VSM_PAGE_FLAG_REQ_PRIMARY,
+  VSM_PAGE_FLAG_STATIC_WRITABLE,
   VSM_PAGE_FLAG_WRITABLE,
   VSM_PAGE_REASON_SHIFT,
   VSM_PAGE_SIZE,
   VSM_PAGE_TABLE_COUNT,
   VSM_PAGE_TABLE_DIM,
   VSM_PAGE_WORDS,
+  VSM_REFERENCED_VERTICES,
   VSM_SLOT_FLAG_DIRTY,
   VSM_SLOT_FLAG_OCCUPIED,
+  VSM_SLOT_FLAG_STATIC_DIRTY,
   VSM_WINDOW_LEVEL_TRAILER_COUNT,
   VSM_WINDOW_PAGES,
 } from './vsm-types.js';
@@ -135,7 +142,8 @@ const DEFERRED_GBUFFER_DECODE_WGSL = STANDARD_GBUFFER_WGSL.replace(
 );
 
 /** 384-byte frame uniform for all VSM compute, raster, and projection stages (`96` words). */
-export const VSM_FRAME_UNIFORM_BYTES = 384;
+/** `VsmFrameUniform` byte size (`104` words = `416` bytes: 96 core + 8 UE 5.9 SMRT words). */
+export const VSM_FRAME_UNIFORM_BYTES = 416;
 /** 48-byte per-regular-caster descriptor (`12` words: `boundsMin`, `boundsMax`, `drawArgs`). */
 export const VSM_REGULAR_CASTER_STRIDE_BYTES = 48;
 /** 32-byte per-window descriptor (`8` words). */
@@ -188,6 +196,13 @@ export interface VsmFrameUniformInput {
   readonly distanceMetric?: VirtualShadowMapDistanceMetric | undefined;
   readonly clipToNearLightVp?: boolean | undefined;
   readonly feedbackEnabled?: boolean | undefined;
+  readonly smrtEnabled?: boolean | undefined;
+  readonly smrtSinHalfAngle?: number | undefined;
+  readonly smrtRayLengthScale?: number | undefined;
+  readonly smrtExtrapolateMaxSlope?: number | undefined;
+  readonly smrtTexelDitherScale?: number | undefined;
+  readonly smrtRayCount?: number | undefined;
+  readonly smrtSamplesPerRay?: number | undefined;
 }
 
 function packVsmMiddleAndSelectionUniform(
@@ -235,9 +250,9 @@ export function packVsmFrameUniform(input: VsmFrameUniformInput, out?: Uint8Arra
       ? out
       : new Uint8Array(VSM_FRAME_UNIFORM_BYTES);
   bytes.fill(0, 0, VSM_FRAME_UNIFORM_BYTES);
-  const f32 = new Float32Array(bytes.buffer, bytes.byteOffset, 96);
-  const u32 = new Uint32Array(bytes.buffer, bytes.byteOffset, 96);
-  const i32 = new Int32Array(bytes.buffer, bytes.byteOffset, 96);
+  const f32 = new Float32Array(bytes.buffer, bytes.byteOffset, 104);
+  const u32 = new Uint32Array(bytes.buffer, bytes.byteOffset, 104);
+  const i32 = new Int32Array(bytes.buffer, bytes.byteOffset, 104);
 
   for (let i = 0; i < 16; i++) f32[i] = input.lightVp[i] ?? 0;
   f32[16] = input.worldPerTexel;
@@ -279,6 +294,15 @@ export function packVsmFrameUniform(input: VsmFrameUniformInput, out?: Uint8Arra
   f32.set(input.coarse.coarseLightVp, 48);
 
   packVsmMiddleAndSelectionUniform(input, f32, u32, i32);
+  // UE 5.9 SMRT parameters (words 96..103): zero-overhead when smrtEnabled !== true.
+  f32[96] = input.smrtSinHalfAngle ?? 0;
+  f32[97] = input.smrtRayLengthScale ?? 1.5;
+  f32[98] = input.smrtExtrapolateMaxSlope ?? 5.0;
+  f32[99] = input.smrtTexelDitherScale ?? 2.0;
+  u32[100] = (input.smrtRayCount ?? 7) >>> 0;
+  u32[101] = (input.smrtSamplesPerRay ?? 8) >>> 0;
+  u32[102] = (input.frameIndex & 63) >>> 0;
+  u32[103] = input.smrtEnabled === true ? 1 : 0;
   return bytes;
 }
 
@@ -291,7 +315,8 @@ export function packVsmInvalidRects(rects: readonly VsmPageRect[], out?: Uint8Ar
   for (let i = 0; i < count; i++) {
     const r = rects[i] as VsmPageRect;
     const base = i * 4;
-    u32[base] = r.minPageX >>> 0;
+    const staticBit = r.isStatic === false ? 0 : VSM_INVALID_RECT_STATIC_BIT;
+    u32[base] = ((r.minPageX & 0x7fff_ffff) | staticBit) >>> 0;
     u32[base + 1] = r.minPageY >>> 0;
     u32[base + 2] = r.maxPageX >>> 0;
     u32[base + 3] = r.maxPageY >>> 0;
@@ -303,11 +328,14 @@ export interface VsmClusterWindowCullUniformInput {
   readonly batchSize: number;
   readonly groupCount: number;
   readonly clusterCount: number;
+  readonly references?: boolean;
   readonly windowIndexCapacityU32: number;
   readonly maxRasterWindows: number;
   readonly baseDrawOffsetU32: number;
   /** Semantic level index: `0 = near`, `1 = middle`, `2 = outer`. */
   readonly levelIndex?: 0 | 1 | 2 | undefined;
+  /** True when every instance in this cluster batch is static (skips dynamic-only dirty pages). */
+  readonly isStaticBatch?: boolean | undefined;
   /** Legacy 2-level boolean alias (`true -> 2`, `false -> 0`). */
   readonly coarse?: boolean | undefined;
 }
@@ -325,11 +353,11 @@ export function packVsmClusterWindowCullUniform(
   u32[0] = (input.batchSize | 0) >>> 0;
   u32[1] = (input.groupCount | 0) >>> 0;
   u32[2] = (input.clusterCount | 0) >>> 0;
-  u32[3] = 0;
+  u32[3] = input.references ? 1 : 0;
   u32[4] = (input.windowIndexCapacityU32 | 0) >>> 0;
   u32[5] = (input.maxRasterWindows | 0) >>> 0;
   u32[6] = (input.baseDrawOffsetU32 | 0) >>> 0;
-  u32[7] = levelIndex >>> 0;
+  u32[7] = ((levelIndex & 0xff) | (input.isStaticBatch === true ? 0x100 : 0)) >>> 0;
   return bytes;
 }
 
@@ -350,6 +378,8 @@ struct VsmFrameUniform {
   level_scale_meta: vec4<f32>,
   selection_origin: vec4<f32>,
   table_meta: vec4<u32>,
+  smrt_params: vec4<f32>,
+  smrt_meta: vec4<u32>,
 }
 
 struct VsmSlotMeta {
@@ -525,9 +555,9 @@ fn cs_vsm_reset_pages(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   var init_flags = 0u;
   if (full_reason != 0u) {
-    init_flags = ${VSM_PAGE_FLAG_INVALIDATED}u | ((full_reason & 0xfu) << ${VSM_PAGE_REASON_SHIFT}u);
+    init_flags = ${VSM_PAGE_FLAG_INVALIDATED | VSM_PAGE_FLAG_INVALIDATED_STATIC}u | ((full_reason & 0xfu) << ${VSM_PAGE_REASON_SHIFT}u);
   } else if (level_dirty) {
-    init_flags = ${VSM_PAGE_FLAG_INVALIDATED}u | (${VSM_INVALIDATION_LEVEL_DIRTY}u << ${VSM_PAGE_REASON_SHIFT}u);
+    init_flags = ${VSM_PAGE_FLAG_INVALIDATED | VSM_PAGE_FLAG_INVALIDATED_STATIC}u | (${VSM_INVALIDATION_LEVEL_DIRTY}u << ${VSM_PAGE_REASON_SHIFT}u);
   }
   atomicStore(&s_page_flags[idx], init_flags);
 }
@@ -545,15 +575,20 @@ fn cs_vsm_apply_invalidations(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let px = p & 127u;
   let py = p >> 7u;
+  var add_flags = 0u;
   for (var i = 0u; i < rect_count; i = i + 1u) {
     let r = s_invalid_rects[i];
-    if (px >= r.x && px <= r.z && py >= r.y && py <= r.w) {
-      atomicOr(
-        &s_page_flags[p],
-        ${VSM_PAGE_FLAG_INVALIDATED}u | (4u << ${VSM_PAGE_REASON_SHIFT}u),
-      );
-      break;
+    let min_x = r.x & 0x7fffffffu;
+    if (px >= min_x && px <= r.z && py >= r.y && py <= r.w) {
+      add_flags = add_flags | ${VSM_PAGE_FLAG_INVALIDATED}u | (4u << ${VSM_PAGE_REASON_SHIFT}u);
+      if ((r.x & ${VSM_INVALID_RECT_STATIC_BIT}u) != 0u) {
+        add_flags = add_flags | ${VSM_PAGE_FLAG_INVALIDATED_STATIC}u;
+        break;
+      }
     }
+  }
+  if (add_flags != 0u) {
+    atomicOr(&s_page_flags[p], add_flags);
   }
 }
 
@@ -605,6 +640,9 @@ fn cs_vsm_shift_slots(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p_flags = atomicLoad(&s_page_flags[p_idx]);
     if ((p_flags & ${VSM_PAGE_FLAG_INVALIDATED}u) != 0u) {
       slot_rec.stateFlags = slot_rec.stateFlags | ${VSM_SLOT_FLAG_DIRTY}u;
+    }
+    if ((p_flags & ${VSM_PAGE_FLAG_INVALIDATED_STATIC}u) != 0u) {
+      slot_rec.stateFlags = slot_rec.stateFlags | ${VSM_SLOT_FLAG_STATIC_DIRTY}u;
     }
   }
   s_slot_meta[slot] = slot_rec;
@@ -927,8 +965,14 @@ fn cs_vsm_classify_resident(@builtin(global_invocation_id) gid: vec3<u32>) {
     s_page_table[p_idx] = slot + 1u;
     slot_rec.lastRequestedFrame = u_vsm.grid_meta.z;
     if ((slot_rec.stateFlags & ${VSM_SLOT_FLAG_DIRTY}u) != 0u) {
-      slot_rec.stateFlags = slot_rec.stateFlags & ~${VSM_SLOT_FLAG_DIRTY}u;
-      atomicOr(&s_page_flags[p_idx], ${VSM_PAGE_FLAG_WRITABLE}u);
+      let static_dirty = (slot_rec.stateFlags & ${VSM_SLOT_FLAG_STATIC_DIRTY}u) != 0u;
+      slot_rec.stateFlags = slot_rec.stateFlags & ~${VSM_SLOT_FLAG_DIRTY | VSM_SLOT_FLAG_STATIC_DIRTY}u;
+      let write_flags = select(
+        ${VSM_PAGE_FLAG_WRITABLE}u,
+        ${VSM_PAGE_FLAG_WRITABLE | VSM_PAGE_FLAG_STATIC_WRITABLE}u,
+        static_dirty,
+      );
+      atomicOr(&s_page_flags[p_idx], write_flags);
       let d_idx = atomicAdd(&s_counters[7], 1u);
       if (d_idx < max_slots && dirty_base + d_idx < arrayLength(&s_work_lists)) {
         s_work_lists[dirty_base + d_idx] = slot;
@@ -960,26 +1004,23 @@ fn cs_vsm_classify_resident(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-var<workgroup> wg_prefix: array<u32, 256>;
-var<workgroup> wg_scan_sum: u32;
-var<workgroup> wg_sort_slot: array<u32, 2048>;
+// Prefix scans and the later LRU sort never overlap. Share the 16 KiB
+// WebGPU workgroup budget. The final inclusive lane holds the scan total.
+var<workgroup> wg_scan_sort: array<u32, ${VSM_HARD_MAX_PHYSICAL_PAGES}>;
 
 fn vsmWgExclusiveScanOffset256(tid: u32, val: u32) -> u32 {
-  wg_prefix[tid] = val;
+  wg_scan_sort[tid] = val;
   workgroupBarrier();
   for (var step = 1u; step < 256u; step = step << 1u) {
     var add_v = 0u;
     if (tid >= step) {
-      add_v = wg_prefix[tid - step];
+      add_v = wg_scan_sort[tid - step];
     }
     workgroupBarrier();
-    wg_prefix[tid] = wg_prefix[tid] + add_v;
+    wg_scan_sort[tid] = wg_scan_sort[tid] + add_v;
     workgroupBarrier();
   }
-  let inclusive = wg_prefix[tid];
-  if (tid == 255u) {
-    wg_scan_sum = inclusive;
-  }
+  let inclusive = wg_scan_sort[tid];
   workgroupBarrier();
   return inclusive - val;
 }
@@ -1033,55 +1074,76 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
         }
       }
       let e_off = vsmWgExclusiveScanOffset256(tid, is_empty);
-      let e_sum = workgroupUniformLoad(&wg_scan_sum);
+      let e_sum = workgroupUniformLoad(&wg_scan_sort[255]);
       if (is_empty != 0u && empty_count + e_off < wl_len) {
         s_work_lists[empty_count + e_off] = s;
       }
       empty_count = empty_count + e_sum;
 
       let v_off = vsmWgExclusiveScanOffset256(tid, is_evict);
-      let v_sum = workgroupUniformLoad(&wg_scan_sum);
-      if (is_evict != 0u && evict_count + v_off < 2048u) {
-        wg_sort_slot[evict_count + v_off] = s;
+      let v_sum = workgroupUniformLoad(&wg_scan_sort[255]);
+      // Empty and evictable slots are disjoint. Fill opposite ends of
+      // the free list until the last prefix scan releases workgroup memory.
+      if (is_evict != 0u) {
+        s_work_lists[max_slots - 1u - (evict_count + v_off)] = s;
       }
       evict_count = evict_count + v_sum;
     }
   }
 
   // Scan near (rows 0..127), optional middle (rows 128..255), and outer coverage.
-  // Priority strictly preserves: outer -> near primary -> middle primary -> near neighbor -> middle neighbor.
+  // Center-out priority prevents far light-space corners from starving foreground camera pages:
+  // outer -> near inner primary -> near inner neighbor -> middle inner primary
+  // -> near outer primary -> middle outer primary -> near outer neighbor -> middle neighbor.
   let near_first = tid * 64u;
-  var near_primary = vec2<u32>(0u);
-  var near_neighbor = vec2<u32>(0u);
+  var near_inner_prim = vec2<u32>(0u);
+  var near_outer_prim = vec2<u32>(0u);
+  var near_inner_nbr = vec2<u32>(0u);
+  var near_outer_nbr = vec2<u32>(0u);
   var near_requests = 0u;
   for (var word = 0u; word < 2u; word++) {
-    var prim = 0u;
-    var nbr = 0u;
+    var ip = 0u;
+    var op = 0u;
+    var inbr = 0u;
+    var onbr = 0u;
     for (var bit = 0u; bit < 32u; bit++) {
       let p = near_first + word * 32u + bit;
       let flags = atomicLoad(&s_page_flags[p]);
       if ((flags & ${VSM_PAGE_FLAG_REQ_ANY}u) != 0u) {
         near_requests++;
         if (is_uncached || s_page_table[p] == 0u) {
+          let px = i32(p & 127u);
+          let py = i32(p >> 7u);
+          let cdist = max(abs(px - 64), abs(py - 64));
           if ((flags & ${VSM_PAGE_FLAG_REQ_PRIMARY}u) != 0u) {
-            prim |= 1u << bit;
+            if (cdist < 24) {
+              ip |= 1u << bit;
+            } else {
+              op |= 1u << bit;
+            }
+          } else if (cdist < 26) {
+            inbr |= 1u << bit;
           } else {
-            nbr |= 1u << bit;
+            onbr |= 1u << bit;
           }
         }
       }
     }
-    near_primary[word] = prim;
-    near_neighbor[word] = nbr;
+    near_inner_prim[word] = ip;
+    near_outer_prim[word] = op;
+    near_inner_nbr[word] = inbr;
+    near_outer_nbr[word] = onbr;
   }
 
   let mid_first = 16384u + tid * 64u;
-  var mid_primary = vec2<u32>(0u);
+  var mid_inner_prim = vec2<u32>(0u);
+  var mid_outer_prim = vec2<u32>(0u);
   var mid_neighbor = vec2<u32>(0u);
   var mid_requests = 0u;
   if (has_middle) {
     for (var word = 0u; word < 2u; word++) {
-      var prim = 0u;
+      var mip = 0u;
+      var mop = 0u;
       var nbr = 0u;
       for (var bit = 0u; bit < 32u; bit++) {
         let p = mid_first + word * 32u + bit;
@@ -1091,7 +1153,15 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
             mid_requests++;
             if (is_uncached || s_page_table[p] == 0u) {
               if ((flags & ${VSM_PAGE_FLAG_REQ_PRIMARY}u) != 0u) {
-                prim |= 1u << bit;
+                let lp = p - 16384u;
+                let px = i32(lp & 127u);
+                let py = i32(lp >> 7u);
+                let cdist = max(abs(px - 64), abs(py - 64));
+                if (cdist < 32) {
+                  mip |= 1u << bit;
+                } else {
+                  mop |= 1u << bit;
+                }
               } else {
                 nbr |= 1u << bit;
               }
@@ -1099,7 +1169,8 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
           }
         }
       }
-      mid_primary[word] = prim;
+      mid_inner_prim[word] = mip;
+      mid_outer_prim[word] = mop;
       mid_neighbor[word] = nbr;
     }
   }
@@ -1114,74 +1185,115 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
     (atomicLoad(&s_page_flags[coarse_page]) & ${VSM_PAGE_FLAG_REQ_ANY}u) != 0u;
   let coarse_missing = coarse_requested && (is_uncached || s_page_table[coarse_page] == 0u);
   let coarse_rank = vsmWgExclusiveScanOffset256(tid, select(0u, 1u, coarse_missing));
-  let coarse_total = workgroupUniformLoad(&wg_scan_sum);
+  let coarse_total = workgroupUniformLoad(&wg_scan_sort[255]);
   if (coarse_missing && missing_base + coarse_rank < wl_len) {
     s_work_lists[missing_base + coarse_rank] = coarse_page;
   }
 
-  let npc = countOneBits(near_primary);
-  let nnc = countOneBits(near_neighbor);
-  let near_offsets = vsmWgExclusiveScanOffset256(tid, (npc.x + npc.y) | ((nnc.x + nnc.y) << 16u));
-  let near_totals = workgroupUniformLoad(&wg_scan_sum);
-  let near_prim_total = near_totals & 65535u;
-  let near_nbr_total = near_totals >> 16u;
+  let nipc = countOneBits(near_inner_prim);
+  let ninc = countOneBits(near_inner_nbr);
+  let near_in_off = vsmWgExclusiveScanOffset256(tid, (nipc.x + nipc.y) | ((ninc.x + ninc.y) << 16u));
+  let near_in_tot = workgroupUniformLoad(&wg_scan_sort[255]);
+  let near_in_prim_total = near_in_tot & 65535u;
+  let near_in_nbr_total = near_in_tot >> 16u;
 
-  let mpc = countOneBits(mid_primary);
+  let nopc = countOneBits(near_outer_prim);
+  let nonc = countOneBits(near_outer_nbr);
+  let near_out_off = vsmWgExclusiveScanOffset256(tid, (nopc.x + nopc.y) | ((nonc.x + nonc.y) << 16u));
+  let near_out_tot = workgroupUniformLoad(&wg_scan_sort[255]);
+  let near_out_prim_total = near_out_tot & 65535u;
+  let near_out_nbr_total = near_out_tot >> 16u;
+
+  let mipc = countOneBits(mid_inner_prim);
+  let mopc = countOneBits(mid_outer_prim);
+  let mid_prim_off = vsmWgExclusiveScanOffset256(tid, (mipc.x + mipc.y) | ((mopc.x + mopc.y) << 16u));
+  let mid_prim_tot = workgroupUniformLoad(&wg_scan_sort[255]);
+  let mid_in_prim_total = mid_prim_tot & 65535u;
+  let mid_out_prim_total = mid_prim_tot >> 16u;
+
   let mnc = countOneBits(mid_neighbor);
-  let mid_offsets = vsmWgExclusiveScanOffset256(tid, (mpc.x + mpc.y) | ((mnc.x + mnc.y) << 16u));
-  let mid_totals = workgroupUniformLoad(&wg_scan_sum);
-  let mid_prim_total = mid_totals & 65535u;
-  let mid_nbr_total = mid_totals >> 16u;
+  let mid_nbr_off = vsmWgExclusiveScanOffset256(tid, mnc.x + mnc.y);
+  let mid_nbr_total = workgroupUniformLoad(&wg_scan_sort[255]);
 
-  let t1_near_prim = coarse_total;
-  let t2_mid_prim = t1_near_prim + near_prim_total;
-  let t3_near_nbr = t2_mid_prim + mid_prim_total;
-  let t4_mid_nbr = t3_near_nbr + near_nbr_total;
-  let missing_count = t4_mid_nbr + mid_nbr_total;
+  let t1_near_in_prim = coarse_total;
+  let t2_near_in_nbr = t1_near_in_prim + near_in_prim_total;
+  let t3_mid_in_prim = t2_near_in_nbr + near_in_nbr_total;
+  let t4_near_out_prim = t3_mid_in_prim + mid_in_prim_total;
+  let t5_mid_out_prim = t4_near_out_prim + near_out_prim_total;
+  let t6_near_out_nbr = t5_mid_out_prim + mid_out_prim_total;
+  let t7_mid_nbr = t6_near_out_nbr + near_out_nbr_total;
+  let missing_count = t7_mid_nbr + mid_nbr_total;
 
   _ = vsmWgExclusiveScanOffset256(tid, (near_requests & 0xffffu) | (select(0u, 1u, coarse_requested) << 16u));
-  let req_sums_no = workgroupUniformLoad(&wg_scan_sum);
+  let req_sums_no = workgroupUniformLoad(&wg_scan_sort[255]);
   let near_req_total = req_sums_no & 0xffffu;
   let outer_req_total = req_sums_no >> 16u;
 
   _ = vsmWgExclusiveScanOffset256(tid, mid_requests);
-  let mid_req_total = workgroupUniformLoad(&wg_scan_sum);
+  let mid_req_total = workgroupUniformLoad(&wg_scan_sort[255]);
   let req_total = near_req_total + mid_req_total + outer_req_total;
 
-  var near_prim_dst = missing_base + t1_near_prim + (near_offsets & 65535u);
-  var near_nbr_dst = missing_base + t3_near_nbr + (near_offsets >> 16u);
+  var near_in_prim_dst = missing_base + t1_near_in_prim + (near_in_off & 65535u);
+  var near_in_nbr_dst = missing_base + t2_near_in_nbr + (near_in_off >> 16u);
+  var near_out_prim_dst = missing_base + t4_near_out_prim + (near_out_off & 65535u);
+  var near_out_nbr_dst = missing_base + t6_near_out_nbr + (near_out_off >> 16u);
   for (var word = 0u; word < 2u; word++) {
     let base = near_first + word * 32u;
-    var a = near_primary[word];
+    var a = near_inner_prim[word];
     while (a != 0u) {
-      if (near_prim_dst < wl_len) {
-        s_work_lists[near_prim_dst] = base + firstTrailingBit(a);
+      if (near_in_prim_dst < wl_len) {
+        s_work_lists[near_in_prim_dst] = base + firstTrailingBit(a);
       }
-      near_prim_dst++;
+      near_in_prim_dst++;
       a &= a - 1u;
     }
-    var b = near_neighbor[word];
+    var b = near_inner_nbr[word];
     while (b != 0u) {
-      if (near_nbr_dst < wl_len) {
-        s_work_lists[near_nbr_dst] = base + firstTrailingBit(b);
+      if (near_in_nbr_dst < wl_len) {
+        s_work_lists[near_in_nbr_dst] = base + firstTrailingBit(b);
       }
-      near_nbr_dst++;
+      near_in_nbr_dst++;
       b &= b - 1u;
+    }
+    var c = near_outer_prim[word];
+    while (c != 0u) {
+      if (near_out_prim_dst < wl_len) {
+        s_work_lists[near_out_prim_dst] = base + firstTrailingBit(c);
+      }
+      near_out_prim_dst++;
+      c &= c - 1u;
+    }
+    var d = near_outer_nbr[word];
+    while (d != 0u) {
+      if (near_out_nbr_dst < wl_len) {
+        s_work_lists[near_out_nbr_dst] = base + firstTrailingBit(d);
+      }
+      near_out_nbr_dst++;
+      d &= d - 1u;
     }
   }
 
   if (has_middle) {
-    var mid_prim_dst = missing_base + t2_mid_prim + (mid_offsets & 65535u);
-    var mid_nbr_dst = missing_base + t4_mid_nbr + (mid_offsets >> 16u);
+    var mid_in_prim_dst = missing_base + t3_mid_in_prim + (mid_prim_off & 65535u);
+    var mid_out_prim_dst = missing_base + t5_mid_out_prim + (mid_prim_off >> 16u);
+    var mid_nbr_dst = missing_base + t7_mid_nbr + mid_nbr_off;
     for (var word = 0u; word < 2u; word++) {
       let base = mid_first + word * 32u;
-      var a = mid_primary[word];
+      var a = mid_inner_prim[word];
       while (a != 0u) {
-        if (mid_prim_dst < wl_len) {
-          s_work_lists[mid_prim_dst] = base + firstTrailingBit(a);
+        if (mid_in_prim_dst < wl_len) {
+          s_work_lists[mid_in_prim_dst] = base + firstTrailingBit(a);
         }
-        mid_prim_dst++;
+        mid_in_prim_dst++;
         a &= a - 1u;
+      }
+      var c = mid_outer_prim[word];
+      while (c != 0u) {
+        if (mid_out_prim_dst < wl_len) {
+          s_work_lists[mid_out_prim_dst] = base + firstTrailingBit(c);
+        }
+        mid_out_prim_dst++;
+        c &= c - 1u;
       }
       var b = mid_neighbor[word];
       while (b != 0u) {
@@ -1195,16 +1307,20 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
   }
 
   // Workgroup-SRAM bitonic LRU sort of evictable slots (never triggered on uncached frames).
-  if (!is_uncached && missing_count > empty_count && evict_count > 1u) {
+  if (!is_uncached && missing_count > empty_count && evict_count > 0u) {
+    storageBarrier();
+    for (var rank = tid; rank < evict_count; rank += 256u) {
+      wg_scan_sort[rank] = s_work_lists[max_slots - 1u - rank];
+    }
     var sort_n = 2u;
     loop {
-      if (sort_n >= evict_count || sort_n >= 2048u) {
+      if (sort_n >= evict_count || sort_n >= ${VSM_HARD_MAX_PHYSICAL_PAGES}u) {
         break;
       }
       sort_n = sort_n << 1u;
     }
     for (var pad_i = evict_count + tid; pad_i < sort_n; pad_i = pad_i + 256u) {
-      wg_sort_slot[pad_i] = 0xffffffffu;
+      wg_scan_sort[pad_i] = 0xffffffffu;
     }
     workgroupBarrier();
 
@@ -1215,13 +1331,13 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
         for (var pair = tid; pair < num_pairs; pair = pair + 256u) {
           let ix0 = ((pair & ~low_mask) << 1u) | (pair & low_mask);
           let ix1 = ix0 | j;
-          let s0 = wg_sort_slot[ix0];
-          let s1 = wg_sort_slot[ix1];
+          let s0 = wg_scan_sort[ix0];
+          let s1 = wg_scan_sort[ix1];
           let ascending = (ix0 & k) == 0u;
           let swap_needed = select(vsmSlotEvictLess(s0, s1), vsmSlotEvictLess(s1, s0), ascending);
           if (swap_needed) {
-            wg_sort_slot[ix0] = s1;
-            wg_sort_slot[ix1] = s0;
+            wg_scan_sort[ix0] = s1;
+            wg_scan_sort[ix1] = s0;
           }
         }
         workgroupBarrier();
@@ -1247,7 +1363,7 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
       if (i < empty_count) {
         slot = s_work_lists[i];
       } else {
-        slot = wg_sort_slot[i - empty_count];
+        slot = wg_scan_sort[i - empty_count];
       }
     }
     let px = p & 127u;
@@ -1259,7 +1375,7 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
       u_vsm.grid_meta.w,
     );
     s_page_table[p] = slot + 1u;
-    atomicOr(&s_page_flags[p], ${VSM_PAGE_FLAG_WRITABLE}u);
+    atomicOr(&s_page_flags[p], ${VSM_PAGE_FLAG_WRITABLE | VSM_PAGE_FLAG_STATIC_WRITABLE}u);
     let d_pos = prev_dirty + i;
     if (d_pos < max_slots && dirty_base + d_pos < wl_len) {
       s_work_lists[dirty_base + d_pos] = slot;
@@ -1283,18 +1399,27 @@ fn cs_vsm_pair_missing(@builtin(local_invocation_index) tid: u32) {
   if (tid == 0u) {
     let outer_alloc = min(alloc_count, coarse_total);
     let rem1 = alloc_count - outer_alloc;
-    let near_prim_alloc = min(rem1, near_prim_total);
-    let rem2 = rem1 - near_prim_alloc;
-    let mid_prim_alloc = min(rem2, mid_prim_total);
-    let rem3 = rem2 - mid_prim_alloc;
-    let near_nbr_alloc = min(rem3, near_nbr_total);
-    let rem4 = rem3 - near_nbr_alloc;
-    let mid_nbr_alloc = min(rem4, mid_nbr_total);
-    let near_alloc = near_prim_alloc + near_nbr_alloc;
-    let mid_alloc = mid_prim_alloc + mid_nbr_alloc;
+    let near_in_prim_alloc = min(rem1, near_in_prim_total);
+    let rem2 = rem1 - near_in_prim_alloc;
+    let near_in_nbr_alloc = min(rem2, near_in_nbr_total);
+    let rem3 = rem2 - near_in_nbr_alloc;
+    let mid_in_prim_alloc = min(rem3, mid_in_prim_total);
+    let rem4 = rem3 - mid_in_prim_alloc;
+    let near_out_prim_alloc = min(rem4, near_out_prim_total);
+    let rem5 = rem4 - near_out_prim_alloc;
+    let mid_out_prim_alloc = min(rem5, mid_out_prim_total);
+    let rem6 = rem5 - mid_out_prim_alloc;
+    let near_out_nbr_alloc = min(rem6, near_out_nbr_total);
+    let rem7 = rem6 - near_out_nbr_alloc;
+    let mid_nbr_alloc = min(rem7, mid_nbr_total);
+    let near_alloc =
+      near_in_prim_alloc + near_in_nbr_alloc + near_out_prim_alloc + near_out_nbr_alloc;
+    let mid_alloc = mid_in_prim_alloc + mid_out_prim_alloc + mid_nbr_alloc;
     let outer_unserved = coarse_total - outer_alloc;
-    let near_unserved = (near_prim_total + near_nbr_total) - near_alloc;
-    let mid_unserved = (mid_prim_total + mid_nbr_total) - mid_alloc;
+    let near_unserved =
+      (near_in_prim_total + near_in_nbr_total + near_out_prim_total + near_out_nbr_total) -
+      near_alloc;
+    let mid_unserved = (mid_in_prim_total + mid_out_prim_total + mid_nbr_total) - mid_alloc;
 
     let c_len = arrayLength(&s_counters);
     atomicStore(&s_counters[0], req_total);
@@ -1421,14 +1546,19 @@ fn vsmEmitWindow(win: VsmRasterWindow, tile_slot: u32, max_windows: u32) {
         for (var lx = 0u; lx < ${VSM_WINDOW_PAGES}u; lx = lx + 1u) {
           let px = tile_x + lx;
           let p = py * ${VSM_PAGE_TABLE_DIM}u + px;
-          let prev_pf = atomicAnd(&s_page_flags[p], ~${VSM_PAGE_FLAG_WRITABLE}u);
+          let prev_pf = atomicAnd(&s_page_flags[p], ~${VSM_PAGE_FLAG_WRITABLE | VSM_PAGE_FLAG_STATIC_WRITABLE}u);
           if ((prev_pf & ${VSM_PAGE_FLAG_WRITABLE}u) != 0u) {
             let entry = s_page_table[p];
             s_page_table[p] = 0u;
             atomicOr(&s_page_flags[p], ${VSM_PAGE_FLAG_OVERFLOW_MISSING}u);
             if (entry != 0u && entry - 1u < max_slots) {
+              let rb_flags = select(
+                ${VSM_SLOT_FLAG_DIRTY}u,
+                ${VSM_SLOT_FLAG_DIRTY | VSM_SLOT_FLAG_STATIC_DIRTY}u,
+                (prev_pf & ${VSM_PAGE_FLAG_STATIC_WRITABLE}u) != 0u,
+              );
               s_slot_meta[entry - 1u].stateFlags =
-                s_slot_meta[entry - 1u].stateFlags | ${VSM_SLOT_FLAG_DIRTY}u;
+                s_slot_meta[entry - 1u].stateFlags | rb_flags;
             }
             atomicAdd(&s_counters[6], 1u);
             if (miss_counter < c_len) {
@@ -1692,7 +1822,7 @@ struct VsmRegularCasterInput {
 ${WGSL_VSM_LEVEL_HELPERS}
 ${WGSL_VSM_PAGE_RECT_HELPER}
 
-fn vsmRectOverlapsWindowWritablePages(rect: VsmPageRectCheck, win: VsmRasterWindow) -> bool {
+fn vsmRectOverlapsWindowWritablePages(rect: VsmPageRectCheck, win: VsmRasterWindow, need_flag: u32) -> bool {
   let ix0 = max(rect.minX, win.minWritablePageX);
   let iy0 = max(rect.minY, win.minWritablePageY);
   let ix1 = min(rect.maxX, win.maxWritablePageX);
@@ -1703,7 +1833,7 @@ fn vsmRectOverlapsWindowWritablePages(rect: VsmPageRectCheck, win: VsmRasterWind
   for (var py = iy0; py <= iy1; py = py + 1u) {
     for (var px = ix0; px <= ix1; px = px + 1u) {
       let pf = s_page_flags_ro[py * ${VSM_PAGE_TABLE_DIM}u + px];
-      if ((pf & ${VSM_PAGE_FLAG_WRITABLE}u) != 0u) {
+      if ((pf & need_flag) != 0u) {
         return true;
       }
     }
@@ -1773,6 +1903,7 @@ fn vsmCullRegularCasterConvergedLevel(
   list_base: u32,
   emitted_offset: u32,
   tris_per_inst: u32,
+  need_flag: u32,
 ) -> u32 {
   let lb = s_windows[max_windows + level_idx];
   if (lb.isActive == 0u) {
@@ -1795,7 +1926,7 @@ fn vsmCullRegularCasterConvergedLevel(
       break;
     }
     checks = checks + 1u;
-    if (vsmRectOverlapsWindowWritablePages(clipped, win)) {
+    if (vsmRectOverlapsWindowWritablePages(clipped, win, need_flag)) {
       s_indirect_args[list_base + emitted_offset + level_emitted] = w;
       level_emitted = level_emitted + 1u;
     }
@@ -1828,6 +1959,9 @@ fn cs_vsm_cull_regular_casters(@builtin(global_invocation_id) gid: vec3<u32>) {
   let allow_middle = (level_accept & 4u) != 0u;
   let tris = idx_count / 3u;
   let mode_flags = u32(max(u_vsm.coarse_meta.w, 0));
+  let is_static_caster = (bitcast<u32>(caster.boundsMax.w) & 1u) != 0u;
+  let separate_static = (mode_flags & ${VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE}u) != 0u;
+  let need_flag = select(${VSM_PAGE_FLAG_WRITABLE}u, ${VSM_PAGE_FLAG_STATIC_WRITABLE}u, separate_static && is_static_caster);
   let has_middle = vsmHasMiddleLevel();
   let converge =
     (mode_flags & ${VSM_FRAME_FLAG_DISABLE_BOUNDS_CONVERGENCE}u) == 0u &&
@@ -1846,6 +1980,7 @@ fn cs_vsm_cull_regular_casters(@builtin(global_invocation_id) gid: vec3<u32>) {
           list_base,
           0u,
           tris,
+          need_flag,
         );
       }
       var near_emitted = 0u;
@@ -1858,6 +1993,7 @@ fn cs_vsm_cull_regular_casters(@builtin(global_invocation_id) gid: vec3<u32>) {
           list_base,
           outer_emitted,
           tris,
+          need_flag,
         );
       }
       var mid_emitted = 0u;
@@ -1870,6 +2006,7 @@ fn cs_vsm_cull_regular_casters(@builtin(global_invocation_id) gid: vec3<u32>) {
           list_base,
           outer_emitted + near_emitted,
           tris,
+          need_flag,
         );
       }
       emitted = outer_emitted + near_emitted + mid_emitted;
@@ -1908,7 +2045,7 @@ fn cs_vsm_cull_regular_casters(@builtin(global_invocation_id) gid: vec3<u32>) {
           } else {
             outer_checks = outer_checks + 1u;
           }
-          if (rect.valid != 0u && vsmRectOverlapsWindowWritablePages(rect, win)) {
+          if (rect.valid != 0u && vsmRectOverlapsWindowWritablePages(rect, win, need_flag)) {
             s_indirect_args[list_base + emitted] = w;
             emitted = emitted + 1u;
             if (cur_lvl == 0u) {
@@ -1954,15 +2091,21 @@ fn cs_vsm_cull_regular_casters(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 }
 
+// Each cluster reference occupies two words: first source index, then
+// [length:12 | window:8 | minX:3 | minY:3 | maxX:3 | maxY:3] (low bits first).
+// Split unusually large clusters only on triangle boundaries.
+export const VSM_REFERENCE_VERTICES = 384;
+
 // 2 uniform + 8 storage buffers (<= 8 baseline WebGPU storage buffers per stage)
 // `s_win_counters` layout (`40` header words + `3` words per `(instance, window)` slot):
-// - `[0..3]`: global `candidateClusters`, `clusterWindowPairs`, `copiedIndices`, `duplicatedTriangles`
+// - `[0..3]`: global `candidateClusters`, `clusterWindowPairs`, `duplicatedVertices`, `duplicatedTriangles`
 // - `[4]`: shared `s_dst_indices` contiguous reservation cursor
-// - `[5..15]`: reserved
+// - `[5..7]`: logical vertices pulled via outer, near and middle references (attribution only)
 // - `[16..23]`: near-level (`0`) `candidates..windowChecks`
 // - `[24..31]`: middle-level (`1`) `candidates..windowChecks`
 // - `[32..39]`: outer-level (`2`) `candidates..windowChecks`
-// Slots hold [count, offset, failure]. After reservation a failed pair has
+// Slots hold [words, offset, status]. Status bits 0..7 are the failure code,
+// 8..31 are the expected reference word count. A failed reservation has
 // no index range. Reuse its two words for the 8x8 page mask during scatter.
 export const VSM_CLUSTER_WIN_COUNTERS_HEADER_WORDS = 40;
 export const VSM_CLUSTER_WIN_COUNTERS_SLOT_WORDS = 3;
@@ -1995,7 +2138,7 @@ struct VsmClusterCullUniform {
   batchSize: u32,
   groupCount: u32,
   clusterCount: u32,
-  _padding: u32,
+  references: u32,
   windowIndexCapacityU32: u32,
   maxRasterWindows: u32,
   baseDrawOffsetU32: u32,
@@ -2052,23 +2195,29 @@ fn vsmClusterPageRect(c: ClusterRecord, inst: u32, level_idx: u32) -> VsmPageRec
   );
 }
 
-fn vsmClusterHitsWindowWritablePages(rect: VsmPageRectCheck, win: VsmRasterWindow) -> bool {
+fn vsmClusterWritableRange(rect: VsmPageRectCheck, win: VsmRasterWindow, pack_range: bool, need_flag: u32) -> u32 {
   let ix0 = max(rect.minX, win.minWritablePageX);
   let iy0 = max(rect.minY, win.minWritablePageY);
   let ix1 = min(rect.maxX, win.maxWritablePageX);
   let iy1 = min(rect.maxY, win.maxWritablePageY);
   if (ix0 > ix1 || iy0 > iy1) {
-    return false;
+    return 0xffffffffu;
   }
+  var lo = vec2<u32>(8u);
+  var hi = vec2<u32>(0u);
   for (var py = iy0; py <= iy1; py = py + 1u) {
     for (var px = ix0; px <= ix1; px = px + 1u) {
       let pf = s_page_flags_ro[py * ${VSM_PAGE_TABLE_DIM}u + px];
-      if ((pf & ${VSM_PAGE_FLAG_WRITABLE}u) != 0u) {
-        return true;
+      if ((pf & need_flag) != 0u) {
+        if (!pack_range) { return 0u; }
+        let local = vec2<u32>(px - win.originPageX, py - win.originPageY);
+        lo = min(lo, local);
+        hi = max(hi, local);
       }
     }
   }
-  return false;
+  if (lo.x > hi.x) { return 0xffffffffu; }
+  return (lo.x << 20u) | (lo.y << 23u) | (hi.x << 26u) | (hi.y << 29u);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -2142,7 +2291,10 @@ fn vsmVisitCluster(cid: u32, inst: u32, scatter: bool) {
   }
   let mode_flags = u32(max(u_vsm.coarse_meta.w, 0));
   let attr_stats = (mode_flags & ${VSM_FRAME_FLAG_ATTRIBUTION_STATS}u) != 0u;
-  let level_idx = min(u_cull.levelIndex, 2u);
+  let level_idx = min(u_cull.levelIndex & 0xffu, 2u);
+  let is_static_batch = (u_cull.levelIndex & 0x100u) != 0u;
+  let separate_static_c = (mode_flags & ${VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE}u) != 0u;
+  let cluster_need_flag = select(${VSM_PAGE_FLAG_WRITABLE}u, ${VSM_PAGE_FLAG_STATIC_WRITABLE}u, separate_static_c && is_static_batch);
   let h_base = 16u + level_idx * 8u;
   if (!scatter) {
     atomicAdd(&s_win_counters[0], 1u);
@@ -2203,7 +2355,9 @@ fn vsmVisitCluster(cid: u32, inst: u32, scatter: bool) {
   var win_checks = 0u;
   var hit_page_test = false;
   var emitted_pairs = 0u;
-  var copied_idx = 0u;
+  let references = u_cull.references != 0u;
+  let span = ${VSM_REFERENCE_VERTICES}u;
+  let words = select(c.indexCount, 2u * (1u + (c.indexCount - 1u) / span), references);
   for (var w = win_start; w < win_end; w++) {
     let win = s_windows[w];
     if (win.isActive == 0u) {
@@ -2216,39 +2370,53 @@ fn vsmVisitCluster(cid: u32, inst: u32, scatter: bool) {
     if (win_lvl != level_idx) {
       continue;
     }
-    if (!vsmClusterHitsWindowWritablePages(rect, win)) {
+    let page_range = vsmClusterWritableRange(rect, win, references && scatter, cluster_need_flag);
+    if (page_range == 0xffffffffu) {
       continue;
     }
     hit_page_test = true;
     let word_base = vsmClusterWordBase(inst, w);
-    let failure = atomicLoad(&s_win_counters[word_base + 2u]);
+    let status = atomicLoad(&s_win_counters[word_base + 2u]);
+    let failure = status & 255u;
     if (failure != 0u) {
       if (scatter && failure != VSM_FAIL_SCATTER) {
         vsmMarkFailedClusterPages(word_base, rect, win);
       }
       continue;
     }
-    let start = atomicAdd(&s_win_counters[word_base], c.indexCount);
+    let start = atomicAdd(&s_win_counters[word_base], words);
     let src_len = arrayLength(&s_src_indices);
-    let invalid_src = c.firstIndex > src_len || c.indexCount > src_len - c.firstIndex;
-    if (invalid_src || c.indexCount > u_cull.windowIndexCapacityU32 ||
-        start > u_cull.windowIndexCapacityU32 - c.indexCount) {
+    let invalid_src = c.firstIndex > src_len || c.indexCount > src_len - c.firstIndex ||
+      c.indexCount % 3u != 0u;
+    let limit = select(u_cull.windowIndexCapacityU32, status >> 8u, references && scatter);
+    if (invalid_src || words > limit || start > limit - words) {
       let reason = select(VSM_FAIL_PAIR_LIMIT, VSM_FAIL_SOURCE, invalid_src);
-      atomicMax(&s_win_counters[word_base + 2u], select(reason, VSM_FAIL_SCATTER, scatter));
+      if (scatter) {
+        atomicStore(&s_win_counters[word_base + 2u], VSM_FAIL_SCATTER);
+      } else {
+        atomicMax(&s_win_counters[word_base + 2u], reason);
+      }
       continue;
     }
     if (scatter) {
       let dst = atomicLoad(&s_win_counters[word_base + 1u]) + start;
       let dst_len = arrayLength(&s_dst_indices);
-      if (dst > dst_len || c.indexCount > dst_len - dst) {
+      if (dst > dst_len || words > dst_len - dst) {
         atomicStore(&s_win_counters[word_base + 2u], VSM_FAIL_SCATTER);
         continue;
       }
-      for (var k = 0u; k < c.indexCount; k++) {
-        s_dst_indices[dst + k] = (w << 24u) | s_src_indices[c.firstIndex + k];
+      if (references) {
+        for (var k = 0u; k < words; k += 2u) {
+          let offset = (k / 2u) * span;
+          s_dst_indices[dst + k] = c.firstIndex + offset;
+          s_dst_indices[dst + k + 1u] = page_range | (w << 12u) | min(span, c.indexCount - offset);
+        }
+      } else {
+        for (var k = 0u; k < words; k++) {
+          s_dst_indices[dst + k] = (w << 24u) | s_src_indices[c.firstIndex + k];
+        }
       }
       emitted_pairs = emitted_pairs + 1u;
-      copied_idx = copied_idx + c.indexCount;
     }
   }
 
@@ -2263,12 +2431,14 @@ fn vsmVisitCluster(cid: u32, inst: u32, scatter: bool) {
     }
   } else if (emitted_pairs > 0u) {
     atomicAdd(&s_win_counters[1], emitted_pairs);
-    atomicAdd(&s_win_counters[2], copied_idx);
-    atomicAdd(&s_win_counters[3], copied_idx / 3u);
+    let vertices = emitted_pairs * c.indexCount;
+    atomicAdd(&s_win_counters[2], vertices);
+    atomicAdd(&s_win_counters[3], vertices / 3u);
     if (attr_stats) {
       atomicAdd(&s_win_counters[h_base + 3u], 1u);
       atomicAdd(&s_win_counters[h_base + 4u], emitted_pairs);
-      atomicAdd(&s_win_counters[h_base + 5u], copied_idx);
+      let reference_word = array<u32, 3>(${VSM_REFERENCED_VERTICES.near}u, ${VSM_REFERENCED_VERTICES.middle}u, ${VSM_REFERENCED_VERTICES.outer}u)[level_idx];
+      atomicAdd(&s_win_counters[select(h_base + 5u, reference_word, references)], vertices);
       atomicAdd(&s_win_counters[h_base + 6u], c.indexCount / 3u);
     }
   }
@@ -2298,7 +2468,7 @@ fn cs_vsm_reserve_clusters_window(@builtin(global_invocation_id) gid: vec3<u32>)
   if (inst >= u_cull.batchSize) {
     return;
   }
-  let slice = vsmResolveClusterLevelWindowSlice(min(u_cull.levelIndex, 2u));
+  let slice = vsmResolveClusterLevelWindowSlice(min(u_cull.levelIndex & 0xffu, 2u));
   if (slice.x >= slice.y) {
     return;
   }
@@ -2326,6 +2496,9 @@ fn cs_vsm_reserve_clusters_window(@builtin(global_invocation_id) gid: vec3<u32>)
       atomicStore(&s_win_counters[base], 0u);
       atomicStore(&s_win_counters[base + 2u], VSM_FAIL_POOL);
     } else {
+      if (u_cull.references != 0u) {
+        atomicStore(&s_win_counters[base + 2u], used << 8u);
+      }
       atomicStore(&s_win_counters[base + 1u], cursor);
       atomicStore(&s_win_counters[base], 0u);
       cursor += used;
@@ -2361,7 +2534,7 @@ struct VsmClusterCullUniform {
   batchSize: u32,
   groupCount: u32,
   clusterCount: u32,
-  _padding: u32,
+  references: u32,
   windowIndexCapacityU32: u32,
   maxRasterWindows: u32,
   baseDrawOffsetU32: u32,
@@ -2401,14 +2574,19 @@ fn vsmRollbackWindow(win_idx: u32, mask: vec2<u32>) {
         let bit = (py - win.originPageY) * ${VSM_WINDOW_PAGES}u + (px - win.originPageX);
         if ((mask[bit >> 5u] & (1u << (bit & 31u))) == 0u) { continue; }
         let p = py * ${VSM_PAGE_TABLE_DIM}u + px;
-        let prev_pf = atomicAnd(&s_page_flags[p], ~${VSM_PAGE_FLAG_WRITABLE}u);
+        let prev_pf = atomicAnd(&s_page_flags[p], ~${VSM_PAGE_FLAG_WRITABLE | VSM_PAGE_FLAG_STATIC_WRITABLE}u);
         if ((prev_pf & ${VSM_PAGE_FLAG_WRITABLE}u) != 0u) {
           let entry = s_page_table[p];
           s_page_table[p] = 0u;
           atomicOr(&s_page_flags[p], ${VSM_PAGE_FLAG_OVERFLOW_MISSING}u);
           if (entry != 0u && entry - 1u < max_slots) {
+            let rb_flags = select(
+              ${VSM_SLOT_FLAG_DIRTY}u,
+              ${VSM_SLOT_FLAG_DIRTY | VSM_SLOT_FLAG_STATIC_DIRTY}u,
+              (prev_pf & ${VSM_PAGE_FLAG_STATIC_WRITABLE}u) != 0u,
+            );
             s_slot_meta[entry - 1u].stateFlags =
-              s_slot_meta[entry - 1u].stateFlags | ${VSM_SLOT_FLAG_DIRTY}u;
+              s_slot_meta[entry - 1u].stateFlags | rb_flags;
           }
           atomicAdd(&s_counters[6], 1u);
           if (miss_counter < c_len) {
@@ -2475,7 +2653,7 @@ fn cs_vsm_finish_clusters_window(@builtin(global_invocation_id) gid: vec3<u32>) 
   if (inst >= u_cull.batchSize) {
     return;
   }
-  let level_idx = min(u_cull.levelIndex, 2u);
+  let level_idx = min(u_cull.levelIndex & 0xffu, 2u);
   let mode_flags = u32(max(u_vsm.coarse_meta.w, 0));
   let win_len = arrayLength(&s_windows);
   let converge =
@@ -2500,7 +2678,11 @@ fn cs_vsm_finish_clusters_window(@builtin(global_invocation_id) gid: vec3<u32>) 
     let base = ${VSM_CLUSTER_WIN_COUNTERS_HEADER_WORDS}u + (u_cull.baseDrawOffsetU32 + w * u_cull.batchSize + inst) * 3u;
     let used = s_win_counters_ro[base];
     let begin = s_win_counters_ro[base + 1u];
-    let failure = s_win_counters_ro[base + 2u];
+    let status = s_win_counters_ro[base + 2u];
+    var failure = status & 255u;
+    if (u_cull.references != 0u && failure == 0u && used != status >> 8u) {
+      failure = VSM_FAIL_SCATTER;
+    }
     if (failure != 0u || (used > 0u && count > 0u && begin != first + count)) {
       // Late failures cannot provide a complete footprint. Fail closed.
       let known = failure > 0u && failure < VSM_FAIL_SCATTER && (used | begin) != 0u;
@@ -2512,9 +2694,17 @@ fn cs_vsm_finish_clusters_window(@builtin(global_invocation_id) gid: vec3<u32>) 
       count += used;
     }
   }
-  s_indirect_args[arg_base] = count;
-  s_indirect_args[arg_base + 1u] = select(0u, 1u, count != 0u);
-  s_indirect_args[arg_base + 2u] = first;
+  if (u_cull.references != 0u) {
+    // drawIndirect in the same 20-byte slot. Encode the word offset in
+    // firstVertex (32 MiB / 4 * 384 fits u32), never in firstInstance.
+    s_indirect_args[arg_base] = select(0u, ${VSM_REFERENCE_VERTICES}u, count != 0u);
+    s_indirect_args[arg_base + 1u] = count / 2u;
+    s_indirect_args[arg_base + 2u] = first * ${VSM_REFERENCE_VERTICES}u;
+  } else {
+    s_indirect_args[arg_base] = count;
+    s_indirect_args[arg_base + 1u] = select(0u, 1u, count != 0u);
+    s_indirect_args[arg_base + 2u] = first;
+  }
   s_indirect_args[arg_base + 3u] = 0u;
   s_indirect_args[arg_base + 4u] = 0u;
   let c_len = arrayLength(&s_counters);

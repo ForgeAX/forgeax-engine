@@ -5,6 +5,7 @@ import { type ClusterRasterInput, planClusterRaster } from '../cluster-lod-fine-
 import {
   buildClusterRasterPrograms,
   type ClusterRasterRequest,
+  classifyClusterRasterBounds,
   encodeClusterRasterBins,
   encodeClusterRasterSoftware,
   prepareClusterRaster,
@@ -34,6 +35,20 @@ const batch = {
 };
 const compiled = { deviceGeneration: 2, program: 27, derivatives: 'none' } as const;
 const request: ClusterRasterInput = { ...batch, ...view, compiled };
+
+it('classifies an absent FXCL extension before a raster upload or any per-cluster decision', () => {
+  const original = { clusterCount: batch.clusterCount };
+  expect(classifyClusterRasterBounds(original)).toBe('hardware-missing-bounds');
+  expect(classifyClusterRasterBounds({ ...original, rasterBoundsBytes: new Uint8Array() })).toBe(
+    'hardware-invalid-bounds-size',
+  );
+  expect(classifyClusterRasterBounds(batch)).toBe('available');
+  for (const clusterCount of [0, batch.clusterCount - 1, batch.clusterCount + 1]) {
+    expect(classifyClusterRasterBounds({ ...batch, clusterCount })).toBe(
+      'hardware-invalid-bounds-size',
+    );
+  }
+});
 
 it('keeps unsupported or unproven raster work on the original hardware route', () => {
   expect(planClusterRaster({ ...request, textureAtomic64: false })).toBeUndefined();
@@ -85,11 +100,11 @@ it('rejects wraparound and over-budget inputs before buffer allocation', () => {
   );
 });
 
-function cut() {
+function cut(tables: Pick<ClusterRasterInput, 'clusterCount' | 'rasterBoundsBytes'> = batch) {
   const asset = {
     meshId: 42,
     sectionCount: 1,
-    tables: batch,
+    tables,
     groupsBuffer: 21,
     clustersBuffer: 22,
     sourceIndicesBuffer: 23,
@@ -125,6 +140,18 @@ function cut() {
   } as unknown as ClusterRasterRequest;
   return { viewPlan, params };
 }
+
+it('preserves the selected and fallback draws when an asset has no usable raster table', () => {
+  for (const rasterBoundsBytes of [undefined, batch.rasterBoundsBytes.subarray(1)]) {
+    const { viewPlan, params } = cut({ clusterCount: batch.clusterCount, rasterBoundsBytes });
+    const rec = new FrameRecorder();
+    const before = structuredClone(viewPlan.draws);
+    expect(prepareClusterRaster(rec, viewPlan, 0, 0, params)).toBeUndefined();
+    expect(rec.commandWordLength).toBe(0);
+    expect(rec.uniformDataSlice.length).toBe(0);
+    expect(viewPlan.draws).toEqual(before);
+  }
+});
 
 it('binds the selected record and original mesh to both writers, with no second ID store', () => {
   const { viewPlan, params } = cut();

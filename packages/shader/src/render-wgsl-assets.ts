@@ -52,14 +52,6 @@ import R_ecs_medium_surface_single_layer_medium_v2_preamble from './render-asset
 import R_ecs_scene_depth_feature_scene_depth from './render-assets/ecs/scene-depth/feature-scene-depth.wgsl?raw';
 import R_ecs_terrain_baked_bindings from './render-assets/ecs/terrain/baked-bindings.wgsl?raw';
 import R_ecs_terrain_layer_sampling from './render-assets/ecs/terrain/layer-sampling.wgsl?raw';
-import R_ecs_water_slw_bindings from './render-assets/ecs/water-slw/bindings.wgsl?raw';
-import R_ecs_water_slw_bindings_standard from './render-assets/ecs/water-slw/bindings-standard.wgsl?raw';
-import R_ecs_water_slw_fs_surface from './render-assets/ecs/water-slw/fs-surface.wgsl?raw';
-import R_ecs_water_slw_hook_asset from './render-assets/ecs/water-slw/hook-asset.wgsl?raw';
-import R_ecs_water_slw_output_asset from './render-assets/ecs/water-slw/output-asset.wgsl?raw';
-import R_ecs_water_slw_vs_deform from './render-assets/ecs/water-slw/vs-deform.wgsl?raw';
-import R_ecs_water_slw_water_info_filtered_sample_at from './render-assets/ecs/water-slw/water-info-filtered-sample-at.wgsl?raw';
-import R_ecs_water_slw_water_mesh_tile_vertex from './render-assets/ecs/water-slw/water-mesh-tile-vertex.wgsl?raw';
 import R_raytracing_global_sdf_compose from './render-assets/raytracing/global-sdf/compose.wgsl?raw';
 import R_raytracing_sdf_instance_instance_accessors from './render-assets/raytracing/sdf-instance/instance-accessors.wgsl?raw';
 import R_raytracing_sdf_instance_sdf_instance from './render-assets/raytracing/sdf-instance/sdf-instance.wgsl?raw';
@@ -72,32 +64,8 @@ import R_viewport_output_sc_card_quads_build from './render-assets/viewport-outp
 import R_viewport_output_sc_card_quads_draw from './render-assets/viewport-output/sc-card-quads-draw.wgsl?raw';
 import R_viewport_output_sc_cards_3d_vis from './render-assets/viewport-output/sc-cards-3d-vis.wgsl?raw';
 import R_viewport_output_viewport_output_vis from './render-assets/viewport-output/viewport-output-vis.wgsl?raw';
-import R_water_fluid_bake_compute from './render-assets/water/fluid/bake-compute.wgsl?raw';
-import R_water_fluid_bake_core from './render-assets/water/fluid/bake-core.wgsl?raw';
-import R_water_fluid_bake_raster from './render-assets/water/fluid/bake-raster.wgsl?raw';
-import R_water_fluid_bed_sampling from './render-assets/water/fluid/bed-sampling.wgsl?raw';
-import R_water_fluid_build_shallow_compute from './render-assets/water/fluid/build-shallow-compute.wgsl?raw';
-import R_water_fluid_elevation from './render-assets/water/fluid/elevation.wgsl?raw';
-import R_water_fluid_field_compute_expand_shader_template from './render-assets/water/fluid/field-compute-expand-shader-template.wgsl?raw';
-import R_water_fluid_field_compute_fluid_kernel_feature from './render-assets/water/fluid/field-compute-fluid-kernel-feature.wgsl?raw';
-import R_water_fluid_field_eval from './render-assets/water/fluid/field-eval.wgsl?raw';
-import R_water_fluid_field_raster_expand_shader_template from './render-assets/water/fluid/field-raster-expand-shader-template.wgsl?raw';
-import R_water_fluid_field_raster_fragment from './render-assets/water/fluid/field-raster-fragment.wgsl?raw';
-import R_water_fluid_field_struct from './render-assets/water/fluid/field-struct.wgsl?raw';
-import R_water_fluid_field_uniforms from './render-assets/water/fluid/field-uniforms.wgsl?raw';
-import R_water_fluid_fullscreen_vs from './render-assets/water/fluid/fullscreen-vs.wgsl?raw';
-import R_water_fluid_shallow_core from './render-assets/water/fluid/shallow-core.wgsl?raw';
-import R_water_fluid_shallow_raster from './render-assets/water/fluid/shallow-raster.wgsl?raw';
-import R_water_fluid_step_uniforms from './render-assets/water/fluid/step-uniforms.wgsl?raw';
-import R_water_ocean_fft_ocean_field from './render-assets/water/ocean-fft/ocean-field.wgsl?raw';
-import R_water_ocean_fft_ocean_hash from './render-assets/water/ocean-fft/ocean-hash.wgsl?raw';
-import R_water_ocean_fft_ocean_mul from './render-assets/water/ocean-fft/ocean-mul.wgsl?raw';
-import R_water_water_info_compute from './render-assets/water/water-info/compute.wgsl?raw';
-import R_water_water_info_merge_common from './render-assets/water/water-info/merge-common.wgsl?raw';
-import R_water_water_info_merge_raster from './render-assets/water/water-info/merge-raster.wgsl?raw';
-import R_water_water_info_stream_raster from './render-assets/water/water-info/stream-raster.wgsl?raw';
 
-/** Authoritative externalized `.wgsl` assets formerly inlined inside `packages/render/src/` (including Water & Cloud). */
+/** Authoritative externalized `.wgsl` assets formerly inlined inside `packages/render/src/`. */
 export const RENDER_WGSL_ASSETS = {
   'assembly/ui-compositor': R_assembly_ui_compositor,
   'assembly/viewport-hit-proxy': R_assembly_viewport_hit_proxy,
@@ -161,14 +129,6 @@ export const RENDER_WGSL_ASSETS = {
   'ecs/scene-depth/feature-scene-depth': R_ecs_scene_depth_feature_scene_depth,
   'ecs/terrain/baked-bindings': R_ecs_terrain_baked_bindings,
   'ecs/terrain/layer-sampling': R_ecs_terrain_layer_sampling,
-  'ecs/water-slw/bindings': R_ecs_water_slw_bindings,
-  'ecs/water-slw/bindings-standard': R_ecs_water_slw_bindings_standard,
-  'ecs/water-slw/fs-surface': R_ecs_water_slw_fs_surface,
-  'ecs/water-slw/hook-asset': R_ecs_water_slw_hook_asset,
-  'ecs/water-slw/output-asset': R_ecs_water_slw_output_asset,
-  'ecs/water-slw/vs-deform': R_ecs_water_slw_vs_deform,
-  'ecs/water-slw/water-info-filtered-sample-at': R_ecs_water_slw_water_info_filtered_sample_at,
-  'ecs/water-slw/water-mesh-tile-vertex': R_ecs_water_slw_water_mesh_tile_vertex,
   'raytracing/global-sdf/compose': R_raytracing_global_sdf_compose,
   'raytracing/sdf-instance/instance-accessors': R_raytracing_sdf_instance_instance_accessors,
   'raytracing/sdf-instance/sdf-instance': R_raytracing_sdf_instance_sdf_instance,
@@ -181,31 +141,4 @@ export const RENDER_WGSL_ASSETS = {
   'viewport-output/sc-card-quads-draw': R_viewport_output_sc_card_quads_draw,
   'viewport-output/sc-cards-3d-vis': R_viewport_output_sc_cards_3d_vis,
   'viewport-output/viewport-output-vis': R_viewport_output_viewport_output_vis,
-  'water/fluid/bake-compute': R_water_fluid_bake_compute,
-  'water/fluid/bake-core': R_water_fluid_bake_core,
-  'water/fluid/bake-raster': R_water_fluid_bake_raster,
-  'water/fluid/bed-sampling': R_water_fluid_bed_sampling,
-  'water/fluid/build-shallow-compute': R_water_fluid_build_shallow_compute,
-  'water/fluid/elevation': R_water_fluid_elevation,
-  'water/fluid/field-compute-expand-shader-template':
-    R_water_fluid_field_compute_expand_shader_template,
-  'water/fluid/field-compute-fluid-kernel-feature':
-    R_water_fluid_field_compute_fluid_kernel_feature,
-  'water/fluid/field-eval': R_water_fluid_field_eval,
-  'water/fluid/field-raster-expand-shader-template':
-    R_water_fluid_field_raster_expand_shader_template,
-  'water/fluid/field-raster-fragment': R_water_fluid_field_raster_fragment,
-  'water/fluid/field-struct': R_water_fluid_field_struct,
-  'water/fluid/field-uniforms': R_water_fluid_field_uniforms,
-  'water/fluid/fullscreen-vs': R_water_fluid_fullscreen_vs,
-  'water/fluid/shallow-core': R_water_fluid_shallow_core,
-  'water/fluid/shallow-raster': R_water_fluid_shallow_raster,
-  'water/fluid/step-uniforms': R_water_fluid_step_uniforms,
-  'water/ocean-fft/ocean-field': R_water_ocean_fft_ocean_field,
-  'water/ocean-fft/ocean-hash': R_water_ocean_fft_ocean_hash,
-  'water/ocean-fft/ocean-mul': R_water_ocean_fft_ocean_mul,
-  'water/water-info/compute': R_water_water_info_compute,
-  'water/water-info/merge-common': R_water_water_info_merge_common,
-  'water/water-info/merge-raster': R_water_water_info_merge_raster,
-  'water/water-info/stream-raster': R_water_water_info_stream_raster,
 } as const;

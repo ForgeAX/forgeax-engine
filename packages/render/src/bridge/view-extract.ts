@@ -30,6 +30,7 @@ type LightMod = Readonly<Record<'lightId' | 'entity', number>> &
   Partial<Record<'axisX' | 'axisY', ArrayLike<number> | undefined>>;
 export type ExtractWorldToKernelOptions = Readonly<Record<'width' | 'height', number>> & {
   readonly defaultDirectionalShadowFilter?: 'pcfMobile3' | undefined;
+  readonly defaultAntialias?: number | undefined;
   readonly defaultClearColor?: readonly [number, number, number, number] | undefined;
   readonly skybox?: K.KernelStandardSkyboxInput | undefined;
   readonly readbackTicketId?: number | undefined;
@@ -201,6 +202,7 @@ function buildCameraInputFromRow(
   h: number,
   defClear: readonly [number, number, number, number],
   effectsSource?: EntityHandle,
+  defaultAntialias?: number,
 ): K.KernelStandardCameraInput {
   const post = extractLensAndPost(world, row as never, cam as never, w, h, effectsSource);
   const cw = resolveEntityWorldMatrix(world, pe, gt as never, tr as never);
@@ -220,6 +222,7 @@ function buildCameraInputFromRow(
   );
   const validWp =
     typeof cam.whitePoint === 'number' && Number.isFinite(cam.whitePoint) && cam.whitePoint > 0;
+  const resolvedAa = camC.resolveCameraAntialias(cam.antialias, defaultAntialias);
   return {
     viewProj: K.kernelMat4Multiply(optics.proj, view, new Float32Array(16)),
     view,
@@ -233,12 +236,12 @@ function buildCameraInputFromRow(
     cullMask: cam.cullMask >>> 0 || 0xffff_ffff,
     ...clipObj,
     ...post,
-    ...(cam.antialias === camC.ANTIALIAS_MSAA || cam.antialias === camC.ANTIALIAS_MSAA_FXAA
+    ...(resolvedAa === camC.ANTIALIAS_MSAA || resolvedAa === camC.ANTIALIAS_MSAA_FXAA
       ? { sampleCount: 4 as const }
       : {}),
     fxaa:
       cam.postProcessing !== false &&
-      (cam.antialias === camC.ANTIALIAS_FXAA || cam.antialias === camC.ANTIALIAS_MSAA_FXAA),
+      (resolvedAa === camC.ANTIALIAS_FXAA || resolvedAa === camC.ANTIALIAS_MSAA_FXAA),
     viewHistoryKey: `camera:${Number(row.entity)}`,
     historyVersion: cam.historyVersion ?? 0,
   };
@@ -249,6 +252,7 @@ function extractCamera(
   h: number,
   defClear: readonly [number, number, number, number],
   reqCam?: EntityHandle,
+  defaultAntialias?: number,
 ): K.KernelStandardCameraInput {
   const camTok = rc(world, camC.Camera);
   const cvTok = rc(world, comp.CameraView);
@@ -313,6 +317,7 @@ function extractCamera(
         h,
         defClear,
         effSrc,
+        defaultAntialias,
       );
       if (isMatch) selected = built;
       else fallback = built;
@@ -404,15 +409,25 @@ function extractLights(
       lightFunction: lf,
     });
   };
-  const dirQ = world.query({ read: [comp.DirectionalLight] });
+  const dirQ = world.query({
+    read: [comp.DirectionalLight],
+    optional: [Transform, GlobalTransform],
+  });
   if (dirQ.ok)
     dirQ.value.forEach((row) => {
+      const gt = row.get(GlobalTransform);
+      const tr = row.get(Transform);
+      const m =
+        gt !== undefined || tr !== undefined
+          ? resolveEntityWorldMatrix(world, row.entity, gt, tr)
+          : undefined;
       appendExtra(
         K.buildDirectionalLightKernelInput(
           nextId++,
           row.get(comp.DirectionalLight) as unknown as Record<string, unknown>,
           defaultFilter,
           Number(row.entity),
+          m,
         ),
         row.entity,
       );
@@ -436,6 +451,7 @@ function extractLights(
           m,
           pl as unknown as Record<string, unknown>,
           ps as unknown as Record<string, unknown> | undefined,
+          Number(row.entity),
         ),
         row.entity,
         v3(m, 1, 0, 0),
@@ -506,6 +522,8 @@ function extractLights(
           color: K.resolveLightLinearColor(rect.color, rect.useTemperature, rect.temperature),
           intensity: rect.intensity,
           range: f.halfWidth,
+          ...(Number.isFinite(rect.range) && rect.range > 0 ? { rectRange: rect.range } : {}),
+          castShadow: Boolean(rect.castShadow),
           lightingChannels: rect.lightingChannels >>> 0,
           ...(Number.isFinite(rect.indirectLightingIntensity)
             ? { indirectLightingIntensity: Math.max(0, rect.indirectLightingIntensity) }
@@ -575,6 +593,7 @@ export function extractWorldViewToKernel(
     height,
     options.defaultClearColor ?? [0.05, 0.06, 0.08, 1],
     options.cameraEntity,
+    options.defaultAntialias,
   );
   const cam =
     options.contactShadows === undefined

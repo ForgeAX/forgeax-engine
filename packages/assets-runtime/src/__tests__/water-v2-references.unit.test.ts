@@ -1,55 +1,40 @@
+import '../../../water/src/asset-registration.js';
 import type { Asset, AssetRef } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { validateAssetReferences } from '../prepare-payload.js';
 
 const recipeGuid = '019ffa97-7000-7000-8000-000000000011';
 const noiseGuid = '019ffa97-7000-7000-8000-000000000012';
-const recipe = {
+const bodyGuid = '019ffa97-7000-7000-8000-000000000013';
+const recipe: Asset = {
   kind: 'water-simulation-recipe',
   system: 'water-advanced',
-  configurationVersion: 2,
+  configurationVersion: 1,
   enabledFeatures: ['oceanPatch'],
   materialGuids: [],
   textureGuids: [noiseGuid],
   oceanPatchConfig: {
-    algorithm: 'mode-projected-gravity/1',
-    fftResolution: 32,
-    domainLengthM: 16,
-    centerXZ: [0, 0],
-    baseHeightM: 0,
-    referenceDepthM: 4,
-    gravityMPerSec2: 9.81,
-    sourceSlabBoundariesM: [-4, -3, -2, -1, 0],
-    collisions: {
-      kind: 'simple',
-      collisionGroups: 0xffffffff,
-      maxElements: 10,
-      fieldStepM: 0.1,
-      maximumFieldSamplesPerColumn: 128,
-    },
-    maximumIntervalSeconds: 0.2,
-    boundary: { kind: 'periodic' },
-    foam: { slopeThreshold: 0.1, emissionPerSecond: 1, decayPerSecond: 0.1 },
-    normalRtFormat: 'rgba32float',
+    algorithm: 'ocean-spectrum-fft/2',
+    noiseTextureGuid: noiseGuid,
+    fftResolution: 64,
+    domainLengthM: 2.5,
+    normalDomainSizeM: 1.5,
+    gravityMPerSec2: 9.8,
+    phillipsAmplitude: 3.0,
+    windAngleDegrees: 180,
+    windSpeedMPerSec: 0.55,
+    windAlignment: 1,
+    timeScale: 2.5,
+    slosh: 0,
+    chopHack: 0,
+    twiddle: 'positive',
+    normalization: 'none',
+    normalRtFormat: 'rgba16float',
     gridMesh: null,
-    visualNormalDetailFft: {
-      noiseTextureGuid: noiseGuid,
-      fftResolution: 64,
-      domainLengthM: 64,
-      normalDomainSizeM: 32,
-      gravityMPerSec2: 9.81,
-      phillipsAmplitude: 1,
-      windAngleDegrees: 45,
-      windSpeedMPerSec: 12,
-      windAlignment: 4.5,
-      timeScale: 1,
-      slosh: 0.5,
-      normalRtFormat: 'rgba32float',
-    },
   },
-} as unknown as Asset;
+};
 
-it('resolves the visual child noise through the ordinary recipe texture closure', () => {
+it('resolves the ocean spectrum noise through the water-advanced recipe texture closure', () => {
   const references: readonly AssetRef[] = [{ guid: noiseGuid }];
   expect(
     validateAssetReferences(recipe, recipeGuid, references, (guid) =>
@@ -58,7 +43,7 @@ it('resolves the visual child noise through the ordinary recipe texture closure'
   ).toBeUndefined();
 });
 
-it('rejects a missing or wrong-kind ordinary texture edge for the visual child', () => {
+it('rejects a missing or wrong-kind ordinary texture edge for the ocean spectrum noise', () => {
   expect(
     validateAssetReferences(recipe, recipeGuid, [], (guid) =>
       guid === noiseGuid ? 'texture' : undefined,
@@ -75,25 +60,41 @@ it('rejects a missing or wrong-kind ordinary texture edge for the visual child',
   });
 });
 
-it('accepts both sampled texture kinds for the fluid impulse and requires its own reference edge', () => {
-  const fluid = {
-    kind: 'water-simulation-recipe',
-    system: 'fluid-simulation',
-    materialGuids: [],
+it('requires declared reference edges for riverBakeConfig.sourceBodyGuid and oceanPatchConfig.noiseTextureGuid', () => {
+  const combined: Asset = {
+    ...recipe,
+    enabledFeatures: ['riverBake', 'oceanPatch'],
     textureGuids: [],
-    impulseNoiseGuid: noiseGuid,
-  } as unknown as Asset;
-  const references = [{ guid: noiseGuid }];
-  for (const kind of ['texture', 'gpu-texture'])
-    expect(validateAssetReferences(fluid, recipeGuid, references, () => kind)).toBeUndefined();
-  expect(validateAssetReferences(fluid, recipeGuid, [], () => 'gpu-texture')).toMatchObject({
-    code: 'asset-parse-failed',
-    detail: { dependencyGuid: noiseGuid, actualKind: 'missing-ref-edge' },
-  });
+    riverBakeConfig: {
+      sourceBodyGuid: bodyGuid,
+      outputSourceKey: 'texture/river-bake',
+      bakeExtentM: [16, 16],
+      queryFootprint: [
+        [-8, -8],
+        [8, -8],
+        [8, 8],
+        [-8, 8],
+      ],
+    },
+  };
+  const references: readonly AssetRef[] = [{ guid: bodyGuid }, { guid: noiseGuid }];
+  const resolveKind = (guid: string) =>
+    guid === bodyGuid ? 'water-body' : guid === noiseGuid ? 'texture' : undefined;
+  expect(validateAssetReferences(combined, recipeGuid, references, resolveKind)).toBeUndefined();
   expect(
-    validateAssetReferences(fluid, recipeGuid, references, () => 'texture-generator'),
+    validateAssetReferences(combined, recipeGuid, [{ guid: noiseGuid }], resolveKind),
   ).toMatchObject({
     code: 'asset-parse-failed',
-    detail: { dependencyGuid: noiseGuid, actualKind: 'texture-generator' },
+    detail: {
+      dependencyGuid: bodyGuid,
+      expectedKind: 'water-body',
+      actualKind: 'missing-ref-edge',
+    },
+  });
+  expect(
+    validateAssetReferences(combined, recipeGuid, [{ guid: bodyGuid }], resolveKind),
+  ).toMatchObject({
+    code: 'asset-parse-failed',
+    detail: { dependencyGuid: noiseGuid, expectedKind: 'texture', actualKind: 'missing-ref-edge' },
   });
 });

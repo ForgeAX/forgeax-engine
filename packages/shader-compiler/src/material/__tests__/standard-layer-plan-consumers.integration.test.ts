@@ -11,13 +11,13 @@ describe('StandardLayerPlan compiler consumers', () => {
     expect(standardPlan).toMatchObject({
       mode: 'physical',
       layers: [{ name: 'clearcoat', parameters: ['clearcoat', 'clearcoatRoughness'] }],
-      passFamily: ['forward', 'shadow'],
+      passFamily: ['forward', 'deferred', 'shadow'],
     });
   });
 
   it('derives a stable identity without a second plan wire', () => {
     expect(standardPlan.identity).toBe(
-      'standard-layer-plan-v1:physical:clearcoat(clearcoat,clearcoatRoughness):forward,shadow',
+      'standard-layer-plan-v1:physical:clearcoat(clearcoat,clearcoatRoughness):forward,deferred,shadow',
     );
     expect(JSON.stringify(standardPlan)).toContain('standard-layer-plan-v1:physical');
   });

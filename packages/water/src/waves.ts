@@ -1,948 +1,999 @@
-// Gerstner wave dispersion cooking, CPU/GPU surface evaluation, and compact GPU upload packing
-// aligned with UE 5.8 GerstnerWaterWaves.cpp, GerstnerWaveEvaluation.cpp & WaterViewExtension.cpp.
+import { clampScalar } from './internal-math.js';
+// SI-metric (m, m/s, m/s^2) ForgeaX Y-up implementation of Water Waves:
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterWaves.h (lines 12-132)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterWaves.cpp (lines 20-197)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/GerstnerWaterWaves.h (lines 10-214)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/GerstnerWaterWaves.cpp (lines 14-146)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/GerstnerWaveEvaluation.h (lines 18-39)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/GerstnerWaveEvaluation.cpp (lines 7-154)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp (lines 156-168, 2012-2095)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyTypes.cpp (lines 395-450)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp (lines 122-161, 225-335)
+// - Engine/Source/Runtime/Core/Public/Misc/LargeWorldRenderPosition.h (lines 14, 30-33, 73-79)
+// - Engine/Source/Runtime/Core/Public/Math/RandomStream.h (lines 63-67, 115-124, 221-224, 362-365)
+
 import {
   err,
   ok,
   type Result,
-  WATER_BODY_DEFAULT_FIXED_WATER_DEPTH_M,
+  type WaterWaveSetAsset,
+  type WaterWaveSetSource,
+  type WaterWaveSource,
 } from '@forgeax/engine-types';
-import { resolveWaterSplinePoints } from './body-spline.js';
-import type {
-  Vec2,
-  Vec3,
-  WaterBakedQueryGrid,
-  WaterBodyAsset,
-  WaterBodySnapshot,
-  WaterDependencySnapshot,
-  WaterError,
-  WaterWaveSetAsset,
-  WaterWaveSource,
-} from './contracts.js';
-import { transformPoint, vecNormalize } from './mesh-transforms.js';
-import {
-  asRecord,
-  finite,
-  finiteVec,
-  gpuFinite,
-  gpuPositive,
-  nonnegative,
-  positive,
-  u32,
-} from './validation-schema.js';
+import type { Vec2, Vec3, WaterBodyType, WaterError } from './contracts.js';
 
+/**  GerstnerWaterWaves.cpp:16 & GerstnerWaveFunctions:11 — 980.0 cm/s^2 * 0.01 = 9.8 m/s^2. */
 export const WATER_WAVE_GRAVITY_M_PER_SEC2 = 9.8;
-export const WATER_WAVE_EDGE_BLEND_WIDTH_M = 4;
+
+/**  LargeWorldRenderPosition.h:14 — LWC_RENDER_TILE_SIZE = 2097152.0 cm * 0.01 = 20971.52 m. */
 export const WATER_WAVE_LWC_TILE_LENGTH_M = 20971.52;
+
+/**  GerstnerWaveEvaluation.cpp:13 & GerstnerWaveFunctions:325 — BlendZoneWidth = 400.0 cm * 0.01 = 4.0 m. */
+export const WATER_WAVE_EDGE_BLEND_WIDTH_M = 4.0;
+
+/**  GerstnerWaveFunctions:13 — SteepnessThreshold = 50 (dimensionless ratio). */
+export const WATER_WAVE_STEEPNESS_THRESHOLD = 50.0;
+
+/**  WaterBodyComponent.cpp:113 — TargetWaveMaskDepth = 2048.0f cm * 0.01 = 20.48 m. */
+export const WATER_WAVE_DEFAULT_TARGET_MASK_DEPTH_M = 20.48;
+
+/**  WaterBodyComponent.h:695 — FixedWaterDepth = 512.0 cm * 0.01 = 5.12 m. */
+export const WATER_WAVE_DEFAULT_FIXED_DEPTH_M = 5.12;
+
+/**  WaterDataFunctions:203 — GroundHeight - 256.0 cm * 0.01 = 2.56 m. */
+export const WATER_INFO_EMPTY_UNDERGROUND_OFFSET_M = 2.56;
+
+/**  WaterUtils.cpp:GetWaterMaxFlowVelocity(false) — 1024.0 cm/s * 0.01 = 10.24 m/s. */
+export const WATER_INFO_MAX_FLOW_VELOCITY_M_PER_SEC = 10.24;
+
+/**  GerstnerWaterWaves.cpp:136 — minimum generated wave amplitude 0.0001 cm * 0.01 = 1e-6 m. */
+const MIN_GENERATED_WAVE_AMPLITUDE_M = 0.000001;
+
+/**  GerstnerWaterWaves.h:103 & WaterViewExtension.cpp:265 — MaxWavesPerGerstnerWaves = 4096. */
 export const WATER_WAVE_UPLOAD_CAPACITY = 4096;
-export const WATER_BODY_DATA_STRIDE_BYTES = 128;
-export const WATER_GERSTNER_WAVE_STRIDE_BYTES = 48;
-export const WATER_BAKED_DESCRIPTOR_STRIDE_BYTES = 48;
 
-const EMPTY_DIGEST = '0'.repeat(64);
-const EMPTY_WAVES: readonly CookedGerstnerWave[] = Object.freeze([]);
-const HEIGHT_KIND_CODE = { fixed: 0, 'water-info': 1, baked: 2 } as const;
+/** 64 bytes (4 x vec4) per GPU WaterBodyData row (WaterViewExtension.cpp:122-133 + ABI-1 timeAndMask). */
+export const WATER_BODY_DATA_STRIDE_BYTES = 64;
 
-export type WaterBodyHeightSourceMode =
-  | Readonly<{ kind: 'fixed' }>
-  | Readonly<{ kind: 'water-info'; zoneIndex: number; slice: number }>
-  | Readonly<{ kind: 'baked'; zoneIndex: number; slice: number }>;
+/** 32 bytes (2 x vec4) per GPU FGerstnerWaveData row (WaterViewExtension.cpp:149-161). */
+export const WATER_GERSTNER_WAVE_STRIDE_BYTES = 32;
 
-export type WaterBodyHeightSource = WaterBodyHeightSourceMode &
-  Readonly<{ fixedHeightM: number; fixedDepthM: number; fixedVelocityXZ: Vec2 }>;
+const TWO_PI = Math.PI * 2;
+const DEG_TO_RAD = Math.PI / 180;
+const UP_VECTOR_Y: Vec3 = Object.freeze([0, 1, 0]);
 
-export interface CookedGerstnerWave {
-  readonly directionXZ: Vec2;
-  readonly amplitudeM: number;
-  readonly wavelengthM: number;
-  readonly steepness: number;
-  readonly kPerM: number;
-  readonly omegaPerSec: number;
-  readonly gpuQ: number;
-  readonly cpuQM: number;
-  readonly maxHeightM: number;
+export const WATER_BODY_GPU_FLAGS = Object.freeze({
+  USE_WATER_INFO: 1 << 0,
+  USE_FIXED_DEPTH: 1 << 1,
+  USE_FIXED_Z: 1 << 2,
+  USE_FIXED_VELOCITY: 1 << 3,
+  DISABLE_DYNAMIC_BOUNDS_CLIP: 1 << 4,
+} as const);
+
+export const SIMPLE_GERSTNER_WAVE_GENERATOR_ID = 'gerstner-simple' as const;
+export const SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION = '1' as const;
+
+/**  UGerstnerWaterWaveGeneratorSimple defaults in SI meters (GerstnerWaterWaves.h:103-144, cm * 0.01). */
+export interface SimpleGerstnerWaveGeneratorConfig {
+  readonly count: number;
+  readonly randomness: number;
+  readonly wavelengthMinM: number;
+  readonly wavelengthMaxM: number;
+  readonly wavelengthFalloff: number;
+  readonly amplitudeMinM: number;
+  readonly amplitudeMaxM: number;
+  readonly amplitudeFalloff: number;
+  readonly windAngleDegrees: number;
+  readonly directionAngularSpreadDegrees: number;
+  readonly smallWaveSteepness: number;
+  readonly largeWaveSteepness: number;
+  readonly steepnessFalloff: number;
 }
 
+export const SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS: SimpleGerstnerWaveGeneratorConfig =
+  Object.freeze({
+    count: 16,
+    randomness: 0.0,
+    wavelengthMinM: 5.21,
+    wavelengthMaxM: 60.0,
+    wavelengthFalloff: 2.0,
+    amplitudeMinM: 0.04,
+    amplitudeMaxM: 0.8,
+    amplitudeFalloff: 2.0,
+    windAngleDegrees: 0.0,
+    directionAngularSpreadDegrees: 1325.0,
+    smallWaveSteepness: 0.4,
+    largeWaveSteepness: 0.2,
+    steepnessFalloff: 1.0,
+  });
+
+/**
+ *  `/Water/Waves/GerstnerWaves_Ocean` (`WaterEditorSettings.cpp:170-175`):
+ * overrides `SmallWaveSteepness = 0.1f` while keeping `LargeWaveSteepness = 0.2f`.
+ */
+export const GERSTNER_WAVES_OCEAN_GENERATOR_DEFAULTS: SimpleGerstnerWaveGeneratorConfig =
+  Object.freeze({
+    ...SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS,
+    smallWaveSteepness: 0.1,
+    largeWaveSteepness: 0.2,
+  });
+
+/**  FGerstnerWave (GerstnerWaterWaves.h:10-45, GerstnerWaterWaves.cpp:14-22) in SI meters. */
+export interface CookedGerstnerWave {
+  readonly directionXZ: Vec2;
+  readonly wavelengthM: number;
+  readonly amplitudeM: number;
+  readonly steepness: number;
+  readonly dispersionRadPerM: number;
+  readonly waveVectorXZ: Vec2;
+  /** Angular frequency omega = sqrt(dispersion * gravity) in rad/s (Gerstner wave angular frequency). */
+  readonly waveSpeedRadPerSec: number;
+  readonly wka: number;
+  /** Horizontal displacement amplitude Q = Amplitude * (Steepness / WKA) in meters. */
+  readonly qM: number;
+  readonly phaseOffsetRad: number;
+}
+
+/**  UGerstnerWaterWaves cooked representation (GerstnerWaterWaves.h:170-214, GerstnerWaterWaves.cpp:82-105). */
 export interface CookedGerstnerWaveSet {
   readonly inputDigest: string;
   readonly waves: readonly CookedGerstnerWave[];
-  readonly depthMaskM: number;
   readonly maxWaveHeightM: number;
-  readonly timeSource: WaterWaveSetAsset['timeSource'];
+  readonly timeSource: 'fixed-step' | 'scene-clock';
+  readonly revision?: number;
 }
 
-export interface WaterWaveUploadBody {
-  readonly worldId: number;
-  readonly worldIdentity: string;
-  readonly bodyGuid: string;
-  readonly waveSetGuid?: string;
-  readonly bodyGeneration: number;
-  readonly zoneGeneration: number;
-  readonly waveSet: CookedGerstnerWaveSet;
-  readonly timeSeconds: number;
-  readonly previousTimeSeconds: number;
-  readonly baseHeightM: number;
-  readonly tileOriginWorldXZ: Vec2;
-  readonly tileLengthM: number;
-  readonly heightSource: WaterBodyHeightSource;
-  readonly dynamicBoundsCenterExtentXZ?: readonly [number, number, number, number];
-  readonly supportsWaves: boolean;
-  readonly usesFlatSurfaceHeight: boolean;
-  readonly meshEdgeOverlayEnabled: boolean;
-  readonly bakedGrid?: WaterBakedQueryGrid;
+/**  FWaveInfo (WaterBodyTypes.h:55-67) in SI meters and ForgeaX Y-up normal. */
+export interface WaterWaveInfo {
+  referenceTimeSeconds: number;
+  attenuationFactor: number;
+  heightM: number;
+  maxHeightM: number;
+  normalYUp: Vec3;
 }
 
-export interface WaterWaveUploadSnapshotContext {
-  readonly worldId: number;
-  readonly worldIdentity: string;
-  readonly timeSeconds: number;
-  readonly previousTimeSeconds: number;
-  readonly heightSource: WaterBodyHeightSourceMode;
-  readonly dynamicBoundsCenterExtentXZ?: readonly [number, number, number, number];
-  readonly meshEdgeOverlayEnabled?: boolean;
-  readonly bakedGrid?: WaterBakedQueryGrid;
-  readonly tileOriginWorldXZ?: Vec2;
+export interface GerstnerWaveOffsetSample {
+  readonly offsetM: Vec3;
+  readonly normalContributionYUp: Vec3;
+  readonly offset1DM: number;
 }
 
 export interface GerstnerEvaluation {
-  readonly displacementM: Vec3;
+  readonly heightM: number;
   readonly normalYUp: Vec3;
-  readonly velocityMPerSec: Vec3;
 }
 
-export interface GerstnerEvaluationInput {
-  readonly waves: readonly CookedGerstnerWave[];
-  readonly positionXZ: Vec2;
-  readonly timeSeconds: number;
-  readonly depthM: number;
-  readonly depthMaskM: number;
-}
+const randomFloatScratchBuffer = new ArrayBuffer(4);
+const randomUint32View = new Uint32Array(randomFloatScratchBuffer);
+const randomFloat32View = new Float32Array(randomFloatScratchBuffer);
 
-export interface WaterBodyData {
-  readonly firstWave: number;
-  readonly waveCount: number;
-  readonly bodyGeneration: number;
-  readonly flags: number;
-  readonly timeSeconds: number;
-  readonly previousTimeSeconds: number;
-  readonly depthMaskM: number;
-  readonly maxWaveHeightM: number;
-  readonly tileOriginHighXZ: Vec2;
-  readonly tileOriginLowXZ: Vec2;
-  readonly tileLengthM: number;
-  readonly edgeBlendWidthM: number;
-  readonly baseHeightM: number;
-  readonly heightSource: WaterBodyHeightSource;
-  readonly dynamicBoundsCenterExtentXZ?: readonly [number, number, number, number];
-}
+/**
+ * Bit-exact IEEE-754 translation of FRandomStream (Engine/Source/Runtime/Core/Public/Math/RandomStream.h:19-375).
+ */
+export class UeRandomStream {
+  private readonly initialSeed: number;
+  private currentSeed: number;
 
-export interface WaterBakedUploadSource {
-  readonly bodyIndex: number;
-  readonly worldIdentity: string;
-  readonly bodyGuid: string;
-  readonly bodyGeneration: number;
-  readonly zoneGeneration: number;
-  readonly descriptorRange: readonly [number, number];
-  readonly sampleRange: readonly [number, number];
-}
-
-export function waterBodyOwnerKey(
-  worldIdentity: string,
-  bodyGuid: string,
-  bodyGeneration: number,
-  zoneGeneration: number,
-): string {
-  if (!worldIdentity || !bodyGuid || !u32(bodyGeneration) || !u32(zoneGeneration)) {
-    throw new RangeError(
-      'Water body owner keys require stable World identity and unsigned body/Zone generations',
-    );
+  constructor(seed = 0) {
+    this.initialSeed = Math.trunc(seed) | 0;
+    this.currentSeed = this.initialSeed >>> 0;
   }
-  return JSON.stringify([worldIdentity, bodyGuid, bodyGeneration, zoneGeneration]);
+
+  reset(): void {
+    this.currentSeed = this.initialSeed >>> 0;
+  }
+
+  getFraction(): number {
+    // RandomStream.h:362-365 — Seed = (Seed * 196314165U) + 907633515U
+    this.currentSeed = (Math.imul(this.currentSeed, 196314165) + 907633515) >>> 0;
+    // RandomStream.h:121-123 — *(uint32*)&Result = 0x3F800000U | (Seed >> 9); return Result - 1.0f;
+    randomUint32View[0] = (0x3f800000 | (this.currentSeed >>> 9)) >>> 0;
+    return (randomFloat32View[0] ?? 1.0) - 1.0;
+  }
+
+  fRandRange(minValue: number, maxValue: number): number {
+    // RandomStream.h:221-224
+    return minValue + (maxValue - minValue) * this.getFraction();
+  }
 }
 
-function invalidWaveSource(
-  expected: string,
-  hint: string,
-  detail?: unknown,
-): Result<never, WaterError> {
-  return err({
-    code: 'invalid-source',
-    expected,
-    hint,
-    ...(detail === undefined ? {} : { detail }),
-  });
+function lerpScalar(startValue: number, endValue: number, alpha: number): number {
+  return startValue + (endValue - startValue) * alpha;
 }
 
-function localSurfaceHeightM(
-  asset: Pick<WaterBodyAsset, 'baseHeightM' | 'type' | 'heightOffsetM'>,
-): number {
-  return asset.baseHeightM + (asset.type === 'ocean' ? (asset.heightOffsetM ?? 0) : 0);
+function lerpVec3(startVec: Vec3, endVec: Vec3, alpha: number): Vec3 {
+  return [
+    lerpScalar(startVec[0], endVec[0], alpha),
+    lerpScalar(startVec[1], endVec[1], alpha),
+    lerpScalar(startVec[2], endVec[2], alpha),
+  ];
 }
 
-export function waterBodyWaveOriginXZ(
-  snapshot: Pick<WaterBodySnapshot, 'asset' | 'worldMatrixM'>,
-): Vec2 {
-  const localY = localSurfaceHeightM(snapshot.asset);
-  const m = snapshot.worldMatrixM;
-  return [(m[4] ?? 0) * localY + (m[12] ?? 0), (m[6] ?? 0) * localY + (m[14] ?? 0)];
+function getSafeNormalVec3(vec: Vec3): Vec3 {
+  const lengthSq = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
+  if (lengthSq <= 1e-16) {
+    return UP_VECTOR_Y;
+  }
+  const invLength = 1 / Math.sqrt(lengthSq);
+  return [vec[0] * invLength, vec[1] * invLength, vec[2] * invLength];
+}
+
+function normalizeDirectionXZ(directionXZ: Vec2): Vec2 {
+  const length = Math.hypot(directionXZ[0], directionXZ[1]);
+  if (!Number.isFinite(length) || length <= 1e-12) {
+    return Object.freeze([1, 0]);
+  }
+  return Object.freeze([directionXZ[0] / length, directionXZ[1] / length]);
 }
 
 export function validWaterWaveSource(value: unknown): value is WaterWaveSource {
-  const record = asRecord(value);
-  return Boolean(
-    record &&
-      finiteVec(record.directionXZ, 2) &&
-      Math.hypot(Number(record.directionXZ[0]), Number(record.directionXZ[1])) > 0 &&
-      positive(record.wavelengthM) &&
-      nonnegative(record.amplitudeM) &&
-      finite(record.steepness),
-  );
-}
-
-export function waterWaveAmplitudeBound(waves: readonly WaterWaveSource[]): number {
-  let sum = 0;
-  for (const wave of waves) sum += wave.amplitudeM;
-  return sum;
-}
-
-function validCookedWave(wave: CookedGerstnerWave): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  const dir = candidate.directionXZ;
+  if (
+    !Array.isArray(dir) ||
+    dir.length !== 2 ||
+    typeof dir[0] !== 'number' ||
+    typeof dir[1] !== 'number' ||
+    !Number.isFinite(dir[0]) ||
+    !Number.isFinite(dir[1]) ||
+    Math.hypot(dir[0], dir[1]) <= 0
+  ) {
+    return false;
+  }
   return (
-    finiteVec(wave.directionXZ, 2) &&
-    Math.hypot(wave.directionXZ[0], wave.directionXZ[1]) > 0 &&
-    nonnegative(wave.amplitudeM) &&
-    positive(wave.wavelengthM) &&
-    finite(wave.steepness) &&
-    positive(wave.kPerM) &&
-    positive(wave.omegaPerSec) &&
-    finite(wave.gpuQ) &&
-    finite(wave.cpuQM) &&
-    nonnegative(wave.maxHeightM)
+    typeof candidate.wavelengthM === 'number' &&
+    Number.isFinite(candidate.wavelengthM) &&
+    candidate.wavelengthM > 0 &&
+    typeof candidate.amplitudeM === 'number' &&
+    Number.isFinite(candidate.amplitudeM) &&
+    candidate.amplitudeM >= 0 &&
+    typeof candidate.steepness === 'number' &&
+    Number.isFinite(candidate.steepness)
   );
 }
 
-/** UE 5.8 FGerstnerWave::Recompute deep-water dispersion in meters (g = 9.8 m/s^2). */
-function cookSingleWave(wave: WaterWaveSource): CookedGerstnerWave | undefined {
-  if (!validWaterWaveSource(wave)) return undefined;
-  const dirLen = Math.hypot(wave.directionXZ[0], wave.directionXZ[1]);
-  if (!positive(dirLen)) return undefined;
-  const kPerM = (Math.PI * 2) / wave.wavelengthM;
-  const cooked: CookedGerstnerWave = {
-    directionXZ: [wave.directionXZ[0] / dirLen, wave.directionXZ[1] / dirLen],
-    amplitudeM: wave.amplitudeM,
-    wavelengthM: wave.wavelengthM,
-    steepness: wave.steepness,
-    kPerM,
-    omegaPerSec: Math.sqrt(kPerM * WATER_WAVE_GRAVITY_M_PER_SEC2),
-    gpuQ: wave.amplitudeM === 0 ? 0 : wave.steepness / (wave.amplitudeM * kPerM),
-    cpuQM: wave.steepness / kPerM,
-    maxHeightM: wave.amplitudeM,
+const SIMPLE_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'count',
+  'randomness',
+  'wavelengthMinM',
+  'wavelengthMaxM',
+  'wavelengthFalloff',
+  'amplitudeMinM',
+  'amplitudeMaxM',
+  'amplitudeFalloff',
+  'windAngleDegrees',
+  'directionAngularSpreadDegrees',
+  'smallWaveSteepness',
+  'largeWaveSteepness',
+  'steepnessFalloff',
+]);
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+export function validSimpleGerstnerConfig(
+  rawConfig: unknown,
+): rawConfig is Partial<SimpleGerstnerWaveGeneratorConfig> {
+  if (typeof rawConfig !== 'object' || rawConfig === null || Array.isArray(rawConfig)) {
+    return false;
+  }
+  const record = rawConfig as Record<string, unknown>;
+  for (const [key, val] of Object.entries(record)) {
+    if (!SIMPLE_CONFIG_KEYS.has(key) || !isFiniteNumber(val)) return false;
+  }
+  const resolved = resolveSimpleGerstnerConfig(record);
+  return (
+    Number.isInteger(resolved.count) &&
+    resolved.count >= 1 &&
+    resolved.count <= WATER_WAVE_UPLOAD_CAPACITY &&
+    resolved.randomness >= 0 &&
+    resolved.wavelengthMinM > 0 &&
+    resolved.wavelengthMaxM >= resolved.wavelengthMinM &&
+    resolved.wavelengthFalloff >= 0 &&
+    resolved.amplitudeMinM >= 0 &&
+    resolved.amplitudeMaxM >= resolved.amplitudeMinM &&
+    resolved.amplitudeFalloff >= 0 &&
+    resolved.directionAngularSpreadDegrees >= 0 &&
+    resolved.smallWaveSteepness >= 0 &&
+    resolved.largeWaveSteepness >= 0 &&
+    resolved.steepnessFalloff >= 0
+  );
+}
+
+function resolveSimpleGerstnerConfig(
+  rawConfig: Readonly<Record<string, unknown>> | undefined,
+): SimpleGerstnerWaveGeneratorConfig {
+  const d = SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS;
+  if (!rawConfig) return d;
+  const pick = (key: keyof SimpleGerstnerWaveGeneratorConfig): number => {
+    const val = rawConfig[key];
+    return isFiniteNumber(val) ? val : d[key];
   };
-  return validCookedWave(cooked) ? Object.freeze(cooked) : undefined;
+  return {
+    count: pick('count'),
+    randomness: pick('randomness'),
+    wavelengthMinM: pick('wavelengthMinM'),
+    wavelengthMaxM: pick('wavelengthMaxM'),
+    wavelengthFalloff: pick('wavelengthFalloff'),
+    amplitudeMinM: pick('amplitudeMinM'),
+    amplitudeMaxM: pick('amplitudeMaxM'),
+    amplitudeFalloff: pick('amplitudeFalloff'),
+    windAngleDegrees: pick('windAngleDegrees'),
+    directionAngularSpreadDegrees: pick('directionAngularSpreadDegrees'),
+    smallWaveSteepness: pick('smallWaveSteepness'),
+    largeWaveSteepness: pick('largeWaveSteepness'),
+    steepnessFalloff: pick('steepnessFalloff'),
+  };
 }
 
-export function cookGerstnerWaveSet(
-  asset: WaterWaveSetAsset,
-): Result<CookedGerstnerWaveSet, WaterError> {
+/**
+ * 1:1 translation of UGerstnerWaterWaveGeneratorSimple::GenerateGerstnerWaves_Implementation
+ * (GerstnerWaterWaves.cpp:115-139) with bit-exact FRandomStream seeding and PRNG call order.
+ */
+export function generateSimpleGerstnerWaves(
+  waveSource: Exclude<
+    NonNullable<WaterWaveSetSource['waveSource']>,
+    { readonly kind: 'predefined' }
+  >,
+): Result<readonly WaterWaveSource[], WaterError> {
   if (
-    asset.kind !== 'water-wave-set' ||
-    !Array.isArray(asset.waves) ||
-    asset.waves.length === 0 ||
-    !nonnegative(asset.depthMaskM) ||
-    !nonnegative(asset.maxWaveHeightM) ||
-    !asset.inputDigest
+    waveSource.generatorConfig !== undefined &&
+    !validSimpleGerstnerConfig(waveSource.generatorConfig)
   ) {
-    return invalidWaveSource(
-      'a non-empty admitted WaterWaveSet asset',
-      'cook and validate the WaveSet',
-    );
-  }
-  const cookedWaves: CookedGerstnerWave[] = [];
-  for (const rawWave of asset.waves) {
-    const cooked = cookSingleWave(rawWave);
-    if (!cooked) {
-      return invalidWaveSource(
-        'finite waves with positive wavelength and non-zero direction',
-        'repair the WaveSet',
-      );
-    }
-    cookedWaves.push(cooked);
-  }
-  const amplitudeBoundM = waterWaveAmplitudeBound(cookedWaves);
-  if (asset.maxWaveHeightM < amplitudeBoundM) {
-    return invalidWaveSource(
-      'maxWaveHeightM at least the sum of wave amplitudes',
-      'increase maxWaveHeightM',
-      { amplitudeBoundM, authoredMaxWaveHeightM: asset.maxWaveHeightM },
-    );
-  }
-  return ok(
-    Object.freeze({
-      inputDigest: asset.inputDigest,
-      waves: Object.freeze(cookedWaves),
-      depthMaskM: asset.depthMaskM,
-      maxWaveHeightM: asset.maxWaveHeightM,
-      timeSource: asset.timeSource,
-    }),
-  );
-}
-
-export function prepareWaterBodyWaves(snapshot: Pick<WaterBodySnapshot, 'asset' | 'dependencies'>) {
-  const { waveSetGuid } = snapshot.asset;
-  const dependency = waveSetGuid
-    ? snapshot.dependencies.find(
-        (entry) => entry.field === 'waveSetGuid' && entry.guid === waveSetGuid,
-      )
-    : undefined;
-  const payload = dependency?.payload;
-  const hasValidWaveSet =
-    dependency?.status === 'valid' &&
-    payload !== null &&
-    typeof payload === 'object' &&
-    'kind' in payload &&
-    payload.kind === 'water-wave-set';
-  return Object.freeze({
-    dependency: dependency as WaterDependencySnapshot | undefined,
-    cooked: hasValidWaveSet ? cookGerstnerWaveSet(payload as WaterWaveSetAsset) : undefined,
-  });
-}
-
-export type WaterBodyWavePreparation = ReturnType<typeof prepareWaterBodyWaves>;
-
-/** UE 5.8 UWaterBodyComponent::GetConstantSurfaceZ / GetConstantDepth / GetConstantVelocity. */
-function buildFixedHeightSource(
-  snapshot: WaterBodySnapshot,
-  mode: WaterBodyHeightSourceMode,
-): WaterBodyHeightSource {
-  const { asset, worldMatrixM: m } = snapshot;
-  const firstPt = resolveWaterSplinePoints(asset.spline)[0];
-  const refPos: Vec3 =
-    (asset.type === 'river' || asset.type === 'custom') && firstPt
-      ? firstPt.positionM
-      : [0, asset.baseHeightM, 0];
-  const oceanOffset = asset.type === 'ocean' ? (asset.heightOffsetM ?? 0) : 0;
-  const fixedHeightM = transformPoint(m, [refPos[0], refPos[1] + oceanOffset, refPos[2]])[1];
-
-  let fixedVelocityXZ: Vec2 = [0, 0];
-  if (firstPt) {
-    const [tx, ty, tz] = firstPt.leaveTangentM;
-    const dir = vecNormalize(
-      [
-        Number(m[0]) * tx + Number(m[4]) * ty + Number(m[8]) * tz,
-        Number(m[1]) * tx + Number(m[5]) * ty + Number(m[9]) * tz,
-        Number(m[2]) * tx + Number(m[6]) * ty + Number(m[10]) * tz,
-      ],
-      1e-6,
-    );
-    fixedVelocityXZ = [dir[0] * firstPt.velocityMPerSec, dir[2] * firstPt.velocityMPerSec];
-  }
-  const fixedDepthM =
-    firstPt?.depthM || (asset.fixedWaterDepthM ?? WATER_BODY_DEFAULT_FIXED_WATER_DEPTH_M);
-  return Object.freeze({
-    ...mode,
-    fixedHeightM,
-    fixedDepthM,
-    fixedVelocityXZ: Object.freeze(fixedVelocityXZ),
-  });
-}
-
-function validDynamicBounds(bounds: WaterWaveUploadBody['dynamicBoundsCenterExtentXZ']): boolean {
-  return (
-    bounds === undefined ||
-    (finiteVec(bounds, 4) &&
-      bounds.every(gpuFinite) &&
-      gpuPositive(bounds[2]) &&
-      gpuPositive(bounds[3]))
-  );
-}
-
-function resolveBodyWaveSet(snapshot: WaterBodySnapshot, preparation?: WaterBodyWavePreparation) {
-  if (snapshot.asset.type === 'river' || !snapshot.asset.waveSetGuid) {
-    return ok({
-      waveSet: Object.freeze({
-        inputDigest: EMPTY_DIGEST,
-        waves: EMPTY_WAVES,
-        depthMaskM: 0,
-        maxWaveHeightM: snapshot.asset.maxWaveHeightM,
-        timeSource: 'scene-clock' as const,
-      }),
-      supportsWaves: false,
-      waveSetGuid: undefined as string | undefined,
-    });
-  }
-  const resolvedPrep = preparation ?? prepareWaterBodyWaves(snapshot);
-  if (resolvedPrep.dependency?.status !== 'valid' || !resolvedPrep.cooked) {
-    return err<WaterError>({
-      code: 'query-data-unavailable',
-      expected: `admitted WaveSet dependency ${snapshot.asset.waveSetGuid}`,
-      hint: 'refresh Body dependency closure',
-      detail: {
-        status: resolvedPrep.dependency?.status ?? 'missing',
-        bodyGeneration: snapshot.sceneGeneration,
-      },
-    });
-  }
-  if (!resolvedPrep.cooked.ok) return resolvedPrep.cooked;
-  const waveSet = resolvedPrep.cooked.value;
-  if (
-    snapshot.asset.maxWaveHeightM <
-    waveSet.maxWaveHeightM + (snapshot.asset.maxWaveHeightOffsetM ?? 0)
-  ) {
-    return invalidWaveSource(
-      'Body maxWaveHeightM covering WaveSet bound and component offset',
-      'increase maxWaveHeightM',
-    );
-  }
-  return ok({
-    waveSet,
-    supportsWaves: waveSet.waves.length > 0,
-    waveSetGuid: snapshot.asset.waveSetGuid,
-  });
-}
-
-export function buildWaterWaveUploadBody(
-  snapshot: WaterBodySnapshot,
-  context: WaterWaveUploadSnapshotContext,
-  preparation?: WaterBodyWavePreparation,
-): Result<WaterWaveUploadBody, WaterError> {
-  if (!validDynamicBounds(context.dynamicBoundsCenterExtentXZ)) {
-    return invalidWaveSource(
-      'finite float32 Zone/view bounds with positive extents',
-      'publish accepted Zone/view bounds',
-    );
-  }
-  if (context.heightSource.kind === 'baked' && !context.bakedGrid) {
     return err({
-      code: 'query-data-unavailable',
-      expected: 'an accepted baked query grid',
-      hint: 'publish baked grid first',
+      code: 'invalid-source',
+      expected: 'valid SimpleGerstnerWaveGeneratorConfig parameters',
+      hint: 'ensure count in [1..4096], positive wavelengths, and non-negative amplitudes/falloffs',
     });
   }
-  const waveResolution = resolveBodyWaveSet(snapshot, preparation);
-  if (!waveResolution.ok) return waveResolution;
+  const config = resolveSimpleGerstnerConfig(waveSource.generatorConfig);
+  const localSeed = new UeRandomStream(waveSource.seed ?? 0);
+  const numWaves = config.count;
+  const outWaves: WaterWaveSource[] = [];
 
-  const localY = localSurfaceHeightM(snapshot.asset);
-  const baseHeightM = (snapshot.worldMatrixM[5] ?? 0) * localY + (snapshot.worldMatrixM[13] ?? 0);
-  const dynamicBounds = context.dynamicBoundsCenterExtentXZ;
-  return ok(
-    Object.freeze({
-      worldId: context.worldId,
-      worldIdentity: context.worldIdentity,
-      bodyGuid: snapshot.guid,
-      ...(waveResolution.value.waveSetGuid
-        ? { waveSetGuid: waveResolution.value.waveSetGuid }
-        : {}),
-      bodyGeneration: snapshot.sceneGeneration,
-      zoneGeneration: snapshot.binding.kind === 'bound' ? snapshot.binding.zoneGeneration : 0,
-      waveSet: waveResolution.value.waveSet,
-      timeSeconds: context.timeSeconds,
-      previousTimeSeconds: context.previousTimeSeconds,
-      baseHeightM,
-      tileOriginWorldXZ: context.tileOriginWorldXZ ?? waterBodyWaveOriginXZ(snapshot),
-      tileLengthM: WATER_WAVE_LWC_TILE_LENGTH_M,
-      heightSource: buildFixedHeightSource(snapshot, context.heightSource),
-      ...(dynamicBounds
-        ? {
-            dynamicBoundsCenterExtentXZ: Object.freeze([...dynamicBounds]) as typeof dynamicBounds,
-          }
-        : {}),
-      ...(context.bakedGrid ? { bakedGrid: context.bakedGrid } : {}),
-      supportsWaves: waveResolution.value.supportsWaves,
-      usesFlatSurfaceHeight: snapshot.asset.type !== 'river',
-      meshEdgeOverlayEnabled: Boolean(context.meshEdgeOverlayEnabled),
-    }),
-  );
+  for (let i = 0; i < numWaves; i++) {
+    // GerstnerWaterWaves.cpp:124 — always consumes 1 FRandRange step per wave even when Randomness == 0
+    const jitter = localSeed.fRandRange(
+      config.randomness * (-1.0 / numWaves),
+      config.randomness * (1.0 / numWaves),
+    );
+    const alpha = clampScalar(1.0 - i / numWaves + jitter, 0.0, 1.0);
+
+    // GerstnerWaterWaves.cpp:129-133 — base wind direction + RotateAngleAxis around UpVector for i > 0
+    let angleDeg = config.windAngleDegrees;
+    if (i > 0) {
+      angleDeg += localSeed.fRandRange(
+        -config.directionAngularSpreadDegrees,
+        config.directionAngularSpreadDegrees,
+      );
+    }
+    const angleRad = angleDeg * DEG_TO_RAD;
+    const directionXZ: Vec2 = Object.freeze([Math.cos(angleRad), Math.sin(angleRad)]);
+
+    // GerstnerWaterWaves.cpp:135-137
+    const wavelengthM = lerpScalar(
+      config.wavelengthMinM,
+      config.wavelengthMaxM,
+      alpha ** config.wavelengthFalloff,
+    );
+    const amplitudeM = Math.max(
+      lerpScalar(config.amplitudeMinM, config.amplitudeMaxM, alpha ** config.amplitudeFalloff),
+      MIN_GENERATED_WAVE_AMPLITUDE_M,
+    );
+    const steepness = lerpScalar(
+      config.largeWaveSteepness,
+      config.smallWaveSteepness,
+      (i / numWaves) ** config.steepnessFalloff,
+    );
+
+    outWaves.push(
+      Object.freeze({
+        directionXZ,
+        wavelengthM,
+        amplitudeM,
+        steepness,
+      }),
+    );
+  }
+
+  return ok(Object.freeze(outWaves));
 }
 
-/** UE 5.8 GerstnerWaveEvaluation::GetWaveAttenuationFactor. */
-export function waterWaveDepthAttenuation(depthM: number, depthMaskM: number): number {
-  return depthMaskM > 0 ? 1 - Math.exp(-Math.max(depthM, 0) / (depthMaskM / 2)) : 1;
-}
-
-interface WavePhaseSample {
-  phase: number;
-  sine: number;
-  cosine: number;
-}
-
-/** UE 5.8 BlendWaveBetweenLWCTiles over 20,971.52 m LWC tiles with 4 m border blend. */
-function sampleLwcWavePhase(
-  worldX: number,
-  worldZ: number,
-  timeSeconds: number,
-  wave: CookedGerstnerWave,
-  sampleOut?: WavePhaseSample,
+/**  UGerstnerWaterWaves::RecomputeWaves (GerstnerWaterWaves.cpp:100-104) — MaxWaveHeight += Params.Amplitude. */
+export function waterWaveAmplitudeBound(
+  waves: readonly Pick<WaterWaveSource, 'amplitudeM'>[],
 ): number {
-  const tileLength = WATER_WAVE_LWC_TILE_LENGTH_M;
-  const tileOffsetX = worldX - Math.floor(worldX / tileLength + 0.5) * tileLength;
-  const tileOffsetZ = worldZ - Math.floor(worldZ / tileLength + 0.5) * tileLength;
-  const waveTime = wave.omegaPerSec * timeSeconds;
-  const phase =
-    (tileOffsetX * wave.directionXZ[0] + tileOffsetZ * wave.directionXZ[1]) * wave.kPerM - waveTime;
-  if (sampleOut) {
-    sampleOut.phase = phase;
-    sampleOut.sine = Math.sin(phase);
-  }
-  let cosine = Math.cos(phase);
-  const borderX = tileLength * 0.5 - Math.abs(tileOffsetX);
-  const borderZ = tileLength * 0.5 - Math.abs(tileOffsetZ);
-  const blendWidth = WATER_WAVE_EDGE_BLEND_WIDTH_M;
-  if (borderX < blendWidth || borderZ < blendWidth) {
-    const alpha =
-      Math.max(0, Math.min(1, borderX / blendWidth)) *
-      Math.max(0, Math.min(1, borderZ / blendWidth));
-    const borderPhase =
-      (borderX * wave.directionXZ[0] + borderZ * wave.directionXZ[1]) * wave.kPerM - waveTime;
-    if (sampleOut) {
-      const borderSin = Math.sin(borderPhase);
-      sampleOut.sine = borderSin + (sampleOut.sine - borderSin) * alpha;
+  let maxWaveHeightM = 0;
+  for (const wave of waves) {
+    if (Number.isFinite(wave.amplitudeM) && wave.amplitudeM > 0) {
+      maxWaveHeightM += wave.amplitudeM;
     }
-    const borderCos = Math.cos(borderPhase);
-    cosine = borderCos + (cosine - borderCos) * alpha;
   }
-  if (sampleOut) sampleOut.cosine = cosine;
-  return cosine;
+  return maxWaveHeightM;
 }
 
-export function evaluateGerstnerWavesGpuForward(
-  input: GerstnerEvaluationInput,
+/**  FGerstnerWave::Recompute() (GerstnerWaterWaves.cpp:14-22) in SI meters. */
+export function recomputeGerstnerWave(source: WaterWaveSource): CookedGerstnerWave {
+  const directionXZ = normalizeDirectionXZ(source.directionXZ);
+  const wavelengthM = Math.max(source.wavelengthM, 1e-6);
+  const amplitudeM = Math.max(source.amplitudeM, 0);
+  const steepness = source.steepness;
+  const dispersionRadPerM = TWO_PI / wavelengthM;
+  const waveVectorXZ: Vec2 = Object.freeze([
+    directionXZ[0] * dispersionRadPerM,
+    directionXZ[1] * dispersionRadPerM,
+  ]);
+  const waveSpeedRadPerSec = Math.sqrt(dispersionRadPerM * WATER_WAVE_GRAVITY_M_PER_SEC2);
+  const wka = amplitudeM * dispersionRadPerM;
+  // GerstnerWaterWaves.cpp:21 — Q = Amplitude * (Steepness / WKA); guarded against 0/0 when Amplitude == 0
+  const qM = amplitudeM > 0 && wka > 0 ? amplitudeM * (steepness / wka) : 0;
+
+  return Object.freeze({
+    directionXZ,
+    wavelengthM,
+    amplitudeM,
+    steepness,
+    dispersionRadPerM,
+    waveVectorXZ,
+    waveSpeedRadPerSec,
+    wka,
+    qM,
+    phaseOffsetRad: 0,
+  });
+}
+
+/**  UGerstnerWaterWaves::RecomputeWaves (GerstnerWaterWaves.cpp:82-105). */
+export function cookGerstnerWaveSet(
+  asset: Pick<WaterWaveSetAsset, 'inputDigest' | 'waves' | 'maxWaveHeightM' | 'timeSource'>,
+  revision?: number,
+): CookedGerstnerWaveSet {
+  const waves = Object.freeze(asset.waves.map(recomputeGerstnerWave));
+  const computedMaxM = waterWaveAmplitudeBound(waves);
+  const maxWaveHeightM = Number.isFinite(asset.maxWaveHeightM)
+    ? Math.max(asset.maxWaveHeightM, computedMaxM)
+    : computedMaxM;
+  return Object.freeze({
+    inputDigest: asset.inputDigest,
+    waves,
+    maxWaveHeightM,
+    timeSource: asset.timeSource,
+    ...(revision === undefined ? {} : { revision }),
+  });
+}
+
+/**  TLargeWorldRenderScalar::MakeTile (LargeWorldRenderPosition.h:30-33) — floor(Value / TileSize + 0.5). */
+export function waterLwcMakeTileScalarM(valueM: number): number {
+  return Math.floor(valueM / WATER_WAVE_LWC_TILE_LENGTH_M + 0.5);
+}
+
+/**  TLargeWorldRenderScalar::GetOffset (LargeWorldRenderPosition.h:73-79) — centered on [-10485.76, +10485.76) m. */
+export function waterLwcTileOffsetScalarM(valueM: number): number {
+  const tile = waterLwcMakeTileScalarM(valueM);
+  return valueM - tile * WATER_WAVE_LWC_TILE_LENGTH_M;
+}
+
+/**  FLargeWorldRenderPosition(InPosition).GetOffset() on horizontal world XZ (GerstnerWaterWaves.cpp:66,73). */
+export function waterLwcTileOffsetXZ(worldXZ: Vec2): Vec2 {
+  return [waterLwcTileOffsetScalarM(worldXZ[0]), waterLwcTileOffsetScalarM(worldXZ[1])];
+}
+
+/**
+ *  BlendWaveBetweenLWCTiles (GerstnerWaveEvaluation.cpp:10-27).
+ * Blends wave sin/cos over 4.0 m on each side of the 20971.52 m LWC tile boundary.
+ */
+function blendWaveBetweenLwcTiles(
+  wave: CookedGerstnerWave,
+  lwcPositionXZ: Vec2,
+  timeSeconds: number,
+  waveSin: number,
+  waveCos: number,
+): readonly [number, number] {
+  const halfTileM = WATER_WAVE_LWC_TILE_LENGTH_M * 0.5;
+  const borderDistX = halfTileM - Math.abs(lwcPositionXZ[0]);
+  const borderDistZ = halfTileM - Math.abs(lwcPositionXZ[1]);
+  if (
+    borderDistX >= WATER_WAVE_EDGE_BLEND_WIDTH_M &&
+    borderDistZ >= WATER_WAVE_EDGE_BLEND_WIDTH_M
+  ) {
+    return [waveSin, waveCos];
+  }
+  const blendAlpha =
+    clampScalar(borderDistX / WATER_WAVE_EDGE_BLEND_WIDTH_M, 0.0, 1.0) *
+    clampScalar(borderDistZ / WATER_WAVE_EDGE_BLEND_WIDTH_M, 0.0, 1.0);
+  const waveTime = wave.waveSpeedRadPerSec * timeSeconds;
+  const blendWavePos =
+    borderDistX * wave.waveVectorXZ[0] + borderDistZ * wave.waveVectorXZ[1] - waveTime;
+  const blendedSin = lerpScalar(Math.sin(blendWavePos), waveSin, blendAlpha);
+  const blendedCos = lerpScalar(Math.cos(blendWavePos), waveCos, blendAlpha);
+  return [blendedSin, blendedCos];
+}
+
+/**
+ *  GerstnerWaveEvaluation::GetWaveOffsetAtPosition (GerstnerWaveEvaluation.cpp:32-55).
+ * Note: InPosition is already in LWC Tile Offset space when called from UGerstnerWaterWaves (blendLwcTiles = true),
+ * or raw world space when called from physics thread FSolverSafeWaterBodyData (blendLwcTiles = false).
+ */
+export function getGerstnerWaveOffsetAtPosition(
+  wave: CookedGerstnerWave,
+  positionXZ: Vec2,
+  timeSeconds: number,
+  blendLwcTiles = false,
+): GerstnerWaveOffsetSample {
+  const waveTime = wave.waveSpeedRadPerSec * timeSeconds;
+  const wavePosition =
+    positionXZ[0] * wave.waveVectorXZ[0] + positionXZ[1] * wave.waveVectorXZ[1] - waveTime;
+  let waveSin = Math.sin(wavePosition);
+  let waveCos = Math.cos(wavePosition);
+
+  if (blendLwcTiles) {
+    [waveSin, waveCos] = blendWaveBetweenLwcTiles(wave, positionXZ, timeSeconds, waveSin, waveCos);
+  }
+
+  const offset1DM = -wave.qM * waveSin;
+  const offsetM: Vec3 = [
+    offset1DM * wave.directionXZ[0],
+    waveCos * wave.amplitudeM,
+    offset1DM * wave.directionXZ[1],
+  ];
+  // GerstnerWaveEvaluation.cpp:52 — vertical normal component set to 0.f on CPU to match material accumulation
+  const normalContributionYUp: Vec3 = [
+    waveSin * wave.wka * wave.directionXZ[0],
+    0,
+    waveSin * wave.wka * wave.directionXZ[1],
+  ];
+  return { offsetM, normalContributionYUp, offset1DM };
+}
+
+/**  GerstnerWaveEvaluation::GetSimpleWaveOffsetAtPosition (GerstnerWaveEvaluation.cpp:57-71). */
+export function getSimpleGerstnerWaveOffsetAtPosition(
+  wave: CookedGerstnerWave,
+  positionXZ: Vec2,
+  timeSeconds: number,
+  blendLwcTiles = false,
+): number {
+  const waveTime = wave.waveSpeedRadPerSec * timeSeconds;
+  const wavePosition =
+    positionXZ[0] * wave.waveVectorXZ[0] + positionXZ[1] * wave.waveVectorXZ[1] - waveTime;
+  let waveCos = Math.cos(wavePosition);
+  if (blendLwcTiles) {
+    [, waveCos] = blendWaveBetweenLwcTiles(wave, positionXZ, timeSeconds, 0, waveCos);
+  }
+  return waveCos * wave.amplitudeM;
+}
+
+function evaluateTwoSampleSteepWave(
+  wave: CookedGerstnerWave,
+  positionXZ: Vec2,
+  timeSeconds: number,
+  firstSample: GerstnerWaveOffsetSample,
+  blendLwcTiles: boolean,
+): readonly [number, Vec3] {
+  // GerstnerWaveEvaluation.cpp:86-123 — two-sample horizontal trochoidal root approximation for Q != 0
+  const waveTime = wave.waveSpeedRadPerSec * timeSeconds;
+  const position1D =
+    positionXZ[0] * wave.waveVectorXZ[0] + positionXZ[1] * wave.waveVectorXZ[1] - waveTime;
+  const rawMod = position1D % TWO_PI;
+  const mappedPosition1D = position1D >= 0 ? rawMod : TWO_PI - Math.abs(rawMod);
+  const onLeftHalf = mappedPosition1D < Math.PI;
+  const signedQM = onLeftHalf ? wave.qM : -wave.qM;
+  const guessPositionXZ: Vec2 = [
+    positionXZ[0] + wave.directionXZ[0] * signedQM,
+    positionXZ[1] + wave.directionXZ[1] * signedQM,
+  ];
+
+  const secondRaw = getGerstnerWaveOffsetAtPosition(
+    wave,
+    guessPositionXZ,
+    timeSeconds,
+    blendLwcTiles,
+  );
+  let firstHeightM = firstSample.offsetM[1];
+  let secondHeightM = secondRaw.offsetM[1];
+  let firstOffset1DM = firstSample.offset1DM;
+  let secondOffset1DM = secondRaw.offset1DM + signedQM;
+  let firstNormal = firstSample.normalContributionYUp;
+  let secondNormal = secondRaw.normalContributionYUp;
+
+  if (!onLeftHalf) {
+    const tmpHeight = firstHeightM;
+    firstHeightM = secondHeightM;
+    secondHeightM = tmpHeight;
+
+    const tmpOffset1D = firstOffset1DM;
+    firstOffset1DM = secondOffset1DM;
+    secondOffset1DM = tmpOffset1D;
+
+    const tmpNormal = firstNormal;
+    firstNormal = secondNormal;
+    secondNormal = tmpNormal;
+  }
+
+  const lerpDenominator = secondOffset1DM - firstOffset1DM;
+  const lerpVal = (0 - firstOffset1DM) / (lerpDenominator > 0 ? lerpDenominator : 1);
+  const finalHeightM = lerpScalar(firstHeightM, secondHeightM, lerpVal);
+  const finalNormal = lerpVec3(firstNormal, secondNormal, lerpVal);
+  return [finalHeightM, finalNormal];
+}
+
+/**
+ *  GerstnerWaveEvaluation::GetWaveHeightAtPosition (GerstnerWaveEvaluation.cpp:73-135)
+ * combined with UGerstnerWaterWaves::GetWaveHeightAtPosition (GerstnerWaterWaves.cpp:63-68) when blendLwcTiles = true,
+ * or FSolverSafeWaterBodyData::GetWaveHeightAtPosition (WaterBodyTypes.cpp:395-399) when blendLwcTiles = false.
+ * Evaluates unattenuated raw wave height and normal in absolute world LWC Tile space.
+ */
+export function evaluateGerstnerWavesCpuFull(
+  waves: readonly CookedGerstnerWave[],
+  worldPositionXZ: Vec2,
+  timeSeconds: number,
+  blendLwcTiles = true,
 ): GerstnerEvaluation {
-  const attenuation = waterWaveDepthAttenuation(input.depthM, input.depthMaskM);
-  const trig: WavePhaseSample = { phase: 0, sine: 0, cosine: 0 };
-  let dispX = 0;
-  let dispY = 0;
-  let dispZ = 0;
-  let velX = 0;
-  let velY = 0;
-  let velZ = 0;
-  let normX = 0;
-  let normY = 0;
-  let normZ = 0;
-  for (const wave of input.waves) {
-    sampleLwcWavePhase(input.positionXZ[0], input.positionXZ[1], input.timeSeconds, wave, trig);
-    const amplitude = wave.amplitudeM * attenuation;
-    const horizontalShift = -wave.gpuQ * amplitude * trig.sine;
-    const horizontalSpeed = wave.gpuQ * amplitude * wave.omegaPerSec * trig.cosine;
-    const [dirX, dirZ] = wave.directionXZ;
-    const slopeAmplitude = amplitude * wave.kPerM;
-    dispX += horizontalShift * dirX;
-    dispY += amplitude * trig.cosine;
-    dispZ += horizontalShift * dirZ;
-    velX += horizontalSpeed * dirX;
-    velY += amplitude * wave.omegaPerSec * trig.sine;
-    velZ += horizontalSpeed * dirZ;
-    normX += trig.sine * slopeAmplitude * dirX;
-    normY +=
-      trig.cosine * wave.steepness * Math.max(0, Math.min(1, (amplitude * 50) / wave.wavelengthM));
-    normZ += trig.sine * slopeAmplitude * dirZ;
-  }
-  const normalLen = Math.hypot(normX, 1 - normY, normZ) || 1;
-  return Object.freeze({
-    displacementM: [dispX, dispY, dispZ] as const,
-    normalYUp: [normX / normalLen, (1 - normY) / normalLen, normZ / normalLen] as const,
-    velocityMPerSec: [velX, velY, velZ] as const,
-  });
-}
+  // GerstnerWaterWaves.cpp:66 vs WaterBodyTypes.cpp:398
+  const evalPositionXZ = blendLwcTiles ? waterLwcTileOffsetXZ(worldPositionXZ) : worldPositionXZ;
+  let waveHeightM = 0;
+  let summedNormalX = 0;
+  let summedNormalY = 0;
+  let summedNormalZ = 0;
 
-/** UE 5.8 GerstnerWaveEvaluation::GetSimpleWaveHeightAtPosition. */
-export function evaluateGerstnerWavesCpuSimple(input: GerstnerEvaluationInput): number {
-  const attenuation = waterWaveDepthAttenuation(input.depthM, input.depthMaskM);
-  let height = 0;
-  for (const wave of input.waves) {
-    height +=
-      wave.amplitudeM *
-      attenuation *
-      sampleLwcWavePhase(input.positionXZ[0], input.positionXZ[1], input.timeSeconds, wave);
-  }
-  return height;
-}
-
-/** UE 5.8 GerstnerWaveEvaluation::GetWaveHeightAtPosition two-sample steepness inversion. */
-export function evaluateGerstnerWavesCpuFull(input: GerstnerEvaluationInput): GerstnerEvaluation {
-  const attenuation = waterWaveDepthAttenuation(input.depthM, input.depthMaskM);
-  const center: WavePhaseSample = { phase: 0, sine: 0, cosine: 0 };
-  const probe: WavePhaseSample = { phase: 0, sine: 0, cosine: 0 };
-  const twoPi = Math.PI * 2;
-  let surfaceHeight = 0;
-  let normalX = 0;
-  let normalZ = 0;
-  let velocityX = 0;
-  let velocityY = 0;
-  let velocityZ = 0;
-
-  for (const wave of input.waves) {
-    sampleLwcWavePhase(input.positionXZ[0], input.positionXZ[1], input.timeSeconds, wave, center);
-    let sine = center.sine;
-    let cosine = center.cosine;
-    const [dirX, dirZ] = wave.directionXZ;
-
-    if (wave.cpuQM !== 0) {
-      const wrappedPhase =
-        center.phase >= 0 ? center.phase % twoPi : twoPi - Math.abs(center.phase % twoPi);
-      const firstHalf = wrappedPhase < Math.PI;
-      const probeStep = firstHalf ? wave.cpuQM : -wave.cpuQM;
-      sampleLwcWavePhase(
-        input.positionXZ[0] + probeStep * dirX,
-        input.positionXZ[1] + probeStep * dirZ,
-        input.timeSeconds,
+  for (const wave of waves) {
+    const firstSample = getGerstnerWaveOffsetAtPosition(
+      wave,
+      evalPositionXZ,
+      timeSeconds,
+      blendLwcTiles,
+    );
+    if (wave.qM !== 0) {
+      const [steepHeightM, steepNormal] = evaluateTwoSampleSteepWave(
         wave,
-        probe,
+        evalPositionXZ,
+        timeSeconds,
+        firstSample,
+        blendLwcTiles,
       );
-      const centerShift = -wave.cpuQM * center.sine;
-      const probeShift = -wave.cpuQM * probe.sine + probeStep;
-      const span = firstHalf ? probeShift - centerShift : centerShift - probeShift;
-      const blend = -(firstHalf ? centerShift : probeShift) / (span > 0 ? span : 1);
-      const left = firstHalf ? center : probe;
-      const right = firstHalf ? probe : center;
-      sine = left.sine + (right.sine - left.sine) * blend;
-      cosine = left.cosine + (right.cosine - left.cosine) * blend;
+      waveHeightM += steepHeightM;
+      summedNormalX += steepNormal[0];
+      summedNormalY += steepNormal[1];
+      summedNormalZ += steepNormal[2];
+    } else {
+      waveHeightM += firstSample.offsetM[1];
+      summedNormalX += firstSample.normalContributionYUp[0];
+      summedNormalY += firstSample.normalContributionYUp[1];
+      summedNormalZ += firstSample.normalContributionYUp[2];
     }
-
-    const amplitude = wave.amplitudeM * attenuation;
-    const slope = sine * wave.amplitudeM * wave.kPerM;
-    const horizontalSpeed = wave.cpuQM * attenuation * wave.omegaPerSec * cosine;
-    surfaceHeight += amplitude * cosine;
-    normalX += slope * dirX;
-    normalZ += slope * dirZ;
-    velocityX += horizontalSpeed * dirX;
-    velocityY += amplitude * wave.omegaPerSec * sine;
-    velocityZ += horizontalSpeed * dirZ;
   }
 
-  const normalLen = Math.hypot(normalX, 1, normalZ);
-  return Object.freeze({
-    displacementM: [0, surfaceHeight, 0] as const,
-    normalYUp: [normalX / normalLen, 1 / normalLen, normalZ / normalLen] as const,
-    velocityMPerSec: [velocityX, velocityY, velocityZ] as const,
-  });
+  // GerstnerWaveEvaluation.cpp:131-132 — SummedNormal.Y_up = 1.0f - SummedNormal.Y_up; OutNormal = GetSafeNormal()
+  const finalizedY = 1.0 - summedNormalY;
+  const normalYUp = getSafeNormalVec3([summedNormalX, finalizedY, summedNormalZ]);
+  return { heightM: waveHeightM, normalYUp };
 }
 
-function validBakedGrid(grid: WaterBakedQueryGrid | undefined): grid is WaterBakedQueryGrid {
-  if (
-    !grid ||
-    !Number.isSafeInteger(grid.width) ||
-    !Number.isSafeInteger(grid.height) ||
-    grid.width < 3 ||
-    grid.height < 3 ||
-    grid.width * grid.height * 4 !== grid.samples.length ||
-    grid.spacingXZ[0] <= 0 ||
-    grid.spacingXZ[1] <= 0 ||
-    !gpuFinite(grid.originXZ[0]) ||
-    !gpuFinite(grid.originXZ[1]) ||
-    !gpuFinite(grid.originY) ||
-    !gpuFinite(grid.spacingXZ[0]) ||
-    !gpuFinite(grid.spacingXZ[1])
-  ) {
-    return false;
+/**
+ *  GerstnerWaveEvaluation::GetSimpleWaveHeightAtPosition (GerstnerWaveEvaluation.cpp:137-147)
+ * & UGerstnerWaterWaves::GetSimpleWaveHeightAtPosition (GerstnerWaterWaves.cpp:70-75, blendLwcTiles = true)
+ * & FSolverSafeWaterBodyData::GetSimpleWaveHeightAtPosition (WaterBodyTypes.cpp:401-405, blendLwcTiles = false).
+ */
+export function evaluateGerstnerWavesCpuSimple(
+  waves: readonly CookedGerstnerWave[],
+  worldPositionXZ: Vec2,
+  timeSeconds: number,
+  blendLwcTiles = true,
+): number {
+  const evalPositionXZ = blendLwcTiles ? waterLwcTileOffsetXZ(worldPositionXZ) : worldPositionXZ;
+  let waveHeightM = 0;
+  for (const wave of waves) {
+    waveHeightM += getSimpleGerstnerWaveOffsetAtPosition(
+      wave,
+      evalPositionXZ,
+      timeSeconds,
+      blendLwcTiles,
+    );
   }
-  for (let i = 0; i < grid.samples.length; i++) {
-    if (!gpuFinite(grid.samples[i])) return false;
-  }
-  return true;
+  return waveHeightM;
 }
 
-function validHeightSource(source: WaterBodyHeightSource | undefined): boolean {
-  if (
-    !source ||
-    !finiteVec(source.fixedVelocityXZ, 2) ||
-    !finite(source.fixedHeightM) ||
-    !nonnegative(source.fixedDepthM)
-  ) {
-    return false;
+/**
+ *  GerstnerWaveEvaluation::GetWaveAttenuationFactor (GerstnerWaveEvaluation.cpp:149-153).
+ * Pure depth dampening formula without multiplying saturate(NumWaves).
+ */
+export function waterWaveDepthAttenuation(
+  waterDepthM: number,
+  targetWaveMaskDepthM: number = WATER_WAVE_DEFAULT_TARGET_MASK_DEPTH_M,
+): number {
+  if (targetWaveMaskDepthM <= 0) return 1.0;
+  const strengthCoefficient = Math.exp(-Math.max(waterDepthM, 0.0) / (targetWaveMaskDepthM / 2.0));
+  return clampScalar(1.0 - strengthCoefficient, 0.0, 1.0);
+}
+
+/**
+ *  WaterBody::IsWaveSupported() (WaterBodyComponent.cpp:156-159):
+ * Lake, Ocean, and Custom (EWaterBodyType::Transition) support waves; River does not.
+ */
+export function isWaterBodyWaveSupported(bodyType: WaterBodyType): boolean {
+  return bodyType === 'lake' || bodyType === 'ocean' || bodyType === 'custom';
+}
+
+/**
+ *  WaterBody::GetMaxWaveHeight() (WaterBodyComponent.cpp:2054-2057):
+ * (HasWaves() ? GetWaterWaves()->GetMaxWaveHeight() : 0.0f) + MaxWaveHeightOffset
+ */
+export function waterBodyMaxWaveHeightM(
+  bodyType: WaterBodyType,
+  waveSet: Pick<CookedGerstnerWaveSet, 'maxWaveHeightM'> | undefined,
+  maxWaveHeightOffsetM = 0,
+): number {
+  const hasWaves = isWaterBodyWaveSupported(bodyType) && waveSet !== undefined;
+  const rawMaxM = hasWaves ? waveSet.maxWaveHeightM : 0;
+  return rawMaxM + (Number.isFinite(maxWaveHeightOffsetM) ? maxWaveHeightOffsetM : 0);
+}
+
+export interface EvaluateWaterBodyWaveInfoInput {
+  readonly bodyType: WaterBodyType;
+  readonly waveSet: CookedGerstnerWaveSet | undefined;
+  readonly worldPositionXZ: Vec2;
+  readonly waterDepthM: number;
+  readonly referenceTimeSeconds: number;
+  readonly targetWaveMaskDepthM?: number;
+  readonly maxWaveHeightOffsetM?: number;
+  readonly simpleWaves?: boolean;
+  /** True for game-thread WaterBody queries; false for physics-thread FSolverSafeWaterBodyData. */
+  readonly blendLwcTiles?: boolean;
+  readonly initialAttenuationFactor?: number;
+  readonly planeNormalYUp?: Vec3;
+}
+
+/**
+ * Implementation of WaterBody::GetWaveInfoAtPosition (WaterBodyComponent.cpp:2012-2052)
+ * and FSolverSafeWaterBodyData::GetWaveInfoAtPosition (WaterBodyTypes.cpp:412-450):
+ * - Evaluates unattenuated wave sum first;
+ * - Scales Height and MaxHeight by AttenuationFactor outside the wave loop;
+ * - Attenuates Normal via Lerp(InOutWaveInfo.Normal, ComputedNormal, AttenuationFactor) with ZERO secondary renormalization.
+ */
+export function evaluateWaterBodyWaveInfoAtPosition(
+  input: EvaluateWaterBodyWaveInfoInput,
+): WaterWaveInfo | null {
+  if (!isWaterBodyWaveSupported(input.bodyType) || input.waveSet === undefined) {
+    return null;
   }
-  return (
-    source.kind === 'fixed' ||
-    ((source.kind === 'water-info' || source.kind === 'baked') &&
-      u32(source.zoneIndex) &&
-      u32(source.slice))
+  const targetDepthM = input.targetWaveMaskDepthM ?? WATER_WAVE_DEFAULT_TARGET_MASK_DEPTH_M;
+  const maxWaveHeightM = waterBodyMaxWaveHeightM(
+    input.bodyType,
+    input.waveSet,
+    input.maxWaveHeightOffsetM ?? 0,
   );
-}
+  const baseNormal = input.planeNormalYUp ?? UP_VECTOR_Y;
+  const attenuationFactor =
+    (input.initialAttenuationFactor ?? 1.0) *
+    waterWaveDepthAttenuation(input.waterDepthM, targetDepthM);
 
-function validUploadWaveSet(waveSet: CookedGerstnerWaveSet): boolean {
-  return (
-    nonnegative(waveSet.depthMaskM) &&
-    nonnegative(waveSet.maxWaveHeightM) &&
-    Boolean(waveSet.inputDigest) &&
-    waveSet.waves.every(validCookedWave)
-  );
-}
+  const waveInfo: WaterWaveInfo = {
+    referenceTimeSeconds: input.referenceTimeSeconds,
+    attenuationFactor,
+    heightM: 0,
+    maxHeightM: 0,
+    normalYUp: baseNormal,
+  };
 
-function validUploadBody(body: WaterWaveUploadBody): boolean {
-  return (
-    Number.isSafeInteger(body.worldId) &&
-    body.worldId >= 0 &&
-    Boolean(body.worldIdentity && body.bodyGuid) &&
-    u32(body.bodyGeneration) &&
-    u32(body.zoneGeneration) &&
-    (!body.supportsWaves || Boolean(body.waveSetGuid)) &&
-    body.tileLengthM === WATER_WAVE_LWC_TILE_LENGTH_M &&
-    validUploadWaveSet(body.waveSet) &&
-    gpuFinite(body.timeSeconds) &&
-    gpuFinite(body.previousTimeSeconds) &&
-    gpuFinite(body.baseHeightM) &&
-    gpuFinite(body.tileOriginWorldXZ[0]) &&
-    gpuFinite(body.tileOriginWorldXZ[1]) &&
-    validHeightSource(body.heightSource) &&
-    validDynamicBounds(body.dynamicBoundsCenterExtentXZ)
-  );
-}
-
-function collectSharedWaveSets(
-  orderedBodies: readonly WaterWaveUploadBody[],
-  ownerKeyOf: (body: WaterWaveUploadBody) => string,
-) {
-  const seenOwners = new Set<string>();
-  const sharedSets = new Map<string, { waveSet: CookedGerstnerWaveSet; firstWave: number }>();
-  for (const body of orderedBodies) {
-    const ownerKey = ownerKeyOf(body);
-    if (seenOwners.has(ownerKey)) {
-      return invalidWaveSource(
-        'unique World/body owner keys in a wave upload view',
-        'deduplicate scene body identities',
+  if (attenuationFactor > 0.0) {
+    waveInfo.maxHeightM = maxWaveHeightM * attenuationFactor;
+    const blendLwcTiles = input.blendLwcTiles ?? true;
+    let rawWaveHeightM: number;
+    if (input.simpleWaves === true) {
+      rawWaveHeightM = evaluateGerstnerWavesCpuSimple(
+        input.waveSet.waves,
+        input.worldPositionXZ,
+        input.referenceTimeSeconds,
+        blendLwcTiles,
       );
-    }
-    seenOwners.add(ownerKey);
-    if (!body.supportsWaves) continue;
-    const waveSetKey = `${body.waveSetGuid}:${body.waveSet.inputDigest}`;
-    const existing = sharedSets.get(waveSetKey);
-    if (
-      existing &&
-      (existing.waveSet.waves.length !== body.waveSet.waves.length ||
-        existing.waveSet.maxWaveHeightM !== body.waveSet.maxWaveHeightM)
-    ) {
-      return invalidWaveSource(
-        'one immutable cooked WaveSet closure per WaveSet GUID and digest',
-        'reconcile shared WaveSet references',
+    } else {
+      const full = evaluateGerstnerWavesCpuFull(
+        input.waveSet.waves,
+        input.worldPositionXZ,
+        input.referenceTimeSeconds,
+        blendLwcTiles,
       );
+      rawWaveHeightM = full.heightM;
+      // WaterBodyComponent.cpp:2040-2044 — Lerp without re-normalizing
+      const lerpedNormal = lerpVec3(waveInfo.normalYUp, full.normalYUp, attenuationFactor);
+      const isZero = lerpedNormal[0] === 0 && lerpedNormal[1] === 0 && lerpedNormal[2] === 0;
+      if (!isZero) {
+        waveInfo.normalYUp = lerpedNormal;
+      }
     }
-    if (!existing) sharedSets.set(waveSetKey, { waveSet: body.waveSet, firstWave: 0 });
+    waveInfo.heightM = rawWaveHeightM * attenuationFactor;
   }
+
+  return waveInfo;
+}
+
+export interface WaterWaveUploadBody {
+  readonly bodyKey: string;
+  readonly bodyType: WaterBodyType;
+  /** 1-based GPU WaterBodyIndex (index 0 in waterBodyData is the reserved null entry). */
+  readonly bodyRenderIndex?: number;
+  readonly waterZoneIndex: number;
+  readonly bodyFlags: number;
+  readonly targetWaveMaskDepthM: number;
+  readonly fixedZHeightM: number;
+  readonly fixedWaterDepthM: number;
+  readonly maxFlowVelocityMPerSec?: number;
+  readonly fixedVelocityMPerSec: Vec3;
+  readonly zOffsetM?: number;
+  readonly maxWaveHeightOffsetM?: number;
+  readonly timeSeconds: number;
+  readonly prevTimeSeconds: number;
+  readonly waveSet?: CookedGerstnerWaveSet;
+}
+
+export interface WaterWaveUploadBodyPlacement {
+  readonly bodyKey: string;
+  readonly bodyRenderIndex: number;
+  readonly waveDataIndex: number;
+  readonly numWaves: number;
+  readonly effectiveMaxWaveHeightM: number;
+}
+
+export interface WaterWaveUploadPlan {
+  readonly bodyCount: number;
+  readonly totalWaves: number;
+  /** 64 bytes (16 x 32-bit words) per WaterBodyData row; row 0 is the zeroed null slot. */
+  readonly bodyDataBytes: Uint8Array;
+  /** 32 bytes (8 x float32) per deduplicated FGerstnerWaveData entry (at least 1 zeroed row). */
+  readonly waveDataBytes: Uint8Array;
+  readonly placementsByKey: ReadonlyMap<string, WaterWaveUploadBodyPlacement>;
+}
+
+function writeBodyGpuRow(
+  intView: Int32Array,
+  floatView: Float32Array,
+  rowIndex: number,
+  body: WaterWaveUploadBody,
+  waveDataIndex: number,
+  numWaves: number,
+  effectiveMaxWaveHeightM: number,
+): void {
+  const baseWord = rowIndex * 16;
+  // header: vec4<i32> (waterZoneIndex, waveDataIndex, numWaves, bodyFlags)
+  intView[baseWord + 0] = Math.trunc(body.waterZoneIndex);
+  intView[baseWord + 1] = waveDataIndex;
+  intView[baseWord + 2] = numWaves;
+  intView[baseWord + 3] = Math.trunc(body.bodyFlags);
+
+  // depthsAndHeight: vec4<f32> (targetWaveMaskDepthM, fixedZHeightM, fixedWaterDepthM, maxFlowVelocityMPerSec)
+  floatView[baseWord + 4] = body.targetWaveMaskDepthM;
+  floatView[baseWord + 5] = body.fixedZHeightM;
+  floatView[baseWord + 6] = body.fixedWaterDepthM;
+  floatView[baseWord + 7] = body.maxFlowVelocityMPerSec ?? WATER_INFO_MAX_FLOW_VELOCITY_M_PER_SEC;
+
+  // fixedVelocityAndZOffset: vec4<f32> (fixedVelocityX, fixedVelocityY, fixedVelocityZ, zOffsetM)
+  floatView[baseWord + 8] = body.fixedVelocityMPerSec[0];
+  floatView[baseWord + 9] = body.fixedVelocityMPerSec[1];
+  floatView[baseWord + 10] = body.fixedVelocityMPerSec[2];
+  floatView[baseWord + 11] = body.zOffsetM ?? 0;
+
+  // timeAndMask: vec4<f32> (timeSeconds, prevTimeSeconds, effectiveMaxWaveHeightM, 0) — ABI-1 (cook.ts:1145)
+  floatView[baseWord + 12] = body.timeSeconds;
+  floatView[baseWord + 13] = body.prevTimeSeconds;
+  floatView[baseWord + 14] = effectiveMaxWaveHeightM;
+  floatView[baseWord + 15] = 0;
+}
+
+function waveSetDedupKey(waveSet: CookedGerstnerWaveSet): string {
+  return `${waveSet.inputDigest}@${waveSet.revision ?? 0}:${waveSet.waves.length}`;
+}
+
+/**
+ * Implementation of Water view orchestrator::UpdateGPUBuffers WaterBodyData + deduplicated WaveData packing
+ * (WaterViewExtension.cpp:225-335).
+ */
+export function buildWaterWaveUploadPlan(
+  bodies: readonly WaterWaveUploadBody[],
+): Result<WaterWaveUploadPlan, WaterError> {
+  let maxBodyIndex = 0;
+  for (let i = 0; i < bodies.length; i++) {
+    const body = bodies[i];
+    if (!body) continue;
+    const assigned = body.bodyRenderIndex ?? i + 1;
+    if (assigned > maxBodyIndex) maxBodyIndex = assigned;
+  }
+
+  const rowCount = Math.max(1, maxBodyIndex + 1);
+  const bodyBuffer = new ArrayBuffer(rowCount * WATER_BODY_DATA_STRIDE_BYTES);
+  const bodyIntView = new Int32Array(bodyBuffer);
+  const bodyFloatView = new Float32Array(bodyBuffer);
+
+  // Row 0 default safety constants
+  bodyIntView[0] = -1;
+  bodyFloatView[4] = WATER_WAVE_DEFAULT_TARGET_MASK_DEPTH_M;
+  bodyFloatView[6] = WATER_WAVE_DEFAULT_FIXED_DEPTH_M;
+  bodyFloatView[7] = WATER_INFO_MAX_FLOW_VELOCITY_M_PER_SEC;
+
+  const dedupedWaveOffsets = new Map<string, { readonly start: number; readonly count: number }>();
   const packedWaves: CookedGerstnerWave[] = [];
-  for (const [waveSetKey, entry] of [...sharedSets].sort(([a], [b]) => a.localeCompare(b))) {
-    if (entry.waveSet.waves.length > WATER_WAVE_UPLOAD_CAPACITY) {
-      return err<WaterError>({
-        code: 'wave-upload-capacity-exceeded',
-        expected: `<= ${WATER_WAVE_UPLOAD_CAPACITY} waves`,
-        hint: 'reduce WaveSet wave count',
-        detail: { waveSetKey },
-      });
+  const placementsByKey = new Map<string, WaterWaveUploadBodyPlacement>();
+
+  for (let i = 0; i < bodies.length; i++) {
+    const body = bodies[i];
+    if (!body) continue;
+    const rowIndex = Math.max(1, Math.trunc(body.bodyRenderIndex ?? i + 1));
+    const supportsWaves = isWaterBodyWaveSupported(body.bodyType);
+    const waveSet = supportsWaves ? body.waveSet : undefined;
+
+    let waveDataIndex = 0;
+    let numWaves = 0;
+    if (waveSet !== undefined && waveSet.waves.length > 0) {
+      const dedupKey = waveSetDedupKey(waveSet);
+      let existing = dedupedWaveOffsets.get(dedupKey);
+      if (existing === undefined) {
+        const clampedCount = Math.min(waveSet.waves.length, WATER_WAVE_UPLOAD_CAPACITY);
+        if (packedWaves.length + clampedCount > WATER_WAVE_UPLOAD_CAPACITY * 16) {
+          return err({
+            code: 'wave-upload-capacity-exceeded',
+            expected: 'deduplicated Gerstner wave buffer within GPU capacity',
+            hint: 'share WaterWaveSet assets across bodies with identical spectra',
+          });
+        }
+        const start = packedWaves.length;
+        for (let w = 0; w < clampedCount; w++) {
+          const wave = waveSet.waves[w];
+          if (wave) packedWaves.push(wave);
+        }
+        existing = { start, count: packedWaves.length - start };
+        dedupedWaveOffsets.set(dedupKey, existing);
+      }
+      waveDataIndex = existing.start;
+      numWaves = existing.count;
     }
-    entry.firstWave = packedWaves.length;
-    packedWaves.push(...entry.waveSet.waves);
-  }
-  return ok({ sharedSets, packedWaves });
-}
 
-function writeF32(view: DataView, byteOffset: number, ...values: readonly number[]): void {
-  for (let i = 0; i < values.length; i++) {
-    view.setFloat32(byteOffset + i * 4, values[i] ?? 0, true);
-  }
-}
-
-function writeU32(view: DataView, byteOffset: number, ...values: readonly number[]): void {
-  for (let i = 0; i < values.length; i++) {
-    view.setUint32(byteOffset + i * 4, values[i] ?? 0, true);
-  }
-}
-
-function packBodyDataBuffer(rows: readonly WaterBodyData[]): Uint8Array {
-  const buffer = new Uint8Array(rows.length * WATER_BODY_DATA_STRIDE_BYTES);
-  const view = new DataView(buffer.buffer);
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i] as WaterBodyData;
-    const base = i * WATER_BODY_DATA_STRIDE_BYTES;
-    const hs = row.heightSource;
-    writeU32(view, base, row.firstWave, row.waveCount, row.bodyGeneration, row.flags);
-    writeF32(
-      view,
-      base + 16,
-      row.timeSeconds,
-      row.previousTimeSeconds,
-      row.depthMaskM,
-      row.maxWaveHeightM,
+    const effectiveMaxWaveHeightM = waterBodyMaxWaveHeightM(
+      body.bodyType,
+      waveSet,
+      body.maxWaveHeightOffsetM ?? 0,
     );
-    writeF32(view, base + 32, row.tileOriginHighXZ[0], row.tileOriginHighXZ[1]);
-    writeF32(view, base + 48, row.tileOriginLowXZ[0], row.tileOriginLowXZ[1]);
-    writeF32(view, base + 64, row.tileLengthM, row.edgeBlendWidthM, row.baseHeightM);
-    writeF32(
-      view,
-      base + 80,
-      hs.fixedHeightM,
-      hs.fixedDepthM,
-      hs.fixedVelocityXZ[0],
-      hs.fixedVelocityXZ[1],
-    );
-    writeU32(
-      view,
-      base + 96,
-      (row.flags & 1) | (HEIGHT_KIND_CODE[hs.kind] << 1),
-      hs.kind === 'fixed' ? 0 : hs.zoneIndex,
-      hs.kind === 'fixed' ? 0 : hs.slice,
-    );
-    if (row.dynamicBoundsCenterExtentXZ) {
-      writeF32(view, base + 112, ...row.dynamicBoundsCenterExtentXZ);
-    }
-  }
-  return buffer;
-}
 
-function packWaveDataBuffer(packedWaves: readonly CookedGerstnerWave[]): Uint8Array {
-  const waveBuffer = new Uint8Array(packedWaves.length * WATER_GERSTNER_WAVE_STRIDE_BYTES);
-  const view = new DataView(waveBuffer.buffer);
+    writeBodyGpuRow(
+      bodyIntView,
+      bodyFloatView,
+      rowIndex,
+      body,
+      waveDataIndex,
+      numWaves,
+      effectiveMaxWaveHeightM,
+    );
+
+    placementsByKey.set(body.bodyKey, {
+      bodyKey: body.bodyKey,
+      bodyRenderIndex: rowIndex,
+      waveDataIndex,
+      numWaves,
+      effectiveMaxWaveHeightM,
+    });
+  }
+
+  const waveRowCount = Math.max(1, packedWaves.length);
+  const waveBuffer = new ArrayBuffer(waveRowCount * WATER_GERSTNER_WAVE_STRIDE_BYTES);
+  const waveFloatView = new Float32Array(waveBuffer);
   for (let i = 0; i < packedWaves.length; i++) {
-    const w = packedWaves[i] as CookedGerstnerWave;
-    writeF32(
-      view,
-      i * WATER_GERSTNER_WAVE_STRIDE_BYTES,
-      w.directionXZ[0],
-      w.directionXZ[1],
-      w.amplitudeM,
-      w.wavelengthM,
-      w.steepness,
-      w.kPerM,
-      w.omegaPerSec,
-      w.gpuQ,
-      w.cpuQM,
-      w.maxHeightM,
-    );
+    const wave = packedWaves[i];
+    if (!wave) continue;
+    const base = i * 8;
+    // WaterViewExtension.cpp:149-161 — FGerstnerWaveData (Direction.xy, WaveLength, Amplitude, Steepness, pad[3])
+    waveFloatView[base + 0] = wave.directionXZ[0];
+    waveFloatView[base + 1] = wave.directionXZ[1];
+    waveFloatView[base + 2] = wave.wavelengthM;
+    waveFloatView[base + 3] = wave.amplitudeM;
+    waveFloatView[base + 4] = wave.steepness;
+    waveFloatView[base + 5] = 0;
+    waveFloatView[base + 6] = 0;
+    waveFloatView[base + 7] = 0;
   }
-  return waveBuffer;
-}
 
-function packBakedQueryGrids(orderedBodies: readonly WaterWaveUploadBody[]) {
-  const descriptorBuffer = new Uint8Array(
-    Math.max(1, orderedBodies.length) * WATER_BAKED_DESCRIPTOR_STRIDE_BYTES,
-  );
-  const view = new DataView(descriptorBuffer.buffer);
-  let totalSampleFloats = 0;
-  for (const body of orderedBodies) {
-    if (!body.bakedGrid && body.heightSource.kind !== 'baked') continue;
-    if (!validBakedGrid(body.bakedGrid)) {
-      return invalidWaveSource('a finite, dimensionally valid Baked grid', 'publish a valid grid');
-    }
-    totalSampleFloats += body.bakedGrid.samples.length;
-  }
-  const contiguousSamples = new Float32Array(totalSampleFloats);
-  const bakedSources: WaterBakedUploadSource[] = [];
-  let floatCursor = 0;
-  for (let bodyIndex = 0; bodyIndex < orderedBodies.length; bodyIndex++) {
-    const body = orderedBodies[bodyIndex] as WaterWaveUploadBody;
-    const grid = body.bakedGrid;
-    if (!grid) continue;
-    const cellCount = grid.width * grid.height;
-    const cellOffset = floatCursor >>> 2;
-    const base = bodyIndex * WATER_BAKED_DESCRIPTOR_STRIDE_BYTES;
-    writeF32(
-      view,
-      base,
-      grid.originXZ[0],
-      grid.originXZ[1],
-      grid.spacingXZ[0],
-      grid.spacingXZ[1],
-      grid.originY,
-    );
-    writeU32(view, base + 32, grid.width, grid.height, cellOffset, 1);
-    contiguousSamples.set(grid.samples, floatCursor);
-    floatCursor += grid.samples.length;
-    bakedSources.push(
-      Object.freeze({
-        bodyIndex,
-        worldIdentity: body.worldIdentity,
-        bodyGuid: body.bodyGuid,
-        bodyGeneration: body.bodyGeneration,
-        zoneGeneration: body.zoneGeneration,
-        descriptorRange: [base, base + WATER_BAKED_DESCRIPTOR_STRIDE_BYTES] as const,
-        sampleRange: [cellOffset * 16, (cellOffset + cellCount) * 16] as const,
-      }),
-    );
-  }
   return ok({
-    descriptorBuffer,
-    samplesBuffer: new Uint8Array(contiguousSamples.buffer),
-    bakedSources: Object.freeze(bakedSources),
+    bodyCount: bodies.length,
+    totalWaves: packedWaves.length,
+    bodyDataBytes: new Uint8Array(bodyBuffer),
+    waveDataBytes: new Uint8Array(waveBuffer),
+    placementsByKey,
   });
 }
-
-export function buildWaterWaveUploadPlan(bodies: readonly WaterWaveUploadBody[]) {
-  if (!bodies.every(validUploadBody)) {
-    return invalidWaveSource(
-      'valid per-view body snapshots, finite LWC inputs and height sources',
-      'reconcile body ownership',
-    );
-  }
-  const ownerKeyOf = (body: WaterWaveUploadBody): string =>
-    waterBodyOwnerKey(body.worldIdentity, body.bodyGuid, body.bodyGeneration, body.zoneGeneration);
-  const orderedBodies = [...bodies].sort((a, b) => ownerKeyOf(a).localeCompare(ownerKeyOf(b)));
-  const collected = collectSharedWaveSets(orderedBodies, ownerKeyOf);
-  if (!collected.ok) return collected;
-  const packedBaked = packBakedQueryGrids(orderedBodies);
-  if (!packedBaked.ok) return packedBaked;
-
-  const { sharedSets, packedWaves } = collected.value;
-  const bodyData: WaterBodyData[] = [];
-  const bodyIndices = new Map<string, number>();
-  const bodyZoneGenerations = new Map<string, number>();
-
-  for (const body of orderedBodies) {
-    const sharedEntry = body.supportsWaves
-      ? sharedSets.get(`${body.waveSetGuid}:${body.waveSet.inputDigest}`)
-      : undefined;
-    const highX = Math.floor(body.tileOriginWorldXZ[0] / body.tileLengthM + 0.5) * body.tileLengthM;
-    const highZ = Math.floor(body.tileOriginWorldXZ[1] / body.tileLengthM + 0.5) * body.tileLengthM;
-    const lowX = body.tileOriginWorldXZ[0] - highX;
-    const lowZ = body.tileOriginWorldXZ[1] - highZ;
-    if (!gpuFinite(highX) || !gpuFinite(highZ) || !gpuFinite(lowX) || !gpuFinite(lowZ)) {
-      return invalidWaveSource('float32 LWC tile origin parts', 'rebase view origin');
-    }
-    const ownerKey = ownerKeyOf(body);
-    bodyIndices.set(ownerKey, bodyData.length);
-    bodyZoneGenerations.set(ownerKey, body.zoneGeneration);
-    const flags =
-      Number(body.supportsWaves) |
-      (Number(body.usesFlatSurfaceHeight) << 1) |
-      (Number(body.meshEdgeOverlayEnabled) << 2);
-    const dynamicBounds = body.dynamicBoundsCenterExtentXZ;
-    bodyData.push(
-      Object.freeze({
-        firstWave: sharedEntry ? sharedEntry.firstWave : packedWaves.length,
-        waveCount: sharedEntry ? sharedEntry.waveSet.waves.length : 0,
-        bodyGeneration: body.bodyGeneration,
-        flags,
-        timeSeconds: body.timeSeconds,
-        previousTimeSeconds: body.previousTimeSeconds,
-        depthMaskM: body.waveSet.depthMaskM,
-        maxWaveHeightM: body.waveSet.maxWaveHeightM,
-        tileOriginHighXZ: [highX, highZ] as const,
-        tileOriginLowXZ: [lowX, lowZ] as const,
-        tileLengthM: body.tileLengthM,
-        edgeBlendWidthM: WATER_WAVE_EDGE_BLEND_WIDTH_M,
-        baseHeightM: body.baseHeightM,
-        heightSource: body.heightSource,
-        ...(dynamicBounds
-          ? {
-              dynamicBoundsCenterExtentXZ: Object.freeze([
-                ...dynamicBounds,
-              ]) as typeof dynamicBounds,
-            }
-          : {}),
-      }),
-    );
-  }
-
-  return ok(
-    Object.freeze({
-      bodyData: Object.freeze(bodyData) as readonly WaterBodyData[],
-      waves: Object.freeze(packedWaves) as readonly CookedGerstnerWave[],
-      bodyBuffer: packBodyDataBuffer(bodyData),
-      waveBuffer: packWaveDataBuffer(packedWaves),
-      bodyIndices: bodyIndices as ReadonlyMap<string, number>,
-      bodyZoneGenerations: bodyZoneGenerations as ReadonlyMap<string, number>,
-      bakedDescriptorBuffer: packedBaked.value.descriptorBuffer,
-      bakedSamplesBuffer: packedBaked.value.samplesBuffer,
-      bakedSources: packedBaked.value.bakedSources,
-    }),
-  );
-}
-
-export type WaterWaveUploadPlan = Extract<
-  ReturnType<typeof buildWaterWaveUploadPlan>,
-  { ok: true }
->['value'];

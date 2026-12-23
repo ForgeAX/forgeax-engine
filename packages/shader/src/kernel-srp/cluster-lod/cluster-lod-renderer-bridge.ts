@@ -52,6 +52,9 @@ export interface ResolvedClusterLodConfig {
   readonly tierSafetyMultiplier?: number | undefined;
   readonly motionHistoryMode?: ClusterLodMotionHistoryMode | undefined;
   readonly cpuSelectionMode?: ClusterLodCpuSelectionMode | undefined;
+  readonly pooledIndexBytesPerRow?: number | undefined;
+  readonly shareTierIndexHeadroom?: boolean | undefined;
+  readonly compactVisibleReferences?: boolean | undefined;
   readonly twoPassOcclusion?: boolean | undefined;
   readonly gpuTraversalMode?: ClusterLodGpuTraversalMode | undefined;
   readonly maxVisibleClustersOverride?: number | undefined;
@@ -82,6 +85,9 @@ export function resolveClusterLodConfig(
     tierSafetyMultiplier: opt.tierSafetyMultiplier,
     motionHistoryMode: opt.motionHistoryMode,
     cpuSelectionMode: opt.cpuSelectionMode,
+    pooledIndexBytesPerRow: opt.pooledIndexBytesPerRow,
+    shareTierIndexHeadroom: opt.shareTierIndexHeadroom,
+    compactVisibleReferences: opt.compactVisibleReferences,
     twoPassOcclusion: opt.twoPassOcclusion,
     gpuTraversalMode: opt.gpuTraversalMode,
     maxVisibleClustersOverride: opt.maxVisibleClustersOverride,
@@ -439,6 +445,9 @@ export function prepareClusterLodFramePlans(args: {
       tierSafetyMultiplier: args.cfg.tierSafetyMultiplier,
       motionHistoryMode: args.cfg.motionHistoryMode,
       cpuSelectionMode: args.cfg.cpuSelectionMode,
+      pooledIndexBytesPerRow: args.cfg.pooledIndexBytesPerRow,
+      shareTierIndexHeadroom: args.cfg.shareTierIndexHeadroom,
+      compactVisibleReferences: args.cfg.compactVisibleReferences,
       twoPassOcclusion: args.cfg.twoPassOcclusion,
       gpuTraversalMode: args.cfg.gpuTraversalMode,
       maxVisibleClustersOverride: args.cfg.maxVisibleClustersOverride,
@@ -568,7 +577,17 @@ export class RendererClusterLodState {
       requestedVisibilityBuffer: input.visibilityBuffer === true,
     };
     return this.prepareFrame({
-      clusterLodOpt: input.clusterLod,
+      // Visibility and routing overlays address static ranges before GPU selection.
+      clusterLodOpt:
+        typeof input.clusterLod === 'object' &&
+        input.clusterLod.pooledIndexBytesPerRow !== undefined &&
+        (input.visibilityBuffer || input.geometryRoutingDebug || input.clusterLodDebug)
+          ? {
+              ...input.clusterLod,
+              pooledIndexBytesPerRow: undefined,
+              shareTierIndexHeadroom: undefined,
+            }
+          : input.clusterLod,
       emitDebugMeta: input.clusterLodDebug === true,
       supportsGpu: h.supportsGpu(),
       camera: input.camera,
@@ -819,10 +838,20 @@ export function resolveClusterLodTopologyOverlay(
   clusterLodDebug: boolean | undefined,
   baseBuilt: { readonly topology: KernelStandardGraphTopology; readonly topoKey: string },
   clusterLodBundle: PreparedClusterLodFrameBundle,
+  profileSelection = false,
+  splitSelectionCut = false,
 ): { readonly topology: KernelStandardGraphTopology; readonly topoKey: string } {
   if (!clusterLodBundle.active || baseBuilt.topology.compositeOnly === true) {
     return baseBuilt;
   }
+  const mainOnly =
+    (profileSelection || splitSelectionCut) &&
+    clusterLodBundle.mainPlan?.active === true &&
+    clusterLodBundle.allPlans.every(
+      (plan) => plan === clusterLodBundle.mainPlan || !plan.active || plan.dispatches.length === 0,
+    );
+  const profileMain = mainOnly && profileSelection;
+  const splitCut = mainOnly && splitSelectionCut && !profileSelection;
   const occlusion = clusterLodBundle.mainPlan?.occlusion !== undefined;
   const wantDebug =
     clusterLodDebug === true &&
@@ -833,8 +862,10 @@ export function resolveClusterLodTopologyOverlay(
       ...baseBuilt.topology,
       clusterLod: true,
       clusterLodTwoPass: occlusion,
+      ...(splitCut ? { clusterLodSplitCut: true } : {}),
+      ...(profileMain ? { clusterLodProfileMain: true } : {}),
       ...(wantDebug ? { clusterLodDebug: true } : {}),
     },
-    topoKey: `${baseBuilt.topoKey}:cl1${occlusion ? ':clhz' : ''}${wantDebug ? ':cldbg' : ''}`,
+    topoKey: `${baseBuilt.topoKey}:cl1${splitCut ? ':split-cut' : ''}${profileMain ? ':profile=main' : ''}${occlusion ? ':clhz' : ''}${wantDebug ? ':cldbg' : ''}`,
   };
 }

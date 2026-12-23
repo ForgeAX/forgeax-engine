@@ -1,9 +1,11 @@
-// Water on KernelRenderHost, on a real device: WaterAdvanced underwater optics, two bodies at
+// Water on KernelRenderHost, on a real device: Stage-2 underwater optics, two bodies at
 // their own levels, and the Single Layer Water surface with bathymetry and cooked waves.
 
+import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
+import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import {
   Camera,
   DirectionalLight,
@@ -14,17 +16,23 @@ import {
   Skylight,
   samplerContribution,
 } from '@forgeax/engine-render';
-import { Transform, WaterBodyInstance } from '@forgeax/engine-scene';
+import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
-import { type MaterialAsset, ok, type WaterBodyAsset } from '@forgeax/engine-types';
+import { ok, type TerrainAsset, type TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { createOwnedHeadlessKernel as createDawnKernel } from '../../../../render/src/kernel/__tests__/owned-kernel.fixture';
-import { cookWaterAsset } from '../../index';
-import { createWaterKernelHost } from './water-host.fixture';
+import { WaterContent } from '../../content';
+import { WaterBodyInstance, WaterTerrainProvider, WaterZoneInstance } from '../../index';
+import {
+  absorptionPerMToDistanceM,
+  createWaterKernelHost,
+  publishStage2WaterPack,
+  toRuntimeSlwMaterialAsset,
+} from './water-host.fixture';
 import { createWaterAssetRegistry } from './water-registry.fixture';
 
-function makeOceanAsset(baseHeightM = 0): WaterBodyAsset {
-  const mkPt = (inputKey: number, x: number, z: number) => ({
+function mkPt(inputKey: number, x: number, z: number, depthM = 4) {
+  return {
     inputKey,
     interpolationMode: 'linear' as const,
     rotationQuat: [0, 0, 0, 1] as const,
@@ -35,33 +43,30 @@ function makeOceanAsset(baseHeightM = 0): WaterBodyAsset {
     rollAngle: 0,
     angleUnit: 'degrees' as const,
     widthM: 8,
-    depthM: 4,
+    depthM,
     velocityMPerSec: 0,
     audioIntensity: 0,
-  });
-  return {
-    kind: 'water-body',
-    type: 'ocean',
-    spline: {
-      closed: true,
-      points: [mkPt(0, -32, -32), mkPt(1, 32, -32), mkPt(2, 32, 32), mkPt(3, -32, 32)],
-      interpolationVersion: 'water-spline/2',
-    },
-    baseHeightM,
-    overlapPriority: 0,
-    maxWaveHeightM: 0.25,
-    surfaceMaterialGuid: '00000000-0000-0000-0000-000000000001',
-    flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-    collision: { type: 'none', enabled: false },
-    queryFootprint: [
-      [-32, -32],
-      [32, -32],
-      [32, 32],
-      [-32, 32],
-    ],
-    oceanExtentM: [64, 64],
-    oceanCenterM: [0, 0],
   };
+}
+
+function makeUniformTexture(size: number, rgb: readonly [number, number, number]): TextureAsset {
+  const data = new Uint8Array(size * size * 4);
+  for (let i = 0; i < size * size; i++) {
+    data[i * 4] = rgb[0];
+    data[i * 4 + 1] = rgb[1];
+    data[i * 4 + 2] = rgb[2];
+    data[i * 4 + 3] = 255;
+  }
+  return {
+    kind: 'texture',
+    shape: { viewDimension: '2d', extent: { width: size, height: size } },
+    mips: { kind: 'none' },
+    width: size,
+    height: size,
+    format: 'rgba8unorm',
+    colorSpace: 'srgb',
+    data,
+  } as unknown as TextureAsset;
 }
 
 function meanRgb(pixels: Uint8Array): readonly [number, number, number] {
@@ -85,14 +90,63 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
       outputFormat: 'rgba8unorm',
     }).unwrap();
     const assets = createWaterAssetRegistry();
+    assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const world = new World({ assets });
 
     try {
+      const pkgId = definePackageId('01900000-0000-7000-8000-00000000b201', 'm2b-underwater');
+      const zoneGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'water/zone'));
+      const { guidOf } = await publishStage2WaterPack(assets, pkgId, {
+        'water/zone': {
+          kind: 'water-zone',
+          extentM: { spanXM: 128, spanZM: 128 },
+          tileSizeM: 16,
+          tessellationFactor: 4,
+          lodScale: 1,
+          waterInfo: {
+            resolution: { widthPx: 128, heightPx: 128 },
+            format: 'rgba16f',
+            blurRadius: 0,
+            localTessellation: false,
+          },
+        },
+        'water/ocean': {
+          kind: 'water-body',
+          type: 'ocean',
+          zoneGuid,
+          underwaterPostProcessMaterialGuid: WaterContent.materials.underwater,
+          baseHeightM: 0,
+          overlapPriority: 0,
+          flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
+          collision: {
+            type: 'box',
+            enabled: true,
+            collisionHalfExtentsM: [64, 64],
+            collisionHalfHeightM: 16,
+            collisionGroups: 0x0002_ffff,
+          },
+          queryFootprint: [
+            [48, 48],
+            [52, 48],
+            [52, 52],
+            [48, 52],
+          ],
+          spline: {
+            closed: true,
+            points: [mkPt(0, 48, 48), mkPt(1, 52, 48), mkPt(2, 52, 52), mkPt(3, 48, 52)],
+          },
+          oceanExtentM: [128, 128],
+          fixedWaterDepthM: 4,
+        },
+      });
+      const seaZoneHandle = runtimeAssetReference(assets, guidOf('water/zone-sea'));
+      const lakeZoneHandle = runtimeAssetReference(assets, guidOf('water/zone-lake'));
+      const oceanHandle = runtimeAssetReference(assets, guidOf('water/ocean'));
+
       const box = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
       const sandMat = assets
         .create(Materials.standard({ baseColor: [0.85, 0.78, 0.62, 1], roughness: 0.8 }))
         .unwrap();
-      const oceanHandle = assets.create(makeOceanAsset(0)).unwrap();
 
       world
         .spawn({
@@ -110,7 +164,7 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
           data: { color: new Float32Array([0.7, 0.8, 0.95]), intensity: 0.9 },
         })
         .unwrap();
-      // Seabed slab at y = -3.
+      // Seabed slab at y = -3.2.
       world
         .spawn(
           {
@@ -122,6 +176,7 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
           },
           { component: MeshFilter, data: { assetHandle: box } },
           { component: MeshRenderer, data: { materials: [sandMat] } },
+          { component: WaterTerrainProvider, data: {} },
         )
         .unwrap();
 
@@ -145,22 +200,38 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
           },
         )
         .unwrap();
+      propagateTransforms(world);
 
       // Dry baseline without water body.
+      host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.25 }).unwrap();
       host
         .renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.5, readbackTicketId: 4301 })
         .unwrap();
       const dryImg = (await host.readbackTicket(4301)).unwrap();
       const [dryR, , dryB] = meanRgb(dryImg.pixels);
 
-      // Spawn WaterBodyInstance at y = 0 -> camera at y = -1.6 is underwater.
+      // Spawn WaterZoneInstance + WaterBodyInstance at y = 0 -> camera at y = -1.6 is underwater.
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([0, 0, 0]) } },
+          { component: WaterZoneInstance, data: { zone: seaZoneHandle } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([100, 0, 0]) } },
+          { component: WaterZoneInstance, data: { zone: lakeZoneHandle } },
+        )
+        .unwrap();
       world
         .spawn(
           { component: Transform, data: { pos: new Float32Array([0, 0, 0]) } },
           { component: WaterBodyInstance, data: { body: oceanHandle } },
         )
         .unwrap();
+      propagateTransforms(world);
 
+      host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.75 }).unwrap();
       host
         .renderWorld(world, { width: 64, height: 64, elapsedSeconds: 1.0, readbackTicketId: 4302 })
         .unwrap();
@@ -183,28 +254,102 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
       outputFormat: 'rgba8unorm',
     }).unwrap();
     const assets = createWaterAssetRegistry();
+    assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const world = new World({ assets });
 
     try {
+      const pkgId = definePackageId('01900000-0000-7000-8000-00000000b202', 'm2b-two-levels');
+      const seaZoneGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'water/zone-sea'));
+      const lakeZoneGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'water/zone-lake'));
+      const { guidOf } = await publishStage2WaterPack(assets, pkgId, {
+        'water/zone-sea': {
+          kind: 'water-zone',
+          extentM: { spanXM: 64, spanZM: 64 },
+          tileSizeM: 16,
+          tessellationFactor: 4,
+          lodScale: 1,
+          waterInfo: {
+            resolution: { widthPx: 128, heightPx: 128 },
+            format: 'rgba16f',
+            blurRadius: 0,
+            localTessellation: false,
+          },
+        },
+        'water/zone-lake': {
+          kind: 'water-zone',
+          extentM: { spanXM: 64, spanZM: 64 },
+          tileSizeM: 16,
+          tessellationFactor: 4,
+          lodScale: 1,
+          waterInfo: {
+            resolution: { widthPx: 128, heightPx: 128 },
+            format: 'rgba16f',
+            blurRadius: 0,
+            localTessellation: false,
+          },
+        },
+        'water/ocean': {
+          kind: 'water-body',
+          type: 'ocean',
+          zoneGuid: seaZoneGuid,
+          underwaterPostProcessMaterialGuid: WaterContent.materials.underwater,
+          baseHeightM: 0,
+          overlapPriority: 0,
+          flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
+          collision: {
+            type: 'box',
+            enabled: true,
+            collisionHalfExtentsM: [32, 32],
+            collisionHalfHeightM: 16,
+            collisionGroups: 0x0002_ffff,
+          },
+          queryFootprint: [
+            [24, 24],
+            [28, 24],
+            [28, 28],
+            [24, 28],
+          ],
+          spline: {
+            closed: true,
+            points: [mkPt(0, 24, 24), mkPt(1, 28, 24), mkPt(2, 28, 28), mkPt(3, 24, 28)],
+          },
+          oceanExtentM: [64, 64],
+          fixedWaterDepthM: 4,
+        },
+        'water/lake': {
+          kind: 'water-body',
+          type: 'lake',
+          zoneGuid: lakeZoneGuid,
+          underwaterPostProcessMaterialGuid: WaterContent.materials.underwater,
+          baseHeightM: 10,
+          overlapPriority: 1,
+          flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
+          collision: {
+            type: 'polygon',
+            enabled: true,
+            channelDepthM: 4,
+            collisionGroups: 0x0002_ffff,
+          },
+          queryFootprint: [
+            [-15, -15],
+            [15, -15],
+            [15, 15],
+            [-15, 15],
+          ],
+          spline: {
+            closed: true,
+            points: [mkPt(0, -15, -15), mkPt(1, 15, -15), mkPt(2, 15, 15), mkPt(3, -15, 15)],
+          },
+          fixedWaterDepthM: 4,
+        },
+      });
+      const zoneHandle = runtimeAssetReference(assets, guidOf('water/zone'));
+      const ocean = runtimeAssetReference(assets, guidOf('water/ocean'));
+      const lake = runtimeAssetReference(assets, guidOf('water/lake'));
+
       const box = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
       const sandMat = assets
         .create(Materials.standard({ baseColor: [0.85, 0.78, 0.62, 1], roughness: 0.8 }))
-        .unwrap();
-      const ocean = assets.create(makeOceanAsset(0)).unwrap();
-      // A 20 m lake whose surface is 10 m above the sea, 100 m east of the ocean's centre.
-      const lake = assets
-        .create({
-          ...makeOceanAsset(10),
-          type: 'lake',
-          oceanExtentM: undefined,
-          oceanCenterM: undefined,
-          queryFootprint: [
-            [-10, -10],
-            [10, -10],
-            [10, 10],
-            [-10, 10],
-          ],
-        } as WaterBodyAsset)
         .unwrap();
       world
         .spawn({
@@ -224,6 +369,7 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
         .unwrap();
       for (const [x, y] of [
         [0, -3.2],
+        [60, -3.2],
         [100, 6.8],
       ] as const) {
         world
@@ -234,15 +380,14 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
             },
             { component: MeshFilter, data: { assetHandle: box } },
             { component: MeshRenderer, data: { materials: [sandMat] } },
+            { component: WaterTerrainProvider, data: {} },
           )
           .unwrap();
       }
       let camera: EntityHandle | undefined;
       let ticket = 4350;
-      // Each view looks slightly down the -Z axis from the given eye.
       const blueOverRed = async (eye: [number, number, number]) => {
         const target: [number, number, number] = [eye[0], eye[1] - 0.9, eye[2] - 5];
-        // One camera entity per view, so no view inherits another's pose.
         if (camera !== undefined) world.despawn(camera).unwrap();
         camera = world
           .spawn(
@@ -262,6 +407,8 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
             },
           )
           .unwrap();
+        propagateTransforms(world);
+        host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.5 }).unwrap();
         ticket++;
         host
           .renderWorld(world, {
@@ -276,9 +423,17 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
       };
       const seaEye: [number, number, number] = [0, -1.6, 5];
       const lakeEye: [number, number, number] = [100, 8.4, 5];
+      const betweenEye: [number, number, number] = [60, -1.6, 5];
       const drySea = await blueOverRed(seaEye);
       const dryLake = await blueOverRed(lakeEye);
+      const dryBetween = await blueOverRed(betweenEye);
 
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([0, 0, 0]) } },
+          { component: WaterZoneInstance, data: { zone: zoneHandle } },
+        )
+        .unwrap();
       for (const [body, x] of [
         [ocean, 0],
         [lake, 100],
@@ -290,20 +445,26 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
           )
           .unwrap();
       }
+      propagateTransforms(world);
+
       const wetSea = await blueOverRed(seaEye);
-      const status = host.getSubsystemsStatus();
-      expect(status.waterBodies).toBe(2);
-      expect(status.waterBodiesDropped).toBe(0);
-      // Overlap order puts the higher surface first.
-      expect(status.waterLevel).toBeCloseTo(10, 4);
+      const seaStatus = host.getSubsystemsStatus();
+      expect(seaStatus.waterBodies).toBe(2);
+      expect(seaStatus.waterBodiesDropped).toBe(0);
+      expect(seaStatus.waterLevel).toBeCloseTo(0, 4);
       expect(wetSea).toBeGreaterThan(drySea * 1.4);
-      // 8.4 m is above the sea and below the lake surface: only the lake can submerge this eye.
-      expect(await blueOverRed(lakeEye)).toBeGreaterThan(dryLake * 1.4);
-      // The same height over the ocean is above its surface, outside the lake.
+
+      // 8.4 m is above the sea and below the 10 m lake surface: only the lake submerges this eye.
+      const wetLake = await blueOverRed(lakeEye);
+      expect(host.getSubsystemsStatus().waterLevel).toBeCloseTo(10, 4);
+      expect(wetLake).toBeGreaterThan(dryLake * 1.4);
+
+      // The same height over the ocean is above its surface and outside the lake.
       const aboveSea = await blueOverRed([0, 8.4, 5]);
       expect(aboveSea).toBeLessThan(wetSea);
-      // Between the bodies there is no water at any height.
-      expect(await blueOverRed([60, -1.6, 5])).toBeLessThan(drySea * 1.2);
+
+      // Between the ocean level (y = 0) and outside the raised lake footprint (x = 60, y = 1.6) stays dry.
+      expect(await blueOverRed(betweenEye)).toBeLessThan(dryBetween * 1.2);
     } finally {
       host.dispose();
       kernel.dispose();
@@ -318,16 +479,19 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
     }).unwrap();
     const assets = createWaterAssetRegistry();
     assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
-    const guidMap = new Map<string, unknown>();
-    Object.defineProperty(assets, 'findByGuid', {
-      value: (guid: string) => guidMap.get(guid),
-      configurable: true,
-    });
     const world = new World({ assets });
 
     try {
+      const sandTex = assets.create(makeUniformTexture(16, [242, 209, 140]) as never).unwrap();
       const sandMat = assets
-        .create(Materials.standard({ baseColor: [0.95, 0.82, 0.55, 1], roughness: 0.9 }))
+        .create(
+          Materials.standard({
+            baseColor: [1, 1, 1, 1],
+            baseColorTexture: sandTex as never,
+            roughness: 0.9,
+            metallic: 0,
+          }),
+        )
         .unwrap();
       const cols = 16;
       const rows = 16;
@@ -349,46 +513,88 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
           subsectionVertices: cols,
           heights,
           weights,
-          layers: [{ material: Number(sandMat) as never, blend: 'weight' as const }],
-        } as never)
+          layers: [{ material: sandMat, blend: 'weight', period: 4 }],
+          materialEncoding: { kind: 'weights' },
+          heightRange: [-10.5, 0.5],
+          sections: [],
+          grids: [],
+        } as unknown as TerrainAsset)
         .unwrap();
 
-      const slwGuid = '01900000-0000-7000-8000-00000000b101';
-      const waveGuid = '01900000-0000-7000-8000-00000000b102';
-      const slwMatHandle = assets
-        .create({
-          kind: 'material',
-          passes: [{ name: 'color', program: { module: 'forgeax::single-layer-water' } }],
-          parameters: [
-            { name: 'absorptionPerM', type: 'vec3' },
-            { name: 'scatteringPerM', type: 'vec3' },
-            { name: 'roughness', type: 'f32' },
-            { name: 'foamAmount', type: 'f32' },
-            { name: 'surfaceCrestFoamAmount', type: 'f32' },
-          ],
-          values: {
-            absorptionPerM: [0.95, 0.14, 0.03],
-            scatteringPerM: [0.02, 0.06, 0.09],
-            roughness: 0.04,
-            foamAmount: 0.3,
-            surfaceCrestFoamAmount: 0.4,
-          },
-        } as unknown as MaterialAsset)
-        .unwrap();
-      const cookedWaveSet = cookWaterAsset(
+      const pkgId = definePackageId('01900000-0000-7000-8000-00000000b203', 'm2b-slw-waves');
+      const slwGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'materials/slw'));
+      const zoneGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'water/zone'));
+      const waveGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'water/waves'));
+
+      const slwMat = toRuntimeSlwMaterialAsset('ocean', {
+        absorptionDistanceM: absorptionPerMToDistanceM([0.95, 0.14, 0.03]),
+        absorptionScale: 1.0,
+        scatteringScalePerM: 0.09,
+        scatteringColor: [0.22, 0.67, 1.0],
+        waterRoughness: 0.04,
+        enableWaves: 1.0,
+        foamOpacity: 0.3,
+      });
+
+      const { guidOf } = await publishStage2WaterPack(
+        assets,
+        pkgId,
         {
-          kind: 'water-wave-set',
-          waveSource: {
-            kind: 'generated',
-            seed: 42,
-            generatorId: 'custom-gerstner-test',
-            generatorVersion: '1',
-            generatorConfig: {},
+          'water/zone': {
+            kind: 'water-zone',
+            extentM: { spanXM: 64, spanZM: 64 },
+            tileSizeM: 16,
+            tessellationFactor: 6,
+            lodScale: 1,
+            waterInfo: {
+              resolution: { widthPx: 128, heightPx: 128 },
+              format: 'rgba16f',
+              blurRadius: 0,
+              localTessellation: false,
+            },
           },
-          depthMaskM: 2.0,
-          maxWaveHeightM: 0.5,
-          timeSource: 'fixed-step',
+          'water/waves': {
+            kind: 'water-wave-set',
+            waveSource: {
+              kind: 'generated',
+              seed: 42,
+              generatorId: 'custom-gerstner-test',
+              generatorVersion: '1',
+              generatorConfig: {},
+            },
+            maxWaveHeightM: 0.5,
+            timeSource: 'fixed-step',
+          },
+          'water/ocean': {
+            kind: 'water-body',
+            type: 'ocean',
+            zoneGuid,
+            baseHeightM: 0,
+            overlapPriority: 0,
+            surfaceMaterialGuid: slwGuid,
+            waveSetGuid: waveGuid,
+            flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
+            collision: { type: 'none', enabled: false },
+            queryFootprint: [
+              [24, 24],
+              [28, 24],
+              [28, 28],
+              [24, 28],
+            ],
+            spline: {
+              closed: true,
+              points: [
+                mkPt(0, 24, 24, 10),
+                mkPt(1, 28, 24, 10),
+                mkPt(2, 28, 28, 10),
+                mkPt(3, 24, 28, 10),
+              ],
+            },
+            oceanExtentM: [64, 64],
+            fixedWaterDepthM: 10,
+          },
         },
+        [{ guid: slwGuid, asset: slwMat }],
         {
           generateWaves: () =>
             ok([
@@ -401,18 +607,9 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
               },
             ]),
         },
-      ).unwrap();
-      const waveHandle = assets.create(cookedWaveSet).unwrap();
-      guidMap.set(slwGuid, slwMatHandle);
-      guidMap.set(waveGuid, waveHandle);
-
-      const oceanAsset: WaterBodyAsset = {
-        ...makeOceanAsset(0),
-        surfaceMaterialGuid: slwGuid,
-        waveSetGuid: waveGuid,
-        oceanExtentM: [24, 24],
-      };
-      const oceanHandle = assets.create(oceanAsset).unwrap();
+      );
+      const zoneHandle = runtimeAssetReference(assets, guidOf('water/zone'));
+      const oceanHandle = runtimeAssetReference(assets, guidOf('water/ocean'));
 
       world
         .spawn({
@@ -432,8 +629,14 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
         .unwrap();
       world
         .spawn(
-          { component: Transform, data: { pos: new Float32Array([-11.5, 0, -11.5]) } },
+          { component: Transform, data: { pos: new Float32Array([-12, 0, -12]) } },
           { component: Terrain, data: { asset: terrainHandle } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([0, 0, 0]) } },
+          { component: WaterZoneInstance, data: { zone: zoneHandle } },
         )
         .unwrap();
       world
@@ -463,7 +666,11 @@ describe('KernelRenderHost Wave M2B-3 Water [dawn-metal-gpu]', () => {
           },
         )
         .unwrap();
+      propagateTransforms(world);
 
+      // Prime Frame-0 world bind + procedural water texture bake before sampling t = 0.2s and 1.9s.
+      host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.05 }).unwrap();
+      host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.1 }).unwrap();
       host
         .renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.2, readbackTicketId: 4701 })
         .unwrap();

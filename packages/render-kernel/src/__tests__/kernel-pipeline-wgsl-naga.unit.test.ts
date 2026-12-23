@@ -1,13 +1,35 @@
 import { ensureReady } from '@forgeax/engine-render-wasm';
 import {
   buildKernel4BglCustomSurfaceWgsl,
+  buildVolumeComposite3dWgsl,
+  buildVolumeScatterTemporal3dWgsl,
   stripUnsupportedForwardExtrasWgsl,
   stripUnsupportedPointShadowCubeArrayWgsl,
+  VOLUME_INJECT_3D_WGSL,
+  VOLUME_INTEGRATE_3D_WGSL,
+  WGSL_KERNEL_4BGL_FRONT_LAYER_PREPASS,
+  WGSL_KERNEL_4BGL_FRONT_LAYER_PREPASS_SKINNED,
   WGSL_KERNEL_4BGL_PBR,
+  WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_COMPACT,
+  WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_COMPACT_SKINNED,
+  WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_FULL,
+  WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_FULL_SKINNED,
   WGSL_KERNEL_UNIFORM_PBR,
 } from '@forgeax/engine-shader';
 import {
   buildStandardMaterial4BglWgsl,
+  buildVsmAllocatePagesWgsl,
+  buildVsmCullClustersEmitWgsl,
+  buildVsmCullRegularCastersWgsl,
+  buildVsmCustomMaskedAdapterWgsl,
+  buildVsmDirectionalProjectionWgsl,
+  buildVsmFinishClustersWindowWgsl,
+  buildVsmInitDirtySlotsSeparateWgsl,
+  buildVsmMergeStaticSlotsWgsl,
+  buildVsmPrepareAndInvalidateWgsl,
+  buildVsmRasterMaskedWgsl,
+  buildVsmRasterOpaqueWgsl,
+  buildVsmVolumeSamplingWgsl,
   type StandardMaterialShaderPass,
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
@@ -100,6 +122,71 @@ describe('Cutover #2A: Rust naga validation of Wave E StandardMaterial passes & 
     const fwdWaveE = buildStandardMaterial4BglWgsl({ pass: 'forward' }).wgsl;
     validateWgsl('wave-e/strip-forward-extras', stripUnsupportedForwardExtrasWgsl(fwdWaveE));
     validateWgsl('wave-e/strip-point-shadow', stripUnsupportedPointShadowCubeArrayWgsl(fwdWaveE));
+    validateWgsl('p0-4/front-layer-prepass', WGSL_KERNEL_4BGL_FRONT_LAYER_PREPASS);
+    validateWgsl('p0-4/front-layer-prepass-skinned', WGSL_KERNEL_4BGL_FRONT_LAYER_PREPASS_SKINNED);
+    validateWgsl(
+      'p0-9a/deferred-forward-only-gbuffer-compact',
+      WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_COMPACT,
+    );
+    validateWgsl(
+      'p0-9a/deferred-forward-only-gbuffer-compact-skinned',
+      WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_COMPACT_SKINNED,
+    );
+    validateWgsl(
+      'p0-9a/deferred-forward-only-gbuffer-full',
+      WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_FULL,
+    );
+    validateWgsl(
+      'p0-9a/deferred-forward-only-gbuffer-full-skinned',
+      WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_FULL_SKINNED,
+    );
+    validateWgsl('p0-7/volume-inject-3d', VOLUME_INJECT_3D_WGSL);
+    validateWgsl('p0-7/volume-scatter-temporal-3d', buildVolumeScatterTemporal3dWgsl());
+    validateWgsl(
+      'p0-7/volume-scatter-temporal-3d-point-vsm',
+      buildVolumeScatterTemporal3dWgsl({
+        pointShadow: true,
+        virtualSampling: buildVsmVolumeSamplingWgsl(20),
+      }),
+    );
+    validateWgsl('p0-7/volume-integrate-3d', VOLUME_INTEGRATE_3D_WGSL);
+    validateWgsl('p0-7/volume-composite-3d', buildVolumeComposite3dWgsl(false, false));
+    validateWgsl('p0-7/volume-composite-3d-msaa-occ', buildVolumeComposite3dWgsl(true, true));
+    validateWgsl('p0-6/vsm-raster-opaque-skinned', buildVsmRasterOpaqueWgsl(false, true));
+    validateWgsl('p0-6/vsm-raster-masked-skinned', buildVsmRasterMaskedWgsl(true));
+    validateWgsl(
+      'p0-6/vsm-raster-custom-masked',
+      buildVsmCustomMaskedAdapterWgsl({ skinned: false, alphaHash: false }),
+    );
+    validateWgsl(
+      'p0-6/vsm-raster-custom-skinned-alphahash',
+      buildVsmCustomMaskedAdapterWgsl({ skinned: true, alphaHash: true }),
+    );
+    validateWgsl(
+      'p0-6/vsm-directional-projection-smrt-deferred',
+      buildVsmDirectionalProjectionWgsl(false),
+    );
+    validateWgsl(
+      'p0-6/vsm-directional-projection-smrt-forward',
+      buildVsmDirectionalProjectionWgsl(true),
+    );
+    validateWgsl('p0-6b/vsm-prepare-invalidate', buildVsmPrepareAndInvalidateWgsl());
+    validateWgsl('p0-6b/vsm-allocate-pages', buildVsmAllocatePagesWgsl());
+    validateWgsl('p0-6b/vsm-cull-regular-casters', buildVsmCullRegularCastersWgsl());
+    validateWgsl('p0-6b/vsm-cull-clusters-emit', buildVsmCullClustersEmitWgsl());
+    validateWgsl('p0-6b/vsm-finish-clusters-window', buildVsmFinishClustersWindowWgsl());
+    validateWgsl('p0-6b/vsm-init-dirty-slots-separate', buildVsmInitDirtySlotsSeparateWgsl());
+    validateWgsl('p0-6b/vsm-merge-static-slots', buildVsmMergeStaticSlotsWgsl());
     expect(failures).toEqual([]);
   }, 30_000);
+
+  it('keeps apply_volumetric_fog_3d single-exit to prevent macOS Metal compiler crashes on discard-capable 4-BGL shaders', () => {
+    const match = WGSL_KERNEL_4BGL_PBR.match(/fn apply_volumetric_fog_3d\([\s\S]*?\n\}/);
+    expect(match).not.toBeNull();
+    const fnBody = match?.[0] ?? '';
+    expect(fnBody).toContain('textureSampleLevel(t_volumetric_fog');
+    expect(fnBody.match(/\breturn\b/g)?.length).toBe(1);
+    const stripped = stripUnsupportedForwardExtrasWgsl(WGSL_KERNEL_4BGL_PBR);
+    expect(stripped).not.toContain('t_volumetric_fog');
+  });
 });

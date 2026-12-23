@@ -3,7 +3,9 @@ import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import type { TextureAsset, WaterAdvancedSimulationSource } from '@forgeax/engine-types';
 import { assert, describe, expect, it } from 'vitest';
 import {
-  createWaterContentPacks,
+  createWaterContentImpulseNoisePack,
+  createWaterContentMaterialsPack,
+  createWaterContentSurfaceTexturesPack,
   WATER_CONTENT_MATERIAL_NAMES,
   WATER_CONTENT_PACKAGE_IDS,
   WATER_CONTENT_SOURCE_KEYS,
@@ -75,7 +77,6 @@ describe('D06 advanced shallow retirement & C035/C036 retention', () => {
           surfaceMaterialGuid: NOISE,
           baseHeightM: 2,
           overlapPriority: 0,
-          maxWaveHeightM: 0,
           shapeDilationM: 0,
           flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
           collision: { type: 'river-prism', enabled: false },
@@ -210,16 +211,26 @@ describe('D06 advanced shallow retirement & C035/C036 retention', () => {
     ).toMatchObject({ ok: false, error: { code: 'water-river-bake-invalid' } });
 
     // Mounts and publishes durable baked grid into WaterSystem.
-    const system = new WaterSystem(() => undefined);
-    const mounted = system.mountBody(BODY, 'body-v1', bodyAsset, BODY, sourceWorldMatrixM).unwrap();
+    const system = new WaterSystem();
+    const mounted = system.upsertBody({
+      guid: BODY,
+      sourceVersion: 'body-v1',
+      asset: bodyAsset,
+      sourceAssetGuid: BODY,
+      worldMatrixM: sourceWorldMatrixM,
+    });
     expect(
-      system.publishBakedQueryGrid(BODY, mounted.sceneGeneration, {
-        kind: 'durable-pack',
-        enabled: true,
-        componentValid: true,
-        dataValid: true,
-        grid: decoded,
-      }).ok,
+      system.publishBakedQueryGrid(
+        BODY,
+        {
+          kind: 'durable-pack',
+          enabled: true,
+          componentValid: true,
+          dataValid: true,
+          grid: decoded,
+        },
+        mounted.sceneGeneration,
+      ),
     ).toBe(true);
     expect(system.hasBakedQueryGrid(BODY, mounted.sceneGeneration)).toBe(true);
   });
@@ -234,14 +245,15 @@ describe('D42 Water content library IDs and lazy packs', () => {
         AssetGuid.derive(WATER_CONTENT_PACKAGE_IDS.water, WATER_CONTENT_SOURCE_KEYS.sampler),
       ),
     );
-    expect(WaterContent.textures['volume-noise']).toBe(
-      AssetGuid.format(waterContentTextureGuid('volume-noise')),
-    );
     expect(WaterContent.textures['impulse-noise']).toBe(
       AssetGuid.format(waterContentTextureGuid('impulse-noise')),
     );
-    const packs = createWaterContentPacks();
-    expect(packs).toHaveLength(4);
+    const packs = [
+      createWaterContentMaterialsPack(),
+      createWaterContentSurfaceTexturesPack(),
+      createWaterContentImpulseNoisePack(),
+    ];
+    expect(packs).toHaveLength(3);
     for (const pack of packs) {
       const built = await pack.build({
         packageId: pack.packageId,

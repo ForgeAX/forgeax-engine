@@ -187,14 +187,26 @@ __FX_TPL_23__
       let env_irr_base = mix(env_irr_raw, probe_irr, probe_blend);
       let env_irr = mix(env_irr_base, _lumen_tr_gi.rgb, _lumen_tr_gi.a);
       env_irr_out = env_irr;
-      ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, env_irr + base_hemi_irr, surface_dfg));
+      var _spec_irr = env_irr;
+      let _rp_no_gi = (1.0 - probe_blend) * (1.0 - _lumen_tr_gi.a);
+      if (_rp_base.a > 0.0 && metallic > 0.0 && _rp_no_gi > 1e-4) {
+        let _rp_diff = eval_scene_reflection_probes(in.world_pos, n, 1.0);
+        _spec_irr = mix(_spec_irr, _rp_diff.rgb * u_mat.normal_extra.z, _rp_base.a * _rp_no_gi * metallic);
+      }
+      ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, _spec_irr, env_irr + base_hemi_irr, surface_dfg));
     } else if ((sky_i > 0.0 || probe_blend > 0.0 || _lumen_tr_gi.a > 0.0 || _rp_base.a > 0.0 || ssr_hit.a > 0.0 || planar_refl.a > 0.0) && !sky_irradiance_only) {
       var solid_rad = mix(u_view.sky_color_intensity.rgb * sky_i, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
       if (ssr_hit.a > 0.0) {
         solid_rad = mix(solid_rad, ssr_hit.rgb, ssr_hit.a);
       }
       solid_rad = planar_refl.rgb + solid_rad * (1.0 - planar_refl.a);
-      ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, solid_rad, base_hemi_irr, base_hemi_irr, surface_dfg));
+      var _solid_spec_irr = base_hemi_irr;
+      let _rp_no_gi = (1.0 - probe_blend) * (1.0 - _lumen_tr_gi.a);
+      if (_rp_base.a > 0.0 && metallic > 0.0 && _rp_no_gi > 1e-4) {
+        let _rp_diff = eval_scene_reflection_probes(in.world_pos, n, 1.0);
+        _solid_spec_irr = mix(_solid_spec_irr, _rp_diff.rgb * u_mat.normal_extra.z, _rp_base.a * _rp_no_gi * metallic);
+      }
+      ambient = sum_ibl(eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, solid_rad, _solid_spec_irr, base_hemi_irr, surface_dfg));
     } else {
       ambient = base_diff * eval_dielectric_diffuse_kd_dfg(f0_dielectric, dielectric_f90, metallic, surface_dfg) * base_hemi_irr * ao;
     }
@@ -209,7 +221,8 @@ __FX_TPL_23__
     lit_raw = (ambient + sheen_indirect + direct + emissive) * u_view.camera_pos_exposure.w;
   }
   let lit_air = apply_transparent_aerial(lit_raw, in.world_pos, is_additive);
-  let hdr = select(apply_view_fog(lit_air, in.world_pos, is_additive), lit_air, skip_fog);
+  let hdr_fog = select(apply_view_fog(lit_air, in.world_pos, is_additive), lit_air, skip_fog);
+  let hdr = select(apply_volumetric_fog_3d(hdr_fog, in.pos.xy, in.world_pos, is_additive), hdr_fog, skip_fog);
   let lit_safe = select(kernel_sanitize_hdr(hdr), kernel_sanitize_signed_hdr(hdr), is_unlit);
   return vec4<f32>(lit_safe, alpha);
 }

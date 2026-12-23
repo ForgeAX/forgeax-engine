@@ -317,4 +317,82 @@ describe('KernelClusterLightingBuilder', () => {
     expect(dv.getUint32(76, true)).toBe(9);
     expect(dv.getUint32(80, true)).toBe(24);
   });
+
+  it('bins bounded RectAreaLights into overlapping clusters while keeping unbounded RectAreaLights global', () => {
+    const view = makeIdentityView(10);
+    const proj = makePerspectiveReverseZ(Math.PI / 3, 16 / 9, 0.1, 100);
+    const camera: KernelStandardCameraInput = {
+      position: [0, 0, 10],
+      target: [0, 0, 0],
+      view,
+      proj,
+      near: 0.1,
+      far: 100,
+    };
+    const boundedBuilder = new KernelClusterLightingBuilder();
+    const boundedStats = boundedBuilder.build(
+      [
+        {
+          kind: 'rect',
+          position: [0, 0, 5],
+          direction: [0, 0, -1],
+          color: [1, 0.9, 0.8],
+          intensity: 4,
+          rectWidth: 1,
+          rectHeight: 1,
+          rectRange: 2.0,
+        },
+      ],
+      camera,
+      1280,
+      720,
+      1024,
+    );
+    expect(boundedStats.active).toBe(true);
+    expect(boundedStats.occupied).toBeGreaterThan(0);
+    expect(boundedStats.occupied).toBeLessThan(16 * 9 * 24);
+
+    // A bounded RectAreaLight far outside the frustum must cull to zero clusters
+    const offscreenBuilder = new KernelClusterLightingBuilder();
+    const offscreenStats = offscreenBuilder.build(
+      [
+        {
+          kind: 'rect',
+          position: [80, 0, 5],
+          direction: [0, 0, -1],
+          color: [1, 1, 1],
+          intensity: 4,
+          rectWidth: 1,
+          rectHeight: 1,
+          rectRange: 2.0,
+        },
+      ],
+      camera,
+      1280,
+      720,
+      1024,
+    );
+    expect(offscreenStats.occupied).toBe(0);
+
+    // An unbounded RectAreaLight (no rectRange) stays global across all clusters
+    const unboundedBuilder = new KernelClusterLightingBuilder();
+    const unboundedStats = unboundedBuilder.build(
+      [
+        {
+          kind: 'rect',
+          position: [0, 0, 5],
+          direction: [0, 0, -1],
+          color: [1, 1, 1],
+          intensity: 4,
+          rectWidth: 1,
+          rectHeight: 1,
+        },
+      ],
+      camera,
+      1280,
+      720,
+      1024,
+    );
+    expect(unboundedStats.occupied).toBe(16 * 9 * 24);
+  });
 });

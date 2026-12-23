@@ -225,7 +225,6 @@ test('stage binding reconciliation leaves collapsed material observations demand
     'MeshRenderer',
     'ScreenSpaceReflection',
     'WaterPontoonSet',
-    'WaterContactProbeSet',
     'ParticleEffectPlayer',
     'WaterZoneInstance',
     'WaterBodyInstance',

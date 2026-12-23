@@ -668,7 +668,7 @@ function topologyShadowArrayKey(topology: KernelStandardGraphTopology): string {
 function formatTopologyKeyString(
   topology: KernelStandardGraphTopology,
   base: StandardTopologyBaseInput,
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  featureKey: string,
 ): string {
   const b0 =
     Number(topology.headless === true) |
@@ -770,7 +770,7 @@ function formatTopologyKeyString(
       : topology.extraReadbackFormats.length === 1
         ? topology.extraReadbackFormats[0]
         : topology.extraReadbackFormats.join(',');
-  return `${topology.hdrFormat}:${topology.outputFormat}:${topology.prepassMode}:${outFmts}:${topology.bloomFormat ?? topology.hdrFormat}:${topology.sampleCount}:${topology.hzbMipCount}:${topology.fixedSceneScale ? 'fixed' : ''}${topology.renderScale ?? 1}:${topology.snapshotCopyCount ?? 0}:${rbFmts}:${topologyPostVariantKey(topology)}:${topology.outputContract ?? 'v2'}:${topology.outputColorSpace ?? 'srgb'}:${topology.bloomQuality ?? 5}:${topology.forwardScreenRoute ?? 'none'}:${topologyShadowArrayKey(topology)}:${b0}:${b1}:${b2}:${encodeFeatureTopologyKey(features, topology)}`;
+  return `${topology.hdrFormat}:${topology.outputFormat}:${topology.prepassMode}:${outFmts}:${topology.bloomFormat ?? topology.hdrFormat}:${topology.sampleCount}:${topology.hzbMipCount}:${topology.fixedSceneScale ? 'fixed' : ''}${topology.renderScale ?? 1}:${topology.snapshotCopyCount ?? 0}:${rbFmts}:${topologyPostVariantKey(topology)}:${topology.outputContract ?? 'v2'}:${topology.outputColorSpace ?? 'srgb'}:${topology.bloomQuality ?? 5}:${topology.forwardScreenRoute ?? 'none'}:${topologyShadowArrayKey(topology)}:${b0}:${b1}:${b2}:${featureKey}`;
 }
 
 function resolveForwardScreenRouteTopology(
@@ -839,9 +839,14 @@ function resolveWaveBcdTopologyExtras(
     (aerialAtmoFeature === undefined || aerialAtmoFeature.enabled !== false);
   const activeScene = !compositeOnly && !base.directTargetOutput;
   const hasAnalyticFog = input.fog !== undefined && input.fog.mode !== 'none';
-  // Vertex fog cannot sample the mask produced after opaque geometry.
+  const hasAboveWaterSlw =
+    !base.directTargetOutput && input.hasWaterSlw === true && input.waterUnderwater !== true;
+  // Vertex fog cannot sample the mask produced after opaque geometry, and above-water SLW
+  // must refract pre-fog SceneWithoutWater opaque color before fullscreen fog runs over water.
   const hasOpaqueFog =
-    activeScene && (hasFullAtmoFeature || (hasAnalyticFog && (deferredPath || shaftOcclusion)));
+    activeScene &&
+    (hasFullAtmoFeature ||
+      (hasAnalyticFog && (deferredPath || shaftOcclusion || hasAboveWaterSlw)));
   const unfoggedOpaque = hasOpaqueFog && !deferredPath && input.unfoggedOpaque === true;
   const forwardScreenRoute = resolveForwardScreenRouteTopology(
     input,
@@ -987,7 +992,11 @@ export function buildStandardTopologyKey(
   input: Omit<KernelStandardFrameInput, 'objects'>,
   base: StandardTopologyBaseInput,
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-): { readonly topology: KernelStandardGraphTopology; readonly topoKey: string } {
+): {
+  readonly topology: KernelStandardGraphTopology;
+  readonly topoKey: string;
+  readonly featureKey: string;
+} {
   const compositeOnly = base.compositeOnly === true || input.compositeOnly === true;
   const { shaftKey, shaftOcclusion } = prepareLightShaftTopology(
     input,
@@ -1102,7 +1111,12 @@ export function buildStandardTopologyKey(
     ),
   };
   const topology = { ...view, ...resolveStandardPrepassPlan(view, features, featureFlags) };
-  return { topology, topoKey: formatTopologyKeyString(topology, base, features) + shaftKey };
+  const featureKey = encodeFeatureTopologyKey(features, topology);
+  return {
+    topology,
+    featureKey,
+    topoKey: formatTopologyKeyString(topology, base, featureKey) + shaftKey,
+  };
 }
 
 function buildDeferredGtaoTopologyOptions(deferred: ReturnType<typeof resolveDeferredTopology>) {
@@ -1553,6 +1567,7 @@ export function packStandardViewTailUniforms(
     readonly lumenTranslucencyFlags?: number | undefined;
     readonly prevElapsedSeconds?: number | undefined;
     readonly hwrtDirectionalShadowActive?: boolean | undefined;
+    readonly volumetricFogMaxDist?: number | undefined;
   },
 ): void {
   packStandardViewEnvAndPointShadowHeader(f, input, pointShadows);
@@ -1596,7 +1611,7 @@ export function packStandardViewTailUniforms(
   const solarSunLightIdx = packAtmosphereAerialUniform(
     f,
     420,
-    input.atmosphereAerial,
+    input.waterUnderwater === true ? undefined : input.atmosphereAerial,
     tailExtras?.solarTransmittance === true ? input.lights : undefined,
   );
   if (f.length >= 452) {
@@ -2776,6 +2791,7 @@ function packStandardViewWaveETail(
     readonly lumenTranslucencyFlags?: number | undefined;
     readonly prevElapsedSeconds?: number | undefined;
     readonly hwrtDirectionalShadowActive?: boolean | undefined;
+    readonly volumetricFogMaxDist?: number | undefined;
   },
 ): void {
   // VIEW_UNIFORM_BYTES = 2048 (VIEW_UNIFORM_FLOATS = 512, including translated_world_origin)
@@ -2804,11 +2820,18 @@ function packStandardViewWaveETail(
   f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 2] = pvt[2];
   f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 3] =
     input.camera.sunSourceRadius ?? 0.00465;
-  u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET] = 0;
+  const volMaxDist =
+    input.waterUnderwater !== true &&
+    tailExtras?.volumetricFogMaxDist !== undefined &&
+    Number.isFinite(tailExtras.volumetricFogMaxDist) &&
+    tailExtras.volumetricFogMaxDist > 0
+      ? tailExtras.volumetricFogMaxDist
+      : 0;
+  f[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET] = volMaxDist;
   u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 1] = input.compactGbuffer === true ? 1 : 0;
   u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 2] = rawPvt !== undefined ? 1 : 0;
   u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 3] =
-    (tailExtras?.lumenTranslucencyFlags ?? 0) >>> 0;
+    ((tailExtras?.lumenTranslucencyFlags ?? 0) | (volMaxDist > 0 ? 16 : 0)) >>> 0;
 }
 
 type BackgroundFormatShader =
@@ -2903,6 +2926,9 @@ export function hasAnyFullDeferredContextYMaterial(
       sm === 'subsurface' ||
       sm === 'preintegrated-skin' ||
       sm === 'two-sided-foliage' ||
+      sm === 'clear-coat' ||
+      (mat.input.clearcoat ?? 0) > 0 ||
+      mat.input.clearcoatEnabled === true ||
       (mat.input.diffuseTransmission ?? 0) > 0
     ) {
       return true;

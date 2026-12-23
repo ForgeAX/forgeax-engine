@@ -7,13 +7,13 @@
 // 4. Persistent temporal history reclamation via `trimPoolTextures()` (iOS 6 GB memory safety).
 
 import { describe, expect, it } from 'vitest';
+import { createWaterAdvancedKernelFeature } from '../../../water/src/render/water-advanced-feature.js';
 import {
   createDepthOfFieldKernelFeature,
   createFroxelVolumetricFogFeature,
   createOitCompositeKernelFeature,
   createTaaKernelFeature,
   createVfxKernelFeature,
-  createWaterAdvancedKernelFeature,
   type FroxelVolumetricMediumInput,
   type KernelStandardLightInput,
   KernelStandardSceneRenderer,
@@ -102,6 +102,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
     const vfx = createVfxKernelFeature(kernel.assets, { maxParticles: 16 }).unwrap();
     const water = createWaterAdvancedKernelFeature(kernel.assets, {
       hdrFormat: 'rgba16float',
+      enabled: true,
     }).unwrap();
 
     try {
@@ -129,13 +130,13 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       const passNames = (graph?.passes ?? []).map((p) => p.name);
 
       const idxInject = passNames.indexOf('volume-inject');
-      const idxIntegrate = passNames.indexOf('volume-integrate');
       const idxTemporal = passNames.indexOf('volume-temporal');
+      const idxIntegrate = passNames.indexOf('volume-integrate');
       const idxComposite = passNames.indexOf('volume-composite');
       expect(idxInject).toBeGreaterThanOrEqual(0);
-      expect(idxIntegrate).toBeGreaterThan(idxInject);
-      expect(idxTemporal).toBeGreaterThan(idxIntegrate);
-      expect(idxComposite).toBeGreaterThan(idxTemporal);
+      expect(idxTemporal).toBeGreaterThan(idxInject);
+      expect(idxIntegrate).toBeGreaterThan(idxTemporal);
+      expect(idxComposite).toBeGreaterThan(idxIntegrate);
 
       const idxOit = passNames.findIndex((n) => n.includes('oit'));
       const idxVfx = passNames.findIndex((n) => n.includes('vfx'));
@@ -934,6 +935,139 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       const skyB = withSkyImg.pixels[centerPx + 2] ?? 0;
       expect(skyB).toBeGreaterThan(20);
       expect(skyB).toBeGreaterThan(skyR);
+    } finally {
+      vol.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('injects physical Atmosphere + Skylight ambient inscattering when frame.skylight is zeroed (UE 5.9 VolumetricFog.usf)', async () => {
+    const kernel = await createDawnKernel();
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const vol = createFroxelVolumetricFogFeature(kernel.assets, {
+      hdrFormat: 'rgba16float',
+      historyPool: renderer.historyPool,
+      renderWidth: 64,
+      renderHeight: 64,
+      froxelTileSize: 8,
+      depthSlices: 16,
+      initialMedia: [
+        {
+          extinction: [0.12, 0.12, 0.12],
+          albedo: [1, 1, 1],
+          emission: [0, 0, 0],
+          anisotropy: 0.0,
+          maxDistance: 30,
+          lightKind: 'directional',
+          lightDirection: [0, -1, 0],
+          lightColor: [1, 1, 1],
+          lightIntensity: 0,
+        },
+      ],
+    }).unwrap();
+    renderer.registerFeature(vol.feature);
+
+    const middayAerial = {
+      sunDirection: [0.0, Math.SQRT1_2, -Math.SQRT1_2] as const,
+      sunColor: [1.0, 0.96, 0.9] as const,
+      sunIntensity: 10.0,
+      mieAnisotropy: 0.8,
+      planetRadius: 6_360_000,
+      atmosphereHeight: 60_000,
+      rayleighScattering: [5.802e-6, 13.558e-6, 33.1e-6] as const,
+      rayleighScaleHeight: 8000,
+      mieScattering: 3.996e-6,
+      mieAbsorption: 4.4e-7,
+      mieScaleHeight: 1200,
+      absorption: [6.5e-7, 1.881e-6, 8.5e-8] as const,
+      absorptionPeakHeight: 25_000,
+      absorptionHalfWidth: 15_000,
+      multipleScattering: 1.0,
+      exposureScale: 1.0,
+      aerialPerspectiveDistanceScale: 1.0,
+    };
+    const darkSkylight = {
+      skyColor: [0, 0, 0] as const,
+      groundColor: [0, 0, 0] as const,
+      intensity: 0,
+    };
+
+    try {
+      // Frame 1: Atmosphere present, Skylight disabled (envCubeIntensity = 0) -> strictly black.
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: { ...makeCamera(), historyVersion: 1 },
+          lights: [],
+          skylight: darkSkylight,
+          envCubeSource: 'physical-atmosphere',
+          envCubeIntensity: 0,
+          atmosphereAerial: middayAerial,
+          objects: [],
+          readbackTicketId: 9611,
+        })
+        .unwrap();
+      const noSkyImg = (await renderer.readbackTicket(9611)).unwrap();
+
+      // Frame 2: Atmosphere + Skylight active (skylight zeroed as DARK, pre-SH analytic fallback).
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: { ...makeCamera(), historyVersion: 2 },
+          lights: [],
+          skylight: darkSkylight,
+          envCubeSource: 'physical-atmosphere',
+          envCubeIntensity: 2.5,
+          envCubeTint: [1, 1, 1],
+          atmosphereAerial: middayAerial,
+          objects: [],
+          readbackTicketId: 9612,
+        })
+        .unwrap();
+      const analyticImg = (await renderer.readbackTicket(9612)).unwrap();
+
+      // Frame 3: Atmosphere + Skylight active with warm SkyShPolynomial DC.
+      const warmSh = new Float32Array(28);
+      warmSh[3] = 0.45;
+      warmSh[7] = 0.18;
+      warmSh[11] = 0.05;
+      warmSh[27] = 1.0;
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: { ...makeCamera(), historyVersion: 3 },
+          lights: [],
+          skylight: darkSkylight,
+          envCubeSource: 'physical-atmosphere',
+          envCubeIntensity: 1.5,
+          envSkySh: warmSh,
+          atmosphereAerial: middayAerial,
+          objects: [],
+          readbackTicketId: 9613,
+        })
+        .unwrap();
+      const shImg = (await renderer.readbackTicket(9613)).unwrap();
+
+      const centerPx = (32 * 64 + 32) * 4;
+      expect(noSkyImg.pixels[centerPx]).toBe(0);
+      expect(noSkyImg.pixels[centerPx + 2]).toBe(0);
+
+      const analyticR = analyticImg.pixels[centerPx] ?? 0;
+      const analyticB = analyticImg.pixels[centerPx + 2] ?? 0;
+      expect(analyticB).toBeGreaterThan(20);
+      expect(analyticB).toBeGreaterThan(analyticR);
+
+      const shR = shImg.pixels[centerPx] ?? 0;
+      const shB = shImg.pixels[centerPx + 2] ?? 0;
+      expect(shR).toBeGreaterThan(25);
+      expect(shR).toBeGreaterThan(shB);
     } finally {
       vol.dispose();
       renderer.dispose();

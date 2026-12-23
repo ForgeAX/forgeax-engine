@@ -67,6 +67,9 @@ The ECS asset bridge copies one current record per synchronous read from the bui
 ### World-owned instances and CPU bounds
 
 - `Instances` owns per-instance transforms and conservative world bounds inside ECS storage so frustum culling and instanced drawing stay allocation-free.
+- Single-camera `KernelRenderHost.renderWorld` accepts `cullInstanceDepth: true` to test ordinary instance bounds against the current camera before uploading depth and velocity pairs. The default is off. Compaction retains source order and submitted history for hidden members. It costs one CPU pass and up to 128 extra CPU bytes per participating member. Missing bounds, custom velocity shaders and multi-view batches keep the full stream. Cluster selection, shadow casters and ray tracing keep their own visibility.
+
+- Experimental `occludeStaticInstanceDepth: true` requires `cullInstanceDepth: true`, Deferred and an active `clusterLod.twoPassOcclusion` view. It partitions eligible rigid opaque streams against prior depth and retests deferred members against current early depth before velocity. Moving streams, unavailable history, unsupported materials, streams above 4096 visible rows and draws outside the 4 MiB scratch budget keep the regular path. The option defaults to off. Measure both depth phases and the effect on cluster recovery.
 
 ### Skin palettes
 
@@ -157,6 +160,7 @@ The ECS asset bridge copies one current record per synchronous read from the bui
 
 - `ANTIALIAS_TAA` runs TAA at native resolution and TAAU at reduced input resolution. `ANTIALIAS_TSR` selects a separate resolver with an opaque guide, input-space shading and flicker analysis, and output-space reconstruction. It never silently switches to TAA.
 - Both paths share jitter, motion vectors, Reverse-Z depth and history ownership. The velocity prepass must use the same object transforms and face culling as the opaque pass. Histories advance only after successful GPU submission.
+- For rigid objects, instance transforms, skinned joints, custom velocity materials, and the velocity camera, every preparation reads the last submitted state. The renderer settles feature submission hooks once at the outermost `ready` frame or batch end, and discards staged velocity state on rejection, `pending-pipelines`, or batch abort. Treat the model matrices in a collected velocity draw as borrowed until the next collection; copy them before retaining a snapshot.
 - For a jittered TSR view, the render host derives the default material texture mip bias from the aligned scene width divided by the output width. At half width the bias is −1.296875. An explicit `surfaceMipBias`, including zero, overrides the default. Standard surface samples and masked velocity share the view value. Ordinary TAA and post-processing inputs do not receive the automatic bias.
 - TSR presets set `historyScale`, `historyUpdateQuality` and `rejectionAntiAliasingQuality`. Omitted presets use `1 / epic / 2`. Low uses `1 / low / 0`, medium `1 / medium / 1`, high `1 / high / 1`, and epic `2 / epic / 2`. Spatial AA levels 0, 1 and 2 use 0, 3 and 8 iterations. An effective `historyScale: 2` adds the `tsr-resolve` downsample.
 - The compute path supports atomic closest-occluder tests, the dilation reprojection field and optional `thinGeometryDetection` (off by default). The raster fallback requires four HDR color attachments, at least 32 bytes per sample and renderable `rgba16float`, including on WebGL2.
@@ -193,3 +197,7 @@ See [shared Standard material definitions](features/pbr-materials.md#shared-stan
 [directional filter selection](features/cascaded-shadows.md#directional-filter-selection)
 and [ambient occlusion](features/post-processing.md#ambient-occlusion)
 for the Forward path and mobile defaults.
+
+## Camera selection outlines
+
+Add `Outline` to a camera with the selected mesh entity handles. Choose `OutlineOcclusionValue.visible` for a depth-tested silhouette or `OutlineOcclusionValue.all` to show hidden edges in `hiddenColor` as well. An empty selection disables the pass. The runtime transports camera selections with the scene and remaps the entity handles on the receiving side.

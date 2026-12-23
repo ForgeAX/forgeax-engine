@@ -458,6 +458,27 @@ export class KernelAssetBridgeCore {
     { readonly key: number; readonly slot: number }
   >();
   private mediumCustomBindings: readonly KernelStandardMaterialCustomBinding[] | undefined;
+  private readonly surfaceModelMaterials = new Map<string, Set<number>>();
+  private readonly surfaceModelBindings = new Map<
+    string,
+    readonly KernelStandardMaterialCustomBinding[]
+  >();
+  private readonly materialSurfaceStates = new Map<
+    number,
+    {
+      readonly model: string;
+      readonly own: readonly KernelStandardMaterialCustomBinding[] | undefined;
+    }
+  >();
+
+  registerSurfaceModelProvider(
+    provider: import('./custom-surface-sync.js').CustomSurfaceModelProvider,
+  ): void {
+    this.customSurface.registerSurfaceModelProvider(provider);
+  }
+  hasSurfaceModelMaterials(model: string): boolean {
+    return (this.surfaceModelMaterials.get(model)?.size ?? 0) > 0;
+  }
   private readonly decodedKtx2 = new Map<
     number,
     {
@@ -467,8 +488,8 @@ export class KernelAssetBridgeCore {
       readonly data: Uint8Array;
     }
   >();
-  private readonly pendingKtx2 = new Set<string>();
-  private readonly placeholderEncodedTextures = new Set<number>();
+  private pendingKtx2 = new Set<string>();
+  private readonly placeholderEncodedTextures = new Map<number, number>();
   private readonly videoTextures = new Map<number, TrackedVideoTextureCore>();
   private unresolvedVideoErrorCount = 0;
   private activeWorld: unknown;
@@ -662,6 +683,11 @@ export class KernelAssetBridgeCore {
         this.uncookedFailures.delete(mk);
         this.revs.mat.delete(mk);
       }
+      for (const tk of this.placeholderEncodedTextures.keys()) {
+        if (!this.revs.tex.has(tk) && !this.manual.texs.has(tk)) this.source.removeTexture?.(tk);
+        this.unlinkTex(tk);
+      }
+      this.resetEncodedTextures();
       for (const tk of [...this.revs.tex.keys()]) {
         if (!this.manual.texs.has(tk)) this.source.removeTexture?.(tk);
         this.revs.tex.delete(tk);
@@ -917,6 +943,15 @@ export class KernelAssetBridgeCore {
   ensureCoreMesh(reg: KernelAssetBridgeRegistryLike | undefined, handle: T.AssetHandle): boolean {
     return this.syncSingleMesh(reg, handle).ok;
   }
+  ensureCoreMeshKey(
+    reg: KernelAssetBridgeRegistryLike | undefined,
+    handle: T.AssetHandle,
+  ): KernelResourceKey | undefined {
+    const key = Number(handle);
+    if (!(key > 0)) return undefined;
+    this.ensureCoreMesh(reg, handle);
+    return this.manual.meshes.has(key) || (this.revs.mesh.get(key) ?? -1) >= 0 ? key : undefined;
+  }
   private recordFullMeshUpload(
     key: number,
     rev: number,
@@ -1160,6 +1195,8 @@ export class KernelAssetBridgeCore {
     if (this.revs.tex.has(key)) this.source.removeTexture?.(key);
     if (!this.source.ensureTexture(decoded).ok) return undefined;
     this.revs.tex.set(key, rev);
+    this.placeholderEncodedTextures.delete(key);
+    this.decodedKtx2.delete(key);
     this.syncTextureEmbeddedSampler(key, rev, texAsset);
     return key;
   }
@@ -1270,6 +1307,13 @@ export class KernelAssetBridgeCore {
     }
     return updated;
   }
+  private resetEncodedTextures(): void {
+    this.decodedKtx2.clear();
+    // A renderer or registry reset may reuse both a handle and its revision.
+    // Keep old callbacks confined to their original group of in-flight jobs.
+    this.pendingKtx2 = new Set();
+    this.placeholderEncodedTextures.clear();
+  }
   private ensureEncodedKtx2Core(
     key: number,
     rev: number,
@@ -1292,28 +1336,34 @@ export class KernelAssetBridgeCore {
       this.placeholderEncodedTextures.delete(key);
       return key;
     }
-    this.placeholderEncodedTextures.add(key);
+    this.placeholderEncodedTextures.set(key, rev);
     const jobKey = `${key}:${rev}`;
     const transcode = this.hooks.transcodeEncodedTexture;
-    if (transcode && !this.pendingKtx2.has(jobKey)) {
-      this.pendingKtx2.add(jobKey);
+    const jobs = this.pendingKtx2;
+    if (transcode && !jobs.has(jobKey)) {
+      jobs.add(jobKey);
       const bytes = asset.data.slice();
       void transcode(bytes)
         .then((mip0) => {
-          if (!mip0) return;
+          if (
+            !mip0 ||
+            jobs !== this.pendingKtx2 ||
+            this.placeholderEncodedTextures.get(key) !== rev
+          )
+            return;
           this.decodedKtx2.set(key, {
             rev,
             width: mip0.width,
             height: mip0.height,
             data: mip0.data,
           });
-          this.revs.tex.delete(key);
-          for (const mk of this.texMats.get(key) ?? []) {
-            if (this.revs.mat.has(mk)) this.revs.mat.set(mk, -1);
-          }
+          // Keep the placeholder in the revision sweep. A material may take a
+          // live-parameter fast path and never request its textures a second time.
+          // The sweep uploads the decoded pixels and rebuilds dependent samplers.
+          this.revs.tex.set(key, -1);
         })
         .finally(() => {
-          this.pendingKtx2.delete(jobKey);
+          jobs.delete(jobKey);
         });
     }
     if (!this.revs.tex.has(key)) {
@@ -1446,11 +1496,61 @@ export class KernelAssetBridgeCore {
     });
     return { customShaderKey, extraParams };
   }
+  private mergeModelCustomBindings(
+    own: readonly KernelStandardMaterialCustomBinding[] | undefined,
+    extra: readonly KernelStandardMaterialCustomBinding[] | undefined,
+  ): KernelStandardMaterialCustomBinding[] | undefined {
+    if (!extra?.length) return own === undefined ? undefined : [...own];
+    if (!own?.length) return [...extra];
+    const merged = [...own];
+    for (const item of extra) {
+      const idx = merged.findIndex((b) => b.binding === item.binding);
+      if (idx < 0) {
+        merged.push(item);
+        continue;
+      }
+      const cur = merged[idx];
+      const hasOwn =
+        cur !== undefined &&
+        ((cur.kind === 'texture' &&
+          (cur.textureKey !== undefined || cur.textureId !== undefined)) ||
+          (cur.kind === 'sampler' &&
+            (cur.samplerKey !== undefined || cur.samplerId !== undefined)) ||
+          (cur.kind === 'buffer' && cur.bufferId !== undefined) ||
+          (cur.kind === 'external-texture' && cur.externalId !== undefined));
+      if (!hasOwn) merged[idx] = item;
+    }
+    return merged;
+  }
+  private trackSurfaceModelMaterial(
+    key: number,
+    model: string | undefined,
+    own: readonly KernelStandardMaterialCustomBinding[] | undefined,
+  ): void {
+    const prev = this.materialSurfaceStates.get(key);
+    if (prev !== undefined && prev.model !== model) {
+      const set = this.surfaceModelMaterials.get(prev.model);
+      set?.delete(key);
+      if (set?.size === 0) this.surfaceModelMaterials.delete(prev.model);
+    }
+    if (model === undefined) {
+      this.materialSurfaceStates.delete(key);
+      return;
+    }
+    let set = this.surfaceModelMaterials.get(model);
+    if (set === undefined) {
+      set = new Set<number>();
+      this.surfaceModelMaterials.set(model, set);
+    }
+    set.add(key);
+    this.materialSurfaceStates.set(key, { model, own });
+  }
   private resolveCustomSurfaceBindings(
     reg: KernelAssetBridgeRegistryLike | undefined,
     key: number,
     vals: Record<string, T.MaterialValue>,
     surf: import('./custom-surface-sync.js').CustomSurfaceResolution,
+    trackPrimary = true,
   ): KernelStandardMaterialCustomBinding[] | undefined {
     let out: KernelStandardMaterialCustomBinding[] | undefined;
     for (const p of surf.customTextureParams ?? []) {
@@ -1475,7 +1575,12 @@ export class KernelAssetBridgeCore {
         ...(samplerKey === undefined ? {} : { samplerKey }),
       });
     }
-    return out;
+    if (trackPrimary) this.trackSurfaceModelMaterial(key, surf.surfaceModel, out);
+    const modelBindings =
+      surf.surfaceModel === undefined
+        ? undefined
+        : this.surfaceModelBindings.get(surf.surfaceModel);
+    return this.mergeModelCustomBindings(out, modelBindings);
   }
   private applyMaterialStencilOverlay(
     key: number,
@@ -1538,38 +1643,10 @@ export class KernelAssetBridgeCore {
         : { visibilitySurfaceSpec: surf.visibilitySurfaceSpec }),
     };
   }
-  private buildResolvedCustomSurfaceResult(
-    reg: KernelAssetBridgeRegistryLike | undefined,
-    key: number,
-    rev: number,
-    asset: T.MaterialAsset,
-    vals: Record<string, T.MaterialValue>,
+  private buildCustomSurfaceShaderCompanionFields(
     surf: import('./custom-surface-sync.js').CustomSurfaceResolution,
-    passIdx = 0,
-    recordLive = true,
-  ): {
-    readonly customShaderKey: KernelResourceKey;
-    readonly extraParams: Float32Array;
-    readonly customBindings?: readonly KernelStandardMaterialCustomBinding[];
-    readonly companionFields: Partial<KernelStandardMaterialInput>;
-    readonly preserveAuthoredAlpha?: boolean;
-  } {
-    const customBindings = this.resolveCustomSurfaceBindings(reg, key, vals, surf);
-    if (recordLive)
-      this.liveSlots.set(key, {
-        handle: key,
-        customShaderKey: surf.customShaderKey,
-        scratch: surf.extraParams,
-        timeOnly: false,
-        lastRevision: rev,
-      });
-    const pass0 =
-      passIdx > 0 && 'passes' in asset ? asset.passes?.[passIdx] : selectForwardMaterialPass(asset);
-    const q0 = (pass0 as { readonly queue?: number } | undefined)?.queue ?? 0;
-    const isMedium = surf.isSingleLayerMedium === true;
-    const needBackdrop = isMedium || surf.requiresSceneBackdrop === true;
-    const backdropFields = this.buildBackdropCompanionFields(needBackdrop, isMedium, q0);
-    const companionFields: Partial<KernelStandardMaterialInput> = {
+  ): Partial<KernelStandardMaterialInput> {
+    return {
       ...(surf.customShadowShaderKey === undefined
         ? {}
         : { customShadowShaderKey: surf.customShadowShaderKey }),
@@ -1588,8 +1665,62 @@ export class KernelAssetBridgeCore {
       ...(surf.customDeferredGbufferShaderKey === undefined
         ? {}
         : { customDeferredGbufferShaderKey: surf.customDeferredGbufferShaderKey }),
+      ...(surf.compactDeferredShaderKey === undefined
+        ? {}
+        : { compactDeferredShaderKey: surf.compactDeferredShaderKey }),
+    };
+  }
+  private buildCustomSurfaceOverrideFields(
+    overrides: NonNullable<
+      import('./custom-surface-sync.js').CustomSurfaceResolution['materialOverrides']
+    >,
+  ): Partial<KernelStandardMaterialInput> {
+    return {
+      ...(overrides.transparent === undefined ? {} : { transparent: overrides.transparent }),
+      ...(overrides.alphaMode === undefined ? {} : { alphaMode: overrides.alphaMode }),
+      ...(overrides.blendMode === undefined ? {} : { blendMode: overrides.blendMode }),
+      ...(overrides.noBlending === undefined ? {} : { noBlending: overrides.noBlending }),
+      ...(overrides.depthWrite === undefined ? {} : { depthWrite: overrides.depthWrite }),
+      ...(overrides.queue === undefined ? {} : { queue: overrides.queue }),
+    };
+  }
+  private buildResolvedCustomSurfaceResult(
+    reg: KernelAssetBridgeRegistryLike | undefined,
+    key: number,
+    rev: number,
+    asset: T.MaterialAsset,
+    vals: Record<string, T.MaterialValue>,
+    surf: import('./custom-surface-sync.js').CustomSurfaceResolution,
+    passIdx = 0,
+    recordLive = true,
+  ): {
+    readonly customShaderKey: KernelResourceKey;
+    readonly extraParams: Float32Array;
+    readonly customBindings?: readonly KernelStandardMaterialCustomBinding[];
+    readonly companionFields: Partial<KernelStandardMaterialInput>;
+    readonly preserveAuthoredAlpha?: boolean;
+  } {
+    const customBindings = this.resolveCustomSurfaceBindings(reg, key, vals, surf, passIdx === 0);
+    if (recordLive)
+      this.liveSlots.set(key, {
+        handle: key,
+        customShaderKey: surf.customShaderKey,
+        scratch: surf.extraParams,
+        timeOnly: false,
+        lastRevision: rev,
+      });
+    const pass0 =
+      passIdx > 0 && 'passes' in asset ? asset.passes?.[passIdx] : selectForwardMaterialPass(asset);
+    const q0 = (pass0 as { readonly queue?: number } | undefined)?.queue ?? 0;
+    const isMedium = surf.isSingleLayerMedium === true;
+    const needBackdrop = isMedium || surf.requiresSceneBackdrop === true;
+    const backdropFields = this.buildBackdropCompanionFields(needBackdrop, isMedium, q0);
+    const companionFields: Partial<KernelStandardMaterialInput> = {
+      ...this.buildCustomSurfaceShaderCompanionFields(surf),
       ...this.buildCustomSurfaceRtFields(surf),
-      ...backdropFields,
+      ...(surf.materialOverrides !== undefined
+        ? this.buildCustomSurfaceOverrideFields(surf.materialOverrides)
+        : backdropFields),
     };
     return {
       customShaderKey: surf.customShaderKey,
@@ -1971,6 +2102,17 @@ export class KernelAssetBridgeCore {
     const rq = rawIn.queue ?? (rawIn.transparent ? 3000 : 2000);
     return rawIn.transparent && rq <= pQueue ? { ...rawIn, queue: pQueue + passOrder } : rawIn;
   }
+  ensureCoreMaterialKey(
+    reg: KernelAssetBridgeRegistryLike | undefined,
+    handle: T.AssetHandle,
+    facts: CachedMaterialFacts | undefined,
+    elapsedSeconds: number,
+  ): KernelResourceKey | undefined {
+    const key = Number(handle);
+    if (!(key > 0)) return undefined;
+    this.ensureCoreMaterial(reg, handle, facts, elapsedSeconds);
+    return this.manual.mats.has(key) || this.materialBaseInputs.has(key) ? key : undefined;
+  }
   ensureCoreMaterial(
     reg: KernelAssetBridgeRegistryLike | undefined,
     handle: T.AssetHandle,
@@ -2145,6 +2287,8 @@ export class KernelAssetBridgeCore {
     for (const tk of retired) {
       this.source.removeTexture?.(tk);
       this.revs.tex.delete(tk);
+      this.placeholderEncodedTextures.delete(tk);
+      this.decodedKtx2.delete(tk);
       this.unlinkTex(tk);
     }
     return replaced;
@@ -2758,6 +2902,28 @@ export class KernelAssetBridgeCore {
       }
     }
   }
+  setSurfaceModelBindings(
+    model: string,
+    bindings: readonly KernelStandardMaterialCustomBinding[] | undefined,
+  ): void {
+    if (bindings === undefined) this.surfaceModelBindings.delete(model);
+    else this.surfaceModelBindings.set(model, bindings);
+    const keys = this.surfaceModelMaterials.get(model);
+    if (!keys || keys.size === 0) return;
+    for (const key of keys) {
+      const base = this.materialBaseInputs.get(key);
+      const st = this.materialSurfaceStates.get(key);
+      if (!base || !st) continue;
+      const merged = this.mergeModelCustomBindings(st.own, bindings);
+      const { customBindings: _old, ...rest } = base;
+      const updated: KernelStandardMaterialInput =
+        merged && merged.length > 0 ? { ...rest, customBindings: merged } : rest;
+      if (this.source.ensureMaterial(updated).ok) {
+        this.materialBaseInputs.set(key, updated);
+        this.retireMeshFormatVariants(key);
+      }
+    }
+  }
   setMediumCustomBindings(
     bindings: readonly KernelStandardMaterialCustomBinding[] | undefined,
   ): void {
@@ -2967,9 +3133,10 @@ export class KernelAssetBridgeCore {
     this.subsurfaceProfileSlots.clear();
     this.materialSubsurfaceSlots.clear();
     this.mediumCustomBindings = undefined;
-    this.decodedKtx2.clear();
-    this.pendingKtx2.clear();
-    this.placeholderEncodedTextures.clear();
+    this.surfaceModelMaterials.clear();
+    this.surfaceModelBindings.clear();
+    this.materialSurfaceStates.clear();
+    this.resetEncodedTextures();
     this.videoTextures.clear();
     this.unresolvedVideoErrorCount = 0;
     for (const tr of this.canvasTextures.values()) tr.cleanupAbort?.();

@@ -54,29 +54,19 @@ describe('material-inheritance-demo structure', () => {
     expect(Object.keys(derived?.payload ?? {}).sort()).toEqual([
       'cooked',
       'kind',
-      'parent',
+      'parameters',
+      'passes',
       'values',
     ]);
     expect(derived?.payload).not.toHaveProperty('role');
-    expect(derived?.payload).not.toHaveProperty('passes');
-    expect(derived?.payload).not.toHaveProperty('parameters');
+    expect(derived?.payload).not.toHaveProperty('parent');
     expect(derived?.payload).not.toHaveProperty('colorSpace');
-    expect(derived?.payload?.parent).toBe(ROOT_MATERIAL_GUID);
-    expect(Object.keys(derived?.payload?.cooked?.authored ?? {}).sort()).toEqual([
-      'kind',
-      'parent',
-      'values',
-    ]);
     expect(derived?.payload?.cooked?.authored).toMatchObject({
       kind: 'material',
-      parent: ROOT_MATERIAL_GUID,
       values: { baseColor: [0.2, 0.55, 0.95, 1] },
     });
-    expect(derived?.payload?.cooked?.authored).not.toHaveProperty('passes');
-    expect(derived?.payload?.cooked?.authored).not.toHaveProperty('parameters');
     expect(derived?.payload?.cooked?.resolved?.passes).toEqual(root?.payload?.cooked?.resolved?.passes);
     expect(derived?.payload?.cooked?.resolved?.parameters).toEqual(root?.payload?.cooked?.resolved?.parameters);
-    expect(derived?.payload?.cooked?.refs?.parent).toEqual([ROOT_MATERIAL_GUID]);
     for (const row of [root, derived]) {
       expect(row?.payload?.cooked?.guid).toBe(row?.guid);
       expect(row?.payload?.cooked?.resolved?.passes?.[0]?.program?.module).toBe('my-game::pulse-material');
@@ -132,8 +122,6 @@ describe('material-inheritance-demo structure', () => {
     const derived = fixture.assets.find(
       (asset: { guid?: string }) => asset.guid === DERIVED_MATERIAL_GUID,
     );
-    expect(derived?.payload?.cooked?.authored?.values).toEqual({
-      baseColor: [0.2, 0.55, 0.95, 1],
-    });
+    expect(derived?.payload?.cooked?.authored?.values?.baseColor).toEqual([0.2, 0.55, 0.95, 1]);
   });
 });

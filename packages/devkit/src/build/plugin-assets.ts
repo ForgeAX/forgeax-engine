@@ -30,6 +30,7 @@ import {
   createScriptablePackSourceSnapshot,
   type LoadScriptablePackOptions,
   loadScriptablePack,
+  type ScriptablePackModuleExecutorPool,
   type ScriptablePackSourceSnapshot,
 } from '@forgeax/engine-pack/source-node';
 import { err, type PluginAsset, type PluginAssetDefinition, sha256 } from '@forgeax/engine-types';
@@ -40,6 +41,7 @@ import {
   filesystemPathSegments,
   isFilesystemPathWithin,
 } from '../filesystem-path.js';
+import { isExcludedInputDirectoryName } from '../live-project-inputs.js';
 import type { ProjectFacts } from '../types.js';
 
 export interface PluginSourceRecord {
@@ -204,16 +206,21 @@ async function capturePluginSourceInput(
 async function hasUnboundedFilesystemReads(
   snapshot: ScriptablePackSourceSnapshot,
 ): Promise<boolean> {
-  for (const path of snapshot.inputs.keys()) {
-    if (!/\.[cm]?[jt]sx?$/.test(path)) continue;
-    const source = await snapshot.readText(path);
-    if (
-      (await snapshot.imports(path, { includeTypeOnly: true })).some((specifier) =>
-        /^(?:node:)?fs(?:\/promises)?$/.test(specifier),
-      ) ||
-      /\b(?:readFile(?:Sync)?|readdir(?:Sync)?|createReadStream)\s*\(/.test(source)
-    )
-      return true;
+  const candidates = [...snapshot.inputs.keys()].filter((path) => /\.[cm]?[jt]sx?$/.test(path));
+  for (let offset = 0; offset < candidates.length; offset += 16) {
+    const hits = await Promise.all(
+      candidates.slice(offset, offset + 16).map(async (path) => {
+        const [source, imports] = await Promise.all([
+          snapshot.readText(path),
+          snapshot.imports(path, { includeTypeOnly: true }),
+        ]);
+        return (
+          imports.some((specifier) => /^(?:node:)?fs(?:\/promises)?$/.test(specifier)) ||
+          /\b(?:readFile(?:Sync)?|readdir(?:Sync)?|createReadStream)\s*\(/.test(source)
+        );
+      }),
+    );
+    if (hits.some(Boolean)) return true;
   }
   return false;
 }
@@ -234,7 +241,7 @@ async function filesystemSourcePaths(root: string): Promise<readonly string[]> {
   const paths: string[] = [];
   async function visit(directory: string): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (ignored.has(entry.name)) continue;
+      if (ignored.has(entry.name) || isExcludedInputDirectoryName(entry.name)) continue;
       const path = resolve(directory, entry.name);
       if (entry.isDirectory()) await visit(path);
       else if (
@@ -258,13 +265,35 @@ async function captureFilesystemSourceInputs(
   return paths;
 }
 
+function acquirePluginAssetExecutors(
+  batchSize: number,
+  options?: {
+    readonly executors?: ScriptablePackModuleExecutorPool;
+    readonly maxTasksPerWorker?: number;
+  },
+): { readonly executors: ScriptablePackModuleExecutorPool; readonly dispose: () => Promise<void> } {
+  if (options?.executors !== undefined) {
+    return { executors: options.executors, dispose: async () => undefined };
+  }
+  const executors = createScriptablePackModuleExecutorPool({
+    maxWorkers: batchSize,
+    maxTasksPerWorker: options?.maxTasksPerWorker ?? 1,
+  });
+  return { executors, dispose: () => executors.dispose() };
+}
+
 /** Metadata inventories carry their snapshot; two-argument inventories retain their existing leases. */
 export async function discoverPluginAssets(
   facts: Pick<ProjectFacts, 'root' | 'assetRoots'>,
   scannedInventory?: ScanInventory,
   sourceSnapshot?: ScriptablePackSourceSnapshot,
   productCache?: ScriptablePackBuildProductCache,
-  options?: Pick<LoadScriptablePackOptions, 'packageBinding'>,
+  options?: Pick<LoadScriptablePackOptions, 'packageBinding'> & {
+    /** Optional caller-owned executor pool shared across startup discovery stages. */
+    readonly executors?: ScriptablePackModuleExecutorPool;
+    /** Override per-worker task budget when creating a local pool. */
+    readonly maxTasksPerWorker?: number;
+  },
 ): Promise<PluginSourceInventory> {
   const engineOptions = await projectEngineSourceOptions(facts.root, options);
   const retainedInventory = scannedInventory !== undefined && sourceSnapshot === undefined;
@@ -276,8 +305,11 @@ export async function discoverPluginAssets(
     }),
   );
   let filesystemInputs: readonly string[] | undefined;
-  for (const path of sourcePaths)
-    if (path.endsWith('.pack.ts')) await capturedSources.inventory(path);
+  const packTsPaths = sourcePaths.filter((path) => path.endsWith('.pack.ts'));
+  for (let offset = 0; offset < packTsPaths.length; offset += 16)
+    await Promise.all(
+      packTsPaths.slice(offset, offset + 16).map((path) => capturedSources.inventory(path)),
+    );
   if (await hasUnboundedFilesystemReads(capturedSources))
     filesystemInputs = await captureFilesystemSourceInputs(facts.root, capturedSources);
   let inventory = scannedInventory;
@@ -298,26 +330,30 @@ export async function discoverPluginAssets(
     inventory = scanned.value;
   }
   const assets = new Map<string, PluginSourceRecord>();
-  for (const file of [
-    'forge.json',
-    'package.json',
-    'pnpm-lock.yaml',
-    'bun.lock',
-    'package-lock.json',
-    'tsconfig.json',
-  ])
-    await capturedSources.observeFile(resolve(facts.root, file));
+  await Promise.all(
+    [
+      'forge.json',
+      'package.json',
+      'pnpm-lock.yaml',
+      'bun.lock',
+      'package-lock.json',
+      'tsconfig.json',
+    ].map((file) => capturedSources.observeFile(resolve(facts.root, file))),
+  );
   await observeCompilerConfig(capturedSources, resolve(facts.root, 'tsconfig.json'));
+  const expectedInputs: Array<readonly [string, string]> = [];
   for (const declaration of inventory.declarations.values()) {
-    await capturePluginSourceInput(
-      capturedSources,
-      declaration.sourcePath,
-      declaration.sourceRevision,
-    );
+    expectedInputs.push([declaration.sourcePath, declaration.sourceRevision]);
     if (declaration.format === 'pack.ts')
       for (const input of declaration.sourceClosure)
-        await capturePluginSourceInput(capturedSources, input.path, input.digest);
+        expectedInputs.push([input.path, input.digest]);
   }
+  for (let offset = 0; offset < expectedInputs.length; offset += 16)
+    await Promise.all(
+      expectedInputs
+        .slice(offset, offset + 16)
+        .map(([path, rev]) => capturePluginSourceInput(capturedSources, path, rev)),
+    );
   const sourceInputs = capturedSources.inputs;
   const programInputs = { sourceSnapshot: capturedSources };
   const deferred: string[] = [];
@@ -421,12 +457,10 @@ export async function discoverPluginAssets(
   }
 
   // Match the metadata scan's four independent workers. Caller-owned retained
-  // definitions stay serial; each owned bootstrap lease still retires after one task.
+  // definitions stay serial; when a caller supplies a shared executor pool,
+  // reuse its warm worker threads without disposing the caller's pool.
   const batchSize = retainedInventory ? 1 : 4;
-  const executors = createScriptablePackModuleExecutorPool({
-    maxWorkers: batchSize,
-    maxTasksPerWorker: 1,
-  });
+  const { executors, dispose: disposeExecutors } = acquirePluginAssetExecutors(batchSize, options);
   const definitionFor = (declaration: ScriptablePackSourceDeclaration) =>
     retainedInventory
       ? declaration.definition
@@ -510,7 +544,7 @@ export async function discoverPluginAssets(
       deferred: [...new Set(deferred)].sort(),
     };
   } finally {
-    await executors.dispose();
+    await disposeExecutors();
   }
 }
 

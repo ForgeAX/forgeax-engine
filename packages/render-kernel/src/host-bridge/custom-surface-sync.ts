@@ -6,10 +6,12 @@ import {
   buildSurfaceV1PreambleWgsl,
   RENDER_WGSL_ASSETS,
   type SurfaceV1PreambleSwitches,
+  surfaceWgsl,
 } from '@forgeax/engine-shader';
 import type {
   KernelResourceKey,
   KernelSceneSource,
+  KernelStandardMaterialInput,
   KernelUniformFallbackSurfaceSpec,
   LumenCustomHitExtraBinding,
 } from '@forgeax/engine-shader/kernel-srp';
@@ -91,6 +93,36 @@ export interface CustomSamplerParamBinding {
   readonly name: string;
 }
 
+export interface CustomSurfaceModelResolveContext {
+  readonly source: KernelSceneSource;
+  readonly asset: MaterialAsset;
+  readonly shaderRegistry: ShaderSourceProviderLike | undefined;
+  readonly elapsedSeconds: number;
+  readonly templateSources: MaterialTemplateSourcesLike | undefined;
+  readonly values: Readonly<Record<string, MaterialValue | null | undefined>>;
+}
+
+export interface CustomSurfaceParamSlot {
+  readonly name: string;
+  readonly wgslType: string;
+  readonly slotIndex: number;
+  readonly components: number;
+  readonly kind?: 'f32' | 'i32' | 'u32' | undefined;
+  readonly defaultValue?: MaterialValue | undefined;
+}
+
+export interface CustomSurfaceModelProvider {
+  readonly model: string;
+  matches(asset: MaterialAsset): boolean;
+  resolve(ctx: CustomSurfaceModelResolveContext): CustomSurfaceResolution | undefined;
+  usesTimeSlot?(customShaderKey: KernelResourceKey): boolean;
+  repackExtraParams?(
+    customShaderKey: KernelResourceKey,
+    values: Readonly<Record<string, MaterialValue | null | undefined>>,
+    elapsedSeconds?: number,
+  ): Float32Array | undefined;
+}
+
 export interface CustomSurfaceMediumCompileOptions {
   readonly isV2?: boolean | undefined;
   readonly extraVec4Count?: number | undefined;
@@ -119,6 +151,7 @@ export interface CustomSurfaceResolution {
   readonly customGBufferShaderKey?: KernelResourceKey | undefined;
   readonly customDeferredGbufferCompactShaderKey?: KernelResourceKey | undefined;
   readonly customDeferredGbufferShaderKey?: KernelResourceKey | undefined;
+  readonly compactDeferredShaderKey?: KernelResourceKey | undefined;
   readonly customCardCaptureShaderKey?: KernelResourceKey | undefined;
   readonly customRtHitEvalShaderKey?: KernelResourceKey | undefined;
   readonly customRtHitEvalExtraBindings?: readonly LumenCustomHitExtraBinding[] | undefined;
@@ -126,14 +159,25 @@ export interface CustomSurfaceResolution {
   readonly customVelocityShaderKey?: KernelResourceKey | undefined;
   readonly forwardOnlyInDeferred?: boolean | undefined;
   readonly extraParams: Float32Array;
+  readonly paramSlots?: readonly CustomSurfaceParamSlot[] | undefined;
+  readonly timeSlot?: number | undefined;
   readonly skinned?: boolean | undefined;
   readonly customTextureParams?: readonly CustomTextureParamBinding[] | undefined;
-  readonly customSamplerParams?: readonly CustomTextureParamBinding[] | undefined;
+  readonly customSamplerParams?: readonly CustomSamplerParamBinding[] | undefined;
   readonly preserveAuthoredAlpha?: boolean | undefined;
   readonly requiresSceneBackdrop?: boolean | undefined;
   readonly isSingleLayerMedium?: boolean | undefined;
   readonly compiledWgsl?: string | undefined;
   readonly surfaceModule?: string | undefined;
+  readonly surfaceModel?: string | undefined;
+  readonly materialOverrides?:
+    | Partial<
+        Pick<
+          KernelStandardMaterialInput,
+          'transparent' | 'alphaMode' | 'blendMode' | 'noBlending' | 'depthWrite' | 'queue'
+        >
+      >
+    | undefined;
   readonly visibilitySurfaceSpec?:
     | import('../pipeline/visibility-buffer/index.js').VisibilityCustomSurfaceExtraSpec
     | undefined;
@@ -159,13 +203,8 @@ const STANDARD_GROUP1_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
 
 const BUILTIN_2D_TEXTURE_PARAMS = new Set(['baseColorTexture', 'normalTexture', 'heightTexture']);
 
-interface PackedParamSlot {
-  readonly name: string;
-  readonly wgslType: string;
-  readonly slotIndex: number;
-  readonly components: number;
+interface PackedParamSlot extends CustomSurfaceParamSlot {
   readonly kind: 'f32' | 'i32' | 'u32';
-  readonly defaultValue?: MaterialValue | undefined;
 }
 
 interface ExtraTextureParamLayout {
@@ -260,7 +299,7 @@ function buildParamSlots(
 }
 
 function packParamValues(
-  slots: readonly PackedParamSlot[],
+  slots: readonly CustomSurfaceParamSlot[],
   values: Readonly<Record<string, MaterialValue | null | undefined>>,
 ): Float32Array {
   const out = new Float32Array(Math.max(1, slots.length) * 4);
@@ -507,6 +546,61 @@ function stripModuleDirectives(wgsl: string): string {
       return !t.startsWith('#define_import_path') && !t.startsWith('#import');
     })
     .join('\n');
+}
+
+// Share linked bodies across material instances. Recheck the actual transitive
+// sources, including unresolved ones, so registration and hot reload invalidate
+// the result even if the selected entry and provider identity are unchanged.
+interface LinkedSurface {
+  entry: string;
+  definesKey: string;
+  dependencies: Map<string, string | undefined>;
+  source: string;
+}
+const linkedSurfaces: LinkedSurface[] = [];
+
+function linkRuntimeSurface(
+  raw: string,
+  defines: Readonly<Record<string, unknown>> | undefined,
+  definesKey: string,
+  sources: MaterialTemplateSourcesLike | undefined,
+  provider: ShaderSourceProviderLike | undefined,
+): string {
+  if (!raw.includes('#import'))
+    return stripPreprocessorIfdefBlocks(stripModuleDirectives(raw), defines);
+  const lookup = (id: string) =>
+    sources?.project?.[id] ?? sources?.engine?.[id] ?? resolveSurfaceModuleWgsl(id, provider);
+  const cached = linkedSurfaces.find(
+    (item) => item.entry === raw && item.definesKey === definesKey,
+  );
+  if (cached) {
+    let valid = true;
+    for (const [id, previous] of cached.dependencies) {
+      if (lookup(id) !== previous) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) return cached.source;
+  }
+  const dependencies = new Map<string, string | undefined>();
+  const linked = surfaceWgsl.linkSurfaceModules(
+    stripPreprocessorIfdefBlocks(raw, defines),
+    (id) => {
+      const source = lookup(id);
+      dependencies.set(id, source);
+      return source === undefined ? undefined : stripPreprocessorIfdefBlocks(source, defines);
+    },
+  );
+  const source = stripModuleDirectives(linked);
+  if (cached) {
+    cached.dependencies = dependencies;
+    cached.source = source;
+  } else {
+    if (linkedSurfaces.length >= 32) linkedSurfaces.shift();
+    linkedSurfaces.push({ entry: raw, definesKey, dependencies, source });
+  }
+  return source;
 }
 
 function buildParamsStructAndUnpackerWgsl(slots: readonly PackedParamSlot[]): string {
@@ -826,7 +920,13 @@ export function resolveCustomSurfaceVelocityProgram(
     passes?.[0]?.program as { readonly defines?: Readonly<Record<string, unknown>> } | undefined
   )?.defines;
   const definesKey = buildDefinesKey(defines);
-  const preprocessed = stripPreprocessorIfdefBlocks(stripModuleDirectives(rawWgsl), defines);
+  const preprocessed = linkRuntimeSurface(
+    rawWgsl,
+    defines,
+    definesKey,
+    templateSources,
+    shaderRegistry,
+  );
   const motion = analyzeCustomSurfaceVertexMotion(preprocessed);
   if (!motion.hasDeformVertex) return undefined;
 
@@ -842,7 +942,7 @@ export function resolveCustomSurfaceVelocityProgram(
     'u_custom_vel.extra',
   );
   const helperWgsl = `${buildSurfaceV1PreambleWgsl(switches)}\n${paramsWgsl}\n${vertexOnlyWgsl.replace(/(?<![.\w])material\./g, '_fx_surface_params().')}`;
-  const key = `vel:${surfaceModule}|h:${hashWgslSource(rawWgsl)}|d:${definesKey}|p:${Number(motion.hasDeformVertexPrevious)}|t:${Number(motion.vertexUsesFrameTime)}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}`;
+  const key = `vel:${surfaceModule}|h:${hashWgslSource(preprocessed)}|d:${definesKey}|p:${Number(motion.hasDeformVertexPrevious)}|t:${Number(motion.vertexUsesFrameTime)}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}`;
   return {
     key,
     hasAnimatedMotion: motion.hasAnimatedMotion,
@@ -1041,6 +1141,8 @@ function buildSurfaceV1Plan(
   asset: MaterialAsset,
   surfaceModule: string,
   rawWgsl: string,
+  templateSources: MaterialTemplateSourcesLike | undefined,
+  provider: ShaderSourceProviderLike | undefined,
   forwardExtras = true,
 ) {
   const passes = 'passes' in asset ? asset.passes : undefined;
@@ -1048,7 +1150,7 @@ function buildSurfaceV1Plan(
     passes?.[0]?.program as { readonly defines?: Readonly<Record<string, unknown>> } | undefined
   )?.defines;
   const definesKey = buildDefinesKey(defines);
-  const preprocessed = stripPreprocessorIfdefBlocks(stripModuleDirectives(rawWgsl), defines);
+  const preprocessed = linkRuntimeSurface(rawWgsl, defines, definesKey, templateSources, provider);
   const slots = buildParamSlots(asset.parameters, preprocessed);
   const extraTex = buildExtraTextureParamLayout(asset.parameters);
   const usesTime = /\bframeTime\b/.test(preprocessed);
@@ -1064,7 +1166,7 @@ function buildSurfaceV1Plan(
   const skinnedBasis = isSkinned && /\bobjectToWorld\b/.test(preprocessed);
   const timeSlot = usesTime ? slots.length : undefined;
   const extraVec4Count = Math.max(1, slots.length + (usesTime ? 1 : 0));
-  const sig = `${surfaceModule}|h:${hashWgslSource(rawWgsl)}|d:${definesKey}|sk:${Number(isSkinned)}|sw:${switchSig}|fn:${Number(hasFinishSurface)}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|${extraTex?.sig ?? ''}|${Number(usesTime)}|vp:${Number(motion.hasDeformVertexPrevious)}|${Number(forwardExtras)}`;
+  const sig = `${surfaceModule}|h:${hashWgslSource(preprocessed)}|d:${definesKey}|sk:${Number(isSkinned)}|sw:${switchSig}|fn:${Number(hasFinishSurface)}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|${extraTex?.sig ?? ''}|${Number(usesTime)}|vp:${Number(motion.hasDeformVertexPrevious)}|${Number(forwardExtras)}`;
   const timeExpr = timeSlot !== undefined ? `u_mat.extra[${timeSlot}].x` : '0.0';
   const vd = buildSurfaceV1VaryingsAndDeform(extraUvs, motion, skinnedBasis, timeExpr);
   const rewritten = preprocessed.replace(/(?<![.\w])material\./g, '_fx_surface_params().');
@@ -1132,9 +1234,43 @@ function buildSurfaceV1Plan(
 
 export class KernelCustomSurfaceSync {
   private readonly compiledShaders = new Map<string, KernelResourceKey>();
-  private readonly shaderSlots = new Map<KernelResourceKey, readonly PackedParamSlot[]>();
+  private readonly shaderSlots = new Map<KernelResourceKey, readonly CustomSurfaceParamSlot[]>();
   private readonly shaderTimeSlots = new Map<KernelResourceKey, number>();
   private readonly shaderWgslByKey = new Map<KernelResourceKey, string>();
+  private readonly surfaceModelProviders: CustomSurfaceModelProvider[] = [];
+
+  registerSurfaceModelProvider(provider: CustomSurfaceModelProvider): void {
+    const idx = this.surfaceModelProviders.findIndex((p) => p.model === provider.model);
+    if (idx >= 0) this.surfaceModelProviders[idx] = provider;
+    else this.surfaceModelProviders.push(provider);
+  }
+
+  private registerProviderResolutionSlots(resolved: CustomSurfaceResolution): void {
+    const hasParamSlots = resolved.paramSlots !== undefined && resolved.paramSlots.length > 0;
+    const hasTimeSlot = resolved.timeSlot !== undefined;
+    if (!hasParamSlots && !hasTimeSlot) return;
+    const keys: readonly (KernelResourceKey | undefined)[] = [
+      resolved.customShaderKey,
+      resolved.customShadowShaderKey,
+      resolved.customDepthPrepassShaderKey,
+      resolved.customScreenShadowShaderKey,
+      resolved.customGBufferShaderKey,
+      resolved.customDeferredGbufferCompactShaderKey,
+      resolved.customDeferredGbufferShaderKey,
+      resolved.compactDeferredShaderKey,
+      resolved.customCardCaptureShaderKey,
+      resolved.customVelocityShaderKey,
+    ];
+    for (const shaderKey of keys) {
+      if (shaderKey === undefined) continue;
+      if (hasParamSlots && resolved.paramSlots !== undefined) {
+        this.shaderSlots.set(shaderKey, resolved.paramSlots);
+      }
+      if (hasTimeSlot && resolved.timeSlot !== undefined) {
+        this.shaderTimeSlots.set(shaderKey, resolved.timeSlot);
+      }
+    }
+  }
 
   getTimeSlot = (k: KernelResourceKey): number | undefined => this.shaderTimeSlots.get(k);
 
@@ -1152,7 +1288,13 @@ export class KernelCustomSurfaceSync {
   ): Float32Array | undefined {
     const slots = this.shaderSlots.get(customShaderKey);
     const timeSlot = this.shaderTimeSlots.get(customShaderKey);
-    if (!slots?.length && timeSlot === undefined) return undefined;
+    if (!slots?.length && timeSlot === undefined) {
+      for (const provider of this.surfaceModelProviders) {
+        const repacked = provider.repackExtraParams?.(customShaderKey, values, elapsedSeconds);
+        if (repacked !== undefined) return repacked;
+      }
+      return undefined;
+    }
     const base = slots ?? [];
     const packed = packParamValues(base, values);
     if (timeSlot === undefined) return packed;
@@ -1488,7 +1630,14 @@ export class KernelCustomSurfaceSync {
     if (rawWgsl === undefined) return undefined;
     const forwardExtras =
       (source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !== false;
-    const plan = buildSurfaceV1Plan(asset, surfaceModule, rawWgsl, forwardExtras);
+    const plan = buildSurfaceV1Plan(
+      asset,
+      surfaceModule,
+      rawWgsl,
+      templateSources,
+      provider,
+      forwardExtras,
+    );
     const shaderKey = this.ensureMainRegistered(source, plan, forwardExtras);
     if (shaderKey === undefined) return undefined;
     const hasAlphaOrClip =
@@ -1685,6 +1834,9 @@ export class KernelCustomSurfaceSync {
     passIndex: number,
     mediumHooks?: CustomSurfaceMediumHooks,
   ): boolean {
+    if (passIndex === 0 && this.surfaceModelProviders.some((p) => p.matches(asset))) {
+      return true;
+    }
     if (
       passIndex === 0 &&
       mediumHooks?.isSingleLayerMedium(asset) === true &&
@@ -1697,7 +1849,44 @@ export class KernelCustomSurfaceSync {
   }
 
   usesTimeSlot(customShaderKey: KernelResourceKey): boolean {
-    return this.shaderTimeSlots.has(customShaderKey);
+    if (this.shaderTimeSlots.has(customShaderKey)) return true;
+    return this.surfaceModelProviders.some((p) => p.usesTimeSlot?.(customShaderKey) === true);
+  }
+
+  private resolveViaSurfaceModelProvider(
+    source: KernelSceneSource,
+    asset: MaterialAsset,
+    shaderRegistry: ShaderSourceProviderLike | undefined,
+    fallbackShaderRegistry: ShaderSourceProviderLike | undefined,
+    elapsedSeconds: number,
+    templateSources: MaterialTemplateSourcesLike | undefined,
+    resolvedValues: Readonly<Record<string, MaterialValue | null | undefined>>,
+  ): CustomSurfaceResolution | undefined {
+    const primary = shaderRegistry ?? fallbackShaderRegistry;
+    for (const provider of this.surfaceModelProviders) {
+      if (!provider.matches(asset)) continue;
+      const invoke = (reg: ShaderSourceProviderLike | undefined) =>
+        provider.resolve({
+          source,
+          asset,
+          shaderRegistry: reg,
+          elapsedSeconds,
+          templateSources,
+          values: resolvedValues,
+        });
+      const resolved =
+        invoke(primary) ??
+        (fallbackShaderRegistry !== undefined && fallbackShaderRegistry !== primary
+          ? invoke(fallbackShaderRegistry)
+          : undefined);
+      if (resolved !== undefined) {
+        this.registerProviderResolutionSlots(resolved);
+        return resolved.surfaceModel === undefined
+          ? { ...resolved, surfaceModel: provider.model }
+          : resolved;
+      }
+    }
+    return undefined;
   }
 
   resolvePass(
@@ -1713,6 +1902,18 @@ export class KernelCustomSurfaceSync {
     mediumHooks?: CustomSurfaceMediumHooks,
   ): CustomSurfaceResolution | undefined {
     const vals = linearValues ?? asset.values ?? {};
+    if (passIndex === 0) {
+      const provided = this.resolveViaSurfaceModelProvider(
+        source,
+        asset,
+        shaderRegistry,
+        fallbackShaderRegistry,
+        elapsedSeconds,
+        templateSources,
+        vals,
+      );
+      if (provided !== undefined) return provided;
+    }
     const tryBoth = (
       fn: (p: ShaderSourceProviderLike | undefined) => CustomSurfaceResolution | undefined,
     ) => fn(shaderRegistry) ?? (fallbackShaderRegistry ? fn(fallbackShaderRegistry) : undefined);
@@ -1884,10 +2085,22 @@ export class KernelCustomVelocityTracker {
   private readonly vbs = new Map<string, { rev: number; buf: import('../handles.js').BufferId }>();
   private readonly codeCache = new Map<string, string>();
   private readonly entitySig = new Map<number, string>();
+  private readonly pendingSig = new Map<number, string | null>();
   private retainedAssets: import('./skin-palette-manager.js').SkinVelBufferApi | undefined;
+
+  finishVelocity(submitted: boolean): void {
+    if (submitted) {
+      for (const [eNum, sig] of this.pendingSig) {
+        if (sig === null) this.entitySig.delete(eNum);
+        else this.entitySig.set(eNum, sig);
+      }
+    }
+    this.pendingSig.clear();
+  }
 
   resetHistory(): void {
     this.entitySig.clear();
+    this.pendingSig.clear();
   }
 
   dispose(): void {
@@ -1895,6 +2108,7 @@ export class KernelCustomVelocityTracker {
     this.vbs.clear();
     this.codeCache.clear();
     this.entitySig.clear();
+    this.pendingSig.clear();
   }
 
   resolveEntity(params: {
@@ -1913,14 +2127,14 @@ export class KernelCustomVelocityTracker {
     const prevSig = this.entitySig.get(params.eNum);
     if (!params.prog) {
       if (prevSig !== undefined) {
-        this.entitySig.delete(params.eNum);
+        this.pendingSig.set(params.eNum, null);
         return { materialReplaced: true, hasAnimatedMotion: false };
       }
       return undefined;
     }
     const nextSig = `${params.matHandle}|${params.prog.key}`;
     const materialReplaced = prevSig !== undefined && prevSig !== nextSig;
-    this.entitySig.set(params.eNum, nextSig);
+    this.pendingSig.set(params.eNum, nextSig);
 
     const vbKey = `${params.meshHandle}:${params.mode}`;
     const curRev = params.readMeshRevision();

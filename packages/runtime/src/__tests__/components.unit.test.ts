@@ -40,7 +40,7 @@ import {
 import { componentDefinition, componentId, componentSchema } from '@forgeax/engine-ecs/internal';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
-  ANTIALIAS_NONE,
+  ANTIALIAS_INHERIT,
   BLOOM_DISABLED,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
   CAMERA_PROJECTION_PERSPECTIVE,
@@ -1308,7 +1308,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.exposure).toBeCloseTo(1.0, 6);
       expect(pod.whitePoint).toBeCloseTo(4.0, 6);
       // Post-processing defaults
-      expect(pod.antialias).toBe(ANTIALIAS_NONE);
+      expect(pod.antialias).toBe(ANTIALIAS_INHERIT);
       expect(pod.historyVersion).toBe(0);
       expect(pod.bloom).toBe(BLOOM_DISABLED);
       expect(pod.bloomThreshold).toBeCloseTo(-1, 6);
@@ -1337,7 +1337,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.tonemap).toBe(TONEMAP_NONE);
       expect(pod.exposure).toBeCloseTo(1.0, 6);
       expect(pod.whitePoint).toBeCloseTo(4.0, 6);
-      expect(pod.antialias).toBe(ANTIALIAS_NONE);
+      expect(pod.antialias).toBe(ANTIALIAS_INHERIT);
       expect(pod.bloom).toBe(BLOOM_DISABLED);
       expect(pod.bloomThreshold).toBeCloseTo(-1, 6);
       expect(pod.bloomIntensity).toBeCloseTo(0.5, 6);
@@ -1363,7 +1363,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.exposure).toBeCloseTo(1.0, 6);
       expect(pod.whitePoint).toBeCloseTo(4.0, 6);
       // Post-processing defaults
-      expect(pod.antialias).toBe(ANTIALIAS_NONE);
+      expect(pod.antialias).toBe(ANTIALIAS_INHERIT);
       expect(pod.historyVersion).toBe(0);
       expect(pod.bloom).toBe(BLOOM_DISABLED);
       expect(pod.bloomThreshold).toBeCloseTo(-1, 6);
@@ -1506,7 +1506,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(d.tonemap.default).toBe(0);
       expect(d.exposure.default).toBeCloseTo(1.0, 6);
       expect(d.whitePoint.default).toBeCloseTo(4.0, 6);
-      expect(d.antialias.default).toBe(0);
+      expect(d.antialias.default).toBe(ANTIALIAS_INHERIT);
       expect(d.historyVersion.default).toBe(0);
       expect(d.targetLayer.default).toBe(0);
       expect(d.bloom.default).toBe(0);
@@ -1554,7 +1554,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         tonemap: 0,
         exposure: 1.0,
         whitePoint: 4.0,
-        antialias: 0,
+        antialias: ANTIALIAS_INHERIT,
         historyVersion: 0,
         targetLayer: 0,
         cullMask: 0xffffffff,

@@ -5,10 +5,43 @@ import type { DevKitAppOptions } from '../plugin-build.js';
 import type { ProjectFacts } from '../types.js';
 
 /** The bootstrap face and all Unicode subsets share the installed font stylesheet. */
-export async function emitNativeUiFonts(emit: (fileName: string, bytes: Uint8Array) => void) {
+export async function emitNativeUiFonts(
+  emit: (fileName: string, bytes: Uint8Array) => void,
+  glyphs?: ReadonlySet<number>,
+) {
   const root = dirname(
     createRequire(import.meta.url).resolve('@fontsource-variable/noto-sans-sc/package.json'),
   );
+  if (glyphs !== undefined) {
+    const css = await readFile(resolve(root, 'index.css'), 'utf8');
+    const files = new Set<string>();
+    const selected = css.replace(/(?:\/\*[^*]*\*\/\s*)?@font-face\s*\{[^}]*\}\s*/g, (face) => {
+      const file = /url\(\.\/(files\/[\w-]+\.woff2)\)/.exec(face)?.[1];
+      if (!file) throw new Error('Unknown Noto Sans SC source in font index');
+      if (/noto-sans-sc-\d+-/.test(file)) {
+        const ranges = [...face.matchAll(/U\+([\da-f]+)(?:-([\da-f]+))?/gi)];
+        if (!ranges.length) throw new Error('Missing Noto Sans SC range');
+        if (
+          !ranges.some((range) => {
+            if (!range[1]) throw new Error('Invalid Noto Sans SC range');
+            const lo = Number.parseInt(range[1], 16);
+            const hi = Number.parseInt(range[2] ?? range[1], 16);
+            for (let point = lo; point <= hi; point++) if (glyphs.has(point)) return true;
+            return false;
+          })
+        )
+          return '';
+      }
+      files.add(file);
+      return face;
+    });
+    if (!files.has('files/noto-sans-sc-latin-wght-normal.woff2'))
+      throw new Error('Missing bootstrap face');
+    emit('ui-fonts/index.css', new TextEncoder().encode(selected));
+    files.add('LICENSE');
+    for (const file of files) emit(`ui-fonts/${file}`, await readFile(resolve(root, file)));
+    return;
+  }
   const subsets = (await readdir(resolve(root, 'files')))
     .filter((file) => file.endsWith('.woff2'))
     .map((file) => `files/${file}`);
@@ -36,14 +69,18 @@ export function nativeWasmPackages(
         })
       : [];
   return [
-    {
-      module: '@forgeax/engine-ui-blitz',
-      wasm: ['pkg/ui_blitz_bg.wasm', 'wasm/ui.wasm'],
-      evidence: [
-        ['pkg/provenance.json', 'wasm/ui.provenance.json'],
-        ['LICENSE', 'wasm/ui.LICENSE'],
-      ],
-    },
+    ...(target === 'wechat'
+      ? []
+      : ([
+          {
+            module: '@forgeax/engine-ui-blitz',
+            wasm: ['pkg/ui_blitz_bg.wasm', 'wasm/ui.wasm'],
+            evidence: [
+              ['pkg/provenance.json', 'wasm/ui.provenance.json'],
+              ['LICENSE', 'wasm/ui.LICENSE'],
+            ],
+          },
+        ] as const)),
     {
       module: '@forgeax/engine-codec',
       wasm: ['pkg/basis_transcoder.wasm', 'wasm/basis_transcoder.wasm'],
@@ -196,7 +233,7 @@ import { animationPlugin } from '@forgeax/engine/animation';
 import { err, ok } from '@forgeax/engine/types';
 import { inputBackendPlugin, makeCompositeBackend } from '@forgeax/engine/input';
 import { createCatalogSource } from '@forgeax/engine/assets-runtime';
-import { createBlitzUi${player ? '' : ', gpuShaders'} } from '@forgeax/engine/ui-blitz';
+import { createBlitzUi${desktop ? ', gpuShaders' : ''} } from '@forgeax/engine/ui-blitz';
 import { createKernelCompatRenderer } from '@forgeax/engine/runtime';
 ${options.water === true ? "import { kernelWater } from '@forgeax/engine/water/render';\n" : ''}import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createPrograms as enginePrograms } from 'virtual:forgeax/plugin-programs/engine';
@@ -207,7 +244,7 @@ import { createGameRenderFeatures } from './game-render-features${extension}';
 const value = result => { if (!result.ok) throw result.error; return result.value; };`,
     graphics: `const gameFeatures = createGameRenderFeatures();
   const gameVfx = createGameVfx({ dependencies: ${JSON.stringify(options.vfxDependencies ?? [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
-  ${native ? 'const ' : ''}graphics = value(await createKernelCompatRenderer(canvas, {
+  ${native ? 'const ' : ''}graphics = value(await createKernelCompatRenderer(${platform.target === 'wechat' ? 'renderCanvas' : 'canvas'}, {
     ${device}
     standardProfile: configured.standardProfile,
     assetBudgetBytes: configured.assetBudgetBytes,
@@ -221,7 +258,7 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     ${wechatProfiler}
     ui: ${
       player
-        ? `useNativeUi && isTouchDevice && (initialStats.backendName === 'Vulkan' || initialStats.backendName === 'Metal') && ui.paintBackend() === 'vello_gpu'
+        ? `useNativeUi && isTouchDevice && ui.paintBackend() === 'vello_gpu'
       ? { kind: 'native', paint(time, target, id, revision, reset) {
           if (reset) {
             ui.setCompositorEnabled(false);
@@ -231,7 +268,11 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
           return ui.isCompositorActive() ? 'compositor' : 'texture';
         } }
       : { kind: 'rgba', paint: time => ui.paint(time) }`
-        : "{ kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) }"
+        : platform.target === 'wechat'
+          ? `{ kind: 'native', paint(time, target, id, revision) {
+          return ui.paintIntoKernel(time, target, id, revision) ? 'texture' : null;
+        } }`
+          : "{ kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) }"
     },
     bundler: {
       ...forgeaxBundlerAdapter({ shaderManifestUrl: ${packageUrl} + 'shaders/manifest.json' }),

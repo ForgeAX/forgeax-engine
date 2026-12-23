@@ -3,6 +3,8 @@ import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
+  ANTIALIAS_TAA,
+  ANTIALIAS_TSR,
   Camera,
   DirectionalLight,
   DynamicResolution,
@@ -35,8 +37,8 @@ function statistics(values: readonly number[]) {
 /** Temporal filter of the accumulation phase; only TAA Deferred captures its resolve. */
 function accumulationFilter(temporal: 'taa' | 'tsr' | undefined, renderPath: string | undefined) {
   return temporal === 'tsr'
-    ? { name: 'tsr', antialias: 5, captureFinal: false }
-    : { name: 'taa', antialias: 3, captureFinal: renderPath === 'deferred' };
+    ? { name: 'tsr', antialias: ANTIALIAS_TSR, captureFinal: false }
+    : { name: 'taa', antialias: ANTIALIAS_TAA, captureFinal: renderPath === 'deferred' };
 }
 
 /** Real Renderer path, shared by browser WebGPU and native Dawn. */

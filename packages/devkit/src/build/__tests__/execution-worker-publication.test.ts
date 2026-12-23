@@ -79,3 +79,35 @@ it.each([
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it.each([
+  ['unavailable', '@forgeax/engine-physics-rapier3d', false],
+  ['unavailable', 'custom-physics', true],
+  [{ kernels: false }, '@forgeax/engine-physics-rapier3d', true],
+] as const)('isolates solver Worker publication by host %j and owner %s', async (policy, owner, publish) => {
+  const root = await mkdtemp(resolve(tmpdir(), 'forgeax-solver-publication-'));
+  try {
+    await writeFile(resolve(root, 'package.json'), JSON.stringify({ name: owner, type: 'module' }));
+    await writeFile(
+      resolve(root, 'entry.js'),
+      "export function create(){return new Worker(new URL('./solver-worker-entry.mjs', import.meta.url), {type:'module'})}",
+    );
+    await writeFile(resolve(root, 'solver-worker-entry.mjs'), "postMessage('active')");
+    const result = await build({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [executionWorkerEntries([], 'native', undefined, policy)],
+      build: {
+        minify: false,
+        rolldownOptions: { input: resolve(root, 'entry.js'), preserveEntrySignatures: 'strict' },
+      },
+    });
+    if (Array.isArray(result) || !('output' in result)) throw Error('Expected one output');
+    expect(result.output.some((file) => file.fileName.includes('solver-worker-entry'))).toBe(
+      publish,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

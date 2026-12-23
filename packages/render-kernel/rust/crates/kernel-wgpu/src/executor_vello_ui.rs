@@ -36,7 +36,7 @@ impl WgpuKernelExecutor {
         height: u32,
         slots: usize,
     ) -> Vec<(vello_gpu::Scene, vello_gpu::Resources)> {
-        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+        let is_mobile = cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32"));
         let settings = Self::vello_gpu_render_settings_for_mobile(is_mobile);
         self.init_vello_gpu_pool_with_settings(width, height, slots, settings)
     }
@@ -69,17 +69,6 @@ impl WgpuKernelExecutor {
                         == req_atlas_cfg.max_atlases
                     && host.renderer.image_atlas_config().auto_grow == req_atlas_cfg.auto_grow =>
             {
-                if host.width != w16 || host.height != h16 {
-                    host.depth_view = vello_gpu::Renderer::create_depth_texture_view(
-                        &self.device,
-                        &vello_gpu::RenderSize {
-                            width: w16,
-                            height: h16,
-                        },
-                    );
-                    host.width = w16;
-                    host.height = h16;
-                }
                 host.renderer.shared_resources()
             }
             _ => {
@@ -99,18 +88,9 @@ impl WgpuKernelExecutor {
                 let (renderer, mut resources) =
                     vello_gpu::Renderer::new_with(&self.device, &target_cfg, settings);
                 resources.set_atlas_cache_enabled(true);
-                let depth_view = vello_gpu::Renderer::create_depth_texture_view(
-                    &self.device,
-                    &vello_gpu::RenderSize {
-                        width: w16,
-                        height: h16,
-                    },
-                );
                 self.vello_gpu_host = Some(VelloGpuHost {
                     renderer,
-                    depth_view,
-                    width: w16,
-                    height: h16,
+                    depth: None,
                     ext_textures: HashMap::new(),
                     backdrop: None,
                     backdrop_view: None,
@@ -153,32 +133,61 @@ impl WgpuKernelExecutor {
         }
     }
 
+    /// The early encode path recycles its scene immediately. Its depth can outlive the scene.
+    #[cfg(feature = "vello-gpu")]
+    pub(super) fn retire_full_ui_output(&mut self, tex_id: u32) {
+        for slot in [&mut self.pending_vello_ui, &mut self.retained_vello_ui] {
+            if slot.as_ref().is_some_and(|ui| ui.tex_id == tex_id) {
+                if let Some(ui) = slot.take() {
+                    let _ = ui.recycle_tx.send((ui.scene, ui.resources));
+                }
+            }
+        }
+        if self.retained_vello_ui.is_none() {
+            self.retained_vello_ui_rasterized = false;
+            self.retained_vello_ui_had_live_backdrop = false;
+        }
+        if let Some(host) = self.vello_gpu_host.as_mut() {
+            if host.depth.as_ref().is_some_and(|depth| depth.output == tex_id) {
+                host.depth = None;
+                if let Some(old) = host.backdrop.take() {
+                    self.frame_batch.defer_or_destroy_texture(old);
+                }
+                host.backdrop_view = None;
+                host.backdrop_is_empty = false;
+            }
+        }
+    }
+
+    #[cfg(feature = "vello-gpu")]
+    fn begin_ui_compositor(&mut self, tex_id: u32) {
+        if self.ui_compositor.has_work_for(tex_id) {
+            return;
+        }
+        self.retire_full_ui_output(tex_id);
+        // The compositor owns the ID now. Only a standalone encode needs a color target.
+        // Subsequent layer updates must keep any such target and its cached pixels intact.
+        if let Some(cur) = self.dynamic_textures.get(&tex_id) {
+            if cur.width != 1 || cur.height != 1 {
+                self.allocate_dynamic_texture(
+                    tex_id,
+                    1,
+                    1,
+                    cur.format,
+                    "kernel.ui-compositor.handle",
+                );
+                self.invalidate_frame_bg_cache();
+            }
+        }
+    }
+
     /// Queues an L2-B sparse tile / L3 vector-layer dirty raster batch and compositor plan.
     #[cfg(feature = "vello-gpu")]
     pub fn queue_vello_compositor_raster(
         &mut self,
         pending: crate::ui_compositor::PendingUiCompositorRaster,
     ) {
-        if self
-            .pending_vello_ui
-            .as_ref()
-            .is_some_and(|old| old.tex_id == pending.tex_id)
-        {
-            if let Some(old) = self.pending_vello_ui.take() {
-                let _ = old.recycle_tx.send((old.scene, old.resources));
-            }
-        }
-        if self
-            .retained_vello_ui
-            .as_ref()
-            .is_some_and(|old| old.tex_id == pending.tex_id)
-        {
-            if let Some(old) = self.retained_vello_ui.take() {
-                let _ = old.recycle_tx.send((old.scene, old.resources));
-            }
-            self.retained_vello_ui_rasterized = false;
-            self.retained_vello_ui_had_live_backdrop = false;
-        }
+        self.begin_ui_compositor(pending.tex_id);
         self.ui_compositor.queue_raster(pending);
     }
 
@@ -189,6 +198,7 @@ impl WgpuKernelExecutor {
         tex_id: u32,
         plan: crate::ui_compositor::UiCompositorPlan,
     ) {
+        self.begin_ui_compositor(tex_id);
         self.ui_compositor.queue_compositor_only_update(tex_id, plan);
     }
 
@@ -562,18 +572,6 @@ impl WgpuKernelExecutor {
                 ));
             }
         };
-        if host.width != w16 || host.height != h16 {
-            host.depth_view = vello_gpu::Renderer::create_depth_texture_view(
-                &self.device,
-                &vello_gpu::RenderSize {
-                    width: w16,
-                    height: h16,
-                },
-            );
-            host.width = w16;
-            host.height = h16;
-        }
-
         let mut bindings = vello_gpu::TextureBindings::new();
         if pending.scene.has_backdrop_filter() {
             let source = Self::match_vello_backdrop(backdrop, width, height);
@@ -717,6 +715,20 @@ impl WgpuKernelExecutor {
             width: w16,
             height: h16,
         };
+        match &mut host.depth {
+            Some(depth)
+                if depth.view.texture().width() == width
+                    && depth.view.texture().height() == height =>
+            {
+                depth.output = pending.tex_id;
+            }
+            slot => {
+                *slot = Some(VelloUiDepth {
+                    output: pending.tex_id,
+                    view: vello_gpu::Renderer::create_depth_texture_view(&self.device, &render_size),
+                });
+            }
+        }
         let mut auth_resources = host.renderer.shared_resources();
         let resources_ref = if pending.resources.ptr_eq(&auth_resources) {
             &mut auth_resources
@@ -733,7 +745,7 @@ impl WgpuKernelExecutor {
                 encoder,
                 &render_size,
                 target_view,
-                Some(&host.depth_view),
+                host.depth.as_ref().map(|depth| &depth.view),
                 &bindings,
                 vello_gpu::TargetInit::Clear(vello_gpu::ClearSettings::default()),
                 maintain_caches,

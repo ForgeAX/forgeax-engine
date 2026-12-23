@@ -1,0 +1,64 @@
+import type { KernelSceneSource } from '@forgeax/engine-shader/kernel-srp';
+import type { MaterialAsset } from '@forgeax/engine-types';
+import { describe, expect, it } from 'vitest';
+import { KernelCustomSurfaceSync } from '../custom-surface-sync.js';
+
+const root = `#define_import_path sample::entry
+#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData}
+#import sample::layer as authored
+#import sample::color::{paint as tinted}
+fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+  var s = authored::evaluate_surface(input);
+  s.baseColor = tinted(s.baseColor);
+  return s;
+}`;
+const layer = `#define_import_path sample::layer
+#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData}
+#import sample::color::{paint}
+fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+  var s = default_surface_data(input);
+  s.baseColor = paint(input.vertexColor.rgb);
+  return s;
+}
+fn unused(input: SurfaceInput) -> vec3<f32> {return material.unavailable.rgb;}`;
+
+function fixture() {
+  const project: Record<string, string> = { 'sample::entry': root, 'sample::layer': layer };
+  const engine = {
+    'sample::color': `#define_import_path sample::color
+#ifdef CHROMATIC
+fn paint(v: vec3<f32>) -> vec3<f32> {return v.bgr;}
+#else
+fn paint(v: vec3<f32>) -> vec3<f32> {return v * 0.25;}
+#endif`,
+  };
+  const asset = { surface: { module: 'sample::entry' } } as unknown as MaterialAsset;
+  const sync = new KernelCustomSurfaceSync();
+  const source = { registerCustomShader: () => ({ ok: true }) } as unknown as KernelSceneSource;
+  const resolve = () =>
+    sync.resolvePass(source, asset, 0, undefined, undefined, undefined, 0, { engine, project });
+  return { resolve, engine, project };
+}
+
+describe('authored runtime Surface dependencies', () => {
+  it('links qualified and named imports once with the selected defines', () => {
+    const { resolve } = fixture();
+    const code = resolve()?.compiledWgsl;
+    expect(code).toBeDefined();
+    expect(code).toContain('return v * 0.25;');
+    expect(code).not.toContain('return v.bgr;');
+    expect(code).not.toMatch(/#import|authored::|\btinted\(|unavailable/);
+    expect(code?.match(/fn fxSurfaceHelper_\w+_paint\(/g)).toHaveLength(1);
+    expect(code?.match(/fn evaluate_surface\(/g)).toHaveLength(1);
+    expect(code).toMatch(/fxSurfaceHelper_\w+_evaluate_surface\(input\)/);
+  });
+  it('invalidates the program when a transitive source changes and honors project overrides', () => {
+    const { resolve, engine, project } = fixture();
+    const first = resolve();
+    expect(resolve()?.customShaderKey).toBe(first?.customShaderKey);
+    project['sample::color'] = engine['sample::color'].replace('0.25', '0.75');
+    const second = resolve();
+    expect(second?.compiledWgsl).toContain('return v * 0.75;');
+    expect(second?.customShaderKey).not.toBe(first?.customShaderKey);
+  });
+});

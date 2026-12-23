@@ -2,6 +2,8 @@ export type WaterVec2 = readonly [number, number];
 export type WaterVec3 = readonly [number, number, number];
 export type WaterQuat = readonly [number, number, number, number];
 
+const DEFAULT_DOWNSTREAM_AXIS_OF_ROTATION: WaterVec3 = Object.freeze([0, 0, 0]);
+
 /** Synchronous water buoyancy defaults in SI units. */
 export const WATER_BUOYANCY_DEFAULTS = /* @__PURE__ */ (() =>
   Object.freeze({
@@ -14,7 +16,7 @@ export const WATER_BUOYANCY_DEFAULTS = /* @__PURE__ */ (() =>
     maxBuoyantForceN: 50000,
     centerPontoonsOnCOM: true,
     riverVelocityStrength: 0.01,
-    riverShoreFactor: 0.3,
+    riverShoreFactor: 0.003,
     maxRiverAccelerationMps2: 100,
     riverTraversalPathWidthM: 3,
     maxLateralAccelerationMps2: 3,
@@ -22,6 +24,12 @@ export const WATER_BUOYANCY_DEFAULTS = /* @__PURE__ */ (() =>
     alwaysAllowLateralPush: false,
     velocityPontoonIndex: 0,
     applyRiverForces: true,
+    applyDownstreamAngularRotation: false,
+    downstreamAxisOfRotation: DEFAULT_DOWNSTREAM_AXIS_OF_ROTATION,
+    downstreamRotationStrength: 0.05,
+    downstreamRotationStiffness: 20,
+    downstreamRotationAngularDamping: 5,
+    downstreamMaxAcceleration: 10,
     applyDrag: false,
     linearDragCoefficient: 20,
     quadraticDragCoefficient: 0.01,
@@ -32,7 +40,7 @@ export const WATER_BUOYANCY_DEFAULTS = /* @__PURE__ */ (() =>
 export type WaterSplineSourcePoint = {
   readonly inputKey: number;
   readonly interpolationMode?: 'linear' | 'curve' | 'curve-clamped' | 'curve-custom-tangent';
-  /** Engine-basis (x,y,z,w) rotation authority after source conversion; v1 requires normalized keys and a matching `up`. */
+  /** Engine-basis (x,y,z,w) rotation authority after source conversion; v2 requires normalized keys and a matching `up`. */
   readonly rotationQuat?: WaterQuat;
   readonly arriveRotationQuat?: WaterQuat;
   readonly leaveRotationQuat?: WaterQuat;
@@ -40,12 +48,14 @@ export type WaterSplineSourcePoint = {
   readonly arriveTangentM: WaterVec3;
   readonly leaveTangentM: WaterVec3;
   readonly up: WaterVec3;
-  readonly rollAngle: number;
-  readonly angleUnit: 'degrees';
   readonly widthM: number;
   readonly depthM: number;
   readonly velocityMPerSec: number;
   readonly audioIntensity: number;
+};
+
+export type WaterSplineAuthoringPoint = Partial<Omit<WaterSplineSourcePoint, 'positionM'>> & {
+  readonly positionM: WaterVec3;
 };
 
 export type WaterSplineMetadataDefaults = Readonly<
@@ -59,8 +69,12 @@ export type WaterFlags = {
   readonly affectsLandscape: boolean;
 };
 
+/** UE 5.8 `UWaterBodyComponent::ShapeDilation = 4096.0f` cm -> 40.96 m. */
 export const WATER_BODY_DEFAULT_SHAPE_DILATION_M = 40.96;
+/** UE 5.8 `UWaterBodyComponent::FixedWaterDepth = 512.0` cm -> 5.12 m. */
 export const WATER_BODY_DEFAULT_FIXED_WATER_DEPTH_M = 5.12;
+/** UE 5.8 `UWaterBodyComponent::TargetWaveMaskDepth = 2048.f` cm -> 20.48 m (`WaterBodyComponent.cpp:113`). */
+export const WATER_BODY_DEFAULT_TARGET_WAVE_MASK_DEPTH_M = 20.48;
 export const WATER_UNDERWATER_POST_PROCESS_DEFAULTS = /* @__PURE__ */ Object.freeze({
   enabled: true,
   priority: 0,
@@ -69,7 +83,7 @@ export const WATER_UNDERWATER_POST_PROCESS_DEFAULTS = /* @__PURE__ */ Object.fre
 });
 
 export type WaterCollisionSource = {
-  readonly type: 'none' | 'river-prism' | 'polygon' | 'custom-mesh';
+  readonly type: 'none' | 'river-prism' | 'polygon' | 'box' | 'custom-mesh';
   readonly enabled: boolean;
   /** Packed membership/filter groups used by general scene queries. */
   readonly collisionGroups?: number;
@@ -85,72 +99,49 @@ export type WaterCollisionSource = {
   readonly collisionHeightOffsetM?: number;
 };
 
-export type WaterBodySource = {
-  readonly kind: 'water-body';
-  readonly type: 'river' | 'lake' | 'ocean' | 'custom';
-  readonly spline: {
-    readonly closed: boolean;
-    readonly points: readonly WaterSplineSourcePoint[];
-    readonly metadataDefaults?: WaterSplineMetadataDefaults;
-    readonly interpolationVersion?: WaterSplineInterpolationVersion;
-  };
-  readonly baseHeightM: number;
+type WaterBodyOptionalFields = {
   /** GPU fixed depth when spline key zero has no nonzero depth; defaults to 5.12 m. */
   readonly fixedWaterDepthM?: number;
-  readonly overlapPriority: number;
-  /** Total conservative world-Y wave envelope, including any authored bound offset. */
-  readonly maxWaveHeightM: number;
-  /** River/Lake component-bound upper expansion in local meters; already included in maxWaveHeightM. Defaults to 0. */
+  /** Water depth in meters at which waves start attenuating (`UWaterBodyComponent::TargetWaveMaskDepth`, defaults to 20.48 m). */
+  readonly targetWaveMaskDepthM?: number;
+  /** Offset in meters added to the dynamically computed WaveSet max height (`UWaterBodyComponent::MaxWaveHeightOffset`, defaults to 0). */
   readonly maxWaveHeightOffsetM?: number;
-  /** Curve channel depth for component bounds in local meters, independent of collision depth. Defaults to 0. */
+  /** Curve channel depth for component bounds in local meters, independent of collision depth. Defaults to 20 m for 'ocean', 5 m for 'lake', 2.56 m for 'river', and 0 otherwise. */
   readonly channelDepthM?: number;
   /** WaterInfo footprint dilation in meters; defaults to 40.96 m. */
   readonly shapeDilationM?: number;
-  readonly surfaceMaterialGuid: string;
-  readonly flags: WaterFlags;
-  readonly collision: WaterCollisionSource;
-  /** Debug footprint; Ocean query and collision areas use their cooked geometry products. */
-  readonly queryFootprint: readonly WaterVec2[];
   readonly zoneGuid?: string;
-  /** Ocean body surface/collision extent in meters; independent of Zone span and transform. */
+  /** Ocean body surface extent in meters (`UWaterBodyOceanComponent::OceanExtents`, defaults to [512, 512] m); independent of Zone span and transform. */
   readonly oceanExtentM?: WaterVec2;
-  /** Defaults to true; the visible Ocean center is resolved from the saved Zone world position during Pack cook. */
+  /** Defaults to true (`UWaterBodyOceanComponent::bCenterOnWaterZone = true`). */
   readonly centerOnWaterZone?: boolean;
-  /** Persisted world-space XZ fallback used when the WaterZone is not loaded. */
+  /** Optional persisted world-space XZ fallback used when the WaterZone is not at world origin. */
   readonly savedZoneLocationWorldXZ?: WaterVec2;
   readonly waveSetGuid?: string;
+  /** Non-negative Ocean dynamic height offset in meters (`UWaterBodyOceanComponent::SetHeightOffset`, clamped via `FMath::Max(0.0f, InHeightOffset)`). */
   readonly heightOffsetM?: number;
   readonly customMeshOverrideGuid?: string;
   readonly riverToLakeTransitionMaterialGuid?: string;
   readonly riverToOceanTransitionMaterialGuid?: string;
-  /** Optional rendered terminal join; native query height/depth/flow are unchanged. */
-  readonly transitionContinuity?: Readonly<{
-    target: 'ocean';
-    endpoint: 'end';
-    reachM: number;
-    blendWidthM: number;
-  }>;
   readonly waterInfoMaterialGuid?: string;
-  /** Material for generated River/Lake/Ocean static meshes; omission uses surfaceMaterialGuid. */
-  readonly lodMaterialGuid?: string;
   readonly underwaterPostProcessMaterialGuid?: string;
   readonly underwaterSettings?: {
-    readonly enabled: boolean;
-    readonly priority: number;
+    readonly enabled?: boolean;
+    readonly priority?: number;
     readonly blendRadiusM?: number;
     readonly blendWeight?: number;
-    readonly maxDepthM: number;
+    readonly maxDepthM?: number;
   };
   readonly geometryCook?: {
     readonly splineToleranceM: number;
     readonly collisionToleranceM: number;
   };
   readonly renderOptions?: {
-    readonly castShadow: boolean;
-    readonly receiveShadow: boolean;
-    readonly visible: boolean;
+    readonly castShadow?: boolean;
+    readonly receiveShadow?: boolean;
+    readonly visible?: boolean;
   };
-  /** Interior Lake island cutout rings in local XZ meters. */
+  /** Interior island cutout rings in local XZ meters (used by Ocean shoreline island cutouts via cooked footprint/closed Ocean `spline`; UE 5.8 Lake meshes triangulate a single closed outer spline without island/exclusion holes). */
   readonly holes?: readonly (readonly WaterVec2[])[];
   readonly waveBounds?: {
     readonly minimumM: number;
@@ -159,31 +150,41 @@ export type WaterBodySource = {
   };
 };
 
-export type WaterBodyCollisionDescriptorV1 = Readonly<{
+export type WaterBodySource = WaterBodyOptionalFields & {
+  readonly kind: 'water-body';
+  readonly type: 'river' | 'lake' | 'ocean' | 'custom';
+  readonly spline?: {
+    readonly closed?: boolean;
+    readonly points: readonly WaterSplineAuthoringPoint[];
+    readonly metadataDefaults?: Partial<WaterSplineMetadataDefaults>;
+    readonly interpolationVersion?: WaterSplineInterpolationVersion;
+  };
+  readonly baseHeightM?: number;
+  readonly overlapPriority?: number;
+  readonly surfaceMaterialGuid?: string;
+  readonly flags?: Partial<WaterFlags>;
+  readonly collision?: Partial<WaterCollisionSource>;
+  /** Debug footprint; Ocean query and collision areas use their cooked geometry products. */
+  readonly queryFootprint?: readonly WaterVec2[];
+};
+
+export type WaterBodyCollisionDescriptor = Readonly<{
   version: 1;
   digest: string;
   footprint: Readonly<{ outer: readonly WaterVec2[]; holes: readonly (readonly WaterVec2[])[] }>;
   minimumYM: number;
   maximumYM: number;
+  box?: Readonly<{
+    centerM: WaterVec3;
+    halfExtentsM: WaterVec3;
+  }>;
   riverSegmentConvexes?: readonly (readonly (readonly WaterVec3[])[])[];
-  /** Version 1 never carries cooker-owned River cap roles. */
-  riverSegmentConvexTopCapVertexIndices?: never;
+  riverSegmentConvexTopCapVertexIndices?: readonly (readonly (readonly number[])[])[];
   customMesh?: Readonly<{
     meshGuid: string;
     vertices: readonly number[];
     indices: readonly number[];
   }>;
-}>;
-
-export type WaterBodyCollisionDescriptorV2 = Readonly<{
-  version: 2;
-  digest: string;
-  footprint: Readonly<{ outer: readonly WaterVec2[]; holes: readonly (readonly WaterVec2[])[] }>;
-  minimumYM: number;
-  maximumYM: number;
-  riverSegmentConvexes: readonly (readonly (readonly WaterVec3[])[])[];
-  /** Cook-owned top-cap roles for each convex in the deterministic River hull set. */
-  riverSegmentConvexTopCapVertexIndices: readonly (readonly (readonly number[])[])[];
 }>;
 
 export type WaterBodyGeometrySnapshot = Readonly<{
@@ -200,7 +201,7 @@ export type WaterBodyGeometrySnapshot = Readonly<{
     digest: string;
     rings: readonly (readonly WaterVec2[])[];
   }>;
-  collisionDescriptor: WaterBodyCollisionDescriptorV1 | WaterBodyCollisionDescriptorV2 | null;
+  collisionDescriptor: WaterBodyCollisionDescriptor | null;
 }>;
 
 // Water authoring and runtime admission use the same field/kind pairs. Load the
@@ -224,7 +225,6 @@ function createWaterBodyReferenceLayout() {
       'riverToLakeTransitionMaterialGuid',
       'riverToOceanTransitionMaterialGuid',
       'waterInfoMaterialGuid',
-      'lodMaterialGuid',
       'underwaterPostProcessMaterialGuid',
     ] as const
   ).map((field) => [field, 'material'] as const);
@@ -284,12 +284,8 @@ function collectWaterSimulationReferences(
 ): void {
   addArray(value.materialGuids, 'material', 'materialGuids');
   addArray(value.textureGuids, 'texture', 'textureGuids');
-  if (value.system === 'fluid-simulation' && 'impulseNoiseGuid' in value)
-    add(value.impulseNoiseGuid, ['texture', 'gpu-texture'], 'impulseNoiseGuid');
   if (runtimeOnly && value.system !== 'water-advanced') return;
-  const { shallowStageConfig, riverBakeConfig, oceanPatchConfig } = value;
-  if (isWaterRecord(shallowStageConfig))
-    addArray(shallowStageConfig.materialGuids, 'material', 'shallowStageConfig.materialGuids');
+  const { riverBakeConfig, oceanPatchConfig } = value;
   if (isWaterRecord(riverBakeConfig))
     add(riverBakeConfig.sourceBodyGuid, 'water-body', 'riverBakeConfig.sourceBodyGuid');
   if (
@@ -336,7 +332,21 @@ export function collectWaterAssetReferences(
 }
 
 /** Cooked output references and authoritative geometry facts owned by Pack. */
-export type WaterBodyAsset = WaterBodySource & {
+export type WaterBodyAsset = WaterBodyOptionalFields & {
+  readonly kind: 'water-body';
+  readonly type: 'river' | 'lake' | 'ocean' | 'custom';
+  readonly spline: {
+    readonly closed: boolean;
+    readonly points: readonly WaterSplineSourcePoint[];
+    readonly metadataDefaults?: WaterSplineMetadataDefaults;
+    readonly interpolationVersion?: WaterSplineInterpolationVersion;
+  };
+  readonly baseHeightM: number;
+  readonly overlapPriority: number;
+  readonly surfaceMaterialGuid: string;
+  readonly flags: WaterFlags;
+  readonly collision: WaterCollisionSource;
+  readonly queryFootprint: readonly WaterVec2[];
   /** Pack-published mesh outputs, one for each authored River spline segment. */
   readonly riverSegmentMeshGuids?: readonly string[];
   readonly visibleMeshGuid?: string;
@@ -353,18 +363,38 @@ export type WaterBodyAsset = WaterBodySource & {
   readonly geometrySnapshot?: WaterBodyGeometrySnapshot;
 };
 
-export type WaterZoneSource = {
+type WaterZoneOptionalFields = {
+  readonly farExtentM?: { readonly spanXM: number; readonly spanZM: number };
+  readonly farMaterialGuid?: string;
+  /** Zone-local fixed Y for far mesh when the Zone has no Ocean owner. */
+  readonly farWaterLevelM?: number;
+  /** WaterBody source asset GUID that supplies the draw owner when no Ocean exists. */
+  readonly farOwnerBodyGuid?: string;
+  readonly priority?: number;
+};
+
+export type WaterZoneSource = WaterZoneOptionalFields & {
+  readonly kind: 'water-zone';
+  readonly extentM?: { readonly spanXM: number; readonly spanZM: number };
+  readonly tileSizeM?: number;
+  readonly tessellationFactor?: number;
+  readonly lodScale?: number;
+  readonly waterInfo?: {
+    readonly resolution?: { readonly widthPx: number; readonly heightPx: number };
+    readonly format?: 'rgba16f' | 'rgba32f';
+    readonly blurRadius?: number;
+    readonly localTessellation?: boolean;
+    /** Local-space XYZ diameter of the sliding window; defaults to [512,100,512] meters. */
+    readonly localExtentM?: WaterVec3;
+  };
+};
+
+export type WaterZoneAsset = WaterZoneOptionalFields & {
   readonly kind: 'water-zone';
   readonly extentM: { readonly spanXM: number; readonly spanZM: number };
   readonly tileSizeM: number;
   readonly tessellationFactor: number;
   readonly lodScale: number;
-  /** Presence selects the genuine static-mesh raster/GPU traversal path. */
-  readonly gpuMesh?: {
-    readonly supersampling: number;
-    readonly msaaSamples: 1 | 4;
-    readonly occlusion: 'disabled' | 'hzb' | 'precise' | 'hzb-precise';
-  };
   readonly waterInfo: {
     readonly resolution: { readonly widthPx: number; readonly heightPx: number };
     readonly format: 'rgba16f' | 'rgba32f';
@@ -373,17 +403,7 @@ export type WaterZoneSource = {
     /** Local-space XYZ diameter of the sliding window; defaults to [512,100,512] meters. */
     readonly localExtentM?: WaterVec3;
   };
-  readonly farExtentM?: { readonly spanXM: number; readonly spanZM: number };
-  readonly farMaterialGuid?: string;
-  /** Zone is the fixed default; view-window follows an Ocean's local tessellation window. */
-  readonly farMeshBoundary?: 'zone' | 'view-window';
-  /** Zone-local fixed Y for far mesh when the Zone has no Ocean owner. */
-  readonly farWaterLevelM?: number;
-  /** WaterBody source asset GUID that supplies the draw owner when no Ocean exists. */
-  readonly farOwnerBodyGuid?: string;
-  readonly priority?: number;
 };
-export type WaterZoneAsset = WaterZoneSource;
 
 export type WaterWaveSource = {
   readonly directionXZ: WaterVec2;
@@ -391,219 +411,76 @@ export type WaterWaveSource = {
   readonly amplitudeM: number;
   readonly steepness: number;
 };
+
+export type WaterSimpleGerstnerGeneratorConfig = {
+  readonly count: number;
+  readonly randomness: number;
+  readonly wavelengthMinM: number;
+  readonly wavelengthMaxM: number;
+  readonly wavelengthFalloff: number;
+  readonly amplitudeMinM: number;
+  readonly amplitudeMaxM: number;
+  readonly amplitudeFalloff: number;
+  readonly windAngleDegrees: number;
+  readonly directionAngularSpreadDegrees: number;
+  readonly smallWaveSteepness: number;
+  readonly largeWaveSteepness: number;
+  readonly steepnessFalloff: number;
+};
+
+export type WaterGeneratedWaveSource =
+  | {
+      readonly kind: 'generated';
+      readonly seed: number;
+      readonly generatorId: 'gerstner-simple';
+      readonly generatorVersion: string;
+      readonly generatorConfig: Partial<WaterSimpleGerstnerGeneratorConfig>;
+    }
+  | {
+      readonly kind: 'generated';
+      readonly seed: number;
+      readonly generatorId: string;
+      readonly generatorVersion: string;
+      readonly generatorConfig: Readonly<Record<string, number | boolean>>;
+    };
+
 export type WaterWaveSetSource = {
   readonly kind: 'water-wave-set';
-  readonly waveSource:
+  readonly waveSource?:
     | {
-        readonly kind: 'generated';
-        readonly seed: number;
+        readonly kind?: 'generated';
+        readonly seed?: number;
+        readonly generatorId?: 'gerstner-simple';
+        readonly generatorVersion?: string;
+        readonly generatorConfig?: Partial<WaterSimpleGerstnerGeneratorConfig>;
+      }
+    | {
+        readonly kind?: 'generated';
+        readonly seed?: number;
         readonly generatorId: string;
-        readonly generatorVersion: string;
-        readonly generatorConfig: Readonly<Record<string, number | boolean>>;
+        readonly generatorVersion?: string;
+        readonly generatorConfig?: Readonly<Record<string, number | boolean>>;
       }
     | { readonly kind: 'predefined'; readonly waves: readonly WaterWaveSource[] };
-  readonly depthMaskM: number;
-  readonly maxWaveHeightM: number;
-  readonly timeSource: 'fixed-step' | 'scene-clock';
+  readonly maxWaveHeightM?: number;
+  readonly timeSource?: 'fixed-step' | 'scene-clock';
 };
 
 export type WaterWaveSetAsset = {
   readonly kind: 'water-wave-set';
   readonly sourceMode: 'generated' | 'predefined';
   readonly sourceSeed?: number;
-  readonly generatorId?: string;
+  readonly generatorId?: 'gerstner-simple' | (string & {});
   readonly generatorVersion?: string;
-  readonly generatorConfig?: Readonly<Record<string, number | boolean>>;
+  readonly generatorConfig?:
+    | Partial<WaterSimpleGerstnerGeneratorConfig>
+    | Readonly<Record<string, number | boolean>>;
   readonly inputDigest: string;
   readonly waves: readonly WaterWaveSource[];
-  readonly depthMaskM: number;
   readonly maxWaveHeightM: number;
   readonly timeSource: 'fixed-step' | 'scene-clock';
 };
-
-export type WaterFluidSimulationSource = {
-  readonly system: 'fluid-simulation';
-  /** 1 preserves legacy kernels; 2 uses signed shallow divergence and free-surface displacement. */
-  readonly configurationVersion: 1 | 2;
-  readonly solverMode: 'ripple' | 'shallow';
-  readonly terrainMode: 'none' | 'constant-depth' | 'water-info';
-  readonly resolution: readonly [number, number];
-  readonly virtualFps: number;
-  readonly maxStepsPerFrame: number;
-  readonly gridExtentM: WaterVec2;
-  /** Independent scalar WaveFoam capture domain; its live center belongs to the Scene instance. */
-  readonly waveFoam: Readonly<{ resolution: number; gridExtentM: number }>;
-  readonly targets: Readonly<Record<WaterFluidTarget, WaterFluidTargetSource>>;
-  readonly injectionLimits: Readonly<{
-    heightDeltaM: { readonly encodedRange: WaterVec2; readonly unit: 'm' };
-    foamStrength: { readonly encodedRange: WaterVec2; readonly unit: 'unitless' };
-  }>;
-  /** Accepted queued/active impulses count toward capacity and survive disable or recipe edits. */
-  readonly maxImpulses: number;
-  /** Default impulse parent noise, resolved through the ordinary recipe asset closure. */
-  readonly impulseNoiseGuid: string;
-  readonly parameters: Readonly<{
-    travelSpeed: number;
-    rippleDamping: number;
-    rippleFoamDamping: number;
-    rippleFoamErasure: number;
-    fluidDampingPerSecond: number;
-    gravityMPerSecSquared: number;
-    shallowEdgeLengthM: number;
-    shallowFadingBackPerSecond: number;
-    terrainUseWaterDepthOnly: number;
-    shallowFoamFadePerSecond: number;
-    shallowFoamInjection: number;
-    shallowVelocityForFoamMPerSecond: number;
-    shallowFoamSlopeMinimum: number;
-    shallowFoamSlopeRange: number;
-    shallowNormalHeightScale: number;
-    constantWaterDepthM: number;
-    evaporationMPerSecond: number;
-    maskThreshold: number;
-    /** Shallow output-normal parameters; Ripple uses its selected R-only material kernel. */
-    normalHeightScale: number;
-    normalDefaultDepthM: number;
-    normalFoamAmount: number;
-    normalFoamHeightScale: number;
-    normalEdgeFalloff: number;
-    waveNormalAmount: number;
-    waveNormalBias: number;
-    waveMinimumHeightM: number;
-    waveHeightDivisorM: number;
-    waveEdgeFalloff: number;
-    waveTimeBiasSeconds: number;
-    /** Applied once per outer frame, independently of fixed solver callback count. */
-    foamFadePerFrame: number;
-    foamDiffusion: number;
-    foamEdgeFalloff: number;
-    foamWetPerMeter: number;
-    foamWetFadePerFrame: number;
-    foamToneMapDensity: number;
-  }>;
-  readonly shallowFoamEnabled: boolean;
-  readonly foamEnabled: boolean;
-  /** Version 1 selects the built-in kernels; material overrides are unsupported. */
-  readonly materialGuids: readonly [];
-  /** Additional texture overrides are unsupported; impulseNoiseGuid is the consumed input. */
-  readonly textureGuids: readonly [];
-};
-export type WaterFluidTarget =
-  | 'height'
-  | 'velocity'
-  | 'normalHeight'
-  | 'forces'
-  | 'velocityForces'
-  | 'wave'
-  | 'foam';
-export type WaterFluidTargetChannels =
-  | 'ripple-height-m'
-  /** R=depth m, G=bed m. After Divergence, B is the dimensionless source alias (100/m)*G, not world height. */
-  | 'shallow-depth-bed-m'
-  | 'velocity-xz-m/s'
-  /** RG=tangent normal XZ. B=Ripple positive-X height m, or Shallow depth minus default depth m. */
-  | 'normal-xz-height-m'
-  /** R=height delta m, G=source numeric foam (cm-domain strength), B=0, A=1. */
-  | 'height-foam-mask'
-  | 'wave-foam'
-  | 'foam';
-export interface WaterFluidTargetSource {
-  readonly format: 'rgba16float' | 'rgba32float' | 'rg32float' | 'rg16float';
-  readonly filter: 'nearest' | 'linear';
-  readonly address: 'clamp-to-edge' | 'repeat';
-  readonly origin: 'top-left';
-  readonly channels: WaterFluidTargetChannels;
-  readonly clear: readonly [number, number, number, number];
-}
-export type WaterAdvancedStageProfile = 'water-body-shallow/2' | 'river-shallow/2';
-export const WATER_ADVANCED_DEBUG_WRITER_ORDER = {
-  'water-body-shallow/2': ['height-collider-speed', 'normal', 'cell-speed'],
-  'river-shallow/2': ['depth-collider', 'water-info-speed', 'bottom-contour'],
-} as const;
-export type WaterAdvancedDebugWriter =
-  | { readonly kind: 'height-collider-speed'; readonly speedMultiplier: number }
-  | {
-      readonly kind:
-        | 'normal'
-        | 'cell-speed'
-        | 'depth-collider'
-        | 'water-info-speed'
-        | 'bottom-contour';
-    };
 export type WaterAdvancedTextureFormat = 'rgba16float' | 'rgba32float';
-export type WaterDispersiveOceanConfig = {
-  readonly algorithm: 'mode-projected-gravity/1';
-  readonly fftResolution: number;
-  readonly domainLengthM: number;
-  readonly centerXZ: WaterVec2;
-  readonly baseHeightM: number;
-  /** Uniform linear-wave reference depth, not a varying Terrain depth. */
-  readonly referenceDepthM: number;
-  readonly gravityMPerSec2: number;
-  /** Increasing surface-relative slab boundaries, from -referenceDepthM to zero. */
-  readonly sourceSlabBoundariesM: readonly number[];
-  readonly collisions: {
-    readonly kind: 'simple' | 'distance-field';
-    readonly collisionGroups: number;
-    readonly maxElements: number;
-    readonly fieldStepM: number;
-    readonly maximumFieldSamplesPerColumn: number;
-  };
-  readonly maximumIntervalSeconds: number;
-  /** Artistic gain for full-displacement entry waves and their buoyancy feedback. Default 1; surface transport is unchanged. */
-  readonly entryWaveMultiplier?: number;
-  /** Artistic gain for conservative surface-transport waves and their external buoyancy feedback. Finite nonnegative; default 1. */
-  readonly surfaceTransportMultiplier?: number;
-  /** Positive free-wave amplitude decay rate; exp(-rate * seconds), preserving mean displaced water. Default 0.35/s. */
-  readonly waveDampingPerSecond?: number;
-  readonly boundary:
-    | { readonly kind: 'periodic' }
-    | { readonly kind: 'absorbing'; readonly widthM: number; readonly dampingPerSecond: number };
-  readonly foam: {
-    readonly slopeThreshold: number;
-    readonly emissionPerSecond: number;
-    readonly decayPerSecond: number;
-  };
-  readonly normalRtFormat: WaterAdvancedTextureFormat;
-  readonly gridMesh: null;
-};
-/** Authored input for the independent River material normal/height detail producer. */
-export type WaterVisualNormalDetailFftConfig = Readonly<{
-  readonly noiseTextureGuid: string;
-  readonly fftResolution: number;
-  readonly domainLengthM: number;
-  readonly normalDomainSizeM: number;
-  readonly gravityMPerSec2: number;
-  /** Spectral amplitude in m squared; the source kernel's cm convention is internal. */
-  readonly phillipsAmplitude: number;
-  readonly windAngleDegrees: number;
-  readonly windSpeedMPerSec: number;
-  readonly windAlignment: number;
-  readonly timeScale: number;
-  readonly slosh: number;
-  readonly normalRtFormat: WaterAdvancedTextureFormat;
-}>;
-export type WaterDispersiveOceanVisualConfig = WaterDispersiveOceanConfig &
-  Readonly<{ readonly visualNormalDetailFft: WaterVisualNormalDetailFftConfig }>;
-export type WaterAdvancedShallowStage =
-  | 'Create Vertices'
-  | 'Create Triangles'
-  | 'Init'
-  | 'Init Foam'
-  | 'Pre Sim'
-  | 'River Source and Sink'
-  | 'Distribute Overlap Volume'
-  | 'Extrapolate Velocities'
-  | 'Advect Water'
-  | 'Extrapolate Height'
-  | 'Update Velocity'
-  | 'Update Depth'
-  | 'Post Sim'
-  | 'Compute Normals'
-  | 'Prep Debug'
-  | 'Prep Debug Beauty'
-  | 'Foam'
-  | 'Live Sim - Blur Normals';
 
 type WaterRiverBakeGridMetadataBase = Readonly<{
   readonly textureGuid: string;
@@ -642,95 +519,32 @@ export type WaterRiverBakeGridMetadataV2 = WaterRiverBakeGridMetadataBase &
 
 export type WaterRiverBakeGridMetadata = WaterRiverBakeGridMetadataV2;
 
-type WaterAdvancedSimulationBase = {
+type WaterSpectrumOceanConfig = Readonly<{
+  readonly algorithm: 'ocean-spectrum-fft/2';
+  readonly noiseTextureGuid: string;
+  readonly fftResolution: number;
+  readonly domainLengthM: number;
+  readonly normalDomainSizeM: number;
+  readonly gravityMPerSec2: number;
+  /** Spectral amplitude in m squared; the source kernel's cm convention is internal. */
+  readonly phillipsAmplitude: number;
+  readonly windAngleDegrees: number;
+  readonly windSpeedMPerSec: number;
+  readonly windAlignment: number;
+  readonly timeScale: number;
+  readonly slosh: number;
+  readonly chopHack: number;
+  readonly twiddle: 'positive';
+  readonly normalization: 'none';
+  readonly normalRtFormat: WaterAdvancedTextureFormat;
+  /** Flat centered grid producer only; the source vertex graph has no FFT height input. */
+  readonly gridMesh: { readonly extentM: WaterVec2 } | null;
+}>;
+
+export type WaterAdvancedSimulationSource = {
   readonly system: 'water-advanced';
-  /** shallowFoam is an explicit Engine extension to the WaterBody source stage profile. */
-  readonly enabledFeatures: readonly ('shallow' | 'shallowFoam' | 'riverBake' | 'oceanPatch')[];
-  readonly shallowStageConfig?: {
-    readonly stageProfile: WaterAdvancedStageProfile;
-    readonly gridResolution: readonly [number, number];
-    readonly extentM: WaterVec2;
-    readonly baseHeightM: number;
-    readonly initialDepthM: number;
-    readonly gravityMPerSec2: number;
-    readonly frictionPerSecond: number;
-    readonly maximumVelocityMPerSec: number;
-    readonly dryDepthM: number;
-    readonly maximumDepthM: number;
-    readonly keepWaterDepthInsideColliders: boolean;
-    readonly distributeOverlapVolume: boolean;
-    readonly advection: 'bilinear' | 'cubic';
-    readonly advectionVelocityMultiplier: number;
-    readonly velocityDissipationPerSecond: number;
-    readonly complexUpwind: boolean;
-    readonly upwind: boolean;
-    readonly depthLimiter: boolean;
-    /** SI m/s in integrationDepthMax * cellSizeM / (gravityMPerSec2 * deltaSeconds). */
-    readonly integrationDepthMax: number;
-    readonly thinFilmDepthM: number;
-    readonly thinFilmDampingPerSecond: number;
-    readonly edgeDissipationEnabled: boolean;
-    readonly overlapRadiusCells: number;
-    readonly overlapVolumeMultiplier: number;
-    readonly collisionFalloff: number;
-    /** Selects the native collision geometry capture path. */
-    readonly rigidMeshCollisions:
-      | { readonly kind: 'disabled' }
-      | {
-          readonly kind: 'simple' | 'distance-field';
-          readonly accurate: boolean;
-          readonly useWaterHeightForCollision: boolean;
-          readonly collisionGroups: number;
-          readonly collisionOffsetCells: number;
-          readonly overlapThicknessCells: number;
-          readonly softCollisionFalloffM: number;
-          readonly maxElements: number;
-        };
-    readonly postSimVelocityBlurRadiusCells: number;
-    readonly normalSmoothingRadiusCells: number;
-    /** Authored minimum and maximum of the normal/foam output range. */
-    readonly normalFoamRange: WaterVec2;
-    /** Remaining lifetime, in seconds, over which depth-following height fades to its origin. */
-    readonly startFadeSeconds: number;
-    readonly runLiveSimulation: boolean;
-    readonly followPawn: boolean;
-    readonly waterInfoRequired: boolean;
-    readonly foam: {
-      readonly advectionVelocityMultiplier: number;
-      readonly dissipationRatePerSecond: number;
-      readonly dissipationSubtractionPerSecond: number;
-      readonly minimum: number;
-      readonly maximum: number;
-      readonly emission: {
-        readonly vorticity: { readonly range: WaterVec2; readonly multiplier: number };
-        readonly curvature: { readonly range: WaterVec2; readonly multiplier: number };
-        readonly speed: { readonly range: WaterVec2; readonly multiplier: number };
-        readonly depthDifference: { readonly range: WaterVec2; readonly multiplier: number };
-        readonly multiplier: number;
-        readonly maximum: number;
-        readonly depthRestrictionRangeM: WaterVec2;
-        readonly speedRestrictionRangeMPerSec: WaterVec2;
-      };
-    };
-    readonly debug: {
-      readonly enabled: boolean;
-      readonly writers: readonly WaterAdvancedDebugWriter[];
-      /** Independent River Foam writer gate; does not use Prep Debug's enabled gate. */
-      readonly foamEmission: boolean;
-    };
-    readonly beautyEnabled: boolean;
-    readonly materialGuids: readonly string[];
-    readonly normalRtFormat: WaterAdvancedTextureFormat;
-  };
-  readonly substepConfig?: {
-    readonly numSteps: number;
-    readonly simSpeed: number;
-    readonly timeStepSource: 'frame-delta';
-    /** Running shallow simulations require a positive authored application cap. */
-    readonly deltaLimit:
-      | { readonly kind: 'source-default' }
-      | { readonly kind: 'application-cap'; readonly maximumDeltaSeconds: number };
-  };
+  readonly configurationVersion: 1;
+  readonly enabledFeatures: readonly ('riverBake' | 'oceanPatch')[];
   readonly riverBakeConfig?: {
     readonly sourceBodyGuid: string;
     readonly outputSourceKey: string;
@@ -738,35 +552,11 @@ type WaterAdvancedSimulationBase = {
     readonly queryFootprint: readonly WaterVec2[];
     readonly bakedGrid?: WaterRiverBakeGridMetadata;
   };
+  readonly oceanPatchConfig?: WaterSpectrumOceanConfig;
   readonly materialGuids: readonly string[];
   readonly textureGuids: readonly string[];
 };
-type WaterSpectrumOceanConfig = WaterVisualNormalDetailFftConfig &
-  Readonly<{
-    readonly algorithm: 'ocean-spectrum-fft/2';
-    readonly chopHack: number;
-    readonly twiddle: 'positive';
-    readonly normalization: 'none';
-    /** Flat centered grid producer only; the source vertex graph has no FFT height input. */
-    readonly gridMesh: { readonly extentM: WaterVec2 } | null;
-  }>;
-/** Version 1 supports mode-projected residual waves and standalone spectral FFT. */
-export type WaterAdvancedSimulationV1Source = WaterAdvancedSimulationBase &
-  Readonly<{
-    readonly configurationVersion: 1;
-    readonly oceanPatchConfig?: WaterDispersiveOceanConfig | WaterSpectrumOceanConfig;
-  }>;
-/** Version 2 opts the mode-projected World owner into its independent visual FFT child. */
-export type WaterAdvancedSimulationV2Source = WaterAdvancedSimulationBase &
-  Readonly<{
-    readonly configurationVersion: 2;
-    readonly oceanPatchConfig: WaterDispersiveOceanVisualConfig;
-  }>;
-export type WaterAdvancedSimulationSource =
-  | WaterAdvancedSimulationV1Source
-  | WaterAdvancedSimulationV2Source;
-export type WaterSimulationRecipeSource = { readonly kind: 'water-simulation-recipe' } & (
-  | WaterFluidSimulationSource
-  | WaterAdvancedSimulationSource
-);
+export type WaterSimulationRecipeSource = {
+  readonly kind: 'water-simulation-recipe';
+} & WaterAdvancedSimulationSource;
 export type WaterSimulationRecipeAsset = WaterSimulationRecipeSource;

@@ -108,6 +108,7 @@ async function host(
       return unwrap(undefined);
     },
   };
+  const nativeWgpu = { UiDocument: class {}, initializeNativeWgpu: vi.fn() };
   const source = wechatHostSource({ name: 'Native startup' } as ProjectFacts, '/native', rhiDebug, {
     startupUi,
   })
@@ -129,12 +130,14 @@ async function host(
       wx: { createCanvas: () => canvas, getStorageSync: () => '', setStorageSync() {} },
       WXWebAssembly: {},
       createWechatPlatform: () => unwrap(platform),
-      createWechatWasmHost: () => unwrap({}),
+      nativeWgpu,
       createWechatWgpuHost: () => unwrap({}),
       createWechatPackageFetcher: () => async () => ({
         arrayBuffer: async () => new ArrayBuffer(0),
       }),
-      createBlitzUi: async ({ html }: { html: string }) => {
+      createBlitzUi: async ({ html, native }: { html: string; native: unknown }) => {
+        expect(nativeWgpu.initializeNativeWgpu).toHaveBeenCalled();
+        expect(native).toBe(nativeWgpu.UiDocument);
         document.open();
         document.write(html);
         document.close();
@@ -162,7 +165,8 @@ async function host(
         audioOwners.push(audio);
         return audio;
       },
-      ensureReady: async () => {
+      ensureReady: async ({ initFn }: { initFn: () => Promise<unknown> }) => {
+        expect(await initFn()).toBe(nativeWgpu);
         captureLifecycle.push('ready');
       },
       createKernelDeviceRecorder: (surface: () => unknown) => {

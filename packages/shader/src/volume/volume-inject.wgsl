@@ -301,7 +301,11 @@ fn shadow_visibility_at(world_position : vec3<f32>) -> f32 {
 @compute @workgroup_size(8, 8, 1)
 fn volume_inject(@builtin(global_invocation_id) id : vec3<u32>) {
   let owner_count = clamp(u32(volume_set.scene.bounds_min.w), 1u, 11u);
+#ifdef VOLUME_KERNEL_PIPELINE
+  let owner_layers = u32(volume_set.scene.bounds_max.w);
+#else
   let owner_layers = textureNumLayers(volume_froxel) / owner_count;
+#endif
   let owner = id.z / owner_layers;
   if (owner >= owner_count) { return; }
   volume_params = volume_set.members[owner];

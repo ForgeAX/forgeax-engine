@@ -42,9 +42,16 @@ fn tsrCatmull5Coords(uv: vec2<f32>, size: vec2<f32>) -> TsrCatmull5 {
   );
 }
 
-// UE 5.8.1 TSRUpdateHistory.usf:988-1052: 5-tap Stubbe Catmull-Rom with center-tap anti-ringing
-// fallback on negative overshoot, offset from center tap so uniform histories stay bit-exact.
-fn tsrHistory(history: texture_2d<f32>, k: TsrCatmull5) -> vec3<f32> {
+// UE 5.9.0 TSRUpdateHistory.usf:988-1052: 5-tap Stubbe Catmull-Rom evaluated in perceptual
+// Karis/Reinhard tone-mapped space (c*e / (c*e + 1)) with center-tap fallback on negative
+// overshoot, eliminating dark HDR ringing along sunlit-to-shadow edges while preserving full
+// Catmull-Rom sharpening on LDR thin geometry.
+fn tsrHistoryToneMap(c: vec3<f32>, exposure: f32) -> vec3<f32> {
+  let sc = clamp(select(vec3<f32>(0.0), c, c == c), vec3<f32>(0.0), vec3<f32>(TSR_MAX_10_BIT_FLOAT));
+  return tsrAddPerceptionAdd(sc * exposure);
+}
+
+fn tsrHistory(history: texture_2d<f32>, k: TsrCatmull5, exposure: f32) -> vec3<f32> {
   let c2 = textureSampleLevel(history, linearSampler, k.uv2, 0.0).rgb;
   let safeC2 = min(
     select(vec3<f32>(0.0), max(c2, vec3<f32>(0.0)), c2 == c2),
@@ -53,13 +60,19 @@ fn tsrHistory(history: texture_2d<f32>, k: TsrCatmull5) -> vec3<f32> {
   if (abs(k.w0) + abs(k.w1) + abs(k.w3) + abs(k.w4) < 1e-4) {
     return safeC2;
   }
-  let c0 = textureSampleLevel(history, linearSampler, k.uv0, 0.0).rgb;
-  let c1 = textureSampleLevel(history, linearSampler, k.uv1, 0.0).rgb;
-  let c3 = textureSampleLevel(history, linearSampler, k.uv3, 0.0).rgb;
-  let c4 = textureSampleLevel(history, linearSampler, k.uv4, 0.0).rgb;
-  var result = c2 + (c0 - c2) * k.w0 + (c1 - c2) * k.w1 + (c3 - c2) * k.w3 + (c4 - c2) * k.w4;
+  let expSafe = max(exposure, 1e-4);
+  let t0 = tsrHistoryToneMap(textureSampleLevel(history, linearSampler, k.uv0, 0.0).rgb, expSafe);
+  let t1 = tsrHistoryToneMap(textureSampleLevel(history, linearSampler, k.uv1, 0.0).rgb, expSafe);
+  let t2 = tsrAddPerceptionAdd(safeC2 * expSafe);
+  let t3 = tsrHistoryToneMap(textureSampleLevel(history, linearSampler, k.uv3, 0.0).rgb, expSafe);
+  let t4 = tsrHistoryToneMap(textureSampleLevel(history, linearSampler, k.uv4, 0.0).rgb, expSafe);
+  let tRes = t2 + (t0 - t2) * k.w0 + (t1 - t2) * k.w1 + (t3 - t2) * k.w3 + (t4 - t2) * k.w4;
+  if (any(tRes < vec3<f32>(0.0)) || any(tRes >= vec3<f32>(1.0)) || any(tRes != tRes)) {
+    return safeC2;
+  }
+  let result = tsrRemovePerceptionAdd(tRes) / expSafe;
   if (any(result < vec3<f32>(0.0)) || any(result != result)) {
-    result = safeC2;
+    return safeC2;
   }
   return min(result, vec3<f32>(TSR_MAX_10_BIT_FLOAT));
 }
@@ -451,12 +464,12 @@ fn tsrReconstructTrace(input: TsrReconstructionInput, size: vec2<u32>, inputOrig
     var reprojected: vec3<f32>;
     if (resurrected) {
       reprojected = min(
-        tsrHistory(resurrectedColor, historyKernel) * tsrExposure(params.preExposure.z),
+        tsrHistory(resurrectedColor, historyKernel, exposure) * tsrExposure(params.preExposure.z),
         vec3<f32>(TSR_MAX_10_BIT_FLOAT),
       );
     } else {
       reprojected = min(
-        tsrHistory(previousColor, historyKernel) * tsrExposure(params.preExposure.y),
+        tsrHistory(previousColor, historyKernel, exposure) * tsrExposure(params.preExposure.y),
         vec3<f32>(TSR_MAX_10_BIT_FLOAT),
       );
     }

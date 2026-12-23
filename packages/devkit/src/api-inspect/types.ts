@@ -6,6 +6,8 @@ export interface ApiInspectOptions {
   readonly wgsl?: string;
   readonly limit?: number;
   readonly values?: boolean;
+  readonly docs?: boolean;
+  readonly expand?: boolean;
   readonly json?: boolean;
 }
 
@@ -81,10 +83,14 @@ export interface IndexedFacadeRecord {
   readonly augmentationMembers?: Readonly<Record<string, readonly IndexedAugmentationHit[]>>;
 }
 
+export type CachedComponentFields = Readonly<Record<string, { readonly default?: unknown }>>;
+
 export interface ApiInspectDiskIndex {
-  readonly schemaVersion: 2;
+  readonly schemaVersion: 4;
   readonly enginePkgRealpath: string;
   readonly engineVersion: string;
+  readonly enginePkgStat?: { readonly mtimeMs: number; readonly size: number };
+  readonly facadeContentDigest: string;
   readonly fileTable: readonly string[];
   readonly facadeOrder: readonly string[];
   readonly facadeStats: Readonly<
@@ -92,6 +98,12 @@ export interface ApiInspectDiskIndex {
   >;
   readonly facades: Readonly<Record<string, IndexedFacadeRecord>>;
   readonly files: readonly IndexedFileRecord[];
+  /**
+   * Lazily populated cache of ECS Component field defaults keyed by
+   * `${facade}::${symbolName}` so warm queries never dynamically import
+   * multi-megabyte runtime `.mjs` bundles just to format `= <default>`.
+   */
+  readonly componentDefaults?: Readonly<Record<string, CachedComponentFields>>;
 }
 
 export interface ResolvedSymbol {
@@ -128,3 +140,7 @@ export interface WgslContractEntry {
 export const DEFAULT_LIMIT = 40;
 export const MAX_DECL_CHARS = 16_000;
 export const MAX_RELATED_TYPES = 24;
+export const BATCH_MAX_RELATED_TYPES = 4;
+export const BATCH_MAX_RELATED_DECL_CHARS = 900;
+export const BATCH_CONCISE_TARGET_CHARS = 8_800;
+export const BATCH_JSON_TARGET_CHARS = 9_600;

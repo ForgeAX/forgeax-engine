@@ -1,6 +1,5 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { parseImage } from '@forgeax/engine-image/parse-image';
 import {
   defineTool,
   type JsonValue,
@@ -1757,6 +1756,7 @@ export async function compareRetainedEvidence(
       },
     };
   } else {
+    const { parseImage } = await import('@forgeax/engine-image/parse-image');
     const beforeImg = parseImage(beforeArt.bytes, 'image/png');
     const afterImg = parseImage(afterArt.bytes, 'image/png');
     if (!beforeImg.ok || !afterImg.ok) {

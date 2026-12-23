@@ -271,6 +271,35 @@ it('aborts dynamic reads on disposal and ignores bytes arriving after core retir
   await Promise.resolve();
 });
 
+it('starts resources discovered during GPU paint and preserves explicit loading of later changes', async () => {
+  const requested: string[] = [];
+  const ui = await createBlitzUi({
+    ...defaults,
+    html: '<div style="width:40px;height:40px"></div>',
+    resources: {
+      baseUrl: 'https://ui.test/',
+      async read(url) {
+        requested.push(url);
+        return red;
+      },
+    },
+  });
+  live.push(ui);
+  const element = required(ui.document.querySelector<HTMLElement>('div'));
+  expect(ui.paintGpu(0)).not.toBeNull();
+  expect(requested).toEqual([]);
+  element.style.backgroundImage = 'url(first.png)';
+  ui.paintGpu(16);
+  expect(requested).toEqual(['https://ui.test/first.png']);
+  await ui.loadResources();
+  expect(required(ui.paintGpu(32)).images.length).toBeGreaterThan(0);
+  expect(ui.paintGpu(48)).toBeNull();
+  element.style.backgroundImage = 'url(second.png)';
+  await ui.loadResources();
+  expect(requested).toEqual(['https://ui.test/first.png', 'https://ui.test/second.png']);
+  expect(required(ui.paintGpu(64)).images.length).toBeGreaterThan(0);
+});
+
 it.each([
   'eager',
   'stream',

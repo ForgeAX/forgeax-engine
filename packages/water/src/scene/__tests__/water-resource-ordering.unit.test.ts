@@ -1,12 +1,7 @@
+import { bindReceivedAsset } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, defineResource, World } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
-import {
-  GlobalTransform,
-  scenePlugin,
-  WaterTerrainProvider,
-  WaterZoneInstance,
-} from '@forgeax/engine-scene';
-import { WaterRenderSource } from '@forgeax/engine-scene/internal';
+import { GlobalTransform, scenePlugin } from '@forgeax/engine-scene';
 import type { WaterZoneAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { AssetRegistry } from '../../../../assets-runtime/src/asset-registry.js';
@@ -17,18 +12,17 @@ import {
   installAssetDecoderContributions,
 } from '../../../../runtime/src/asset-contributions.js';
 import {
+  doWaterBoundsIntersectXZ,
   WATER_BUOYANCY_RESOURCE,
   WATER_SYSTEM_RESOURCE,
-  WATER_VISUAL_CONTACTS_RESOURCE,
+  WaterInfoOutputGenerations,
   WaterSystem,
+  WaterTerrainProvider,
+  WaterZoneInstance,
 } from '../../index.js';
-import { createWaterRenderSource } from '../../system.js';
 import {
   installWaterRenderWorld,
-  intersectWaterTerrainProvidersWithZones,
-  reconcileWaterScene,
   WATER_SCENE_STATUS_RESOURCE,
-  type WaterSceneAssetAccess,
   waterScenePlugin,
 } from '../water-scene-plugin.js';
 
@@ -52,19 +46,17 @@ describe('Water resource, render source, and zone ground isolation', () => {
     ]);
     try {
       expect(world.getResource(WATER_SYSTEM_RESOURCE)).not.toBe('independent owner');
-      expect(world.hasResource(WaterRenderSource)).toBe(true);
+      expect(world.hasResource(WaterInfoOutputGenerations)).toBe(true);
       expect(world.getResource(WATER_BUOYANCY_RESOURCE).steps).toEqual([]);
-      expect(world.getResource(WATER_VISUAL_CONTACTS_RESOURCE).contacts).toEqual([]);
-      expect(world.getResource(WATER_SCENE_STATUS_RESOURCE).waterCollisionFailures).toEqual([]);
+      expect(world.getResource(WATER_SCENE_STATUS_RESOURCE).dependencyFailures).toEqual([]);
     } finally {
       await context.fiber.dispose();
       assets.dispose();
     }
     for (const resource of [
       WATER_SYSTEM_RESOURCE,
-      WaterRenderSource,
+      WaterInfoOutputGenerations,
       WATER_BUOYANCY_RESOURCE,
-      WATER_VISUAL_CONTACTS_RESOURCE,
       WATER_SCENE_STATUS_RESOURCE,
     ]) {
       expect(world.hasResource(resource)).toBe(false);
@@ -72,8 +64,7 @@ describe('Water resource, render source, and zone ground isolation', () => {
     expect(world.getResource(namesake)).toBe('independent owner');
   });
 
-  it('tracks sceneGeneration and dependencyGuids on lean WaterRenderSource with zero CPU mesh serialization', () => {
-    const matGuid = '00000000-0000-7000-8000-000000000001';
+  it('tracks sceneGeneration and zone dependencies on lean WaterSystem with zero CPU mesh serialization', () => {
     const farGuid = '00000000-0000-7000-8000-000000000002';
     const zoneAsset: WaterZoneAsset = {
       kind: 'water-zone',
@@ -89,17 +80,14 @@ describe('Water resource, render source, and zone ground isolation', () => {
         localTessellation: false,
       },
     };
-    const water = new WaterSystem(
-      (g) => (g === 'zone-a' ? { generation: 1, asset: zoneAsset } : undefined),
-      () => [{ guid: matGuid, kind: 'material', status: 'valid' }],
-      () => [{ guid: 'zone-a', generation: 1, asset: zoneAsset }],
-    );
-    const source = createWaterRenderSource(water);
-    expect(source.sceneGeneration).toBe(0);
-    expect(source.dependencyGuids()).toEqual([farGuid]);
+    const water = new WaterSystem();
+    expect(water.sceneGeneration).toBe(1);
+    const snap = water.upsertZone({ guid: 'zone-a', asset: zoneAsset });
+    expect(snap.asset.farMaterialGuid).toBe(farGuid);
+    expect(water.sceneGeneration).toBeGreaterThan(1);
   });
 
-  it('isolates a pending terrain tile to overlapping WaterZones without freezing distant WaterZones', async () => {
+  it('isolates terrain providers to overlapping WaterZones without polluting distant WaterZones', async () => {
     const world = new World();
     const assets = new AssetRegistry();
     installAssetDecoderContributions(
@@ -146,6 +134,10 @@ describe('Water resource, render source, and zone ground isolation', () => {
       const zFar = assets.create(zoneNear).unwrap();
       const tFar = assets.create(terrainSource).unwrap();
       const tNear = assets.create(terrainSource).unwrap();
+      bindReceivedAsset(assets, zNear, '019a0000-0000-7000-8000-000000000701', 'water-zone');
+      bindReceivedAsset(assets, zFar, '019a0000-0000-7000-8000-000000000702', 'water-zone');
+      bindReceivedAsset(assets, tFar, '019a0000-0000-7000-8000-000000000703', 'terrain');
+      bindReceivedAsset(assets, tNear, '019a0000-0000-7000-8000-000000000704', 'terrain');
 
       world
         .spawn(
@@ -184,29 +176,21 @@ describe('Water resource, render source, and zone ground isolation', () => {
         )
         .unwrap();
 
-      let pendingNear = false;
-      const mockAccess: WaterSceneAssetAccess = {
-        sourceGuid: (h) =>
-          h === zNear
-            ? 'zone-near'
-            : h === zFar
-              ? 'zone-far'
-              : h === tFar
-                ? 'terrain-far'
-                : 'terrain-near',
-        version: (h) => (h === tNear && pendingNear ? undefined : 1),
-        read: (h) =>
-          h === tNear && pendingNear ? undefined : assets.read(h as typeof zNear).unwrap(),
-      };
-      reconcileWaterScene(world, mockAccess, water);
-      expect(water.zoneGroundQuerySnapshot('zone-near')?.pending).toBe(false);
-      expect(water.zoneGroundQuerySnapshot('zone-far')?.pending).toBe(false);
-
-      pendingNear = true;
-      reconcileWaterScene(world, mockAccess, water);
-      expect(water.zoneGroundQuerySnapshot('zone-near')?.pending).toBe(true);
-      expect(water.zoneGroundQuerySnapshot('zone-far')?.pending).toBe(false);
-      expect(intersectWaterTerrainProvidersWithZones([], []).size).toBe(0);
+      installed.reconcile();
+      const nearGround = water.zoneGroundSnapshot('019a0000-0000-7000-8000-000000000701');
+      const farGround = water.zoneGroundSnapshot('019a0000-0000-7000-8000-000000000702');
+      expect(nearGround?.providers.map((p) => p.terrainGuid)).toEqual([
+        '019a0000-0000-7000-8000-000000000704',
+      ]);
+      expect(farGround?.providers.map((p) => p.terrainGuid)).toEqual([
+        '019a0000-0000-7000-8000-000000000703',
+      ]);
+      expect(
+        doWaterBoundsIntersectXZ(
+          { minM: [-10, -10], maxM: [10, 10] },
+          { minM: [490, 490], maxM: [510, 510] },
+        ),
+      ).toBe(false);
     } finally {
       await installed.dispose();
       assets.dispose();

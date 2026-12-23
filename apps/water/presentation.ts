@@ -10,20 +10,19 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine/render';
+import { Transform } from '@forgeax/engine/scene';
 import {
-  Transform,
   WaterBodyInstance,
-  WaterContactProbeSet,
   WaterFluidSimulation,
   WaterPontoonSet,
   WaterZoneInstance,
-} from '@forgeax/engine/scene';
+} from '@forgeax/engine/water';
 import type { WaterSimulationRecipeAsset, WaterZoneAsset } from '@forgeax/engine/types';
 import { ParticleEffectPlayer } from '@forgeax/engine/vfx';
 import { waterBodyEditor } from './body-editor';
 import { presentationGuid } from './presentation-identity';
 import { runtimeForm, runtimeObjectFields } from './runtime-form';
-import { contactProbeInput, pontoonInput } from './runtime-input';
+import { pontoonInput } from './runtime-input';
 import './suite.css';
 
 /** Asset-backed presentation supplements a stage; it never produces its Water outputs. */
@@ -256,15 +255,6 @@ export function stageRuntimePanel(app: App, parent: HTMLElement, label: string) 
               app.world.set(row.entity, WaterPontoonSet, pontoonInput(value)).unwrap();
             },
           );
-        for (const row of app.world.query({ read: [WaterContactProbeSet] }).unwrap())
-          mount(
-            `contact:${row.entity}`,
-            `船体接触 · ${row.entity}`,
-            () => ({ ...app.world.get(row.entity, WaterContactProbeSet).unwrap() }),
-            (value) => {
-              app.world.set(row.entity, WaterContactProbeSet, contactProbeInput(value)).unwrap();
-            },
-          );
         for (const row of app.world.query({ read: [ParticleEffectPlayer] }).unwrap())
           mount(
             `particle:${row.entity}`,
@@ -303,7 +293,6 @@ export function stageRuntimePanel(app: App, parent: HTMLElement, label: string) 
           const body = assets.read(handle).unwrap();
           for (const guid of [
             body.surfaceMaterialGuid,
-            body.lodMaterialGuid,
             body.underwaterPostProcessMaterialGuid,
           ]) {
             if (!guid) continue;

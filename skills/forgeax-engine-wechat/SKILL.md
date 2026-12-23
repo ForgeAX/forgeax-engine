@@ -35,6 +35,11 @@ Start with the relevant row below; run any script with `--help` for its exact fl
 
 ## Quick start & workflow
 
+Check [the package contract](../../packages/platform-wechat/features/wechat-mini-game.md#host-contract)
+when inspecting UI. The generated host mounts Blitz from the initialized wgpu
+module. Look for a dirty `screen-native-ui` pass and the final composite. A separate
+`ui.wasm.br` indicates a stale package.
+
 1. Build the WeChat Mini Game bundle from the game root via the Engine CLI (`pnpm exec forgeax help project package --json` for target flags) so the WASM/glue/asset bundle closure stays aligned.
 2. Confirm `compileType: "game"`, the project path, AppID, and target in WeChat DevTools (using Tencent's installed `wechatide-skill` for official DevTools CLI operations).
 3. Debug in the cheapest environment that reproduces the issue: desktop browser WebGL for gameplay/logic, WeChat simulator for native Host/UI/bundle startup, and a real device for GPU drivers, touch, network and frame-rate checks.

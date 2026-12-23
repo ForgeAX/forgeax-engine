@@ -5,15 +5,20 @@ import {
   isDefaultPublicFacade,
   loadOrBuildApiIndex,
   locateEnginePackageJson,
+  persistApiIndexComponentDefaults,
+  tryLoadWarmApiIndex,
 } from './api-inspect/index-cache.js';
 import {
+  type IndexStore,
   listFacadeExportsFromIndex,
   querySymbolsFromIndex,
   searchIndex,
 } from './api-inspect/query.js';
 import {
+  type ApiInspectDiskIndex,
   type ApiInspectOptions,
   DEFAULT_LIMIT,
+  type FacadeEntry,
   type IndexedFacadeRecord,
 } from './api-inspect/types.js';
 import { queryWgslContracts } from './api-inspect/wgsl.js';
@@ -21,6 +26,61 @@ import { type CommandResult, completeCommand, failCommand } from './types.js';
 
 export { formatApiInspectOutput } from './api-inspect/format.js';
 export type { ApiInspectOptions } from './api-inspect/types.js';
+
+function createDiskIndexStore(
+  root: string,
+  enginePkgPath: string,
+  diskIndex: ApiInspectDiskIndex,
+): IndexStore {
+  let current = diskIndex;
+  return {
+    fileTable: current.fileTable,
+    files: current.files,
+    ...(current.componentDefaults === undefined
+      ? {}
+      : { componentDefaults: current.componentDefaults }),
+    onComponentDefaultsExtracted: (updates) => {
+      current = persistApiIndexComponentDefaults(root, enginePkgPath, current, updates);
+    },
+  };
+}
+
+async function resolveApiInspectStore(
+  root: string,
+  enginePkgPath: string,
+  engineVersion: string,
+  defaultFacades: readonly FacadeEntry[],
+  targetFacade: FacadeEntry | undefined,
+): Promise<{
+  readonly store: IndexStore;
+  readonly facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[];
+}> {
+  if (targetFacade !== undefined) {
+    // Check warm cache first; on cold miss, index ONLY the requested facade lazily
+    // instead of parsing all 35+ engine facades.
+    const warm = tryLoadWarmApiIndex(root, enginePkgPath, engineVersion, defaultFacades);
+    const existing = warm?.facades[targetFacade.facade];
+    if (warm && existing) {
+      return {
+        store: createDiskIndexStore(root, enginePkgPath, warm),
+        facadeEntries: [[targetFacade.facade, existing]],
+      };
+    }
+    const onDemand = await indexSingleFacadeOnDemand(targetFacade);
+    return {
+      store: { fileTable: onDemand.fileTable, files: onDemand.files },
+      facadeEntries: [[targetFacade.facade, onDemand.facade]],
+    };
+  }
+  const { index } = await loadOrBuildApiIndex(root, enginePkgPath, engineVersion, defaultFacades);
+  const facadeEntries = index.facadeOrder
+    .map((name) => {
+      const rec = index.facades[name];
+      return rec ? ([name, rec] as const) : undefined;
+    })
+    .filter((item): item is readonly [string, IndexedFacadeRecord] => item !== undefined);
+  return { store: createDiskIndexStore(root, enginePkgPath, index), facadeEntries };
+}
 
 export async function apiInspectCommand(
   options: ApiInspectOptions = {},
@@ -67,34 +127,17 @@ export async function apiInspectCommand(
     });
   }
 
-  const { index } = await loadOrBuildApiIndex(root, enginePkgPath, engineVersion, defaultFacades);
-  let store: { readonly fileTable: readonly string[]; readonly files: typeof index.files } = {
-    fileTable: index.fileTable,
-    files: index.files,
-  };
-  let facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[];
-
-  if (options.facade) {
-    const target = selectedFacades[0];
-    if (!target) {
-      return failCommand('api-facade-not-found', 'a valid facade', 'Pass --facade.', {});
-    }
-    const existing = index.facades[target.facade];
-    if (existing) {
-      facadeEntries = [[target.facade, existing]];
-    } else {
-      const onDemand = await indexSingleFacadeOnDemand(target);
-      store = { fileTable: onDemand.fileTable, files: onDemand.files };
-      facadeEntries = [[target.facade, onDemand.facade]];
-    }
-  } else {
-    facadeEntries = index.facadeOrder
-      .map((name) => {
-        const rec = index.facades[name];
-        return rec ? ([name, rec] as const) : undefined;
-      })
-      .filter((item): item is readonly [string, IndexedFacadeRecord] => item !== undefined);
+  const targetFacade = options.facade ? selectedFacades[0] : undefined;
+  if (options.facade && !targetFacade) {
+    return failCommand('api-facade-not-found', 'a valid facade', 'Pass --facade.', {});
   }
+  const { store, facadeEntries } = await resolveApiInspectStore(
+    root,
+    enginePkgPath,
+    engineVersion,
+    defaultFacades,
+    targetFacade,
+  );
 
   if (!options.query && !options.search && options.facade) {
     const first = facadeEntries[0];
@@ -112,6 +155,8 @@ export async function apiInspectCommand(
     options.values === true,
     store,
     enginePkgPath,
+    options.docs === true,
+    options.expand === true,
   );
 }
 
@@ -183,9 +228,9 @@ function applyApiFlag(
     const value = parseGlobalSwitch(flag, inline);
     return flag === '--json' ? { consumedNext: false, json: value } : { consumedNext: false };
   }
-  if (flag === '--values') {
+  if (flag === '--values' || flag === '--docs' || flag === '--expand') {
     const parsed = parseBoolFlag(flag, inline, next);
-    options.values = parsed.value;
+    options[flag.slice(2)] = parsed.value;
     return { consumedNext: parsed.consumedNext };
   }
   if (STRING_VALUE_FLAGS.has(flag)) {

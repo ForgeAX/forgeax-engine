@@ -6,6 +6,7 @@ import {
 } from '@forgeax/engine-geometry';
 import { halfFloat, mat4 } from '@forgeax/engine-math';
 import {
+  ANTIALIAS_MSAA,
   Camera,
   DirectionalLight,
   Materials,
@@ -433,7 +434,7 @@ export async function verifyDecals(
     expect(
       delta(patch(await observe('forward-supported'), 64, 64), patch(on, 64, 64)),
     ).toBeLessThan(0.005);
-    world.set(camera, Camera, { antialias: 2 }).unwrap();
+    world.set(camera, Camera, { antialias: ANTIALIAS_MSAA }).unwrap();
     for (let i = 0; i < settleFrames; i++) await draw();
     expect(delta(patch(await observe('forward-msaa'), 64, 64), patch(on, 64, 64))).toBeLessThan(
       0.005,

@@ -68,6 +68,7 @@ import type {
 /** Creates a mutable target carrier supporting ping-pong `currentColor` handoff across features. */
 export function createPipelineTargets(init: {
   readonly sceneColor: KernelGraphTextureHandle;
+  readonly msaaColor?: KernelGraphTextureHandle;
   readonly outputTarget: KernelGraphTextureHandle;
   readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly sceneDepth?: KernelGraphTextureHandle;
@@ -87,6 +88,7 @@ export function createPipelineTargets(init: {
   const extraMeta: Record<string, unknown> = {};
   const targets: MutableKernelPipelineTargets = {
     sceneColor: init.sceneColor,
+    ...(init.msaaColor === undefined ? {} : { msaaColor: init.msaaColor }),
     ...(init.hdrFormat === undefined ? {} : { hdrFormat: init.hdrFormat }),
     ...(init.sceneDepth === undefined ? {} : { sceneDepth: init.sceneDepth }),
     ...(init.resolvedDepth === undefined ? {} : { resolvedDepth: init.resolvedDepth }),
@@ -773,6 +775,24 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     if (!check.ok) return check;
     this.passes.push({ kind: 'readback', name, desc });
     return ok(undefined);
+  }
+
+  textureWriteRevision(texture: KernelGraphTextureHandle): number {
+    let writes = 0;
+    for (const pass of this.passes) {
+      if (pass.kind === 'raster') {
+        for (const att of pass.desc.colorAttachments ?? []) {
+          if (unwrapTextureHandle(att.target).id === texture.id) writes++;
+        }
+      } else if (pass.kind === 'compute') {
+        for (const w of pass.desc.textureWrites ?? []) {
+          if (unwrapTextureHandle(w).id === texture.id) writes++;
+        }
+      } else if (pass.kind === 'copy-texture') {
+        if (unwrapTextureHandle(pass.desc.destination).id === texture.id) writes++;
+      }
+    }
+    return writes;
   }
 
   private readonly installedFeatureNames = new Set<string>();

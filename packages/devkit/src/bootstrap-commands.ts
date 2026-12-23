@@ -27,8 +27,9 @@ import { registerKnownProject } from './known-projects.js';
 import { withLocalEngineSource } from './local-engine-source.js';
 import { commandError, readProjectFacts } from './project.js';
 import {
-  hasLocalEngineDependencyOverride,
+  classifyLocalEngineDependencyOverride,
   inspectRunDependencyClosure,
+  isMutableLocalDependencySpecifier,
   localDependencyProtocol,
 } from './run-snapshot.js';
 import {
@@ -96,8 +97,18 @@ async function finishDoctor(
   });
 }
 
-function projectLocalDependencies(packageJson: Record<string, unknown>): string[] {
-  const dependencies = new Set<string>();
+export interface ProjectLocalDependencyClassification {
+  readonly all: readonly string[];
+  readonly mutable: readonly string[];
+  readonly archives: readonly string[];
+}
+
+export function classifyProjectLocalDependencies(
+  packageJson: Record<string, unknown>,
+): ProjectLocalDependencyClassification {
+  const all = new Set<string>();
+  const mutable = new Set<string>();
+  const archives = new Set<string>();
   for (const section of [
     'dependencies',
     'devDependencies',
@@ -106,11 +117,69 @@ function projectLocalDependencies(packageJson: Record<string, unknown>): string[
   ]) {
     const entries = packageJson[section];
     if (entries === null || typeof entries !== 'object') continue;
-    for (const [name, specifier] of Object.entries(entries))
-      if (typeof specifier === 'string' && localDependencyProtocol(specifier) !== undefined)
-        dependencies.add(name);
+    for (const [name, specifier] of Object.entries(entries)) {
+      if (typeof specifier !== 'string' || localDependencyProtocol(specifier) === undefined)
+        continue;
+      all.add(name);
+      if (isMutableLocalDependencySpecifier(specifier)) mutable.add(name);
+      else archives.add(name);
+    }
   }
-  return [...dependencies].sort();
+  return {
+    all: [...all].sort(),
+    mutable: [...mutable].sort(),
+    archives: [...archives].sort(),
+  };
+}
+
+type DoctorEngineBinding = NonNullable<
+  Extract<Awaited<ReturnType<typeof readEngineBinding>>, { ok: true }>['value']
+>;
+
+async function verifyDoctorEngineBinding(
+  root: string,
+  binding: DoctorEngineBinding,
+): Promise<CommandResult<string>> {
+  const engine = await engineDoctorCommand({ root });
+  if (!engine.ok) return engine;
+  if (
+    engine.value.mode !== 'local' ||
+    engine.value.binding === null ||
+    resolve(engine.value.binding.path) !== resolve(binding.path) ||
+    engine.value.workspace === null
+  )
+    return failCommand(
+      'project-engine-binding-changed',
+      'the same healthy local Engine binding to remain selected during doctor',
+      'Recheck the project Engine binding and retry doctor.',
+      { binding: binding.path, mode: engine.value.mode },
+    );
+  return completeCommand(engine.value.workspace.digest);
+}
+
+async function verifyDoctorDependencyClosure(
+  root: string,
+  binding: DoctorEngineBinding | null,
+  engineDigest: string | undefined,
+  pnpm: string,
+  localDependencies: ProjectLocalDependencyClassification,
+): Promise<CommandResult<void>> {
+  try {
+    const overrideKind =
+      binding !== null || localDependencies.mutable.length > 0
+        ? 'mutable'
+        : await classifyLocalEngineDependencyOverride(root);
+    if (binding !== null || localDependencies.mutable.length > 0 || overrideKind === 'mutable') {
+      await inspectRunDependencyClosure(root, binding, engineDigest, pnpm);
+    } else if (localDependencies.archives.length > 0 || overrideKind === 'archive') {
+      await inspectRunDependencyClosure(root, null, undefined, pnpm, {
+        immutableArchivesOnly: true,
+      });
+    }
+    return completeCommand(undefined);
+  } catch (cause) {
+    return { ok: false, error: commandError(cause, 'project-dependency-closure-invalid') };
+  }
 }
 
 export async function doctorCommand(
@@ -143,38 +212,24 @@ export async function doctorCommand(
       'Enable the packageManager-declared pnpm version with Corepack and retry.',
       { actual: pnpm },
     );
-  const localDependencies = projectLocalDependencies(facts.value.packageJson);
+  const localDependencies = classifyProjectLocalDependencies(facts.value.packageJson);
   const binding = await readEngineBinding(facts.value.root);
   if (!binding.ok) return binding;
   let engineDigest: string | undefined;
   if (binding.value !== null) {
-    const engine = await engineDoctorCommand({ root: facts.value.root });
-    if (!engine.ok) return engine;
-    if (
-      engine.value.mode !== 'local' ||
-      engine.value.binding === null ||
-      resolve(engine.value.binding.path) !== resolve(binding.value.path) ||
-      engine.value.workspace === null
-    )
-      return failCommand(
-        'project-engine-binding-changed',
-        'the same healthy local Engine binding to remain selected during doctor',
-        'Recheck the project Engine binding and retry doctor.',
-        { binding: binding.value.path, mode: engine.value.mode },
-      );
-    engineDigest = engine.value.workspace.digest;
+    const verified = await verifyDoctorEngineBinding(facts.value.root, binding.value);
+    if (!verified.ok) return verified;
+    engineDigest = verified.value;
   }
-  try {
-    if (
-      binding.value !== null ||
-      localDependencies.length > 0 ||
-      (await hasLocalEngineDependencyOverride(facts.value.root))
-    )
-      await inspectRunDependencyClosure(facts.value.root, binding.value, engineDigest, pnpm);
-  } catch (cause) {
-    return { ok: false, error: commandError(cause, 'project-dependency-closure-invalid') };
-  }
-  return finishDoctor(facts.value, pnpm, localDependencies);
+  const closure = await verifyDoctorDependencyClosure(
+    facts.value.root,
+    binding.value,
+    engineDigest,
+    pnpm,
+    localDependencies,
+  );
+  if (!closure.ok) return closure;
+  return finishDoctor(facts.value, pnpm, localDependencies.all);
 }
 
 const runPnpmInstall = (cwd: string, args: readonly string[]) =>

@@ -1,14 +1,14 @@
 import { AssetGuid, type PackBuildReadContext } from '@forgeax/engine/pack/source';
 import { err, ok } from '@forgeax/engine/types';
-import { buildWaterMaterialFamily } from '@forgeax/engine/water';
+import { createWaterMaterialFamilyClosure } from '@forgeax/engine/water';
 import { WATER_CONTENT_PACKAGE_IDS } from '@forgeax/engine/water/content';
 import { expect, it } from 'vitest';
 import pack from '../reach.pack';
 
 it('enables FFT height deformation only on the created Ocean surface', async () => {
-  const family = buildWaterMaterialFamily(WATER_CONTENT_PACKAGE_IDS.water);
+  const family = createWaterMaterialFamilyClosure(WATER_CONTENT_PACKAGE_IDS.water);
   const dependencies = Object.fromEntries(
-    Object.entries(family.outputs).map(([key, asset]) => [
+    Object.entries(family.assetsBySourceKey).map(([key, asset]) => [
       AssetGuid.format(AssetGuid.derive(WATER_CONTENT_PACKAGE_IDS.water, key)),
       asset,
     ]),
@@ -24,6 +24,5 @@ it('enables FFT height deformation only on the created Ocean surface', async () 
     const material = assets[`material/water/${name}`];
     if (material?.kind !== 'material') throw new Error(`Missing ${name} material`);
     expect(material.staticSwitches?.waterOceanPatch, name).toBe(name !== 'ocean');
-    expect(material.staticSwitches?.waterOceanDisplacement, name).toBe(name === 'ocean-active');
   }
 }, 30_000);

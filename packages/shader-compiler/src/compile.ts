@@ -527,9 +527,16 @@ function prepareShaderComposition(
       return moduleSource === undefined ? [] : [[moduleId, moduleSource] as const];
     }),
   );
+  const reachableImportDirectives = Object.fromEntries(
+    [...reachable].flatMap((moduleId) => {
+      const moduleDirectives = importDirectives[moduleId];
+      return moduleDirectives === undefined ? [] : [[moduleId, moduleDirectives] as const];
+    }),
+  );
   const fromModuleId = options.id ?? `<anonymous-entry-${computeHash(source)}>`;
 
   const directives = { [fromModuleId]: entryDirectives, ...importDirectives };
+  const reachableDirectives = { [fromModuleId]: entryDirectives, ...reachableImportDirectives };
 
   // Stage 0a: non-boolean #define value pre-scan (D-05 OOS-1).
   const nonBooleanErr = findNonBooleanDefine(directives);
@@ -543,7 +550,7 @@ function prepareShaderComposition(
   }
 
   // Stage 0b: #define conflict pre-scan (D-07).
-  const conflicts = scanDefineConflicts(directives);
+  const conflicts = scanDefineConflicts(reachableDirectives);
   if (conflicts.length > 0) {
     const first = conflicts[0];
     if (first !== undefined) {
@@ -561,7 +568,7 @@ function prepareShaderComposition(
   }
 
   // Stage 0c: cycle detection (D-04).
-  const graph = buildImportGraph(entryDirectives, importDirectives, fromModuleId);
+  const graph = buildImportGraph(entryDirectives, reachableImportDirectives, fromModuleId);
   const cycle = detectCycle(graph);
   if (cycle !== null) {
     return err(
@@ -586,7 +593,11 @@ function prepareShaderComposition(
   // target module source exists but lacks a `#define_import_path <moduleId>`
   // header, surface the same shader-import-not-found code (the module cannot
   // bind under its declared id).
-  const importResolveErr = checkImportsResolvable(entryDirectives, importDirectives, fromModuleId);
+  const importResolveErr = checkImportsResolvable(
+    entryDirectives,
+    reachableImportDirectives,
+    fromModuleId,
+  );
   if (importResolveErr !== null) return err(importResolveErr);
 
   return ok({ source, compositionImports, defines, imports, specializedImports, fromModuleId });

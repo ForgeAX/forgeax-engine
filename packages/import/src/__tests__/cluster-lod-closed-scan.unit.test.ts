@@ -1,5 +1,10 @@
 import { createSphereGeometry, meshFromInterleaved } from '@forgeax/engine-geometry';
-import { evaluateClusterLodCutCpu } from '@forgeax/engine-pack';
+import {
+  CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS,
+  CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES,
+  evaluateClusterLodCutCpu,
+  readClusterLodRasterBounds,
+} from '@forgeax/engine-pack';
 import { describe, expect, it } from 'vitest';
 import {
   buildClosedScanClusterLod,
@@ -83,6 +88,43 @@ describe('closed scan cluster import', () => {
     );
     expect(out).toEqual(triangles);
     expect(error).toBe(0);
+  });
+
+  it('opts into Pack raster bounds without changing scan topology or default bytes', async () => {
+    const mesh = createUvSeamedTubeMesh(32, 32);
+    const build = (rasterBounds: boolean) =>
+      buildScanClusterLod(mesh, 'scan', 'lock-open', { rasterBounds });
+    const original = (await buildScanClusterLod(mesh, 'scan')).unwrap();
+    const off = (await build(false)).unwrap();
+    const { asset } = (await build(true)).unwrap();
+    const base = original.asset;
+    expect(off.bytes.every((v, i) => v === original.bytes[i])).toBe(true);
+    expect(off.bytes.length).toBe(original.bytes.length);
+    expect(base.rasterBoundsBytes).toBeUndefined();
+    expect(asset.header.flags).toBe(base.header.flags | CLUSTER_LOD_HEADER_FLAG_RASTER_BOUNDS);
+    expect(asset.header.builderConfigDigest).not.toBe(base.header.builderConfigDigest);
+    expect(asset.header.sourceGeometryDigest).toBe(base.header.sourceGeometryDigest);
+    expect(asset.rasterBoundsBytes?.length).toBe(
+      asset.clusters.length * CLUSTER_LOD_RASTER_BOUNDS_STRIDE_BYTES,
+    );
+    for (const k of [
+      'levels',
+      'groups',
+      'clusters',
+      'inputs',
+      'vertexBytes',
+      'indices',
+      'fallbackIndices',
+      'materialSlots',
+      'clusterMaterialRanges',
+      'fallbackSubmeshes',
+    ] as const)
+      expect(asset[k]).toEqual(base[k]);
+    for (const [id, c] of asset.clusters.entries()) {
+      const row = readClusterLodRasterBounds(asset, id);
+      expect(row?.lodSphere).toEqual(c.producer ? asset.groups[c.producer - 1]?.sphere : c.bounds);
+      expect(Math.sign(row?.edgeLength ?? 0)).toBe(c.producer ? 1 : -1);
+    }
   });
 
   it('refreshes incoming collapses when the destination fan changes', () => {

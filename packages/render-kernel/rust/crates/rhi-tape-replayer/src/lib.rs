@@ -7,6 +7,7 @@ pub mod decode;
 pub mod descriptors;
 pub mod execute;
 pub mod readback;
+pub mod steady;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::decode::{decode_tape, ReplayError};
 use crate::execute::{ReplayExecutor, TimedRunOptions};
 use crate::readback::{read_table_items, ReadItemMeta, ReadItemRequest};
+use crate::steady::SteadySummary;
 
 struct SessionEntry {
     executor: ReplayExecutor,
@@ -58,6 +60,10 @@ pub struct ReplaySessionInfo {
     pub uses_acceleration_structures: bool,
     pub work_count: usize,
     pub closed_pass_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_summary: Option<SteadySummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_blocker: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -203,6 +209,8 @@ pub fn session_info_json(session_id: u64) -> Result<String, ReplayError> {
         uses_acceleration_structures: guard.executor.tape.uses_acceleration_structures,
         work_count: guard.executor.tape.works.len(),
         closed_pass_count: guard.executor.tape.closed_passes().len(),
+        steady_summary: guard.executor.steady_summary().cloned(),
+        steady_blocker: guard.executor.steady_blocker().map(str::to_owned),
     };
     serde_json::to_string(&payload)
         .map_err(|e| ReplayError::readback_failed(format!("serialize session info failed: {e}")))
@@ -224,7 +232,7 @@ pub fn read_resources_batch(session_id: u64, request_json: &str) -> Result<Vec<u
     for group in groups {
         match group.work_index {
             None => {
-                guard.executor.reset_and_prepare()?;
+                guard.executor.prepare_for_run(true, false)?;
                 guard.generation += 1;
                 let gen = guard.generation;
                 let items = read_table_items(
@@ -331,7 +339,7 @@ pub fn time_frame(session_id: u64, options_json: &str) -> Result<Vec<u8>, Replay
 pub fn close_session(session_id: u64) -> bool {
     let removed = session_registry().lock().remove(&session_id);
     if let Some(entry_arc) = removed {
-        entry_arc.lock().executor.table.dispose();
+        entry_arc.lock().executor.dispose();
         true
     } else {
         false
@@ -871,18 +879,583 @@ mod tests {
             .clone();
 
         let sess = open_session(&tape_bytes).expect("open rt replay session");
-        let req = json!([{ "workIndex": 0, "items": [{ "resourceId": out_id }] }]).to_string();
-        let packed = read_resources_batch(sess, &req).expect("read rt-out");
-        let (metas, raw) = unpack_read_batch(&packed).expect("unpack rt-out");
-        assert_eq!(metas.len(), 1);
+        let info: ReplaySessionInfo =
+            serde_json::from_str(&session_info_json(sess).expect("info")).expect("parse info");
         assert!(
-            metas[0].ok,
-            "rt readback failed: {:?}",
-            metas[0].error_cause
+            info.steady_blocker.is_none(),
+            "static BLAS/TLAS frame should support steady mode: {:?}",
+            info.steady_blocker
         );
-        let words =
-            read_u32_vec(&raw[metas[0].byte_offset..metas[0].byte_offset + metas[0].byte_length]);
-        assert_eq!(words, vec![1, 2000, 42, 777]);
+        let req = json!([{ "workIndex": 0, "items": [{ "resourceId": out_id }] }]).to_string();
+        for _ in 0..3 {
+            let packed = read_resources_batch(sess, &req).expect("read rt-out");
+            let (metas, raw) = unpack_read_batch(&packed).expect("unpack rt-out");
+            assert_eq!(metas.len(), 1);
+            assert!(
+                metas[0].ok,
+                "rt readback failed: {:?}",
+                metas[0].error_cause
+            );
+            let words = read_u32_vec(
+                &raw[metas[0].byte_offset..metas[0].byte_offset + metas[0].byte_length],
+            );
+            assert_eq!(words, vec![1, 2000, 42, 777]);
+        }
+        if info.timestamp_query_supported {
+            let _ = time_frame(sess, r#"{"steady":true}"#).expect("steady time_frame");
+            let _ = time_frame(sess, r#"{"steady":true}"#).expect("steady time_frame 2");
+        }
+        assert!(close_session(sess));
+    }
+
+    #[test]
+    fn mutation_analysis_classifies_readonly_vs_writable_and_detects_destroy_blocker() {
+        use forgeax_rhi_tape_recorder::codec::{encode_tape, BlobPool, TapeCompressionMode};
+
+        let bootstrap = vec![
+            json!({
+                "handleId": "buf_ro",
+                "kind": "buffer",
+                "create": { "kind": "createBuffer", "handleId": "buf_ro", "desc": { "size": 16, "usage": 0x80 } },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "buf_rw",
+                "kind": "buffer",
+                "create": { "kind": "createBuffer", "handleId": "buf_rw", "desc": { "size": 16, "usage": 0x80 } },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "tex_ro",
+                "kind": "texture",
+                "create": { "kind": "createTexture", "handleId": "tex_ro", "desc": { "size": [4, 4, 1], "format": "rgba8unorm", "usage": 0x04 } },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "view_ro",
+                "kind": "texture-view",
+                "create": { "kind": "createTextureView", "resultHandleId": "view_ro", "sourceHandleId": "tex_ro", "desc": {} },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "bgl_0",
+                "kind": "bind-group-layout",
+                "create": {
+                    "kind": "createBindGroupLayout",
+                    "handleId": "bgl_0",
+                    "desc": {
+                        "entries": [
+                            { "binding": 0, "visibility": 4, "buffer": { "type": "read-only-storage" } },
+                            { "binding": 1, "visibility": 4, "buffer": { "type": "storage" } },
+                            { "binding": 2, "visibility": 4, "texture": { "sampleType": "float" } }
+                        ]
+                    }
+                },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "bg_0",
+                "kind": "bind-group",
+                "create": {
+                    "kind": "createBindGroup",
+                    "handleId": "bg_0",
+                    "layoutHandleId": "bgl_0",
+                    "entries": [
+                        { "binding": 0, "resourceKind": "buffer" },
+                        { "binding": 1, "resourceKind": "buffer" },
+                        { "binding": 2, "resourceKind": "textureView" }
+                    ],
+                    "resourceHandleIds": ["buf_ro", "buf_rw", "view_ro"]
+                },
+                "initialData": []
+            }),
+        ];
+        let events = vec![
+            json!({ "kind": "setBindGroup", "passHandleId": "p0", "index": 0, "bindGroupHandleId": "bg_0", "dynamicOffsets": [] }),
+        ];
+        let pool = BlobPool::new();
+        let kept = std::collections::HashSet::new();
+        let bytes = encode_tape(
+            &json!({}),
+            &bootstrap,
+            &events,
+            &pool,
+            &kept,
+            TapeCompressionMode::None,
+        )
+        .expect("encode");
+        let decoded = decode_tape(&bytes).expect("decode");
+        assert!(!decoded.mutated_bootstrap_handles.contains("buf_ro"));
+        assert!(decoded.mutated_bootstrap_handles.contains("buf_rw"));
+        assert!(!decoded.mutated_bootstrap_handles.contains("tex_ro"));
+        assert!(decoded.retained_handles.contains("buf_ro"));
+        assert!(decoded.retained_handles.contains("tex_ro"));
+        assert!(decoded.retained_handles.contains("view_ro"));
+        assert!(!decoded.retained_handles.contains("buf_rw"));
+        assert!(decoded.steady_retained_handles.contains("buf_rw"));
+        assert!(decoded.steady_blocker.is_none());
+
+        // Adding destroyBuffer on a bootstrap handle must trigger steady_blocker.
+        let mut events_destroy = events;
+        events_destroy.push(json!({ "kind": "destroyBuffer", "handleId": "buf_ro" }));
+        let bytes2 = encode_tape(
+            &json!({}),
+            &bootstrap,
+            &events_destroy,
+            &pool,
+            &kept,
+            TapeCompressionMode::None,
+        )
+        .expect("encode destroy");
+        let decoded2 = decode_tape(&bytes2).expect("decode destroy");
+        assert!(
+            decoded2
+                .steady_blocker
+                .as_deref()
+                .is_some_and(|s| s.contains("destroyBuffer")),
+            "expected destroyBuffer steady_blocker, got {:?}",
+            decoded2.steady_blocker
+        );
+    }
+
+    #[test]
+    fn wgsl_auto_layout_reflection_excludes_readonly_storage_capable_textures() {
+        use forgeax_rhi_tape_recorder::codec::{encode_tape, BlobPool, TapeCompressionMode};
+
+        let wgsl = r#"
+            // @group(0) @binding(0) var<storage, read_write> commented_out: array<u32>;
+            /* nested /* @group(0) @binding(1) */ comment */
+            @group(0) @binding(0) var hist_read: texture_2d<f32>;
+            @binding(1) @group(0) var hist_write: texture_storage_2d<rgba16float, write>;
+            @group(0) @binding(2) var<storage, read> ro_buf: array<u32>;
+            @group(0) @binding(3) var<storage, read_write> rw_buf: array<u32>;
+            @compute @workgroup_size(1) fn main() {}
+        "#;
+        let bootstrap = vec![
+            json!({
+                "handleId": "tex_a",
+                "kind": "texture",
+                "create": { "kind": "createTexture", "handleId": "tex_a", "desc": { "size": [4, 4, 1], "format": "rgba16float", "usage": 0x1f } },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "tex_b",
+                "kind": "texture",
+                "create": { "kind": "createTexture", "handleId": "tex_b", "desc": { "size": [4, 4, 1], "format": "rgba16float", "usage": 0x1f } },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "view_a",
+                "kind": "texture-view",
+                "create": { "kind": "createTextureView", "resultHandleId": "view_a", "sourceHandleId": "tex_a", "desc": {} },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "view_b",
+                "kind": "texture-view",
+                "create": { "kind": "createTextureView", "resultHandleId": "view_b", "sourceHandleId": "tex_b", "desc": {} },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "buf_ro",
+                "kind": "buffer",
+                "create": { "kind": "createBuffer", "handleId": "buf_ro", "desc": { "size": 16, "usage": 0x80 } },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "buf_rw",
+                "kind": "buffer",
+                "create": { "kind": "createBuffer", "handleId": "buf_rw", "desc": { "size": 16, "usage": 0x80 } },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "sm_0",
+                "kind": "shader-module",
+                "create": { "kind": "createShaderModule", "handleId": "sm_0", "wgslCode": wgsl },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "cp_0",
+                "kind": "pipeline",
+                "create": { "kind": "createComputePipeline", "handleId": "cp_0", "layoutHandleId": "layout:auto", "computeShaderModuleHandleId": "sm_0", "desc": {} },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "auto_bgl",
+                "kind": "binding",
+                "create": { "kind": "getBindGroupLayout", "handleId": "auto_bgl", "pipelineHandleId": "cp_0", "index": 0 },
+                "initialData": []
+            }),
+            json!({
+                "handleId": "bg_0",
+                "kind": "binding",
+                "create": {
+                    "kind": "createBindGroup",
+                    "handleId": "bg_0",
+                    "layoutHandleId": "auto_bgl",
+                    "entries": [
+                        { "binding": 0, "resourceKind": "textureView" },
+                        { "binding": 1, "resourceKind": "textureView" },
+                        { "binding": 2, "resourceKind": "buffer" },
+                        { "binding": 3, "resourceKind": "buffer" }
+                    ],
+                    "resourceHandleIds": ["view_a", "view_b", "buf_ro", "buf_rw"]
+                },
+                "initialData": []
+            }),
+        ];
+        let events = vec![
+            json!({ "kind": "setBindGroup", "passHandleId": "p0", "index": 0, "bindGroupHandleId": "bg_0", "dynamicOffsets": [] }),
+        ];
+        let pool = BlobPool::new();
+        let kept = std::collections::HashSet::new();
+        let bytes = encode_tape(
+            &json!({}),
+            &bootstrap,
+            &events,
+            &pool,
+            &kept,
+            TapeCompressionMode::None,
+        )
+        .expect("encode");
+        let decoded = decode_tape(&bytes).expect("decode");
+        assert!(
+            !decoded.mutated_bootstrap_handles.contains("tex_a"),
+            "read-only sampled texture with STORAGE_BINDING usage must stay immutable"
+        );
+        assert!(
+            decoded.mutated_bootstrap_handles.contains("tex_b"),
+            "write storage texture must be marked mutated"
+        );
+        assert!(
+            !decoded.mutated_bootstrap_handles.contains("buf_ro"),
+            "var<storage, read> buffer must stay immutable"
+        );
+        assert!(
+            decoded.mutated_bootstrap_handles.contains("buf_rw"),
+            "var<storage, read_write> buffer must be marked mutated"
+        );
+    }
+
+    #[test]
+    fn steady_vs_reload_readback_byte_exact_parity_on_rmw_frame() {
+        let Some((device, queue)) = request_test_device(false) else {
+            return;
+        };
+        let recorder = RhiTapeRecorderController::install(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+        // Read-only source buffer + read-modify-write accumulator buffer!
+        // If steady restore fails to restore `rmw_buf`, repeated runs would keep adding `src_buf`.
+        let src_words: [u32; 4] = [7, 11, 13, 17];
+        let init_rmw: [u32; 4] = [100, 200, 300, 400];
+        let src_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rmw-src"),
+            contents: bytemuck_u32_slice(&src_words),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let rmw_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rmw-acc"),
+            contents: bytemuck_u32_slice(&init_rmw),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let comp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rmw-add"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var<storage, read> src_data: array<u32, 4>;
+                @group(0) @binding(1) var<storage, read_write> acc_data: array<u32, 4>;
+                @compute @workgroup_size(4)
+                fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                    acc_data[gid.x] = acc_data[gid.x] + src_data[gid.x];
+                }
+                "#
+                .into(),
+            ),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rmw-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rmw-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let comp_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rmw-pipe"),
+            layout: Some(&pl),
+            module: &comp_shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rmw-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: src_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: rmw_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        // Seeded RGBA8 texture rendered with LoadOp::Load + additive blend (RMW texture!).
+        let rmw_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rmw-tex"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let initial_texels: Vec<u8> = [20u8, 40, 60, 255].repeat(8 * 8);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &rmw_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &initial_texels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8 * 4),
+                rows_per_image: Some(8),
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+        );
+        let rmw_view = rmw_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let ren_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rmw-add-tri"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                @vertex
+                fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+                    let x = f32((vi << 1u) & 2u);
+                    let y = f32(vi & 2u);
+                    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+                }
+                @fragment
+                fn fs() -> @location(0) vec4<f32> {
+                    return vec4<f32>(10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 0.0);
+                }
+                "#
+                .into(),
+            ),
+        });
+        let ren_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rmw-ren-pipe"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &ren_shader,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ren_shader,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let cap_id = recorder.arm(RhiCaptureOptions::default()).expect("arm");
+        recorder.on_frame_begin(&device, &queue);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            cpass.set_pipeline(&comp_pipe);
+            cpass.set_bind_group(0, &comp_bg, &[]);
+            cpass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rmw-add-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &rmw_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&ren_pipe);
+            rpass.draw(0..3, 0..1);
+        }
+        queue.submit([enc.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        recorder.on_frame_end(&device, &queue);
+
+        let tape_bytes = recorder
+            .take_capture(cap_id)
+            .expect("capture")
+            .expect("capture ok");
+        let decoded = decode_tape(&tape_bytes).expect("decode");
+        let find_boot = |lbl: &str| -> String {
+            decoded
+                .bootstrap
+                .iter()
+                .find(|b| {
+                    b.create
+                        .get("desc")
+                        .and_then(|d| d.get("label"))
+                        .and_then(|l| l.as_str())
+                        == Some(lbl)
+                })
+                .map(|b| b.handle_id.clone())
+                .unwrap_or_else(|| panic!("missing {lbl}"))
+        };
+        let src_id = find_boot("rmw-src");
+        let rmw_buf_id = find_boot("rmw-acc");
+        let rmw_tex_id = find_boot("rmw-tex");
+
+        assert!(!decoded.mutated_bootstrap_handles.contains(&src_id));
+        assert!(decoded.mutated_bootstrap_handles.contains(&rmw_buf_id));
+        assert!(decoded.mutated_bootstrap_handles.contains(&rmw_tex_id));
+
+        let sess = open_session(&tape_bytes).expect("open_session");
+        let info: ReplaySessionInfo =
+            serde_json::from_str(&session_info_json(sess).expect("info")).expect("parse info");
+        assert!(info.steady_blocker.is_none());
+        let summary = info.steady_summary.expect("steady summary");
+        assert_eq!(summary.buffers, 1);
+        assert_eq!(summary.textures, 1);
+
+        let req_json = json!([
+            { "items": [{ "resourceId": rmw_buf_id }, { "resourceId": rmw_tex_id }] },
+            { "workIndex": 0, "items": [{ "resourceId": rmw_buf_id }] },
+            { "workIndex": 1, "items": [{ "resourceId": rmw_buf_id }, { "resourceId": rmw_tex_id }] }
+        ])
+        .to_string();
+
+        // Run steady timed frames interspersed with readbacks + reload timed frame,
+        // asserting 100% byte-exact parity (zero RMW drift across repeats!).
+        let mut baseline_payload: Option<Vec<u8>> = None;
+        for iter in 0..4 {
+            if info.timestamp_query_supported {
+                let opts = if iter == 3 {
+                    r#"{"steady":false}"#
+                } else {
+                    r#"{"steady":true}"#
+                };
+                let _ = time_frame(sess, opts).expect("time_frame");
+            }
+            let packed = read_resources_batch(sess, &req_json).expect("read_resources_batch");
+            let (metas, raw) = unpack_read_batch(&packed).expect("unpack");
+            assert_eq!(metas.len(), 5);
+            for m in &metas {
+                assert!(
+                    m.ok,
+                    "readback slot failed on iter {iter}: {:?}",
+                    m.error_cause
+                );
+            }
+            let boot_buf = read_u32_vec(
+                &raw[metas[0].byte_offset..metas[0].byte_offset + metas[0].byte_length],
+            );
+            assert_eq!(
+                boot_buf,
+                vec![100, 200, 300, 400],
+                "bootstrap buf drifted on iter {iter}"
+            );
+            let boot_tex = &raw[metas[1].byte_offset..metas[1].byte_offset + metas[1].byte_length];
+            assert_eq!(
+                &boot_tex[0..4],
+                &[20, 40, 60, 255],
+                "bootstrap tex drifted on iter {iter}"
+            );
+
+            let w0_buf = read_u32_vec(
+                &raw[metas[2].byte_offset..metas[2].byte_offset + metas[2].byte_length],
+            );
+            assert_eq!(
+                w0_buf,
+                vec![107, 211, 313, 417],
+                "RMW buf drifted on iter {iter}"
+            );
+
+            let w1_tex = &raw[metas[4].byte_offset..metas[4].byte_offset + metas[4].byte_length];
+            assert_eq!(
+                &w1_tex[0..4],
+                &[30, 60, 90, 255],
+                "RMW additive tex drifted on iter {iter}"
+            );
+
+            if let Some(ref expected) = baseline_payload {
+                assert_eq!(
+                    raw,
+                    expected.as_slice(),
+                    "steady vs reload byte drift on iter {iter}"
+                );
+            } else {
+                baseline_payload = Some(raw.to_vec());
+            }
+        }
         assert!(close_session(sess));
     }
 

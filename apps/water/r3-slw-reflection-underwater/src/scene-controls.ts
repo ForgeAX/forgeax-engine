@@ -2,10 +2,9 @@ import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { WaterContent } from '@forgeax/engine/water/content';
 import type { EntityHandle, World } from '@forgeax/engine/ecs';
 import { Visibility, VisibilityStateValue } from '@forgeax/engine/render';
-import { waterSceneSnapshot } from '@forgeax/engine/water/scene';
-import { Transform, WaterExclusionMode, WaterExclusionVolume } from '@forgeax/engine/scene';
+import { Transform } from '@forgeax/engine/scene';
 import type { AssetHandle, WaterBodyAsset } from '@forgeax/engine/types';
-import type { WaterSystem } from '@forgeax/engine/water';
+import { WaterExclusionMode, WaterExclusionVolume, type WaterSystem } from '@forgeax/engine/water';
 
 const node = <T extends HTMLElement>(id: string): T => {
   const element = document.getElementById(id);
@@ -24,7 +23,7 @@ export function createSceneControls(input: {
   const { assets, world } = input;
   const exclusion = world.spawn({ component: Transform, data: { pos: [0, 0, 0] } }).unwrap();
   const status = node('selection-action');
-  const selectedSnapshot = () => waterSceneSnapshot(world, Number(input.selectedBody().entity));
+  const selectedSnapshot = () => input.water().snapshot(`scene-entity:${Number(input.selectedBody().entity)}`);
   const diagnostics: { total: number; errorCount: number; lastError?: unknown } = {
     total: 0,
     errorCount: 0,
@@ -78,7 +77,7 @@ export function createSceneControls(input: {
               farExtentM: { spanXM: 240, spanZM: 240 },
               farWaterLevelM: 0,
               farOwnerBodyGuid: input.selectedBody().guid,
-              farMaterialGuid: zone.farMaterialGuid ?? WaterContent.materials.far,
+              farMaterialGuid: zone.farMaterialGuid ?? WaterContent.materials['far-mesh'],
             }
           : {}),
       }),
@@ -151,7 +150,7 @@ export function createSceneControls(input: {
     if (!snapshot) return;
     if (!(event.currentTarget as HTMLInputElement).checked) {
       report(
-        input.water().clearBakedQueryGrid(snapshot.guid, snapshot.sceneGeneration),
+        { ok: input.water().clearBakedQueryGrid(snapshot.guid) },
         '已移除烘焙数据',
       );
       return;
@@ -160,23 +159,29 @@ export function createSceneControls(input: {
     const samples = new Float32Array(9 * 9 * 4);
     for (let index = 0; index < 81; index++) samples.set([0.6, 2.4, 1.2, -0.4], index * 4);
     report(
-      input.water().publishBakedQueryGrid(snapshot.guid, snapshot.sceneGeneration, {
-        kind: 'live-capture',
-        enabled: true,
-        componentValid: true,
-        dataValid: true,
-        grid: {
-          originXZ: [
-            Number(snapshot.worldMatrixM[12]) - 40,
-            Number(snapshot.worldMatrixM[14]) - 40,
-          ],
-          originY: 0,
-          spacingXZ: [10, 10],
-          width: 9,
-          height: 9,
-          samples,
-        },
-      }),
+      {
+        ok: input.water().publishBakedQueryGrid(
+          snapshot.guid,
+          {
+            kind: 'live-capture',
+            enabled: true,
+            componentValid: true,
+            dataValid: true,
+            grid: {
+              originXZ: [
+                Number(snapshot.worldMatrixM[12]) - 40,
+                Number(snapshot.worldMatrixM[14]) - 40,
+              ],
+              originY: 0,
+              spacingXZ: [10, 10],
+              width: 9,
+              height: 9,
+              samples,
+            },
+          },
+          snapshot.sceneGeneration,
+        ),
+      },
       '已发布烘焙数据',
     );
   });

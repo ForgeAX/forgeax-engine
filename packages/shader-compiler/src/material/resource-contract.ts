@@ -11,53 +11,128 @@ import {
 import { ShaderError } from '../errors.js';
 import type { MaterialSourceCatalog } from './source-catalog.js';
 
+const TRUSTED_WATER_SYSTEM_MODULES = [
+  'forgeax_material::water_waves',
+  'forgeax_material::water_fluid',
+  'forgeax_material::water_advanced_sampling',
+] as const;
+
+function isWater2dFloatTextureEntry(entry: BindGroupLayoutDescriptor['entries'][number]): boolean {
+  return (
+    entry.texture?.viewDimension === '2d' &&
+    entry.texture.multisampled !== true &&
+    (entry.texture.sampleType === 'float' || entry.texture.sampleType === 'unfilterable-float')
+  );
+}
+
+function isWaterNonComparisonSamplerEntry(
+  entry: BindGroupLayoutDescriptor['entries'][number],
+): boolean {
+  return entry.sampler !== undefined && entry.sampler.type !== 'comparison';
+}
+
+function isValidWaterWaveGroup1Entry(entry: BindGroupLayoutDescriptor['entries'][number]): boolean {
+  switch (entry.binding) {
+    case 1:
+    case 2:
+    case 7:
+    case 8:
+    case 9:
+      return entry.buffer?.type === 'read-only-storage';
+    case 3:
+      return isWater2dFloatTextureEntry(entry);
+    case 4:
+      return isWaterNonComparisonSamplerEntry(entry);
+    case 5:
+    case 6:
+      return entry.buffer?.type === 'uniform';
+    default:
+      return false;
+  }
+}
+
+function isValidWaterSimGroup1Entry(entry: BindGroupLayoutDescriptor['entries'][number]): boolean {
+  switch (entry.binding) {
+    case 13:
+      return isWater2dFloatTextureEntry(entry);
+    case 18:
+      return entry.buffer?.type === 'uniform';
+    case 19:
+    case 20:
+    case 21:
+    case 22:
+      return (
+        isWater2dFloatTextureEntry(entry) ||
+        isWaterNonComparisonSamplerEntry(entry) ||
+        entry.buffer?.type === 'uniform' ||
+        entry.buffer?.type === 'read-only-storage'
+      );
+    default:
+      return false;
+  }
+}
+
+function isValidWaterGroup1Entry(
+  entry: BindGroupLayoutDescriptor['entries'][number],
+  hasWaveModule: boolean,
+  hasSimModule: boolean,
+): boolean {
+  if (hasWaveModule && isValidWaterWaveGroup1Entry(entry)) return true;
+  if (hasSimModule && isValidWaterSimGroup1Entry(entry)) return true;
+  return false;
+}
+
 /** Trusted module provenance grants the role; reflection only checks its actual interface. */
 export function materialSystemInputs(
   sources: MaterialSourceCatalog,
   closure: readonly string[],
   groups: readonly BindGroupLayoutDescriptor[],
 ): Result<MaterialProgramSystemInputs | undefined, ShaderError> {
-  const module = 'forgeax_material::water_waves';
-  if (!closure.includes(module)) return ok(undefined);
-  const water = sources.get(module);
-  const entries =
+  const activeModules = TRUSTED_WATER_SYSTEM_MODULES.filter((module) => closure.includes(module));
+  if (activeModules.length === 0) return ok(undefined);
+  const provenanceTrusted = activeModules.every((module) => {
+    const record = sources.get(module);
+    return record?.ok === true && record.value.provenance === 'engine';
+  });
+  const legacyGroup2Entries =
     groups
       .find((group) => group.label === '@group(2)')
       ?.entries.filter((entry) => entry.binding >= 16 && entry.binding <= 24) ?? [];
-  if (entries.length === 0) return ok(undefined);
+  const hasWaveModule = closure.includes('forgeax_material::water_waves');
+  const hasSimModule =
+    closure.includes('forgeax_material::water_fluid') ||
+    closure.includes('forgeax_material::water_advanced_sampling');
+  const entries =
+    groups
+      .find((group) => group.label === '@group(1)')
+      ?.entries.filter(
+        (entry) =>
+          (hasWaveModule && entry.binding >= 1 && entry.binding <= 9) ||
+          (hasSimModule && (entry.binding === 13 || (entry.binding >= 18 && entry.binding <= 22))),
+      ) ?? [];
+  if (legacyGroup2Entries.length === 0 && entries.length === 0) {
+    return provenanceTrusted
+      ? ok(undefined)
+      : err(
+          new ShaderError({
+            code: 'shader-compile-failed',
+            expected: 'trusted Engine Water modules with @group(1) water-frame/3 bindings',
+            message:
+              'material Water system inputs do not match their engine-owned resource contract',
+            hint: 'import the Engine Water module and re-cook instead of declaring system bindings in project WGSL',
+          }),
+        );
+  }
   const valid =
-    water?.ok === true &&
-    water.value.provenance === 'engine' &&
-    entries.every((entry) => {
-      switch (entry.binding) {
-        case 16:
-        case 17:
-        case 22:
-        case 23:
-        case 24:
-          return entry.buffer?.type === 'read-only-storage';
-        case 18:
-          return (
-            entry.texture?.viewDimension === '2d-array' &&
-            entry.texture.multisampled !== true &&
-            (entry.texture.sampleType === 'float' ||
-              entry.texture.sampleType === 'unfilterable-float')
-          );
-        case 19:
-          return entry.sampler !== undefined && entry.sampler.type !== 'comparison';
-        case 20:
-        case 21:
-          return entry.buffer?.type === 'uniform';
-        default:
-          return false;
-      }
-    });
+    provenanceTrusted &&
+    legacyGroup2Entries.length === 0 &&
+    entries.every((entry) => isValidWaterGroup1Entry(entry, hasWaveModule, hasSimModule));
   return valid
     ? ok({ water: 'water-frame/3' })
     : err(
         new ShaderError({
           code: 'shader-compile-failed',
-          expected: 'the trusted water_waves module and its read-only water-frame/3 interface',
+          expected: 'trusted Engine Water modules with @group(1) 2D water-frame/3 bindings',
           message: 'material Water system inputs do not match their engine-owned resource contract',
           hint: 'import the Engine Water module and re-cook instead of declaring system bindings in project WGSL',
         }),
@@ -68,7 +143,7 @@ export function materialSystemInputs(
 export function validateMaterialProgramBindings(
   program: MaterialProgram,
   groups: readonly BindGroupLayoutDescriptor[],
-  systemInputs?: MaterialProgramSystemInputs,
+  _systemInputs?: MaterialProgramSystemInputs,
 ): ShaderError | undefined {
   const contract = program.bindings ?? 'render-material';
   if (isPostProcessBinding(contract)) {
@@ -100,15 +175,7 @@ export function validateMaterialProgramBindings(
           : depth !== undefined) ||
         color.texture.multisampled === true ||
         depth?.texture?.multisampled === true ||
-        groups
-          .slice(2)
-          .some(
-            (group) =>
-              group.entries.length > 0 &&
-              (systemInputs?.water !== 'water-frame/3' ||
-                group.label !== '@group(2)' ||
-                group.entries.some((entry) => entry.binding < 16 || entry.binding > 24)),
-          )
+        groups.slice(2).some((group) => group.entries.length > 0)
       ) {
         return new ShaderError({
           code: 'shader-compile-failed',

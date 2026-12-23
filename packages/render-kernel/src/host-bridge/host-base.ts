@@ -8,7 +8,6 @@ import {
   type AutoExposureKernelFeatureOptions,
   type CapsuleShadowInspection,
   createRenderUiCompositor,
-  createWaterAdvancedKernelFeature,
   type DebugDrawBatchSource,
   type DebugDrawKernelFeatureOptions,
   type DepthPyramidKernelFeatureOptions,
@@ -31,7 +30,6 @@ import {
   type TextureFormatCode,
   type TextureId,
   type TsrKernelFeatureOptions,
-  type WaterAdvancedKernelFeatureOptions,
 } from '../core-index.js';
 import {
   DEFAULT_STANDARD_PROFILE,
@@ -78,6 +76,7 @@ export class KernelSrpHostBase<TWorld = unknown> {
   protected deviceMemory: (() => number | undefined) | undefined;
   protected workDone: (() => Promise<void> | undefined) | undefined;
   protected qualityBudgets: RenderQualityBudgets | undefined;
+  protected defaultAntialias: number | undefined;
   protected qualityShadowDirty = false;
   protected readonly reflectionSync = new KernelReflectionSync();
   protected renderTargetResolver:
@@ -152,14 +151,6 @@ export class KernelSrpHostBase<TWorld = unknown> {
   enableSsr = (o?: SsrKernelFeatureOptions) => this.srp.enableSsr(o);
   enableSubsurfaceScatter = (o?: SubsurfaceScatterKernelFeatureOptions) =>
     this.srp.enableSubsurfaceScatter(o);
-  enableWaterAdvanced = (o?: WaterAdvancedKernelFeatureOptions) =>
-    this.srp.registerOwned(
-      createWaterAdvancedKernelFeature(this.assets, {
-        hdrFormat: this.hdrFormat,
-        supportsMsaaDepth: this.renderer.supportsScene4Bgl,
-        ...o,
-      }),
-    );
   enableDepthPyramid = (o?: DepthPyramidKernelFeatureOptions) => this.srp.enableDepthPyramid(o);
   enableOcclusionCull = (o?: OcclusionCullKernelFeatureOptions) => this.srp.enableOcclusionCull(o);
   disableOcclusionCull = () => this.srp.disableOcclusionCull();
@@ -178,6 +169,8 @@ export class KernelSrpHostBase<TWorld = unknown> {
     }
     return cr;
   };
+  enableSmaa = (o?: import('../pipeline/features/smaa-feature.js').SmaaKernelFeatureOptions) =>
+    this.srp.enableSmaa(o);
   enableTaa = (o?: TaaKernelFeatureOptions) => this.srp.enableTaa(o);
   enableGtao = (o?: GtaoKernelFeatureOptions) => this.srp.enableGtao(o);
   setGtaoParams = (p: Parameters<GtaoKernelFeatureHandle['setParams']>[0]) =>
@@ -256,6 +249,12 @@ export class KernelSrpHostBase<TWorld = unknown> {
   }
   getQualityBudgets(): RenderQualityBudgets | undefined {
     return this.qualityBudgets;
+  }
+  setDefaultAntialias(antialias: number | undefined): void {
+    this.defaultAntialias = antialias;
+  }
+  getDefaultAntialias(): number | undefined {
+    return this.defaultAntialias;
   }
   protected applyQualityShadowBudgets(
     lights: readonly KernelStandardLightInput[],

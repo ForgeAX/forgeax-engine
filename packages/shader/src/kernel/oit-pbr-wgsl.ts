@@ -35,6 +35,8 @@ import {
   KERNEL_REFLECTION_PROBE_ARRAY_WGSL,
   KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
   KERNEL_STANDARD_VIEW_UNIFORM,
+  KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
+  KERNEL_VOLUMETRIC_FOG_3D_WGSL,
   KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES,
   KERNEL_WGSL_HDR_GUARD,
   KERNEL_WGSL_IBL_ENERGY_COMP,
@@ -115,8 +117,8 @@ export function buildKernel4BglPbrOitWgsl(options: Kernel4BglPbrOitOptions = {})
     ? PIPELINE_WGSL_ASSETS['core/passes/forward-extras-bindings']
     : '';
   const oitHelpers = forwardExtras
-    ? `${OIT_DISPATCH_HELPER_WGSL}\n${kernelWgslInlineSsrHelper('s_env_cube')}\n${KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL}`
-    : OIT_DISPATCH_HELPER_WGSL;
+    ? `${OIT_DISPATCH_HELPER_WGSL}\n${kernelWgslInlineSsrHelper('s_env_cube')}\n${KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_WGSL}`
+    : `${OIT_DISPATCH_HELPER_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL}`;
   const oitLumenEval = forwardExtras
     ? PIPELINE_WGSL_ASSETS['material/oit/lumen-eval-subsurface']
     : '    let _lumen_tr_gi = vec4<f32>(0.0);\n    let ssr_hit = vec4<f32>(0.0);';

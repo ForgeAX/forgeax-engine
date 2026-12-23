@@ -4,6 +4,7 @@ import type { RenderPublicationTargetOwner } from './publication/record';
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import {
+  ANTIALIAS_NONE,
   ANTIALIAS_TAA,
   ANTIALIAS_TSR,
   Camera,
@@ -24,6 +25,7 @@ import {
   type RenderTargetReadbackTicket,
   type RenderTargetTextureSource,
   type RenderTargetTextureSourceOptions,
+  resolveCameraAntialias,
   ScreenSpaceReflection,
 } from '@forgeax/engine-render';
 import { cameraViewExtent } from '@forgeax/engine-render/internal/host-contract';
@@ -720,7 +722,9 @@ export class KernelCompatTargetRegistry {
   ): void {
     const entityKey = Number(cameraEntity);
     const camRes = world.get(cameraEntity, Camera);
-    const antialias = camRes.ok ? camRes.value.antialias : 0;
+    const antialias = camRes.ok
+      ? resolveCameraAntialias(camRes.value.antialias, this.host.getDefaultAntialias())
+      : ANTIALIAS_NONE;
     const isTemporal = antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TSR;
     const historyVersion = camRes.ok ? (camRes.value.historyVersion ?? 0) : 0;
     const frustum = this.computeViewFrustumCounts(world, cameraEntity, width, height);
@@ -1008,7 +1012,7 @@ export class KernelCompatTargetRegistry {
           dynamicResolution,
           temporal: this.buildViewTemporalInspection(
             entityKey,
-            cam.antialias,
+            resolveCameraAntialias(cam.antialias, this.host.getDefaultAntialias()),
             ext.width,
             ext.height,
             deviceGeneration,

@@ -98,7 +98,7 @@ it('binds and integrates global exponential fog on both sides of its reference h
         .map(([desc]) => Array.from(desc.entries))
         .reverse()
         .find((entries) => {
-          const r = entries.find((e) => e.binding === 3)?.resource;
+          const r = entries.find((e) => e.binding === 1)?.resource;
           return (
             r &&
             'buffer' in r &&
@@ -106,8 +106,8 @@ it('binds and integrates global exponential fog on both sides of its reference h
             entries.some((e) => e.binding === 12)
           );
         });
-      const binding = group?.find((e) => e.binding === 3)?.resource;
-      const view = group?.find((e) => e.binding === 4)?.resource;
+      const binding = group?.find((e) => e.binding === 1)?.resource;
+      const view = group?.find((e) => e.binding === 0)?.resource;
       if (!binding || !('buffer' in binding) || !view || !('buffer' in view))
         throw new Error('Missing volume integration uniforms');
       const row = (await read(binding)).subarray(VOLUME_MEMBER_FLOATS, 2 * VOLUME_MEMBER_FLOATS);

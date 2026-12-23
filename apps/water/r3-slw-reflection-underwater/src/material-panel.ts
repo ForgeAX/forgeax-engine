@@ -1,11 +1,9 @@
 import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import { WaterContent } from '@forgeax/engine/water/content';
+import { WaterContent, type WaterContentMaterialName } from '@forgeax/engine/water/content';
 import type { EntityHandle, World } from '@forgeax/engine/ecs';
 import {
   WATER_SCENE_STATUS_RESOURCE,
   type WaterSceneStatus,
-  waterSceneSnapshot,
-  waterSceneZoneSnapshot,
 } from '@forgeax/engine/water/scene';
 import type {
   AssetHandle,
@@ -13,7 +11,7 @@ import type {
   MaterialValue,
   WaterBodyAsset,
 } from '@forgeax/engine/types';
-import type { WaterMaterialFamilyKey, WaterSystem } from '@forgeax/engine/water';
+import type { WaterMaterialKind, WaterSystem } from '@forgeax/engine/water';
 import { CLEAR_WATER_MATERIAL_KEYS } from './material-presets';
 
 type BodyType = WaterBodyAsset['type'];
@@ -25,31 +23,22 @@ type SelectedBody = {
 };
 const slotFields = {
   surface: 'surfaceMaterialGuid',
-  lod: 'lodMaterialGuid',
   info: 'waterInfoMaterialGuid',
   underwater: 'underwaterPostProcessMaterialGuid',
   lakeTransition: 'riverToLakeTransitionMaterialGuid',
   oceanTransition: 'riverToOceanTransitionMaterialGuid',
 } as const;
 type Slot = keyof typeof slotFields | 'far';
-const labels: Record<WaterMaterialFamilyKey, string> = {
-  root: '共享根材质',
-  instance: '共享实例',
+const labels: Record<WaterContentMaterialName, string> = {
   river: '河流',
   lake: '湖泊',
   ocean: '海洋',
   custom: '自定义水面',
-  'river-to-lake': '河流 → 湖泊',
-  'river-to-ocean': '河流 → 海洋',
-  'river-lod': '河流远景',
-  'lake-lod': '湖泊远景',
-  'ocean-lod': '海洋远景',
-  'custom-lod': '自定义远景',
-  far: '海平面远景',
-  hlod: '海平面层级远景',
+  'river-to-lake-transition': '河流 → 湖泊',
+  'river-to-ocean-transition': '河流 → 海洋',
+  'far-mesh': '海平面远景',
   'water-info': '水体信息',
   underwater: '水下',
-  'custom-underwater': '自定义水下',
 };
 
 const node = <T extends HTMLElement>(id: string): T => {
@@ -76,7 +65,7 @@ export async function createMaterialPanel(input: {
   const { assets } = input;
   const materials = await Promise.all(
     Object.entries(WaterContent.materials).map(async ([key, guid]) => ({
-      label: labels[key as WaterMaterialFamilyKey],
+      label: labels[key as WaterContentMaterialName],
       guid,
       handle: (await assets.load(guid, 'material')).unwrap(),
     })),
@@ -104,12 +93,11 @@ export async function createMaterialPanel(input: {
       ['standard-surface', '标准表面'],
       ['medium-surface', '单层介质'],
       ['custom-baked', '自定义 · 烘焙流场'],
-      ['custom-baked-underwater', '自定义水下 · 烘焙流场'],
     ] as const
   ).map(([key, label]) => ({ label, guid: input.guid(`material/${key}`) }));
   const all = [...materials, ...independent, ...clear];
   const textures = await Promise.all(
-    (['normal', 'river-normal'] as const).map(async (key) => ({
+    (['tiling-normal-height', 'river-flow-normal'] as const).map(async (key) => ({
       key,
       guid: WaterContent.textures[key],
       handle: (await assets.load(WaterContent.textures[key], 'gpu-texture')).unwrap(),
@@ -164,23 +152,29 @@ export async function createMaterialPanel(input: {
   };
   type Target = ReturnType<typeof captureTarget>;
   const readAdmission = (target: Target) => {
-    const body = waterSceneSnapshot(input.world, Number(target.body.entity));
+    const body = input.water().snapshot(`scene-entity:${Number(target.body.entity)}`);
     const zone =
-      target.slot === 'far' ? waterSceneZoneSnapshot(input.world, input.zoneGuid) : undefined;
+      target.slot === 'far'
+        ? input.water().zoneSnapshots().find((entry) => entry.guid === input.zoneGuid)
+        : undefined;
     const acceptedGuid =
       target.slot === 'far' ? zone?.asset.farMaterialGuid : body?.asset[slotFields[target.slot]];
     const generation = target.slot === 'far' ? zone?.generation : body?.sceneGeneration;
     const owner = input.world.hasResource(WATER_SCENE_STATUS_RESOURCE)
       ? input.world.getResource<WaterSceneStatus>(WATER_SCENE_STATUS_RESOURCE)
       : undefined;
-    const failure = owner?.waterDependencyFailures.find((entry) => {
-      if (!sameGuid(entry.guid, target.guid) && !sameGuid(entry.guid, acceptedGuid)) return false;
-      const failureBody =
-        typeof entry.detail === 'object' && entry.detail !== null && 'bodyGuid' in entry.detail
-          ? entry.detail.bodyGuid
-          : undefined;
+    const failure = owner?.dependencyFailures.find((entry) => {
+      if (
+        !sameGuid(entry.dependencyGuid, target.guid) &&
+        !sameGuid(entry.dependencyGuid, acceptedGuid)
+      )
+        return false;
+      const failureOwner = entry.ownerGuid;
       return (
-        failureBody === undefined || failureBody === body?.guid || failureBody === target.body.guid
+        failureOwner === undefined ||
+        failureOwner === body?.guid ||
+        failureOwner === target.body.guid ||
+        (target.slot === 'far' && failureOwner === input.zoneGuid)
       );
     });
     return {
@@ -341,7 +335,7 @@ export async function createMaterialPanel(input: {
       node('material-requested').textContent = `请求：${entry?.label ?? target.guid ?? '未绑定'}`;
       const admissionNode = node('material-admission');
       admissionNode.textContent = admission.failure
-        ? `拒绝 · ${admission.failure.code}`
+        ? `拒绝 · ${admission.failure.failure.code}`
         : admission.state === 'accepted-slot'
           ? `槽位已接纳 · 场景代 ${admission.generation}`
           : admission.state === 'unbound'
@@ -350,7 +344,7 @@ export async function createMaterialPanel(input: {
       admissionNode.dataset.state = admission.state === 'accepted-slot' ? 'ready' : admission.state;
       node('material-verification').textContent = '内容版本待核验 · GPU 待核验';
       node('material-consumers').textContent = String(
-        entry === undefined ? 0 : input.water().materialSourceBodies(entry.guid).length,
+        entry === undefined ? 0 : input.water().snapshots().filter((s) => s.asset.surfaceMaterialGuid.toLowerCase() === entry.guid.toLowerCase()).length,
       );
       node<HTMLButtonElement>('independent-material').disabled = target.slot !== 'surface';
       node<HTMLButtonElement>('restore-material').disabled = entry === undefined;
@@ -414,12 +408,13 @@ export async function createMaterialPanel(input: {
     void run(
       '切换水体外观',
       async (target) => {
-        const keys: readonly WaterMaterialFamilyKey[] = [
+        const keys: readonly WaterMaterialKind[] = [
           target.body.type,
-          `${target.body.type}-lod`,
-          ...(target.body.type === 'river' ? (['river-to-lake', 'river-to-ocean'] as const) : []),
+          ...(target.body.type === 'river'
+            ? (['river-to-lake-transition', 'river-to-ocean-transition'] as const)
+            : []),
         ];
-        const guidFor = (key: WaterMaterialFamilyKey) =>
+        const guidFor = (key: WaterMaterialKind) =>
           preset === 'native'
             ? WaterContent.materials[key]
             : input.guid(`material/clear/${key}`);
@@ -432,11 +427,10 @@ export async function createMaterialPanel(input: {
           assets.replaceAtRevision(target.body.handle, target.bindingRevision, {
             ...target.bodyAsset,
             surfaceMaterialGuid,
-            lodMaterialGuid: guidFor(`${target.body.type}-lod`),
             ...(target.body.type === 'river'
               ? {
-                  riverToLakeTransitionMaterialGuid: guidFor('river-to-lake'),
-                  riverToOceanTransitionMaterialGuid: guidFor('river-to-ocean'),
+                  riverToLakeTransitionMaterialGuid: guidFor('river-to-lake-transition'),
+                  riverToOceanTransitionMaterialGuid: guidFor('river-to-ocean-transition'),
                 }
               : {}),
           }),

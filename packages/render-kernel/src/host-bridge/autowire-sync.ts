@@ -21,6 +21,8 @@ import type {
   LumenHwrtKernelFeatureHandle,
   LumenHwrtKernelFeatureOptions,
   Result,
+  SmaaKernelFeatureHandle,
+  SmaaKernelFeatureOptions,
   SsrKernelFeatureHandle,
   SsrKernelFeatureOptions,
   TaaKernelFeatureHandle,
@@ -30,12 +32,21 @@ import type {
   TsrKernelFeatureOptions,
 } from '../core-index.js';
 import {
+  ANTIALIAS_MSAA,
+  ANTIALIAS_MSAA_FXAA,
+  ANTIALIAS_NONE,
+  ANTIALIAS_SMAA,
   type LightShaftsInvalidParameterError,
+  resolveCameraAntialias,
   VolumetricFogSamplingValue,
 } from './contracts/index.js';
 import type { EcsLumenAutowireConfig } from './contracts/standard-profile.js';
 import { type LightShaftFrameContext, LightShaftSync, type ShaftHost } from './light-shaft-sync.js';
-import { buildAtmosphereSkyParams, writeKernelPoseMatrixAt } from './scene-helpers.js';
+import {
+  buildAtmosphereSkyParams,
+  resolveDirectionalDirection,
+  writeKernelPoseMatrixAt,
+} from './scene-helpers.js';
 
 export type KernelAmbientOcclusionInput = Readonly<Record<'radius' | 'intensity', number>> & {
   readonly enabled?: boolean | undefined;
@@ -52,6 +63,7 @@ export interface KernelAutowireHostAdapter<TWorld = unknown> {
   ): Result<AutoExposureKernelFeatureHandle, KernelError>;
   enableGtao(o?: GtaoKernelFeatureOptions): Result<GtaoKernelFeatureHandle, KernelError>;
   enableSsr(o?: SsrKernelFeatureOptions): Result<SsrKernelFeatureHandle, KernelError>;
+  enableSmaa?(o?: SmaaKernelFeatureOptions): Result<SmaaKernelFeatureHandle, KernelError>;
   enableTaa(o?: TaaKernelFeatureOptions): Result<TaaKernelFeatureHandle, KernelError>;
   enableTsr?(
     o?: Omit<TsrKernelFeatureOptions, 'historyPool'>,
@@ -90,6 +102,7 @@ export interface KernelAutowireComponents {
   readonly GlobalTransform: unknown;
   readonly antialiasTaa: number;
   readonly antialiasTsr: number;
+  readonly antialiasSmaa?: number | undefined;
   readonly exposureAuto: number;
   readonly exposureAutoUe: number;
   readonly aoInherit: number;
@@ -213,6 +226,26 @@ function resolveVolumeLightColor(
   return [base[0] * k[0], base[1] * k[1], base[2] * k[2]];
 }
 
+const dirWorldMatScratch = new Float32Array(16);
+
+function resolveEntityWorldMatrixIfPresent(
+  world: WorldLike,
+  comps: KernelAutowireComponents,
+  entity: unknown,
+  scratch: Float32Array,
+): Float32Array | undefined {
+  const gt = world.get(entity, comps.GlobalTransform);
+  const tr = world.get(entity, comps.Transform);
+  if (!gt.ok && !tr.ok) return undefined;
+  writeKernelPoseMatrixAt(
+    (gt.ok ? gt.value : undefined) as never,
+    (tr.ok ? tr.value : undefined) as never,
+    scratch,
+    0,
+  );
+  return scratch;
+}
+
 function readSun(world: WorldLike, comps: KernelAutowireComponents): SunSnapshot | undefined {
   const q = world.query({ read: [comps.DirectionalLight] });
   if (!q.ok) return undefined;
@@ -228,7 +261,8 @@ function readSun(world: WorldLike, comps: KernelAutowireComponents): SunSnapshot
       readonly shadowFilter?: number;
     };
     if (out && (out.castShadow || !dl.castShadow)) return;
-    const rawDir = readVec3Clamped(dl.direction, 0, -1, 0, -1e9);
+    const worldMat = resolveEntityWorldMatrixIfPresent(world, comps, lr.entity, dirWorldMatScratch);
+    const rawDir = resolveDirectionalDirection(dl.direction, worldMat);
     const [dx, dy, dz] = [-rawDir[0], -rawDir[1], -rawDir[2]];
     const l = Math.hypot(dx, dy, dz) || 1;
     out = {
@@ -327,6 +361,10 @@ function resolvePointForVolume(
   const ptRes = world.get(entity, comps.PointLight);
   if (!ptRes.ok) return undefined;
   const pl = ptRes.value as {
+    readonly castShadow?: boolean;
+    readonly castVolumetricShadow?: boolean;
+    readonly depthBias?: number;
+    readonly shadowIntensity?: number;
     readonly color: ArrayLike<number>;
     readonly useTemperature?: boolean;
     readonly temperature?: number;
@@ -340,7 +378,9 @@ function resolvePointForVolume(
   const range = Number.isFinite(pl.range) && pl.range > 0 ? pl.range : 50;
   const decay = Number.isFinite(pl.decay) ? Math.max(0, pl.decay) : 2;
   const key = Number(entity);
+  const shadowed = pl.castShadow === true && pl.castVolumetricShadow === true;
   return {
+    castShadow: shadowed,
     lightKind: 'point',
     primaryEntityKey: key,
     pointEntityKey: key,
@@ -353,7 +393,20 @@ function resolvePointForVolume(
     lightDecay: decay,
     lightOuterCos: 0,
     lightInnerCos: 1,
-    pointLight: { position: pos, color, intensity, range, decay },
+    pointLight: {
+      ...(shadowed
+        ? {
+            shadowEntity: key,
+            shadowBias: pl.depthBias,
+            shadowIntensity: pl.shadowIntensity,
+          }
+        : {}),
+      position: pos,
+      color,
+      intensity,
+      range,
+      decay,
+    },
   };
 }
 
@@ -361,6 +414,7 @@ function resolveDirForVolume(
   world: WorldLike,
   comps: KernelAutowireComponents,
   entity: unknown,
+  scratch: Float32Array,
 ): ResolvedVolumeLight | undefined {
   const dirRes = world.get(entity, comps.DirectionalLight);
   if (!dirRes.ok) return undefined;
@@ -373,13 +427,14 @@ function resolveDirForVolume(
     readonly castShadow?: boolean;
   };
   const key = Number(entity);
+  const worldMat = resolveEntityWorldMatrixIfPresent(world, comps, entity, scratch);
   return {
     lightKind: 'directional',
     primaryEntityKey: key,
     pointEntityKey: -1,
     spotEntityKey: -1,
     lightPosition: [0, 0, 0],
-    lightDirection: readVec3Clamped(dl.direction, 0, -1, 0, -1e9),
+    lightDirection: resolveDirectionalDirection(dl.direction, worldMat),
     lightColor: resolveVolumeLightColor(dl.color, dl.useTemperature, dl.temperature),
     lightIntensity: Number.isFinite(dl.intensity) ? Math.max(0, dl.intensity) : 1,
     lightRange: 1e6,
@@ -422,7 +477,7 @@ function resolveLightForVolume(
   if (resolvedSpot) return resolvedSpot;
   if (hasLight) {
     const chosen =
-      resolveDirForVolume(world, comps, lightEntity) ??
+      resolveDirForVolume(world, comps, lightEntity, scratch) ??
       resolveSpotForVolume(world, comps, lightEntity, scratch) ??
       resolvedPoint;
     if (chosen) return chosen;
@@ -695,6 +750,8 @@ export class KernelAutowireSync<TWorld = unknown> {
     fog?: FroxelVolumetricFogFeatureHandle | undefined;
     fogEnabled?: boolean | undefined;
     ssr?: SsrKernelFeatureHandle | undefined;
+    smaa?: SmaaKernelFeatureHandle | undefined;
+    smaaEnabled?: boolean | undefined;
     tsr?: TsrKernelFeatureHandle | undefined;
     tsrEnabled?: boolean | undefined;
     taa?: TaaKernelFeatureHandle | undefined;
@@ -1078,6 +1135,7 @@ export class KernelAutowireSync<TWorld = unknown> {
     world: WorldLike,
     isComp: boolean,
     camSel?: unknown,
+    defaultAntialias?: number,
   ): { readonly aa: number; readonly expMode: number; readonly resolvedCamKey: number | null } {
     if (isComp) return { aa: 0, expMode: 0, resolvedCamKey: null };
     const camQ = world.query({ read: [this.comps.Camera] });
@@ -1110,7 +1168,10 @@ export class KernelAutowireSync<TWorld = unknown> {
     const win: { readonly entity: number; readonly cam: CamRow } | null = chosen ?? fb;
     if (!win) return { aa: 0, expMode: 0, resolvedCamKey: null };
     return {
-      aa: win.cam.postProcessing !== false ? win.cam.antialias : 0,
+      aa:
+        win.cam.postProcessing !== false
+          ? resolveCameraAntialias(win.cam.antialias, defaultAntialias)
+          : ANTIALIAS_NONE,
       expMode: win.cam.exposureMode,
       resolvedCamKey: win.entity,
     };
@@ -1178,12 +1239,30 @@ export class KernelAutowireSync<TWorld = unknown> {
     }
   }
 
+  private applySmaaAutowire(host: KernelAutowireHostAdapter<TWorld>, aa: number): void {
+    const smaaCode = this.comps.antialiasSmaa ?? ANTIALIAS_SMAA;
+    const enSmaa = host.enableSmaa;
+    const wantSmaa = aa === smaaCode && typeof enSmaa === 'function';
+    if (wantSmaa && !this.h.smaa && enSmaa) {
+      const r = enSmaa.call(host, {});
+      if (r.ok) {
+        this.h.smaa = r.value;
+        this.h.smaaEnabled = true;
+        host.setFeatureEnabled(r.value.feature.name, true);
+      }
+    } else if (this.h.smaa && Boolean(this.h.smaaEnabled) !== wantSmaa) {
+      host.setFeatureEnabled(this.h.smaa.feature.name, wantSmaa);
+      this.h.smaaEnabled = wantSmaa;
+    }
+  }
+
   private syncTemporalAndAe(
     rawWorld: TWorld,
     world: WorldLike,
     host: KernelAutowireHostAdapter<TWorld>,
     isComp: boolean,
     camSel?: unknown,
+    defaultAntialias?: number,
   ): void {
     if (!isComp) this.pruneRetiredCameraKeys(rawWorld, world, host);
     const { aa, expMode, resolvedCamKey } = this.readSelectedCameraTemporalAndAe(
@@ -1191,10 +1270,12 @@ export class KernelAutowireSync<TWorld = unknown> {
       world,
       isComp,
       camSel,
+      defaultAntialias,
     );
-    this.msaaSampleCount = aa === 2 || aa === 6 ? 4 : 1;
+    this.msaaSampleCount = aa === ANTIALIAS_MSAA || aa === ANTIALIAS_MSAA_FXAA ? 4 : 1;
     const actualTsr = this.applyTsrAutowire(host, aa, isComp, camSel, resolvedCamKey);
     this.applyTaaAutowire(host, aa, actualTsr, camSel);
+    this.applySmaaAutowire(host, aa);
     const enAe = host.enableAutoExposure;
     const wantAe =
       (expMode === this.comps.exposureAuto || expMode === this.comps.exposureAutoUe) &&
@@ -1220,7 +1301,9 @@ export class KernelAutowireSync<TWorld = unknown> {
     rawWorld: TWorld,
     host: KernelAutowireHostAdapter<TWorld>,
     camSel?: unknown,
-    opts?: { readonly [P in 'disablePrepassEffects' | 'disableSsr' | 'disableGtao']?: boolean },
+    opts?: {
+      readonly [P in 'disablePrepassEffects' | 'disableSsr' | 'disableGtao']?: boolean;
+    } & { readonly defaultAntialias?: number | undefined },
   ): void {
     host.setInAutowireSync?.(true);
     try {
@@ -1236,7 +1319,7 @@ export class KernelAutowireSync<TWorld = unknown> {
       this.applyVolumetricFog(rawWorld, world, host, isComp, sun);
       this.primarySunEntity = sun?.entityKey;
       this.syncSsr(world, host, isComp, opts);
-      this.syncTemporalAndAe(rawWorld, world, host, isComp, camSel);
+      this.syncTemporalAndAe(rawWorld, world, host, isComp, camSel, opts?.defaultAntialias);
     } finally {
       host.setInAutowireSync?.(false);
     }

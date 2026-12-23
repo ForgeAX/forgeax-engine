@@ -298,20 +298,30 @@ function sourceResult(
   };
 }
 
+function scanFailureCode(
+  value: Record<string, unknown>,
+  reason: string | undefined,
+): PackAuthoringErrorCode {
+  if (
+    reason === 'pack-parent-not-found' ||
+    reason === 'pack-parent-cycle' ||
+    reason === 'pack-parent-has-no-parameters' ||
+    reason === 'pack-source-revision-conflict'
+  ) {
+    return reason;
+  }
+  if (value.code === 'pack-guid-collision' || value.code === 'pack-source-revision-conflict') {
+    return value.code;
+  }
+  return 'pack-parameter-invalid';
+}
+
 function scanFailure(operation: PackAuthoringOperation, cause: unknown): PackAuthoringError {
   const value =
     cause !== null && typeof cause === 'object' ? (cause as Record<string, unknown>) : {};
   const detail = value.detail !== null && typeof value.detail === 'object' ? value.detail : {};
   const reason = isRecord(detail) && typeof detail.reason === 'string' ? detail.reason : undefined;
-  const code: PackAuthoringErrorCode =
-    reason === 'pack-parent-not-found' ||
-    reason === 'pack-parent-cycle' ||
-    reason === 'pack-parent-has-no-parameters' ||
-    reason === 'pack-source-revision-conflict'
-      ? reason
-      : value.code === 'pack-guid-collision'
-        ? 'pack-guid-collision'
-        : 'pack-parameter-invalid';
+  const code = scanFailureCode(value, reason);
   return opError(
     operation,
     code,

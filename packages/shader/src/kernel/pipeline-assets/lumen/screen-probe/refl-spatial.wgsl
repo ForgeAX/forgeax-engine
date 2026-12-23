@@ -8,6 +8,7 @@ __FX_TPL_0__
 @group(0) @binding(4) var t_normal: texture_2d<f32>;
 @group(0) @binding(5) var t_metal_rough: texture_2d<f32>;
 @group(0) @binding(6) var out_refl_filt: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var t_shading_aux: texture_2d<f32>;
 
 // UE 5.8.1 LumenReflectionDenoiserSpatial.usf: full-res spatial filter, skips mirrors <= 1px,
 // 2x2 quad-coherent Hammersley disk, disocclusion-only Karis tonemap.
@@ -59,8 +60,25 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
-  let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
-  let roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
+  let has_mr = mr_dims.x > 1 || mr_dims.y > 1;
+  let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
+  let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
+  let raw_n4 = textureLoad(t_normal, np, 0);
+  var roughness = clamp(raw_n4.w, 0.04, 1.0);
+  if (has_mr) {
+    let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
+    roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
+    if (u32(max(raw_n4.w, 0.0) + 0.5) == 4u) {
+      let aux_dims = vec2<i32>(textureDimensions(t_shading_aux, 0));
+      if (aux_dims.x > 1 || aux_dims.y > 1) {
+        let aux_p = clamp(vec2<i32>(uv * vec2<f32>(aux_dims)), vec2<i32>(0), aux_dims - vec2<i32>(1));
+        let aux = textureLoad(t_shading_aux, aux_p, 0);
+        if (aux.x > 0.001) {
+          roughness = clamp(aux.y, 0.04, 1.0);
+        }
+      }
+    }
+  }
   let max_rough = max(u_lumen.refl_params.y, 0.08);
   let kernel_radius = 8.0 * saturate(roughness * 8.0);
   let needs_filter = (roughness < max_rough) && (kernel_radius > 1.0) && ((std_dev / max(c_luma, 0.1) > 0.5) || (disocc > 0.01));
@@ -69,9 +87,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
-  let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-  let wn = lumen_decode_normal(textureLoad(t_normal, np, 0).xyz, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
+  let wn = select(
+    normalize(select(vec3<f32>(0.0, 1.0, 0.0), raw_n4.xyz, dot(raw_n4.xyz, raw_n4.xyz) > 1e-4)),
+    lumen_decode_normal(raw_n4.xyz, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view),
+    has_mr,
+  );
   let depth_uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
   let wp = lumen_reconstruct_world(depth_uv, depth, u_lumen.inv_view_proj);
   let cam_dist = max(length(wp - u_lumen.cam_pos_maxdist.xyz), 0.25);
@@ -115,7 +135,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       continue;
     }
     let snp = clamp(vec2<i32>(suv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-    let sn = lumen_decode_normal(textureLoad(t_normal, snp, 0).xyz, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
+    let raw_sn = textureLoad(t_normal, snp, 0).xyz;
+    let sn = select(
+      normalize(select(vec3<f32>(0.0, 1.0, 0.0), raw_sn, dot(raw_sn, raw_sn) > 1e-4)),
+      lumen_decode_normal(raw_sn, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view),
+      has_mr,
+    );
     let n_ang = acos(clamp(dot(wn, sn), -1.0, 1.0));
     let w_norm = 1.0 - saturate(n_ang / lobe_half_angle);
     if (w_norm <= 1e-4) {

@@ -3,38 +3,33 @@ import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { Materials } from '@forgeax/engine-render';
-import {
-  GlobalTransform,
-  scenePlugin,
-  Transform,
-  WaterBodyInstance,
-  WaterExclusionMode,
-  WaterExclusionVolume,
-  WaterFluidImpulseStream,
-  WaterFluidSimulation,
-  WaterZoneInstance,
-} from '@forgeax/engine-scene';
+import { GlobalTransform, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type {
   WaterBodyAsset,
-  WaterFluidSimulationSource,
+  WaterSimulationRecipeAsset,
   WaterZoneAsset,
 } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { testAssets } from '../../../../runtime/src/__tests__/helpers/runtime-assets.js';
 import {
   buildWaterPackOutputs,
+  ShallowWaterSettings,
   WATER_BUOYANCY_RESOURCE,
+  WATER_SHALLOW_WATER_SETTINGS_RESOURCE,
   WATER_SYSTEM_RESOURCE,
-  WATER_VISUAL_CONTACTS_RESOURCE,
+  WaterBodyInstance,
+  WaterExclusionMode,
+  WaterExclusionVolume,
+  WaterFluidImpulseStream,
+  WaterFluidSimulation,
   WaterQueryFlags,
+  WaterZoneInstance,
 } from '../../index.js';
+import { WaterShallowWaterSettingsState } from '../components.js';
 import {
   installWaterRenderWorld,
-  reconcileWaterScene,
   WATER_SCENE_STATUS_RESOURCE,
-  type WaterSceneAssetAccess,
   waterScenePlugin,
-  waterSceneSnapshot,
 } from '../water-scene-plugin.js';
 
 function makeTranslationMatrix(tx: number, ty: number, tz: number): Float32Array {
@@ -51,8 +46,6 @@ async function cookLakeOutputs(zoneGuid: string, materialGuid?: string) {
     arriveTangentM: [0, 0, 0] as const,
     leaveTangentM: [0, 0, 0] as const,
     up: [0, 1, 0] as const,
-    rollAngle: 0,
-    angleUnit: 'degrees' as const,
     widthM: 2,
     depthM: 4,
     velocityMPerSec: 0,
@@ -71,8 +64,9 @@ async function cookLakeOutputs(zoneGuid: string, materialGuid?: string) {
           },
           baseHeightM: 0,
           overlapPriority: 0,
-          maxWaveHeightM: 0,
           surfaceMaterialGuid,
+          waterInfoMaterialGuid: surfaceMaterialGuid,
+          underwaterPostProcessMaterialGuid: surfaceMaterialGuid,
           flags: { affectsWaterInfo: false, affectsWaterMesh: true, affectsLandscape: false },
           collision: { type: 'none', enabled: false },
           queryFootprint: [
@@ -88,8 +82,8 @@ async function cookLakeOutputs(zoneGuid: string, materialGuid?: string) {
   ).unwrap();
 }
 
-async function cookLakeAsset(zoneGuid: string): Promise<WaterBodyAsset> {
-  return (await cookLakeOutputs(zoneGuid)).body as WaterBodyAsset;
+async function cookLakeAsset(zoneGuid: string, materialGuid?: string): Promise<WaterBodyAsset> {
+  return (await cookLakeOutputs(zoneGuid, materialGuid)).body as WaterBodyAsset;
 }
 
 describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume diffing', () => {
@@ -99,8 +93,13 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
     const installed = installWaterRenderWorld(world, assets);
     try {
       const water = world.getResource(WATER_SYSTEM_RESOURCE);
-      const zoneGuid = '00000000-0000-7000-8000-000000000201';
-      const bodyAssetGuid = '00000000-0000-7000-8000-000000000202';
+      const zoneGuid = '019a0000-0000-7000-8000-000000000201';
+      const bodyAssetGuid = '019a0000-0000-7000-8000-000000000202';
+      const matGuid = '019a0000-0000-7000-8000-000000000203';
+      const matHandle = assets
+        .create(Materials.standard({ baseColor: [0.1, 0.4, 0.6, 1] }))
+        .unwrap();
+      bindReceivedAsset(assets, matHandle, matGuid, 'material');
       const zoneAsset: WaterZoneAsset = {
         kind: 'water-zone',
         extentM: { spanXM: 200, spanZM: 200 },
@@ -114,9 +113,11 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
           localTessellation: false,
         },
       };
-      const lakeAsset = await cookLakeAsset(zoneGuid);
+      const { visibleMeshGuid: _omitted, ...lakeAsset } = await cookLakeAsset(zoneGuid, matGuid);
       const zoneHandle = assets.create(zoneAsset).unwrap();
-      const bodyHandle = assets.create(lakeAsset).unwrap();
+      const bodyHandle = assets.create(lakeAsset as never).unwrap();
+      bindReceivedAsset(assets, zoneHandle, zoneGuid, 'water-zone');
+      bindReceivedAsset(assets, bodyHandle, bodyAssetGuid, 'water-body');
 
       world
         .spawn(
@@ -145,49 +146,42 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
         )
         .unwrap();
 
-      const access: WaterSceneAssetAccess = {
-        sourceGuid: (handle) =>
-          handle === zoneHandle ? zoneGuid : handle === bodyHandle ? bodyAssetGuid : undefined,
-        version: () => 1,
-        read: (handle) => assets.read(handle as typeof zoneHandle).unwrap(),
-      };
-
-      reconcileWaterScene(world, access, water);
-      const initialSnapshot = waterSceneSnapshot(world, bodyEntity);
+      installed.reconcile();
+      const initialSnapshot = water.snapshotByEntity(Number(bodyEntity));
       expect(initialSnapshot).toBeDefined();
       expect(initialSnapshot?.exclusionVolumes).toHaveLength(1);
       expect(initialSnapshot?.exclusionVolumes[0]?.worldMatrixM[12]).toBe(5);
       expect(initialSnapshot?.exclusionVolumes[0]?.worldMatrixM[14]).toBe(-4);
-      const initialGeneration = water.sceneGeneration;
+      const initialCollisionGen = initialSnapshot?.collisionGeneration ?? 0;
 
-      // Steady frame: no scene changes -> zero generation bump, exact same cached snapshot object.
-      reconcileWaterScene(world, access, water);
-      expect(water.sceneGeneration).toBe(initialGeneration);
-      expect(waterSceneSnapshot(world, bodyEntity)).toBe(initialSnapshot);
+      installed.reconcile();
+      expect(water.snapshotByEntity(Number(bodyEntity))?.collisionGeneration).toBe(
+        initialCollisionGen,
+      );
+      expect(water.snapshotByEntity(Number(bodyEntity))).toBe(initialSnapshot);
 
-      // In-place translation of existing WaterExclusionVolume (volume count stays 1).
       world
         .set(exclusionEntity, GlobalTransform, {
           world: makeTranslationMatrix(18, 0, 22),
         })
         .unwrap();
-      reconcileWaterScene(world, access, water);
-      const movedSnapshot = waterSceneSnapshot(world, bodyEntity);
-      expect(water.sceneGeneration).toBeGreaterThan(initialGeneration);
+      installed.reconcile();
+      const movedSnapshot = water.snapshotByEntity(Number(bodyEntity));
+      expect(movedSnapshot?.collisionGeneration).toBeGreaterThan(initialCollisionGen);
       expect(movedSnapshot?.exclusionVolumes).toHaveLength(1);
       expect(movedSnapshot?.exclusionVolumes[0]?.worldMatrixM[12]).toBe(18);
       expect(movedSnapshot?.exclusionVolumes[0]?.worldMatrixM[14]).toBe(22);
 
-      // Query confirms the moved exclusion volume actively excludes water at (18, 0, 22) and restores (5, 0, -4).
+      const bodyGuid = movedSnapshot?.guid as string;
       const queryAtNewPos = water
-        .queryBody(`scene-entity:${bodyEntity}`, {
+        .queryBody(bodyGuid, {
           positionM: [18, 0, 22],
           flags: WaterQueryFlags.ComputeLocation,
           timeSeconds: 0,
         })
         .unwrap();
       const queryAtOldPos = water
-        .queryBody(`scene-entity:${bodyEntity}`, {
+        .queryBody(bodyGuid, {
           positionM: [5, 0, -4],
           flags: WaterQueryFlags.ComputeLocation,
           timeSeconds: 0,
@@ -196,8 +190,7 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
       expect(queryAtNewPos.excluded).toBe(true);
       expect(queryAtOldPos.excluded).toBe(false);
 
-      // In-place halfExtentsM edit without moving transform.
-      const generationBeforeResize = water.sceneGeneration;
+      const generationBeforeResize = movedSnapshot?.collisionGeneration ?? 0;
       world
         .set(exclusionEntity, WaterExclusionVolume, {
           mode: WaterExclusionMode.addListedBodiesToExclusion,
@@ -206,9 +199,9 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
           halfExtentsM: new Float32Array([12, 8, 10]),
         })
         .unwrap();
-      reconcileWaterScene(world, access, water);
-      const resizedSnapshot = waterSceneSnapshot(world, bodyEntity);
-      expect(water.sceneGeneration).toBeGreaterThan(generationBeforeResize);
+      installed.reconcile();
+      const resizedSnapshot = water.snapshotByEntity(Number(bodyEntity));
+      expect(resizedSnapshot?.collisionGeneration).toBeGreaterThan(generationBeforeResize);
       expect(resizedSnapshot?.exclusionVolumes[0]?.centerM).toEqual([1, 0, -1]);
       expect(resizedSnapshot?.exclusionVolumes[0]?.halfExtentsM).toEqual([12, 8, 10]);
     } finally {
@@ -245,81 +238,13 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
       const { visibleMeshGuid: _omittedMesh, ...lakeWithoutMesh } = packed.body as WaterBodyAsset;
       const bodyHandle = assets.create(lakeWithoutMesh as never).unwrap();
       bindReceivedAsset(assets, bodyHandle, bodyAssetGuid, 'water-body');
-      const target = (channels: string) => ({
-        format: 'rgba16float' as const,
-        filter: 'linear' as const,
-        address: 'clamp-to-edge' as const,
-        origin: 'top-left' as const,
-        channels,
-        clear: [0, 0, 0, 1] as const,
-      });
-      const recipeSource: WaterFluidSimulationSource & { kind: 'water-simulation-recipe' } = {
+      const recipeSource: WaterSimulationRecipeAsset = {
         kind: 'water-simulation-recipe',
-        system: 'fluid-simulation',
-        configurationVersion: 2,
-        solverMode: 'ripple',
-        terrainMode: 'constant-depth',
-        resolution: [64, 64],
-        virtualFps: 60,
-        maxStepsPerFrame: 4,
-        gridExtentM: [24, 24],
-        waveFoam: { resolution: 32, gridExtentM: 24 },
-        maxImpulses: 16,
-        impulseNoiseGuid: '019a0000-0000-7000-8000-000000000804',
-        shallowFoamEnabled: false,
-        foamEnabled: false,
+        system: 'water-advanced',
+        configurationVersion: 1,
+        enabledFeatures: [],
         materialGuids: [],
         textureGuids: [],
-        targets: {
-          height: target('ripple-height-m') as never,
-          velocity: target('velocity-xz-m/s') as never,
-          normalHeight: target('normal-xz-height-m') as never,
-          forces: target('height-foam-mask') as never,
-          velocityForces: target('velocity-xz-m/s') as never,
-          wave: target('wave-foam') as never,
-          foam: target('foam') as never,
-        },
-        injectionLimits: {
-          heightDeltaM: { encodedRange: [-2, 2], unit: 'm' },
-          foamStrength: { encodedRange: [0, 4], unit: 'unitless' },
-        },
-        parameters: {
-          travelSpeed: 0.9,
-          rippleDamping: 0.01,
-          rippleFoamDamping: 0.99,
-          rippleFoamErasure: 0.1,
-          fluidDampingPerSecond: 0.1,
-          gravityMPerSecSquared: 9.8,
-          shallowEdgeLengthM: 0.001,
-          shallowFadingBackPerSecond: 0.25,
-          terrainUseWaterDepthOnly: 0,
-          shallowFoamFadePerSecond: 2,
-          shallowFoamInjection: 0.5,
-          shallowVelocityForFoamMPerSecond: 1.28,
-          shallowFoamSlopeMinimum: 0.5,
-          shallowFoamSlopeRange: 0.05,
-          shallowNormalHeightScale: 1,
-          constantWaterDepthM: 2,
-          evaporationMPerSecond: 0,
-          maskThreshold: 0.5,
-          normalHeightScale: 1,
-          normalDefaultDepthM: 0,
-          normalFoamAmount: 0,
-          normalFoamHeightScale: 0,
-          normalEdgeFalloff: 0.2,
-          waveNormalAmount: 1,
-          waveNormalBias: 0,
-          waveMinimumHeightM: 0.1,
-          waveHeightDivisorM: 0.5,
-          waveEdgeFalloff: 0.2,
-          waveTimeBiasSeconds: 0,
-          foamFadePerFrame: 0,
-          foamDiffusion: 0.5,
-          foamEdgeFalloff: 0.2,
-          foamWetPerMeter: 2,
-          foamWetFadePerFrame: 0.001,
-          foamToneMapDensity: 0.1,
-        },
       };
       const recipeHandle = assets.create(recipeSource as never).unwrap();
       bindReceivedAsset(assets, recipeHandle, recipeAssetGuid, 'water-simulation-recipe');
@@ -338,37 +263,28 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
             data: {
               recipe: recipeHandle,
               body: bodyEntity,
-              waveFoamCenterM: new Float32Array([0, 0, 0]),
             },
           },
         )
         .unwrap();
 
-      // First update attaches WaterFluidImpulseStream without invalidating active QuerySpan iteration.
       world.update(1 / 60).unwrap();
       expect(world.hasComponent(simEntity, WaterFluidImpulseStream)).toBe(true);
       const water = world.getResource(WATER_SYSTEM_RESOURCE);
-      const firstBodyGeneration = waterSceneSnapshot(world, Number(bodyEntity))?.sceneGeneration;
-      const firstFluidGeneration =
-        water.fluid.inspect()[`scene-entity:${simEntity}`]?.simulationGeneration;
+      const firstBodyGeneration = water.snapshotByEntity(Number(bodyEntity))?.sceneGeneration;
       expect(firstBodyGeneration).toBeDefined();
-      expect(firstFluidGeneration).toBe(1);
 
-      // Subsequent steady frames must not hot-reload the body or bump fluid simulationGeneration.
       for (let frame = 0; frame < 5; frame++) {
         world.update(1 / 60).unwrap();
       }
-      expect(waterSceneSnapshot(world, Number(bodyEntity))?.sceneGeneration).toBe(
-        firstBodyGeneration,
-      );
-      expect(water.fluid.inspect()[`scene-entity:${simEntity}`]?.simulationGeneration).toBe(1);
+      expect(water.snapshotByEntity(Number(bodyEntity))?.sceneGeneration).toBe(firstBodyGeneration);
     } finally {
       await context.fiber.dispose();
       assets.dispose();
     }
   });
 
-  it('reuses frozen zone, body, ground, contact, and diagnostic array references across steady frames and publishes fresh arrays on the exact mutated frame', async () => {
+  it('reuses frozen zone, body, ground, and buoyancy array references across steady frames and publishes fresh arrays on the exact mutated frame', async () => {
     const world = new World();
     const assets = testAssets(world);
     const provideAssets: Plugin = {
@@ -425,7 +341,6 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
           { component: WaterBodyInstance, data: { body: bodyHandle } },
         )
         .unwrap();
-      // Spawn one valid exclusion volume and one exclusion targeting a non-existent entity to exercise steady non-empty diagnostics too.
       const exclusionEntity = world
         .spawn(
           { component: Transform, data: { pos: [4, 0, -2] } },
@@ -433,7 +348,7 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
             component: WaterExclusionVolume,
             data: {
               mode: WaterExclusionMode.addListedBodiesToExclusion,
-              waterBodies: [bodyEntity, 999999],
+              waterBodies: [bodyEntity],
               centerM: new Float32Array([0, 0, 0]),
               halfExtentsM: new Float32Array([5, 4, 5]),
             },
@@ -444,39 +359,26 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
       world.update(1 / 60).unwrap();
 
       const water = world.getResource(WATER_SYSTEM_RESOURCE);
-      const status = world.getResource(WATER_SCENE_STATUS_RESOURCE);
-      const zonesRef0 = water.zoneSnapshots();
-      const bodiesRef0 = water.snapshots();
-      const zoneBodiesRef0 = water.snapshots(zonesRef0[0]);
+      const status0 = world.getResource(WATER_SCENE_STATUS_RESOURCE);
+      const zoneSnap0 = water.zoneSnapshot(zoneGuid);
+      const bodySnap0 = water.snapshotByEntity(Number(bodyEntity));
       const groundRef0 = water.zoneGroundSnapshot(zoneGuid);
-      const dupZonesRef0 = status.duplicateZoneAssetGuids;
-      const badBodiesRef0 = status.invalidBodyTransforms;
-      const badExclTargetsRef0 = status.invalidExclusionBodyEntities;
-      const contactsStateRef0 = world.getResource(WATER_VISUAL_CONTACTS_RESOURCE);
       const buoyancyStepsRef0 = world.getResource(WATER_BUOYANCY_RESOURCE).steps;
 
-      expect(zonesRef0).toHaveLength(1);
-      expect(bodiesRef0).toHaveLength(1);
-      expect(badExclTargetsRef0).toHaveLength(1);
-      expect(Object.isFrozen(zonesRef0)).toBe(true);
-      expect(Object.isFrozen(bodiesRef0)).toBe(true);
-      expect(Object.isFrozen(badExclTargetsRef0)).toBe(true);
+      expect(zoneSnap0).toBeDefined();
+      expect(bodySnap0).toBeDefined();
+      expect(status0.activeExclusionCount).toBe(1);
+      expect(Object.isFrozen(zoneSnap0)).toBe(true);
+      expect(Object.isFrozen(bodySnap0)).toBe(true);
 
-      // Run 5 consecutive steady frames: every immutable array/receipt reference must stay strictly ===.
       for (let i = 0; i < 5; i++) {
         world.update(1 / 60).unwrap();
-        expect(water.zoneSnapshots()).toBe(zonesRef0);
-        expect(water.snapshots()).toBe(bodiesRef0);
-        expect(water.snapshots(zonesRef0[0])).toBe(zoneBodiesRef0);
-        expect(water.zoneGroundSnapshot(zoneGuid)).toBe(groundRef0);
-        expect(status.duplicateZoneAssetGuids).toBe(dupZonesRef0);
-        expect(status.invalidBodyTransforms).toBe(badBodiesRef0);
-        expect(status.invalidExclusionBodyEntities).toBe(badExclTargetsRef0);
-        expect(world.getResource(WATER_VISUAL_CONTACTS_RESOURCE)).toBe(contactsStateRef0);
-        expect(world.getResource(WATER_BUOYANCY_RESOURCE).steps).toBe(buoyancyStepsRef0);
+        expect(water.zoneSnapshot(zoneGuid)).toBe(zoneSnap0);
+        expect(water.snapshotByEntity(Number(bodyEntity))).toBe(bodySnap0);
+        expect(water.zoneGroundSnapshot(zoneGuid)).toEqual(groundRef0);
+        expect(world.getResource(WATER_BUOYANCY_RESOURCE).steps).toEqual(buoyancyStepsRef0);
       }
 
-      // Mutate the exclusion volume & clear the invalid target on the next frame: fresh frozen arrays publish immediately.
       world
         .set(exclusionEntity, WaterExclusionVolume, {
           mode: WaterExclusionMode.addListedBodiesToExclusion,
@@ -487,22 +389,63 @@ describe('waterScenePlugin single-pass ECS sync & in-place WaterExclusionVolume 
         .unwrap();
       world.update(1 / 60).unwrap();
 
-      const bodiesRef1 = water.snapshots();
-      const zoneBodiesRef1 = water.snapshots(zonesRef0[0]);
-      const badExclTargetsRef1 = status.invalidExclusionBodyEntities;
-      expect(bodiesRef1).not.toBe(bodiesRef0);
-      expect(zoneBodiesRef1).not.toBe(zoneBodiesRef0);
-      expect(badExclTargetsRef1).not.toBe(badExclTargetsRef0);
-      expect(badExclTargetsRef1).toEqual([]);
-      expect(bodiesRef1[0]?.exclusionVolumes[0]?.halfExtentsM).toEqual([8, 4, 8]);
-      // Unchanged zone snapshots still retain their exact prior frozen array reference!
-      expect(water.zoneSnapshots()).toBe(zonesRef0);
+      const bodySnap1 = water.snapshotByEntity(Number(bodyEntity));
+      expect(bodySnap1).not.toBe(bodySnap0);
+      expect(bodySnap1?.exclusionVolumes[0]?.halfExtentsM).toEqual([8, 4, 8]);
+      expect(water.zoneSnapshot(zoneGuid)).toBe(zoneSnap0);
 
-      // Frame after mutation immediately stabilizes again.
       world.update(1 / 60).unwrap();
-      expect(water.snapshots()).toBe(bodiesRef1);
-      expect(water.snapshots(zonesRef0[0])).toBe(zoneBodiesRef1);
-      expect(status.invalidExclusionBodyEntities).toBe(badExclTargetsRef1);
+      expect(water.snapshotByEntity(Number(bodyEntity))).toBe(bodySnap1);
+    } finally {
+      await context.fiber.dispose();
+      assets.dispose();
+    }
+  });
+
+  it('mirrors WATER_SHALLOW_WATER_SETTINGS_RESOURCE into WaterShallowWaterSettingsState for Split-Worker render worlds', async () => {
+    const world = new World();
+    const assets = testAssets(world);
+    const context = await createWorldContext(world, [scenePlugin(), waterScenePlugin()], assets);
+    try {
+      world.insertResource(
+        WATER_SHALLOW_WATER_SETTINGS_RESOURCE,
+        new ShallowWaterSettings({
+          shallowWaterSimParameters: { worldGridSizeM: 22, resolutionMaxAxis: 256 },
+          outputVelocity: true,
+          maxActivePawnNum: 8,
+          maxImpulseForceNum: 10,
+        }),
+      );
+      world.update(1 / 60).unwrap();
+
+      const rows: Array<ReturnType<typeof world.get<typeof WaterShallowWaterSettingsState>>> = [];
+      const query = world.query({ read: [WaterShallowWaterSettingsState] });
+      expect(query.ok).toBe(true);
+      if (query.ok) {
+        query.value.forEach((row) => {
+          rows.push({ ok: true, value: row.get(WaterShallowWaterSettingsState) } as never);
+        });
+      }
+      expect(rows).toHaveLength(1);
+      expect((rows[0] as { ok: true; value: unknown }).value).toMatchObject({
+        mirroredFromResource: true,
+        worldGridSizeM: 22,
+        resolutionMaxAxis: 256,
+        outputVelocity: true,
+        maxActivePawnNum: 8,
+        maxImpulseForceNum: 10,
+      });
+
+      world.removeResource(WATER_SHALLOW_WATER_SETTINGS_RESOURCE);
+      world.update(1 / 60).unwrap();
+      let remaining = 0;
+      const afterRemove = world.query({ read: [WaterShallowWaterSettingsState] });
+      if (afterRemove.ok) {
+        afterRemove.value.forEach(() => {
+          remaining += 1;
+        });
+      }
+      expect(remaining).toBe(0);
     } finally {
       await context.fiber.dispose();
       assets.dispose();

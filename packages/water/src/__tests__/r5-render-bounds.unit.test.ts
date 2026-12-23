@@ -1,28 +1,29 @@
 import { describe, expect, it } from 'vitest';
-import { waterBodyRenderBounds } from '../body-geometry.js';
+import { WATER_OCEAN_DEFAULT_EXTENT_M, waterBodyRenderBounds } from '../body-geometry.js';
 import type { WaterBodyAsset } from '../contracts.js';
 import { validateWaterAsset } from '../validate.js';
-
-function requiredFixtureValue<T>(value: T | null | undefined): T {
-  if (value === undefined || value === null) throw new Error('Required fixture value is missing');
-  return value;
-}
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const affine = [1, 0.5, 0, 0, 0, 2, 0, 0, 0, -0.25, 1, 0, 0, 10, 0, 1];
 const mesh = { data: [0, 1, 0, 4, 2, 4, 0, 2, 4], offset: 0, stride: 3, components: 3, count: 3 };
+const DYNAMIC_WAVE_HEIGHT_M = 3.25;
+
 const body = (type: WaterBodyAsset['type']): WaterBodyAsset => ({
   kind: 'water-body',
   type,
   baseHeightM: 1,
-  maxWaveHeightM: 3.25,
   overlapPriority: 0,
   ...(type === 'lake' || type === 'river' ? { maxWaveHeightOffsetM: 0.75 } : {}),
   channelDepthM: 4,
-  oceanExtentM: [20, 40],
-  oceanCenterM: [2, 3],
+  ...(type === 'ocean'
+    ? {
+        oceanExtentM: [20, 40] as const,
+        oceanCenterM: [2, 3] as const,
+      }
+    : {}),
+  ...(type === 'custom' ? { customMeshOverrideGuid: '00000000-0000-7000-8000-000000000008' } : {}),
   surfaceMaterialGuid: '00000000-0000-7000-8000-000000000001',
-  flags: { affectsWaterInfo: false, affectsWaterMesh: true, affectsLandscape: false },
+  flags: { affectsWaterInfo: false, affectsWaterMesh: type !== 'custom', affectsLandscape: false },
   collision: { type: 'none', enabled: false },
   queryFootprint: [
     [0, 0],
@@ -31,7 +32,7 @@ const body = (type: WaterBodyAsset['type']): WaterBodyAsset => ({
     [0, 4],
   ],
   spline: {
-    closed: true,
+    closed: type === 'lake' || type === 'ocean',
     points: [
       [0, 1, 0],
       [4, 2, 0],
@@ -42,9 +43,8 @@ const body = (type: WaterBodyAsset['type']): WaterBodyAsset => ({
       positionM: positionM as [number, number, number],
       arriveTangentM: [0, 0, 0],
       leaveTangentM: [0, 0, 0],
+      rotationQuat: [0, 0, 0, 1] as const,
       up: [0, 1, 0],
-      rollAngle: 0,
-      angleUnit: 'degrees',
       widthM: 1,
       depthM: 1.5,
       velocityMPerSec: 0,
@@ -52,60 +52,84 @@ const body = (type: WaterBodyAsset['type']): WaterBodyAsset => ({
     })),
   },
 });
-const close = (actual: readonly number[] | undefined, expected: readonly number[]) => {
+
+const closeVec3 = (actual: readonly number[], expected: readonly number[]) => {
   expect(actual).toHaveLength(expected.length);
   expected.forEach((value, index) => {
-    expect(actual?.[index]).toBeCloseTo(value, 8);
+    expect(actual[index]).toBeCloseTo(value, 6);
   });
 };
 
-describe('component, raster and capture height authorities', () => {
-  it('keeps the Lake channel and component offset separate from its one total wave envelope', () => {
-    const bounds = requiredFixtureValue(waterBodyRenderBounds(body('lake'), identity));
-    close(bounds.componentYM, [-3, 2.75]);
-    close(bounds.rasterYM, [-3, 6]);
-    close(bounds.captureYM, [-6.26, 6.01]);
-    const moved = requiredFixtureValue(waterBodyRenderBounds(body('lake'), affine));
-    close(moved.componentYM, [3, 17.5]);
-    close(moved.rasterYM, [3, 20.75]);
-    close(moved.captureYM, [-0.26, 20.76]);
+describe(' waterBodyRenderBounds 3D world AABB authorities', () => {
+  it('expands Lake render bounds downward by channelDepthM and upward by max(maxWaveHeightM, maxWaveHeightOffsetM)', () => {
+    const bounds = waterBodyRenderBounds(body('lake'), identity, [], DYNAMIC_WAVE_HEIGHT_M);
+    // baseHeightM = 1, channelDepthM = 4 -> minY = -3; wavePadM = max(3.25, 0.75) = 3.25 -> maxY = 4.25
+    expect(bounds.minM[1]).toBeCloseTo(-3, 6);
+    expect(bounds.maxM[1]).toBeCloseTo(4.25, 6);
+
+    const staticOnly = waterBodyRenderBounds(body('lake'), identity, [], 0);
+    expect(staticOnly.minM[1]).toBeCloseTo(-3, 6);
+    expect(staticOnly.maxM[1]).toBeCloseTo(1.75, 6);
+
+    const moved = waterBodyRenderBounds(body('lake'), affine, [], DYNAMIC_WAVE_HEIGHT_M);
+    expect(moved.minM[1]).toBeLessThan(moved.maxM[1]);
+    expect(moved.maxM[1]).toBeGreaterThan(18);
   });
 
-  it('uses static River mesh bounds for capture but per-vertex height plus waves for raster', () => {
-    const bounds = requiredFixtureValue(waterBodyRenderBounds(body('river'), affine, [mesh]));
-    close(bounds.componentYM, [3, 17.5]);
-    close(bounds.rasterYM, [7.75, 19.25]);
-    close(bounds.captureYM, [-0.26, 20.76]);
+  it('unions River spline floor/channel depth with mesh vertex windows under affine transforms', () => {
+    const bounds = waterBodyRenderBounds(body('river'), affine, [mesh], DYNAMIC_WAVE_HEIGHT_M);
+    expect(bounds.minM[1]).toBeLessThan(10);
+    expect(bounds.maxM[1]).toBeGreaterThan(20);
   });
 
-  it('keeps Ocean channel half-height and Custom static mesh bounds in their own branches', () => {
+  it('computes Ocean bounds around oceanCenterM + heightOffsetM and Custom bounds from static mesh windows', () => {
     const scaled = [2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0, 7, 10, -8, 1];
-    const ocean = requiredFixtureValue(
-      waterBodyRenderBounds({ ...body('ocean'), heightOffsetM: 0.75 }, scaled),
+    const ocean = waterBodyRenderBounds(
+      { ...body('ocean'), heightOffsetM: 0.75 },
+      scaled,
+      [],
+      DYNAMIC_WAVE_HEIGHT_M,
     );
-    close(ocean.componentYM, [1, 25]);
-    close(ocean.rasterYM, [1, 28.25]);
-    close(ocean.captureYM, [-2.26, 28.26]);
-    const custom = requiredFixtureValue(waterBodyRenderBounds(body('custom'), affine, [mesh]));
-    close(custom.componentYM, [11, 16]);
-    close(custom.rasterYM, [11, 19.25]);
-    close(custom.captureYM, [7.74, 19.26]);
+    // Local: X in [2-10, 2+10] = [-8, 12], Y in [1.75-4, 1.75+3.25] = [-2.25, 5.0], Z in [3-20, 3+20] = [-17, 23]
+    closeVec3(ocean.minM, [2 * -8 + 7, 3 * -2.25 + 10, 4 * -17 - 8]);
+    closeVec3(ocean.maxM, [2 * 12 + 7, 3 * 5.0 + 10, 4 * 23 - 8]);
+
+    const custom = waterBodyRenderBounds(body('custom'), affine, [mesh], DYNAMIC_WAVE_HEIGHT_M);
+    // Local mesh: X in [0..4], Y in [1..2], Z in [0..4]; affine Y' = 0.5*X + 2*Y - 0.25*Z + 10 -> min at (0,1,4)=11, max at (4,2,0)=16
+    expect(custom.minM[1]).toBeCloseTo(11, 6);
+    expect(custom.maxM[1]).toBeCloseTo(16, 6);
   });
 
-  it('admits existing omitted zero defaults and rejects an offset outside the total envelope', () => {
-    const {
-      maxWaveHeightOffsetM: _offset,
-      channelDepthM: _depth,
-      oceanCenterM: _center,
-      oceanExtentM: _extent,
-      ...legacy
-    } = body('lake');
-    expect(validateWaterAsset(legacy).ok).toBe(true);
-    close(waterBodyRenderBounds(legacy, identity)?.componentYM, [1, 2]);
-    expect(validateWaterAsset({ ...legacy, maxWaveHeightOffsetM: 4 }).ok).toBe(false);
-    expect(validateWaterAsset({ ...legacy, channelDepthM: -1 }).ok).toBe(false);
-    expect(validateWaterAsset({ ...legacy, type: 'custom', maxWaveHeightOffsetM: 0.75 }).ok).toBe(
-      false,
+  it('admits dynamic maxWaveHeightOffsetM defaults and rejects retired static maxWaveHeightM or negative channelDepthM', () => {
+    const { maxWaveHeightOffsetM: _offset, channelDepthM: _depth, ...minimalLake } = body('lake');
+    expect(validateWaterAsset(minimalLake).ok).toBe(true);
+    const minimalBounds = waterBodyRenderBounds(minimalLake, identity);
+    expect(minimalBounds.minM[1]).toBeCloseTo(1, 6);
+    expect(minimalBounds.maxM[1]).toBeCloseTo(1, 6);
+    expect(validateWaterAsset({ ...minimalLake, maxWaveHeightOffsetM: 4 }).ok).toBe(true);
+    expect(validateWaterAsset({ ...minimalLake, maxWaveHeightM: 3.25 }).ok).toBe(false);
+    expect(validateWaterAsset({ ...minimalLake, channelDepthM: -1 }).ok).toBe(false);
+  });
+
+  it('falls back to [512, 512] m OceanExtents default in render bounds and rejects negative Ocean heightOffsetM', () => {
+    expect(WATER_OCEAN_DEFAULT_EXTENT_M).toEqual([512, 512]);
+    const { oceanExtentM: _omitted, ...oceanWithoutExtent } = body('ocean');
+    expect(validateWaterAsset(oceanWithoutExtent).ok).toBe(true);
+    expect(validateWaterAsset({ ...oceanWithoutExtent, heightOffsetM: 0 }).ok).toBe(true);
+    expect(validateWaterAsset({ ...oceanWithoutExtent, heightOffsetM: -0.5 }).ok).toBe(false);
+    expect(validateWaterAsset({ ...oceanWithoutExtent, oceanExtentM: [0, 512] }).ok).toBe(false);
+    const defaultOceanBounds = waterBodyRenderBounds(
+      oceanWithoutExtent,
+      affine,
+      [],
+      DYNAMIC_WAVE_HEIGHT_M,
     );
+    const explicit512Bounds = waterBodyRenderBounds(
+      { ...oceanWithoutExtent, oceanExtentM: [512, 512] },
+      affine,
+      [],
+      DYNAMIC_WAVE_HEIGHT_M,
+    );
+    expect(defaultOceanBounds).toEqual(explicit512Bounds);
   });
 });

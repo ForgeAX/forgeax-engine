@@ -18,16 +18,54 @@ import {
 } from '@forgeax/engine-types';
 import { shaderImportClosure } from '../compile.js';
 import { lowerSurfaceSource } from './compose.js';
+import { withEngineWaterCatalogSources } from './cook.js';
 import { materialLightingSources } from './lighting-inputs.js';
 import type { MaterialSourceCatalog } from './source-catalog.js';
 import { deriveSurfaceShadowPasses } from './surface-shadow.js';
 import { terrainProgramSource } from './terrain-program.js';
 
+function surfaceAbiModuleId(surface: MaterialRootAsset['surface']): string {
+  if (surface?.model === 'single-layer-water') {
+    return 'forgeax_material::single_layer_water_surface_v1';
+  }
+  if (surface?.model === 'single-layer-medium') {
+    return surface.abiVersion === 2
+      ? 'forgeax_material::single_layer_medium_surface_v2'
+      : 'forgeax_material::single_layer_medium_surface_v1';
+  }
+  return 'forgeax_material::surface_v1';
+}
+
+function collectDeclaredSurfaceModuleRoots(
+  material: MaterialRootAsset,
+  catalog: MaterialSourceCatalog,
+  moduleRoots: Set<string>,
+): void {
+  const surface = material.surface;
+  if (surface === undefined) return;
+  if (surface.module !== undefined) {
+    catalog.get(surface.module).unwrap();
+    moduleRoots.add(surface.module);
+  }
+  const abiModule = surfaceAbiModuleId(surface);
+  if (catalog.get(abiModule).ok) {
+    moduleRoots.add(abiModule);
+  }
+  if (surface.deformation !== undefined) {
+    catalog.get(surface.deformation.module).unwrap();
+    moduleRoots.add(surface.deformation.module);
+    if (catalog.get('forgeax_material::water_deformation_input').ok) {
+      moduleRoots.add('forgeax_material::water_deformation_input');
+    }
+  }
+}
+
 function materialSourceRecords(
   guid: string,
   material: MaterialRootAsset,
-  catalog: MaterialSourceCatalog,
+  rawCatalog: MaterialSourceCatalog,
 ) {
+  const catalog = withEngineWaterCatalogSources(rawCatalog);
   const moduleRoots = new Set<string>();
   // Lighting is regenerated from the selected parameter layout. Its import
   // edges are independent of that layout and belong in the source closure.
@@ -39,6 +77,10 @@ function materialSourceRecords(
   const sources = Object.fromEntries(
     dependencyCatalog.entries().map(({ moduleId, source }) => [moduleId, source]),
   );
+  // UE 5.8 HLSLMaterialTranslator / BasePassPixelShader.usf:1696-1748: any material declaring
+  // surface.module or surface.deformation.module (including MSM_SingleLayerWater passes whose
+  // helper module omits #pragma material_slot surface) owns its surface & WPO import closure.
+  collectDeclaredSurfaceModuleRoots(material, catalog, moduleRoots);
   for (const pass of material.passes ?? []) {
     const terrain = terrainProgramSource(pass.program.module);
     const module = terrain?.module ?? pass.program.module;

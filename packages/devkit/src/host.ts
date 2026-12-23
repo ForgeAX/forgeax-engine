@@ -10,7 +10,6 @@ import type { AuthoredRuntimePack } from '@forgeax/engine-app';
 import type { EngineWorkspaceProjectPreparation } from '@forgeax/engine-app/workspace';
 import { createHostStartup, type HostStartup } from '@forgeax/engine-devkit/host';
 import { createHostAssembly, type HostAssembly } from '@forgeax/engine-devkit/host/protocol';
-import { validateCanonicalKitReceipt } from '@forgeax/engine-devkit/preview';
 import {
   createScriptablePackProductCache,
   createStandardAssetOutputProducerRegistry,
@@ -22,11 +21,11 @@ import { declaredPackAssets, type ScanInventory } from '@forgeax/engine-pack/sca
 import { projectScriptablePackSceneComponents } from '@forgeax/engine-pack/source';
 import {
   createPersistentScriptablePackMetadataCache,
+  createScriptablePackModuleExecutorPool,
   createScriptablePackSourceSnapshot,
   type ScriptablePackMetadataCache,
 } from '@forgeax/engine-pack/source-node';
 import type { SsrAdmissionIdentity } from '@forgeax/engine-render';
-import { vitePluginRhiDebug } from '@forgeax/engine-rhi-debug/vite';
 import {
   captureMaterialSourceSnapshot,
   createMaterialPackCooker,
@@ -74,10 +73,10 @@ import {
   prepareAuthoredRuntimePacks,
 } from './build/authored-runtime-packs.js';
 import { loadProjectCookers } from './build/cookers.js';
-import { prepareDesktopBuild } from './build/desktop.js';
+import type { prepareDesktopBuild } from './build/desktop.js';
 import { executionBootstrapEntry, executionWorkerEntries } from './build/execution-workers.js';
 import { createLiveProjectRefresher } from './build/live-project-refresh.js';
-import { preparePlayerBuild } from './build/player.js';
+import type { preparePlayerBuild } from './build/player.js';
 import {
   assertPluginSourceInputs,
   discoverPluginAssets,
@@ -91,20 +90,9 @@ import {
   pluginRuntimeProjection,
 } from './build/plugin-programs.js';
 import { runtimePacksModuleSource } from './build/runtime-packs-source.js';
-import {
-  prepareWechatBuild,
-  verifyWechatPackageBudget,
-  writeWechatProject,
-} from './build/wechat.js';
+import type { prepareWechatBuild } from './build/wechat.js';
 import { createDefaultCloudCookers } from './cloud-cookers.js';
-import { PLAYER_DELIVERY_FILE, prepareDist } from './delivery-dist.js';
-import {
-  collectDistManifest,
-  type DistManifest,
-  matchesArtifactBytes,
-  verifyDist,
-  writeDistManifest,
-} from './dist.js';
+import type { DistManifest } from './dist.js';
 import { readEngineBuildCache } from './engine-authoring.js';
 import {
   createEngineWorkspaceResolverForProject,
@@ -137,7 +125,11 @@ import {
   workspacePreviewSource,
 } from './host/resource-presentation-source.js';
 import { startupCacheHttp } from './host/startup-cache-http.js';
-import { browserStartupDocument } from './host/startup-source.js';
+import {
+  browserStartupDocument,
+  STARTUP_PROGRESS_IMPORTS,
+  startupProgressSource,
+} from './host/startup-source.js';
 import { hostVersions } from './host/versions.js';
 import {
   adoptProjectConfig,
@@ -185,6 +177,7 @@ export async function preparePreviewHttpArtifacts(
   root: string,
   manifest: DistManifest,
 ): Promise<Plugin> {
+  const { matchesArtifactBytes } = await import('./dist.js');
   const compression = new HttpArtifactCompression();
   const bodies = new Map<string, HttpArtifact>();
   const base = new URL(manifest.base, 'http://localhost/');
@@ -337,6 +330,7 @@ async function resolveCanonicalKit(
     'assets/canonical-kit',
   );
   if (!existsSync(root)) throw new Error(`canonical preview kit root is missing: ${root}`);
+  const { validateCanonicalKitReceipt } = await import('@forgeax/engine-devkit/preview');
   const receipt = validateCanonicalKitReceipt(
     JSON.parse(await readFile(resolve(root, 'cook-receipt.json'), 'utf8')),
   );
@@ -470,19 +464,6 @@ export default async function executionBootstrap(data) {
     ${appWaterOption(appOptions)}ssrIdentity: ${JSON.stringify(ssrIdentity)},
     runtimePacks: { ...runtimePacks, programHost: pluginPrograms.programHost ?? runtimePacks.programHost }, features: [vfx.feature, ...gameFeatures.features], plugins: [audioPlugin(), skinningPlugin(), vfx.plugin, ...gameFeatures.plugins, bridge], pluginPrograms, ...(root === null || ${JSON.stringify(bootstrapRoot === 'resource-bootstrap')} ? {} : { root: { guid: root } }),
   };
-}
-`;
-}
-
-function startupProgressSource(appOptions: DevKitAppOptions): string {
-  return `const startupCover = bootstrapRoot === 'project-bootstrap' && recipeValue === null ? globalThis.__forgeaxStartup : undefined;
-let finishStartupFrame;
-if (startupCover?.progress !== undefined) {
-  beginLoadSession('startup', ENGINE_STARTUP_PHASES, { startedAt: 0 });
-  addLoadWork('engine-code', { total: 1, done: 1 });
-  const loadingLabels = resolveLoadProgressLabels(${JSON.stringify(appOptions.loadingLabels ?? null)} ?? undefined);
-  const stopStartupProgress = subscribeLoadProgress((snapshot) => startupCover.progress(describeLoadProgress(snapshot, loadingLabels)));
-  startupCover.onEntered?.(() => { finishStartupFrame?.(); stopStartupProgress(); endLoadSession('startup'); });
 }
 `;
 }
@@ -731,7 +712,7 @@ function hostSource(input: HostSourceInput): string {
   return `import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createProfiler } from '@forgeax/engine/profiler';
 ${appWaterImport(appOptions)}import type { App } from '@forgeax/engine/app';
-import { addLoadWork, beginLoadSession, beginLoadWork, describeLoadProgress, endLoadSession, ENGINE_STARTUP_PHASES, resolveLoadProgressLabels, subscribeLoadProgress${pv.numMipImport} } from '@forgeax/engine/types';
+import { ${STARTUP_PROGRESS_IMPORTS}${pv.numMipImport} } from '@forgeax/engine/types';
 import { activateExecutionRoot, assembleAssetRuntime, assembleRuntimePacks, createApp, createBrowserConfigurationHost, createRendererInspectionError, EngineConfigurationError, gameHostPlugin, ${storage.appImport}, syncCanvasDrawingBuffer, withEngineSettings } from '@forgeax/engine/app/browser';
 import { Context, startNativePlugin } from '@forgeax/engine/plugin';
 import { ShaderRegistry } from '@forgeax/engine/shader';
@@ -839,14 +820,17 @@ function rendererErrorSource(error) {
   return source;
 }
 function trackRendererErrors(app, log) {
-  let latest = null, count = 0; const logged = new Set(), completed = () => app.execution.report().frame.completed;
+  let latest = null, first = null, count = 0; const logged = new Set(), completed = () => app.execution.report().frame.completed;
+  const isShaderCompile = (code, msg) => /Error while parsing WGSL|CreateShaderModule|Invalid ShaderModule|ShaderModuleDescriptor|shader compilation|shader-compile|failed to compile shader|WGSL.*(?:error|invalid|parse|expected|unresolved|unknown|type)|(?:tint|naga).*(?:error|invalid|failed)/i.test(msg) || /wgsl|shader-compile|shader-parse|shader-module/i.test(String(code ?? ''));
   const unsubscribe = app.onError((error) => {
     const source = rendererErrorSource(error); if (source === undefined) return;
-    count += 1; latest = { code: source.code, message: String(source.hint ?? source.message ?? '').slice(0, 2000), frame: completed() };
-    const key = latest.code + ' ' + latest.message; if (!log || logged.has(key) || logged.size >= 16) return;
-    logged.add(key); console.warn('[forgeax] renderer error ' + latest.code + ' at frame ' + latest.frame + ': ' + latest.message + ' (logged once; __forgeaxGameInspection.renderer().rendererError counts repeats)');
+    count += 1; const entry = { code: source.code, message: String(source.hint ?? source.message ?? '').slice(0, 4096), frame: completed() };
+    latest = entry;
+    if (first === null || (!isShaderCompile(first.code, first.message) && isShaderCompile(entry.code, entry.message))) first = entry;
+    const key = entry.code + ' ' + entry.message; if (!log || logged.has(key) || logged.size >= 16) return;
+    logged.add(key); console.warn('[forgeax] renderer error ' + entry.code + ' at frame ' + entry.frame + ': ' + entry.message + ' (logged once; __forgeaxGameInspection.renderer().rendererError counts repeats)');
   });
-  return { read: () => (latest === null ? null : { ...latest, framesAgo: Math.max(0, completed() - latest.frame), count }), unsubscribe };
+  return { read: () => (latest === null ? null : { ...latest, ...(first !== null && (first.code !== latest.code || first.message !== latest.message) ? { firstError: first } : {}), framesAgo: Math.max(0, completed() - latest.frame), count }), unsubscribe };
 }
 ${pv.prepareProjectBlock}
 const gpuPassTiming = query.get(${JSON.stringify(GPU_PASS_TIMING_PARAM)}) === '1' ? {} : undefined, renderAblation = query.get('forgeax-render-ablation') ?? undefined, shadowWorkload = query.get('forgeax-shadow-workload') === '1' ? true : undefined, geometryLane = query.get('forgeax-geometry-lane') === 'direct' ? 'direct' : undefined;
@@ -872,7 +856,8 @@ const configuration = withEngineSettings(${JSON.stringify(engineConfigurationFor
 });
 const profiler = ${JSON.stringify(devMode)} || cpuProfileRequested ? createProfiler() : undefined;
 ${pv.workspaceLocals}
-${startupProgressSource(appOptions)}${pv.snapshotLocals}
+const startupCover = bootstrapRoot === 'project-bootstrap' && recipeValue === null ? globalThis.__forgeaxStartup : undefined;
+${startupProgressSource(appOptions.loadingLabels)}${pv.snapshotLocals}
 const appState: { current?: App | import('@forgeax/engine/app').ExecutionApp } = {};
 let disposeFrontendHost, activateGameHost: (() => Promise<void>) | undefined, removeStartupErrorListener, removeStartupInputBinding, activateWorkspace;
 const notifyWorkspacePageLost = ${pv.notifyLostExpr};
@@ -1099,7 +1084,7 @@ if (app !== undefined) {
     if (pluginProjectionBridge !== undefined) pluginProjectionBridge.current = { inspect() { const live = frontendHost.assembly.inspection; return { desired: initialAssembly.root ? [initialAssembly.root] : [], live, entries: live, liveState: 'attached' }; } };
   } catch (error) { if (appStarted) app.stop(); await frontendHost.dispose().catch(() => {}); throw error; }
 ${pv.postStartBranch}
-    if (bootstrapRoot === 'project-bootstrap' && recipeValue === null) { (globalThis as typeof globalThis & { __forgeaxStartup?: { readonly prepare?: () => void } }).__forgeaxStartup?.prepare?.(); finishStartupFrame = beginLoadWork('first-frame'); }
+    if (bootstrapRoot === 'project-bootstrap' && recipeValue === null) { (globalThis as typeof globalThis & { __forgeaxStartup?: { readonly prepare?: () => void } }).__forgeaxStartup?.prepare?.(); startupProgress?.firstFrame(); }
     if (workspaceGame) await activateWorkspace?.();
     if (!appStarted) app.start().unwrap();
     if (query.has('forgeaxCapture')) document.documentElement.dataset.forgeaxCaptureReady = 'true';
@@ -1129,9 +1114,20 @@ async function prepareProjectBuildOutput(
   base: string,
   outDir: string,
 ): Promise<CommandResult<unknown>> {
-  if (options.target === 'wechat') await writeWechatProject(facts, options, outDir);
   const target = options.target ?? 'browser';
+  if (target === 'wechat') {
+    const { writeWechatProject, verifyWechatPackageBudget } = await import('./build/wechat.js');
+    const { writeDistManifest } = await import('./dist.js');
+    await writeWechatProject(facts, options, outDir);
+    const manifest = await writeDistManifest(facts, base, outDir, target, options.materialProfile);
+    await verifyWechatPackageBudget(outDir);
+    return { ok: true, value: manifest };
+  }
   if (target === 'browser' || target === 'native') {
+    const [{ collectDistManifest }, { prepareDist }] = await Promise.all([
+      import('./dist.js'),
+      import('./delivery-dist.js'),
+    ]);
     const manifest = await collectDistManifest(
       facts,
       base,
@@ -1146,8 +1142,8 @@ async function prepareProjectBuildOutput(
     });
     return { ok: true, value: prepared.manifest };
   }
+  const { writeDistManifest } = await import('./dist.js');
   const manifest = await writeDistManifest(facts, base, outDir, target, options.materialProfile);
-  if (target === 'wechat') await verifyWechatPackageBudget(outDir);
   return { ok: true, value: manifest };
 }
 
@@ -1410,6 +1406,7 @@ export async function startPreviewProjectWithHost(
   return startHostedService(options.root, 'preview', async (ctx) => {
     const root = resolve(options.root ?? process.cwd());
     const distRoot = resolve(root, options.dist ?? 'dist');
+    const { verifyDist } = await import('./dist.js');
     const verified = await verifyDist(distRoot);
     if (!verified.ok) return verified;
     if (verified.value.target !== undefined && verified.value.target !== 'browser')
@@ -1551,22 +1548,28 @@ function createHostCookers(
   };
 }
 
-async function metadataCacheNamespace(projectRoot: string): Promise<string> {
-  const hash = createHash('sha256').update('pack-metadata-cache:v1\0');
-  const devkitId = await enginePackageRuntimeIdentity(
+let cachedDevkitRuntimeIdentity: Promise<string> | undefined;
+
+function devkitRuntimeIdentity(): Promise<string> {
+  cachedDevkitRuntimeIdentity ??= enginePackageRuntimeIdentity(
     dirname(hostRequire.resolve('@forgeax/engine-devkit/package.json')),
   ).catch(() => 'unknown-devkit');
+  return cachedDevkitRuntimeIdentity;
+}
+
+async function metadataCacheNamespace(projectRoot: string): Promise<string> {
+  const hash = createHash('sha256').update('pack-metadata-cache:v1\0');
+  const devkitId = await devkitRuntimeIdentity();
   hash.update(devkitId).update('\0').update(projectRoot).update('\0');
-  for (const name of ['package.json', 'pnpm-lock.yaml', 'package-lock.json', 'bun.lock']) {
-    try {
-      hash
-        .update(name)
-        .update('\0')
-        .update(await readFile(resolve(projectRoot, name)))
-        .update('\0');
-    } catch {
-      // Optional lockfiles may be absent.
-    }
+  const lockfiles = ['package.json', 'pnpm-lock.yaml', 'package-lock.json', 'bun.lock'] as const;
+  const contents = await Promise.all(
+    lockfiles.map(async (name) => ({
+      name,
+      bytes: await readFile(resolve(projectRoot, name)).catch(() => undefined),
+    })),
+  );
+  for (const { name, bytes } of contents) {
+    if (bytes !== undefined) hash.update(name).update('\0').update(bytes).update('\0');
   }
   return hash.digest('hex');
 }
@@ -1660,10 +1663,11 @@ function generatedHostOwnerPlugin(generated: string): Plugin {
   };
 }
 
-function rhiDebugPlugins(projectRoot: string): Plugin[] {
+async function rhiDebugPlugins(projectRoot: string): Promise<Plugin[]> {
   const engineDebug = process.env.FORGEAX_ENGINE_RHI_DEBUG === '1';
   const previewWindow = process.env.FORGEAX_PREVIEW_RHI_WINDOW === '1';
   if (!engineDebug && !previewWindow) return [];
+  const { vitePluginRhiDebug } = await import('@forgeax/engine-rhi-debug/vite');
   return [
     {
       ...vitePluginRhiDebug({
@@ -1700,17 +1704,44 @@ function viteResolveOptions(
 function viteServerOptions(
   port: ProjectPortOptions | undefined,
   servedRoots: readonly string[],
+  projectRoots: readonly string[],
   engineWorkspaceRoot: string | undefined,
   frontendAlias: { readonly find: string; readonly replacement: string } | undefined,
   liveManaged = false,
 ): NonNullable<InlineConfig['server']> {
+  const ignoredDirNames = new Set([
+    '.git',
+    '.forgeax-debug',
+    '.forgeax-harness',
+    'shots',
+    'screenshots',
+    'node_modules',
+    'dist',
+    'artifacts',
+  ]);
+  const ignoredDirPrefix = /^\.(?:shots|screenshots)(?:$|[-_.])/i;
+  const normalizedProjectRoots = [...new Set(projectRoots.map((root) => resolve(root)))];
+  const isIgnoredWatchPath = (candidatePath: string): boolean => {
+    const resolved = resolve(candidatePath);
+    for (const root of normalizedProjectRoots) {
+      const rel = relative(root, resolved);
+      if (rel === '' || rel.startsWith('..') || rel.startsWith(sep)) continue;
+      for (const segment of rel.split(/[\\/]+/)) {
+        if (ignoredDirNames.has(segment) || ignoredDirPrefix.test(segment)) return true;
+      }
+    }
+    return false;
+  };
   return {
     ...port,
     ...(liveManaged
       ? { watch: null }
-      : process.platform === 'darwin'
-        ? { watch: { useFsEvents: false } }
-        : {}),
+      : {
+          watch: {
+            ...(process.platform === 'darwin' ? { useFsEvents: false } : {}),
+            ignored: isIgnoredWatchPath,
+          },
+        }),
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
@@ -2258,9 +2289,20 @@ export async function createViteConfig(
     });
     timing('plugin-assets-start');
     preparation('plugin-programs');
-    const sourceInventory =
-      options.initialSources ??
-      (await discoverPluginAssets(facts, scanned.value, sourceSnapshot, productCache));
+    const sourceInventory = await (async () => {
+      if (options.initialSources !== undefined) return options.initialSources;
+      const sharedExecutors = createScriptablePackModuleExecutorPool({
+        maxWorkers: 4,
+        maxTasksPerWorker: 16,
+      });
+      try {
+        return await discoverPluginAssets(facts, scanned.value, sourceSnapshot, productCache, {
+          executors: sharedExecutors,
+        });
+      } finally {
+        await sharedExecutors.dispose();
+      }
+    })();
     for (const path of await sourceSnapshot.observePaths(facts.root, () =>
       listMaterialSourcePaths(projectRoots),
     ))
@@ -2569,13 +2611,13 @@ export async function createViteConfig(
         runtimeImports,
         delivery,
         realGeneratedRoot,
-        environmentExecutionWorkers(cookerSession.appOptions.execution?.workers),
+        platformExecutionWorkers(platformBuild, cookerSession.appOptions),
         authoredRuntimePackIdentity(authoredPacks),
       ),
       executionBootstrapEntry(realGeneratedRoot),
       ...servesPlugin(serving, () => generatedHostOwnerPlugin(generated)),
       ...workspace.plugins(),
-      ...(serving ? rhiDebugPlugins(facts.root) : []),
+      ...(serving ? await rhiDebugPlugins(facts.root) : []),
       buildShaderPlugin(
         facts,
         materialPackages,
@@ -2615,7 +2657,7 @@ export async function createViteConfig(
             ),
           ...liveRefresherExtension(liveRefresher),
         },
-        generateBundle() {
+        async generateBundle() {
           if (
             command !== 'build' ||
             (options.target ?? 'browser') !== 'browser' ||
@@ -2623,6 +2665,7 @@ export async function createViteConfig(
             cookerSession.delivery.bundles === undefined
           )
             return;
+          const { PLAYER_DELIVERY_FILE } = await import('./delivery-dist.js');
           this.emitFile({
             type: 'asset',
             fileName: PLAYER_DELIVERY_FILE,
@@ -2732,6 +2775,7 @@ export async function createViteConfig(
       server: viteServerOptions(
         options.server,
         [facts.root, realProjectRoot, generated, realGeneratedRoot, ...roots],
+        [facts.root, realProjectRoot],
         engineWorkspaceRoot,
         frontendAlias,
         options.liveManaged,
@@ -2802,22 +2846,34 @@ async function preparePlatformBuild(
     readonly player?: BuildOptions['player'];
   },
 ): Promise<PlatformBuild> {
-  if (options.target === 'wechat')
+  if (options.target === 'wechat') {
+    const { prepareWechatBuild } = await import('./build/wechat.js');
     return {
       kind: 'wechat',
       ...(await prepareWechatBuild(facts, generated, inventory, appOptions, options.authoredPacks)),
     };
-  if (options.target === 'native' && options.player === true)
+  }
+  if (options.target === 'native' && options.player === true) {
+    const { preparePlayerBuild } = await import('./build/player.js');
     return {
       kind: 'player',
       ...(await preparePlayerBuild(facts, generated, inventory, appOptions, options)),
     };
-  if (options.target === 'native')
+  }
+  if (options.target === 'native') {
+    const { prepareDesktopBuild } = await import('./build/desktop.js');
     return {
       kind: 'native',
       ...(await prepareDesktopBuild(facts, generated, inventory, appOptions, options)),
     };
+  }
   return { kind: 'browser' };
+}
+
+function platformExecutionWorkers(platform: PlatformBuild, appOptions: DevKitAppOptions) {
+  // WeChat runs in one realm. A host without Workers cannot honor environment overrides.
+  if (platform.kind === 'wechat') return 'unavailable' as const;
+  return environmentExecutionWorkers(appOptions.execution?.workers);
 }
 
 function viteBuildOptions(
@@ -2849,7 +2905,8 @@ function viteBuildOptions(
                 : { 'execution-bootstrap': resolve(realGeneratedRoot, 'execution-bootstrap.ts') }),
             },
       output: {
-        ...(wechat ? { format: 'cjs' as const, chunkFileNames: 'assets/[name]-[hash].js' } : {}),
+        // A program's generated module name can encode its absolute source path.
+        ...(wechat ? { format: 'cjs' as const, chunkFileNames: 'assets/chunk-[hash].js' } : {}),
         ...(desktop ? { format: 'es' as const, chunkFileNames: 'assets/chunk-[hash].mjs' } : {}),
         entryFileNames: wechat ? 'game.js' : desktop ? '[name].mjs' : 'assets/[name]-[hash].js',
       },

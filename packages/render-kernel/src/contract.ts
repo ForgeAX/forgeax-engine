@@ -649,6 +649,8 @@ export interface KernelSceneLighting {
   setLightFunctionAtlas(
     ids: { readonly atlas: TextureId; readonly info: BufferId } | undefined,
   ): void;
+  getLightModifiers?(): KernelSceneLightModifierIds | undefined;
+  getLightFunctionAtlas?(): { readonly atlas: TextureId; readonly info: BufferId } | undefined;
   /**
    * Binds the cloud layer's Beer shadow map for surfaces, or none. The view's
    * `cloudShadow` input says whether and how a surface reads it.

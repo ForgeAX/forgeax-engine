@@ -17,6 +17,37 @@ export interface KernelBackendDecision {
    * - `undefined`: explicit backend preference bypassed primary WebGPU probing
    */
   readonly webgpuAdapterProbed: boolean | undefined;
+  /** True when the probed WebGPU adapter is a CPU software/fallback adapter (e.g. SwiftShader/llvmpipe). */
+  readonly isSoftwareAdapter?: boolean | undefined;
+}
+
+function isSoftwareWebGpuAdapter(adapter: unknown): boolean {
+  if (adapter === null || typeof adapter !== 'object') return false;
+  const candidate = adapter as {
+    readonly isFallbackAdapter?: boolean;
+    readonly info?: {
+      readonly isFallbackAdapter?: boolean;
+      readonly vendor?: string;
+      readonly architecture?: string;
+      readonly device?: string;
+      readonly description?: string;
+    };
+  };
+  if (candidate.isFallbackAdapter === true || candidate.info?.isFallbackAdapter === true) {
+    return true;
+  }
+  const info = candidate.info;
+  if (info === undefined) return false;
+  const text =
+    `${info.vendor ?? ''} ${info.architecture ?? ''} ${info.device ?? ''} ${info.description ?? ''}`.toLowerCase();
+  return (
+    text.includes('swiftshader') ||
+    text.includes('llvmpipe') ||
+    text.includes('lavapipe') ||
+    text.includes('software') ||
+    text.includes('subzero') ||
+    text.includes('basic render driver')
+  );
 }
 
 /**
@@ -94,6 +125,7 @@ export async function resolveKernelDeviceBackend(options?: {
         reason: 'auto-webgpu-adapter-available',
         isAndroidHost: false,
         webgpuAdapterProbed: true,
+        ...(isSoftwareWebGpuAdapter(adapter) ? { isSoftwareAdapter: true } : {}),
       };
 }
 

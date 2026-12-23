@@ -21,6 +21,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "glx",
     "!dist/**/*.map",
     "README.md",
     "LICENSE"

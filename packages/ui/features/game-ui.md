@@ -36,5 +36,6 @@ void [inspectUi, mountUi, uiAssetContribution];
 
 - Portable CSS rejects `position: sticky`, `display: contents`, `subgrid`, `:focus-within`, `text-overflow: ellipsis`, chained filters, `backdrop-filter` (without `browserExtensions`), remote `http(s)://` URLs, and OS system fonts (ship relative WOFF2/TTF companions via `@font-face`).
 - Inspect live DOM/Blitz layout, computed styles, and hit targets via `inspectUi(host.uiRoot, { selector, point })` or `__forgeaxGameInspection.ui(request)`.
+- For HUD FPS readouts in split-worker mode, subscribe to `subscribeBrowserFrameCompleted(gameHost.canvas, ...)` from `@forgeax/engine/app` (`event.presentation === 'ready'`) instead of main-thread `requestAnimationFrame`.
 - Validate headless with `validateUiAuthoring({ sourcePath, html, css })` and verify real clicks across viewports with `forgeax project play <script> --require-ui --json`.
 - See `packages/engine/examples/ui-mount.ts`, `packages/engine/examples/authoring-plugin-hud.ts`, and `packages/ui/README.md`.

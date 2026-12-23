@@ -5,7 +5,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { bakeClothSurface, bakeFlesh, createMeshBuilder } from '@forgeax/engine-geometry';
-import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { Camera, Materials, MeshFilter, MeshRenderer, Outline } from '@forgeax/engine-render';
 import {
   Cloth,
   DEBUG_LINE_VERTEX_FLOATS,
@@ -64,7 +64,16 @@ function createSplitWorkerHarness() {
   const srcWorld = new World({ assets: srcAssets });
   const dstAssets = new AssetRegistry();
   const dstWorld = new World({ assets: dstAssets });
-  for (const c of [Transform, GlobalTransform, Cloth, Flesh, MeshFilter, MeshRenderer]) {
+  for (const c of [
+    Transform,
+    GlobalTransform,
+    Cloth,
+    Flesh,
+    MeshFilter,
+    MeshRenderer,
+    Camera,
+    Outline,
+  ]) {
     srcWorld.components.register(c);
     dstWorld.components.register(c);
   }
@@ -234,4 +243,31 @@ describe('split-worker RenderPublication for Cloth, Flesh, and DebugLines', () =
 
     h.dispose();
   });
+});
+
+it('remaps outline targets to replica handles and releases the selection on a later frame', () => {
+  const h = createSplitWorkerHarness();
+  try {
+    h.dstWorld.spawn({ component: Transform, data: {} }).unwrap();
+    const mesh = h.srcWorld.spawn({ component: Transform, data: { pos: [0, 0, -1] } }).unwrap();
+    const camera = h.srcWorld
+      .spawn(
+        { component: Camera, data: {} },
+        { component: Transform, data: {} },
+        { component: Outline, data: { entities: [mesh], width: 1 } },
+      )
+      .unwrap();
+    h.syncFrame(1);
+    const dstCamera = h.replica.entity(Number(camera)),
+      dstMesh = h.replica.entity(Number(mesh));
+    if (dstCamera === undefined || dstMesh === undefined) throw new Error('missing replica');
+    expect(dstMesh).not.toBe(mesh);
+    const selection = h.dstWorld.get(dstCamera, Outline).unwrap();
+    expect(Array.from(selection.entities)).toEqual([dstMesh]);
+    h.srcWorld.removeComponent(camera, Outline).unwrap();
+    h.syncFrame(2);
+    expect(h.dstWorld.hasComponent(dstCamera, Outline)).toBe(false);
+  } finally {
+    h.dispose();
+  }
 });

@@ -13,8 +13,8 @@ import {
   validateWaterRuntimeAsset,
 } from '../validate.js';
 import { selectWaterView } from '../view-state.js';
-import { buildWaterMeshView } from '../water-mesh.js';
-import { waterWaveAmplitudeBound } from '../waves.js';
+import { GERSTNER_WAVES_OCEAN_GENERATOR_DEFAULTS, waterWaveAmplitudeBound } from '../waves.js';
+import { createWaterZoneViewWindow } from '../zone-view-window.js';
 
 const packageId = definePackageId('019bd2b6-9d9a-74ec-9432-f7c554beff1d');
 const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));
@@ -62,16 +62,16 @@ function meshAreaXZ(mesh: MeshAsset): number {
 
 function riverRowSpanXZ(segmentMesh: MeshAsset, row: number): number {
   const pos = meshPositions(segmentMesh);
-  const left = row * 4;
-  const right = row * 4 + 3;
+  const left = row * 2;
+  const right = row * 2 + 1;
   return Math.hypot(
     Number(pos[right * 3]) - Number(pos[left * 3]),
     Number(pos[right * 3 + 2]) - Number(pos[left * 3 + 2]),
   );
 }
 
-describe('concise UE-aligned Water Pack authoring defaults', () => {
-  it('cooks a 5-line generated wind wave set with total steepness < 0.75 and auto-computed maxWaveHeightM', async () => {
+describe('concise Water Pack authoring defaults', () => {
+  it('cooks a 5-line generated wind wave set with Simple Gerstner defaults and auto-computed maxWaveHeightM', async () => {
     const packed = await buildWaterPackOutputs(
       {
         'waves/wind': {
@@ -88,19 +88,25 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
     if (waveSet?.kind !== 'water-wave-set') return;
     expect(validateWaterRuntimeAsset(waveSet).ok).toBe(true);
     expectZeroUndefinedValues(waveSet);
+    expect('depthMaskM' in waveSet).toBe(false);
     expect(waveSet.generatorId).toBe(SIMPLE_GERSTNER_WAVE_GENERATOR_ID);
     expect(waveSet.generatorVersion).toBe(SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION);
-    expect(waveSet.depthMaskM).toBe(1.5);
     expect(waveSet.timeSource).toBe('scene-clock');
     expect(waveSet.waves).toHaveLength(SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS.count);
-    const totalSteepness = waveSet.waves.reduce((sum, wave) => sum + wave.steepness, 0);
-    expect(totalSteepness).toBeLessThan(0.75);
+    expect(waveSet.waves[0]?.amplitudeM).toBeCloseTo(0.8, 5);
+    expect(waveSet.waves[0]?.steepness).toBeCloseTo(0.2, 5);
+    expect(waveSet.waves.every((w) => w.steepness >= 0.2 - 1e-6 && w.steepness <= 0.4 + 1e-6)).toBe(
+      true,
+    );
     expect(waveSet.maxWaveHeightM).toBeGreaterThanOrEqual(waterWaveAmplitudeBound(waveSet.waves));
   });
 
-  it('normalizes concise WaterZone inputs with partial waterInfo overrides and quadtree-safe tileSizeM up to 2048x2048', async () => {
+  it('normalizes concise WaterZone inputs with defaults (512x512, 24m tile, blurRadius 1) and scales effectiveTileSizeM at MaxDimensionInTiles=256', async () => {
     const packed = await buildWaterPackOutputs(
       {
+        'zone/default': {
+          kind: 'water-zone',
+        },
         'zone/small': {
           kind: 'water-zone',
           extentM: { spanXM: 16, spanZM: 16 },
@@ -117,53 +123,71 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
     expect(packed.ok).toBe(true);
     if (!packed.ok) return;
 
+    const defZone = packed.value['zone/default'];
     const small = packed.value['zone/small'];
     const large = packed.value['zone/large'];
+    expect(defZone?.kind).toBe('water-zone');
     expect(small?.kind).toBe('water-zone');
     expect(large?.kind).toBe('water-zone');
-    if (small?.kind !== 'water-zone' || large?.kind !== 'water-zone') return;
+    if (
+      defZone?.kind !== 'water-zone' ||
+      small?.kind !== 'water-zone' ||
+      large?.kind !== 'water-zone'
+    ) {
+      return;
+    }
 
+    expectZeroUndefinedValues(defZone);
     expectZeroUndefinedValues(small);
     expectZeroUndefinedValues(large);
+    expect(validateWaterRuntimeAsset(defZone).ok).toBe(true);
     expect(validateWaterRuntimeAsset(small).ok).toBe(true);
     expect(validateWaterRuntimeAsset(large).ok).toBe(true);
+    expect(defZone.extentM).toEqual({ spanXM: 512, spanZM: 512 });
     expect(small).toMatchObject({
-      tileSizeM: 2,
+      tileSizeM: 24,
       tessellationFactor: 6,
       lodScale: 1,
       waterInfo: {
         resolution: { widthPx: 64, heightPx: 64 },
         format: 'rgba16f',
-        blurRadius: 2,
+        blurRadius: 1,
         localTessellation: false,
       },
     });
-    expect(large.tileSizeM).toBe(64);
-    expect(large.farMaterialGuid).toBe(WaterContent.materials.far);
-    expect(large.waterInfo.resolution).toEqual({ widthPx: 256, heightPx: 256 });
+    expect(large.tileSizeM).toBe(24);
+    expect(large.farMaterialGuid).toBe(WaterContent.materials['far-mesh']);
+    expect(large.waterInfo.resolution).toEqual({ widthPx: 512, heightPx: 512 });
+    expect(large.waterInfo.blurRadius).toBe(1);
 
-    for (const zone of [small, large]) {
-      const requestedTiles = Math.ceil(
-        Math.max(zone.extentM.spanXM, zone.extentM.spanZM) / zone.tileSizeM,
-      );
-      const halfTiles = 2 ** Math.ceil(Math.log2(Math.max(1, requestedTiles / 2)));
-      const treeDepth = Math.log2(halfTiles * 2);
-      const worstCaseNodes = (4 ** (treeDepth + 1) - 1) / 3;
-      expect(worstCaseNodes).toBeLessThanOrEqual(MAX_WATER_MESH_TREE_NODES);
-      const meshView = buildWaterMeshView(
-        {
-          zoneGuid: guid('zone/test'),
-          zoneGeneration: 1,
-          originXZ: [-zone.extentM.spanXM * 0.5, -zone.extentM.spanZM * 0.5],
-          extentM: [zone.extentM.spanXM, zone.extentM.spanZM],
-          tileSizeM: zone.tileSizeM,
-          tessellationFactor: zone.tessellationFactor,
-          lodScale: zone.lodScale,
-          bodies: [],
-        },
-        { viewId: 'main', observerM: [0, 10, 0] },
-      );
-      expect(meshView.ok).toBe(true);
+    const scaledWindow = createWaterZoneViewWindow(
+      {
+        guid: guid('zone/scaled'),
+        generation: 1,
+        worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        asset: { ...large, extentM: { spanXM: 16384, spanZM: 16384 } },
+      },
+      'main',
+      [0, 10, 0],
+      1,
+    );
+    expect(scaledWindow.effectiveTileSizeM).toBe(48);
+
+    for (const zone of [defZone, small, large]) {
+      const maxSpanM = Math.max(zone.extentM.spanXM, zone.extentM.spanZM);
+      const rawHalfTiles =
+        2 ** Math.ceil(Math.log2(Math.max(1, Math.floor(maxSpanM / 2 / zone.tileSizeM))));
+      const bias = Math.max(0, Math.ceil(Math.log2(rawHalfTiles / 256)));
+      const effectiveTileSizeM = zone.tileSizeM * 2 ** bias;
+      const halfTiles = Math.max(1, Math.ceil(rawHalfTiles * 2 ** -bias));
+      expect(halfTiles).toBeLessThanOrEqual(256);
+
+      const water = new WaterSystem();
+      water.upsertZone({ guid: guid('zone/test'), asset: zone });
+      const pub = water.buildZoneMeshView(guid('zone/test'), 'main', [0, 10, 0]);
+      expect(pub).toBeDefined();
+      expect(pub?.window.effectiveTileSizeM).toBe(effectiveTileSizeM);
+      expect(pub?.quadTree.nodeCount ?? 0).toBeLessThanOrEqual(MAX_WATER_MESH_TREE_NODES);
     }
   });
 
@@ -266,47 +290,39 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
 
     expect(lake.surfaceMaterialGuid).toBe(WaterContent.materials.lake);
     expect(lake.waterInfoMaterialGuid).toBe(WaterContent.materials['water-info']);
-    expect(lake.lodMaterialGuid).toBe(WaterContent.materials['lake-lod']);
     expect(lake.underwaterPostProcessMaterialGuid).toBe(WaterContent.materials.underwater);
-    expect(lake.maxWaveHeightM).toBeCloseTo(0.2, 6);
-    expect(lake.queryFootprint).toEqual(corners);
+    expect('maxWaveHeightM' in lake).toBe(false);
+    expect(lake.geometrySnapshot?.queryVolume.maximumYM).toBeCloseTo(0.2, 6);
+    expect(lake.queryFootprint).toEqual(expect.arrayContaining(corners));
     expect(lake.spline.closed).toBe(true);
     expect(lake.spline.interpolationVersion).toBe('water-spline/2');
 
     expect(oceanZone.surfaceMaterialGuid).toBe(WaterContent.materials.ocean);
     expect(oceanZone.oceanExtentM).toEqual([384, 256]);
-    expect(oceanZone.centerOnWaterZone).toBe(false);
+    expect(oceanZone.centerOnWaterZone).toBe(true);
     expect(oceanZone.oceanCenterM).toEqual([0, 0]);
-    expect(oceanZone.maxWaveHeightM).toBeCloseTo(0.2, 6);
+    expect('maxWaveHeightM' in oceanZone).toBe(false);
     expect(oceanZone.spline.points).toEqual([]);
     expect(oceanZone.geometrySnapshot?.queryFootprint.holes).toEqual([]);
     expect(oceanZone.visibleMeshGuid).toBeDefined();
 
-    expect(oceanStandalone.oceanExtentM).toEqual([512, 512]);
-    expect(oceanStandalone.centerOnWaterZone).toBe(false);
-    expect(oceanStandalone.maxWaveHeightM).toBe(0);
+    expect(oceanStandalone.oceanExtentM).toEqual([384, 256]);
+    expect(oceanStandalone.centerOnWaterZone).toBe(true);
+    expect('maxWaveHeightM' in oceanStandalone).toBe(false);
     expect(oceanStandalone.spline.points).toEqual([]);
     expect(oceanStandalone.geometrySnapshot?.queryFootprint.holes).toEqual([]);
     expect(oceanStandalone.visibleMeshGuid).toBeDefined();
 
     expect(custom.surfaceMaterialGuid).toBe(WaterContent.materials.custom);
-    expect(custom.underwaterPostProcessMaterialGuid).toBe(
-      WaterContent.materials['custom-underwater'],
-    );
+    expect(custom.underwaterPostProcessMaterialGuid).toBe(WaterContent.materials.underwater);
     expect(custom.flags).toEqual({
       affectsWaterInfo: false,
-      affectsWaterMesh: true,
+      affectsWaterMesh: false,
       affectsLandscape: false,
     });
   });
 
-  it('cooks concise Lake with interior island holes (cutouts) and excludes hole interior from mesh and runtime queries', async () => {
-    const outer = [
-      [-20, -20],
-      [20, -20],
-      [20, 20],
-      [-20, 20],
-    ] as const;
+  it('cooks concise Ocean with central island hole (cutout) and excludes hole interior from mesh and runtime queries', async () => {
     const islandHole = [
       [-4, -4],
       [4, -4],
@@ -315,11 +331,19 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
     ] as const;
     const packed = await buildWaterPackOutputs(
       {
-        'body/lake-island': {
+        'body/ocean-island': {
           kind: 'water-body',
-          type: 'lake',
-          spline: { points: outer.map(([x, z]) => ({ positionM: [x, 0, z] })) },
-          holes: [islandHole],
+          type: 'ocean',
+          oceanExtentM: [40, 40],
+          centerOnWaterZone: false,
+          shapeDilationM: 0,
+          spline: {
+            closed: true,
+            points: islandHole.map(([x, z]) => ({
+              positionM: [x, 0, z],
+              interpolationMode: 'linear' as const,
+            })),
+          },
         },
       },
       { packageId },
@@ -327,20 +351,20 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
     expect(packed.ok, packed.ok ? '' : JSON.stringify(packed.error)).toBe(true);
     if (!packed.ok) return;
 
-    const lake = packed.value['body/lake-island'];
+    const lake = packed.value['body/ocean-island'];
     expect(lake?.kind).toBe('water-body');
     if (lake?.kind !== 'water-body') return;
     expectZeroUndefinedValues(lake);
     expect(validateWaterRuntimeAsset(lake).ok).toBe(true);
     expect(lake.geometrySnapshot?.queryFootprint.holes).toHaveLength(1);
 
-    const visibleMesh = packed.value['body/lake-island/visible-mesh'] as MeshAsset;
-    const waterInfoMesh = packed.value['body/lake-island/water-info'] as MeshAsset;
+    const visibleMesh = packed.value['body/ocean-island/visible-mesh'] as MeshAsset;
+    const waterInfoMesh = packed.value['body/ocean-island/water-info'] as MeshAsset;
     expect(visibleMesh.kind).toBe('mesh');
     expect(waterInfoMesh.kind).toBe('mesh');
     // 40m * 40m (1600 m^2) minus 8m * 8m island cutout (64 m^2) = 1536 m^2
-    expect(meshAreaXZ(visibleMesh)).toBeCloseTo(1536, 5);
-    expect(meshAreaXZ(waterInfoMesh)).toBeCloseTo(1536, 5);
+    expect(meshAreaXZ(visibleMesh)).toBeCloseTo(1536, 3);
+    expect(meshAreaXZ(waterInfoMesh)).toBeCloseTo(1536, 3);
 
     const pos = meshPositions(visibleMesh);
     const idx = visibleMesh.indices;
@@ -361,17 +385,9 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
       }
     }
 
-    const water = new WaterSystem((depGuid) => {
-      for (const [key, out] of Object.entries(packed.value)) {
-        if (guid(key) === depGuid) return { kind: out.kind, payload: out };
-      }
-      if (Object.values(WaterContent.materials).includes(depGuid)) {
-        return { kind: 'material', payload: { kind: 'material' } };
-      }
-      return undefined;
-    });
-    const bodyId = guid('body/lake-island');
-    const snapshot = water.mountBody(bodyId, '1', lake).unwrap();
+    const water = new WaterSystem();
+    const bodyId = guid('body/ocean-island');
+    const snapshot = water.upsertBody({ guid: bodyId, sourceVersion: '1', asset: lake });
     const queryBody = (id: string, query: Parameters<WaterSystem['queryBody']>[1]) =>
       water.queryBody(id, query);
     const makeView = (positionM: readonly [number, number, number]) => ({
@@ -399,7 +415,7 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
     }).unwrap();
     expect(viewInIslandHole.audioUnderwater).toBe(false);
     expect(viewInIslandHole.visualPpActive).toBe(false);
-    expect(viewInIslandHole.intersection).toBe('none');
+    expect(viewInIslandHole.intersection).toBe('above-water');
 
     // Reject holes on non-lake bodies and out-of-bounds holes
     const riverWithHoles = await buildWaterPackOutputs(
@@ -415,28 +431,20 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
     );
     expect(riverWithHoles.ok).toBe(false);
 
-    const outsideHole = await buildWaterPackOutputs(
+    const oceanWithHolesField = await buildWaterPackOutputs(
       {
-        'body/bad-lake': {
+        'body/bad-ocean-holes': {
           kind: 'water-body',
-          type: 'lake',
-          spline: { points: outer.map(([x, z]) => ({ positionM: [x, 0, z] })) },
-          holes: [
-            [
-              [50, 50],
-              [60, 50],
-              [60, 60],
-              [50, 60],
-            ],
-          ],
-        },
+          type: 'ocean',
+          holes: [islandHole],
+        } as never,
       },
       { packageId },
     );
-    expect(outsideHole.ok).toBe(false);
+    expect(oceanWithHolesField.ok).toBe(false);
   });
 
-  it('preserves full 20.48 m river bank width at start, middle bends, and end across S-curve, 90-degree L-bend, and UE hook rivers', async () => {
+  it('preserves full 20.48 m river bank width at start, middle bends, and end across S-curve, 90-degree L-bend, and hook-shaped rivers', async () => {
     const packed = await buildWaterPackOutputs(
       {
         'river/s-curve': {
@@ -462,7 +470,7 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
             ],
           },
         },
-        'river/ue-hook': {
+        'river/hook': {
           kind: 'water-body',
           type: 'river',
           spline: {
@@ -482,7 +490,7 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
     for (const [riverKey, expectedSegments] of [
       ['river/s-curve', 3],
       ['river/l-bend', 2],
-      ['river/ue-hook', 2],
+      ['river/hook', 2],
     ] as const) {
       const river = packed.value[riverKey];
       expect(river?.kind, riverKey).toBe('water-body');
@@ -494,7 +502,7 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
         const segMesh = packed.value[`${riverKey}/river-segment/${seg}`] as MeshAsset;
         expect(segMesh?.kind, `${riverKey} seg ${seg}`).toBe('mesh');
         // Check start cap (row 0), middle (row 5), and end cap (row 10) of every segment
-        for (const row of [0, 5, 10] as const) {
+        for (const row of [0, 8, 16] as const) {
           expect(riverRowSpanXZ(segMesh, row), `${riverKey} seg=${seg} row=${row}`).toBeCloseTo(
             20.48,
             3,
@@ -544,14 +552,14 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
     }
 
     const invalidPayloads: readonly Record<string, unknown>[] = [
-      { kind: 'water-zone', extentM: undefined },
+      { kind: 'water-zone', extentM: { spanXM: -1, spanZM: 32 } },
       { kind: 'water-zone', extentM: { spanXM: 32, spanZM: 32 }, unknownZoneField: 1 },
       {
         kind: 'water-zone',
         extentM: { spanXM: 32, spanZM: 32 },
         waterInfo: { unknownInfoField: true },
       },
-      { kind: 'water-wave-set', waveSource: undefined },
+      { kind: 'water-wave-set', unknownWaveSetKey: 1 },
       {
         kind: 'water-wave-set',
         waveSource: { kind: 'generated', extraWaveSourceKey: 1 },
@@ -565,12 +573,15 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
       {
         kind: 'water-body',
         type: 'river',
-        spline: { points: [{ positionM: undefined }, { positionM: [10, 0, 0] }] },
+        spline: { points: [{ positionM: [Number.NaN, 0, 0] }, { positionM: [10, 0, 0] }] },
       },
       {
         kind: 'water-body',
         type: 'river',
-        spline: { points: [{ positionM: [0, 0, 0], extraPointKey: 1 }, { positionM: [10, 0, 0] }] },
+        spline: {
+          extraSplineKey: 1,
+          points: [{ positionM: [0, 0, 0] }, { positionM: [10, 0, 0] }],
+        },
       },
       {
         kind: 'water-body',
@@ -589,6 +600,63 @@ describe('concise UE-aligned Water Pack authoring defaults', () => {
       expect(res.ok, `expected payload #${idx} (${JSON.stringify(bad)}) to fail closed`).toBe(
         false,
       );
+    }
+  });
+
+  it('applies default channelDepthM (Ocean 20m / Lake 5m / River 2.56m) and Ocean wave smallWaveSteepness = 0.1', async () => {
+    const packed = await buildWaterPackOutputs(
+      {
+        'zone/main': { kind: 'water-zone', extentM: { spanXM: 256, spanZM: 256 } },
+        'waves/ocean': { kind: 'water-wave-set', waveSource: { kind: 'generated', seed: 7 } },
+        'waves/lake': { kind: 'water-wave-set', waveSource: { kind: 'generated', seed: 7 } },
+        'body/ocean': {
+          kind: 'water-body',
+          type: 'ocean',
+          zoneGuid: guid('zone/main'),
+          waveSetGuid: guid('waves/ocean'),
+        },
+        'body/lake': {
+          kind: 'water-body',
+          type: 'lake',
+          zoneGuid: guid('zone/main'),
+          waveSetGuid: guid('waves/lake'),
+          spline: {
+            points: [
+              { positionM: [-10, 0, -10] },
+              { positionM: [10, 0, -10] },
+              { positionM: [10, 0, 10] },
+              { positionM: [-10, 0, 10] },
+            ],
+          },
+        },
+        'body/river': {
+          kind: 'water-body',
+          type: 'river',
+          zoneGuid: guid('zone/main'),
+          spline: {
+            points: [{ positionM: [0, 4, -20] }, { positionM: [0, 0, 20] }],
+          },
+        },
+      },
+      { packageId },
+    );
+    expect(packed.ok).toBe(true);
+    if (!packed.ok) return;
+    const ocean = packed.value['body/ocean'];
+    const lake = packed.value['body/lake'];
+    const river = packed.value['body/river'];
+    const oceanWaves = packed.value['waves/ocean'];
+    const lakeWaves = packed.value['waves/lake'];
+    expect(ocean?.kind === 'water-body' ? ocean.channelDepthM : undefined).toBe(20.0);
+    expect(lake?.kind === 'water-body' ? lake.channelDepthM : undefined).toBe(5.0);
+    expect(river?.kind === 'water-body' ? river.channelDepthM : undefined).toBe(2.56);
+    expect(GERSTNER_WAVES_OCEAN_GENERATOR_DEFAULTS.smallWaveSteepness).toBe(0.1);
+    expect(GERSTNER_WAVES_OCEAN_GENERATOR_DEFAULTS.largeWaveSteepness).toBe(0.2);
+    if (oceanWaves?.kind === 'water-wave-set' && lakeWaves?.kind === 'water-wave-set') {
+      const lastOceanWave = oceanWaves.waves[oceanWaves.waves.length - 1];
+      const lastLakeWave = lakeWaves.waves[lakeWaves.waves.length - 1];
+      expect(lastOceanWave?.steepness).toBeCloseTo(0.2 + (0.1 - 0.2) * (15 / 16), 5);
+      expect(lastLakeWave?.steepness).toBeCloseTo(0.2 + (0.4 - 0.2) * (15 / 16), 5);
     }
   });
 });

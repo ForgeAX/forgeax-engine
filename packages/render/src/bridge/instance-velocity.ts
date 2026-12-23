@@ -3,6 +3,7 @@ import {
   kernelMat4Multiply,
   type SceneVelocityDrawItem,
   type SkinVelBufferApi,
+  testLocalAabbAgainstFrustumCpu,
 } from '@forgeax/engine-render-kernel';
 
 const IDENTITY = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
@@ -16,14 +17,55 @@ interface MemberPose {
 
 interface Stream {
   poses?: MemberPose[];
+  visible?: VisiblePairs;
   readonly mesh: SceneVelocityDrawItem['meshId'];
   readonly pairs: Float32Array;
   buffer?: BufferId;
+  storage?: boolean;
   owner: SkinVelBufferApi | undefined;
   readonly bytes: Uint8Array;
   // Which half of each pair holds the last submitted transform.
   historyOffset: 0 | 16 | undefined;
   prepared: boolean;
+}
+
+// Never compact the history itself. A hidden member can re-enter at a different draw index.
+class VisiblePairs {
+  readonly pairs: Float32Array;
+  readonly bytes: Uint8Array;
+  count = 0;
+  changed = true;
+
+  constructor(length: number) {
+    this.pairs = new Float32Array(length);
+    this.bytes = new Uint8Array(this.pairs.buffer);
+  }
+
+  update(source: Float32Array, box: Float32Array, planes: Float32Array): void {
+    let dst = 0;
+    for (let src = 0; src < source.length; src += 32) {
+      if (
+        !testLocalAabbAgainstFrustumCpu(
+          box[0] as number,
+          box[1] as number,
+          box[2] as number,
+          box[3] as number,
+          box[4] as number,
+          box[5] as number,
+          source,
+          src,
+          planes,
+        )
+      )
+        continue;
+      for (let j = 0; j < 32; j++, dst++) {
+        const value = source[src + j] as number;
+        this.changed ||= this.pairs[dst] !== value;
+        this.pairs[dst] = value;
+      }
+    }
+    this.count = dst / 32;
+  }
 }
 
 /** Slot 1 consumes pairs of current and previous matrices in source ordinal order.
@@ -46,7 +88,9 @@ export class InstanceVelocity {
   finish(submitted: boolean): void {
     for (const [entity, state] of this.streams) {
       if (!state.prepared) {
-        this.remove(entity);
+        // Only a submitted collection can retire missing members. A failed
+        // view may be discarded again when its outer batch is cancelled.
+        if (submitted) this.remove(entity);
         continue;
       }
       if (submitted) state.historyOffset = 0;
@@ -118,16 +162,66 @@ export class InstanceVelocity {
     return poses;
   }
 
+  private prepareUpload(
+    state: Stream,
+    changed: boolean,
+    bounds?: Float32Array,
+    planes?: Float32Array,
+  ): boolean {
+    if (bounds && planes) {
+      state.visible ??= new VisiblePairs(state.pairs.length);
+      state.visible.update(state.pairs, bounds, planes);
+      const dirty = state.visible.changed;
+      if (state.visible.count > 0) state.visible.changed = false;
+      return dirty;
+    }
+    if (!state.visible) return changed;
+    delete state.visible;
+    return true;
+  }
+
+  private uploadStream(state: Stream, assets: SkinVelBufferApi, dirty: boolean, storage: boolean) {
+    const bytes = state.visible?.bytes ?? state.bytes;
+    if (storage && !state.storage) {
+      // Upgrade only after allocation succeeds. Never invalidate the old direct
+      // vertex stream or its source-ordinal pose history on a failed upgrade.
+      const next = assets.createBuffer(
+        { label: 'velocity.instances', usage: VERTEX_COPY_DST | 0x80, size: bytes.byteLength },
+        bytes,
+      );
+      if (next.ok) {
+        if (state.buffer !== undefined) assets.destroyBuffer(state.buffer);
+        state.buffer = next.value;
+        state.storage = true;
+        return;
+      }
+    }
+    if (state.buffer === undefined) {
+      const created = assets.createBuffer(
+        { label: 'velocity.instances', usage: VERTEX_COPY_DST, size: bytes.byteLength },
+        bytes,
+      );
+      if (created.ok) state.buffer = created.value;
+    } else if (dirty && !assets.writeBuffer(state.buffer, 0, bytes).ok) {
+      assets.destroyBuffer(state.buffer);
+      delete state.buffer;
+      delete state.storage;
+    }
+  }
+
   prepare(
     entity: number,
     base: SceneVelocityDrawItem,
     transforms: ArrayLike<number>,
     assets: SkinVelBufferApi | undefined,
+    bounds?: Float32Array,
+    planes?: Float32Array,
+    occludeStaticDepth = false,
   ): readonly SceneVelocityDrawItem[] {
     const count = Math.floor(transforms.length / 16);
     if (!count) return [];
     const state = this.acquireStream(entity, base.meshId, count, assets);
-    const { pairs, bytes, historyOffset } = state;
+    const { pairs, historyOffset } = state;
     let changed = false;
     let moved = false;
     for (let i = 0; i < count; i++) {
@@ -148,16 +242,14 @@ export class InstanceVelocity {
     state.prepared = true;
     const item = { ...base, writeVelocity: base.writeVelocity || moved };
     if (assets) {
-      if (state.buffer === undefined) {
-        const created = assets.createBuffer(
-          { label: 'velocity.instances', usage: VERTEX_COPY_DST, size: bytes.byteLength },
-          bytes,
-        );
-        if (created.ok) state.buffer = created.value;
-      } else if (changed && !assets.writeBuffer(state.buffer, 0, bytes).ok) {
-        assets.destroyBuffer(state.buffer);
-        delete state.buffer;
-      }
+      const dirty = this.prepareUpload(state, changed, bounds, planes);
+      if (state.visible?.count === 0) return [];
+      this.uploadStream(
+        state,
+        assets,
+        dirty,
+        occludeStaticDepth && bounds !== undefined && planes !== undefined,
+      );
       if (state.buffer !== undefined) {
         return [
           {
@@ -165,7 +257,8 @@ export class InstanceVelocity {
             currModel: IDENTITY,
             prevModel: IDENTITY,
             instanceBuf: state.buffer,
-            instanceCount: count,
+            instanceDepthBounds: occludeStaticDepth && state.storage ? bounds : undefined,
+            instanceCount: state.visible?.count ?? count,
           },
         ];
       }

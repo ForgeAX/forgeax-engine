@@ -631,8 +631,8 @@ export function computeSpotShadowMatrixReverseZ(
   near: number,
   far: number,
   outVp: Float32Array,
-  viewScratch = new Float32Array(16),
-  projScratch = new Float32Array(16),
+  viewScratch: Float32Array = new Float32Array(16),
+  projScratch: Float32Array = new Float32Array(16),
 ): Float32Array {
   const len = Math.hypot(direction[0], direction[1], direction[2]);
   const dx = len > 1e-6 ? direction[0] / len : 0;
@@ -649,6 +649,59 @@ export function computeSpotShadowMatrixReverseZ(
     position[2] + dz,
   ];
   kernelMat4LookAt(position, target, up, viewScratch);
+  kernelMat4Perspective(fovY, 1.0, safeNear, safeFar, projScratch);
+  return kernelMat4Multiply(projScratch, viewScratch, outVp);
+}
+
+/**
+ * Computes a UE 5.9-aligned wide-FOV Reverse-Z perspective shadow view-projection matrix for a
+ * `RectLight` (`kind: 'rect'`), placing the virtual apex behind the emitter along `-emitNormal`
+ * (`emitNormal = normalize(cross(halfHeightAxis, halfWidthAxis))`, matching `ltc-core.wgsl`) so
+ * the entire rectangular emitter frustum is covered cleanly without near-plane clipping.
+ */
+export function computeRectShadowMatrixReverseZ(
+  position: readonly [number, number, number],
+  halfWidthAxis: readonly [number, number, number],
+  halfWidth: number,
+  halfHeightAxis: readonly [number, number, number],
+  halfHeight: number,
+  near: number,
+  far: number,
+  outVp: Float32Array,
+  viewScratch: Float32Array = new Float32Array(16),
+  projScratch: Float32Array = new Float32Array(16),
+): Float32Array {
+  const rx = halfWidthAxis[0];
+  const ry = halfWidthAxis[1];
+  const rz = halfWidthAxis[2];
+  const ux = halfHeightAxis[0];
+  const uy = halfHeightAxis[1];
+  const uz = halfHeightAxis[2];
+  // emitNormal = cross(halfH, halfW) matches `ltc-core.wgsl`: cross(-2*halfW, +2*halfH).
+  const nx = uy * rz - uz * ry;
+  const ny = uz * rx - ux * rz;
+  const nz = ux * ry - uy * rx;
+  const nLen = Math.hypot(nx, ny, nz);
+  const dx = nLen > 1e-6 ? nx / nLen : 0;
+  const dy = nLen > 1e-6 ? ny / nLen : -1;
+  const dz = nLen > 1e-6 ? nz / nLen : 0;
+  const fovY = 2.44346; // ~140 deg wide perspective frustum matching UE 5.9 rect shadow coverage
+  const halfExtent = Math.max(0.05, halfWidth, halfHeight);
+  const backOffset = Math.max(0.1, halfExtent / Math.tan(fovY * 0.5));
+  const origin: readonly [number, number, number] = [
+    position[0] - dx * backOffset,
+    position[1] - dy * backOffset,
+    position[2] - dz * backOffset,
+  ];
+  const target: readonly [number, number, number] = [
+    origin[0] + dx,
+    origin[1] + dy,
+    origin[2] + dz,
+  ];
+  const up: readonly [number, number, number] = Math.abs(dy) > 0.95 ? [0, 0, 1] : [0, 1, 0];
+  const safeNear = Math.max(0.05, Math.min(backOffset * 0.8, near + backOffset * 0.5));
+  const safeFar = Math.max(safeNear + 0.5, backOffset + far);
+  kernelMat4LookAt(origin, target, up, viewScratch);
   kernelMat4Perspective(fovY, 1.0, safeNear, safeFar, projScratch);
   return kernelMat4Multiply(projScratch, viewScratch, outVp);
 }

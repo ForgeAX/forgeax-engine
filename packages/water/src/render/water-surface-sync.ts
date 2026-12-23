@@ -1,176 +1,195 @@
-// Synchronization of ECS `WaterBodyInstance`, `WaterZoneInstance`, and `WaterExclusionVolume`
-// onto `KernelSceneSource` using authoritative Single-Layer Water 4-BGL shaders and GPU WaterInfo.
+// SI-metric (m, m/s, m^-1) & ForgeaX RH Y-up thin surface sync orchestrator:
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterMeshSceneProxy.cpp (GetDynamicMeshElements, lines 488-705)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterMeshComponent.cpp (UpdateWaterMesh, lines 339-612)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp (UpdateGPUBuffers & SetupView, lines 107-367, 637-786)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp (UpdateWaterInfoTexture, lines 641-912)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp (GetConstantSurfaceZ/Depth/Velocity, lines 247-256, 352-358, 546-576)
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyCustomComponent.cpp (StaticMesh surface path, lines 75-134)
 
-import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
+import { runtimeAssetReference, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
-import { copyMeshAttribute } from '@forgeax/engine-geometry';
+import { deriveVertexLayoutProjection, meshAttributeWindow } from '@forgeax/engine-geometry';
+import { mat4 } from '@forgeax/engine-math';
 import {
+  CAMERA_PROJECTION_ORTHOGRAPHIC,
   Camera,
-  Layer,
   MeshFilter,
   MeshRenderer,
-  Visibility,
-  VisibilityStateValue,
 } from '@forgeax/engine-render';
+import type {
+  CustomSurfaceModelResolveContext,
+  KernelSurfaceSubsystemHost,
+} from '@forgeax/engine-render/kernel';
 import {
-  computeInterleavedBounds,
+  type BindingSetId,
   type KernelAssetApi,
-  type KernelSceneSource,
+  type KernelError,
+  type KernelGraphTextureHandle,
+  type KernelOwnedAssetApi,
+  type KernelRenderFeature,
+  type KernelRenderGraphBuilderLike,
+  type KernelResourceKey,
+  type KernelStandardMaterialCustomBinding,
+  type KernelStandardMeshInput,
+  type KernelStandardPipelineFrame,
   type KernelStandardRenderObjectInput,
-  packKernelMeshChannels,
-  setWaterAdvancedSceneExclusions,
+  type KernelStandardSubmeshInput,
+  kernelErr,
+  ok,
+  type Result,
+  type SamplerId,
+  type ShaderProgramId,
+  TEXTURE_FORMAT_RGBA8_UNORM,
+  TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureId,
-  type WaterAdvancedBody,
-  type WaterAdvancedExclusionVolume,
 } from '@forgeax/engine-render-kernel';
 import {
-  GlobalTransform,
-  Transform,
-  WaterBodyInstance,
-  WaterExclusionVolume,
-  WaterZoneInstance,
-} from '@forgeax/engine-scene';
-import type {
-  AssetHandle,
-  MaterialAsset,
-  MaterialValue,
-  MeshAsset,
-  TextureAsset,
-  WaterBodyAsset,
-  WaterWaveSetAsset,
-  WaterZoneAsset,
+  type AssetHandle,
+  type MaterialAsset,
+  type MaterialStaticSwitches,
+  type MaterialValue,
+  type MeshAsset,
+  WATER_BODY_DEFAULT_TARGET_WAVE_MASK_DEPTH_M,
 } from '@forgeax/engine-types';
-import { WATER_BODY_DEFAULT_FIXED_WATER_DEPTH_M } from '@forgeax/engine-types';
+import { WATER_MAX_FLOW_VELOCITY_MPS } from '../body-geometry.js';
+import { WaterContent } from '../content.js';
+import type { Vec3, WaterBodyAsset, WaterBodySnapshot, WaterBodyType } from '../contracts.js';
+import { createWaterMaterialAsset, type WaterMaterialKind } from '../material-family.js';
+import { transformPoint } from '../mesh-transforms.js';
 import {
-  type CookedGerstnerWave,
+  isEntityAlive,
+  readAssetHandleVersion,
+  readAttachedComponentRecord,
+  readEntityWorldMatrix,
+} from '../scene/ecs-helpers.js';
+import { WATER_NORMAL_FIELD_WGSL } from '../shaders/embedded.js';
+import type { WaterZoneSnapshot } from '../system.js';
+import {
+  buildWaterQuadTreeForWindow,
+  extractWaterFrustumFromViewProjection,
+  traverseWaterQuadTreeForView,
+  WATER_DEFAULT_LOD_SCALE,
+  WATER_DEFAULT_TESSELLATION_FACTOR,
+  WATER_UNBOUNDED_FRUSTUM,
+  type WaterBounds3D,
+  type WaterFrustum,
+  type WaterQuadTree,
+  type WaterQuadTreeBuilderBody,
+  type WaterTileMesh,
+} from '../water-mesh.js';
+import {
   type CookedGerstnerWaveSet,
-  cookGerstnerWaveSet,
-  WATER_WAVE_LWC_TILE_LENGTH_M,
+  WATER_BODY_GPU_FLAGS,
   type WaterWaveUploadBody,
-} from '../index.js';
-import type { WaterFluidBed, WaterFluidField } from './fluid-kernel-feature';
+} from '../waves.js';
+import { extractWaterZoneScaleAndAxes, type WaterZoneViewWindow } from '../zone-view-window.js';
+import type { WaterFluidField } from './fluid-kernel-feature.js';
+import type { WaterOceanFftOutput } from './ocean-fft-kernel-feature.js';
 import {
-  WATER_INFO_MAX_VELOCITY_M_PER_SEC,
-  type WaterInfoPublished,
-} from './water-info-kernel-feature';
+  type CompiledSingleLayerWaterProgramSet,
+  compileSingleLayerWaterProgramSet,
+  isSingleLayerWaterMaterialAsset,
+  packSingleLayerWaterMaterialParameters,
+  type RegisterSingleLayerWaterProgramKeys,
+  registerSingleLayerWaterProgramSet,
+  SINGLE_LAYER_WATER_KERNEL_QUEUE,
+  type SingleLayerWaterSurfaceModelProvider,
+  type SlwVertexFactoryMode,
+  WATER_SLW_USER_BINDING_SLOTS,
+} from './slw-material-lowering.js';
+import type { WaterInfoPublished } from './water-info-kernel-feature.js';
 import {
-  boundsXZOverlap,
-  buildSubdividedOceanGridMesh,
-  clipWaterMeshByHigherBodies,
-  computeWaterBodyRenderPriority,
-  extractBodyWorldFootprint,
-  type WaterBodyWorldFootprint,
-  type WorldBoundsXZ,
-} from './water-overlap-clip.js';
+  type CollectedWaterBodyRecord,
+  type CollectedWaterZoneRecord,
+  type WaterRenderFrameSnapshot,
+  WaterRenderWorldCollector,
+} from './water-render-world-collector.js';
 import {
-  buildWaterSlw4BglShader,
-  WATER_MATERIAL_COMPACT_FALLBACK_LAYOUT,
-  WATER_MATERIAL_FRAME_LAYOUT,
-  WATER_SLW_EXTRA_VEC4_COUNT,
-  WATER_SLW_MAX_EXCLUSION_OBBS,
+  WATER_EXCLUSION_VOLUME_STRIDE_BYTES,
+  WATER_MESH_INSTANCE_STRIDE_BYTES,
   type WaterDrawSurfaceTextures,
   type WaterInfoDescriptorInput,
-  WaterKernelMaterialFramePool,
-} from './wave-material';
+  type WaterKernelMaterialFramePool,
+  type WaterMaterialDrawSliceInput,
+  type WaterSimDescriptorInput,
+} from './wave-material.js';
 
-export const WATER_DEFAULT_FOAM_TEX_KEY = 'ecs.water:default-porous-foam';
-export const WATER_DEFAULT_NORMAL_TEX_KEY = 'ecs.water:default-ripple-normal';
-export const WATER_DEFAULT_BATHY_TEX_KEY = 'ecs.water:default-bathymetry';
+export const WATER_PROCEDURAL_BAKE_KERNEL_FEATURE = 'kernel.water-procedural-bake' as const;
 
-const WATER_SYNTHETIC_ENTITY_BASE = 0x3400_0000;
-const WATER_SHADER_SLOT = 'ecs.water:slw-4bgl';
-const WATER_SHADER_COMPACT_SLOT = 'ecs.water:slw-4bgl-compact';
-const FLUID_GRID_VEC4_SLOT = 14;
-const OCEAN_PARAMS_VEC4_SLOT = 15;
-const OCEAN_ORIGIN_VEC4_SLOT = 16;
-const EXCLUSION_OBB_FIRST_VEC4_SLOT = 17;
-const OCEAN_CLIPMAP_SNAP_VEC4_SLOT = 29;
-const OCEAN_CLIPMAP_META_VEC4_SLOT = 30;
-const OCEAN_CLIPMAP_HALF_CELLS = 64;
-const OCEAN_CLIPMAP_RING_COUNT = 5;
-const IDENTITY_MATRIX4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-const SCRATCH_OBB_AFFINE = new Float32Array(12);
+/**
+ * Disjoint derived entity ID range for Water surface draws (>= 0x4000_0000), isolated from
+ * ECS entities (< 0x2000_0000), Glyphs (0x2000_0000), and Terrain/Points (0x3000_0000).
+ */
+export const WATER_DERIVED_ENTITY_BASE = 0x4000_0000;
 
-// Cellular sea-foam Worley ridge octaves [cellCount, seed, weight] (matches UE 5.9 T_Water_Foam
-// lacy bubble-web ridges with genuinely open dark water pores inside cells).
-const DEFAULT_FOAM_OCTAVES = [
-  [8, 17, 0.44],
-  [19, 53, 0.34],
-  [39, 101, 0.24],
-  [73, 193, 0.14],
-] as const;
+/**  WaterZoneActor.cpp:771-775: FallbackDepth = 3000.0 cm -> 30.0 m when WaterInfo is absent. */
+const DEFAULT_ZONE_GROUND_FALLBACK_DEPTH_M = 30.0;
 
-// Periodic isotropic multi-octave FBM octaves [cellCount, seed, amplitude] for broadband capillary ripples.
-const DEFAULT_CAPILLARY_OCTAVES = [
-  [6, 17, 0.45],
-  [12, 43, 0.28],
-  [24, 89, 0.16],
-  [48, 151, 0.08],
-  [96, 227, 0.03],
-] as const;
+/** GPUTextureUsage: RENDER_ATTACHMENT (0x10) | TEXTURE_BINDING (0x04) | COPY_DST (0x02) | COPY_SRC (0x01). */
+const PROCEDURAL_DETAIL_TEXTURE_USAGE = 0x10 | 0x04 | 0x02 | 0x01;
 
-const FALLBACK_GERSTNER_SPECS = [
-  [0.88, 0.47, 0.34, 26.0, 0.28],
-  [0.95, 0.31, 0.24, 17.5, 0.24],
-  [0.76, 0.65, 0.17, 11.2, 0.21],
-  [0.98, -0.18, 0.11, 7.1, 0.18],
-  [0.58, 0.81, 0.08, 4.3, 0.15],
-  [-0.35, 0.94, 0.06, 2.7, 0.12],
-] as const;
+/** GPUTextureUsage: RENDER_ATTACHMENT (0x10) | TEXTURE_BINDING (0x04) | COPY_DST (0x02). */
+const NEUTRAL_WATER_INFO_TEXTURE_USAGE = 0x10 | 0x04 | 0x02;
 
-type ScalarFieldSpec = readonly [name: string, fallback: number, min?: number];
+const DETAIL_TEXTURE_SIZE_PX = 512;
+const DETAIL_TEXTURE_MIP_COUNT = 10;
+const NOISE_TEXTURE_SIZE_PX = 128;
+const NOISE_TEXTURE_MIP_COUNT = 8;
+const DEFAULT_NEAR_PLANE_CORNER_DISTANCE_M = 0.15;
 
-const SLW_SCALAR_QUAD_SLOTS: readonly (readonly [
-  slot: number,
-  x: ScalarFieldSpec,
-  y: ScalarFieldSpec,
-  z: ScalarFieldSpec,
-  w: ScalarFieldSpec,
-])[] = [
-  [
-    4,
-    ['roughness', 0.02],
-    ['fresnelRoughness', 0.12],
-    ['refractionPixelNormalStrength', 1.15],
-    ['normalTilingM', 5.12, 0.5],
-  ],
-  [
-    5,
-    ['distantNormalTilingM', 120.0, 1.0],
-    ['normalSpeed', 0.75],
-    ['normalStrength', 0.25],
-    ['distantNormalStrength', 0.06],
-  ],
-  [
-    6,
-    ['foamTilingM', 14.0, 1.0],
-    ['refractionDepthBias', 0.0],
-    ['foamAmount', 0.85],
-    ['foamRoughness', 0.42],
-  ],
-  [
-    10,
-    ['sceneDepthFoamAmount', 0.35],
-    ['sceneDepthFoamWidthM', 0.45, 0.05],
-    ['foamHeightBias', 0.0],
-    ['foamContrast', 1.15, 0.15],
-  ],
-  [
-    11,
-    ['foamPower', 0.85, 0.1],
-    ['foamBoost', 1.2, 0.0],
-    ['normalFarStartM', 65.0, 4.0],
-    ['normalFarRangeM', 200.0, 8.0],
-  ],
-];
+const IDENTITY_MATRIX_NUMBERS: readonly number[] = Object.freeze([
+  1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+]);
+const IDENTITY_MATRIX_F32 = new Float32Array(IDENTITY_MATRIX_NUMBERS);
+
+const PROCEDURAL_BAKE_FULLSCREEN_VS_WGSL = `
+struct WaterProceduralBakeVertexOut {
+  @builtin(position) clipPosition: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_water_procedural_bake(@builtin(vertex_index) vertexIndex: u32) -> WaterProceduralBakeVertexOut {
+  let clipX = select(-1.0, 3.0, vertexIndex == 1u);
+  let clipY = select(-1.0, 3.0, vertexIndex == 2u);
+  var output: WaterProceduralBakeVertexOut;
+  output.clipPosition = vec4<f32>(clipX, clipY, 0.0, 1.0);
+  output.uv = vec2<f32>(clipX * 0.5 + 0.5, 0.5 - clipY * 0.5);
+  return output;
+}
+`;
+
+const CLEAN_NORMAL_FIELD_WGSL = [
+  PROCEDURAL_BAKE_FULLSCREEN_VS_WGSL,
+  WATER_NORMAL_FIELD_WGSL.replace(/^\s*#define_import_path[^\n]*$/gm, ''),
+].join('\n\n');
+
+export interface WaterProceduralTextures {
+  readonly tilingNormalHeight: TextureId;
+  readonly riverFlowNormal: TextureId;
+  readonly foamTiled: TextureId;
+  readonly lowResNoise: TextureId;
+  readonly neutralWaterInfo: TextureId;
+  readonly linearRepeatSampler: SamplerId;
+}
+
+export interface WaterProceduralBakeFeatureHandle {
+  readonly featureName: string;
+  readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
+  ensureResources(): WaterProceduralTextures | undefined;
+  needsBake(): boolean;
+  markSubmitted(): void;
+  resetForDeviceLoss(): void;
+  clear(): void;
+  dispose(): void;
+}
 
 export interface WaterRegistryLike {
-  findByGuid?(guid: string): AssetHandle | undefined;
-  revision(
+  revision?(
     handle: AssetHandle,
   ): { readonly ok: true; readonly value: number } | { readonly ok: false };
-  snapshot(handle: AssetHandle):
+  snapshot?(handle: AssetHandle):
     | {
         readonly ok: true;
         readonly value: {
@@ -183,24 +202,18 @@ export interface WaterRegistryLike {
     | { readonly ok: false };
 }
 
-export function resolveWaterRegistryGuid(
-  registry: WaterRegistryLike,
-  guid: string,
-): AssetHandle | undefined {
-  if (!guid) return undefined;
-  return (
-    runtimeAssetReference(
-      registry as unknown as Parameters<typeof runtimeAssetReference>[0],
-      guid,
-    ) ?? registry.findByGuid?.(guid)
-  );
-}
-
 export function readWaterRegistryAsset<T>(
-  registry: WaterRegistryLike,
-  handle: AssetHandle,
+  registry: WaterRegistryLike | NonNullable<World['assets']>,
+  handle: AssetHandle | number,
 ): T | undefined {
-  const snapshotResult = registry.snapshot(handle);
+  const direct = runtimeAssets(registry as object, 'direct-snapshot');
+  if (direct !== undefined) {
+    const resolved = direct.resolveStoredAsset<T>(Number(handle));
+    return resolved.ok ? resolved.value : undefined;
+  }
+  const snapFn = (registry as WaterRegistryLike).snapshot;
+  if (typeof snapFn !== 'function') return undefined;
+  const snapshotResult = snapFn.call(registry, handle as AssetHandle);
   if (!snapshotResult.ok) return undefined;
   try {
     const readResult = snapshotResult.value.read<T>(Number(handle));
@@ -210,2637 +223,2920 @@ export function readWaterRegistryAsset<T>(
   }
 }
 
-function hashGridCell2D(cellX: number, cellY: number, seed: number): number {
-  let state =
-    (Math.imul(cellX, 374761393) + Math.imul(cellY, 668265263) + Math.imul(seed, 1442695041)) | 0;
-  state = Math.imul(state ^ (state >>> 13), 1274126177);
-  return ((state ^ (state >>> 16)) >>> 0) / 4294967295;
+interface ProceduralBakeTargetSpec {
+  readonly key: 'tilingNormalHeight' | 'riverFlowNormal' | 'foamTiled' | 'lowResNoise';
+  readonly passName: string;
+  readonly fragmentEntry: string;
+  readonly sizePx: number;
+  readonly mipLevelCount: number;
+  readonly readsScalarFields: boolean;
 }
 
-function evaluatePeriodicWorleyF1(u: number, v: number, cellCount: number, seed: number): number {
-  const sampleX = u * cellCount;
-  const sampleY = v * cellCount;
-  const baseCellX = Math.floor(sampleX);
-  const baseCellY = Math.floor(sampleY);
-  let nearestDistance = 8;
+const PROCEDURAL_SCALAR_PASS_NAME = 'water-bake-scalar-fields' as const;
 
-  for (let offsetY = -1; offsetY <= 1; offsetY++) {
-    const wrappedY = (((baseCellY + offsetY) % cellCount) + cellCount) % cellCount;
-    for (let offsetX = -1; offsetX <= 1; offsetX++) {
-      const wrappedX = (((baseCellX + offsetX) % cellCount) + cellCount) % cellCount;
-      const featureX = baseCellX + offsetX + hashGridCell2D(wrappedX, wrappedY, seed);
-      const featureY = baseCellY + offsetY + hashGridCell2D(wrappedX, wrappedY, seed + 97);
-      nearestDistance = Math.min(
-        nearestDistance,
-        Math.hypot(featureX - sampleX, featureY - sampleY),
-      );
-    }
-  }
-  return Math.min(1, nearestDistance);
-}
+const PROCEDURAL_BAKE_SPECS: readonly ProceduralBakeTargetSpec[] = Object.freeze([
+  {
+    key: 'tilingNormalHeight',
+    passName: 'water-bake-tiling-normal',
+    fragmentEntry: 'fs_water_normal_from_scalar',
+    sizePx: DETAIL_TEXTURE_SIZE_PX,
+    mipLevelCount: DETAIL_TEXTURE_MIP_COUNT,
+    readsScalarFields: true,
+  },
+  {
+    key: 'riverFlowNormal',
+    passName: 'water-bake-flow-normal',
+    fragmentEntry: 'fs_water_flow_normal_from_scalar',
+    sizePx: DETAIL_TEXTURE_SIZE_PX,
+    mipLevelCount: DETAIL_TEXTURE_MIP_COUNT,
+    readsScalarFields: true,
+  },
+  {
+    key: 'foamTiled',
+    passName: 'water-bake-foam-field',
+    fragmentEntry: 'fs_water_foam_from_scalar',
+    sizePx: DETAIL_TEXTURE_SIZE_PX,
+    mipLevelCount: DETAIL_TEXTURE_MIP_COUNT,
+    readsScalarFields: true,
+  },
+  {
+    key: 'lowResNoise',
+    passName: 'water-bake-low-res-noise',
+    fragmentEntry: 'fs_water_low_res_noise',
+    sizePx: NOISE_TEXTURE_SIZE_PX,
+    mipLevelCount: NOISE_TEXTURE_MIP_COUNT,
+    readsScalarFields: false,
+  },
+]);
 
-export function buildDefaultPorousFoamRgba(size = 256): Uint8Array {
-  const rgba = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    const v = (y + 0.5) / size;
-    for (let x = 0; x < size; x++) {
-      const u = (x + 0.5) / size;
-      // Cellular Worley F1 is small at cell centers (dark open-water pores) and peaks along cell
-      // boundaries (bright lacy sea-foam filaments), matching UE 5.9 T_Water_Foam porous structure.
-      let webSignal = 0;
-      for (const [cells, seed, weight] of DEFAULT_FOAM_OCTAVES) {
-        const f1 = evaluatePeriodicWorleyF1(u, v, cells, seed);
-        const ridge = Math.min(1, Math.max(0, (f1 - 0.18) / 0.58));
-        webSignal += ridge * ridge * weight;
-      }
-      const clampedWeb = Math.min(1, Math.max(0, webSignal));
-      const luminanceByte = Math.round(Math.min(1, Math.max(0, clampedWeb ** 1.15)) * 255);
-      const offset = (y * size + x) * 4;
-      rgba[offset] = luminanceByte;
-      rgba[offset + 1] = luminanceByte;
-      rgba[offset + 2] = luminanceByte;
-      rgba[offset + 3] = 255;
-    }
-  }
-  return rgba;
-}
-
-function evaluatePeriodicSmoothNoise(u: number, v: number, cells: number, seed: number): number {
-  const x = u * cells;
-  const y = v * cells;
-  const ix = Math.floor(x);
-  const iy = Math.floor(y);
-  const fx = x - ix;
-  const fy = y - iy;
-  const sx = fx * fx * (3 - 2 * fx);
-  const sy = fy * fy * (3 - 2 * fy);
-  const x0 = ((ix % cells) + cells) % cells;
-  const x1 = (x0 + 1) % cells;
-  const y0 = ((iy % cells) + cells) % cells;
-  const y1 = (y0 + 1) % cells;
-  const a = hashGridCell2D(x0, y0, seed);
-  const b = hashGridCell2D(x1, y0, seed);
-  const c = hashGridCell2D(x0, y1, seed);
-  const d = hashGridCell2D(x1, y1, seed);
-  return (a + (b - a) * sx) * (1 - sy) + (c + (d - c) * sx) * sy;
-}
-
-export function buildDefaultWaterNormalRgba(size = 256): Uint8Array {
-  const heights = new Float32Array(size * size);
-  for (let y = 0; y < size; y++) {
-    const v = y / size;
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
-      let h = 0;
-      for (const [cells, seed, amp] of DEFAULT_CAPILLARY_OCTAVES) {
-        h += (evaluatePeriodicSmoothNoise(u, v, cells, seed) * 2 - 1) * amp;
-      }
-      heights[y * size + x] = h;
-    }
-  }
-  const rgba = new Uint8Array(size * size * 4);
-  const slopeScale = size * 0.045;
-  for (let y = 0; y < size; y++) {
-    const ym = (y - 1 + size) % size;
-    const yp = (y + 1) % size;
-    for (let x = 0; x < size; x++) {
-      const xm = (x - 1 + size) % size;
-      const xp = (x + 1) % size;
-      const slopeX = ((heights[y * size + xp] ?? 0) - (heights[y * size + xm] ?? 0)) * slopeScale;
-      const slopeY = ((heights[yp * size + x] ?? 0) - (heights[ym * size + x] ?? 0)) * slopeScale;
-      const invLen = 1 / (Math.hypot(slopeX, slopeY, 1) || 1);
-      const offset = (y * size + x) * 4;
-      rgba[offset] = Math.round((-slopeX * invLen * 0.5 + 0.5) * 255);
-      rgba[offset + 1] = Math.round((-slopeY * invLen * 0.5 + 0.5) * 255);
-      rgba[offset + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
-      rgba[offset + 3] = 255;
-    }
-  }
-  return rgba;
-}
-
-interface OceanClipmapSpec {
-  readonly centerX: number;
-  readonly centerZ: number;
-  readonly baseCellM: number;
-  readonly maxWaveHalfM: number;
-}
-
-function resolveOceanClipmapBaseCellM(targetCellM: number): number {
-  const scaled = Math.max(0.5, Math.min(2.0, targetCellM * 0.55));
-  return 2 ** Math.floor(Math.log2(scaled));
-}
-
-function snapClipmapPerimeterIndex(index: number, onOuterEdge: boolean): number {
-  if (!onOuterEdge || (index & 1) === 0) return index;
-  return index > 0 ? index - 1 : index + 1;
-}
-
-function writeClipmapVertex(
-  vertices: Float32Array,
-  vertexIndex: number,
-  x: number,
-  y: number,
-  z: number,
-  uvX: number,
-  uvY: number,
-): void {
-  const offset = vertexIndex * 12;
-  vertices[offset] = x;
-  vertices[offset + 1] = y;
-  vertices[offset + 2] = z;
-  vertices[offset + 4] = 1;
-  vertices[offset + 6] = uvX;
-  vertices[offset + 7] = uvY;
-  vertices[offset + 8] = 1;
-  vertices[offset + 11] = 1;
-}
-
-function pushNonDegenerateTri(
-  indices: number[],
-  vertices: Float32Array,
-  a: number,
-  b: number,
-  c: number,
-): void {
-  const ax = vertices[a * 12];
-  const az = vertices[a * 12 + 2];
-  const bx = vertices[b * 12];
-  const bz = vertices[b * 12 + 2];
-  const cx = vertices[c * 12];
-  const cz = vertices[c * 12 + 2];
-  if ((ax === bx && az === bz) || (bx === cx && bz === cz) || (ax === cx && az === cz)) return;
-  indices.push(a, b, c);
-}
-
-function appendClipmapRingQuads(
-  indices: number[],
-  vertices: Float32Array,
-  baseVertex: number,
-  halfCells: number,
-  holeHalfCells: number,
-): void {
-  const side = halfCells * 2 + 1;
-  for (let iz = -halfCells; iz < halfCells; iz++) {
-    for (let ix = -halfCells; ix < halfCells; ix++) {
-      if (
-        holeHalfCells > 0 &&
-        ix >= -holeHalfCells &&
-        ix < holeHalfCells &&
-        iz >= -holeHalfCells &&
-        iz < holeHalfCells
-      ) {
-        continue;
-      }
-      const row0 = baseVertex + (iz + halfCells) * side + (ix + halfCells);
-      const tl = row0;
-      const tr = row0 + 1;
-      const bl = row0 + side;
-      const br = bl + 1;
-      if (ix >= 0 === iz >= 0) {
-        pushNonDegenerateTri(indices, vertices, tl, bl, br);
-        pushNonDegenerateTri(indices, vertices, tl, br, tr);
-      } else {
-        pushNonDegenerateTri(indices, vertices, tl, bl, tr);
-        pushNonDegenerateTri(indices, vertices, tr, bl, br);
-      }
-    }
-  }
-}
-
-function perimeterLoopCoord(step: number, halfSegments: number): readonly [number, number] {
-  const sideLen = halfSegments * 2;
-  const edge = Math.floor(step / sideLen);
-  const t = (step - edge * sideLen) / halfSegments - 1;
-  if (edge === 0) return [t, -1];
-  if (edge === 1) return [1, t];
-  if (edge === 2) return [-t, 1];
-  return [-1, -t];
-}
-
-function buildConcentricOceanClipmapMesh(
-  waterY: number,
-  baseCellM: number,
-): {
-  readonly vertices: Float32Array;
-  readonly indices: Uint32Array;
-  readonly maxWaveHalfM: number;
-} {
-  const halfCells = OCEAN_CLIPMAP_HALF_CELLS;
-  const holeHalf = halfCells >> 1;
-  const side = halfCells * 2 + 1;
-  const ringVertCount = side * side;
-  const skirtSteps = holeHalf * 8;
-  const totalVerts = OCEAN_CLIPMAP_RING_COUNT * ringVertCount + skirtSteps * 2;
-  const vertices = new Float32Array(totalVerts * 12);
-  const indexList: number[] = [];
-
-  for (let ring = 0; ring < OCEAN_CLIPMAP_RING_COUNT; ring++) {
-    const cellM = baseCellM * (1 << ring);
-    const ringKind = ring < OCEAN_CLIPMAP_RING_COUNT - 1 ? 0 : 1;
-    const baseVertex = ring * ringVertCount;
-    for (let iz = -halfCells; iz <= halfCells; iz++) {
-      const onEdgeZ = Math.abs(iz) === halfCells;
-      for (let ix = -halfCells; ix <= halfCells; ix++) {
-        const sx = snapClipmapPerimeterIndex(ix, onEdgeZ);
-        const sz = snapClipmapPerimeterIndex(iz, Math.abs(ix) === halfCells);
-        const vIdx = baseVertex + (iz + halfCells) * side + (ix + halfCells);
-        writeClipmapVertex(vertices, vIdx, sx * cellM, waterY, sz * cellM, cellM, ringKind);
-      }
-    }
-    appendClipmapRingQuads(indexList, vertices, baseVertex, halfCells, ring === 0 ? 0 : holeHalf);
-  }
-
-  const maxCellM = baseCellM * (1 << (OCEAN_CLIPMAP_RING_COUNT - 1));
-  const maxWaveHalfM = halfCells * maxCellM;
-  const skirtBase = OCEAN_CLIPMAP_RING_COUNT * ringVertCount;
-  for (let step = 0; step < skirtSteps; step++) {
-    const [nx, nz] = perimeterLoopCoord(step, holeHalf);
-    writeClipmapVertex(
-      vertices,
-      skirtBase + step * 2,
-      nx * maxWaveHalfM,
-      waterY,
-      nz * maxWaveHalfM,
-      maxCellM,
-      1,
-    );
-    writeClipmapVertex(vertices, skirtBase + step * 2 + 1, nx, waterY, nz, maxCellM * 4, 2);
-  }
-  for (let step = 0; step < skirtSteps; step++) {
-    const next = (step + 1) % skirtSteps;
-    const inner0 = skirtBase + step * 2;
-    const outer0 = inner0 + 1;
-    const inner1 = skirtBase + next * 2;
-    const outer1 = inner1 + 1;
-    indexList.push(inner0, inner1, outer0, inner1, outer1, outer0);
-  }
-  return { vertices, indices: Uint32Array.from(indexList), maxWaveHalfM };
-}
-
-function invertWorldPointXZ(
-  matrix: ArrayLike<number>,
-  worldPos: readonly [number, number, number],
-  out: [number, number],
-): void {
-  const dx = worldPos[0] - Number(matrix[12]);
-  const dy = worldPos[1] - Number(matrix[13]);
-  const dz = worldPos[2] - Number(matrix[14]);
-  const m00 = Number(matrix[0]);
-  const m01 = Number(matrix[1]);
-  const m02 = Number(matrix[2]);
-  const m20 = Number(matrix[8]);
-  const m21 = Number(matrix[9]);
-  const m22 = Number(matrix[10]);
-  const sx2 = m00 * m00 + m01 * m01 + m02 * m02;
-  const sz2 = m20 * m20 + m21 * m21 + m22 * m22;
-  out[0] = sx2 > 1e-12 ? (dx * m00 + dy * m01 + dz * m02) / sx2 : dx;
-  out[1] = sz2 > 1e-12 ? (dx * m20 + dy * m21 + dz * m22) / sz2 : dz;
-}
-
-function extractTextureAssetHandle(
-  rawValue: MaterialValue | null | undefined,
-  registry: WaterRegistryLike,
-): AssetHandle | undefined {
-  if (typeof rawValue === 'string' && rawValue.length > 0) {
-    return resolveWaterRegistryGuid(registry, rawValue);
-  }
-  if (
-    rawValue &&
-    typeof rawValue === 'object' &&
-    !Array.isArray(rawValue) &&
-    'texture' in rawValue
-  ) {
-    const nested = rawValue.texture;
-    if (typeof nested === 'number') return nested > 0 ? nested : undefined;
-    if (typeof nested === 'string' && nested.length > 0) {
-      return resolveWaterRegistryGuid(registry, nested);
-    }
-  }
-  return undefined;
-}
-
-export function ensureWaterTextureRef(
-  source: KernelSceneSource,
-  registry: WaterRegistryLike,
-  rawValue: MaterialValue | null | undefined,
-  uploadedRevisions: Map<number, number>,
-): string | undefined {
-  const handle = extractTextureAssetHandle(rawValue, registry);
-  const handleId = handle === undefined ? 0 : Number(handle);
-  if (handle === undefined || handleId <= 0) return undefined;
-  const revisionResult = registry.revision(handle);
-  if (!revisionResult.ok) return undefined;
-  const textureKey = `ecs.water.tex:${handleId}`;
-  if (uploadedRevisions.get(handleId) === revisionResult.value) return textureKey;
-
-  const textureAsset = readWaterRegistryAsset<TextureAsset>(registry, handle);
-  if (textureAsset?.kind !== 'texture' || textureAsset.data.byteLength < 4) return undefined;
-  source.removeTexture(textureKey);
-  const uploaded = source.ensureTexture({
-    key: textureKey,
-    width: textureAsset.shape.extent.width,
-    height: textureAsset.shape.extent.height,
-    data: textureAsset.data,
-    srgb: textureAsset.colorSpace === 'srgb',
+function registerProceduralBakeShader(
+  assets: KernelAssetApi,
+  fragmentEntryPoint: string,
+  format: 'rgba8unorm' | 'rgba16float',
+  label: string,
+): Result<ShaderProgramId, KernelError> {
+  return assets.registerShaderProgram({
+    code: CLEAN_NORMAL_FIELD_WGSL,
+    vertexEntryPoint: 'vs_water_procedural_bake',
+    fragmentEntryPoint,
+    layoutFamilyId: 0,
+    colorFormats: [format],
+    colorTargets: [{ format }],
+    label,
   });
-  if (!uploaded.ok) return undefined;
-  uploadedRevisions.set(handleId, revisionResult.value);
-  return textureKey;
 }
 
-export interface ResolvedBodyCookedWaves {
-  readonly waves: readonly CookedGerstnerWave[];
-  readonly waveSet: CookedGerstnerWaveSet;
-  readonly waveSetGuid: string | undefined;
-  readonly supportsWaves: boolean;
-  readonly depthMaskM: number;
-  readonly rev: number;
-}
-
-const fallbackWaveSetCache = new Map<number, CookedGerstnerWaveSet>();
-const authoredWaveSetCache = new WeakMap<
-  WaterRegistryLike,
-  Map<string, { readonly revision: number; readonly result: ResolvedBodyCookedWaves }>
->();
-
-function getCachedFallbackWaveSet(maxWaveHeightM: number): CookedGerstnerWaveSet {
-  const heightScale = Math.max(0.02, Math.min(2.5, maxWaveHeightM));
-  const cacheKey = Math.round(heightScale * 1e6);
-  const cached = fallbackWaveSetCache.get(cacheKey);
-  if (cached !== undefined) return cached;
-
-  let boundHeightM = 1e-4;
-  const waves = FALLBACK_GERSTNER_SPECS.map(([dirX, dirZ, ampRatio, wavelengthM, steepness]) => {
-    const len = Math.hypot(dirX, dirZ) || 1;
-    const amplitudeM = ampRatio * heightScale;
-    boundHeightM += amplitudeM;
-    return {
-      directionXZ: [dirX / len, dirZ / len] as const,
-      amplitudeM,
-      wavelengthM,
-      steepness,
-    };
-  });
-  const cooked = cookGerstnerWaveSet({
-    kind: 'water-wave-set',
-    sourceMode: 'predefined',
-    inputDigest: cacheKey.toString(16).padStart(64, '0'),
-    maxWaveHeightM: boundHeightM,
-    depthMaskM: 4.0,
-    timeSource: 'scene-clock',
-    waves,
-  });
-  const resolved: CookedGerstnerWaveSet = cooked.ok
-    ? cooked.value
-    : Object.freeze({
-        inputDigest: '0'.repeat(64),
-        waves: Object.freeze([]),
-        depthMaskM: 4.0,
-        maxWaveHeightM: 0,
-        timeSource: 'scene-clock' as const,
-      });
-  fallbackWaveSetCache.set(cacheKey, resolved);
-  return resolved;
-}
-
-export function resolveBodyCookedWaves(
-  registry: WaterRegistryLike,
-  body: WaterBodyAsset,
-): ResolvedBodyCookedWaves {
-  if (body.type !== 'river' && body.waveSetGuid) {
-    const handle = resolveWaterRegistryGuid(registry, body.waveSetGuid);
-    if (handle !== undefined) {
-      const revisionResult = registry.revision(handle);
-      const revision = revisionResult.ok ? revisionResult.value : 1;
-      let registryCache = authoredWaveSetCache.get(registry);
-      if (!registryCache) {
-        registryCache = new Map();
-        authoredWaveSetCache.set(registry, registryCache);
-      }
-      const cached = registryCache.get(body.waveSetGuid);
-      if (cached?.revision === revision) return cached.result;
-
-      const waveAsset = readWaterRegistryAsset<WaterWaveSetAsset>(registry, handle);
-      const cooked =
-        waveAsset?.kind === 'water-wave-set' ? cookGerstnerWaveSet(waveAsset) : undefined;
-      if (cooked?.ok) {
-        const result: ResolvedBodyCookedWaves = Object.freeze({
-          waves: cooked.value.waves,
-          waveSet: cooked.value,
-          waveSetGuid: body.waveSetGuid,
-          supportsWaves: cooked.value.waves.length > 0,
-          depthMaskM: cooked.value.depthMaskM,
-          rev: revision,
-        });
-        registryCache.set(body.waveSetGuid, { revision, result });
-        return result;
-      }
+function allocateProceduralBakeTargetResources(
+  assets: KernelAssetApi,
+  programs: Map<ProceduralBakeTargetSpec['key'], ShaderProgramId>,
+): Map<ProceduralBakeTargetSpec['key'], TextureId> | undefined {
+  const createdTextures = new Map<ProceduralBakeTargetSpec['key'], TextureId>();
+  for (const spec of PROCEDURAL_BAKE_SPECS) {
+    const programRes = registerProceduralBakeShader(
+      assets,
+      spec.fragmentEntry,
+      'rgba8unorm',
+      `water.procedural.${spec.key}.program`,
+    );
+    if (!programRes.ok) {
+      for (const texId of createdTextures.values()) assets.destroyTexture(texId);
+      return undefined;
     }
-  }
+    programs.set(spec.key, programRes.value);
 
-  const fallbackHeightM =
-    body.type === 'river'
-      ? Math.min(0.06, body.maxWaveHeightM ?? 0.04)
-      : (body.maxWaveHeightM ?? 0.28);
-  const waveSet = getCachedFallbackWaveSet(fallbackHeightM);
-  const supportsWaves = waveSet.waves.length > 0;
-  return {
-    waves: waveSet.waves,
-    waveSet,
-    waveSetGuid: supportsWaves ? `fallback-waveset:${waveSet.inputDigest}` : undefined,
-    supportsWaves,
-    depthMaskM: waveSet.depthMaskM,
-    rev: 0,
-  };
-}
-
-export interface WaterSlwExclusionBoxInput {
-  readonly worldMatrixM: ArrayLike<number>;
-  readonly centerM: readonly [number, number, number];
-  readonly halfExtentsM: readonly [number, number, number];
-}
-
-export function packExclusionObbAffineRows(
-  out: Float32Array,
-  floatOffset: number,
-  box: WaterSlwExclusionBoxInput,
-): boolean {
-  const matrix = box.worldMatrixM;
-  const [halfX, halfY, halfZ] = box.halfExtentsM;
-  if (matrix.length < 16 || !(halfX > 1e-6 && halfY > 1e-6 && halfZ > 1e-6)) return false;
-
-  const a00 = Number(matrix[0]) * halfX;
-  const a10 = Number(matrix[1]) * halfX;
-  const a20 = Number(matrix[2]) * halfX;
-  const a01 = Number(matrix[4]) * halfY;
-  const a11 = Number(matrix[5]) * halfY;
-  const a21 = Number(matrix[6]) * halfY;
-  const a02 = Number(matrix[8]) * halfZ;
-  const a12 = Number(matrix[9]) * halfZ;
-  const a22 = Number(matrix[10]) * halfZ;
-
-  const c00 = a11 * a22 - a21 * a12;
-  const c01 = a21 * a02 - a01 * a22;
-  const c02 = a01 * a12 - a11 * a02;
-  const det = a00 * c00 + a10 * c01 + a20 * c02;
-  if (!Number.isFinite(det) || Math.abs(det) <= 1e-12) return false;
-
-  const invDet = 1 / det;
-  const c10 = a20 * a12 - a10 * a22;
-  const c11 = a00 * a22 - a20 * a02;
-  const c12 = a10 * a02 - a00 * a12;
-  const c20 = a10 * a21 - a20 * a11;
-  const c21 = a20 * a01 - a00 * a21;
-  const c22 = a00 * a11 - a10 * a01;
-
-  const [cx, cy, cz] = box.centerM;
-  const ox =
-    Number(matrix[0]) * cx + Number(matrix[4]) * cy + Number(matrix[8]) * cz + Number(matrix[12]);
-  const oy =
-    Number(matrix[1]) * cx + Number(matrix[5]) * cy + Number(matrix[9]) * cz + Number(matrix[13]);
-  const oz =
-    Number(matrix[2]) * cx + Number(matrix[6]) * cy + Number(matrix[10]) * cz + Number(matrix[14]);
-  if (!Number.isFinite(ox) || !Number.isFinite(oy) || !Number.isFinite(oz)) return false;
-
-  out[floatOffset] = c00 * invDet;
-  out[floatOffset + 1] = c01 * invDet;
-  out[floatOffset + 2] = c02 * invDet;
-  out[floatOffset + 3] = -(c00 * ox + c01 * oy + c02 * oz) * invDet;
-  out[floatOffset + 4] = c10 * invDet;
-  out[floatOffset + 5] = c11 * invDet;
-  out[floatOffset + 6] = c12 * invDet;
-  out[floatOffset + 7] = -(c10 * ox + c11 * oy + c12 * oz) * invDet;
-  out[floatOffset + 8] = c20 * invDet;
-  out[floatOffset + 9] = c21 * invDet;
-  out[floatOffset + 10] = c22 * invDet;
-  out[floatOffset + 11] = -(c20 * ox + c21 * oy + c22 * oz) * invDet;
-  return true;
-}
-
-export interface PackWaterSlwUniformsInput {
-  readonly elapsedSeconds: number;
-  readonly previousElapsedSeconds?: number | undefined;
-  readonly hasOpaqueDepthSnapshot?: boolean | undefined;
-  readonly waterLevelY: number;
-  readonly fixedWaterDepthM: number;
-  readonly matAsset: MaterialAsset | undefined;
-  readonly farMatAsset?: MaterialAsset | undefined;
-  readonly zoneBed?: Pick<WaterFluidBed, 'minX' | 'minZ' | 'invSpanX' | 'invSpanZ'> | undefined;
-  readonly bedLevelOffsetM?: number | undefined;
-  readonly farBounds: readonly [number, number, number, number];
-  readonly fluid?:
-    | { readonly centerXZ: readonly [number, number]; readonly extentXZ: readonly [number, number] }
-    | undefined;
-  readonly ocean?:
-    | {
-        readonly tileLengthM: number;
-        readonly normalStrength: number;
-        readonly originXZ?: readonly [number, number] | undefined;
-        readonly displaces?: boolean | undefined;
-        readonly foam?: boolean | undefined;
-      }
-    | undefined;
-  readonly exclusionVolumes?: readonly WaterSlwExclusionBoxInput[] | undefined;
-  readonly subViewportSizePx?: readonly [number, number] | undefined;
-  readonly oceanClipmap?:
-    | {
-        readonly snapLocalXZ: readonly [number, number];
-        readonly cameraLocalXZ: readonly [number, number];
-        readonly centerLocalXZ: readonly [number, number];
-        readonly maxWaveHalfM: number;
-      }
-    | undefined;
-}
-
-function readMaterialScalar(
-  values: Readonly<Record<string, MaterialValue | null>>,
-  parameterName: string,
-  fallback: number,
-  min?: number,
-): number {
-  const value = values[parameterName];
-  const resolved = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-  return min === undefined ? resolved : Math.max(min, resolved);
-}
-
-function readMaterialVec3(
-  values: Readonly<Record<string, MaterialValue | null>>,
-  parameterName: string,
-  fallback: readonly [number, number, number],
-): readonly [number, number, number] {
-  const value = values[parameterName];
-  if (Array.isArray(value) && value.length >= 3) {
-    const x = Number(value[0]);
-    const y = Number(value[1]);
-    const z = Number(value[2]);
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return [x, y, z];
-  }
-  return fallback;
-}
-
-function writeUniformSlot(
-  out: Float32Array,
-  slot: number,
-  x: number,
-  y: number,
-  z: number,
-  w: number,
-): void {
-  const base = slot * 4;
-  out[base] = x;
-  out[base + 1] = y;
-  out[base + 2] = z;
-  out[base + 3] = w;
-}
-
-function writeVec3UniformSlot(
-  out: Float32Array,
-  slot: number,
-  rgb: readonly [number, number, number],
-  w: number,
-): void {
-  writeUniformSlot(out, slot, rgb[0], rgb[1], rgb[2], w);
-}
-
-function packWaterSlwFieldAndExclusions(out: Float32Array, input: PackWaterSlwUniformsInput): void {
-  if (input.fluid !== undefined) {
-    writeUniformSlot(
-      out,
-      FLUID_GRID_VEC4_SLOT,
-      input.fluid.centerXZ[0],
-      input.fluid.centerXZ[1],
-      1 / Math.max(input.fluid.extentXZ[0], 1e-6),
-      1 / Math.max(input.fluid.extentXZ[1], 1e-6),
-    );
-    out[OCEAN_PARAMS_VEC4_SLOT * 4] = 1;
-  }
-  if (input.ocean !== undefined) {
-    const oceanBase = OCEAN_PARAMS_VEC4_SLOT * 4;
-    const invTileLength = 1 / Math.max(input.ocean.tileLengthM, 1e-6);
-    const origin = input.ocean.originXZ;
-    const displacesBit = (input.ocean.displaces ?? origin !== undefined) ? 1 : 0;
-    const worldMode = origin === undefined ? 0 : input.ocean.foam === true ? 2 : 1;
-    out[oceanBase + 1] = invTileLength;
-    out[oceanBase + 2] = input.ocean.normalStrength;
-    out[oceanBase + 3] = 1 + displacesBit * 2 + worldMode * 4;
-    if (origin !== undefined) {
-      out[OCEAN_ORIGIN_VEC4_SLOT * 4] = origin[0] * invTileLength;
-      out[OCEAN_ORIGIN_VEC4_SLOT * 4 + 1] = origin[1] * invTileLength;
+    const texRes = assets.createTexture({
+      width: spec.sizePx,
+      height: spec.sizePx,
+      mipLevelCount: spec.mipLevelCount,
+      format: TEXTURE_FORMAT_RGBA8_UNORM,
+      usage: PROCEDURAL_DETAIL_TEXTURE_USAGE,
+      label: `water.procedural.${spec.key}`,
+    });
+    if (!texRes.ok) {
+      for (const texId of createdTextures.values()) assets.destroyTexture(texId);
+      return undefined;
     }
+    createdTextures.set(spec.key, texRes.value);
   }
-  if (
-    input.subViewportSizePx !== undefined &&
-    input.subViewportSizePx[0] > 0 &&
-    input.subViewportSizePx[1] > 0
-  ) {
-    out[OCEAN_ORIGIN_VEC4_SLOT * 4 + 2] = input.subViewportSizePx[0];
-    out[OCEAN_ORIGIN_VEC4_SLOT * 4 + 3] = input.subViewportSizePx[1];
-  }
-  if (input.exclusionVolumes !== undefined) {
-    let writtenCount = 0;
-    for (const exclusionBox of input.exclusionVolumes) {
-      if (writtenCount >= WATER_SLW_MAX_EXCLUSION_OBBS) break;
-      const floatOffset = (EXCLUSION_OBB_FIRST_VEC4_SLOT + writtenCount * 3) * 4;
-      if (packExclusionObbAffineRows(out, floatOffset, exclusionBox)) writtenCount++;
-    }
-  }
-  if (input.oceanClipmap !== undefined) {
-    writeUniformSlot(
-      out,
-      OCEAN_CLIPMAP_SNAP_VEC4_SLOT,
-      input.oceanClipmap.snapLocalXZ[0],
-      input.oceanClipmap.snapLocalXZ[1],
-      input.oceanClipmap.cameraLocalXZ[0],
-      input.oceanClipmap.cameraLocalXZ[1],
-    );
-    writeUniformSlot(
-      out,
-      OCEAN_CLIPMAP_META_VEC4_SLOT,
-      1,
-      input.oceanClipmap.centerLocalXZ[0],
-      input.oceanClipmap.centerLocalXZ[1],
-      input.oceanClipmap.maxWaveHalfM,
-    );
-  }
+  return createdTextures;
 }
 
-export function packWaterSlwUniforms(out: Float32Array, input: PackWaterSlwUniformsInput): void {
-  out.fill(0);
-  const values = input.matAsset?.values ?? {};
-  const specularScale = readMaterialScalar(values, 'specular', 0.25);
-  const rootF0 = Math.sqrt(Math.max(0.015, Math.min(0.08, 0.08 * specularScale)));
-  const physicalIor = (1 + rootF0) / Math.max(1 - rootF0, 0.1);
-
-  writeUniformSlot(
-    out,
-    0,
-    input.elapsedSeconds,
-    input.previousElapsedSeconds ?? input.elapsedSeconds,
-    input.hasOpaqueDepthSnapshot === true ? 1 : 0,
-    input.waterLevelY,
-  );
-  writeVec3UniformSlot(
-    out,
-    1,
-    readMaterialVec3(values, 'absorptionPerM', [0.38, 0.085, 0.032]),
-    readMaterialScalar(values, 'phaseG', 0.22),
-  );
-  writeVec3UniformSlot(
-    out,
-    2,
-    readMaterialVec3(values, 'scatteringPerM', [0.025, 0.055, 0.068]),
-    physicalIor,
-  );
-  writeVec3UniformSlot(
-    out,
-    3,
-    readMaterialVec3(values, 'colorScaleBehindWater', [1, 1, 1]),
-    readMaterialScalar(values, 'maximumOpticalDistanceM', 200),
-  );
-  for (const [slot, x, y, z, w] of SLW_SCALAR_QUAD_SLOTS) {
-    writeUniformSlot(
-      out,
-      slot,
-      readMaterialScalar(values, x[0], x[1], x[2]),
-      readMaterialScalar(values, y[0], y[1], y[2]),
-      readMaterialScalar(values, z[0], z[1], z[2]),
-      readMaterialScalar(values, w[0], w[1], w[2]),
-    );
-  }
-  writeUniformSlot(
-    out,
-    7,
-    readMaterialScalar(values, 'surfaceCrestFoamAmount', 0.55),
-    readMaterialScalar(values, 'surfaceCrestFoamCompressionMinimum', 0.14),
-    readMaterialScalar(values, 'surfaceCrestFoamCompressionRange', 0.32, 0.05),
-    Math.max(0.25, input.fixedWaterDepthM),
-  );
-  if (input.zoneBed !== undefined) {
-    writeUniformSlot(
-      out,
-      8,
-      input.zoneBed.minX,
-      input.zoneBed.minZ,
-      input.zoneBed.invSpanX,
-      input.zoneBed.invSpanZ,
-    );
-  }
-  writeUniformSlot(
-    out,
-    9,
-    input.farBounds[0],
-    input.farBounds[1],
-    input.farBounds[2],
-    input.farBounds[3],
-  );
-  writeVec3UniformSlot(
-    out,
-    12,
-    readMaterialVec3(values, 'foamEmissiveColor', [0, 0, 0]),
-    readMaterialScalar(values, 'normalFlatness', 0.0),
-  );
-  writeVec3UniformSlot(
-    out,
-    13,
-    readMaterialVec3(values, 'waterAlbedo', [0.04, 0.14, 0.2]),
-    input.bedLevelOffsetM ?? 0,
-  );
-  const switches = input.matAsset?.staticSwitches;
-  const wpoWaveScale =
-    switches?.waterWaves === false ? 0 : readMaterialScalar(values, 'WPOWaveScale', 1.0, 0.0);
-  const refractionBottom =
-    switches?.waterRefraction === false
-      ? 0
-      : Math.min(1, readMaterialScalar(values, 'refractionBottomAmount', 1.0, 0.0));
-  const reflectionScale =
-    switches?.waterReflections === false ? 0 : Math.min(1, Math.max(0, specularScale / 0.225));
-  const ssrEnabled = switches?.waterSsr === false ? 0 : 1;
-  writeUniformSlot(out, 31, wpoWaveScale, refractionBottom, reflectionScale, ssrEnabled);
-  const causticsMaxIntensity = readMaterialScalar(values, 'causticsMaxIntensity', 1.0, 0.0);
-  if (input.farMatAsset !== undefined) {
-    const farValues = input.farMatAsset.values ?? {};
-    const farSwitches = input.farMatAsset.staticSwitches;
-    const farSpecularScale = readMaterialScalar(farValues, 'specular', specularScale);
-    const farRootF0 = Math.sqrt(Math.max(0.015, Math.min(0.08, 0.08 * farSpecularScale)));
-    const farPhysicalIor = (1 + farRootF0) / Math.max(1 - farRootF0, 0.1);
-    const farReflectionScale =
-      farSwitches?.waterReflections === false
-        ? 0
-        : Math.min(1, Math.max(0, farSpecularScale / 0.225));
-    writeVec3UniformSlot(
-      out,
-      32,
-      readMaterialVec3(
-        farValues,
-        'absorptionPerM',
-        readMaterialVec3(values, 'absorptionPerM', [0.38, 0.085, 0.032]),
-      ),
-      readMaterialScalar(farValues, 'phaseG', readMaterialScalar(values, 'phaseG', 0.22)),
-    );
-    writeVec3UniformSlot(
-      out,
-      33,
-      readMaterialVec3(
-        farValues,
-        'scatteringPerM',
-        readMaterialVec3(values, 'scatteringPerM', [0.025, 0.055, 0.068]),
-      ),
-      farPhysicalIor,
-    );
-    writeVec3UniformSlot(
-      out,
-      34,
-      readMaterialVec3(
-        farValues,
-        'waterAlbedo',
-        readMaterialVec3(values, 'waterAlbedo', [0.04, 0.14, 0.2]),
-      ),
-      farReflectionScale,
-    );
-    writeUniformSlot(
-      out,
-      35,
-      readMaterialScalar(farValues, 'roughness', readMaterialScalar(values, 'roughness', 0.02)),
-      readMaterialScalar(
-        farValues,
-        'fresnelRoughness',
-        readMaterialScalar(values, 'fresnelRoughness', 0.12),
-      ),
-      readMaterialScalar(
-        farValues,
-        'distantNormalStrength',
-        readMaterialScalar(values, 'distantNormalStrength', 0.06),
-      ),
-      readMaterialScalar(
-        farValues,
-        'distantNormalTilingM',
-        readMaterialScalar(values, 'distantNormalTilingM', 120.0, 1.0),
-        1.0,
-      ),
-    );
-    writeUniformSlot(
-      out,
-      36,
-      1.0,
-      readMaterialScalar(farValues, 'foamAmount', readMaterialScalar(values, 'foamAmount', 0.85)),
-      readMaterialScalar(
-        farValues,
-        'normalStrength',
-        readMaterialScalar(values, 'normalStrength', 0.25),
-      ),
-      causticsMaxIntensity,
-    );
-  } else {
-    writeUniformSlot(out, 36, 0.0, 0.0, 0.0, causticsMaxIntensity);
-  }
-  packWaterSlwFieldAndExclusions(out, input);
-}
-
-type WorldAabb6 = readonly [number, number, number, number, number, number];
-type MutableAabb6 = [number, number, number, number, number, number] | Float32Array;
-
-interface BuiltWaterMesh {
-  readonly vertices: Float32Array;
-  readonly indices: Uint32Array;
-  readonly farBounds: readonly [number, number, number, number];
-  readonly localAabb: WorldAabb6;
-  readonly oceanClipmap?: OceanClipmapSpec | undefined;
-}
-
-export type WaterRenderUnreadyReason = 'missing-cooked-mesh-guid' | 'unresolved-cooked-mesh-asset';
-
-export interface WaterRenderUnreadyDiagnostic {
-  readonly entity: number;
-  readonly bodyType: WaterBodyAsset['type'];
-  readonly reason: WaterRenderUnreadyReason;
-  readonly missingGuid?: string | undefined;
-}
-
-export interface WaterBodyExclusionCandidate extends WaterSlwExclusionBoxInput {
-  readonly mode: number;
-  readonly targetBodies: readonly number[];
-  readonly worldAabb?: WorldAabb6 | undefined;
-  readonly affineRows?: Float32Array | undefined;
-}
-
-interface TrackedWaterEntry {
-  readonly syntheticId: number;
-  readonly materialKey: string;
-  readonly worldAabb: Float32Array;
-  readonly uniformScratch: Float32Array;
-  meshKey: string;
-  assetHandle: number;
-  revision: number;
-  zoneRevision: number;
-  overlapSignature: string;
-  worldMatrix: Float32Array;
-  layerMask: number;
-  farBounds: readonly [number, number, number, number];
-  localAabb: WorldAabb6;
-  oceanClipmap: OceanClipmapSpec | undefined;
-  zoneGuid: string | undefined;
-  waves: readonly CookedGerstnerWave[];
-  lastDrawOrdinal: number;
-  lastTextures: WaterDrawSurfaceTextures | undefined;
-  foamNormalTexKey: string;
-}
-
-interface SyncCandidateBody {
-  entity: number;
-  bodyHandle: AssetHandle;
-  asset: WaterBodyAsset;
-  revision: number;
-  layerMask: number;
-  readonly worldMatrix: Float32Array;
-  priority: number;
-  footprint: WaterBodyWorldFootprint | undefined;
-  boundsXZ: WorldBoundsXZ | undefined;
-}
-
-function hashOverlapSignature(sig: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < sig.length; i++) {
-    h ^= sig.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0).toString(16);
-}
-
-function resolveCandidateBoundsXZ(
-  asset: WaterBodyAsset,
-  worldMatrix: Float32Array,
-  zone: ResolvedZoneExtents,
-  footprint: WaterBodyWorldFootprint | undefined,
-): WorldBoundsXZ | undefined {
-  if (asset.type !== 'ocean') return footprint?.boundsXZ;
-  const cx = (asset.oceanCenterM ? asset.oceanCenterM[0] : 0) + Number(worldMatrix[12] ?? 0);
-  const cz = (asset.oceanCenterM ? asset.oceanCenterM[1] : 0) + Number(worldMatrix[14] ?? 0);
-  const halfX = Math.max(8, (asset.oceanExtentM ? asset.oceanExtentM[0] : zone.innerSpanX) * 0.5);
-  const halfZ = Math.max(8, (asset.oceanExtentM ? asset.oceanExtentM[1] : zone.innerSpanZ) * 0.5);
-  const base: WorldBoundsXZ = [cx - halfX, cz - halfZ, cx + halfX, cz + halfZ];
-  if (!footprint) return base;
-  return [
-    Math.min(base[0], footprint.boundsXZ[0]),
-    Math.min(base[1], footprint.boundsXZ[1]),
-    Math.max(base[2], footprint.boundsXZ[2]),
-    Math.max(base[3], footprint.boundsXZ[3]),
-  ];
-}
-
-function buildOverlappedOceanMesh(
-  asset: WaterBodyAsset,
-  zone: ResolvedZoneExtents,
-  worldMatrix: Float32Array,
-  higherFootprints: readonly WaterBodyWorldFootprint[],
-): BuiltWaterMesh {
-  const waterY = asset.baseHeightM + (asset.heightOffsetM ?? 0);
-  const cx = asset.oceanCenterM ? asset.oceanCenterM[0] : 0;
-  const cz = asset.oceanCenterM ? asset.oceanCenterM[1] : 0;
-  const innerSpanX = Math.max(
-    16,
-    Math.min(16384, asset.oceanExtentM ? asset.oceanExtentM[0] : zone.innerSpanX),
-  );
-  const innerSpanZ = Math.max(
-    16,
-    Math.min(16384, asset.oceanExtentM ? asset.oceanExtentM[1] : zone.innerSpanZ),
-  );
-  const grid = buildSubdividedOceanGridMesh(cx, cz, innerSpanX, innerSpanZ, waterY);
-  const clipped = clipWaterMeshByHigherBodies(grid, worldMatrix, higherFootprints);
-  const inner: BuiltWaterMesh = {
-    vertices: clipped.vertices,
-    indices: clipped.indices,
-    farBounds: [innerSpanX * 0.5, innerSpanZ * 0.5, innerSpanX * 0.5, innerSpanZ * 0.5],
-    localAabb: [
-      cx - innerSpanX * 0.5,
-      waterY,
-      cz - innerSpanZ * 0.5,
-      cx + innerSpanX * 0.5,
-      waterY,
-      cz + innerSpanZ * 0.5,
-    ],
-  };
-  return appendOceanFarSkirtMesh(inner, asset, zone);
-}
-
-function resolveWaterBodyMeshWithOverlap(
-  world: World,
-  registry: WaterRegistryLike,
-  asset: WaterBodyAsset,
-  zone: ResolvedZoneExtents,
-  worldMatrix: Float32Array,
-  higherFootprints: readonly WaterBodyWorldFootprint[],
-): ResolvedWaterBodyMeshResult {
-  if (higherFootprints.length === 0) return resolveWaterBodyMesh(world, registry, asset, zone);
-  if (asset.type === 'ocean' && (asset.geometrySnapshot?.queryFootprint.holes.length ?? 0) === 0) {
-    return {
-      ok: true,
-      mesh: buildOverlappedOceanMesh(asset, zone, worldMatrix, higherFootprints),
-    };
-  }
-  const resolved = resolveWaterBodyMesh(world, registry, asset, zone);
-  if (!resolved.ok) return resolved;
-  const clipped = clipWaterMeshByHigherBodies(resolved.mesh, worldMatrix, higherFootprints);
-  return {
-    ok: true,
-    mesh: {
-      ...resolved.mesh,
-      vertices: clipped.vertices,
-      indices: clipped.indices,
+function installProceduralBakeTargetPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  spec: ProceduralBakeTargetSpec,
+  textureId: TextureId,
+  programId: ShaderProgramId,
+  scalarFields: KernelGraphTextureHandle,
+): Result<void, KernelError> {
+  const imported = builder.importTexture(
+    `${spec.passName}/target`,
+    {
+      format: 'rgba8unorm',
+      width: spec.sizePx,
+      height: spec.sizePx,
+      dimension: '2d',
+      arrayLayerCount: 1,
+      mipLevelCount: spec.mipLevelCount,
     },
+    () => textureId,
+  );
+  if (!imported.ok) return imported;
+  let scalarBindingSet: BindingSetId | 0 = 0;
+  const attachment = {
+    target: imported.value,
+    mipLevel: 0,
+    arrayLayer: 0,
+    loadOp: 'clear' as const,
+    storeOp: 'store' as const,
   };
-}
-
-interface PreparedLiveBody {
-  readonly entry: TrackedWaterEntry;
-  readonly materialAsset: MaterialAsset | undefined;
-  readonly normalTexKey: string;
-  readonly textures: WaterDrawSurfaceTextures;
-  readonly uploadBody: WaterWaveUploadBody;
-  readonly infoDescriptor: WaterInfoDescriptorInput | undefined;
-}
-
-interface EcsBodyUnderwaterSummary {
-  entity: number;
-  levelY: number;
-  minX: number;
-  minZ: number;
-  maxX: number;
-  maxZ: number;
-}
-
-interface PooledExclusionRecord extends WaterBodyExclusionCandidate, WaterAdvancedExclusionVolume {
-  mode: number;
-  readonly targetBodies: number[];
-  readonly worldMatrixM: Float32Array;
-  readonly centerM: [number, number, number];
-  readonly halfExtentsM: [number, number, number];
-  readonly worldAabb: [number, number, number, number, number, number];
-  readonly affineRows: Float32Array;
-  readonly excludesBody: (advBody: WaterAdvancedBody) => boolean;
-}
-
-export interface EcsWaterSyncOptions {
-  readonly supportsScene4Bgl?: boolean | undefined;
-  readonly assets?: KernelAssetApi | undefined;
-  readonly maxStorageBuffersPerShaderStage?: number | undefined;
-  readonly ensureOpaqueDepthTexture?:
-    | ((width: number, height: number) => TextureId | undefined)
-    | undefined;
-}
-
-/** Single center-extents `|M| * halfExtents` AABB transform shared by water meshes and 3D OBB exclusions. */
-function writeTransformedBoxAabb(
-  out: MutableAabb6,
-  matrix: ArrayLike<number>,
-  cx: number,
-  cy: number,
-  cz: number,
-  hx: number,
-  hy: number,
-  hz: number,
-): void {
-  const m0 = Number(matrix[0]);
-  const m1 = Number(matrix[1]);
-  const m2 = Number(matrix[2]);
-  const m4 = Number(matrix[4]);
-  const m5 = Number(matrix[5]);
-  const m6 = Number(matrix[6]);
-  const m8 = Number(matrix[8]);
-  const m9 = Number(matrix[9]);
-  const m10 = Number(matrix[10]);
-  const wx = m0 * cx + m4 * cy + m8 * cz + Number(matrix[12]);
-  const wy = m1 * cx + m5 * cy + m9 * cz + Number(matrix[13]);
-  const wz = m2 * cx + m6 * cy + m10 * cz + Number(matrix[14]);
-  const ex = Math.abs(m0) * hx + Math.abs(m4) * hy + Math.abs(m8) * hz;
-  const ey = Math.abs(m1) * hx + Math.abs(m5) * hy + Math.abs(m9) * hz;
-  const ez = Math.abs(m2) * hx + Math.abs(m6) * hy + Math.abs(m10) * hz;
-  out[0] = wx - ex;
-  out[1] = wy - ey;
-  out[2] = wz - ez;
-  out[3] = wx + ex;
-  out[4] = wy + ey;
-  out[5] = wz + ez;
-}
-
-function writeWorldAabbFromLocal(
-  out: Float32Array,
-  localAabb: WorldAabb6,
-  matrix: ArrayLike<number>,
-  verticalPadM: number,
-): void {
-  writeTransformedBoxAabb(
-    out,
-    matrix,
-    (localAabb[0] + localAabb[3]) * 0.5,
-    (localAabb[1] + localAabb[4]) * 0.5,
-    (localAabb[2] + localAabb[5]) * 0.5,
-    Math.max(0, (localAabb[3] - localAabb[0]) * 0.5),
-    Math.max(0, (localAabb[4] - localAabb[1]) * 0.5) + verticalPadM,
-    Math.max(0, (localAabb[5] - localAabb[2]) * 0.5),
-  );
-}
-
-export function computeExclusionObbWorldAabb(box: WaterSlwExclusionBoxInput): WorldAabb6 {
-  const out: [number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0];
-  writeTransformedBoxAabb(out, box.worldMatrixM, ...box.centerM, ...box.halfExtentsM);
-  return out;
-}
-
-function aabbIntersects3D(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
-  return (
-    Number(a[0]) <= Number(b[3]) &&
-    Number(a[3]) >= Number(b[0]) &&
-    Number(a[1]) <= Number(b[4]) &&
-    Number(a[4]) >= Number(b[1]) &&
-    Number(a[2]) <= Number(b[5]) &&
-    Number(a[5]) >= Number(b[2])
-  );
-}
-
-function computeCameraObbDistanceMetric(
-  candidate: WaterBodyExclusionCandidate,
-  cameraPosition: readonly [number, number, number],
-): number | undefined {
-  let rows = candidate.affineRows;
-  if (!rows) {
-    if (!packExclusionObbAffineRows(SCRATCH_OBB_AFFINE, 0, candidate)) return undefined;
-    rows = SCRATCH_OBB_AFFINE;
-  }
-  const [camX, camY, camZ] = cameraPosition;
-  const evalAxis = (base: number) =>
-    Math.abs(
-      Number(rows[base]) * camX +
-        Number(rows[base + 1]) * camY +
-        Number(rows[base + 2]) * camZ +
-        Number(rows[base + 3]),
-    );
-  const q0 = evalAxis(0);
-  const q1 = evalAxis(4);
-  const q2 = evalAxis(8);
-  const maxAbsQ = Math.max(q0, q1, q2);
-  if (maxAbsQ <= 1) return maxAbsQ - 1;
-
-  const axisDistance = (q: number, base: number) =>
-    Math.max(0, q - 1) /
-    (Math.hypot(Number(rows[base]), Number(rows[base + 1]), Number(rows[base + 2])) || 1);
-  const dx = axisDistance(q0, 0);
-  const dy = axisDistance(q1, 4);
-  const dz = axisDistance(q2, 8);
-  return dx * dx + dy * dy + dz * dz;
+  const rasterAdded = spec.readsScalarFields
+    ? builder.addRasterPass(spec.passName, {
+        reads: [scalarFields],
+        colorAttachments: [attachment],
+        prepare: (_frame, frameResources) => {
+          const bindings = frameResources.beginBindingSet();
+          frameResources.bindTexture(bindings, 0, scalarFields);
+          scalarBindingSet = bindings.finish();
+        },
+        encode: (encoder) => encoder.drawFullscreen(programId, scalarBindingSet),
+      })
+    : builder.addRasterPass(spec.passName, {
+        colorAttachments: [attachment],
+        encode: (encoder) => encoder.drawFullscreen(programId, 0),
+      });
+  if (!rasterAdded.ok) return rasterAdded;
+  return builder.addMipGenPass(`${spec.passName}/mips`, imported.value);
 }
 
 /**
- * Selects up to 4 (WATER_SLW_MAX_EXCLUSION_OBBS) active exclusion OBBs for a water body draw:
- *   1. Filters by mode / targetBodies applicability matching query.ts (0 = addListed, 1 = removeListed).
- *   2. Filters by 3D world AABB overlap against bodyWorldAabb.
- *   3. Ranks by signed/squared distance from cameraPosition to each OBB (zero per-draw heap allocations).
+ * Zero-byte RenderGraph procedural texture generator for Water detail maps
+ * (`T_Water_TilingNormal_With_Height_02_Softened`, `RiverFlowmap_Normal`, `T_WaterFlow_01_Foam_Tiled`, `LowResBlurredNoise`).
  */
-export function selectWaterBodyExclusionVolumes<T extends WaterBodyExclusionCandidate>(
-  exclusions: readonly T[],
-  bodyEntity: number,
-  bodyWorldAabb: ArrayLike<number>,
-  cameraPosition: readonly [number, number, number],
-  outBuffer?: T[],
-  distancesScratch?: Float64Array,
-): readonly T[] {
-  const out = outBuffer ?? [];
-  out.length = 0;
-  if (exclusions.length === 0) return out;
-  const distances = distancesScratch ?? new Float64Array(WATER_SLW_MAX_EXCLUSION_OBBS);
+export function createWaterProceduralBakeFeature(
+  assets: KernelAssetApi & KernelOwnedAssetApi,
+): Result<WaterProceduralBakeFeatureHandle, KernelError> {
+  let boundNativeDevice: unknown = assets.nativeGpuDevice?.();
+  let resources: WaterProceduralTextures | undefined;
+  let scalarFieldsProgram: ShaderProgramId | undefined;
+  const programs = new Map<ProceduralBakeTargetSpec['key'], ShaderProgramId>();
+  let pendingBake = false;
+  let isDisposed = false;
 
-  for (let i = 0; i < exclusions.length; i++) {
-    const candidate = exclusions[i] as T;
-    const listsBody = candidate.targetBodies.includes(bodyEntity);
-    if (!(candidate.mode === 0 ? listsBody : !listsBody)) continue;
-    const candidateAabb = candidate.worldAabb ?? computeExclusionObbWorldAabb(candidate);
-    if (!aabbIntersects3D(candidateAabb, bodyWorldAabb)) continue;
-    const distMetric = computeCameraObbDistanceMetric(candidate, cameraPosition);
-    if (distMetric === undefined) continue;
+  const dropHandlesWithoutDestroy = (): void => {
+    resources = undefined;
+    scalarFieldsProgram = undefined;
+    programs.clear();
+    pendingBake = false;
+  };
 
-    let insertAt = out.length;
-    if (out.length === WATER_SLW_MAX_EXCLUSION_OBBS) {
-      if (distMetric >= (distances[WATER_SLW_MAX_EXCLUSION_OBBS - 1] as number)) continue;
-      insertAt = WATER_SLW_MAX_EXCLUSION_OBBS - 1;
-    } else {
-      out.push(candidate);
+  const destroyOwnedResources = (): void => {
+    if (resources !== undefined) {
+      assets.destroyTexture(resources.tilingNormalHeight);
+      assets.destroyTexture(resources.riverFlowNormal);
+      assets.destroyTexture(resources.foamTiled);
+      assets.destroyTexture(resources.lowResNoise);
+      assets.destroyTexture(resources.neutralWaterInfo);
+      assets.destroySampler(resources.linearRepeatSampler);
     }
-    while (insertAt > 0 && distMetric < (distances[insertAt - 1] as number)) {
-      distances[insertAt] = distances[insertAt - 1] as number;
-      out[insertAt] = out[insertAt - 1] as T;
-      insertAt--;
+    if (scalarFieldsProgram !== undefined) {
+      assets.destroyShaderProgram(scalarFieldsProgram);
     }
-    distances[insertAt] = distMetric;
-    out[insertAt] = candidate;
-  }
-  return out;
-}
+    for (const programId of programs.values()) {
+      assets.destroyShaderProgram(programId);
+    }
+    dropHandlesWithoutDestroy();
+  };
 
-function interleavedVertexBounds(vertices: Float32Array): WorldAabb6 {
-  if (vertices.length < 12) return [0, 0, 0, 0, 0, 0];
-  const bounds = computeInterleavedBounds(vertices, 12);
-  return [...bounds.min, ...bounds.max];
-}
+  const allocateResources = (): WaterProceduralTextures | undefined => {
+    if (isDisposed) return undefined;
+    const currentDevice = assets.nativeGpuDevice?.();
+    if (currentDevice !== boundNativeDevice) {
+      dropHandlesWithoutDestroy();
+      boundNativeDevice = currentDevice;
+    }
+    if (
+      resources !== undefined &&
+      scalarFieldsProgram !== undefined &&
+      programs.size === PROCEDURAL_BAKE_SPECS.length
+    ) {
+      return resources;
+    }
+    destroyOwnedResources();
 
-function convertMeshAssetToBuilt(mesh: MeshAsset): BuiltWaterMesh | undefined {
-  if (!mesh.indices || mesh.indices.length < 3) return undefined;
-  const indices =
-    mesh.indices instanceof Uint32Array ? mesh.indices : Uint32Array.from(mesh.indices);
-  const positions = copyMeshAttribute(mesh, 'position');
-  if (positions instanceof Float32Array && positions.length >= 9) {
-    const packed = packKernelMeshChannels(
-      positions,
-      copyMeshAttribute(mesh, 'normal'),
-      copyMeshAttribute(mesh, 'uv'),
-      copyMeshAttribute(mesh, 'tangent'),
+    const scalarProgRes = registerProceduralBakeShader(
+      assets,
+      'fs_water_scalar_fields',
+      'rgba16float',
+      'water.procedural.scalarFields.program',
     );
-    return {
-      vertices: packed.vertices,
-      indices,
-      farBounds: [0, 0, 0, 0],
-      localAabb: [...packed.boundsMin, ...packed.boundsMax],
-    };
+    if (!scalarProgRes.ok) return undefined;
+    scalarFieldsProgram = scalarProgRes.value;
+
+    const createdTextures = allocateProceduralBakeTargetResources(assets, programs);
+    if (createdTextures === undefined) {
+      destroyOwnedResources();
+      return undefined;
+    }
+
+    const neutralRes = assets.createTexture({
+      width: 1,
+      height: 1,
+      mipLevelCount: 1,
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      usage: NEUTRAL_WATER_INFO_TEXTURE_USAGE,
+      label: 'water.procedural.neutral-water-info-1x1',
+    });
+    if (!neutralRes.ok) {
+      for (const texId of createdTextures.values()) assets.destroyTexture(texId);
+      destroyOwnedResources();
+      return undefined;
+    }
+
+    const samplerRes = assets.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+      label: 'water.procedural.linear-repeat-sampler',
+    });
+    if (!samplerRes.ok) {
+      assets.destroyTexture(neutralRes.value);
+      for (const texId of createdTextures.values()) assets.destroyTexture(texId);
+      destroyOwnedResources();
+      return undefined;
+    }
+
+    const tilingNormalHeight = createdTextures.get('tilingNormalHeight');
+    const riverFlowNormal = createdTextures.get('riverFlowNormal');
+    const foamTiled = createdTextures.get('foamTiled');
+    const lowResNoise = createdTextures.get('lowResNoise');
+    if (
+      tilingNormalHeight === undefined ||
+      riverFlowNormal === undefined ||
+      foamTiled === undefined ||
+      lowResNoise === undefined
+    ) {
+      assets.destroySampler(samplerRes.value);
+      assets.destroyTexture(neutralRes.value);
+      for (const texId of createdTextures.values()) assets.destroyTexture(texId);
+      destroyOwnedResources();
+      return undefined;
+    }
+
+    resources = Object.freeze({
+      tilingNormalHeight,
+      riverFlowNormal,
+      foamTiled,
+      lowResNoise,
+      neutralWaterInfo: neutralRes.value,
+      linearRepeatSampler: samplerRes.value,
+    });
+    pendingBake = true;
+    return resources;
+  };
+
+  const install = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ): Result<void, KernelError> => {
+    if (!pendingBake || resources === undefined) return ok(undefined);
+    if (scalarFieldsProgram === undefined) {
+      return kernelErr(
+        'kernel-handle-invalid',
+        WATER_PROCEDURAL_BAKE_KERNEL_FEATURE,
+        'compiled procedural scalar fields shader program',
+        PROCEDURAL_SCALAR_PASS_NAME,
+      );
+    }
+    const activeScalarProgram = scalarFieldsProgram;
+    const scalarFields = builder.createTexture(PROCEDURAL_SCALAR_PASS_NAME, {
+      format: 'rgba16float',
+      width: DETAIL_TEXTURE_SIZE_PX,
+      height: DETAIL_TEXTURE_SIZE_PX,
+      sampleCount: 1,
+      mipLevelCount: 1,
+    });
+    if (!scalarFields.ok) return scalarFields;
+    const scalarPassAdded = builder.addRasterPass(PROCEDURAL_SCALAR_PASS_NAME, {
+      colorAttachments: [
+        {
+          target: scalarFields.value,
+          mipLevel: 0,
+          arrayLayer: 0,
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      encode: (encoder) => encoder.drawFullscreen(activeScalarProgram, 0),
+    });
+    if (!scalarPassAdded.ok) return scalarPassAdded;
+
+    const activeResources = resources;
+    for (const spec of PROCEDURAL_BAKE_SPECS) {
+      const programId = programs.get(spec.key);
+      if (programId === undefined) {
+        return kernelErr(
+          'kernel-handle-invalid',
+          WATER_PROCEDURAL_BAKE_KERNEL_FEATURE,
+          'compiled procedural bake shader program',
+          spec.key,
+        );
+      }
+      const passRes = installProceduralBakeTargetPass(
+        builder,
+        spec,
+        activeResources[spec.key],
+        programId,
+        scalarFields.value,
+      );
+      if (!passRes.ok) return passRes;
+    }
+    return ok(undefined);
+  };
+
+  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name: WATER_PROCEDURAL_BAKE_KERNEL_FEATURE,
+    stage: 'before-shadow',
+    install,
+  };
+
+  return ok({
+    featureName: WATER_PROCEDURAL_BAKE_KERNEL_FEATURE,
+    feature,
+    ensureResources: allocateResources,
+    needsBake: () => pendingBake,
+    markSubmitted: () => {
+      pendingBake = false;
+    },
+    resetForDeviceLoss: () => {
+      dropHandlesWithoutDestroy();
+      boundNativeDevice = assets.nativeGpuDevice?.();
+    },
+    clear: () => {
+      // Retain once-per-device immutable procedural detail textures across scene clear()
+      // so scene reloads do not stall or re-compile 4 fullscreen mipgen passes every switch.
+    },
+    dispose: () => {
+      if (isDisposed) return;
+      isDisposed = true;
+      destroyOwnedResources();
+    },
+  });
+}
+
+export interface WaterResolvedZoneFrameRecord {
+  readonly guid: string;
+  readonly zoneSliceIndex: number;
+  readonly snapshot: WaterZoneSnapshot;
+  readonly window: WaterZoneViewWindow;
+  readonly descriptor: WaterInfoDescriptorInput;
+  readonly waterInfoTextureId: TextureId | undefined;
+  readonly waterInfoWidthPx: number;
+  readonly waterInfoHeightPx: number;
+  readonly zoneRotationQuat: readonly [number, number, number, number] | undefined;
+}
+
+export interface WaterResolvedBodyFrameRecord {
+  readonly guid: string;
+  readonly entityHandle: EntityHandle | undefined;
+  readonly snapshot: WaterBodySnapshot;
+  readonly asset: WaterBodyAsset;
+  readonly bodyRenderIndex: number;
+  readonly zoneGuid: string | undefined;
+  readonly zoneSliceIndex: number;
+  readonly waveSet: CookedGerstnerWaveSet | undefined;
+  readonly maxWaveHeightM: number;
+  readonly constantSurfaceYM: number;
+  readonly constantDepthM: number;
+  readonly worldBoundsM: WaterBounds3D;
+  readonly rendered: boolean;
+}
+
+export interface WaterPrimaryCameraExtraction {
+  readonly cameraPositionM: Vec3;
+  readonly viewProjectionMatrix: Float32Array | undefined;
+  readonly nearPlaneCornerDistanceM: number;
+  readonly postProcessEnabled: boolean;
+}
+
+export interface WaterSurfaceSyncAdapter {
+  readonly host: KernelSurfaceSubsystemHost;
+  readonly framePool: WaterKernelMaterialFramePool;
+  readonly slwProvider: SingleLayerWaterSurfaceModelProvider;
+  enableProceduralBake(): Result<WaterProceduralBakeFeatureHandle, KernelError>;
+  publishedWaterInfo(zoneGuid: string): WaterInfoPublished | undefined;
+  publishedFluidField(bodyGuid: string): WaterFluidField | undefined;
+  publishedOceanField(): WaterOceanFftOutput | undefined;
+}
+
+interface CachedZoneQuadTreeEntry {
+  readonly signature: string;
+  readonly quadTree: WaterQuadTree;
+}
+
+interface CachedCompiledSlwMaterialEntry {
+  readonly baseMaterialKey: string;
+  readonly programs: CompiledSingleLayerWaterProgramSet;
+  readonly programKeys: RegisterSingleLayerWaterProgramKeys;
+  readonly storedValues: Readonly<Record<string, MaterialValue | null | undefined>> | undefined;
+}
+
+interface CachedDynamicGpuMeshSegment {
+  readonly meshKey: string;
+  readonly submeshCount: number;
+}
+
+interface CachedDynamicGpuMeshEntry {
+  readonly segments: readonly CachedDynamicGpuMeshSegment[];
+  readonly signature: string;
+}
+
+interface PlannedSurfaceDraw {
+  readonly drawKey: string;
+  readonly drawSlice: WaterMaterialDrawSliceInput;
+  readonly zoneSliceIndex: number;
+  readonly zoneGuid: string | undefined;
+  readonly representativeBodyGuid: string | undefined;
+  readonly fluidBodyGuid: string | undefined;
+  readonly materialGuid: string;
+  readonly presetKind: WaterMaterialKind;
+  readonly vertexMode: SlwVertexFactoryMode;
+  readonly meshKey: KernelResourceKey;
+  readonly submeshIndex: number;
+  readonly worldMatrix: Float32Array;
+  readonly instanceCount: number | undefined;
+  readonly frustumCulled: boolean;
+  readonly castShadow: boolean;
+  readonly receiveShadow: boolean;
+  readonly entityOverrideTarget: EntityHandle | undefined;
+}
+
+const scratchWorldMat4 = mat4.create();
+const scratchViewMat4 = mat4.create();
+const scratchProjMat4 = mat4.create();
+const scratchViewProjMat4 = mat4.create();
+
+function entityHasStandardMeshDraw(world: World, entity: EntityHandle): boolean {
+  return (
+    readAttachedComponentRecord(world, entity, MeshFilter) !== undefined &&
+    readAttachedComponentRecord(world, entity, MeshRenderer) !== undefined
+  );
+}
+
+/** Exact affine AABB projection (ForgeaX FBox::TransformBy center + abs-basis extent). */
+/**
+ * Packs a `MeshAsset` into the 12-float interleaved kernel vertex layout (`pos3 + norm3 + uv2 + tan4`),
+ * encoding linear vertex colors (`River` polar flow speed & angle) as `tangent = [r, g, b, 3.0 + a]`
+ * so `slw-material-lowering.ts` (`has_vcolor`) unpacks `waterVertexFlowXZ` 1:1 without split streams.
+ */
+function packInterleaved12FloatVertices(
+  count: number,
+  readPos: (index: number, dst: Float32Array, dstOffset: number) => void,
+  readNorm: ((index: number, dst: Float32Array, dstOffset: number) => boolean) | undefined,
+  readUv: ((index: number, dst: Float32Array, dstOffset: number) => void) | undefined,
+  readCol: ((index: number, dst: Float32Array, dstOffset: number) => boolean) | undefined,
+  readTan: ((index: number, dst: Float32Array, dstOffset: number) => boolean) | undefined,
+): Float32Array {
+  const vertices = new Float32Array(count * 12);
+  for (let index = 0; index < count; index++) {
+    const dst = index * 12;
+    readPos(index, vertices, dst);
+    if (!readNorm?.(index, vertices, dst + 3)) {
+      vertices[dst + 3] = 0;
+      vertices[dst + 4] = 1;
+      vertices[dst + 5] = 0;
+    }
+    readUv?.(index, vertices, dst + 6);
+    if (!readCol?.(index, vertices, dst + 8) && !readTan?.(index, vertices, dst + 8)) {
+      vertices[dst + 8] = 1;
+      vertices[dst + 9] = 0;
+      vertices[dst + 10] = 0;
+      vertices[dst + 11] = 1;
+    }
   }
-  if (
-    mesh.vertices instanceof Float32Array &&
-    mesh.vertices.length >= 36 &&
-    mesh.vertices.length % 12 === 0
-  ) {
-    return {
-      vertices: mesh.vertices,
-      indices,
-      farBounds: [0, 0, 0, 0],
-      localAabb: interleavedVertexBounds(mesh.vertices),
-    };
+  return vertices;
+}
+
+function readF32(arr: ArrayLike<number>, index: number, fallback: number): number {
+  return arr[index] ?? fallback;
+}
+
+function readF64(arr: Float64Array, index: number, fallback: number): number {
+  return arr[index] ?? fallback;
+}
+
+function packInterleavedMeshVertices(asset: MeshAsset): Float32Array {
+  const projection = deriveVertexLayoutProjection(asset.attributes);
+  const strideFloats = Math.max(1, Math.trunc(projection.arrayStride / 4));
+  const count = Math.floor(asset.vertices.length / strideFloats);
+  const findFloatOffset = (loc: number): number | undefined => {
+    const attr = projection.attributes.find((entry) => entry.shaderLocation === loc);
+    return attr !== undefined ? Math.trunc(attr.offset / 4) : undefined;
+  };
+  const posOff = findFloatOffset(0);
+  if (posOff === undefined || count <= 0) return asset.vertices;
+
+  const normOff = findFloatOffset(1);
+  const uvOff = findFloatOffset(2);
+  const tanOff = findFloatOffset(3);
+  const colOff = findFloatOffset(4);
+  const src = asset.vertices;
+  return packInterleaved12FloatVertices(
+    count,
+    (i, out, d) => {
+      const b = i * strideFloats + posOff;
+      out[d] = readF32(src, b, 0);
+      out[d + 1] = readF32(src, b + 1, 0);
+      out[d + 2] = readF32(src, b + 2, 0);
+    },
+    normOff !== undefined
+      ? (i, out, d) => {
+          const b = i * strideFloats + normOff;
+          out[d] = readF32(src, b, 0);
+          out[d + 1] = readF32(src, b + 1, 1);
+          out[d + 2] = readF32(src, b + 2, 0);
+          return true;
+        }
+      : undefined,
+    uvOff !== undefined
+      ? (i, out, d) => {
+          const b = i * strideFloats + uvOff;
+          out[d] = readF32(src, b, 0);
+          out[d + 1] = readF32(src, b + 1, 0);
+        }
+      : undefined,
+    colOff !== undefined
+      ? (i, out, d) => {
+          const b = i * strideFloats + colOff;
+          out[d] = readF32(src, b, 1);
+          out[d + 1] = readF32(src, b + 1, 1);
+          out[d + 2] = readF32(src, b + 2, 1);
+          out[d + 3] = 3.0 + Math.max(0, Math.min(1, readF32(src, b + 3, 1)));
+          return true;
+        }
+      : undefined,
+    tanOff !== undefined
+      ? (i, out, d) => {
+          const b = i * strideFloats + tanOff;
+          out[d] = readF32(src, b, 1);
+          out[d + 1] = readF32(src, b + 1, 0);
+          out[d + 2] = readF32(src, b + 2, 0);
+          out[d + 3] = readF32(src, b + 3, 1);
+          return true;
+        }
+      : undefined,
+  );
+}
+
+function packStaticStreamMeshVertices(asset: MeshAsset): Float32Array {
+  const posWin = meshAttributeWindow(asset, 'position');
+  if (posWin === undefined || posWin.count <= 0 || posWin.components < 3) {
+    return asset.vertices;
+  }
+  const normWin = meshAttributeWindow(asset, 'normal');
+  const uvWin = meshAttributeWindow(asset, 'uv');
+  const tanWin = meshAttributeWindow(asset, 'tangent');
+  const colWin = meshAttributeWindow(asset, 'color');
+  return packInterleaved12FloatVertices(
+    posWin.count,
+    (i, out, d) => {
+      const b = posWin.offset + i * posWin.stride;
+      out[d] = readF32(posWin.data, b, 0);
+      out[d + 1] = readF32(posWin.data, b + 1, 0);
+      out[d + 2] = readF32(posWin.data, b + 2, 0);
+    },
+    normWin !== undefined && normWin.components >= 3
+      ? (i, out, d) => {
+          if (i >= normWin.count) return false;
+          const b = normWin.offset + i * normWin.stride;
+          out[d] = readF32(normWin.data, b, 0);
+          out[d + 1] = readF32(normWin.data, b + 1, 1);
+          out[d + 2] = readF32(normWin.data, b + 2, 0);
+          return true;
+        }
+      : undefined,
+    uvWin !== undefined && uvWin.components >= 2
+      ? (i, out, d) => {
+          if (i >= uvWin.count) return;
+          const b = uvWin.offset + i * uvWin.stride;
+          out[d] = readF32(uvWin.data, b, 0);
+          out[d + 1] = readF32(uvWin.data, b + 1, 0);
+        }
+      : undefined,
+    colWin !== undefined && colWin.components >= 3
+      ? (i, out, d) => {
+          if (i >= colWin.count) return false;
+          const b = colWin.offset + i * colWin.stride;
+          const a = colWin.components >= 4 ? readF32(colWin.data, b + 3, 1) : 1;
+          out[d] = readF32(colWin.data, b, 1);
+          out[d + 1] = readF32(colWin.data, b + 1, 1);
+          out[d + 2] = readF32(colWin.data, b + 2, 1);
+          out[d + 3] = 3.0 + Math.max(0, Math.min(1, a));
+          return true;
+        }
+      : undefined,
+    tanWin !== undefined && tanWin.components >= 4
+      ? (i, out, d) => {
+          if (i >= tanWin.count) return false;
+          const b = tanWin.offset + i * tanWin.stride;
+          out[d] = readF32(tanWin.data, b, 1);
+          out[d + 1] = readF32(tanWin.data, b + 1, 0);
+          out[d + 2] = readF32(tanWin.data, b + 2, 0);
+          out[d + 3] = readF32(tanWin.data, b + 3, 1);
+          return true;
+        }
+      : undefined,
+  );
+}
+
+function packSeparateAttributeMeshVertices(asset: MeshAsset): Float32Array {
+  const pos =
+    asset.attributes.position instanceof Float32Array ? asset.attributes.position : undefined;
+  if (pos === undefined || pos.length < 3) return asset.vertices;
+
+  const norm =
+    asset.attributes.normal instanceof Float32Array ? asset.attributes.normal : undefined;
+  const uv = asset.attributes.uv instanceof Float32Array ? asset.attributes.uv : undefined;
+  const tan =
+    asset.attributes.tangent instanceof Float32Array ? asset.attributes.tangent : undefined;
+  const col = asset.attributes.color instanceof Float32Array ? asset.attributes.color : undefined;
+  return packInterleaved12FloatVertices(
+    Math.floor(pos.length / 3),
+    (i, out, d) => {
+      const b = i * 3;
+      out[d] = readF32(pos, b, 0);
+      out[d + 1] = readF32(pos, b + 1, 0);
+      out[d + 2] = readF32(pos, b + 2, 0);
+    },
+    norm !== undefined
+      ? (i, out, d) => {
+          const b = i * 3;
+          if (b + 2 >= norm.length) return false;
+          out[d] = readF32(norm, b, 0);
+          out[d + 1] = readF32(norm, b + 1, 1);
+          out[d + 2] = readF32(norm, b + 2, 0);
+          return true;
+        }
+      : undefined,
+    uv !== undefined
+      ? (i, out, d) => {
+          const b = i * 2;
+          if (b + 1 >= uv.length) return;
+          out[d] = readF32(uv, b, 0);
+          out[d + 1] = readF32(uv, b + 1, 0);
+        }
+      : undefined,
+    col !== undefined
+      ? (i, out, d) => {
+          const b = i * 4;
+          if (b + 3 >= col.length) return false;
+          out[d] = readF32(col, b, 1);
+          out[d + 1] = readF32(col, b + 1, 1);
+          out[d + 2] = readF32(col, b + 2, 1);
+          out[d + 3] = 3.0 + Math.max(0, Math.min(1, readF32(col, b + 3, 1)));
+          return true;
+        }
+      : undefined,
+    tan !== undefined
+      ? (i, out, d) => {
+          const b = i * 4;
+          if (b + 3 >= tan.length) return false;
+          out[d] = readF32(tan, b, 1);
+          out[d + 1] = readF32(tan, b + 1, 0);
+          out[d + 2] = readF32(tan, b + 2, 0);
+          out[d + 3] = readF32(tan, b + 3, 1);
+          return true;
+        }
+      : undefined,
+  );
+}
+
+function resolveMeshAssetBounds(
+  aabb: MeshAsset['aabb'],
+  overrideBounds: WaterBounds3D | undefined,
+): { readonly boundsMin: Vec3; readonly boundsMax: Vec3 } {
+  const hasAabb = aabb !== undefined && aabb.length >= 6;
+  const fallbackMin: Vec3 = hasAabb ? [aabb[0] ?? -1, aabb[1] ?? -1, aabb[2] ?? -1] : [-1, -1, -1];
+  const fallbackMax: Vec3 = hasAabb ? [aabb[3] ?? 1, aabb[4] ?? 1, aabb[5] ?? 1] : [1, 1, 1];
+  return {
+    boundsMin: overrideBounds?.minM ?? fallbackMin,
+    boundsMax: overrideBounds?.maxM ?? fallbackMax,
+  };
+}
+
+function buildKernelMeshInputFromAsset(
+  key: KernelResourceKey,
+  asset: MeshAsset,
+  overrideBounds?: WaterBounds3D,
+): KernelStandardMeshInput {
+  let vertices: Float32Array = asset.vertices;
+  if (asset.attributeStorage === 'interleaved' && asset.vertices.length > 0) {
+    vertices = packInterleavedMeshVertices(asset);
+  } else if (asset.attributeStorage === 'static-streams' && asset.vertices.length > 0) {
+    vertices = packStaticStreamMeshVertices(asset);
+  } else {
+    vertices = packSeparateAttributeMeshVertices(asset);
+  }
+
+  let submeshes: KernelStandardSubmeshInput[] | undefined;
+  if (asset.submeshes !== undefined && asset.submeshes.length > 0) {
+    const isIndexed = asset.indices !== undefined && asset.indices.length > 0;
+    submeshes = asset.submeshes.map((sub) =>
+      isIndexed
+        ? { firstIndex: sub.indexOffset, indexCount: sub.indexCount, baseVertex: 0 }
+        : { firstVertex: sub.indexOffset, vertexCount: sub.indexCount },
+    );
+  }
+
+  const { boundsMin, boundsMax } = resolveMeshAssetBounds(asset.aabb, overrideBounds);
+
+  return {
+    key,
+    vertices,
+    ...(asset.indices !== undefined ? { indices: asset.indices } : {}),
+    ...(submeshes !== undefined ? { submeshes } : {}),
+    boundsMin,
+    boundsMax,
+  };
+}
+
+function extractTextureGuidFromMaterialValue(
+  value: MaterialValue | null | undefined,
+): string | number | undefined {
+  if (typeof value === 'string' && value.length > 0) return value;
+  if (typeof value === 'number' && value > 0) return value;
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const rec = value as { readonly texture?: unknown; readonly guid?: unknown };
+    if (typeof rec.texture === 'string' && rec.texture.length > 0) return rec.texture;
+    if (typeof rec.texture === 'number' && rec.texture > 0) return rec.texture;
+    if (typeof rec.guid === 'string' && rec.guid.length > 0) return rec.guid;
   }
   return undefined;
 }
 
-function mergeBuiltWaterMeshes(segments: readonly BuiltWaterMesh[]): BuiltWaterMesh | undefined {
-  if (segments.length === 0) return undefined;
-  if (segments.length === 1) return segments[0];
-  let totalVertexFloats = 0;
-  let totalIndices = 0;
-  for (const seg of segments) {
-    totalVertexFloats += seg.vertices.length;
-    totalIndices += seg.indices.length;
-  }
-  const vertices = new Float32Array(totalVertexFloats);
-  const indices = new Uint32Array(totalIndices);
-  let vertexFloatOffset = 0;
-  let vertexBase = 0;
-  let indexOffset = 0;
-  for (const seg of segments) {
-    vertices.set(seg.vertices, vertexFloatOffset);
-    for (let i = 0; i < seg.indices.length; i++) {
-      indices[indexOffset + i] = (seg.indices[i] ?? 0) + vertexBase;
-    }
-    vertexFloatOffset += seg.vertices.length;
-    vertexBase += Math.floor(seg.vertices.length / 12);
-    indexOffset += seg.indices.length;
+const FLUID_BUCKET_MATERIAL_SEPARATOR = '\0fluid:';
+
+function encodeQuadTreeBucketMaterialKey(
+  materialGuid: string | undefined,
+  fluidBodyGuid: string | undefined,
+): string | undefined {
+  if (materialGuid === undefined || fluidBodyGuid === undefined) return materialGuid;
+  return `${materialGuid}${FLUID_BUCKET_MATERIAL_SEPARATOR}${fluidBodyGuid}`;
+}
+
+function decodeQuadTreeBucketMaterialKey(encodedKey: string): {
+  readonly materialGuid: string;
+  readonly fluidBodyGuid: string | undefined;
+} {
+  const sepIdx = encodedKey.indexOf(FLUID_BUCKET_MATERIAL_SEPARATOR);
+  if (sepIdx < 0) {
+    return { materialGuid: encodedKey, fluidBodyGuid: undefined };
   }
   return {
-    vertices,
-    indices,
-    farBounds: [0, 0, 0, 0],
-    localAabb: interleavedVertexBounds(vertices),
+    materialGuid: encodedKey.slice(0, sepIdx),
+    fluidBodyGuid: encodedKey.slice(sepIdx + FLUID_BUCKET_MATERIAL_SEPARATOR.length),
   };
 }
 
-interface TransformSpanColumns {
-  readonly pos: Float32Array;
-  readonly quat: Float32Array;
-  readonly scale: Float32Array;
-}
-
-function isIdentityMatrix4(matrix: Float32Array): boolean {
-  for (let i = 0; i < 16; i++) {
-    if (matrix[i] !== IDENTITY_MATRIX4[i]) return false;
+function inferPresetKind(
+  materialGuid: string,
+  body: CollectedWaterBodyRecord | undefined,
+  containsFarMesh: boolean,
+  riverToLakeGuids?: ReadonlySet<string>,
+  riverToOceanGuids?: ReadonlySet<string>,
+): WaterMaterialKind {
+  if (containsFarMesh || materialGuid === WaterContent.materials['far-mesh']) {
+    return 'far-mesh';
   }
-  return true;
+  if (
+    materialGuid === body?.asset.riverToLakeTransitionMaterialGuid ||
+    materialGuid === WaterContent.materials['river-to-lake-transition'] ||
+    riverToLakeGuids?.has(materialGuid) === true
+  ) {
+    return 'river-to-lake-transition';
+  }
+  if (
+    materialGuid === body?.asset.riverToOceanTransitionMaterialGuid ||
+    materialGuid === WaterContent.materials['river-to-ocean-transition'] ||
+    riverToOceanGuids?.has(materialGuid) === true
+  ) {
+    return 'river-to-ocean-transition';
+  }
+  const bodyType: WaterBodyType = body?.asset.type ?? 'ocean';
+  return bodyType;
 }
 
-function writeSpanEntityWorldMatrix(
-  world: World,
+/**
+ * Extracts active primary camera view-projection matrix, near-plane corner distance, and post-process toggle
+ * from the ECS World (`WaterSubsystem.cpp:820-835` & `WaterMeshSceneProxy.cpp:528`).
+ */
+function invertAffineWorldMatrix16(m: readonly number[]): Float64Array | undefined {
+  if (m.length < 16) return undefined;
+  const m00 = Number(m[0] ?? 0);
+  const m01 = Number(m[1] ?? 0);
+  const m02 = Number(m[2] ?? 0);
+  const m10 = Number(m[4] ?? 0);
+  const m11 = Number(m[5] ?? 0);
+  const m12 = Number(m[6] ?? 0);
+  const m20 = Number(m[8] ?? 0);
+  const m21 = Number(m[9] ?? 0);
+  const m22 = Number(m[10] ?? 0);
+  const tx = Number(m[12] ?? 0);
+  const ty = Number(m[13] ?? 0);
+  const tz = Number(m[14] ?? 0);
+
+  const c00 = m11 * m22 - m12 * m21;
+  const c01 = m02 * m21 - m01 * m22;
+  const c02 = m01 * m12 - m02 * m11;
+  const det = m00 * c00 + m10 * c01 + m20 * c02;
+  if (!Number.isFinite(det) || Math.abs(det) <= 1e-12) {
+    return undefined;
+  }
+  const invDet = 1.0 / det;
+  const r00 = c00 * invDet;
+  const r01 = c01 * invDet;
+  const r02 = c02 * invDet;
+  const r10 = (m12 * m20 - m10 * m22) * invDet;
+  const r11 = (m00 * m22 - m02 * m20) * invDet;
+  const r12 = (m02 * m10 - m00 * m12) * invDet;
+  const r20 = (m10 * m21 - m11 * m20) * invDet;
+  const r21 = (m01 * m20 - m00 * m21) * invDet;
+  const r22 = (m00 * m11 - m01 * m10) * invDet;
+
+  const out = new Float64Array(16);
+  out[0] = r00;
+  out[1] = r01;
+  out[2] = r02;
+  out[4] = r10;
+  out[5] = r11;
+  out[6] = r12;
+  out[8] = r20;
+  out[9] = r21;
+  out[10] = r22;
+  out[12] = -(r00 * tx + r10 * ty + r20 * tz);
+  out[13] = -(r01 * tx + r11 * ty + r21 * tz);
+  out[14] = -(r02 * tx + r12 * ty + r22 * tz);
+  out[15] = 1.0;
+  return out;
+}
+
+/**
+ * Packs 64B `WaterExclusionVolumeGpu` rows (`@group(1) @binding(8)` in `water-waves.wgsl:98-103, 318-341`):
+ * - Entries `[0..maxBodyIndex]` hold per-body `(obbStart, obbCount, 0, 0)` as `u32` words in `row0`;
+ * - Entries `[obbStart .. obbStart + obbCount)` hold 3x4 affine world-to-normalized-local-OBB rows
+ *   `row0..row2` such that `|dot(row_k, vec4(worldPos, 1.0))| <= 1.0` iff `worldPos` lies inside the OBB
+ *   (`WaterBodyExclusionVolume.cpp:62-82` & `WaterBodyComponent.cpp:387-415`).
+ */
+function packExclusionVolumeObb(
+  vol: WaterResolvedBodyFrameRecord['snapshot']['exclusionVolumes'][number],
+): Float32Array | undefined {
+  const hx = Number(vol.halfExtentsM[0] ?? 0);
+  const hy = Number(vol.halfExtentsM[1] ?? 0);
+  const hz = Number(vol.halfExtentsM[2] ?? 0);
+  if (!(hx > 1e-6 && hy > 1e-6 && hz > 1e-6)) return undefined;
+  const inv = invertAffineWorldMatrix16(vol.worldMatrixM);
+  if (inv === undefined) return undefined;
+  const cx = Number(vol.centerM[0] ?? 0);
+  const cy = Number(vol.centerM[1] ?? 0);
+  const cz = Number(vol.centerM[2] ?? 0);
+  const obb = new Float32Array(16);
+  obb[0] = readF64(inv, 0, 0) / hx;
+  obb[1] = readF64(inv, 4, 0) / hx;
+  obb[2] = readF64(inv, 8, 0) / hx;
+  obb[3] = (readF64(inv, 12, 0) - cx) / hx;
+
+  obb[4] = readF64(inv, 1, 0) / hy;
+  obb[5] = readF64(inv, 5, 0) / hy;
+  obb[6] = readF64(inv, 9, 0) / hy;
+  obb[7] = (readF64(inv, 13, 0) - cy) / hy;
+
+  obb[8] = readF64(inv, 2, 0) / hz;
+  obb[9] = readF64(inv, 6, 0) / hz;
+  obb[10] = readF64(inv, 10, 0) / hz;
+  obb[11] = (readF64(inv, 14, 0) - cz) / hz;
+  return obb;
+}
+
+function buildGpuExclusionVolumeBytes(
+  resolvedBodies: readonly WaterResolvedBodyFrameRecord[],
+): Uint8Array {
+  let maxBodyIndex = 0;
+  for (const body of resolvedBodies) {
+    if (body.bodyRenderIndex > maxBodyIndex) {
+      maxBodyIndex = body.bodyRenderIndex;
+    }
+  }
+  const headerEntries = maxBodyIndex + 1;
+  const packedObbs: Float32Array[] = [];
+  const bodySpans: {
+    readonly bodyIndex: number;
+    readonly start: number;
+    readonly count: number;
+  }[] = [];
+
+  for (const body of resolvedBodies) {
+    const exclusions = body.snapshot.exclusionVolumes;
+    if (exclusions.length === 0 || body.bodyRenderIndex <= 0) continue;
+    const start = headerEntries + packedObbs.length;
+    let count = 0;
+    for (const vol of exclusions) {
+      const obb = packExclusionVolumeObb(vol);
+      if (obb === undefined) continue;
+      packedObbs.push(obb);
+      count += 1;
+    }
+    if (count > 0) {
+      bodySpans.push({ bodyIndex: body.bodyRenderIndex, start, count });
+    }
+  }
+
+  const totalEntries = Math.max(1, headerEntries + packedObbs.length);
+  const bytes = new Uint8Array(totalEntries * WATER_EXCLUSION_VOLUME_STRIDE_BYTES);
+  if (packedObbs.length === 0) {
+    return bytes;
+  }
+  const u32View = new Uint32Array(bytes.buffer);
+  const f32View = new Float32Array(bytes.buffer);
+  for (const span of bodySpans) {
+    const base = span.bodyIndex * 16;
+    u32View[base + 0] = span.start >>> 0;
+    u32View[base + 1] = span.count >>> 0;
+  }
+  for (let idx = 0; idx < packedObbs.length; idx++) {
+    const obb = packedObbs[idx];
+    if (obb !== undefined) {
+      f32View.set(obb, (headerEntries + idx) * 16);
+    }
+  }
+  return bytes;
+}
+
+interface PrimaryCameraScalars {
+  readonly fovYRad: number;
+  readonly aspect: number;
+  readonly nearM: number;
+  readonly farM: number;
+  readonly isOrtho: boolean;
+  readonly left: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly top: number;
+  readonly offsetX: number;
+  readonly offsetY: number;
+  readonly postProcessEnabled: boolean;
+}
+
+function readFinitePositive(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function readFiniteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function readValidFovRad(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < Math.PI
+    ? value
+    : undefined;
+}
+
+function readPrimaryCameraScalarsFast(
+  reader: World[typeof worldRead],
   entity: EntityHandle,
-  transforms: TransformSpanColumns,
-  rowIndex: number,
-  out: Float32Array,
-): void {
-  const copied = world[worldRead].copyArray(entity, GlobalTransform, 'world', out);
-  if (copied === 16 && !isIdentityMatrix4(out)) return;
-
-  const posBase = rowIndex * 3;
-  const quatBase = rowIndex * 4;
-  const x = Number(transforms.quat[quatBase]);
-  const y = Number(transforms.quat[quatBase + 1]);
-  const z = Number(transforms.quat[quatBase + 2]);
-  const w = Number(transforms.quat[quatBase + 3]);
-  const sx = Number(transforms.scale[posBase]);
-  const sy = Number(transforms.scale[posBase + 1]);
-  const sz = Number(transforms.scale[posBase + 2]);
-  const x2 = x + x;
-  const y2 = y + y;
-  const z2 = z + z;
-  const xx = x * x2;
-  const xy = x * y2;
-  const xz = x * z2;
-  const yy = y * y2;
-  const yz = y * z2;
-  const zz = z * z2;
-  const wx = w * x2;
-  const wy = w * y2;
-  const wz = w * z2;
-  out[0] = (1 - (yy + zz)) * sx;
-  out[1] = (xy + wz) * sx;
-  out[2] = (xz - wy) * sx;
-  out[3] = 0;
-  out[4] = (xy - wz) * sy;
-  out[5] = (1 - (xx + zz)) * sy;
-  out[6] = (yz + wx) * sy;
-  out[7] = 0;
-  out[8] = (xz + wy) * sz;
-  out[9] = (yz - wx) * sz;
-  out[10] = (1 - (xx + yy)) * sz;
-  out[11] = 0;
-  out[12] = Number(transforms.pos[posBase]);
-  out[13] = Number(transforms.pos[posBase + 1]);
-  out[14] = Number(transforms.pos[posBase + 2]);
-  out[15] = 1;
+  camComponent: typeof Camera,
+): PrimaryCameraScalars {
+  const fovYRad = readValidFovRad(reader.getFieldValue(entity, camComponent, 'fov')) ?? Math.PI / 3;
+  const aspect = readFinitePositive(reader.getFieldValue(entity, camComponent, 'aspect'), 16 / 9);
+  const nearM = readFinitePositive(reader.getFieldValue(entity, camComponent, 'near'), 0.1);
+  const rawFar = reader.getFieldValue(entity, camComponent, 'far');
+  const farM = typeof rawFar === 'number' && rawFar > nearM ? rawFar : 10000;
+  const isOrtho =
+    reader.getFieldValue(entity, camComponent, 'projection') === CAMERA_PROJECTION_ORTHOGRAPHIC;
+  const left = readFiniteNumber(reader.getFieldValue(entity, camComponent, 'left'), -1);
+  const rawRight = reader.getFieldValue(entity, camComponent, 'right');
+  const right =
+    typeof rawRight === 'number' && Number.isFinite(rawRight) && rawRight > left
+      ? rawRight
+      : left + 2;
+  const bottom = readFiniteNumber(reader.getFieldValue(entity, camComponent, 'bottom'), -1);
+  const rawTop = reader.getFieldValue(entity, camComponent, 'top');
+  const top =
+    typeof rawTop === 'number' && Number.isFinite(rawTop) && rawTop > bottom ? rawTop : bottom + 2;
+  const offsetX = readFiniteNumber(
+    reader.getArrayElement(entity, camComponent, 'projectionOffset', 0),
+    0,
+  );
+  const offsetY = readFiniteNumber(
+    reader.getArrayElement(entity, camComponent, 'projectionOffset', 1),
+    0,
+  );
+  const postProcessEnabled = reader.getFieldValue(entity, camComponent, 'postProcessing') !== 0;
+  return {
+    fovYRad,
+    aspect,
+    nearM,
+    farM,
+    isOrtho,
+    left,
+    right,
+    bottom,
+    top,
+    offsetX,
+    offsetY,
+    postProcessEnabled,
+  };
 }
 
-interface ResolvedZoneExtents {
-  readonly innerSpanX: number;
-  readonly innerSpanZ: number;
-  readonly farSpanX: number;
-  readonly farSpanZ: number;
-  readonly targetCellM: number;
-  readonly revision: number;
-  readonly farMaterialGuid: string | undefined;
+function readPrimaryCameraScalarsFallback(rec: Record<string, unknown>): PrimaryCameraScalars {
+  // ForgeaX Camera.fov is authored in radians (packages/render/src/components/camera.ts:643).
+  const fovYRad = readValidFovRad(rec.fovYRadians) ?? readValidFovRad(rec.fov) ?? Math.PI / 3;
+  const aspect = readFinitePositive(rec.aspect, 16 / 9);
+  const nearM = readFinitePositive(rec.near, 0.1);
+  const farM = typeof rec.far === 'number' && rec.far > nearM ? rec.far : 10000;
+  const isOrtho =
+    rec.projection === CAMERA_PROJECTION_ORTHOGRAPHIC || rec.projection === 'orthographic';
+  const left = readFiniteNumber(rec.left, -1);
+  const right =
+    typeof rec.right === 'number' && Number.isFinite(rec.right) && rec.right > left
+      ? rec.right
+      : left + 2;
+  const bottom = readFiniteNumber(rec.bottom, -1);
+  const top =
+    typeof rec.top === 'number' && Number.isFinite(rec.top) && rec.top > bottom
+      ? rec.top
+      : bottom + 2;
+  const projOffset = rec.projectionOffset as ArrayLike<number> | undefined;
+  const offsetX = readFiniteNumber(Number(projOffset?.[0] ?? 0), 0);
+  const offsetY = readFiniteNumber(Number(projOffset?.[1] ?? 0), 0);
+  const postProcRec = rec.postProcessing as { readonly enabled?: boolean } | boolean | undefined;
+  const postProcessEnabled =
+    postProcRec === false
+      ? false
+      : typeof postProcRec === 'object'
+        ? postProcRec?.enabled !== false
+        : true;
+  return {
+    fovYRad,
+    aspect,
+    nearM,
+    farM,
+    isOrtho,
+    left,
+    right,
+    bottom,
+    top,
+    offsetX,
+    offsetY,
+    postProcessEnabled,
+  };
 }
 
-function resolveZoneExtents(world: World, registry: WaterRegistryLike): ResolvedZoneExtents {
-  const queryResult = world.query({ read: [WaterZoneInstance] });
-  let innerSpanX = 256;
-  let innerSpanZ = 256;
-  let farSpanX = 256;
-  let farSpanZ = 256;
-  let targetCellM = 2.0;
-  let revision = 0;
-  let farMaterialGuid: string | undefined;
+function selectPrimaryWaterCameraRow(
+  world: World,
+  camComponent: typeof Camera,
+):
+  | {
+      readonly entity: EntityHandle;
+      readonly scalars: PrimaryCameraScalars;
+    }
+  | undefined {
+  const query = world.query({ read: [camComponent] });
+  if (!query.ok) return undefined;
 
-  const spans = queryResult.ok ? queryResult.value.spans() : undefined;
-  if (spans?.ok) {
-    for (const span of spans.value) {
-      for (let i = 0; i < span.length; i++) {
-        const zoneInstance = world.get(span.entities[i] as EntityHandle, WaterZoneInstance);
-        if (!zoneInstance.ok) continue;
-        const handle = zoneInstance.value.zone;
-        const revisionResult = registry.revision(handle);
-        if (revisionResult.ok) revision = (revision * 31 + revisionResult.value) | 0;
-        const zoneAsset = readWaterRegistryAsset<WaterZoneAsset>(registry, handle);
-        if (!zoneAsset) continue;
-        if (farMaterialGuid === undefined && zoneAsset.farMaterialGuid) {
-          farMaterialGuid = zoneAsset.farMaterialGuid;
-        }
-        const zoneSpanX = Math.min(32768, Math.max(16, zoneAsset.extentM.spanXM));
-        const zoneSpanZ = Math.min(32768, Math.max(16, zoneAsset.extentM.spanZM));
-        innerSpanX = Math.max(innerSpanX, zoneSpanX);
-        innerSpanZ = Math.max(innerSpanZ, zoneSpanZ);
-        farSpanX = Math.max(
-          farSpanX,
-          zoneAsset.farExtentM
-            ? Math.min(262144, Math.max(zoneSpanX, zoneAsset.farExtentM.spanXM))
-            : zoneSpanX,
-        );
-        farSpanZ = Math.max(
-          farSpanZ,
-          zoneAsset.farExtentM
-            ? Math.min(262144, Math.max(zoneSpanZ, zoneAsset.farExtentM.spanZM))
-            : zoneSpanZ,
-        );
-        const cellLengthM =
-          (Math.max(1, zoneAsset.tileSizeM || 16) /
-            Math.max(1, zoneAsset.tessellationFactor || 8)) *
-          Math.max(0.25, zoneAsset.lodScale || 1);
-        targetCellM = Math.min(targetCellM, Math.max(0.5, cellLengthM));
-      }
+  const reader = (world as unknown as { readonly [worldRead]?: World[typeof worldRead] })[
+    worldRead
+  ];
+  const useFastRead = reader !== undefined && camComponent === Camera;
+
+  let bestEntity: EntityHandle | undefined;
+  let bestCamData: Record<string, unknown> | undefined;
+  let bestIsDisplay = false;
+  let bestPriority = Number.NEGATIVE_INFINITY;
+  query.value.forEach((row) => {
+    let isDisplay: boolean;
+    let priority: number;
+    let rec: Record<string, unknown> | undefined;
+    if (useFastRead) {
+      if (reader.getFieldValue(row.entity, camComponent, 'enabled') === 0) return;
+      const target = reader.getFieldValue(row.entity, camComponent, 'target');
+      isDisplay = !(typeof target === 'number' && target !== 0);
+      priority = reader.getFieldValue(row.entity, camComponent, 'priority') ?? 0;
+    } else {
+      rec = row.get(camComponent) as unknown as Record<string, unknown>;
+      if (rec.enabled === false) return;
+      isDisplay = !(typeof rec.target === 'number' && rec.target !== 0);
+      priority = typeof rec.priority === 'number' ? rec.priority : 0;
+    }
+    if (
+      bestEntity === undefined ||
+      (isDisplay && !bestIsDisplay) ||
+      (isDisplay === bestIsDisplay && priority > bestPriority)
+    ) {
+      bestEntity = row.entity;
+      bestCamData = rec;
+      bestIsDisplay = isDisplay;
+      bestPriority = priority;
+    }
+  });
+
+  if (bestEntity === undefined || (!useFastRead && bestCamData === undefined)) {
+    return undefined;
+  }
+  const scalars = useFastRead
+    ? readPrimaryCameraScalarsFast(reader, bestEntity, camComponent)
+    : readPrimaryCameraScalarsFallback(bestCamData as Record<string, unknown>);
+  return { entity: bestEntity, scalars };
+}
+
+function computePrimaryCameraViewProjection(
+  worldMat: readonly number[],
+  scalars: PrimaryCameraScalars,
+): Float32Array | undefined {
+  if (invertAffineWorldMatrix16(worldMat) === undefined) return undefined;
+  for (let i = 0; i < 16; i++) {
+    scratchWorldMat4[i] = worldMat[i] ?? 0;
+  }
+  mat4.invert(scratchViewMat4, scratchWorldMat4);
+  if (scalars.isOrtho) {
+    mat4.orthographicReverseZ(
+      scratchProjMat4,
+      scalars.left,
+      scalars.right,
+      scalars.top,
+      scalars.bottom,
+      scalars.nearM,
+      Number.isFinite(scalars.farM) ? scalars.farM : scalars.nearM + 10000,
+    );
+  } else {
+    mat4.perspectiveReverseZ(
+      scratchProjMat4,
+      scalars.fovYRad,
+      scalars.aspect,
+      scalars.nearM,
+      scalars.farM,
+    );
+  }
+  if (scalars.offsetX !== 0 || scalars.offsetY !== 0) {
+    for (let col = 0; col < 16; col += 4) {
+      const w = readF32(scratchProjMat4, col + 3, 0);
+      scratchProjMat4[col] = readF32(scratchProjMat4, col, 0) + scalars.offsetX * w;
+      scratchProjMat4[col + 1] = readF32(scratchProjMat4, col + 1, 0) + scalars.offsetY * w;
     }
   }
-  return { innerSpanX, innerSpanZ, farSpanX, farSpanZ, targetCellM, revision, farMaterialGuid };
+  mat4.multiply(scratchViewProjMat4, scratchProjMat4, scratchViewMat4);
+  return new Float32Array(scratchViewProjMat4);
 }
 
-function matchesBodyUnderwaterSummary(
-  ex: PooledExclusionRecord,
-  ecsBodies: readonly EcsBodyUnderwaterSummary[],
-  advBody: WaterAdvancedBody,
-): boolean {
-  if (ex.mode !== 0 && ex.targetBodies.length === 0) return true;
-  for (let i = 0; i < ecsBodies.length; i++) {
-    const body = ecsBodies[i] as EcsBodyUnderwaterSummary;
-    if (Math.abs(body.levelY - advBody.level) > 1e-2) continue;
+export function extractPrimaryWaterCamera(
+  world: World,
+  fallbackPositionM: Vec3,
+): WaterPrimaryCameraExtraction {
+  const camComponent = (world.components.resolve('Camera') as typeof Camera | undefined) ?? Camera;
+  const selected = selectPrimaryWaterCameraRow(world, camComponent);
+  if (selected === undefined) {
+    return {
+      cameraPositionM: fallbackPositionM,
+      viewProjectionMatrix: undefined,
+      nearPlaneCornerDistanceM: DEFAULT_NEAR_PLANE_CORNER_DISTANCE_M,
+      postProcessEnabled: true,
+    };
+  }
+
+  const { entity: bestEntity, scalars } = selected;
+  const worldMat = readEntityWorldMatrix(world, bestEntity);
+  const camPos: Vec3 = [
+    Number(worldMat[12] ?? fallbackPositionM[0]),
+    Number(worldMat[13] ?? fallbackPositionM[1]),
+    Number(worldMat[14] ?? fallbackPositionM[2]),
+  ];
+
+  const nearCornerDistM = scalars.isOrtho
+    ? Math.hypot(
+        scalars.nearM,
+        Math.max(Math.abs(scalars.left), Math.abs(scalars.right)),
+        Math.max(Math.abs(scalars.bottom), Math.abs(scalars.top)),
+      )
+    : (() => {
+        const nearHalfHeightM = scalars.nearM * Math.tan(scalars.fovYRad * 0.5);
+        const nearHalfWidthM = nearHalfHeightM * scalars.aspect;
+        return Math.hypot(scalars.nearM, nearHalfWidthM, nearHalfHeightM);
+      })();
+
+  return {
+    cameraPositionM: camPos,
+    viewProjectionMatrix: computePrimaryCameraViewProjection(worldMat, scalars),
+    nearPlaneCornerDistanceM: nearCornerDistM,
+    postProcessEnabled: scalars.postProcessEnabled,
+  };
+}
+
+/**
+ * Thin `WaterMesh proxy` + `Water view orchestrator` surface orchestrator:
+ * - Zero unembedded WGSL file imports, zero `world.assets` mutations, zero per-tile CPU polygon clipping;
+ * - Batches `Ocean`, `Lake`, `River`, and `FarMesh` tiles across bodies per Zone into 32B `(Material, Density)` instanced draws;
+ * - Routes `Custom` (`Transition`) and explicit `StaticMesh` bodies through the non-QuadTree static mesh draw path;
+ * - Tracks and frees dynamic GPU meshes and material instances across body unmounts, scene `clear()`, and GPU Device Lost.
+ */
+function hasStandaloneFarZones(zones: readonly CollectedWaterZoneRecord[]): boolean {
+  for (const entry of zones) {
+    const asset = entry.snapshot.asset;
     if (
-      body.maxX < advBody.boundsMinXZ[0] ||
-      body.minX > advBody.boundsMaxXZ[0] ||
-      body.maxZ < advBody.boundsMinXZ[1] ||
-      body.minZ > advBody.boundsMaxXZ[1]
+      asset.farExtentM !== undefined &&
+      asset.farExtentM.spanXM > 0 &&
+      asset.farExtentM.spanZM > 0 &&
+      (asset.farWaterLevelM !== undefined || asset.farOwnerBodyGuid !== undefined)
     ) {
-      continue;
+      return true;
     }
-    const listed = ex.targetBodies.includes(body.entity);
-    if (ex.mode === 0 ? listed : !listed) return true;
   }
   return false;
 }
 
-function createPooledExclusionRecord(
-  ecsBodies: readonly EcsBodyUnderwaterSummary[],
-): PooledExclusionRecord {
-  const record: PooledExclusionRecord = {
-    mode: 0,
-    targetBodies: [],
-    worldMatrixM: new Float32Array(16),
-    centerM: [0, 0, 0],
-    halfExtentsM: [0, 0, 0],
-    worldAabb: [0, 0, 0, 0, 0, 0],
-    affineRows: new Float32Array(12),
-    excludesBody: (advBody: WaterAdvancedBody) =>
-      matchesBodyUnderwaterSummary(record, ecsBodies, advBody),
-  };
-  return record;
-}
-
-function resolveWorldCameraPosition(
-  world: World,
-  matrixScratch: Float32Array,
-  out: [number, number, number],
-): readonly [number, number, number] {
-  out[0] = 0;
-  out[1] = 0;
-  out[2] = 0;
-  const queryResult = world.query({ read: [Camera, Transform] });
-  const spans = queryResult.ok ? queryResult.value.spans() : undefined;
-  if (!spans?.ok) return out;
-  for (const span of spans.value) {
-    if (span.length === 0) continue;
-    writeSpanEntityWorldMatrix(
-      world,
-      span.entities[0] as EntityHandle,
-      span.get(Transform),
-      0,
-      matrixScratch,
-    );
-    out[0] = Number(matrixScratch[12]);
-    out[1] = Number(matrixScratch[13]);
-    out[2] = Number(matrixScratch[14]);
-    break;
-  }
-  return out;
-}
-
-function readWorldAssetByGuid<T extends { readonly kind: string }>(
-  world: World,
-  registry: WaterRegistryLike,
-  guid: string,
-  expectedKind: T['kind'],
-): T | undefined {
-  const runtimeOwner = (world as { readonly assets?: Parameters<typeof runtimeAssetReference>[0] })
-    .assets;
-  const handle =
-    resolveWaterRegistryGuid(registry, guid) ??
-    (runtimeOwner ? runtimeAssetReference(runtimeOwner, guid) : undefined);
-  if (handle === undefined) return undefined;
-  const asset = readWaterRegistryAsset<T>(registry, handle);
-  return asset?.kind === expectedKind ? asset : undefined;
-}
-
-function resolveCookedMeshByGuid(
-  world: World,
-  registry: WaterRegistryLike,
-  guid: string,
-): BuiltWaterMesh | undefined {
-  const meshAsset = readWorldAssetByGuid<MeshAsset>(world, registry, guid, 'mesh');
-  return meshAsset ? convertMeshAssetToBuilt(meshAsset) : undefined;
-}
-
-type ResolvedWaterBodyMeshResult =
-  | { readonly ok: true; readonly mesh: BuiltWaterMesh }
-  | {
-      readonly ok: false;
-      readonly reason: WaterRenderUnreadyReason;
-      readonly missingGuid?: string | undefined;
-    };
-
-function resolveSingleCookedMesh(
-  world: World,
-  registry: WaterRegistryLike,
-  guid: string | undefined,
-): ResolvedWaterBodyMeshResult {
-  if (!guid) return { ok: false, reason: 'missing-cooked-mesh-guid' };
-  const built = resolveCookedMeshByGuid(world, registry, guid);
-  return built
-    ? { ok: true, mesh: built }
-    : { ok: false, reason: 'unresolved-cooked-mesh-asset', missingGuid: guid };
-}
-
-function buildOceanZoneWaterMesh(asset: WaterBodyAsset, zone: ResolvedZoneExtents): BuiltWaterMesh {
-  const waterY = asset.baseHeightM + (asset.heightOffsetM ?? 0);
-  const cx = asset.oceanCenterM ? asset.oceanCenterM[0] : 0;
-  const cz = asset.oceanCenterM ? asset.oceanCenterM[1] : 0;
-  const innerSpanX = Math.max(
-    16,
-    Math.min(16384, asset.oceanExtentM ? asset.oceanExtentM[0] : zone.innerSpanX),
-  );
-  const innerSpanZ = Math.max(
-    16,
-    Math.min(16384, asset.oceanExtentM ? asset.oceanExtentM[1] : zone.innerSpanZ),
-  );
-  const outerSpanX = Math.max(innerSpanX, zone.farSpanX);
-  const outerSpanZ = Math.max(innerSpanZ, zone.farSpanZ);
-  const baseCellM = resolveOceanClipmapBaseCellM(zone.targetCellM);
-  const clipmap = buildConcentricOceanClipmapMesh(waterY, baseCellM);
-  const reachHalfX = Math.max(outerSpanX * 0.5, clipmap.maxWaveHalfM + 2048);
-  const reachHalfZ = Math.max(outerSpanZ * 0.5, clipmap.maxWaveHalfM + 2048);
-  return {
-    vertices: clipmap.vertices,
-    indices: clipmap.indices,
-    farBounds: [innerSpanX * 0.5, innerSpanZ * 0.5, outerSpanX * 0.5, outerSpanZ * 0.5],
-    localAabb: [cx - reachHalfX, waterY, cz - reachHalfZ, cx + reachHalfX, waterY, cz + reachHalfZ],
-    oceanClipmap: {
-      centerX: cx,
-      centerZ: cz,
-      baseCellM,
-      maxWaveHalfM: clipmap.maxWaveHalfM,
-    },
-  };
-}
-
-/**
- * Appends a UE 5.9.0 `FWaterMeshSceneProxy` FarDistanceMesh ocean skirt ring around a cooked
- * inner ocean mesh (e.g. one with island cutouts) so `WaterZone.farExtentM` reaches the planet
- * horizon instead of terminating at the inner zone boundary.
- */
-function appendOceanFarSkirtMesh(
-  inner: BuiltWaterMesh,
-  asset: WaterBodyAsset,
-  zone: ResolvedZoneExtents,
-): BuiltWaterMesh {
-  const [minX, minY, minZ, maxX, maxY, maxZ] = inner.localAabb;
-  const cx = (minX + maxX) * 0.5;
-  const cz = (minZ + maxZ) * 0.5;
-  const innerHalfX = Math.max(8, (maxX - minX) * 0.5);
-  const innerHalfZ = Math.max(8, (maxZ - minZ) * 0.5);
-  const outerHalfX = Math.max(innerHalfX, zone.farSpanX * 0.5);
-  const outerHalfZ = Math.max(innerHalfZ, zone.farSpanZ * 0.5);
-  if (outerHalfX <= innerHalfX + 1 && outerHalfZ <= innerHalfZ + 1) return inner;
-
-  const waterY = asset.baseHeightM + (asset.heightOffsetM ?? 0);
-  const halfSegments = 8;
-  const skirtSteps = halfSegments * 8;
-  const baseVertex = inner.vertices.length / 12;
-  const skirtVerts = new Float32Array(skirtSteps * 2 * 12);
-  const skirtIndices = new Uint32Array(skirtSteps * 6);
-  for (let step = 0; step < skirtSteps; step++) {
-    const [nx, nz] = perimeterLoopCoord(step, halfSegments);
-    writeClipmapVertex(
-      skirtVerts,
-      step * 2,
-      cx + nx * innerHalfX,
-      waterY,
-      cz + nz * innerHalfZ,
-      0,
-      0,
-    );
-    writeClipmapVertex(
-      skirtVerts,
-      step * 2 + 1,
-      cx + nx * outerHalfX,
-      waterY,
-      cz + nz * outerHalfZ,
-      0,
-      0,
-    );
-    const next = (step + 1) % skirtSteps;
-    const inner0 = baseVertex + step * 2;
-    const outer0 = inner0 + 1;
-    const inner1 = baseVertex + next * 2;
-    const outer1 = inner1 + 1;
-    const iBase = step * 6;
-    skirtIndices[iBase] = inner0;
-    skirtIndices[iBase + 1] = inner1;
-    skirtIndices[iBase + 2] = outer0;
-    skirtIndices[iBase + 3] = inner1;
-    skirtIndices[iBase + 4] = outer1;
-    skirtIndices[iBase + 5] = outer0;
-  }
-  const vertices = new Float32Array(inner.vertices.length + skirtVerts.length);
-  vertices.set(inner.vertices, 0);
-  vertices.set(skirtVerts, inner.vertices.length);
-  const indices = new Uint32Array(inner.indices.length + skirtIndices.length);
-  indices.set(inner.indices, 0);
-  indices.set(skirtIndices, inner.indices.length);
-  return {
-    vertices,
-    indices,
-    farBounds: [innerHalfX, innerHalfZ, outerHalfX, outerHalfZ],
-    localAabb: [
-      cx - outerHalfX,
-      Math.min(minY, waterY),
-      cz - outerHalfZ,
-      cx + outerHalfX,
-      Math.max(maxY, waterY),
-      cz + outerHalfZ,
-    ],
-  };
-}
-
-function isWaterBodyMeshReady(
-  world: World,
-  registry: WaterRegistryLike,
-  asset: WaterBodyAsset,
+function shouldRetireEmptyWaterDraws(
+  candidates: readonly CollectedWaterBodyRecord[],
+  zones: readonly CollectedWaterZoneRecord[],
 ): boolean {
-  if (asset.type === 'ocean') {
-    const hasIslandCutout = (asset.geometrySnapshot?.queryFootprint.holes.length ?? 0) > 0;
-    if (!hasIslandCutout || !asset.visibleMeshGuid) return true;
-    return (
-      readWorldAssetByGuid<MeshAsset>(world, registry, asset.visibleMeshGuid, 'mesh') !== undefined
-    );
-  }
-  if (asset.type === 'river') {
-    if (!asset.riverSegmentMeshGuids?.length) return false;
-    for (const segGuid of asset.riverSegmentMeshGuids) {
-      if (readWorldAssetByGuid<MeshAsset>(world, registry, segGuid, 'mesh') === undefined) {
-        return false;
-      }
-    }
-    return true;
-  }
-  const targetGuid =
-    asset.type === 'custom'
-      ? (asset.customMeshOverrideGuid ?? asset.visibleMeshGuid)
-      : asset.visibleMeshGuid;
-  return (
-    targetGuid !== undefined &&
-    readWorldAssetByGuid<MeshAsset>(world, registry, targetGuid, 'mesh') !== undefined
-  );
+  return candidates.length === 0 && !hasStandaloneFarZones(zones);
 }
 
-/**
- * Strictly consumes pre-cooked/registered MeshAsset handles from WaterRegistryLike
- * (or WaterZone-coupled ocean grid tiles) aligned with UE 5.9.0 FWaterMeshSceneProxy.
- * Never runs authoring-time spline/polygon triangulation or fake grid synthesis at render sync time.
- */
-function resolveWaterBodyMesh(
-  world: World,
-  registry: WaterRegistryLike,
-  asset: WaterBodyAsset,
-  zone: ResolvedZoneExtents,
-): ResolvedWaterBodyMeshResult {
-  if (asset.type === 'ocean') {
-    const hasIslandCutout = (asset.geometrySnapshot?.queryFootprint.holes.length ?? 0) > 0;
-    if (hasIslandCutout && asset.visibleMeshGuid) {
-      const cooked = resolveSingleCookedMesh(world, registry, asset.visibleMeshGuid);
-      return cooked.ok
-        ? { ok: true, mesh: appendOceanFarSkirtMesh(cooked.mesh, asset, zone) }
-        : cooked;
-    }
-    return { ok: true, mesh: buildOceanZoneWaterMesh(asset, zone) };
-  }
-  if (asset.type === 'river' && asset.riverSegmentMeshGuids?.length) {
-    const segments: BuiltWaterMesh[] = [];
-    for (const segGuid of asset.riverSegmentMeshGuids) {
-      const built = resolveCookedMeshByGuid(world, registry, segGuid);
-      if (!built) {
-        return { ok: false, reason: 'unresolved-cooked-mesh-asset', missingGuid: segGuid };
-      }
-      segments.push(built);
-    }
-    const merged = mergeBuiltWaterMeshes(segments);
-    return merged ? { ok: true, mesh: merged } : { ok: false, reason: 'missing-cooked-mesh-guid' };
-  }
-  const targetGuid =
-    asset.type === 'custom'
-      ? (asset.customMeshOverrideGuid ?? asset.visibleMeshGuid)
-      : asset.visibleMeshGuid;
-  return resolveSingleCookedMesh(world, registry, targetGuid);
-}
-
-function getWorldAssetRegistry(world: World): WaterRegistryLike | undefined {
-  const candidate = (world as unknown as { readonly assets?: unknown }).assets;
-  return candidate && typeof (candidate as WaterRegistryLike).snapshot === 'function'
-    ? (candidate as WaterRegistryLike)
-    : undefined;
-}
-
-function areMatricesEqual(left: Float32Array, right: Float32Array): boolean {
-  for (let i = 0; i < 16; i++) {
-    if (Math.abs((left[i] ?? 0) - (right[i] ?? 0)) > 1e-6) return false;
-  }
-  return true;
-}
-
-function extractFeatureTextureName(rawValue: unknown): string | undefined {
-  const sourceRecord = (
-    rawValue as
-      | {
-          readonly source?: {
-            readonly source?: unknown;
-            readonly name?: unknown;
-            readonly owner?: unknown;
-          };
-        }
-      | null
-      | undefined
-  )?.source;
-  const featureName =
-    sourceRecord?.source === 'feature' ? (sourceRecord.name ?? sourceRecord.owner) : undefined;
-  return typeof featureName === 'string' ? featureName : undefined;
-}
-
-function buildUniformFallbackMaterial(materialAsset: MaterialAsset | undefined) {
-  const values = materialAsset?.values ?? {};
-  const absorption = readMaterialVec3(values, 'absorptionPerM', [0.38, 0.085, 0.032]);
-  const scattering = readMaterialVec3(values, 'scatteringPerM', [0.025, 0.055, 0.068]);
-  const estimate = (min: number, max: number, weight: number, ch: 0 | 1 | 2) =>
-    Math.max(min, Math.min(max, Math.exp(-absorption[ch] * 1.6) * weight + scattering[ch] * 2.0));
-  return {
-    baseColor: [
-      estimate(0.04, 0.85, 0.45, 0),
-      estimate(0.08, 0.92, 0.52, 1),
-      estimate(0.12, 0.96, 0.62, 2),
-      0.82,
-    ] as const,
-    roughness: Math.min(1, readMaterialScalar(values, 'roughness', 0.06, 0.03)),
+export class EcsWaterSurfaceSync {
+  private boundNativeDevice: unknown;
+  private primaryViewId = 'main';
+  private primaryCameraPositionM: Vec3 = [0, 0, 0];
+  private renderObserverPositionM: Vec3 = [0, 0, 0];
+  private currentFrameOffscreen = false;
+  private primaryCameraFresh = false;
+  private lastPrimaryCamera: WaterPrimaryCameraExtraction = {
+    cameraPositionM: [0, 0, 0],
+    viewProjectionMatrix: undefined,
+    nearPlaneCornerDistanceM: DEFAULT_NEAR_PLANE_CORNER_DISTANCE_M,
+    postProcessEnabled: true,
   };
-}
 
-function buildWaterInfoDescriptor(
-  published: WaterInfoPublished | undefined,
-): WaterInfoDescriptorInput | undefined {
-  if (!published) return undefined;
-  const extentX = published.bed.invSpanX > 0 ? 1 / published.bed.invSpanX : 0;
-  const extentZ = published.bed.invSpanZ > 0 ? 1 / published.bed.invSpanZ : 0;
-  if (!(extentX > 0 && extentZ > 0)) return undefined;
-  return {
-    sliceIndex: 0,
-    widthPx: published.context.widthPx,
-    heightPx: published.context.heightPx,
-    waterYMinM: published.context.waterYMinM,
-    waterYMaxM: published.context.waterYMaxM,
-    groundYMinM: published.context.groundYMinM,
-    maxVelocityMPerSec: WATER_INFO_MAX_VELOCITY_M_PER_SEC,
-    centerX: published.bed.minX + extentX * 0.5,
-    centerZ: published.bed.minZ + extentZ * 0.5,
-    extentX,
-    extentZ,
-  };
-}
-
-function materializeSurfaceDefaults(material: MaterialAsset): MaterialAsset {
-  const mergedValues: Record<string, MaterialValue | null> = {};
-  for (const parameter of material.parameters ?? []) {
-    if (parameter.default !== undefined && parameter.name !== 'foamEmissiveColor') {
-      mergedValues[parameter.name] = parameter.default as MaterialValue;
-    }
-  }
-  for (const [key, value] of Object.entries(material.values ?? {})) {
-    if (value !== undefined) mergedValues[key] = value;
-  }
-  return { ...material, values: mergedValues };
-}
-
-export class EcsWaterSync {
-  private readonly source: KernelSceneSource;
-  private readonly supportsScene4Bgl: boolean;
-  private readonly assets: KernelAssetApi | undefined;
-  private readonly compactFallback: boolean;
-  private readonly ensureOpaqueDepthTexture:
-    | ((width: number, height: number) => TextureId | undefined)
-    | undefined;
-  private readonly framePool = new WaterKernelMaterialFramePool();
-  private readonly tracked = new Map<number, TrackedWaterEntry>();
-  private readonly uploadedTextureRevisions = new Map<number, number>();
-  private readonly unreadyDiagnostics: WaterRenderUnreadyDiagnostic[] = [];
-  private readonly exclusionPool: PooledExclusionRecord[] = [];
-  private readonly activeExclusionsScratch: PooledExclusionRecord[] = [];
-  private readonly selectedExclusionsScratch: PooledExclusionRecord[] = [];
-  private readonly exclusionDistancesScratch = new Float64Array(WATER_SLW_MAX_EXCLUSION_OBBS);
-  private readonly underwaterSummariesPool: EcsBodyUnderwaterSummary[] = [];
-  private readonly underwaterSummariesScratch: EcsBodyUnderwaterSummary[] = [];
-  private readonly liveEntitiesScratch = new Set<number>();
-  private readonly liveBodiesScratch: PreparedLiveBody[] = [];
-  private readonly candidatePool: SyncCandidateBody[] = [];
-  private readonly candidatesScratch: SyncCandidateBody[] = [];
-  private readonly higherFootprintsScratch: WaterBodyWorldFootprint[] = [];
-  private readonly uploadBodiesScratch: WaterWaveUploadBody[] = [];
-  private readonly infoDescriptorsScratch: (WaterInfoDescriptorInput | undefined)[] = [];
-  private readonly worldMatrixScratch = new Float32Array(16);
-  private readonly cameraPosScratch: [number, number, number] = [0, 0, 0];
-  private readonly cameraLocalXZScratch: [number, number] = [0, 0];
-  private cameraPositionOverride: readonly [number, number, number] | undefined;
-  private shaderRegistered = false;
-  private customShaderAvailable = false;
-  private previousElapsedSeconds: number | undefined;
+  private hasActiveSurfaces = false;
+  private hasActiveAnimatedSurfaces = false;
   private opaqueDepthTextureId: TextureId | undefined;
-  fluidField: ((bodyEntity: number) => WaterFluidField | undefined) | undefined;
-  zoneBed: ((zoneGuid: string) => WaterFluidBed | undefined) | undefined;
-  zoneWaterInfo: ((zoneGuid: string) => WaterInfoPublished | undefined) | undefined;
-  oceanField:
-    | ((name: string) =>
-        | {
-            readonly texture: TextureId;
-            readonly domainLengthM: number;
-            readonly originXZ?: readonly [number, number] | undefined;
-          }
-        | undefined)
-    | undefined;
+  private lastOpaqueWidth = 0;
+  private lastOpaqueHeight = 0;
 
-  constructor(source: KernelSceneSource, supportsOrOptions?: boolean | EcsWaterSyncOptions) {
-    this.source = source;
-    const options: EcsWaterSyncOptions =
-      typeof supportsOrOptions === 'boolean'
-        ? { supportsScene4Bgl: supportsOrOptions }
-        : (supportsOrOptions ?? {});
-    const hostSupports4Bgl =
-      (source as unknown as { readonly host?: { readonly supportsScene4Bgl?: boolean } })?.host
-        ?.supportsScene4Bgl !== false;
-    this.supportsScene4Bgl = options.supportsScene4Bgl ?? hostSupports4Bgl;
-    this.assets = options.assets;
-    this.ensureOpaqueDepthTexture = options.ensureOpaqueDepthTexture;
-    const forwardExtras =
-      (this.source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !== false;
-    const minRequiredStageSsbos = forwardExtras ? 9 : 8;
-    this.compactFallback =
-      this.assets === undefined ||
-      (options.maxStorageBuffersPerShaderStage !== undefined &&
-        options.maxStorageBuffersPerShaderStage < minRequiredStageSsbos);
+  // Persistent 1-based WaterBodyData index allocator (index 0 is reserved null entry).
+  private readonly bodyIndexByGuid = new Map<string, number>();
+  private readonly freeBodyIndices: number[] = [];
+  private nextBodyIndex = 1;
+  private readonly prevBodyTimeByGuid = new Map<string, number>();
+
+  private readonly fallbackCollector = new WaterRenderWorldCollector();
+  private readonly zoneQuadTrees = new Map<string, CachedZoneQuadTreeEntry>();
+
+  // GPU resource ownership on host.source for leak-free cleanup.
+  private readonly uploadedTileMeshes = new Set<string>();
+  private readonly uploadedMaterialInstanceKeys = new Set<string>();
+  private readonly dynamicBodyMeshes = new Map<string, CachedDynamicGpuMeshEntry>();
+  private readonly compiledSlwMaterials = new Map<string, CachedCompiledSlwMaterialEntry>();
+  private readonly compiledSlwPrograms = new Map<string, CompiledSingleLayerWaterProgramSet>();
+  private readonly registeredSlwProgramKeys = new Map<
+    string,
+    RegisterSingleLayerWaterProgramKeys
+  >();
+  private readonly activeEntityOverrides = new Set<number>();
+  private readonly entityHandleByNumber = new Map<number, EntityHandle>();
+
+  // Stable derived entityId allocation for Water surface draws (>= WATER_DERIVED_ENTITY_BASE).
+  private readonly drawEntityIdByKey = new Map<string, number>();
+  private readonly freeDrawEntityIds: number[] = [];
+  private nextDrawEntityOffset = 0;
+  private activeDrawEntityIds = new Set<number>();
+  private pendingRemovedEntityIds: number[] = [];
+  private frameZones: readonly WaterResolvedZoneFrameRecord[] = [];
+  private frameBodies: readonly WaterResolvedBodyFrameRecord[] = [];
+  private readonly frameBodyByGuid = new Map<string, WaterResolvedBodyFrameRecord>();
+  private readonly frameZoneByGuid = new Map<string, WaterResolvedZoneFrameRecord>();
+  private activeDrawMaterialInstances: {
+    readonly instanceKey: string;
+    readonly baseKey: string;
+    readonly drawSliceIndex: number;
+    readonly zoneSliceIndex: number;
+    readonly textures: WaterDrawSurfaceTextures;
+    readonly extraBindings: readonly KernelStandardMaterialCustomBinding[];
+  }[] = [];
+
+  constructor(private readonly adapter: WaterSurfaceSyncAdapter) {
+    this.boundNativeDevice = adapter.host.assets.nativeGpuDevice?.();
   }
 
-  /** Supplies the authoritative frame camera position before sync() runs. */
-  setCameraPosition(position: readonly [number, number, number] | undefined): void {
-    this.cameraPositionOverride = position;
+  get hasSurfaces(): boolean {
+    return this.hasActiveSurfaces;
   }
 
-  /** Structured diagnostics for unready/uncooked water bodies skipped during the last sync(). */
-  getUnreadyDiagnostics(): readonly WaterRenderUnreadyDiagnostic[] {
-    return this.unreadyDiagnostics;
+  get hasAnimatedSurfaces(): boolean {
+    return this.hasActiveAnimatedSurfaces;
   }
 
-  bodyWaves(bodyEntity: number): readonly CookedGerstnerWave[] | undefined {
-    return this.tracked.get(bodyEntity)?.waves;
+  get primaryCamera(): WaterPrimaryCameraExtraction {
+    return this.lastPrimaryCamera;
   }
 
-  get hasActiveWater(): boolean {
-    return this.tracked.size > 0;
+  get isOffscreenFrame(): boolean {
+    return this.currentFrameOffscreen;
   }
 
-  bathymetry(bodyEntity: number): WaterFluidBed | undefined {
-    const zoneGuid = this.tracked.get(bodyEntity)?.zoneGuid;
-    return zoneGuid === undefined ? undefined : this.zoneBed?.(zoneGuid);
+  get primaryViewIdValue(): string {
+    return this.primaryViewId;
   }
 
-  private emitSlwMaterial(
-    entry: TrackedWaterEntry,
-    drawOrdinal: number,
-    textures: WaterDrawSurfaceTextures,
-  ): void {
-    this.source.ensureMaterial({
-      key: entry.materialKey,
-      baseColor: [1, 1, 1, 1],
-      roughness: 0.04,
-      metallic: 0.0,
-      ior: 1.333,
-      transparent: true,
-      depthWrite: true,
-      alphaMode: 'blend',
-      queue: 2550,
-      doubleSided: true,
-      baseColorTextureKey: textures.foamTextureKey,
-      normalTextureKey: textures.normalTextureKey,
-      emissiveTextureKey: entry.foamNormalTexKey,
-      customShaderKey: this.compactFallback ? WATER_SHADER_COMPACT_SLOT : WATER_SHADER_SLOT,
-      extraParams: entry.uniformScratch,
-      customBindings: this.framePool.buildMaterialBindings(
-        drawOrdinal,
-        textures,
-        WATER_DEFAULT_NORMAL_TEX_KEY,
-        WATER_DEFAULT_BATHY_TEX_KEY,
-        this.compactFallback,
-      ),
-    });
+  get primaryCameraPositionValue(): Vec3 {
+    return this.primaryCameraPositionM;
   }
 
-  syncOpaqueDepthTexture(width: number, height: number): void {
-    if (!this.supportsScene4Bgl || !this.ensureOpaqueDepthTexture) return;
-    const nextTextureId = this.ensureOpaqueDepthTexture(Math.max(1, width), Math.max(1, height));
-    if (nextTextureId === this.opaqueDepthTextureId) return;
-    this.opaqueDepthTextureId = nextTextureId;
-    if (!this.customShaderAvailable || this.tracked.size === 0) return;
-
-    for (const entry of this.tracked.values()) {
-      if (!entry.lastTextures) continue;
-      entry.uniformScratch[2] = nextTextureId !== undefined ? 1 : 0;
-      entry.lastTextures = { ...entry.lastTextures, opaqueRawDepthTextureId: nextTextureId };
-      this.emitSlwMaterial(entry, entry.lastDrawOrdinal, entry.lastTextures);
-    }
+  resolvedBodies(): readonly WaterResolvedBodyFrameRecord[] {
+    return this.frameBodies;
   }
 
-  private ensureShaderAndDefaults(): boolean {
-    if (this.shaderRegistered) return true;
-    const defaultTextures = [
-      [WATER_DEFAULT_FOAM_TEX_KEY, 256, buildDefaultPorousFoamRgba(256)],
-      [WATER_DEFAULT_NORMAL_TEX_KEY, 256, buildDefaultWaterNormalRgba(256)],
-      [WATER_DEFAULT_BATHY_TEX_KEY, 1, new Uint8Array([128, 128, 0, 255])],
-    ] as const;
-    for (const [key, size, data] of defaultTextures) {
-      if (!this.source.ensureTexture({ key, width: size, height: size, data, srgb: false }).ok) {
-        return false;
-      }
-    }
-
-    if (this.supportsScene4Bgl) {
-      const forwardExtras =
-        (this.source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !==
-        false;
-      this.customShaderAvailable = this.source.registerCustomShader(
-        this.compactFallback ? WATER_SHADER_COMPACT_SLOT : WATER_SHADER_SLOT,
-        buildWaterSlw4BglShader({ compactFallback: this.compactFallback, forwardExtras }),
-        {
-          vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_main',
-          blendMode: 'alpha',
-          customMaterialLayout: this.compactFallback
-            ? WATER_MATERIAL_COMPACT_FALLBACK_LAYOUT
-            : WATER_MATERIAL_FRAME_LAYOUT,
-        },
-      ).ok;
-    } else {
-      this.customShaderAvailable = false;
-    }
-    this.shaderRegistered = true;
-    return true;
+  resolvedZones(): readonly WaterResolvedZoneFrameRecord[] {
+    return this.frameZones;
   }
 
-  private resolveOceanFields(materialAsset: MaterialAsset | undefined) {
-    const values = materialAsset?.values ?? {};
-    const tiledName = extractFeatureTextureName(values.waterOceanPatchTexture);
-    const normalFieldName =
-      tiledName ?? extractFeatureTextureName(values.waterShallowNormalTexture);
-    const oceanField =
-      normalFieldName && this.oceanField ? this.oceanField(normalFieldName) : undefined;
-    const foamFieldName = oceanField
-      ? extractFeatureTextureName(values.waterShallowFoamTexture)
-      : undefined;
-    const oceanFoam = foamFieldName && this.oceanField ? this.oceanField(foamFieldName) : undefined;
-    const ocean = oceanField
-      ? {
-          tileLengthM:
-            tiledName !== undefined && typeof values.oceanPatchDomainM === 'number'
-              ? values.oceanPatchDomainM
-              : oceanField.domainLengthM,
-          originXZ: tiledName !== undefined ? undefined : oceanField.originXZ,
-          foam: Boolean(oceanFoam),
-          displaces:
-            tiledName !== undefined
-              ? materialAsset?.staticSwitches?.waterOceanDisplacement === true
-              : true,
-          normalStrength:
-            tiledName !== undefined && typeof values.oceanPatchNormalStrength === 'number'
-              ? values.oceanPatchNormalStrength
-              : 1,
-        }
-      : undefined;
-    return { ocean, oceanField, oceanFoam };
+  resolvedBody(guid: string): WaterResolvedBodyFrameRecord | undefined {
+    return this.frameBodyByGuid.get(guid);
   }
 
-  private resolveZoneWaterInfoAndBed(entry: TrackedWaterEntry, asset: WaterBodyAsset) {
-    entry.zoneGuid = asset.zoneGuid;
-    const publishedInfo =
-      asset.zoneGuid && this.zoneWaterInfo ? this.zoneWaterInfo(asset.zoneGuid) : undefined;
-    if (publishedInfo?.context.format === 'rgba16f') {
-      return {
-        bed: undefined,
-        infoDescriptor: buildWaterInfoDescriptor(publishedInfo),
-        waterInfoTexture: { textureId: publishedInfo.texture },
-      };
-    }
-    const bed =
-      (asset.zoneGuid && this.zoneBed ? this.zoneBed(asset.zoneGuid) : undefined) ??
-      publishedInfo?.bed;
-    return {
-      bed,
-      infoDescriptor: undefined,
-      waterInfoTexture: bed
-        ? { textureId: bed.texture }
-        : { textureKey: WATER_DEFAULT_BATHY_TEX_KEY },
-    };
+  resolvedZone(guid: string): WaterResolvedZoneFrameRecord | undefined {
+    return this.frameZoneByGuid.get(guid);
   }
 
-  private prepareLiveBody(
+  /**
+   * Called from `KernelWaterSystems.syncFeatures` before `syncDraws`.
+   * Guards primary sliding-window & underwater state against offscreen capture views
+   * (`Water view orchestrator::ShouldHaveWaterZoneViewData`, `WaterViewExtension.cpp:778-786`).
+   */
+  beginFrameView(
     world: World,
-    registry: WaterRegistryLike,
-    entry: TrackedWaterEntry,
-    asset: WaterBodyAsset,
-    zoneExtents: ResolvedZoneExtents,
-    elapsedSeconds: number,
-    previousElapsedSeconds: number,
-    entity: number,
-    exclusions: readonly PooledExclusionRecord[],
+    displayView: string | undefined,
     cameraPosition: readonly [number, number, number],
-  ): PreparedLiveBody {
-    const rawMaterial = asset.surfaceMaterialGuid
-      ? readWorldAssetByGuid<MaterialAsset>(world, registry, asset.surfaceMaterialGuid, 'material')
-      : undefined;
-    const materialAsset = rawMaterial ? materializeSurfaceDefaults(rawMaterial) : undefined;
-    let farMaterialAsset: MaterialAsset | undefined;
-    if (asset.type === 'ocean') {
-      const ownedZoneFarGuid = asset.zoneGuid
-        ? readWorldAssetByGuid<WaterZoneAsset>(world, registry, asset.zoneGuid, 'water-zone')
-            ?.farMaterialGuid
-        : undefined;
-      const farMatGuid = ownedZoneFarGuid ?? zoneExtents.farMaterialGuid;
-      const rawFarMaterial = farMatGuid
-        ? readWorldAssetByGuid<MaterialAsset>(world, registry, farMatGuid, 'material')
-        : undefined;
-      farMaterialAsset = rawFarMaterial ? materializeSurfaceDefaults(rawFarMaterial) : undefined;
+  ): void {
+    this.checkDeviceIdentity();
+    const observerPos: Vec3 = [
+      Number(cameraPosition[0] ?? 0),
+      Number(cameraPosition[1] ?? 0),
+      Number(cameraPosition[2] ?? 0),
+    ];
+    this.renderObserverPositionM = observerPos;
+    this.currentFrameOffscreen = displayView === undefined;
+    this.primaryCameraFresh = false;
+    if (displayView !== undefined) {
+      this.primaryViewId = displayView;
+      this.primaryCameraPositionM = observerPos;
+      this.lastPrimaryCamera = extractPrimaryWaterCamera(world, observerPos);
+      this.primaryCameraFresh = true;
     }
-    const values = materialAsset?.values ?? {};
-    const resolveTextureKey = (rawValue: MaterialValue | null | undefined, fallbackKey: string) =>
-      ensureWaterTextureRef(this.source, registry, rawValue, this.uploadedTextureRevisions) ??
-      fallbackKey;
-    const foamTexKey = resolveTextureKey(values.waterFoamTexture, WATER_DEFAULT_FOAM_TEX_KEY);
-    const normalTexKey = resolveTextureKey(values.waterNormalTexture, WATER_DEFAULT_NORMAL_TEX_KEY);
-    entry.foamNormalTexKey = resolveTextureKey(values.waterFoamNormalTexture, normalTexKey);
+  }
 
-    const waterLevelY =
-      asset.baseHeightM + (asset.heightOffsetM ?? 0) + Number(entry.worldMatrix[13]);
-    const firstSplineDepthM = asset.spline.points[0]?.depthM ?? 0;
-    const fixedWaterDepthM =
-      firstSplineDepthM > 0
-        ? firstSplineDepthM
-        : (asset.fixedWaterDepthM ?? WATER_BODY_DEFAULT_FIXED_WATER_DEPTH_M);
-    const { bed, infoDescriptor, waterInfoTexture } = this.resolveZoneWaterInfoAndBed(entry, asset);
-    const cookedWaveInfo = resolveBodyCookedWaves(registry, asset);
-    const oceanFields = this.resolveOceanFields(materialAsset);
-    entry.waves = cookedWaveInfo.waves;
-
-    const fluid = this.fluidField?.(entity);
-    const textures: WaterDrawSurfaceTextures = {
-      waterInfoTexture,
-      opaqueRawDepthTextureId: this.opaqueDepthTextureId,
-      foamTextureKey: foamTexKey,
-      normalTextureKey: normalTexKey,
-      ...(fluid ? { fluidTexture: { textureId: fluid.texture } } : {}),
-      ...(oceanFields.oceanField
-        ? { oceanTexture: { textureId: oceanFields.oceanField.texture } }
-        : {}),
-      ...(oceanFields.oceanFoam
-        ? { oceanFoamTexture: { textureId: oceanFields.oceanFoam.texture } }
-        : {}),
-    };
-
-    const selectedExclusions = selectWaterBodyExclusionVolumes(
-      exclusions,
-      entity,
-      entry.worldAabb,
-      cameraPosition,
-      this.selectedExclusionsScratch,
-      this.exclusionDistancesScratch,
-    );
-
-    let oceanClipmapInput: PackWaterSlwUniformsInput['oceanClipmap'];
-    if (entry.oceanClipmap !== undefined) {
-      const spec = entry.oceanClipmap;
-      invertWorldPointXZ(entry.worldMatrix, cameraPosition, this.cameraLocalXZScratch);
-      const snapStepM = spec.baseCellM * 16;
-      const snapX =
-        spec.centerX +
-        Math.round((this.cameraLocalXZScratch[0] - spec.centerX) / snapStepM) * snapStepM;
-      const snapZ =
-        spec.centerZ +
-        Math.round((this.cameraLocalXZScratch[1] - spec.centerZ) / snapStepM) * snapStepM;
-      oceanClipmapInput = {
-        snapLocalXZ: [snapX, snapZ],
-        cameraLocalXZ: [this.cameraLocalXZScratch[0], this.cameraLocalXZScratch[1]],
-        centerLocalXZ: [spec.centerX, spec.centerZ],
-        maxWaveHalfM: spec.maxWaveHalfM,
-      };
+  private refreshPrimaryCameraIfNeeded(world: World): void {
+    if (this.currentFrameOffscreen) return;
+    if (this.primaryCameraFresh) {
+      this.primaryCameraFresh = false;
+      return;
     }
+    this.lastPrimaryCamera = extractPrimaryWaterCamera(world, this.primaryCameraPositionM);
+  }
 
-    packWaterSlwUniforms(entry.uniformScratch, {
-      elapsedSeconds,
-      previousElapsedSeconds,
-      hasOpaqueDepthSnapshot: this.opaqueDepthTextureId !== undefined,
-      waterLevelY,
-      fixedWaterDepthM,
-      matAsset: materialAsset,
-      farMatAsset: farMaterialAsset,
-      zoneBed: bed,
-      bedLevelOffsetM: bed ? waterLevelY - bed.levelY : 0,
-      farBounds: entry.farBounds,
-      fluid,
-      ocean: oceanFields.ocean,
-      exclusionVolumes: selectedExclusions,
-      oceanClipmap: oceanClipmapInput,
-    });
-
-    const uploadBody: WaterWaveUploadBody = {
-      worldId: 1,
-      worldIdentity: 'ecs-water-world',
-      bodyGuid: `ecs-water-body-${entity}`,
-      ...(cookedWaveInfo.waveSetGuid ? { waveSetGuid: cookedWaveInfo.waveSetGuid } : {}),
-      bodyGeneration: Math.max(0, entry.revision | 0),
-      zoneGeneration: Math.max(0, entry.zoneRevision | 0),
-      waveSet: cookedWaveInfo.waveSet,
-      timeSeconds: elapsedSeconds,
-      previousTimeSeconds: previousElapsedSeconds,
-      baseHeightM: waterLevelY,
-      tileOriginWorldXZ: [0, 0],
-      tileLengthM: WATER_WAVE_LWC_TILE_LENGTH_M,
-      supportsWaves: cookedWaveInfo.supportsWaves,
-      usesFlatSurfaceHeight: asset.type !== 'river',
-      meshEdgeOverlayEnabled: false,
-      heightSource: infoDescriptor
-        ? {
-            kind: 'water-info',
-            zoneIndex: 0,
-            slice: 0,
-            fixedHeightM: waterLevelY,
-            fixedDepthM: fixedWaterDepthM,
-            fixedVelocityXZ: [0, 0],
-          }
-        : {
-            kind: 'fixed',
-            fixedHeightM: waterLevelY,
-            fixedDepthM: fixedWaterDepthM,
-            fixedVelocityXZ: [0, 0],
-          },
-    };
-
+  private resolveWaterClock(
+    waterSystem: WaterRenderFrameSnapshot['waterSystem'],
+    elapsedSeconds: number,
+  ): { readonly timeSeconds: number; readonly usingSystemClock: boolean } {
+    const fallbackElapsed = Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0;
+    const sysClock = waterSystem?.getWaterTimeSeconds() ?? 0;
+    const usingSystemClock =
+      waterSystem !== undefined &&
+      (waterSystem.getOverrideWavesTimeSeconds() >= 0 ||
+        sysClock > 0 ||
+        waterSystem.isWavesFrozen() ||
+        waterSystem.isWaveTimePaused());
     return {
-      entry,
-      materialAsset,
-      normalTexKey,
-      textures,
-      uploadBody,
-      infoDescriptor,
+      timeSeconds: usingSystemClock ? sysClock : fallbackElapsed,
+      usingSystemClock,
     };
   }
 
-  private collectWorldExclusions(world: World): readonly PooledExclusionRecord[] {
-    this.activeExclusionsScratch.length = 0;
-    const queryResult = world.query({ read: [WaterExclusionVolume, Transform] });
-    const spans = queryResult.ok ? queryResult.value.spans() : undefined;
-    if (!spans?.ok) return this.activeExclusionsScratch;
-
-    const reader = world[worldRead];
-    let poolIndex = 0;
-    for (const span of spans.value) {
-      const entities = span.entities;
-      const exclusionCols = span.get(WaterExclusionVolume);
-      const transformCols = span.get(Transform);
-      for (let i = 0; i < span.length; i++) {
-        const vecBase = i * 3;
-        const halfX = Number(exclusionCols.halfExtentsM[vecBase]);
-        const halfY = Number(exclusionCols.halfExtentsM[vecBase + 1]);
-        const halfZ = Number(exclusionCols.halfExtentsM[vecBase + 2]);
-        if (!(halfX > 1e-6 && halfY > 1e-6 && halfZ > 1e-6)) continue;
-
-        let record = this.exclusionPool[poolIndex];
-        if (!record) {
-          record = createPooledExclusionRecord(this.underwaterSummariesScratch);
-          this.exclusionPool.push(record);
-        }
-        const entity = entities[i] as EntityHandle;
-        writeSpanEntityWorldMatrix(world, entity, transformCols, i, record.worldMatrixM);
-        const cx = Number(exclusionCols.centerM[vecBase]);
-        const cy = Number(exclusionCols.centerM[vecBase + 1]);
-        const cz = Number(exclusionCols.centerM[vecBase + 2]);
-        record.centerM[0] = cx;
-        record.centerM[1] = cy;
-        record.centerM[2] = cz;
-        record.halfExtentsM[0] = halfX;
-        record.halfExtentsM[1] = halfY;
-        record.halfExtentsM[2] = halfZ;
-        if (!packExclusionObbAffineRows(record.affineRows, 0, record)) continue;
-
-        record.mode = Number(exclusionCols.mode[i]);
-        const targetCount = reader.getArrayLength(entity, WaterExclusionVolume, 'waterBodies') ?? 0;
-        record.targetBodies.length = targetCount;
-        for (let k = 0; k < targetCount; k++) {
-          record.targetBodies[k] = Number(
-            reader.getArrayElement(entity, WaterExclusionVolume, 'waterBodies', k),
-          );
-        }
-        writeTransformedBoxAabb(
-          record.worldAabb,
-          record.worldMatrixM,
-          cx,
-          cy,
-          cz,
-          halfX,
-          halfY,
-          halfZ,
-        );
-        this.activeExclusionsScratch.push(record);
-        poolIndex++;
-      }
-    }
-    return this.activeExclusionsScratch;
+  private clearEmptyWaterFrame(world: World, removed: number[]): void {
+    this.retireAllActiveDraws(world, removed);
+    this.pruneUnusedDynamicMeshes(new Set());
+    this.pruneBodyIndices(new Set());
+    this.frameZones = [];
+    this.frameBodies = [];
+    this.frameBodyByGuid.clear();
+    this.frameZoneByGuid.clear();
+    this.activeDrawMaterialInstances = [];
+    this.hasActiveSurfaces = false;
+    this.hasActiveAnimatedSurfaces = false;
+    this.adapter.host.setFeatureEnabled(WATER_PROCEDURAL_BAKE_KERNEL_FEATURE, false);
   }
 
-  private recordUnderwaterSummary(entity: number, levelY: number, worldAabb: Float32Array): void {
-    const index = this.underwaterSummariesScratch.length;
-    let summary = this.underwaterSummariesPool[index];
-    if (!summary) {
-      summary = { entity, levelY, minX: 0, minZ: 0, maxX: 0, maxZ: 0 };
-      this.underwaterSummariesPool.push(summary);
-    }
-    summary.entity = entity;
-    summary.levelY = levelY;
-    summary.minX = worldAabb[0] ?? -1e6;
-    summary.minZ = worldAabb[2] ?? -1e6;
-    summary.maxX = worldAabb[3] ?? 1e6;
-    summary.maxZ = worldAabb[5] ?? 1e6;
-    this.underwaterSummariesScratch.push(summary);
-  }
-
-  private uploadTrackedMesh(
+  private buildResolvedFrameBodies(
     world: World,
-    registry: WaterRegistryLike,
-    entity: number,
-    asset: WaterBodyAsset,
-    zone: ResolvedZoneExtents,
-    worldMatrixScratch: Float32Array,
-    higherFootprints: readonly WaterBodyWorldFootprint[],
-    existing: TrackedWaterEntry | undefined,
-    meshKey: string,
-  ):
-    | {
-        readonly farBounds: readonly [number, number, number, number];
-        readonly localAabb: WorldAabb6;
-        readonly oceanClipmap: OceanClipmapSpec | undefined;
-      }
-    | undefined {
-    const resolvedMesh = resolveWaterBodyMeshWithOverlap(
-      world,
-      registry,
-      asset,
-      zone,
-      worldMatrixScratch,
-      higherFootprints,
-    );
-    if (!resolvedMesh.ok) {
-      this.unreadyDiagnostics.push({
-        entity,
-        bodyType: asset.type,
-        reason: resolvedMesh.reason,
-        ...(resolvedMesh.missingGuid ? { missingGuid: resolvedMesh.missingGuid } : {}),
+    candidates: readonly CollectedWaterBodyRecord[],
+    timeSeconds: number,
+    usingSystemClock: boolean,
+    waterSystem: WaterRenderFrameSnapshot['waterSystem'],
+  ): {
+    readonly waveUploadBodies: WaterWaveUploadBody[];
+    readonly resolvedBodies: WaterResolvedBodyFrameRecord[];
+  } {
+    const waveUploadBodies: WaterWaveUploadBody[] = [];
+    const resolvedBodies: WaterResolvedBodyFrameRecord[] = [];
+    this.frameBodyByGuid.clear();
+
+    for (const candidate of candidates) {
+      const bodyRenderIndex = this.acquireBodyRenderIndex(candidate.guid);
+      const zoneRecord =
+        candidate.assignedZoneGuid !== undefined
+          ? this.frameZoneByGuid.get(candidate.assignedZoneGuid)
+          : undefined;
+      const zoneSliceIndex = zoneRecord?.zoneSliceIndex ?? -1;
+      const hasWaterInfo =
+        zoneRecord?.descriptor.hasWaterInfo === true &&
+        candidate.asset.flags.affectsWaterInfo !== false &&
+        candidate.asset.type !== 'custom';
+
+      const prevTime =
+        this.prevBodyTimeByGuid.get(candidate.guid) ??
+        (usingSystemClock ? waterSystem?.mpcPrevTimeSeconds : undefined) ??
+        timeSeconds;
+      this.prevBodyTimeByGuid.set(candidate.guid, timeSeconds);
+
+      waveUploadBodies.push({
+        bodyKey: candidate.guid,
+        bodyType: candidate.asset.type,
+        bodyRenderIndex,
+        waterZoneIndex: hasWaterInfo ? zoneSliceIndex : -1,
+        bodyFlags: this.computeGpuBodyFlags(world, candidate, hasWaterInfo),
+        targetWaveMaskDepthM:
+          candidate.asset.targetWaveMaskDepthM ?? WATER_BODY_DEFAULT_TARGET_WAVE_MASK_DEPTH_M,
+        fixedZHeightM: candidate.constantSurfaceYM,
+        fixedWaterDepthM: candidate.constantDepthM,
+        maxFlowVelocityMPerSec: WATER_MAX_FLOW_VELOCITY_MPS,
+        fixedVelocityMPerSec: candidate.constantVelocityMps,
+        zOffsetM: 0,
+        maxWaveHeightOffsetM: candidate.asset.maxWaveHeightOffsetM ?? 0,
+        timeSeconds,
+        prevTimeSeconds: prevTime,
+        ...(candidate.waveSet !== undefined ? { waveSet: candidate.waveSet } : {}),
       });
-      return undefined;
+
+      const resolvedRecord: WaterResolvedBodyFrameRecord = Object.freeze({
+        guid: candidate.guid,
+        entityHandle: candidate.entityHandle,
+        snapshot: candidate.snapshot,
+        asset: candidate.asset,
+        bodyRenderIndex,
+        zoneGuid: zoneRecord?.guid,
+        zoneSliceIndex,
+        waveSet: candidate.waveSet,
+        maxWaveHeightM: candidate.maxWaveHeightM,
+        constantSurfaceYM: candidate.constantSurfaceYM,
+        constantDepthM: candidate.constantDepthM,
+        worldBoundsM: candidate.getSurfaceGeometry().waveExpandedBoundsM,
+        rendered: true,
+      });
+      resolvedBodies.push(resolvedRecord);
+      this.frameBodyByGuid.set(candidate.guid, resolvedRecord);
     }
-    if (resolvedMesh.mesh.indices.length < 3) return undefined;
-    if (existing && existing.meshKey !== meshKey) {
-      this.source.removeMesh(existing.meshKey);
-    }
-    this.source.ensureMesh({
-      key: meshKey,
-      vertices: resolvedMesh.mesh.vertices,
-      indices: resolvedMesh.mesh.indices,
-    });
-    return {
-      farBounds: resolvedMesh.mesh.farBounds,
-      localAabb: resolvedMesh.mesh.localAabb,
-      oceanClipmap: resolvedMesh.mesh.oceanClipmap,
-    };
+    this.frameBodies = resolvedBodies;
+    return { waveUploadBodies, resolvedBodies };
   }
 
-  private ensureTrackedEntry(
+  syncDraws(
     world: World,
-    registry: WaterRegistryLike,
-    entity: number,
-    assetHandle: number,
-    revision: number,
-    zone: ResolvedZoneExtents,
-    asset: WaterBodyAsset,
-    layerMask: number,
-    worldMatrixScratch: Float32Array,
-    higherFootprints: readonly WaterBodyWorldFootprint[],
-    overlapSignature: string,
-    upsertsOut: KernelStandardRenderObjectInput[],
-  ): TrackedWaterEntry | undefined {
-    const existing = this.tracked.get(entity);
-    const assetChanged =
-      !existing ||
-      existing.assetHandle !== assetHandle ||
-      existing.revision !== revision ||
-      existing.overlapSignature !== overlapSignature ||
-      (asset.type === 'ocean' && existing.zoneRevision !== zone.revision);
+    elapsedSeconds: number,
+    upserts: KernelStandardRenderObjectInput[],
+    removed: number[],
+    frameSnapshot?: WaterRenderFrameSnapshot,
+  ): void {
+    this.checkDeviceIdentity();
 
+    if (this.pendingRemovedEntityIds.length > 0) {
+      for (const id of this.pendingRemovedEntityIds) removed.push(id);
+      this.pendingRemovedEntityIds = [];
+    }
+
+    this.refreshPrimaryCameraIfNeeded(world);
+
+    const snapshot =
+      frameSnapshot ??
+      this.fallbackCollector.collect(world, {
+        viewId: this.primaryViewId,
+        cameraPosition: this.primaryCameraPositionM,
+        readOnlyWindows: this.currentFrameOffscreen,
+      });
+    const { timeSeconds, usingSystemClock } = this.resolveWaterClock(
+      snapshot.waterSystem,
+      elapsedSeconds,
+    );
+    const candidates = snapshot.visibleBodies;
+
+    if (shouldRetireEmptyWaterDraws(candidates, snapshot.sortedZones)) {
+      this.clearEmptyWaterFrame(world, removed);
+      return;
+    }
+
+    const bakeHandleRes = this.adapter.enableProceduralBake();
+    const proceduralTextures = bakeHandleRes.ok ? bakeHandleRes.value.ensureResources() : undefined;
+    if (bakeHandleRes.ok) {
+      this.adapter.host.setFeatureEnabled(
+        WATER_PROCEDURAL_BAKE_KERNEL_FEATURE,
+        bakeHandleRes.value.needsBake(),
+      );
+    }
+    if (proceduralTextures === undefined) {
+      this.retireAllActiveDraws(world, removed);
+      this.hasActiveSurfaces = false;
+      this.hasActiveAnimatedSurfaces = false;
+      return;
+    }
+
+    const liveBodyGuids = new Set<string>();
+    for (const candidate of candidates) liveBodyGuids.add(candidate.guid);
+    this.pruneBodyIndices(liveBodyGuids);
+
+    const resolvedZones = this.buildZoneRecords(snapshot.sortedZones, candidates);
+    this.frameZones = resolvedZones;
+    this.frameZoneByGuid.clear();
+    for (const zone of resolvedZones) this.frameZoneByGuid.set(zone.guid, zone);
+
+    const { waveUploadBodies, resolvedBodies } = this.buildResolvedFrameBodies(
+      world,
+      candidates,
+      timeSeconds,
+      usingSystemClock,
+      snapshot.waterSystem,
+    );
+
+    const { plannedDraws, instanceBytes, totalInstances, usedDynamicMeshBodyGuids } =
+      this.planFrameDraws(world, resolvedZones, candidates);
+    this.pruneUnusedDynamicMeshes(usedDynamicMeshBodyGuids);
+
+    const oceanOutput = this.adapter.publishedOceanField();
+    const anyFluidActive = candidates.some(
+      (candidate) => this.adapter.publishedFluidField(candidate.guid) !== undefined,
+    );
+    const simSlices = plannedDraws.map((draw) =>
+      this.buildSimDescriptor(
+        draw.fluidBodyGuid !== undefined
+          ? this.adapter.publishedFluidField(draw.fluidBodyGuid)
+          : undefined,
+        oceanOutput,
+      ),
+    );
+
+    const exclusionVolumeBytes = buildGpuExclusionVolumeBytes(resolvedBodies);
+    const uploadPlan = this.adapter.framePool.uploadFrame(this.adapter.host.assets, {
+      bodies: waveUploadBodies,
+      zones: resolvedZones.map((zone) => zone.descriptor),
+      drawSlices: plannedDraws.map((draw) => draw.drawSlice),
+      meshInstances: {
+        instanceBytes,
+        instanceCount: totalInstances,
+      },
+      exclusionVolumeBytes,
+      simSlices,
+    });
+    if (uploadPlan === undefined) {
+      this.retireAllActiveDraws(world, removed);
+      this.hasActiveSurfaces = false;
+      this.hasActiveAnimatedSurfaces = false;
+      return;
+    }
+
+    this.emitPlannedDraws(world, plannedDraws, proceduralTextures, oceanOutput, upserts, removed);
+    this.hasAnimatedSurfacesForCandidates(candidates, anyFluidActive, oceanOutput);
+  }
+
+  syncOpaqueDepth(width: number, height: number): void {
+    const clampedW = Math.max(1, Math.trunc(width));
+    const clampedH = Math.max(1, Math.trunc(height));
+    const nextDepthId = this.adapter.host.opaqueDepthTexture(clampedW, clampedH);
     if (
-      existing &&
-      !assetChanged &&
-      areMatricesEqual(existing.worldMatrix, worldMatrixScratch) &&
-      existing.layerMask === layerMask
+      nextDepthId === this.opaqueDepthTextureId &&
+      clampedW === this.lastOpaqueWidth &&
+      clampedH === this.lastOpaqueHeight
     ) {
-      return existing;
+      return;
     }
+    this.opaqueDepthTextureId = nextDepthId;
+    this.lastOpaqueWidth = clampedW;
+    this.lastOpaqueHeight = clampedH;
+    if (this.activeDrawMaterialInstances.length === 0) return;
 
-    const overlapTag =
-      overlapSignature.length > 0 ? `:ov${hashOverlapSignature(overlapSignature)}` : '';
-    const meshKey = `ecs:water-mesh:${entity}:${assetHandle}:${revision}:${zone.revision}${overlapTag}`;
-    let farBounds = existing?.farBounds ?? ([0, 0, 0, 0] as const);
-    let localAabb = existing?.localAabb ?? ([0, 0, 0, 0, 0, 0] as const);
-    let oceanClipmap = existing?.oceanClipmap;
-    if (assetChanged || !existing) {
-      const uploaded = this.uploadTrackedMesh(
-        world,
-        registry,
-        entity,
-        asset,
-        zone,
-        worldMatrixScratch,
-        higherFootprints,
-        existing,
-        meshKey,
-      );
-      if (!uploaded) return undefined;
-      farBounds = uploaded.farBounds;
-      localAabb = uploaded.localAabb;
-      oceanClipmap = uploaded.oceanClipmap;
-    }
-
-    const verticalPadM = Math.max(1.5, (asset.maxWaveHeightM ?? 0.5) * 2.0 + 1.0);
-    const worldMatrix = new Float32Array(worldMatrixScratch);
-    let entry = existing;
-    if (entry) {
-      entry.meshKey = meshKey;
-      entry.assetHandle = assetHandle;
-      entry.revision = revision;
-      entry.zoneRevision = zone.revision;
-      entry.overlapSignature = overlapSignature;
-      entry.worldMatrix = worldMatrix;
-      entry.layerMask = layerMask;
-      entry.farBounds = farBounds;
-      entry.localAabb = localAabb;
-      entry.oceanClipmap = oceanClipmap;
-    } else {
-      entry = {
-        syntheticId: WATER_SYNTHETIC_ENTITY_BASE + (entity & 0x00ff_ffff),
-        meshKey,
-        materialKey: `ecs:water-mat:${entity}`,
-        assetHandle,
-        revision,
-        zoneRevision: zone.revision,
-        overlapSignature,
-        worldMatrix,
-        layerMask,
-        farBounds,
-        localAabb,
-        oceanClipmap,
-        worldAabb: new Float32Array(6),
-        uniformScratch: new Float32Array(WATER_SLW_EXTRA_VEC4_COUNT * 4),
-        zoneGuid: undefined,
-        waves: [],
-        lastDrawOrdinal: 0,
-        lastTextures: undefined,
-        foamNormalTexKey: WATER_DEFAULT_NORMAL_TEX_KEY,
+    for (const entry of this.activeDrawMaterialInstances) {
+      const updatedTextures: WaterDrawSurfaceTextures = {
+        ...entry.textures,
+        ...(nextDepthId !== undefined ? { opaqueRawDepth: { textureId: nextDepthId } } : {}),
       };
-      this.tracked.set(entity, entry);
-    }
-    writeWorldAabbFromLocal(entry.worldAabb, localAabb, worldMatrix, verticalPadM);
-    upsertsOut.push({
-      entityId: entry.syntheticId,
-      meshKey,
-      materialKey: entry.materialKey,
-      worldMatrix,
-      visible: true,
-      castShadow: false,
-      receiveShadow: true,
-      frustumCulled: false,
-      layerMask,
-    });
-    return entry;
-  }
-
-  private emitLiveMaterialsAndUploads(liveBodies: readonly PreparedLiveBody[]): void {
-    if (liveBodies.length > 0 && this.customShaderAvailable && this.assets) {
-      this.uploadBodiesScratch.length = liveBodies.length;
-      this.infoDescriptorsScratch.length = liveBodies.length;
-      for (let i = 0; i < liveBodies.length; i++) {
-        const body = liveBodies[i] as PreparedLiveBody;
-        this.uploadBodiesScratch[i] = body.uploadBody;
-        this.infoDescriptorsScratch[i] = body.infoDescriptor;
-      }
-      this.framePool.uploadFrame(
-        this.assets,
-        this.uploadBodiesScratch,
-        this.infoDescriptorsScratch,
+      const bindings = this.adapter.framePool.buildMaterialBindings(
+        entry.drawSliceIndex,
+        entry.zoneSliceIndex,
+        updatedTextures,
+        entry.extraBindings,
       );
-    }
-
-    for (let ordinal = 0; ordinal < liveBodies.length; ordinal++) {
-      const { entry, materialAsset, normalTexKey, textures } = liveBodies[
-        ordinal
-      ] as PreparedLiveBody;
-      entry.lastDrawOrdinal = ordinal;
-      entry.lastTextures = textures;
-      if (this.customShaderAvailable) {
-        this.emitSlwMaterial(entry, ordinal, textures);
-        continue;
-      }
-      const fallback = buildUniformFallbackMaterial(materialAsset);
-      this.source.ensureMaterial({
-        key: entry.materialKey,
-        baseColor: fallback.baseColor,
-        roughness: fallback.roughness,
-        metallic: 0.0,
-        ior: 1.333,
-        transparent: true,
-        depthWrite: true,
-        alphaMode: 'blend',
-        queue: 2550,
-        doubleSided: true,
-        normalTextureKey: normalTexKey,
-      });
-    }
-  }
-
-  private collectCandidateSpan(
-    world: World,
-    registry: WaterRegistryLike,
-    entities: Readonly<Uint32Array>,
-    transformCols: TransformSpanColumns,
-    spanLength: number,
-    zoneExtents: ResolvedZoneExtents,
-  ): void {
-    const reader = world[worldRead];
-    for (let i = 0; i < spanLength; i++) {
-      const entityHandle = entities[i] as EntityHandle;
-      if (
-        (world.hasComponent(entityHandle, MeshFilter) &&
-          world.hasComponent(entityHandle, MeshRenderer)) ||
-        reader.getFieldValue(entityHandle, Visibility, 'state') === VisibilityStateValue.hidden
-      ) {
-        continue;
-      }
-      const bodyInstance = world.get(entityHandle, WaterBodyInstance);
-      if (!bodyInstance.ok) continue;
-      const bodyHandle = bodyInstance.value.body;
-      const asset = readWaterRegistryAsset<WaterBodyAsset>(registry, bodyHandle);
-      if (!asset || asset.renderOptions?.visible === false || !this.ensureShaderAndDefaults()) {
-        continue;
-      }
-      const entity = Number(entityHandle);
-      const revisionResult = registry.revision(bodyHandle);
-      const revision = revisionResult.ok ? revisionResult.value : 0;
-      const layerValue = reader.getFieldValue(entityHandle, Layer, 'value');
-      const layerMask = layerValue !== undefined ? 1 << ((layerValue >>> 0) & 31) : 1;
-
-      const idx = this.candidatesScratch.length;
-      let candidate = this.candidatePool[idx];
-      if (!candidate) {
-        candidate = {
-          entity: 0,
-          bodyHandle,
-          asset,
-          revision: 0,
-          layerMask: 1,
-          worldMatrix: new Float32Array(16),
-          priority: 0,
-          footprint: undefined,
-          boundsXZ: undefined,
-        };
-        this.candidatePool.push(candidate);
-      }
-      writeSpanEntityWorldMatrix(world, entityHandle, transformCols, i, candidate.worldMatrix);
-      const readyForOverlap = isWaterBodyMeshReady(world, registry, asset);
-      const footprint = readyForOverlap
-        ? extractBodyWorldFootprint(asset, candidate.worldMatrix)
-        : undefined;
-      candidate.entity = entity;
-      candidate.bodyHandle = bodyHandle;
-      candidate.asset = asset;
-      candidate.revision = revision;
-      candidate.layerMask = layerMask;
-      candidate.priority = computeWaterBodyRenderPriority(asset);
-      candidate.footprint = footprint;
-      candidate.boundsXZ = readyForOverlap
-        ? resolveCandidateBoundsXZ(asset, candidate.worldMatrix, zoneExtents, footprint)
-        : undefined;
-      this.candidatesScratch.push(candidate);
-    }
-  }
-
-  private collectHigherOverlaps(target: SyncCandidateBody): string {
-    this.higherFootprintsScratch.length = 0;
-    const targetBounds = target.boundsXZ;
-    if (!targetBounds || this.candidatesScratch.length <= 1) return '';
-    let sig = '';
-    for (let j = 0; j < this.candidatesScratch.length; j++) {
-      const other = this.candidatesScratch[j] as SyncCandidateBody;
-      if (other.entity === target.entity || !other.footprint) continue;
-      const higher =
-        other.priority > target.priority ||
-        (other.priority === target.priority && other.entity > target.entity);
-      if (!higher || !boundsXZOverlap(targetBounds, other.footprint.boundsXZ)) continue;
-      this.higherFootprintsScratch.push(other.footprint);
-      const m = other.worldMatrix;
-      sig += `${other.entity}:${Number(other.bodyHandle)}:${other.revision}:${Math.round((m[0] ?? 1) * 1e3)},${Math.round((m[2] ?? 0) * 1e3)},${Math.round((m[12] ?? 0) * 1e3)},${Math.round((m[14] ?? 0) * 1e3)};`;
-    }
-    if (sig.length > 0) {
-      const tm = target.worldMatrix;
-      sig += `@${Math.round((tm[0] ?? 1) * 1e3)},${Math.round((tm[2] ?? 0) * 1e3)},${Math.round((tm[12] ?? 0) * 1e3)},${Math.round((tm[14] ?? 0) * 1e3)}`;
-    }
-    return sig;
-  }
-
-  private syncCollectedCandidates(
-    world: World,
-    registry: WaterRegistryLike,
-    zoneExtents: ResolvedZoneExtents,
-    exclusions: readonly PooledExclusionRecord[],
-    activeCamPos: readonly [number, number, number],
-    elapsedSeconds: number,
-    previousElapsedSeconds: number,
-    upsertsOut: KernelStandardRenderObjectInput[],
-  ): void {
-    for (let i = 0; i < this.candidatesScratch.length; i++) {
-      const c = this.candidatesScratch[i] as SyncCandidateBody;
-      const overlapSignature = this.collectHigherOverlaps(c);
-      const entry = this.ensureTrackedEntry(
-        world,
-        registry,
-        c.entity,
-        Number(c.bodyHandle),
-        c.revision,
-        zoneExtents,
-        c.asset,
-        c.layerMask,
-        c.worldMatrix,
-        this.higherFootprintsScratch,
-        overlapSignature,
-        upsertsOut,
-      );
-      if (!entry) continue;
-      const waterLevelY =
-        c.asset.baseHeightM + (c.asset.heightOffsetM ?? 0) + Number(c.worldMatrix[13]);
-      this.liveEntitiesScratch.add(c.entity);
-      this.recordUnderwaterSummary(c.entity, waterLevelY, entry.worldAabb);
-      this.liveBodiesScratch.push(
-        this.prepareLiveBody(
-          world,
-          registry,
-          entry,
-          c.asset,
-          zoneExtents,
-          elapsedSeconds,
-          previousElapsedSeconds,
-          c.entity,
-          exclusions,
-          activeCamPos,
-        ),
-      );
-    }
-  }
-
-  private removeStaleTrackedEntries(removedOut: number[], removeAll: boolean): void {
-    for (const [entity, entry] of this.tracked) {
-      if (removeAll || !this.liveEntitiesScratch.has(entity)) {
-        removedOut.push(entry.syntheticId);
-        this.source.removeMesh(entry.meshKey);
-        this.source.removeMaterial(entry.materialKey);
-        this.tracked.delete(entity);
+      if (bindings.length > 0) {
+        const instRes = this.adapter.host.source.ensureMaterialBindingInstance(
+          entry.baseKey,
+          entry.instanceKey,
+          bindings,
+        );
+        if (instRes.ok) {
+          this.recordUploadedMaterialInstance(entry.instanceKey);
+        }
       }
     }
-  }
-
-  sync(
-    world: World,
-    elapsedSeconds: number,
-    upsertsOut: KernelStandardRenderObjectInput[],
-    removedOut: number[],
-    cameraPosition?: readonly [number, number, number],
-  ): void {
-    this.unreadyDiagnostics.length = 0;
-    const registry = getWorldAssetRegistry(world);
-    if (!registry) {
-      if (this.assets !== undefined) setWaterAdvancedSceneExclusions(this.assets, []);
-      this.removeStaleTrackedEntries(removedOut, true);
-      return;
-    }
-    const queryResult = world.query({ read: [WaterBodyInstance, Transform] });
-    const spans = queryResult.ok ? queryResult.value.spans() : undefined;
-    if (!spans?.ok) {
-      if (this.assets !== undefined) setWaterAdvancedSceneExclusions(this.assets, []);
-      return;
-    }
-
-    const previousElapsedSeconds = this.previousElapsedSeconds ?? elapsedSeconds;
-    const zoneExtents = resolveZoneExtents(world, registry);
-    const exclusions = this.collectWorldExclusions(world);
-    const activeCamPos =
-      cameraPosition ??
-      this.cameraPositionOverride ??
-      resolveWorldCameraPosition(world, this.worldMatrixScratch, this.cameraPosScratch);
-    this.liveEntitiesScratch.clear();
-    this.liveBodiesScratch.length = 0;
-    this.candidatesScratch.length = 0;
-    this.underwaterSummariesScratch.length = 0;
-
-    for (const span of spans.value) {
-      this.collectCandidateSpan(
-        world,
-        registry,
-        span.entities,
-        span.get(Transform),
-        span.length,
-        zoneExtents,
-      );
-    }
-    this.syncCollectedCandidates(
-      world,
-      registry,
-      zoneExtents,
-      exclusions,
-      activeCamPos,
-      elapsedSeconds,
-      previousElapsedSeconds,
-      upsertsOut,
-    );
-
-    if (this.assets !== undefined) {
-      setWaterAdvancedSceneExclusions(this.assets, exclusions);
-    }
-
-    this.emitLiveMaterialsAndUploads(this.liveBodiesScratch);
-    this.previousElapsedSeconds = elapsedSeconds;
-    this.removeStaleTrackedEntries(removedOut, false);
   }
 
   clear(): void {
-    this.tracked.clear();
-    this.uploadedTextureRevisions.clear();
-    this.unreadyDiagnostics.length = 0;
-    this.activeExclusionsScratch.length = 0;
-    this.selectedExclusionsScratch.length = 0;
-    this.underwaterSummariesScratch.length = 0;
-    this.liveEntitiesScratch.clear();
-    this.liveBodiesScratch.length = 0;
-    this.candidatesScratch.length = 0;
-    this.higherFootprintsScratch.length = 0;
-    this.cameraPositionOverride = undefined;
-    this.shaderRegistered = false;
-    this.customShaderAvailable = false;
-    this.previousElapsedSeconds = undefined;
-    this.opaqueDepthTextureId = undefined;
-    if (this.assets !== undefined) {
-      setWaterAdvancedSceneExclusions(this.assets, []);
+    const sourceAlive = !this.adapter.host.source.disposed;
+    if (sourceAlive) {
+      for (const entry of this.dynamicBodyMeshes.values()) {
+        for (const seg of entry.segments) {
+          this.adapter.host.source.removeMesh(seg.meshKey);
+        }
+      }
+      for (const tileKey of this.uploadedTileMeshes) {
+        this.adapter.host.source.removeMesh(tileKey);
+      }
+      for (const entityNum of this.activeEntityOverrides) {
+        const handle = this.entityHandleByNumber.get(entityNum);
+        if (handle !== undefined) {
+          this.adapter.host.setEntityMaterialKeyOverride?.(handle, 0, undefined);
+        }
+      }
+      for (const instKey of this.uploadedMaterialInstanceKeys) {
+        this.adapter.host.source.removeMaterial(instKey);
+      }
+      for (const entry of this.compiledSlwMaterials.values()) {
+        this.adapter.host.source.removeMaterial(entry.baseMaterialKey);
+      }
     }
-    this.framePool.dispose(this.assets);
+    for (const id of this.activeDrawEntityIds) {
+      this.pendingRemovedEntityIds.push(id);
+    }
+    this.activeDrawEntityIds.clear();
+    this.drawEntityIdByKey.clear();
+    this.freeDrawEntityIds.length = 0;
+    this.nextDrawEntityOffset = 0;
+
+    this.dynamicBodyMeshes.clear();
+    this.uploadedTileMeshes.clear();
+    this.uploadedMaterialInstanceKeys.clear();
+    this.compiledSlwMaterials.clear();
+    this.compiledSlwPrograms.clear();
+    this.registeredSlwProgramKeys.clear();
+    this.activeEntityOverrides.clear();
+    this.entityHandleByNumber.clear();
+
+    this.bodyIndexByGuid.clear();
+    this.freeBodyIndices.length = 0;
+    this.nextBodyIndex = 1;
+    this.prevBodyTimeByGuid.clear();
+
+    this.fallbackCollector.clear();
+    this.zoneQuadTrees.clear();
+
+    this.frameZones = [];
+    this.frameBodies = [];
+    this.frameBodyByGuid.clear();
+    this.frameZoneByGuid.clear();
+    this.activeDrawMaterialInstances = [];
+    this.opaqueDepthTextureId = undefined;
+    this.hasActiveSurfaces = false;
+    this.hasActiveAnimatedSurfaces = false;
   }
 
   dispose(): void {
     this.clear();
+    this.compiledSlwPrograms.clear();
+    this.pendingRemovedEntityIds = [];
+  }
+
+  private checkDeviceIdentity(): void {
+    const currentDevice = this.adapter.host.assets.nativeGpuDevice?.();
+    if (currentDevice === this.boundNativeDevice) return;
+    // GPU Device Lost / recreated: drop device-bound caches without touching destroyed handles.
+    this.boundNativeDevice = currentDevice;
+    this.uploadedTileMeshes.clear();
+    this.uploadedMaterialInstanceKeys.clear();
+    this.dynamicBodyMeshes.clear();
+    this.compiledSlwMaterials.clear();
+    this.registeredSlwProgramKeys.clear();
+    this.opaqueDepthTextureId = undefined;
+    this.activeDrawMaterialInstances = [];
+  }
+
+  private acquireBodyRenderIndex(guid: string): number {
+    const existing = this.bodyIndexByGuid.get(guid);
+    if (existing !== undefined) return existing;
+    const allocated =
+      this.freeBodyIndices.length > 0
+        ? (this.freeBodyIndices.pop() as number)
+        : this.nextBodyIndex++;
+    this.bodyIndexByGuid.set(guid, allocated);
+    return allocated;
+  }
+
+  private pruneBodyIndices(liveGuids: ReadonlySet<string>): void {
+    for (const [guid, index] of this.bodyIndexByGuid) {
+      if (!liveGuids.has(guid)) {
+        this.bodyIndexByGuid.delete(guid);
+        this.prevBodyTimeByGuid.delete(guid);
+        this.freeBodyIndices.push(index);
+      }
+    }
+  }
+
+  private acquireDrawEntityId(drawKey: string): number {
+    const existing = this.drawEntityIdByKey.get(drawKey);
+    if (existing !== undefined) return existing;
+    const id =
+      this.freeDrawEntityIds.length > 0
+        ? (this.freeDrawEntityIds.pop() as number)
+        : WATER_DERIVED_ENTITY_BASE + this.nextDrawEntityOffset++;
+    this.drawEntityIdByKey.set(drawKey, id);
+    return id;
+  }
+
+  private recordUploadedMaterialInstance(instanceKey: string): void {
+    this.uploadedMaterialInstanceKeys.add(instanceKey);
+  }
+
+  private pruneStaleMaterialInstances(
+    nextMaterialInstances: readonly { readonly instanceKey: string }[],
+  ): void {
+    const liveKeys = new Set<string>();
+    for (const entry of nextMaterialInstances) {
+      liveKeys.add(entry.instanceKey);
+    }
+    const sourceAlive = !this.adapter.host.source.disposed;
+    for (const staleKey of this.uploadedMaterialInstanceKeys) {
+      if (!liveKeys.has(staleKey)) {
+        if (sourceAlive) {
+          this.adapter.host.source.removeMaterial(staleKey);
+        }
+        this.uploadedMaterialInstanceKeys.delete(staleKey);
+      }
+    }
+  }
+
+  private retireAllActiveDraws(world: World, removed: number[]): void {
+    for (const id of this.activeDrawEntityIds) {
+      removed.push(id);
+    }
+    for (const [key, id] of this.drawEntityIdByKey) {
+      this.drawEntityIdByKey.delete(key);
+      this.freeDrawEntityIds.push(id);
+    }
+    this.activeDrawEntityIds.clear();
+    this.clearStaleEntityOverrides(world, new Set());
+    this.pruneStaleMaterialInstances([]);
+    this.activeDrawMaterialInstances = [];
+  }
+
+  private clearStaleEntityOverrides(world: World, keepEntityNums: ReadonlySet<number>): void {
+    for (const entityNum of this.activeEntityOverrides) {
+      if (keepEntityNums.has(entityNum)) continue;
+      const handle = this.entityHandleByNumber.get(entityNum);
+      if (handle !== undefined && isEntityAlive(world, handle)) {
+        this.adapter.host.setEntityMaterialKeyOverride?.(handle, 0, undefined);
+      }
+      this.activeEntityOverrides.delete(entityNum);
+      this.entityHandleByNumber.delete(entityNum);
+    }
+  }
+
+  private pruneUnusedDynamicMeshes(usedBodyGuids: ReadonlySet<string>): void {
+    if (this.adapter.host.source.disposed) return;
+    for (const [guid, entry] of this.dynamicBodyMeshes) {
+      if (!usedBodyGuids.has(guid)) {
+        for (const seg of entry.segments) {
+          this.adapter.host.source.removeMesh(seg.meshKey);
+        }
+        this.dynamicBodyMeshes.delete(guid);
+      }
+    }
+  }
+
+  private buildZoneRecords(
+    sortedZones: readonly CollectedWaterZoneRecord[],
+    candidates: readonly CollectedWaterBodyRecord[],
+  ): WaterResolvedZoneFrameRecord[] {
+    const out: WaterResolvedZoneFrameRecord[] = [];
+
+    for (const zone of sortedZones) {
+      const zoneGuid = zone.guid;
+      const zoneSnap = zone.snapshot;
+      const window = zone.window;
+      const publishedInfo = this.adapter.publishedWaterInfo(zoneGuid);
+
+      let waterYMinM = Number.POSITIVE_INFINITY;
+      let waterYMaxM = Number.NEGATIVE_INFINITY;
+      for (const body of candidates) {
+        if (body.assignedZoneGuid !== zoneGuid) continue;
+        waterYMinM = Math.min(waterYMinM, body.getSurfaceGeometry().waveExpandedBoundsM.minM[1]);
+        waterYMaxM = Math.max(waterYMaxM, body.getSurfaceGeometry().waveExpandedBoundsM.maxM[1]);
+      }
+      if (!Number.isFinite(waterYMinM + waterYMaxM)) {
+        const axes = extractWaterZoneScaleAndAxes(zoneSnap.worldMatrixM);
+        waterYMinM = axes.originYM;
+        waterYMaxM = axes.originYM;
+      }
+
+      const descriptor: WaterInfoDescriptorInput =
+        publishedInfo !== undefined
+          ? {
+              locationXZ: publishedInfo.context.centerXZ,
+              extentXZ: publishedInfo.context.extentXZ,
+              heightExtentM: [publishedInfo.context.waterYMinM, publishedInfo.context.waterYMaxM],
+              groundMinYM: publishedInfo.context.groundYMinM,
+              hasWaterInfo: true,
+              isLocalOnlyTessellation: window.localTessellation,
+              rightAxisXZ: window.rightAxisXZ,
+              forwardAxisXZ: window.forwardAxisXZ,
+            }
+          : {
+              locationXZ: window.centerXZ,
+              extentXZ: window.extentXZ,
+              heightExtentM: [waterYMinM, waterYMaxM],
+              groundMinYM: waterYMinM - DEFAULT_ZONE_GROUND_FALLBACK_DEPTH_M,
+              hasWaterInfo: false,
+              isLocalOnlyTessellation: window.localTessellation,
+              rightAxisXZ: window.rightAxisXZ,
+              forwardAxisXZ: window.forwardAxisXZ,
+            };
+
+      out.push(
+        Object.freeze({
+          guid: zoneGuid,
+          zoneSliceIndex: out.length,
+          snapshot: zoneSnap,
+          window,
+          descriptor,
+          waterInfoTextureId: publishedInfo?.texture,
+          waterInfoWidthPx:
+            publishedInfo?.context.widthPx ?? zoneSnap.asset.waterInfo.resolution.widthPx,
+          waterInfoHeightPx:
+            publishedInfo?.context.heightPx ?? zoneSnap.asset.waterInfo.resolution.heightPx,
+          zoneRotationQuat: undefined,
+        }),
+      );
+    }
+
+    return out;
+  }
+
+  private customOverrideMeshLacksVertexColors(
+    world: World,
+    overrideGuid: string | undefined,
+  ): boolean {
+    if (!overrideGuid || !world.assets) return false;
+    const handle = runtimeAssetReference(world.assets, overrideGuid);
+    if (handle === undefined || handle <= 0) return true;
+    const mesh = readWaterRegistryAsset<MeshAsset>(world.assets, handle);
+    if (mesh?.kind !== 'mesh') return true;
+    if (mesh.attributeStorage === 'interleaved' || mesh.attributeStorage === 'static-streams') {
+      const proj = deriveVertexLayoutProjection(mesh.attributes);
+      return !proj.attributes.some((attr) => attr.shaderLocation === 4);
+    }
+    return !(mesh.attributes.color instanceof Float32Array && mesh.attributes.color.length >= 4);
+  }
+
+  /**
+   * Computes GPU `WaterBodyData.header.w` flags for `WaterBodyData`
+   * (`@ 0xa8ef UseFixedZ = false`, `@ 0xaab9 UseWaterInfoTexture = true`):
+   * - QuadTree bodies (`Lake`, `Ocean`, `River`) with `WaterInfoTexture`: strictly `USE_WATER_INFO` (NO `USE_FIXED_Z`),
+   *   so River-to-Lake / River-to-Ocean Transition tiles smoothly decode merged `WaterInfoTexture` height without cliffs (`[P0-05]`);
+   * - QuadTree bodies without `WaterInfoTexture`: `USE_FIXED_Z | USE_FIXED_DEPTH`;
+   * - Non-QuadTree `StaticMesh` (`Custom`, override, standalone River): `USE_FIXED_DEPTH | DISABLE_DYNAMIC_BOUNDS_CLIP`
+   *   (standalone River spline segments read `COLOR_0` per-vertex flow via `ABI-6`; uncolored custom mesh overrides fall back to `USE_FIXED_VELOCITY`).
+   */
+  private computeGpuBodyFlags(
+    world: World,
+    candidate: CollectedWaterBodyRecord,
+    hasWaterInfo: boolean,
+  ): number {
+    if (!candidate.getSurfaceGeometry().useQuadTree) {
+      let flags =
+        WATER_BODY_GPU_FLAGS.USE_FIXED_DEPTH | WATER_BODY_GPU_FLAGS.DISABLE_DYNAMIC_BOUNDS_CLIP;
+      const useFixedVelocity =
+        candidate.asset.type !== 'river' ||
+        this.customOverrideMeshLacksVertexColors(world, candidate.asset.customMeshOverrideGuid);
+      if (
+        useFixedVelocity &&
+        (candidate.constantVelocityMps[0] !== 0 || candidate.constantVelocityMps[2] !== 0)
+      ) {
+        flags |= WATER_BODY_GPU_FLAGS.USE_FIXED_VELOCITY;
+      }
+      return flags;
+    }
+
+    if (hasWaterInfo) {
+      return WATER_BODY_GPU_FLAGS.USE_WATER_INFO;
+    }
+    return WATER_BODY_GPU_FLAGS.USE_FIXED_Z | WATER_BODY_GPU_FLAGS.USE_FIXED_DEPTH;
+  }
+
+  private resolveActiveFrustum(): WaterFrustum {
+    const vp = this.lastPrimaryCamera.viewProjectionMatrix;
+    if (vp === undefined || this.currentFrameOffscreen) {
+      return WATER_UNBOUNDED_FRUSTUM;
+    }
+    const camPos = this.lastPrimaryCamera.cameraPositionM;
+    const obsPos = this.renderObserverPositionM;
+    const distM = Math.hypot(camPos[0] - obsPos[0], camPos[1] - obsPos[1], camPos[2] - obsPos[2]);
+    if (distM > 0.05) {
+      return WATER_UNBOUNDED_FRUSTUM;
+    }
+    return extractWaterFrustumFromViewProjection(vp) ?? WATER_UNBOUNDED_FRUSTUM;
+  }
+
+  private ensureQuadTreeTileMeshUploaded(tileMesh: WaterTileMesh): string | undefined {
+    const tileKey = `water.quadtree.tile:q${tileMesh.numQuadsPerSide}`;
+    if (this.uploadedTileMeshes.has(tileKey)) return tileKey;
+    const meshInput = buildKernelMeshInputFromAsset(tileKey, tileMesh.meshAsset);
+    const ensured = this.adapter.host.source.ensureMesh(meshInput);
+    if (!ensured.ok) return undefined;
+    this.uploadedTileMeshes.add(tileKey);
+    return tileKey;
+  }
+
+  private planQuadTreeZoneDraws(
+    resolvedZones: readonly WaterResolvedZoneFrameRecord[],
+    candidates: readonly CollectedWaterBodyRecord[],
+    candidateByBodyIndex: ReadonlyMap<number, CollectedWaterBodyRecord>,
+    frustum: WaterFrustum,
+    observerM: Vec3,
+    riverToLakeGuids: ReadonlySet<string>,
+    riverToOceanGuids: ReadonlySet<string>,
+    plannedDraws: PlannedSurfaceDraw[],
+    instanceChunks: Uint8Array[],
+    liveQuadTreeCacheKeys: Set<string>,
+  ): number {
+    let totalInstances = 0;
+    for (const zoneRecord of resolvedZones) {
+      const zoneBodies = candidates.filter(
+        (cand) =>
+          cand.getSurfaceGeometry().useQuadTree && cand.assignedZoneGuid === zoneRecord.guid,
+      );
+      const zoneAsset = zoneRecord.snapshot.asset;
+      const hasExplicitStandaloneFar =
+        zoneAsset.farExtentM !== undefined &&
+        (zoneAsset.farWaterLevelM !== undefined || zoneAsset.farOwnerBodyGuid !== undefined);
+      if (zoneBodies.length === 0 && !hasExplicitStandaloneFar) continue;
+
+      const quadTree = this.getOrBuildZoneQuadTree(zoneRecord, zoneBodies, liveQuadTreeCacheKeys);
+      const traversal = traverseWaterQuadTreeForView({
+        quadTree,
+        observerPositionM: observerM,
+        tessellationFactor: zoneAsset.tessellationFactor ?? WATER_DEFAULT_TESSELLATION_FACTOR,
+        lodScale: zoneAsset.lodScale ?? WATER_DEFAULT_LOD_SCALE,
+        frustum,
+        waterInfoBoundsXZ: zoneRecord.window.boundsXZ,
+        lodMorphingEnabled: true,
+      });
+
+      if (traversal.instanceCount <= 0 || traversal.buckets.length === 0) continue;
+
+      const firstInstanceOffset = totalInstances;
+      instanceChunks.push(traversal.instanceBytes);
+      totalInstances += traversal.instanceCount;
+
+      for (const bucket of traversal.buckets) {
+        if (bucket.instanceCount <= 0) continue;
+        const densityMesh = traversal.densityMeshes[bucket.densityIndex];
+        if (densityMesh === undefined) continue;
+        const tileMeshKey = this.ensureQuadTreeTileMeshUploaded(densityMesh);
+        if (tileMeshKey === undefined) continue;
+
+        const decodedBucketMat = decodeQuadTreeBucketMaterialKey(bucket.materialKey);
+        const repCandidate = candidateByBodyIndex.get(bucket.representativeBodyIndex);
+        const presetKind = inferPresetKind(
+          decodedBucketMat.materialGuid,
+          repCandidate,
+          bucket.containsFarMesh,
+          riverToLakeGuids,
+          riverToOceanGuids,
+        );
+
+        plannedDraws.push({
+          drawKey: `qt:${zoneRecord.guid}:m${bucket.materialIndex}:d${bucket.densityIndex}:${bucket.materialKey}`,
+          drawSlice: {
+            bodyIndex: bucket.representativeBodyIndex,
+            firstInstance: firstInstanceOffset + bucket.firstInstance,
+            numQuadsPerTileSide: bucket.numQuadsPerTileSide,
+            isQuadTree: true,
+            lodMorphingEnabled: true,
+            viewOriginM: observerM,
+            lodScale: traversal.constants.lodScaleM,
+            leafSizeM: quadTree.getLeafSizeM(),
+            numDensities: traversal.constants.densityCount,
+            numQuadsLod0: traversal.constants.numQuadsLod0,
+            zoneIndex: zoneRecord.zoneSliceIndex,
+          },
+          zoneSliceIndex: zoneRecord.zoneSliceIndex,
+          zoneGuid: zoneRecord.guid,
+          representativeBodyGuid: repCandidate?.guid,
+          fluidBodyGuid: decodedBucketMat.fluidBodyGuid,
+          materialGuid: decodedBucketMat.materialGuid,
+          presetKind,
+          vertexMode: 'quadtree',
+          meshKey: tileMeshKey,
+          submeshIndex: 0,
+          worldMatrix: IDENTITY_MATRIX_F32,
+          instanceCount: bucket.instanceCount,
+          frustumCulled: false,
+          castShadow: false,
+          receiveShadow: true,
+          entityOverrideTarget: undefined,
+        });
+      }
+    }
+    return totalInstances;
+  }
+
+  private planStaticBodyDraws(
+    world: World,
+    candidates: readonly CollectedWaterBodyRecord[],
+    observerM: Vec3,
+    riverToLakeGuids: ReadonlySet<string>,
+    riverToOceanGuids: ReadonlySet<string>,
+    plannedDraws: PlannedSurfaceDraw[],
+    usedDynamicMeshBodyGuids: Set<string>,
+  ): void {
+    for (const candidate of candidates) {
+      if (candidate.getSurfaceGeometry().useQuadTree) continue;
+      const bodyRecord = this.frameBodyByGuid.get(candidate.guid);
+      if (bodyRecord === undefined) continue;
+
+      const resolvedStaticMeshes = this.resolveStaticBodyMeshes(
+        world,
+        candidate,
+        usedDynamicMeshBodyGuids,
+      );
+      if (resolvedStaticMeshes.length === 0) continue;
+
+      const zoneSliceIndex = Math.max(0, bodyRecord.zoneSliceIndex);
+      const materialGuid =
+        candidate.asset.surfaceMaterialGuid || WaterContent.materials[candidate.asset.type];
+      const presetKind = inferPresetKind(
+        materialGuid,
+        candidate,
+        false,
+        riverToLakeGuids,
+        riverToOceanGuids,
+      );
+      const staticFluidBodyGuid =
+        this.adapter.publishedFluidField(candidate.guid) !== undefined ? candidate.guid : undefined;
+      const worldMatrixF32 = new Float32Array(candidate.worldMatrixM);
+      const castShadow = candidate.asset.renderOptions?.castShadow === true;
+      const receiveShadow = candidate.asset.renderOptions?.receiveShadow !== false;
+      const useEntityOverride =
+        candidate.entityHandle !== undefined &&
+        resolvedStaticMeshes.length === 1 &&
+        resolvedStaticMeshes[0]?.submeshCount === 1 &&
+        entityHasStandardMeshDraw(world, candidate.entityHandle);
+
+      for (let meshIdx = 0; meshIdx < resolvedStaticMeshes.length; meshIdx++) {
+        const meshEntry = resolvedStaticMeshes[meshIdx];
+        if (meshEntry === undefined) continue;
+        for (let subIdx = 0; subIdx < meshEntry.submeshCount; subIdx++) {
+          plannedDraws.push({
+            drawKey: `sm:${candidate.guid}:m${meshIdx}:s${subIdx}`,
+            drawSlice: {
+              bodyIndex: bodyRecord.bodyRenderIndex,
+              firstInstance: 0,
+              numQuadsPerTileSide: 1,
+              isQuadTree: false,
+              lodMorphingEnabled: false,
+              viewOriginM: observerM,
+              lodScale: 1.0,
+              leafSizeM: 1.0,
+              numDensities: 1,
+              numQuadsLod0: 1,
+              zoneIndex: zoneSliceIndex,
+            },
+            zoneSliceIndex,
+            zoneGuid: bodyRecord.zoneGuid,
+            representativeBodyGuid: candidate.guid,
+            fluidBodyGuid: staticFluidBodyGuid,
+            materialGuid,
+            presetKind,
+            vertexMode: 'static-mesh',
+            meshKey: meshEntry.meshKey,
+            submeshIndex: subIdx,
+            worldMatrix: worldMatrixF32,
+            instanceCount: undefined,
+            frustumCulled: true,
+            castShadow,
+            receiveShadow,
+            entityOverrideTarget: useEntityOverride ? candidate.entityHandle : undefined,
+          });
+        }
+      }
+    }
+  }
+
+  private planFrameDraws(
+    world: World,
+    resolvedZones: readonly WaterResolvedZoneFrameRecord[],
+    candidates: readonly CollectedWaterBodyRecord[],
+  ): {
+    readonly plannedDraws: readonly PlannedSurfaceDraw[];
+    readonly instanceBytes: Uint8Array;
+    readonly totalInstances: number;
+    readonly usedDynamicMeshBodyGuids: ReadonlySet<string>;
+  } {
+    const plannedDraws: PlannedSurfaceDraw[] = [];
+    const instanceChunks: Uint8Array[] = [];
+    const usedDynamicMeshBodyGuids = new Set<string>();
+    const liveQuadTreeCacheKeys = new Set<string>();
+    const candidateByBodyIndex = new Map<number, CollectedWaterBodyRecord>();
+    const riverToLakeGuids = new Set<string>();
+    const riverToOceanGuids = new Set<string>();
+
+    for (const candidate of candidates) {
+      if (candidate.asset.riverToLakeTransitionMaterialGuid) {
+        riverToLakeGuids.add(candidate.asset.riverToLakeTransitionMaterialGuid);
+      }
+      if (candidate.asset.riverToOceanTransitionMaterialGuid) {
+        riverToOceanGuids.add(candidate.asset.riverToOceanTransitionMaterialGuid);
+      }
+      const bodyRecord = this.frameBodyByGuid.get(candidate.guid);
+      if (bodyRecord !== undefined) {
+        candidateByBodyIndex.set(bodyRecord.bodyRenderIndex, candidate);
+      }
+    }
+
+    const frustum = this.resolveActiveFrustum();
+    const observerM = this.renderObserverPositionM;
+
+    const totalInstances = this.planQuadTreeZoneDraws(
+      resolvedZones,
+      candidates,
+      candidateByBodyIndex,
+      frustum,
+      observerM,
+      riverToLakeGuids,
+      riverToOceanGuids,
+      plannedDraws,
+      instanceChunks,
+      liveQuadTreeCacheKeys,
+    );
+
+    if (!this.currentFrameOffscreen) {
+      for (const key of this.zoneQuadTrees.keys()) {
+        if (!liveQuadTreeCacheKeys.has(key)) this.zoneQuadTrees.delete(key);
+      }
+    }
+
+    this.planStaticBodyDraws(
+      world,
+      candidates,
+      observerM,
+      riverToLakeGuids,
+      riverToOceanGuids,
+      plannedDraws,
+      usedDynamicMeshBodyGuids,
+    );
+
+    const totalBytes = Math.max(
+      WATER_MESH_INSTANCE_STRIDE_BYTES,
+      totalInstances * WATER_MESH_INSTANCE_STRIDE_BYTES,
+    );
+    const mergedInstances = new Uint8Array(totalBytes);
+    let byteCursor = 0;
+    for (const chunk of instanceChunks) {
+      mergedInstances.set(chunk, byteCursor);
+      byteCursor += chunk.byteLength;
+    }
+
+    return {
+      plannedDraws,
+      instanceBytes: mergedInstances,
+      totalInstances,
+      usedDynamicMeshBodyGuids,
+    };
+  }
+
+  private resolveZoneFarMeshConfig(zoneRecord: WaterResolvedZoneFrameRecord): {
+    readonly authoredFarExtentM: number;
+    readonly farMaterialKey: string | undefined;
+    readonly defaultFarHeightM: number;
+    readonly farOwnerIndex: number;
+    readonly useFarWithoutOcean: boolean;
+  } {
+    const zoneAsset = zoneRecord.snapshot.asset;
+    const axes = extractWaterZoneScaleAndAxes(zoneRecord.snapshot.worldMatrixM);
+    const authoredFarExtentM =
+      zoneAsset.farExtentM !== undefined &&
+      Math.max(zoneAsset.farExtentM.spanXM, zoneAsset.farExtentM.spanZM) > 0
+        ? Math.max(
+            zoneAsset.farExtentM.spanXM * axes.scaleX,
+            zoneAsset.farExtentM.spanZM * axes.scaleZ,
+          )
+        : 0;
+    const farMaterialKey =
+      authoredFarExtentM > 0
+        ? (zoneAsset.farMaterialGuid ?? WaterContent.materials['far-mesh'])
+        : undefined;
+    const defaultFarHeightM =
+      zoneAsset.farWaterLevelM !== undefined
+        ? transformPoint(zoneRecord.snapshot.worldMatrixM, [0, zoneAsset.farWaterLevelM, 0])[1]
+        : axes.originYM;
+    const farOwnerIndex =
+      zoneAsset.farOwnerBodyGuid !== undefined
+        ? (this.frameBodyByGuid.get(zoneAsset.farOwnerBodyGuid)?.bodyRenderIndex ?? 0)
+        : 0;
+    const useFarWithoutOcean =
+      zoneAsset.farExtentM !== undefined &&
+      (zoneAsset.farWaterLevelM !== undefined || zoneAsset.farOwnerBodyGuid !== undefined);
+    return {
+      authoredFarExtentM,
+      farMaterialKey,
+      defaultFarHeightM,
+      farOwnerIndex,
+      useFarWithoutOcean,
+    };
+  }
+
+  private collectZoneQuadTreeBuilderBodies(
+    zoneBodies: readonly CollectedWaterBodyRecord[],
+    builderBodies: WaterQuadTreeBuilderBody[],
+    sigParts: string[],
+  ): void {
+    for (const cand of zoneBodies) {
+      const bodyRecord = this.frameBodyByGuid.get(cand.guid);
+      if (bodyRecord === undefined) continue;
+      const fluidTagGuid =
+        this.adapter.publishedFluidField(cand.guid) !== undefined ? cand.guid : undefined;
+      const baseSurfaceMatGuid =
+        cand.asset.surfaceMaterialGuid || WaterContent.materials[cand.asset.type];
+      const baseRiverToLakeGuid =
+        cand.asset.riverToLakeTransitionMaterialGuid ??
+        (cand.asset.type === 'river'
+          ? WaterContent.materials['river-to-lake-transition']
+          : undefined);
+      const baseRiverToOceanGuid =
+        cand.asset.riverToOceanTransitionMaterialGuid ??
+        (cand.asset.type === 'river'
+          ? WaterContent.materials['river-to-ocean-transition']
+          : undefined);
+      const surf = cand.getSurfaceGeometry();
+      builderBodies.push({
+        bodyType: cand.asset.type,
+        materialKey: encodeQuadTreeBucketMaterialKey(baseSurfaceMatGuid, fluidTagGuid),
+        riverToLakeMaterialKey: encodeQuadTreeBucketMaterialKey(baseRiverToLakeGuid, fluidTagGuid),
+        riverToOceanMaterialKey: encodeQuadTreeBucketMaterialKey(
+          baseRiverToOceanGuid,
+          fluidTagGuid,
+        ),
+        boundsM: surf.waveExpandedBoundsM,
+        boundsAreWaveExpanded: true,
+        overlapMaterialPriority: cand.asset.overlapPriority,
+        waterBodyIndex: bodyRecord.bodyRenderIndex,
+        surfaceBaseHeightM: cand.constantSurfaceYM,
+        maxWaveHeightM: cand.maxWaveHeightM,
+        polygonBatchesXZ: surf.polygonBatchesXZ,
+        riverBoxesM: surf.riverBoxesM,
+      });
+      sigParts.push(
+        `${cand.guid}#${bodyRecord.bodyRenderIndex}:fl=${fluidTagGuid ?? '0'}:${cand.snapshot.sourceVersion}:${cand.snapshot.sceneGeneration}:${baseSurfaceMatGuid}:${baseRiverToLakeGuid ?? ''}:${baseRiverToOceanGuid ?? ''}:${cand.asset.overlapPriority}:${cand.constantSurfaceYM.toFixed(4)}:${cand.maxWaveHeightM.toFixed(4)}:${surf.waveExpandedBoundsM.minM.join(',')}:${surf.waveExpandedBoundsM.maxM.join(',')}`,
+      );
+    }
+  }
+
+  private getOrBuildZoneQuadTree(
+    zoneRecord: WaterResolvedZoneFrameRecord,
+    zoneBodies: readonly CollectedWaterBodyRecord[],
+    liveKeys: Set<string>,
+  ): WaterQuadTree {
+    const cacheKey = `${this.primaryViewId}:${zoneRecord.guid}`;
+    liveKeys.add(cacheKey);
+    const existing = this.zoneQuadTrees.get(cacheKey);
+    if (this.currentFrameOffscreen && existing !== undefined) {
+      return existing.quadTree;
+    }
+
+    const far = this.resolveZoneFarMeshConfig(zoneRecord);
+    const builderBodies: WaterQuadTreeBuilderBody[] = [];
+    const sigParts: string[] = [
+      `w:${zoneRecord.window.quadTreeCenterXZ[0].toFixed(4)},${zoneRecord.window.quadTreeCenterXZ[1].toFixed(4)}`,
+      `e:${zoneRecord.window.extentInTilesXZ[0]}x${zoneRecord.window.extentInTilesXZ[1]}@${zoneRecord.window.effectiveTileSizeM.toFixed(4)}`,
+      `zb:${zoneRecord.window.zoneBoundsXZ.minM[0].toFixed(3)},${zoneRecord.window.zoneBoundsXZ.minM[1].toFixed(3)},${zoneRecord.window.zoneBoundsXZ.maxM[0].toFixed(3)},${zoneRecord.window.zoneBoundsXZ.maxM[1].toFixed(3)}`,
+      `far:${far.farMaterialKey ?? 'none'}:${far.authoredFarExtentM.toFixed(3)}:${far.defaultFarHeightM.toFixed(3)}:${far.farOwnerIndex}:${far.useFarWithoutOcean ? 1 : 0}`,
+    ];
+    this.collectZoneQuadTreeBuilderBodies(zoneBodies, builderBodies, sigParts);
+
+    const signature = sigParts.join('|');
+    if (existing !== undefined && existing.signature === signature) {
+      return existing.quadTree;
+    }
+
+    const quadTree = buildWaterQuadTreeForWindow(zoneRecord.window, builderBodies, {
+      farDistanceMaterialKey: far.farMaterialKey,
+      farDistanceMeshExtentM: far.authoredFarExtentM,
+      defaultFarDistanceMeshHeightM: far.defaultFarHeightM,
+      useFarMeshWithoutOcean: far.useFarWithoutOcean,
+      farWaterBodyIndex: far.farOwnerIndex,
+    });
+    this.zoneQuadTrees.set(cacheKey, { signature, quadTree });
+    return quadTree;
+  }
+
+  private resolveStoredMeshSubmeshCount(world: World, guid: string): number {
+    if (!world.assets) return 1;
+    const handle = runtimeAssetReference(world.assets, guid);
+    if (handle === undefined || handle <= 0) return 1;
+    const mesh = readWaterRegistryAsset<MeshAsset>(world.assets, handle);
+    return mesh?.kind === 'mesh' && mesh.submeshes?.length ? mesh.submeshes.length : 1;
+  }
+
+  private resolveDirectCookedStaticMeshes(
+    world: World,
+    candidate: CollectedWaterBodyRecord,
+  ): readonly { readonly meshKey: KernelResourceKey; readonly submeshCount: number }[] | undefined {
+    const { asset } = candidate;
+    // 1. Prefer cooked asset handles already uploaded via host.meshKey (zero duplicate VRAM).
+    const directGuids: string[] = [];
+    if (asset.customMeshOverrideGuid) directGuids.push(asset.customMeshOverrideGuid);
+    else if (candidate.bodyRevision <= 1 && asset.visibleMeshGuid)
+      directGuids.push(asset.visibleMeshGuid);
+    else if (
+      candidate.bodyRevision <= 1 &&
+      asset.riverSegmentMeshGuids &&
+      asset.riverSegmentMeshGuids.length > 0
+    ) {
+      directGuids.push(...asset.riverSegmentMeshGuids);
+    }
+
+    if (directGuids.length === 0 || this.adapter.host.meshKey === undefined) {
+      return undefined;
+    }
+    const resolved: { readonly meshKey: KernelResourceKey; readonly submeshCount: number }[] = [];
+    for (const guid of directGuids) {
+      const key = this.adapter.host.meshKey(world, guid);
+      if (key === undefined) return undefined;
+      resolved.push({
+        meshKey: key,
+        submeshCount: this.resolveStoredMeshSubmeshCount(world, guid),
+      });
+    }
+    return resolved.length > 0 ? resolved : undefined;
+  }
+
+  private uploadDynamicBodyMeshes(
+    candidate: CollectedWaterBodyRecord,
+    sourceMeshes: readonly {
+      readonly mesh: MeshAsset;
+      readonly bounds: WaterBounds3D | undefined;
+    }[],
+  ): readonly CachedDynamicGpuMeshSegment[] {
+    const byteSig = sourceMeshes
+      .map((entry) => `${entry.mesh.vertices.byteLength}:${entry.mesh.indices?.byteLength ?? 0}`)
+      .join(',');
+    const sig = `${candidate.snapshot.sourceVersion}:r${candidate.bodyRevision}:${candidate.snapshot.sceneGeneration}:${byteSig}`;
+    const existing = this.dynamicBodyMeshes.get(candidate.guid);
+    if (existing !== undefined && existing.signature === sig) {
+      return existing.segments;
+    }
+
+    if (existing !== undefined && !this.adapter.host.source.disposed) {
+      for (const seg of existing.segments) {
+        this.adapter.host.source.removeMesh(seg.meshKey);
+      }
+      this.dynamicBodyMeshes.delete(candidate.guid);
+    }
+
+    const uploadedSegments: CachedDynamicGpuMeshSegment[] = [];
+    for (let idx = 0; idx < sourceMeshes.length; idx++) {
+      const srcEntry = sourceMeshes[idx];
+      if (srcEntry === undefined) continue;
+      const meshKey =
+        sourceMeshes.length === 1
+          ? `water.body.mesh:${candidate.guid}:v${candidate.snapshot.sourceVersion}:r${candidate.bodyRevision}:g${candidate.snapshot.sceneGeneration}`
+          : `water.body.mesh:${candidate.guid}:s${idx}:v${candidate.snapshot.sourceVersion}:r${candidate.bodyRevision}:g${candidate.snapshot.sceneGeneration}`;
+      const submeshCount = srcEntry.mesh.submeshes?.length ? srcEntry.mesh.submeshes.length : 1;
+      const meshInput = buildKernelMeshInputFromAsset(meshKey, srcEntry.mesh, srcEntry.bounds);
+      const uploaded = this.adapter.host.source.ensureMesh(meshInput);
+      if (!uploaded.ok) {
+        if (!this.adapter.host.source.disposed) {
+          for (const prev of uploadedSegments) this.adapter.host.source.removeMesh(prev.meshKey);
+        }
+        return [];
+      }
+      uploadedSegments.push({ meshKey, submeshCount });
+    }
+
+    const frozenSegments = Object.freeze(uploadedSegments);
+    this.dynamicBodyMeshes.set(candidate.guid, { segments: frozenSegments, signature: sig });
+    return frozenSegments;
+  }
+
+  private resolveStaticBodyMeshes(
+    world: World,
+    candidate: CollectedWaterBodyRecord,
+    usedDynamicMeshBodyGuids: Set<string>,
+  ): readonly { readonly meshKey: KernelResourceKey; readonly submeshCount: number }[] {
+    const directMeshes = this.resolveDirectCookedStaticMeshes(world, candidate);
+    if (directMeshes !== undefined) return directMeshes;
+
+    const runtimeGeo = candidate.getSurfaceGeometry().runtimeGeometry;
+    const sourceMeshes: { readonly mesh: MeshAsset; readonly bounds: WaterBounds3D | undefined }[] =
+      [];
+    if (runtimeGeo?.visibleMesh !== undefined) {
+      sourceMeshes.push({ mesh: runtimeGeo.visibleMesh, bounds: runtimeGeo.localBoundsM });
+    } else if (runtimeGeo !== undefined && runtimeGeo.riverSegments.length > 0) {
+      for (const seg of runtimeGeo.riverSegments) {
+        sourceMeshes.push({ mesh: seg.visibleMesh, bounds: seg.boundsM });
+      }
+    }
+    if (sourceMeshes.length === 0) return [];
+
+    usedDynamicMeshBodyGuids.add(candidate.guid);
+    return this.uploadDynamicBodyMeshes(candidate, sourceMeshes);
+  }
+
+  private buildSimDescriptor(
+    fluidField: WaterFluidField | undefined,
+    oceanOutput: WaterOceanFftOutput | undefined,
+  ): WaterSimDescriptorInput {
+    const fluidGridM: readonly [number, number, number, number] =
+      fluidField !== undefined && fluidField.extentXZ[0] > 0 && fluidField.extentXZ[1] > 0
+        ? [
+            fluidField.centerXZ[0],
+            fluidField.centerXZ[1],
+            fluidField.extentXZ[0],
+            fluidField.extentXZ[1],
+          ]
+        : [0, 0, 0, 0];
+
+    // Grid2D_OceanPatch ScratchModule005 (@ 0x24f6b1): OceanDomainSize = 150.0 cm -> 1.50 m (normalDomainSizeM, NOT 2.50 m domainLengthM).
+    const oceanNormalDomainM = oceanOutput?.valid
+      ? oceanOutput.normalDomainSizeM > 0
+        ? oceanOutput.normalDomainSizeM
+        : oceanOutput.domainLengthM
+      : 0;
+    const oceanMeta: readonly [number, number, number, number] =
+      oceanNormalDomainM > 0 ? [oceanNormalDomainM, 1, 0, 1] : [0, 0, 0, 1];
+
+    return { fluidGridM, oceanMeta };
+  }
+
+  private resolveStoredSlwMaterial(
+    world: World,
+    materialGuid: string,
+  ): { readonly asset: MaterialAsset | undefined; readonly revision: number } {
+    if (world.assets && materialGuid.length > 0) {
+      const handle = runtimeAssetReference(world.assets, materialGuid);
+      if (handle !== undefined && handle > 0) {
+        const direct = runtimeAssets(world.assets, 'direct-snapshot');
+        const revRes =
+          direct === undefined
+            ? (world.assets as WaterRegistryLike).revision?.(handle as AssetHandle)
+            : undefined;
+        const revision =
+          direct !== undefined
+            ? readAssetHandleVersion(direct, handle)
+            : revRes?.ok
+              ? revRes.value
+              : 0;
+        const mat = readWaterRegistryAsset<MaterialAsset>(world.assets, handle);
+        if (mat !== undefined && isSingleLayerWaterMaterialAsset(mat)) {
+          return { asset: mat, revision };
+        }
+        return { asset: undefined, revision };
+      }
+    }
+    return { asset: undefined, revision: 0 };
+  }
+
+  private resolveOrRegisterSlwPrograms(
+    effectiveAsset: MaterialAsset,
+    vertexMode: SlwVertexFactoryMode,
+    switches: MaterialStaticSwitches,
+    hasFluidVelocity: boolean,
+    forwardExtras: boolean,
+    switchKey: string,
+    resolveContext: CustomSurfaceModelResolveContext,
+  ):
+    | {
+        readonly programs: CompiledSingleLayerWaterProgramSet;
+        readonly programKeys: RegisterSingleLayerWaterProgramKeys;
+      }
+    | undefined {
+    const surfaceMod = effectiveAsset.surface?.module ?? '';
+    const deformSpec = effectiveAsset.surface?.deformation;
+    const deformMod = deformSpec !== undefined ? (deformSpec.module ?? 'default') : 'none';
+    const schemaKey =
+      effectiveAsset.parameters
+        ?.map(
+          (p) =>
+            `${p.name}:${p.type}:${'sampleType' in p ? (p.sampleType ?? '') : ''}:${p.default === undefined ? '' : JSON.stringify(p.default)}`,
+        )
+        .join('|') ?? 'default';
+    const programCacheKey = `${surfaceMod}|${deformMod}|${vertexMode}|sw${switchKey}|${schemaKey}`;
+    let programs = this.compiledSlwPrograms.get(programCacheKey);
+    if (programs === undefined) {
+      programs = compileSingleLayerWaterProgramSet(
+        {
+          asset: effectiveAsset,
+          staticSwitches: switches,
+          vertexMode,
+          hasFluidVelocity,
+          forwardExtras,
+        },
+        resolveContext,
+      );
+      this.compiledSlwPrograms.set(programCacheKey, programs);
+    }
+    const keyPrefix = `water.slw.${vertexMode}`;
+    const regCacheKey = `${keyPrefix}:${programs.signature}`;
+    let programKeys = this.registeredSlwProgramKeys.get(regCacheKey);
+    if (programKeys === undefined) {
+      programKeys = registerSingleLayerWaterProgramSet(
+        this.adapter.host.source,
+        programs,
+        keyPrefix,
+      );
+      if (programKeys === undefined) return undefined;
+      this.registeredSlwProgramKeys.set(regCacheKey, programKeys);
+    }
+    return { programs, programKeys };
+  }
+
+  private ensureCompiledSlwBaseMaterial(
+    world: World,
+    materialGuid: string,
+    storedMat: MaterialAsset | undefined,
+    storedRev: number,
+    presetKind: WaterMaterialKind,
+    vertexMode: SlwVertexFactoryMode,
+    switches: MaterialStaticSwitches,
+    hasFluidVelocity: boolean,
+  ): CachedCompiledSlwMaterialEntry | undefined {
+    const forwardExtras =
+      (this.adapter.host.source as { readonly supportsForwardExtras?: boolean })
+        .supportsForwardExtras ?? true;
+    const switchKey = `${switches.waterBakedSimulation ? 1 : 0}${switches.waterFluidSimulation ? 1 : 0}${hasFluidVelocity ? 1 : 0}${switches.waterOceanPatch ? 1 : 0}${forwardExtras ? 1 : 0}`;
+    const cacheKey = `${materialGuid}|r${storedRev}|${presetKind}|${vertexMode}|sw${switchKey}`;
+    const cached = this.compiledSlwMaterials.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const effectiveAsset =
+      storedMat ??
+      createWaterMaterialAsset({
+        kind: presetKind,
+        staticSwitches: switches,
+      });
+
+    const shaderRegistry = (
+      world.assets as
+        | { readonly shaderRegistry?: CustomSurfaceModelResolveContext['shaderRegistry'] }
+        | undefined
+    )?.shaderRegistry;
+    const resolveContext: CustomSurfaceModelResolveContext = {
+      source: this.adapter.host.source,
+      asset: effectiveAsset,
+      values: effectiveAsset.values ?? {},
+      shaderRegistry,
+      elapsedSeconds: 0,
+      templateSources: undefined,
+    };
+
+    const resolvedPrograms = this.resolveOrRegisterSlwPrograms(
+      effectiveAsset,
+      vertexMode,
+      switches,
+      hasFluidVelocity,
+      forwardExtras,
+      switchKey,
+      resolveContext,
+    );
+    if (resolvedPrograms === undefined) return undefined;
+    const { programs, programKeys } = resolvedPrograms;
+
+    const extraParams = packSingleLayerWaterMaterialParameters(
+      programs.paramSlots,
+      effectiveAsset.values ?? {},
+    );
+    const baseMaterialKey = `water.slw.mat:${cacheKey}`;
+    const matEnsured = this.adapter.host.source.ensureMaterial({
+      key: baseMaterialKey,
+      baseColor: [1, 1, 1, 1],
+      roughness: 0.02,
+      metallic: 0.0,
+      transparent: false,
+      alphaMode: 'opaque',
+      blendMode: 'none',
+      noBlending: true,
+      depthWrite: true,
+      cullMode: 'none',
+      queue: SINGLE_LAYER_WATER_KERNEL_QUEUE,
+      customShaderKey: programKeys.customShaderKey,
+      customDeferredGbufferShaderKey: programKeys.customDeferredGbufferShaderKey,
+      compactDeferredShaderKey: programKeys.compactDeferredShaderKey,
+      extraParams,
+    });
+    if (!matEnsured.ok) return undefined;
+
+    const entry: CachedCompiledSlwMaterialEntry = {
+      baseMaterialKey,
+      programs,
+      programKeys,
+      storedValues: effectiveAsset.values,
+    };
+    this.compiledSlwMaterials.set(cacheKey, entry);
+    return entry;
+  }
+
+  private resolveDrawBindingsAndMaterial(
+    world: World,
+    drawIdx: number,
+    draw: PlannedSurfaceDraw,
+    proceduralTextures: WaterProceduralTextures,
+    oceanOutput: WaterOceanFftOutput | undefined,
+  ):
+    | {
+        readonly instanceKey: string;
+        readonly baseKey: string;
+        readonly drawSliceIndex: number;
+        readonly zoneSliceIndex: number;
+        readonly textures: WaterDrawSurfaceTextures;
+        readonly extraBindings: readonly KernelStandardMaterialCustomBinding[];
+      }
+    | undefined {
+    const bodyFluidField =
+      draw.fluidBodyGuid !== undefined
+        ? this.adapter.publishedFluidField(draw.fluidBodyGuid)
+        : undefined;
+    const hasFluidVelocity = bodyFluidField?.velocityTexture !== undefined;
+    const isFarMesh = draw.presetKind === 'far-mesh';
+    const { asset: storedMat, revision: storedRev } = this.resolveStoredSlwMaterial(
+      world,
+      draw.materialGuid,
+    );
+    const oceanValid = oceanOutput !== undefined && oceanOutput.valid === true;
+    const defaultRiverOceanPatch =
+      draw.presetKind === 'river' ||
+      draw.presetKind === 'river-to-lake-transition' ||
+      draw.presetKind === 'river-to-ocean-transition';
+    const wantOceanPatch =
+      oceanValid &&
+      (storedMat?.staticSwitches?.waterOceanPatch !== undefined
+        ? storedMat.staticSwitches.waterOceanPatch === true
+        : defaultRiverOceanPatch);
+
+    const switches: MaterialStaticSwitches = {
+      waterBakedSimulation: storedMat?.staticSwitches?.waterBakedSimulation === true,
+      waterFluidSimulation: !isFarMesh && bodyFluidField !== undefined,
+      waterOceanPatch: wantOceanPatch,
+    };
+
+    const compiledMat = this.ensureCompiledSlwBaseMaterial(
+      world,
+      draw.materialGuid,
+      storedMat,
+      storedRev,
+      draw.presetKind,
+      draw.vertexMode,
+      switches,
+      hasFluidVelocity,
+    );
+    if (compiledMat === undefined) return undefined;
+
+    const { textures, extraBindings } = this.buildDrawSurfaceBindings(
+      world,
+      draw,
+      compiledMat,
+      bodyFluidField,
+      proceduralTextures,
+      oceanOutput,
+    );
+
+    const bindings = this.adapter.framePool.buildMaterialBindings(
+      drawIdx,
+      draw.zoneSliceIndex,
+      textures,
+      extraBindings,
+    );
+    if (bindings.length === 0) return undefined;
+
+    const instanceKey = `water.slw.inst:${draw.drawKey}`;
+    const instRes = this.adapter.host.source.ensureMaterialBindingInstance(
+      compiledMat.baseMaterialKey,
+      instanceKey,
+      bindings,
+    );
+    if (!instRes.ok) return undefined;
+    this.recordUploadedMaterialInstance(instanceKey);
+
+    return {
+      instanceKey,
+      baseKey: compiledMat.baseMaterialKey,
+      drawSliceIndex: drawIdx,
+      zoneSliceIndex: draw.zoneSliceIndex,
+      textures,
+      extraBindings,
+    };
+  }
+
+  private buildDrawSurfaceBindings(
+    world: World,
+    draw: PlannedSurfaceDraw,
+    compiledMat: CachedCompiledSlwMaterialEntry,
+    bodyFluidField: WaterFluidField | undefined,
+    proceduralTextures: WaterProceduralTextures,
+    oceanOutput: WaterOceanFftOutput | undefined,
+  ): {
+    readonly textures: WaterDrawSurfaceTextures;
+    readonly extraBindings: readonly KernelStandardMaterialCustomBinding[];
+  } {
+    const zoneRecord =
+      draw.zoneGuid !== undefined ? this.frameZoneByGuid.get(draw.zoneGuid) : undefined;
+    const waterInfoTexId = zoneRecord?.waterInfoTextureId ?? proceduralTextures.neutralWaterInfo;
+
+    const values = compiledMat.storedValues;
+    const resolveAuthoredTex = (paramName: string): TextureId | undefined => {
+      const ref = extractTextureGuidFromMaterialValue(values?.[paramName]);
+      return ref !== undefined ? this.adapter.host.assetTexture(world, ref) : undefined;
+    };
+
+    const normalTexId =
+      resolveAuthoredTex('waterNormalTexture') ?? proceduralTextures.tilingNormalHeight;
+    const foamTexId = resolveAuthoredTex('waterFoamTexture') ?? proceduralTextures.foamTiled;
+    const flowNormalTexId =
+      resolveAuthoredTex('riverFlowNormalTexture') ?? proceduralTextures.riverFlowNormal;
+    const timeNoiseTexId =
+      resolveAuthoredTex('riverTimeNoiseTexture') ?? proceduralTextures.lowResNoise;
+
+    const textures: WaterDrawSurfaceTextures = {
+      waterInfoTexture: { textureId: waterInfoTexId },
+      ...(this.opaqueDepthTextureId !== undefined
+        ? { opaqueRawDepth: { textureId: this.opaqueDepthTextureId } }
+        : {}),
+      foamTexture: { textureId: foamTexId },
+      normalTexture: { textureId: normalTexId },
+      ...(bodyFluidField !== undefined
+        ? {
+            fluidTexture: { textureId: bodyFluidField.texture },
+            ...(bodyFluidField.velocityTexture !== undefined
+              ? { fluidVelocityTexture: { textureId: bodyFluidField.velocityTexture } }
+              : {}),
+          }
+        : {}),
+      ...(oceanOutput?.valid ? { oceanTexture: { textureId: oceanOutput.normalHeight } } : {}),
+    };
+
+    const extraBindings: KernelStandardMaterialCustomBinding[] = [
+      {
+        binding: WATER_SLW_USER_BINDING_SLOTS.riverFlowNormalTexture,
+        kind: 'texture',
+        textureId: flowNormalTexId,
+      },
+      {
+        binding: WATER_SLW_USER_BINDING_SLOTS.riverFlowNormalSampler,
+        kind: 'sampler',
+        samplerId: proceduralTextures.linearRepeatSampler,
+      },
+      {
+        binding: WATER_SLW_USER_BINDING_SLOTS.riverTimeNoiseTexture,
+        kind: 'texture',
+        textureId: timeNoiseTexId,
+      },
+      {
+        binding: WATER_SLW_USER_BINDING_SLOTS.riverTimeNoiseSampler,
+        kind: 'sampler',
+        samplerId: proceduralTextures.linearRepeatSampler,
+      },
+    ];
+
+    for (const texParam of compiledMat.programs.customTextureParams) {
+      if (texParam.binding <= WATER_SLW_USER_BINDING_SLOTS.riverTimeNoiseSampler) continue;
+      const userTexId = resolveAuthoredTex(texParam.name) ?? proceduralTextures.tilingNormalHeight;
+      extraBindings.push({
+        binding: texParam.binding,
+        kind: 'texture',
+        textureId: userTexId,
+      });
+    }
+    for (const sampParam of compiledMat.programs.customSamplerParams) {
+      if (sampParam.binding <= WATER_SLW_USER_BINDING_SLOTS.riverTimeNoiseSampler) continue;
+      extraBindings.push({
+        binding: sampParam.binding,
+        kind: 'sampler',
+        samplerId: proceduralTextures.linearRepeatSampler,
+      });
+    }
+
+    return { textures, extraBindings };
+  }
+
+  private emitPlannedDraws(
+    world: World,
+    plannedDraws: readonly PlannedSurfaceDraw[],
+    proceduralTextures: WaterProceduralTextures,
+    oceanOutput: WaterOceanFftOutput | undefined,
+    upserts: KernelStandardRenderObjectInput[],
+    removed: number[],
+  ): void {
+    const nextDrawEntityIds = new Set<number>();
+    const nextOverrideEntityNums = new Set<number>();
+    const nextMaterialInstances: typeof this.activeDrawMaterialInstances = [];
+
+    for (let drawIdx = 0; drawIdx < plannedDraws.length; drawIdx++) {
+      const draw = plannedDraws[drawIdx];
+      if (draw === undefined) continue;
+
+      const matInstance = this.resolveDrawBindingsAndMaterial(
+        world,
+        drawIdx,
+        draw,
+        proceduralTextures,
+        oceanOutput,
+      );
+      if (matInstance === undefined) continue;
+      nextMaterialInstances.push(matInstance);
+
+      if (
+        draw.entityOverrideTarget !== undefined &&
+        this.adapter.host.setEntityMaterialKeyOverride !== undefined
+      ) {
+        const entityNum = Number(draw.entityOverrideTarget);
+        this.adapter.host.setEntityMaterialKeyOverride(
+          draw.entityOverrideTarget,
+          0,
+          matInstance.instanceKey,
+        );
+        this.activeEntityOverrides.add(entityNum);
+        this.entityHandleByNumber.set(entityNum, draw.entityOverrideTarget);
+        nextOverrideEntityNums.add(entityNum);
+        continue;
+      }
+
+      const derivedEntityId = this.acquireDrawEntityId(draw.drawKey);
+      nextDrawEntityIds.add(derivedEntityId);
+
+      upserts.push({
+        entityId: derivedEntityId,
+        meshKey: draw.meshKey,
+        materialKey: matInstance.instanceKey,
+        worldMatrix: draw.worldMatrix,
+        submeshIndex: draw.submeshIndex,
+        visible: true,
+        castShadow: draw.castShadow,
+        receiveShadow: draw.receiveShadow,
+        frustumCulled: draw.frustumCulled,
+        queue: SINGLE_LAYER_WATER_KERNEL_QUEUE,
+        ...(draw.instanceCount !== undefined ? { instanceCount: draw.instanceCount } : {}),
+      });
+    }
+
+    for (const prevEntityId of this.activeDrawEntityIds) {
+      if (!nextDrawEntityIds.has(prevEntityId)) {
+        removed.push(prevEntityId);
+      }
+    }
+    for (const [drawKey, entityId] of this.drawEntityIdByKey) {
+      if (!nextDrawEntityIds.has(entityId)) {
+        this.drawEntityIdByKey.delete(drawKey);
+        this.freeDrawEntityIds.push(entityId);
+      }
+    }
+
+    this.activeDrawEntityIds = nextDrawEntityIds;
+    this.pruneStaleMaterialInstances(nextMaterialInstances);
+    this.activeDrawMaterialInstances = nextMaterialInstances;
+    this.clearStaleEntityOverrides(world, nextOverrideEntityNums);
+    this.hasActiveSurfaces = nextDrawEntityIds.size > 0 || nextOverrideEntityNums.size > 0;
+  }
+
+  private hasAnimatedSurfacesForCandidates(
+    candidates: readonly CollectedWaterBodyRecord[],
+    anyFluidActive: boolean,
+    oceanOutput: WaterOceanFftOutput | undefined,
+  ): void {
+    if (!this.hasActiveSurfaces) {
+      this.hasActiveAnimatedSurfaces = false;
+      return;
+    }
+    if (anyFluidActive || oceanOutput?.valid) {
+      this.hasActiveAnimatedSurfaces = true;
+      return;
+    }
+    for (const cand of candidates) {
+      if (
+        cand.asset.type === 'river' ||
+        (cand.waveSet !== undefined && cand.waveSet.waves.length > 0)
+      ) {
+        this.hasActiveAnimatedSurfaces = true;
+        return;
+      }
+    }
+    this.hasActiveAnimatedSurfaces = false;
   }
 }

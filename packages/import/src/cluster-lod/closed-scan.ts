@@ -7,6 +7,7 @@ import { partitionFixedFaces } from './scan-junctions.js';
 import { simplifyScanWedges } from './scan-wedge.js';
 import type { ScanBoundary } from './topology-domain.js';
 import {
+  type ClusterLodBuilderOptions,
   type ClusterLodBuildProduct,
   type ClusterLodBuildRefusal,
   makeClusterLodRefusal,
@@ -32,12 +33,15 @@ function preservesWedges(before: Uint32Array, after: Uint32Array, stride: number
   return true;
 }
 
+type ScanOutput = Pick<ClusterLodBuilderOptions, 'rasterBounds'>;
+
 /** Offline single-material closed scans. Keep every source wedge and lock all splits. */
 export async function buildClosedScanClusterLod(
   mesh: MeshAsset,
   sourceKey = '<scan>',
+  output?: ScanOutput,
 ): Promise<Result<ClusterLodBuildProduct, ClusterLodBuildRefusal>> {
-  return buildScanClusterLod(mesh, sourceKey, 'closed');
+  return buildScanClusterLod(mesh, sourceKey, 'closed', output);
 }
 
 /** Require one connected body. Optionally retain isolated triangles as permanent roots. */
@@ -45,6 +49,7 @@ export async function buildScanClusterLod(
   mesh: MeshAsset,
   sourceKey = '<scan>',
   boundary: ScanBoundary = 'lock-open',
+  output?: ScanOutput,
 ): Promise<Result<ClusterLodBuildProduct, ClusterLodBuildRefusal>> {
   const { MeshoptClusterizer: cluster } = await import('meshoptimizer/clusterizer');
   if (!cluster.supported)
@@ -58,7 +63,12 @@ export async function buildScanClusterLod(
   await cluster.ready;
   return buildHierarchy(
     mesh,
-    { sourceKey, allowMultiMaterial: false, lockHardEdges: true },
+    {
+      sourceKey,
+      allowMultiMaterial: false,
+      lockHardEdges: true,
+      rasterBounds: output?.rasterBounds === true,
+    },
     ({ pool, sourceIndices, junctions, isolated }, locks, cfg): ScanPartition => {
       const reserveEdges = scanEdgeHistory(
         sourceIndices,

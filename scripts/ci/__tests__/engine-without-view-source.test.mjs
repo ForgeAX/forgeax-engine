@@ -36,7 +36,6 @@ test('retains ordinary Content sources in a Git projection without private Asset
     assert.ok(files.includes('packages/engine/content/assets/water/materials.pack.ts'));
     assert.ok(files.includes('packages/engine/content/assets/water/surface-textures.pack.ts'));
     assert.ok(files.includes('packages/engine/content/assets/water/impulse-noise.pack.ts'));
-    assert.ok(files.includes('packages/engine/content/assets/water/volume-noise.pack.ts'));
     assert.equal(
       files.some((file) => /\.(?:png|jpe?g)$/i.test(file)),
       false,

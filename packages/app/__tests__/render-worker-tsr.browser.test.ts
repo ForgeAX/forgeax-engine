@@ -1,5 +1,4 @@
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
-import { appWater } from '@forgeax/engine-water/app';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { workerSelection } from '../src/__tests__/execution-fixtures';
 import {
@@ -37,7 +36,6 @@ it('matches local TSR through a dedicated Render Worker on every submitted frame
   const local = buildGameTsrScene(options);
   const { renderer } = (
     await createKernelCompatRenderer(null, {
-      water: appWater.kernel,
       assets: local.assets,
       width: size,
       height: size,

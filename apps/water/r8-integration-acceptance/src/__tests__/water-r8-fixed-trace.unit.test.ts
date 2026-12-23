@@ -1,24 +1,22 @@
 import { definePackageId } from '@forgeax/engine/pack/source';
-import type {
-  PhysicsBodyDynamics,
-  PhysicsSensorOverlap,
-  PhysicsSensorOverlaps,
-  PhysicsWorld,
-} from '@forgeax/engine/physics';
-import { err, ok } from '@forgeax/engine/types';
 import {
   buildWaterPackOutputs,
+  createSolverSafeWaterBodyCandidate,
   stepWaterBuoyancy,
   WATER_BUOYANCY_DEFAULTS,
   WaterBuoyancyCoefficientCache,
   type WaterBuoyancySettings,
+  WaterQueryFlags,
   WaterSystem,
 } from '@forgeax/engine/water';
 import { describe, expect, it } from 'vitest';
-import { snapshotWaterBuoyancyStepForTrace } from '../physics-trace';
+import {
+  snapshotWaterBuoyancyStepForTrace,
+  snapshotWaterQueryResultForTrace,
+} from '../physics-trace';
 
 describe('R8 completed physics trace', () => {
-  it('projects the WaterQueryResult field facade in the physics trace', async () => {
+  it('projects the WaterQueryResult field facade and candidate trace in the physics trace', async () => {
     const packed = (
       await buildWaterPackOutputs(
         {
@@ -28,7 +26,6 @@ describe('R8 completed physics trace', () => {
             surfaceMaterialGuid: '00000000-0000-7000-8000-000000000001',
             baseHeightM: 2,
             overlapPriority: 0,
-            maxWaveHeightM: 0,
             flags: { affectsWaterInfo: false, affectsWaterMesh: false, affectsLandscape: false },
             collision: { type: 'river-prism', enabled: true },
             spline: {
@@ -40,8 +37,6 @@ describe('R8 completed physics trace', () => {
                   arriveTangentM: [8, 0, 0],
                   leaveTangentM: [8, 0, 0],
                   up: [0, 1, 0],
-                  rollAngle: 0,
-                  angleUnit: 'degrees',
                   widthM: 4,
                   depthM: 3,
                   velocityMPerSec: 0,
@@ -53,8 +48,6 @@ describe('R8 completed physics trace', () => {
                   arriveTangentM: [8, 0, 0],
                   leaveTangentM: [8, 0, 0],
                   up: [0, 1, 0],
-                  rollAngle: 0,
-                  angleUnit: 'degrees',
                   widthM: 4,
                   depthM: 3,
                   velocityMPerSec: 0,
@@ -75,97 +68,75 @@ describe('R8 completed physics trace', () => {
     ).unwrap();
     if (packed.body?.kind !== 'water-body') throw new Error('River fixture must cook');
     const bodyGuid = '00000000-0000-7000-8000-000000000002';
-    const water = new WaterSystem(() => undefined);
-    const body = water.mountBody(bodyGuid, 'v1', packed.body).unwrap();
-    const dynamics: PhysicsBodyDynamics = {
-      entity: 1,
-      generation: 7,
-      completedStep: 40,
-      nextFixedStep: 41,
-      massKg: 10,
-      positionM: [0, 0, 0],
-      rotation: [0, 0, 0, 1],
-      localCenterOfMassM: [0, 0, 0],
-      centerOfMassM: [0, 0, 0],
-      linearVelocityMps: [0, 0, 0],
-      angularVelocityRadps: [0, 0, 0],
-      principalInertiaKgM2: [2, 3, 4],
-      principalInertiaLocalRotation: [0, 0, 0, 1],
-    };
-    const overlap = (entity: number): PhysicsSensorOverlap => ({
-      entity,
-      colliderId: `collider:${entity}`,
-      generation: entity,
-      bodyGeneration: entity,
-      collisionGroups: 0xffff_ffff,
+    const water = new WaterSystem();
+    const snapshot = water.upsertBody({
+      guid: bodyGuid,
+      sourceAssetGuid: bodyGuid,
+      worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+      sourceVersion: 'v1',
+      asset: packed.body,
     });
-    const overlaps: PhysicsSensorOverlaps = {
-      rootEntity: dynamics.entity,
-      rootGeneration: dynamics.generation,
-      completedStep: dynamics.completedStep,
-      current: [overlap(2), overlap(3)],
-      entered: [],
-      exited: [],
-      stale: [],
-    };
-    const physics: Pick<PhysicsWorld, 'applyBodyForceAtPoint' | 'applyBodyTorque'> = {
-      applyBodyForceAtPoint: () => ok(undefined),
-      applyBodyTorque: () => ok(undefined),
-    };
+
+    const queryResult = water
+      .queryBody(bodyGuid, {
+        positionM: [0, 0, 0],
+        timeSeconds: 0,
+        flags: WaterQueryFlags.ComputeLocation | WaterQueryFlags.ComputeImmersionDepth,
+      })
+      .unwrap();
+    const detachedQuery = structuredClone(snapshotWaterQueryResultForTrace(queryResult));
+    expect(detachedQuery.valid).toEqual(expect.arrayContaining(['location', 'immersion']));
+
     const settings: WaterBuoyancySettings = {
       ...WATER_BUOYANCY_DEFAULTS,
       applyRiverForces: false,
     };
+    const candidates = [
+      createSolverSafeWaterBodyCandidate({
+        snapshot,
+        waterBodyIndex: 1,
+        waveReferenceTimeSeconds: 3.25,
+      }),
+    ];
     const step = stepWaterBuoyancy({
-      physics,
-      water,
-      dynamics,
-      overlaps,
+      deltaSeconds: 1 / 60,
+      waveReferenceTimeSeconds: 3.25,
+      body: {
+        rootEntity: 1,
+        physicsStep: 41,
+        massKg: 10,
+        positionM: [0, 0, 0],
+        rotation: [0, 0, 0, 1],
+        localCenterOfMassM: [0, 0, 0],
+        worldCenterOfMassM: [0, 0, 0],
+        linearVelocityMps: [0, 0, 0],
+        angularVelocityRadps: [0, 0, 0],
+        principalInertiaKgM2: [2, 3, 4],
+      },
       coefficientCache: new WaterBuoyancyCoefficientCache(),
       settings,
       pontoons: [
         {
           id: 'p0',
-          centerM: [0, 0, 0],
-          coefficientPositionM: [0, 0, 0],
-          anchor: 'relative',
+          index: 0,
+          useCenterSocket: false,
+          relativeLocationM: [0, 0, 0],
+          offsetM: [0, 0, 0],
           radiusM: 1,
           enabled: true,
+          fxEnabled: true,
         },
       ],
-      fixedDeltaSeconds: 1 / 60,
-      fixedTimeSeconds: 3.25,
-      resolveBody: (candidate) =>
-        candidate.entity === 2
-          ? ok(body)
-          : err({
-              code: 'buoyancy-candidate-rejected',
-              expected: 'a current Water publication',
-              hint: 'mount the candidate Body before sampling',
-              detail: { kind: 'candidate', reason: 'water-publication', overlap: candidate },
-            }),
+      candidates,
     }).unwrap();
-    const trace = {
-      step: 1,
-      delta: 1 / 60,
-      steps: [{ entity: dynamics.entity, result: { ok: true, value: step } }],
-    };
-
-    const directTrace = structuredClone(trace);
-    const directAccepted = directTrace.steps[0]?.result.value.pontoons[0]?.candidateRoster[0];
-    expect(directAccepted?.result.ok).toBe(true);
-    if (!directAccepted || !directAccepted.result.ok)
-      throw new Error('Pure-data WaterQueryResult must structuredClone directly');
-    expect(directAccepted.result.value.valid).toBeInstanceOf(Set);
-    expect(directAccepted.result.value.valid.has('immersion')).toBe(true);
 
     const safeTrace = structuredClone({
-      step: trace.step,
-      delta: trace.delta,
+      step: 1,
+      delta: 1 / 60,
       steps: [
         {
-          entity: dynamics.entity,
-          result: { ok: true, value: snapshotWaterBuoyancyStepForTrace(step) },
+          entity: 1,
+          result: { ok: true as const, value: snapshotWaterBuoyancyStepForTrace(step) },
         },
       ],
     });
@@ -173,31 +144,16 @@ describe('R8 completed physics trace', () => {
     if (!traceStep) throw new Error('The fixed trace row must remain present');
     const pontoon = traceStep.result.value.pontoons[0];
     if (!pontoon) throw new Error('The pontoon trace must remain present');
-    const [accepted, rejected] = pontoon.candidateRoster;
+    const [accepted] = pontoon.candidates;
     if (!accepted) throw new Error('The accepted water candidate must remain present');
-    expect(accepted.result.ok).toBe(true);
-    if (!accepted.result.ok) throw new Error('The accepted water candidate must remain successful');
-    expect(accepted.result.value).toMatchObject({
+    expect(accepted).toMatchObject({
       bodyGuid,
-      bodyGeneration: body.sceneGeneration,
-      immersionM: expect.any(Number),
-      valid: expect.arrayContaining(['immersion']),
+      bodyType: 'river',
+      inWater: true,
     });
     expect(pontoon).toMatchObject({
-      physicsStep: dynamics.nextFixedStep,
-      completedOverlapStep: overlaps.completedStep,
-      fixedTimeSeconds: 3.25,
-      coefficientPositionM: [0, 0, 0],
-      centerM: [0, 0, 0],
+      centerLocationM: [0, 0, 0],
       radiusM: 1,
-    });
-    if (!rejected) throw new Error('The rejected water candidate must remain present');
-    expect(rejected.result).toMatchObject({
-      ok: false,
-      error: {
-        code: 'buoyancy-candidate-rejected',
-        detail: { kind: 'candidate', reason: 'water-publication', overlap: { entity: 3 } },
-      },
     });
   });
 });

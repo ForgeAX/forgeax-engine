@@ -27,6 +27,8 @@ import {
 } from './native-game-source.js';
 import { nativeGamePhysicsDimensions, type PluginSourceInventory } from './plugin-assets.js';
 import { staticPackProgramsSource } from './static-pack-programs.js';
+import { wechatFonts } from './wechat-fonts.js';
+import { WECHAT_SHADER_TABLE, wechatShaderModule, wechatShaderTable } from './wechat-shaders.js';
 
 const WECHAT_WGPU_MODULE = '\0forgeax:wechat-wgpu';
 const STARTUP_PRESENTATION_FILE = 'forgeax-wechat-startup.json';
@@ -88,6 +90,12 @@ export async function prepareWechatBuild(
   const physics = nativeGamePhysicsDimensions(inventory, facts.roots.engine);
   const staging = await realpath(await mkdtemp(resolve(generated, 'wechat-')));
   const native = resolve(staging, 'wgpu');
+  const glxSdk = process.env.FORGEAX_WECHAT_GLX_SDK;
+  const entry = resolve(generated, 'wechat-entry.ts');
+  const shaderModule = resolve(generated, 'wechat-shaders.ts');
+  await writeFile(shaderModule, wechatShaderModule);
+  const shaders = wechatShaderTable(shaderModule);
+  let shaderDist: string | undefined;
   await writeFile(
     resolve(generated, 'wechat-main.ts'),
     wechatHostSource(
@@ -98,6 +106,7 @@ export async function prepareWechatBuild(
       process.env.FORGEAX_WECHAT_CPU_PROFILE === '1',
       process.env.FORGEAX_WECHAT_FRAME_TRACE === '1',
       await hostVersions(facts),
+      Boolean(glxSdk),
     ),
   );
   await writeFile(resolve(generated, 'wechat-game.ts'), nativeGameSource('wechat', physics, facts));
@@ -110,13 +119,16 @@ export async function prepareWechatBuild(
     }),
   );
   await writeFile(
-    resolve(generated, 'wechat-entry.ts'),
-    `function launch() {
+    entry,
+    `import { loadWechatShaders } from './wechat-shaders.ts';
+function launch() {
 const entryInspection = globalThis.__forgeaxGameInspection;
 const step = phase => { if (entryInspection) entryInspection.phase = phase; console.info('[forgeax.wechat.startup]', phase); };
 step('standards-module');
 import('@forgeax/engine/platform-wechat/standards').then(({ installWechatStandards }) => {
   step('standards-installation'); installWechatStandards().unwrap();
+  step('shader-sources'); return loadWechatShaders(wx);
+}).then(() => {
   step('host-module'); return import('./wechat-main.ts');
 }).then(module => module.start(launch)).catch(error => {
   console.error('ForgeAX graphics host failed', error);
@@ -152,6 +164,13 @@ register(launch);`,
   );
   const nativeWgpuModule = JSON.stringify(resolve(native, 'wgpu-native.mjs'));
   let wgpuRequire: NodeRequire | undefined;
+  let uiBinding: string | undefined;
+  const fonts = wechatFonts(appOptions.wechat?.fontCoverage);
+  const projectRoots = [facts.root, ...(facts.assetRoots ?? [])].map(
+    (root) => `${resolve(facts.root, root).replaceAll('\\', '/')}/`,
+  );
+  const generatedPrefix = `${generated.replaceAll('\\', '/')}/`;
+  fonts.observe(JSON.stringify([facts.name, labels, appOptions.startupUi]));
   const plugin: Plugin = {
     name: 'forgeax:wechat-package',
     enforce: 'pre',
@@ -162,13 +181,29 @@ register(launch);`,
       return null;
     },
     load(id) {
+      // A lazy import from the portable UI facade must use this same instance.
+      // Match only the selected owner's binding, including nested installations.
+      if (id.replaceAll('\\', '/') === uiBinding)
+        return `export { UiDocument, nativeWgpuReady as initialize } from ${nativeWgpuModule};`;
       if (id !== WECHAT_WGPU_MODULE) return null;
       // Naga uses the same verified module as the native RHI, even for lazy compilation.
       return `import * as bindings from ${nativeWgpuModule};
 export { getCompilerFingerprint } from ${nativeWgpuModule};
 export async function ensureReady() { await bindings.nativeWgpuReady(); return bindings; }`;
     },
-    async buildStart() {
+    transform(code, id) {
+      const path = (id.split('?')[0] ?? id).replaceAll('\\', '/');
+      if (
+        path === `${generatedPrefix}wechat-main.ts` ||
+        (!path.includes('/node_modules/') &&
+          !path.includes('/.forgeax/') &&
+          !path.startsWith(generatedPrefix) &&
+          projectRoots.some((root) => path.startsWith(root)))
+      )
+        fonts.observe(code);
+      return shaderDist === undefined ? null : shaders.transform(code, id, shaderDist);
+    },
+    async buildStart(options) {
       // Vite selects both glue and native payload owners, including use-local bindings.
       const packageManifest = async (name: string, importer: string): Promise<string> => {
         const id = `${name}/package.json`;
@@ -186,9 +221,23 @@ export async function ensureReady() { await bindings.nativeWgpuReady(); return b
         resolve(facts.root, 'package.json'),
       );
       // Engine native owners may be nested dependencies of the selected umbrella.
+      // Custom entries can consume the native bindings without running our bootstrap.
+      const inputs =
+        typeof options.input === 'string' ? [options.input] : Object.values(options.input);
+      const standardEntry = inputs.length === 1 && inputs[0] === entry;
+      shaderDist = standardEntry
+        ? resolve(dirname(await packageManifest('@forgeax/engine-shader', engineManifest)), 'dist')
+        : undefined;
       const wgpuRoot = dirname(
         await packageManifest('@forgeax/engine-render-wasm', engineManifest),
       );
+      const uiRoot = dirname(await packageManifest('@forgeax/engine-ui-blitz', engineManifest));
+      uiBinding = resolve(uiRoot, 'pkg/ui-native.mjs').replaceAll('\\', '/');
+      this.emitFile({
+        type: 'asset',
+        fileName: 'wasm/ui.LICENSE',
+        source: await readFile(resolve(uiRoot, 'LICENSE')),
+      });
       const payloads = await Promise.all(
         nativeWasmPackages(physics).map(async (part) => ({
           ...part,
@@ -199,24 +248,48 @@ export async function ensureReady() { await bindings.nativeWgpuReady(); return b
       const { buildNativeWgpu } = await import(
         pathToFileURL(resolve(wgpuRoot, 'scripts/native-build.mjs')).href
       );
-      await buildNativeWgpu({ out: native });
+      await buildNativeWgpu({ out: native, wechat: true });
+      if (glxSdk && standardEntry) {
+        const platformRoot = dirname(
+          await packageManifest('@forgeax/engine-platform-wechat', engineManifest),
+        );
+        const glxRoot = resolve(platformRoot, 'glx');
+        const { buildWechatGlx } = await import(pathToFileURL(resolve(glxRoot, 'build.mjs')).href);
+        const { wasm } = await buildWechatGlx(glxSdk, native);
+        this.emitFile({ type: 'asset', fileName: 'wasm/glx.wasm', source: wasm });
+        await writeFile(
+          resolve(native, 'glx-entry.mjs'),
+          `import factory from './glx.mjs';
+import { createWechatGlx } from ${JSON.stringify(resolve(glxRoot, 'context.mjs'))};
+export const create = (native,canvas) => createWechatGlx(native,canvas,factory);`,
+        );
+      }
       for (const [fileName, sourcePath] of [
         ['wasm/wgpu.wasm', resolve(native, 'wgpu.wasm')],
         ['wasm/wgpu.provenance.json', resolve(native, 'provenance.json')],
       ] as const)
         this.emitFile({ type: 'asset', fileName, source: await readFile(sourcePath) });
-      for (const { root, wasm, evidence } of payloads)
+      for (const { root, wasm, evidence } of payloads) {
         for (const [path, fileName] of [wasm, ...evidence])
           this.emitFile({
             type: 'asset',
             fileName,
             source: await readFile(resolve(root, path)),
           });
-      await emitNativeUiFonts((fileName, source) => {
-        this.emitFile({ type: 'asset', fileName, source });
-      });
+      }
+      if (!standardEntry)
+        await emitNativeUiFonts((fileName, source) =>
+          this.emitFile({ type: 'asset', fileName, source }),
+        );
     },
-    generateBundle() {
+    async generateBundle() {
+      if (shaderDist !== undefined) {
+        await emitNativeUiFonts(
+          (fileName, source) => this.emitFile({ type: 'asset', fileName, source }),
+          fonts.points(),
+        );
+        this.emitFile({ type: 'asset', fileName: WECHAT_SHADER_TABLE, source: shaders.encode() });
+      }
       this.emitFile({
         type: 'asset',
         fileName: STARTUP_PRESENTATION_FILE,
@@ -231,7 +304,7 @@ export async function ensureReady() { await bindings.nativeWgpuReady(); return b
       await rm(staging, { recursive: true, force: true });
     },
   };
-  return { plugin, entry: resolve(generated, 'wechat-entry.ts') };
+  return { plugin, entry };
 }
 
 export async function writeWechatProject(
@@ -375,10 +448,11 @@ export function wechatHostSource(
   cpuProfile = false,
   frameTrace = false,
   versions?: HostVersions,
+  glx = false,
 ): string {
   const loadingLabels = resolveLoadProgressLabels(appOptions.loadingLabels);
   const assembly = nativeHostSource(appOptions, { target: 'wechat', rhiDebug, cpuProfile });
-  return `import { createWechatPlatform, createWechatWasmHost, createWechatWgpuHost, createWechatInputBackend, createWechatAudioBackend, createWechatPackageFetcher, createWechatRecordStore, createWechatFileStore } from '@forgeax/engine/platform-wechat';
+  return `import { createWechatPlatform,${frameTrace ? ' createWechatFrameTrace,' : ''} createWechatWgpuHost, createWechatInputBackend, createWechatAudioBackend, createWechatPackageFetcher, createWechatRecordStore, createWechatFileStore } from '@forgeax/engine/platform-wechat';
 import { inspectUi } from '@forgeax/engine/ui';
 import { ensureKernelModuleReady as ensureReady } from '@forgeax/engine/render-kernel';
 import * as nativeWgpu from ${JSON.stringify(resolve(native, 'wgpu-native.mjs'))};
@@ -387,7 +461,7 @@ ${cpuProfile ? "import { createProfiler } from '@forgeax/engine/profiler';" : ''
 import { inspectPluginFiber } from '@forgeax/engine/plugin';
 import { audioBackendPlugin, audioPlugin } from '@forgeax/engine/audio';
 ${assembly.imports}
-let generation = 0, displayCanvas, uiWasm, wgpuHost, dispose, replacing = Promise.resolve();
+let generation = 0, displayCanvas, wgpuHost, glxBridge, dispose, replacing = Promise.resolve();
 export function start(reload) {
   const identity = ++generation;
   replacing = replacing.catch(() => {}).then(async () => { await dispose?.(); await boot(identity, reload); });
@@ -397,38 +471,7 @@ async function boot(identity, reload) {
   const releases = [], lifetime = new AbortController(), appStartupErrors = [];
   let startup, app, graphics, ui, startupError, completed = 0, presented = 0, lastCompletion, phase;
   const profiler = ${cpuProfile ? 'createProfiler()' : 'undefined'};
-  ${
-    frameTrace
-      ? `let frameReceiptTrace, frameCaptureSequence = 0;
-  const frameTraceStatistics = values => {
-    if (values.length === 0) return { count: 0, mean: null, p50: null, p95: null, p99: null, max: null };
-    const s = values.slice().sort((a, b) => a - b), pct = f => s[Math.floor((s.length - 1) * f)];
-    return { count: values.length, mean: values.reduce((a, v) => a + v, 0) / values.length, p50: pct(0.5), p95: pct(0.95), p99: pct(0.99), max: s[s.length - 1] };
-  };
-  const frameTraceState = () => {
-    const c = frameReceiptTrace;
-    if (c === undefined) return { status: 'not-started' };
-    const ev = c.events, intervals = ev.slice(1).map((e, i) => e.completedAtMs - ev[i].completedAtMs);
-    const s2c = ev.flatMap(e => e.submitToCompletionMs === undefined ? [] : [e.submitToCompletionMs]);
-    const ready = ev.filter(e => e.presentation === 'ready');
-    const first = ev[0], last = ev[ev.length - 1], elapsedMs = first === undefined || last === undefined ? null : last.completedAtMs - first.completedAtMs;
-    const completionSilenceMs = wx.getPerformance().now() - (last?.completedAtMs ?? c.startedAtMs);
-    const status = c.active ? (completionSilenceMs > 1000 ? 'stalled' : 'capturing') : (!c.active && ev.length === c.frameLimit ? 'complete' : 'incomplete');
-    return { status, captureId: c.captureId, frameLimit: c.frameLimit, sampleCount: ev.length, droppedCount: c.droppedCount, readyCount: ready.length, startedAtMs: c.startedAtMs, finishedAtMs: c.finishedAtMs ?? null, elapsedMs, completionSilenceMs, stopReason: c.stopReason ?? null,
-      completedFps: elapsedMs !== null && elapsedMs > 0 && ev.length > 1 ? (ev.length - 1) * 1000 / elapsedMs : null,
-      readyFps: ready.length === ev.length && elapsedMs !== null && elapsedMs > 0 && ready.length > 1 ? (ready.length - 1) * 1000 / elapsedMs : null,
-      frameIntervalMs: frameTraceStatistics(intervals), submitToCompletionMs: frameTraceStatistics(s2c),
-      worldIdentities: Array.from(new Set(ev.map(e => e.worldIdentity).filter(Boolean))), deviceGenerations: Array.from(new Set(ev.map(e => e.deviceGeneration))), submissionMatchCount: s2c.length };
-  };
-  const recordFrameSubmission = d => { const c = frameReceiptTrace; if (c?.active !== true) return; if (c.submittedAtMs.size >= 4) { c.submittedAtMs.delete(c.submittedAtMs.keys().next().value); c.droppedCount++; } c.submittedAtMs.set(d.frameId, wx.getPerformance().now()); };
-  const recordFrameCompletion = d => {
-    const c = frameReceiptTrace; if (c?.active !== true) return;
-    const completedAtMs = wx.getPerformance().now(), submittedAtMs = c.submittedAtMs.get(d.frameId); c.submittedAtMs.delete(d.frameId);
-    c.events.push({ frameId: d.frameId, deviceGeneration: d.deviceGeneration, presentation: d.presentation, worldIdentity: d.worldIdentity, completedAtMs, ...(submittedAtMs === undefined ? {} : { submitToCompletionMs: completedAtMs - submittedAtMs }) });
-    if (c.events.length >= c.frameLimit) { c.active = false; c.finishedAtMs = completedAtMs; }
-  };`
-      : ''
-  }
+  ${frameTrace ? 'let trace;' : ''}
   ${releaseNativePlayerSource}${gameProjectionSource}
   const advance = next => { if (phase === next) return; phase = next; console.info('[forgeax.wechat.startup]', JSON.stringify({ generation: identity, phase })); };
   const fail = (error, execution = app?.execution.report()) => {
@@ -438,6 +481,7 @@ async function boot(identity, reload) {
     advance('failed'); startup?.fail(startupError, execution);
   };
   const inspection = { ${rhiDebug ? 'get rhiCapture() { return app?.rhiCapture; },' : ''}
+    graphicsBridge: () => ({ kind: glxBridge ? 'emscriptenglx' : 'webgl2', packaged: ${glx}, supported: !!wx.env?.isSupportEmscriptenGLX, direct: glxBridge ? Object.keys(glxBridge.direct).length : 0, batches: glxBridge?.batches() }),
     ui: request => inspectUi(!closed && globalThis.__forgeaxGameInspection === inspection ? ui?.document.body : undefined, request, ui),
     list: listGameProjection, read: readGameProjection, assets: () => graphics?.assets.inspect(), world: () => app?.world.inspect(),
     plugins: () => {
@@ -450,16 +494,9 @@ async function boot(identity, reload) {
     ${cpuProfile ? `profileStart: () => { const s = profiler.startCapture({ frameLimit: 180, eventLimit: 16384 }); return s.ok ? { ok: true, captureId: profiler.activeCaptureId() } : { ok: false, error: s.error }; }, profileState: () => ({ activeCaptureId: profiler.activeCaptureId(), latest: profiler.latestCapture() }),` : ''}
     ${
       frameTrace
-        ? `frameReceiptTraceStart: () => {
-      if (phase !== 'ready') return { ok: false, error: 'scene-not-ready' };
-      if (frameReceiptTrace?.active === true) return { ok: false, error: 'capture-active', captureId: frameReceiptTrace.captureId };
-      const captureId = identity + '-receipt-' + (++frameCaptureSequence);
-      frameReceiptTrace = { captureId, active: true, frameLimit: 600, events: [], submittedAtMs: new Map(), droppedCount: 0, startedAtMs: wx.getPerformance().now(), finishedAtMs: undefined };
-      return { ok: true, captureId, frameLimit: frameReceiptTrace.frameLimit, clock: 'wx.getPerformance().now' };
-    }, frameReceiptTraceStop: () => {
-      const capture = frameReceiptTrace; if (capture?.active !== true) return { ok: false, error: 'capture-not-active', state: frameTraceState() };
-      capture.active = false; capture.stopReason = 'operator'; capture.finishedAtMs = wx.getPerformance().now(); return { ok: true, state: frameTraceState() };
-    }, frameReceiptTraceState: frameTraceState,`
+        ? `frameReceiptTraceStart: () => phase === 'ready' ? trace.start() : { ok: false, error: 'scene-not-ready' },
+    frameReceiptTraceStop: () => trace?.stop() ?? { ok: false, error: 'capture-not-active', state: { status: 'not-started' } },
+    frameReceiptTraceState: () => trace?.state() ?? { status: 'not-started' },`
         : ''
     }
     renderer: () => ({ ...(app?.renderer.inspect() ?? { state: 'initializing' }), generation: identity, phase, completed, presented, execution: app?.execution.report(), lastCompletion: lastCompletion === undefined ? undefined : { ...lastCompletion }, startupError, lastError: app?.lastError }) };
@@ -491,15 +528,29 @@ async function boot(identity, reload) {
   displayCanvas ??= wx.createCanvas();
   const platform = createWechatPlatform({ wx, requestAnimationFrame: cb => requestAnimationFrame(cb), cancelAnimationFrame: h => cancelAnimationFrame(h) }, displayCanvas).unwrap();
   releases.push(() => platform.dispose());
+  ${frameTrace ? 'trace = createWechatFrameTrace(platform, identity);' : ''}
   const canvas = platform.canvas, native = { wx, WXWebAssembly };
   const fetcher = createWechatPackageFetcher(wx, { root: 'payload', baseUrl: 'https://forgeax.package/', encoding: 'br' });
   const display = platform.display().unwrap();
   canvas.width = Math.max(1, Math.round(display.width * (configured.canvasPixelRatio ?? display.pixelRatio)));
   canvas.height = Math.max(1, Math.round(display.height * (configured.canvasPixelRatio ?? display.pixelRatio)));
-  advance('ui-wasm-and-fonts');
+  advance('wgpu');
+  ${
+    glx
+      ? `if (!wgpuHost && wx.env?.isSupportEmscriptenGLX) {
+    const bridge = await import(${JSON.stringify(resolve(native, 'glx-entry.mjs'))});
+    glxBridge = await bridge.create(native, canvas);
+  }`
+      : ''
+  }
+  const renderCanvas = glxBridge?.surface ?? canvas;
+  await ensureReady({ initFn: async () => { await nativeWgpu.initializeNativeWgpu(wgpuHost ??= createWechatWgpuHost(native, 'payload/wasm/wgpu.wasm.br', [renderCanvas], glxBridge?.direct).unwrap()); return nativeWgpu; } });
+  console.info('[forgeax.wechat.graphics]', JSON.stringify(inspection.graphicsBridge()));
+  ${rhiDebug ? `const recording = createKernelDeviceRecorder(() => undefined, async () => { throw new Error('a WeChat kernel has no WebGPU device to record'); }); releases.push(async () => value(await recording.attachment.dispose())); const rhiCapture = createRhiCapture(recording.attachment);` : ''}
+  advance('ui-and-fonts');
   const uiLifetime = new AbortController(); releases.push(() => uiLifetime.abort());
   ui = await createBlitzUi({
-    wasm: uiWasm ??= createWechatWasmHost(native, 'payload/wasm/ui.wasm.br').unwrap(),
+    native: nativeWgpu.UiDocument,
     html: ${JSON.stringify(nativeStartupDocument(facts.name, loadingLabels, versions, appOptions.startupUi))},
     width: canvas.width, height: canvas.height, pixelRatio: display.pixelRatio,
     font: new Uint8Array(await (await fetcher('https://forgeax.package/ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2')).arrayBuffer()), fontFamily: 'Noto Sans SC Variable',
@@ -527,9 +578,6 @@ async function boot(identity, reload) {
   const audio = createWechatAudioBackend(wx, platform, { onError: error => console.warn('ForgeAX native audio failed', error) });
   releases.push(() => audio.destroy());
   startup.bindInput(enabled => input.setInputAllowed?.(enabled));
-  advance('wgpu');
-  await ensureReady({ initFn: async () => { await nativeWgpu.initializeNativeWgpu(wgpuHost ??= createWechatWgpuHost(native, 'payload/wasm/wgpu.wasm.br', [canvas]).unwrap()); return nativeWgpu; } });
-  ${rhiDebug ? `const recording = createKernelDeviceRecorder(() => undefined, async () => { throw new Error('a WeChat kernel has no WebGPU device to record'); }); releases.push(async () => value(await recording.attachment.dispose())); const rhiCapture = createRhiCapture(recording.attachment);` : ''}
   advance('graphics');
   ${assembly.graphics}
   releases.push(() => graphics.renderer.dispose());
@@ -545,10 +593,10 @@ async function boot(identity, reload) {
   app = (await createApp({
     ${assembly.app} ${rhiDebug ? 'rhiCapture,' : ''}${cpuProfile ? '\n    profiler,' : ''}
     sceneAdmission: () => game !== undefined && startupError === undefined ? 'scene' : 'ui-only',
-    onFrameSubmitted: detail => { configurationControl?.observe('submitted', { ...detail, presentation: detail.receipt?.presentation }); if (closed || generation !== identity) return; ${frameTrace ? 'recordFrameSubmission(detail);' : ''} startup.submitted(detail); },
+    onFrameSubmitted: detail => { configurationControl?.observe('submitted', { ...detail, presentation: detail.receipt?.presentation }); if (closed || generation !== identity) return; ${frameTrace ? 'trace.submitted(detail);' : ''} startup.submitted(detail); },
     onFrameCompleted: detail => {
       configurationControl?.observe('completed', detail); if (closed || generation !== identity) return;
-      ${frameTrace ? 'recordFrameCompletion(detail);' : ''}
+      ${frameTrace ? 'trace.completed(detail);' : ''}
       completed += 1; lastCompletion = detail;
       if (game !== undefined && detail.presentation === 'ready' && ++presented === 60) console.info('[forgeax.wechat.completed]', JSON.stringify({ generation: identity, completed, presented, ...detail }));
       startup.enter(detail);

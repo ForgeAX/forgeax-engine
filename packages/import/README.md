@@ -111,6 +111,14 @@ node --max-old-space-size=3072 packages/import/scripts/cook-closed-scan.mjs \
   --allow-open "$INPUT_GLB" "$CLUSTER_MESH" "$ORDINARY_MESH"
 ```
 
+Place `--raster-bounds` immediately before the input path to include the optional
+[static raster bounds](../pack/README.md#static-raster-bounds). Pack derives 28 bytes per
+cluster from the final indexed geometry. The summary adds `rasterBoundsBytes`.
+Pass `{ rasterBounds: true }` as the fourth argument of `buildScanClusterLod`, the third
+argument of `buildClosedScanClusterLod`, or in the options of `buildClusterLod`.
+The option changes the builder digest. Omitting it preserves the original bytes.
+It does not enable software rasterization or change selection.
+
 Omit `--allow-open` to require a closed shell. Run large cooks serially.
 The Node heap limit excludes typed arrays and WASM memory. The last path is optional. Use `-` for the cluster path to verify in memory.
 The CLI takes a single indexed GLB triangle primitive with tightly packed

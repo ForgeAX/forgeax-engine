@@ -26,7 +26,7 @@ function makeMinimalWorld(): World {
 }
 
 describe('kernel compat renderer: UI paint sources and render target authoring', () => {
-  it('feeds rgba and sparse-strips UiPaintSource into KernelRenderHost including UI-only frames and validates extents', async () => {
+  it('uploads RGBA UI-only frames and rejects malformed sparse UI without publishing blank pixels', async () => {
     const paintCalls: Array<{ readonly width: number; readonly height: number }> = [];
     let emitBadSize = false;
     const created = await createKernelCompatRenderer(null, {
@@ -72,7 +72,7 @@ describe('kernel compat renderer: UI paint sources and render target authoring',
       await renderer.dispose();
     }
 
-    // sparse-strips UI source path.
+    // Neither a viewport-sized input image nor a blank placeholder is a rasterized frame.
     const sparseHost = (
       await createKernelCompatRenderer(null, {
         width: 16,
@@ -92,7 +92,7 @@ describe('kernel compat renderer: UI paint sources and render target authoring',
             paints: { width: 1, height: 1, data: new Uint8Array(4) },
             gradients: { width: 1, height: 1, data: new Uint8Array(4) },
             filterData: { width: 1, height: 1, data: new Uint8Array(4) },
-            images: [],
+            images: [{ id: 1, width, height, data: new Uint8Array(width * height * 4) }],
             passes: [{ kind: 'clear', target: 0, instances: new Uint8Array(4) }],
           }),
         },
@@ -102,8 +102,11 @@ describe('kernel compat renderer: UI paint sources and render target authoring',
     try {
       const world = makeMinimalWorld();
       const lease = sparseHost.renderer.attach(world).unwrap();
-      expect(sparseHost.renderer.draw({ source: lease, sampleTimeSeconds: 0.016 }).ok).toBe(true);
-      expect(sparseSpy).toHaveBeenCalledTimes(1);
+      expect(sparseHost.renderer.draw({ source: lease, sampleTimeSeconds: 0.016 })).toMatchObject({
+        ok: false,
+        error: { code: 'ui-raster-failed' },
+      });
+      expect(sparseSpy).not.toHaveBeenCalled();
     } finally {
       await sparseHost.renderer.dispose();
     }

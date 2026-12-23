@@ -14,6 +14,7 @@ import {
 } from './wasm.js';
 
 export * from './audio.js';
+export { createWechatFrameTrace } from './frame-trace.js';
 export * from './network.js';
 export type { WechatCanvas, WechatHost, WechatWindowInfo };
 
@@ -91,43 +92,61 @@ export function createWechatPlatform(
   }
   const lifetime = createPlatformLifecycle();
   let visible = true;
+  let windowFacts: Omit<DisplayFacts, 'drawingWidth' | 'drawingHeight'> | undefined;
+  let windowReadAt = -Infinity;
 
   function display(): Result<DisplayFacts, PlatformError> {
     if (lifetime.disposed) return platformError('platform-disposed', { operation: 'display' });
     try {
-      const info = wx.getWindowInfo();
-      const { windowWidth: width, windowHeight: height, pixelRatio } = info;
-      const safeArea =
-        info.safeArea === undefined
-          ? { x: 0, y: 0, width, height }
-          : {
-              x: info.safeArea.left,
-              y: info.safeArea.top,
-              width: info.safeArea.width,
-              height: info.safeArea.height,
-            };
+      const sampled = clock.now();
+      if (!sampled.ok) return sampled;
+      // Reading native window facts synchronously for every touch event crosses
+      // the host bridge. Refresh on display/visibility events, with a bounded
+      // fallback for a delayed or missing native resize notification.
+      if (windowFacts === undefined || sampled.value - windowReadAt >= 1000) {
+        windowFacts = undefined;
+        const info = wx.getWindowInfo();
+        const { windowWidth: width, windowHeight: height, pixelRatio } = info;
+        const safeArea =
+          info.safeArea === undefined
+            ? { x: 0, y: 0, width, height }
+            : {
+                x: info.safeArea.left,
+                y: info.safeArea.top,
+                width: info.safeArea.width,
+                height: info.safeArea.height,
+              };
+        if (
+          ![width, height, safeArea.x, safeArea.y, safeArea.width, safeArea.height].every(
+            (value) => Number.isFinite(value) && value >= 0,
+          ) ||
+          safeArea.x + safeArea.width > width ||
+          safeArea.y + safeArea.height > height ||
+          !Number.isFinite(pixelRatio) ||
+          pixelRatio <= 0
+        )
+          return platformError('platform-display-invalid', { cause: info });
+        windowFacts = { width, height, pixelRatio, safeArea };
+        windowReadAt = sampled.value;
+      }
+      // The renderer may resize its drawing buffer independently of the window.
+      const drawingWidth = target.width;
+      const drawingHeight = target.height;
       if (
-        ![width, height, safeArea.x, safeArea.y, safeArea.width, safeArea.height].every(
-          (value) => Number.isFinite(value) && value >= 0,
-        ) ||
-        safeArea.x + safeArea.width > width ||
-        safeArea.y + safeArea.height > height ||
-        !Number.isFinite(pixelRatio) ||
-        pixelRatio <= 0 ||
-        !Number.isSafeInteger(target.width) ||
-        target.width < 0 ||
-        !Number.isSafeInteger(target.height) ||
-        target.height < 0
+        !Number.isSafeInteger(drawingWidth) ||
+        drawingWidth < 0 ||
+        !Number.isSafeInteger(drawingHeight) ||
+        drawingHeight < 0
       ) {
-        return platformError('platform-display-invalid', { cause: info });
+        return platformError('platform-display-invalid', {
+          cause: { drawingWidth, drawingHeight },
+        });
       }
       return ok({
-        width,
-        height,
-        pixelRatio,
-        safeArea,
-        drawingWidth: target.width,
-        drawingHeight: target.height,
+        ...windowFacts,
+        safeArea: { ...windowFacts.safeArea },
+        drawingWidth,
+        drawingHeight,
       });
     } catch (cause) {
       return platformError('platform-operation-failed', { operation: 'wx.getWindowInfo', cause });
@@ -138,14 +157,17 @@ export function createWechatPlatform(
 
   const { emit } = lifetime;
   const show = () => {
+    windowFacts = undefined;
     visible = true;
     emit({ kind: 'visibility', visible });
   };
   const hide = () => {
+    windowFacts = undefined;
     visible = false;
     emit({ kind: 'visibility', visible });
   };
   const displayChanged = () => {
+    windowFacts = undefined;
     const facts = display();
     if (facts.ok) emit({ kind: 'display', display: facts.value });
     else emit({ kind: 'surface-lost', cause: facts.error });

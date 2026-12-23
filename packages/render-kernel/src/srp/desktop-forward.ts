@@ -575,6 +575,7 @@ function addForwardOpaqueAndLegacyAoSubphase(
       {
         spotShadowDepth: allocated.spotShadowDepth,
         pointShadowDepth: allocated.pointShadowDepth,
+        seededRetest: hasOcclusionRetest,
         ...(splitUnfoggedOpaque ? { fogSplitFilter: 'fogged-only' as const } : {}),
       },
     );
@@ -695,7 +696,9 @@ function addForwardGeometryLane(
     compositeOnly,
     hasBackgroundPass,
     mainDepthSeeded || bgRes.value,
-    hasOcclusionRetest,
+    // Velocity already wrote the prepass. Move its skipped retest to the opaque instance list.
+    hasOcclusionRetest ||
+      (velocityPrimedMainDepth && prepassOcclusionRetest && !splitUnfoggedOpaque),
     forwardTwoPhaseHzb,
     screenDepth,
     forwardHzb,

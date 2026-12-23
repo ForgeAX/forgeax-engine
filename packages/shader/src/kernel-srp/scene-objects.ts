@@ -368,6 +368,7 @@ export class KernelSceneObjects {
   private readonly onRemoveFn: ((id: RenderObjectId) => void) | undefined;
   private beforeClearShadowCastersFn: ((objects: KernelSceneObjects) => void) | undefined;
   transparent = 0;
+  waterSlw = 0;
   skinned = 0;
   staticShadowCasters = 0;
   dynamicShadowCasters = 0;
@@ -424,7 +425,7 @@ export class KernelSceneObjects {
     this.denseRows.length = 0;
     this.matrices.clear();
     this.nextId = 1;
-    this.transparent = this.skinned = 0;
+    this.transparent = this.waterSlw = this.skinned = 0;
     this.staticShadowCasters = this.dynamicShadowCasters = 0;
     this.staticShadowChanges.reset();
     this.dynamicShadowChanges.reset();
@@ -547,6 +548,22 @@ export class KernelSceneObjects {
   private recordShadowBounds(row: SceneObjectRecord, isStatic: boolean): void {
     const tracker = isStatic ? this.staticShadowChanges : this.dynamicShadowChanges;
     tracker.recordTransformedBox(row.localBoundsMin, row.localBoundsMax, row.world, row.offset);
+  }
+
+  /** Records world AABBs of active skinned shadow casters into `dynamicShadowChanges` (avoids full-layer VSM invalidation). */
+  recordSkinnedShadowChanges(): void {
+    if (this.skinned === 0) return;
+    for (let i = 0; i < this.denseRows.length; i++) {
+      const row = this.denseRows[i];
+      if (row === undefined || !row.skinned) continue;
+      if ((row.objFlags & VISIBLE_SHADOW_CASTER) !== VISIBLE_SHADOW_CASTER) continue;
+      this.dynamicShadowChanges.recordTransformedBox(
+        row.localBoundsMin,
+        row.localBoundsMax,
+        row.world,
+        row.offset,
+      );
+    }
   }
 
   private insertNewRow(
@@ -831,7 +848,10 @@ export class KernelSceneObjects {
   }
 
   private count(row: SceneObjectRecord, sign: number): void {
-    if ((row.objFlags & VISIBLE_TRANSPARENT) === VISIBLE_TRANSPARENT) this.transparent += sign;
+    if ((row.objFlags & VISIBLE_TRANSPARENT) === VISIBLE_TRANSPARENT) {
+      this.transparent += sign;
+      if (row.queue === 2550) this.waterSlw += sign;
+    }
     if (row.skinned && (row.objFlags & OBJ_FLAG_RT_ONLY) === 0) this.skinned += sign;
     if ((row.objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER) {
       if ((row.objFlags & OBJ_FLAG_STATIC) !== 0) this.staticShadowCasters += sign;
@@ -882,6 +902,7 @@ export class KernelSceneObjects {
     this.denseRows.length = 0;
     this.matrices.clear();
     this.transparent = 0;
+    this.waterSlw = 0;
     this.skinned = 0;
     this.staticShadowCasters = 0;
     this.dynamicShadowCasters = 0;

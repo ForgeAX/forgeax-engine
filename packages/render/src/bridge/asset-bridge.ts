@@ -287,6 +287,9 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
   ensureMesh(world: World, handle: T.AssetHandle): boolean {
     return this.syncCoreMesh(getReg(world), handle).needReupsert;
   }
+  ensureMeshKey(world: World, handle: T.AssetHandle): K.KernelResourceKey | undefined {
+    return this.ensureCoreMeshKey(getReg(world), handle);
+  }
   resolveMaterialTexture(
     world: World,
     val: T.MaterialValue | null | undefined,
@@ -302,6 +305,15 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
   ensureMaterial(world: World, handle: T.AssetHandle): boolean {
     this.setActiveWorld(world);
     return this.ensureCoreMaterial(
+      getReg(world),
+      handle,
+      this.materialCache.read(world, handle),
+      readElapsedSeconds(world),
+    );
+  }
+  ensureMaterialKey(world: World, handle: T.AssetHandle): K.KernelResourceKey | undefined {
+    this.setActiveWorld(world);
+    return this.ensureCoreMaterialKey(
       getReg(world),
       handle,
       this.materialCache.read(world, handle),

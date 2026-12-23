@@ -28,6 +28,8 @@ ForgeAX RenderKernel V1 binary ABI:
   - Browser, Worker, and WeChat Mini Game execute through the unified WASM
     `kernel-wgpu` backend (`packages/render-wasm`: WebGPU via `web-sys` `GPUDevice`,
     WebGL2 via `wgpu-core` + `glow`).
+  - WeChat queues Blitz paint directly into the existing Vello GPU executor in
+    the linked module. The device, scene and image resources stay in Rust.
   - Native Desktop, Mobile, XR, and V8 Player execute directly on Rust
     `rust/crates/kernel-wgpu` (Metal / DX12 / Vulkan / GLES + hardware Ray Query),
     with window and device services supplied by `@forgeax/engine-native-runtime`
@@ -121,6 +123,28 @@ use the normal opaque path. At 4x MSAA a late single-sample depth reader can
 still require a depth resolve or a separate center-sample pass. Position-only
 vertex support controls how to draw depth, not whether a mobile view needs it.
 
+### Forward instance occlusion
+
+Call `host.enableOcclusionCull({ draw: true })` once to opt into indirect
+occlusion draws on a supported kernel. Check the returned result. A desktop
+Node addon without the complete scene culling port, or a device without
+indirect first instance, returns `kernel-capability-unsupported`. The direct
+path remains available. Call `host.disableOcclusionCull()` to release the
+feature and its buffers.
+
+In single-sample Forward views where velocity supplies the depth prepass,
+the ordinary opaque instance list can use the last depth pyramid. Rejected
+rows get a second test against current depth and newly visible rows draw
+in the same frame. This applies to indexed scene rows, including single
+rows in the same list. Separate matrix batches, cluster draws, GBuffer,
+velocity, shadow views and ray tracing keep their own visibility decisions.
+The first frame draws directly. Rows beyond the verdict texture capacity
+(default 65536, rounded up to 256 slots) draw in the first pass.
+
+Use the feature handle's `inspect()` for retained bytes and dispatch counts.
+`host.occlusionStatistics()` requests a readback and returns the most recent
+completed result. It may trail the frame being submitted.
+
 ### Forward ambient occlusion
 
 The effective AO scale participates in the Forward graph key only for views
@@ -143,9 +167,11 @@ for retry, so rebuilding the next view cannot mutate its pending indices.
 
 ### Native screen UI
 
-The mobile V8 player selects Blitz GPU recording on Vulkan and Metal when the native document reports Vello GPU support. The standard renderer owns one dynamic target. A clean paint retains the last accepted revision. Layered recordings draw over the final surface via `screen-native-ui`. A full-scene Vello recording needs that pass followed by a read of its output in `screen-ui-composite`. The two routes use different graph keys. CPU documents and GLES keep the RGBA route.
+The mobile V8 player uses retained Blitz layers by default when the native document reports Vello GPU support, including on GLES, Vulkan and Metal. The standard renderer reserves one dynamic texture ID with a 1×1 backing. A full-scene recording or a standalone readback allocates the required extent before drawing. The first CPU upload after native painting is synchronous because a matching viewport does not guarantee matching storage. A clean paint retains the last accepted revision. Layered recordings draw over the final surface via `screen-native-ui`. A full-scene Vello recording needs that pass followed by a read of its output in `screen-ui-composite`. The two routes use different graph keys. CPU documents keep the RGBA route.
 
 When a single fullscreen draw writes the swapchain and the next command overlays retained tiles or vector layers, the executor can draw both in the same render pass. FXAA still filters the scene before the UI. The capture and GPU timing label is `kernel.fullscreen + kernel.ui-compositor.quads` for the combined work. A new raster, a backdrop filter, a promoted canvas, an alternate target or an intervening command keeps the separate UI pass.
+
+Recording slots share the Vello renderer. Only a full-scene render allocates depth, sized to its current output. Switching that output to retained layers retires its full-size backing and depth, even after early recording has recycled the scene. Trimming also releases depth. A standalone compositor can reuse its expanded target across layer updates. The UI oracle and render thread use the same estimate for Vello atlases, intermediate textures, arenas, depth, external images, backdrop blur, retained layers and batch scratch. The oracle also includes all dynamic texture allocations. These are current logical byte estimates. Driver alignment, pending releases and physical residency require separate measurements.
 
 A pooled UI tile or vector layer keeps one bind group for its own view and last sampler. A sampler change replaces the binding. Texture eviction or replacement releases it with the texture. Trimming transient pipelines keeps the layout and samplers alive. Canvas and external scene inputs still bind their current views on each draw.
 
@@ -157,6 +183,11 @@ The standard renderer records the graph once per view. Immediate culling and
 packed culling share the same ordering for cascades, planar captures and the
 main view. The calling thread can be a local runtime or a Render Worker. The
 kernel independently selects how to submit the recorded work.
+
+The standard topology memo checks the enabled features’ graph keys on reuse.
+A custom feature whose attachment shape changes must include that shape in
+its pure `topologyKey` callback. Keep per-frame visibility and uniform values
+out of this key when they leave the graph structure unchanged.
 
 `KernelScenePublication` owns the accepted scene revision, light and cluster
 tables, sort configuration and shadow invalidation. A rejected delta retains
@@ -189,6 +220,28 @@ For phone comparisons, match the moving scene and measure both the next scene
 commit and actual presentation intervals. Measure GPU execution separately.
 
 ### Native submission timing
+
+Desktop `getThreadStats()` exposes the render thread's existing phase counters
+through Node-API and the C ABI. Older addons may omit them. Compare two
+flushed snapshots from the same device generation. Divide each `total*Us`
+delta by the completed frame delta, or inspect `last*Us` after a synchronous
+submission. Live asynchronous reads can straddle a frame update.
+
+| Phase inside `EncodeSubmit` | Host interval |
+| --- | --- |
+| `SyncGpu` | Scene synchronization and acceleration preparation |
+| `Encode` | Executor work including staging and command recording |
+| `VelloUi`, `Acquire` | UI work and surface acquisition split out of encoding |
+| `HalEncode` | Command encoder finish |
+| `Submit` | Queue submission and associated cleanup |
+| `Present` | Surface presentation |
+| `GpuWait` | Explicit submission waits tracked by the executor |
+
+Keep the unclassified remainder. Planning, caller-side copies and the final
+flush are outside this interval. Other waits can occur inside driver calls or
+resource uploads. `gpuInFlightCount` counts tracked submission indices at the
+last frame boundary. Completed indices can remain tracked even after a flush.
+`inFlightFrames` counts submitted frames awaiting worker completion.
 
 A native frame can submit several command buffers before the final one.
 For a single-view stream, each intermediate finish, queue submission and
@@ -227,3 +280,7 @@ updates independent of index selection.
 ## Streamed mesh revisions
 
 The [asset bridge](src/host-bridge/asset-bridge-core.ts) resolves a stable mesh handle to the published mesh and section table. An instance may bind more material slots than that table uses. Generate rows for its published sections and resolve the slot of each section independently. A new cut can change the row count. The [publisher](src/pipeline/cluster-lod/cluster-lod-streaming-publisher.ts) accounts for both revisions until the last reader of the prior mesh completes. A rejected registration leaves the last complete version available.
+
+## Selection rendering
+
+The optional outline feature consumes selected mesh positions, cutout data and scene depth. The standard mode composites at the linear LDR stage. The distance field variant uses the HDR stage. The camera owner supplies the selected draws and releases their resources when the host is disposed.

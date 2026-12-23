@@ -18,16 +18,18 @@ const DEFERRED_GBUFFER_VALID_BIT: u32 = 0x40000000u;
 const DEFERRED_GBUFFER_SUBSURFACE_BIT: u32 = 1u << 18u;
 const DEFERRED_GBUFFER_PREINTEGRATED_SKIN_BIT: u32 = 1u << 19u;
 const DEFERRED_GBUFFER_SINGLE_LAYER_WATER_BIT: u32 = 1u << 20u;
+const DEFERRED_GBUFFER_CLEAR_COAT_BIT: u32 = 1u << 21u;
 
 const LUMEN_SHADING_DEFAULT_LIT: u32 = 1u;
 const LUMEN_SHADING_SUBSURFACE: u32 = 2u;
 const LUMEN_SHADING_PREINTEGRATED_SKIN: u32 = 3u;
+const LUMEN_SHADING_CLEAR_COAT: u32 = 4u;
 const LUMEN_SHADING_SUBSURFACE_PROFILE: u32 = 5u;
 const LUMEN_SHADING_TWO_SIDED_FOLIAGE: u32 = 6u;
 
 fn deferred_compact_lit(b_word: u32) -> bool {
   let model = (b_word >> 24u) & 15u;
-  return model == 1u || model == 2u || model == 3u || model == 5u || model == 6u;
+  return model == 1u || model == 2u || model == 3u || model == 4u || model == 5u || model == 6u;
 }
 
 fn deferred_sss_profile_active(profile: u32) -> bool {
@@ -113,6 +115,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (cm == LUMEN_SHADING_SUBSURFACE_PROFILE && deferred_sss_profile_active(custom_d)) {
       shading_model = LUMEN_SHADING_SUBSURFACE_PROFILE;
       shading_aux = vec4<f32>(0.0, 0.0, 0.0, f32(custom_d >> 24u) / 255.0);
+    } else if (cm == LUMEN_SHADING_CLEAR_COAT) {
+      let cc_u = unpack4x8unorm(custom_d);
+      if (cc_u.x > 0.0) {
+        shading_model = LUMEN_SHADING_CLEAR_COAT;
+        shading_aux = vec4<f32>(cc_u.x, clamp(cc_u.y, 0.04, 1.0), 0.0, 0.0);
+      }
     } else if (cm == LUMEN_SHADING_TWO_SIDED_FOLIAGE) {
       shading_model = LUMEN_SHADING_TWO_SIDED_FOLIAGE;
       shading_aux = unpack4x8unorm(custom_d);
@@ -137,6 +145,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         (packed_n.y & DEFERRED_GBUFFER_PREINTEGRATED_SKIN_BIT) != 0u,
       );
       shading_aux = unpack4x8unorm(custom_d);
+    } else if ((packed_n.y & (DEFERRED_GBUFFER_SINGLE_LAYER_WATER_BIT | DEFERRED_GBUFFER_CLEAR_COAT_BIT)) == DEFERRED_GBUFFER_CLEAR_COAT_BIT) {
+      let cc_u = unpack4x8unorm(custom_d);
+      if (cc_u.x > 0.0) {
+        shading_model = LUMEN_SHADING_CLEAR_COAT;
+        shading_aux = vec4<f32>(cc_u.x, clamp(cc_u.y, 0.04, 1.0), 0.0, 0.0);
+      }
     } else if (deferred_sss_profile_active(custom_d)) {
       shading_model = LUMEN_SHADING_SUBSURFACE_PROFILE;
       shading_aux = vec4<f32>(0.0, 0.0, 0.0, f32(custom_d >> 24u) / 255.0);

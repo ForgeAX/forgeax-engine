@@ -19,8 +19,7 @@
   },
   "forgeax": {
     "assetRoots": [
-      "../../forgeax-engine-assets/demo-assets/light-function",
-      "../../forgeax-engine-assets/demo-assets/light-function-materials"
+      "../../forgeax-engine-assets/demo-assets/light-function"
     ],
     "pointShadows": true,
     "startupTimeoutMs": 120000,

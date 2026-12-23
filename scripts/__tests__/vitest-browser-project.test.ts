@@ -103,6 +103,8 @@ describe('explicit Browser Pack preparation', () => {
       createSurfaceProject();
       expect(packPreparation.roots).toEqual(
         [
+          'packages/engine/content/assets/water/materials.pack.ts',
+          'packages/engine/content/assets/water/surface-textures.pack.ts',
           'templates/game-3d/assets/materials.pack.ts',
           'apps/preview/assets/surface-standard-evidence.pack.ts',
           'apps/preview/assets/surface-water-splash-material.pack.json',

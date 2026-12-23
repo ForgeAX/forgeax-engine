@@ -38,6 +38,7 @@ type CookedRecord = {
 
 type MaterialRow = {
   readonly guid: string;
+  readonly sourceKey?: string;
   readonly kind: 'material';
   readonly payload: {
     readonly parent?: string;
@@ -58,8 +59,14 @@ const fixture = JSON.parse(
 ) as { readonly assets: readonly MaterialRow[] };
 
 const materialRows = fixture.assets.filter((asset) => asset.kind === 'material');
-const root = materialRows.find((asset) => asset.payload.parent === undefined);
-const derived = materialRows.find((asset) => asset.payload.parent === root?.guid);
+const root = materialRows.find(
+  (asset) =>
+    asset.sourceKey === 'material/root' || asset.guid === '330a8d22-5e43-5aab-8cd4-5d920045f7a8',
+);
+const derived = materialRows.find(
+  (asset) =>
+    asset.sourceKey === 'material/derived' || asset.guid === '3cb62ea4-3628-5912-83b0-d4f2ee2ae351',
+);
 
 describe('custom-shader cooked MaterialAsset fixture', () => {
   let manifest: Awaited<ReturnType<typeof buildProjectShaderTemplateManifest>>;

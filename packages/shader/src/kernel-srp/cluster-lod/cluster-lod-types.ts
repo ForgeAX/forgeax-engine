@@ -26,8 +26,8 @@ export const CLUSTER_LOD_SELECTED_DRAW_OFFSET = 0;
 export const CLUSTER_LOD_FALLBACK_DRAW_OFFSET = 20;
 /** 16-byte per-instance atomic/read counter stride (`[used, failed, emittedClusters, emittedTris]`). */
 export const CLUSTER_LOD_COUNTERS_STRIDE_BYTES = 16;
-/** 16-byte per-emitted-triangle debug record (`[clusterIdPlus1, producerGroup, lodLevel, errorRatioBits]`). */
-export const CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES = 16;
+/** Three scalar words per emitted triangle: clusterIdPlus1, localTriangle:level, errorRatioBits. */
+export const CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES = 12;
 /** 256-byte alignment required for WebGPU storage buffer slice bindings (`@group(3)` row slice & level uniform). */
 export const CLUSTER_LOD_SLICE_ALIGN_BYTES = 256;
 /** 64-MiB hard cap per batched output index / decision / debug storage buffer (well within WebGPU 128-MiB minimum). */
@@ -39,8 +39,8 @@ export const CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES = 64 * 1024 * 1024;
 export const CLUSTER_LOD_OUTPUT_STRIDE_ALIGN_U32 = 192;
 /** `64` `u32` words = `256` bytes (`minStorageBufferOffsetAlignment`) per batched group-decision slice alignment. */
 export const CLUSTER_LOD_DECISION_STRIDE_ALIGN_U32 = 64;
-/** `16` `vec4<u32>` records = `256` bytes (`minStorageBufferOffsetAlignment`) per batched debug-triangle slice alignment. */
-export const CLUSTER_LOD_DEBUG_TRI_STRIDE_ALIGN = 16;
+/** 64 records occupy 768 bytes, matching the aligned output index slice. */
+export const CLUSTER_LOD_DEBUG_TRI_STRIDE_ALIGN = CLUSTER_LOD_OUTPUT_STRIDE_ALIGN_U32 / 3;
 
 /** Power-of-2 capacity tier index caps (`Small = 8k tris`, `Medium = 32k tris`, `Large = 128k tris`, all `% 192 === 0`). */
 export const CLUSTER_LOD_TIER_SMALL_MAX_INDICES = 8_192 * 3; // 24,576 indices = 96 KiB/slot
@@ -123,8 +123,18 @@ export interface ClusterLodFrameOptions {
   readonly motionHistoryMode?: ClusterLodMotionHistoryMode | undefined;
   /** CPU pre-dispatch selection estimator: `'full-cpu-cut'` (V2 default exact per-group/cluster walk) or `'tier-proxy'` (lazy O(1) spatial-error proxy, requires `'rigid-transform'`). */
   readonly cpuSelectionMode?: ClusterLodCpuSelectionMode | undefined;
-  /** GPU cluster emission traversal mode: `'flat'` (V2 default full cluster scan) or `'hierarchy-frustum'` (Stage 1C lazy spatial BVH + frustum cull + compact visible-cluster records). */
+  /** End the main-only compute pass after group decisions, independently of timing. */
+  readonly splitSelectionCut?: boolean | undefined;
+  /** Split main-only selection into four timing passes. */
+  readonly profileSelection?: boolean | undefined;
+  /** Optional amortized per-row index pool budget for compact main-view batches. */
+  readonly pooledIndexBytesPerRow?: number | undefined;
+  /** Share fourth-tier sizing headroom within otherwise fixed compact batches. */
+  readonly shareTierIndexHeadroom?: boolean | undefined;
+  /** Opt in to per-mesh cluster ID references and fused two-pass validation. */
+  readonly compactVisibleReferences?: boolean | undefined;
   readonly twoPassOcclusion?: boolean | undefined;
+  /** GPU cluster emission traversal mode: `'flat'` (V2 default full cluster scan) or `'hierarchy-frustum'` (Stage 1C lazy spatial BVH + frustum cull + compact visible-cluster records). */
   readonly gpuTraversalMode?: ClusterLodGpuTraversalMode | undefined;
   /** Optional cap on visible cluster records per instance in `'hierarchy-frustum'` mode (for bounded-queue overflow testing). */
   readonly maxVisibleClustersOverride?: number | undefined;
@@ -174,6 +184,8 @@ export interface ClusterLodPreparedInstanceDraw {
   readonly fallbackFirstIndex?: number | undefined;
   readonly fallbackIndexCount: number;
   readonly selectedIndexBuffer: BufferId;
+  /** Shared IB length in indices. When present, use the GPU indirect firstIndex instead of the host placeholder. */
+  readonly pooledIndexCapacity?: number | undefined;
   readonly selectedFirstIndex: number;
   readonly fallbackIndexBuffer: BufferId;
   readonly drawPairBuffer: BufferId;
@@ -228,12 +240,18 @@ export interface ClusterLodGpuInstanceReadback {
         readonly fallbackRangeIndexCount: number;
         readonly hzbEligible: boolean;
         readonly outputCapacity: number;
+        readonly pooledIndexCapacity?: number | undefined;
         readonly selectedPasses: readonly import('./cluster-lod-consumers.js').ClusterLodConsumer[];
         readonly fallbackPasses: readonly import('./cluster-lod-consumers.js').ClusterLodConsumer[];
       }
     | undefined;
   readonly batchSlot: number;
+  /** Appended hierarchy records before HZB. A traversal overflow clears this count. */
+  readonly visibleRecordCount?: number | undefined;
+  /** Granted range before HZB, in indices. Zero on a failed reservation. */
+  readonly pooledReservedIndices?: number | undefined;
   readonly usedIndices: number;
+  /** 2 means the shared range did not fit. Other nonzero values indicate selection failure. */
   readonly failedFlag: number;
   readonly selectedClusters: number;
   readonly emittedTriangles: number;
@@ -249,6 +267,8 @@ export interface ClusterLodGpuInstanceReadback {
 }
 
 export interface ClusterLodGpuBatchReadback {
+  readonly compactReferences?: boolean | undefined;
+  readonly deferredExpansion?: boolean | undefined;
   readonly view: string;
   readonly batchKey: string;
   readonly meshId: MeshId;

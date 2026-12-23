@@ -119,6 +119,7 @@ export * from './components/ambient-occlusion.js';
 export type { Antialias, CameraExposure, Tonemap } from './components/camera';
 export {
   ANTIALIAS_FXAA,
+  ANTIALIAS_INHERIT,
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
   ANTIALIAS_NONE,
@@ -140,6 +141,7 @@ export {
   cameraProjectionFromF32,
   orthographic,
   perspective,
+  resolveCameraAntialias,
   TONEMAP_ACES_FILMIC,
   TONEMAP_AGX,
   TONEMAP_CINEON,
@@ -280,6 +282,7 @@ export {
   visibilityStateFromU32,
 } from './components/index';
 export type { InstancesData } from './components/instances';
+export * from './components/outline.js';
 export * from './components/visibility.js';
 export * from './components/volumetric-cloud-layer';
 export { clothPoseWriter, fleshPoseWriter } from './deformation/feature';
@@ -435,17 +438,6 @@ export {
   publishLightFunctionAtlasStats,
   readLightFunctionAtlasStats,
 } from './components/light-function';
-export type {
-  WaterFluidDescriptorInspection,
-  WaterGraphPassAccess,
-  WaterGraphPassInspection,
-  WaterGraphResourceDescriptor,
-  WaterGraphResourceInspection,
-  WaterInfoDescriptorInspection,
-  WaterInfoPublicationInspection,
-  WaterInfoSourceAvailability,
-  WaterRenderGraphInspection,
-} from './water/inspection';
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { readMaterialContent, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';

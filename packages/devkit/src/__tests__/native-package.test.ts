@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import {
   buildNativeInstaller,
   nativeInstallerSource,
+  nativeLauncherSource,
   planNativePackage,
   stageWindowsPackageIcon,
 } from '../native-package';
@@ -76,6 +77,40 @@ it('plans portable Windows native bundles without WiX/runtime flags and validate
       icon: 'assets/logo.png',
     }),
   ).toMatchObject({ ok: false, error: { code: 'native-package-icon-invalid' } });
+});
+
+it('plans Windows zero-Node v8-host portable & MSI packages without nodeDist and generates forgeax-v8-host.exe launcher', () => {
+  const portableV8 = planNativePackage(project, {
+    format: 'native',
+    platform: 'windows',
+    portable: true,
+    v8HostBinary: 'runtime/forgeax-v8-host.exe',
+  });
+  expect(portableV8.ok).toBe(true);
+  if (portableV8.ok) {
+    expect(portableV8.value.runtimeTrack).toBe('v8-host');
+    expect(portableV8.value.v8HostBinary).toBe(
+      resolve(project.root, 'runtime/forgeax-v8-host.exe'),
+    );
+    expect(portableV8.value.nodeDist).toBeUndefined();
+  }
+  const msiV8 = planNativePackage(project, {
+    format: 'native',
+    platform: 'windows',
+    publisher: 'ForgeaX',
+    v8HostBinary: 'runtime/forgeax-v8-host.exe',
+    vcRuntime: 'test-redist',
+  });
+  expect(msiV8.ok).toBe(true);
+  if (msiV8.ok) {
+    expect(msiV8.value.runtimeTrack).toBe('v8-host');
+  }
+  const launcher = nativeLauncherSource('ForgeaX-demo-12345678', 'Game & Demo', 'v8-host');
+  expect(launcher).toContain('forgeax-v8-host.exe');
+  expect(launcher).toContain('--asset-root');
+  expect(launcher).toContain('--data-root');
+  expect(launcher).toContain('--pipeline-cache-dir');
+  expect(launcher).not.toContain('node.exe');
 });
 
 it('stages the official default ForgeAX multi-size .ico and rejects corrupt custom icons', async () => {

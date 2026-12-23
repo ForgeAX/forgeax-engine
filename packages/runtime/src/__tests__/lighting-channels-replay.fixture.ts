@@ -122,7 +122,9 @@ export async function verifyChannelReplay(
   const deferred = (name.startsWith('deferred') && !physicalForward) || kernelDeferredPhysical;
   const lighting = deferred
     ? model.works.find((work) =>
-        work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_standard_deferred'),
+        work.pipeline.shaders.some(
+          (shader) => shader.entryPoint?.startsWith('fs_standard_deferred') === true,
+        ),
       )
     : geometry;
   if (geometry === undefined || lighting === undefined)

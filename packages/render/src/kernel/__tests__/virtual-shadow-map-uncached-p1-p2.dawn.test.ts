@@ -554,6 +554,7 @@ describe.skipIf(SKIP_DAWN)(
         const scene = buildCourtyardRegularScene(width, height);
         const baseVsm: VirtualShadowMapOptions = {
           enabled: true,
+          clipmapLevels: 2,
           firstLevelExtent: 48,
           maxPhysicalPages: 1024,
           maxRasterWindows: 96,
@@ -785,6 +786,7 @@ describe.skipIf(SKIP_DAWN)(
           const scene = buildCourtyardRegularScene(width, height);
           const mkOpt = (maxRasterWindows = 96): VirtualShadowMapOptions => ({
             enabled: true,
+            clipmapLevels: 2,
             firstLevelExtent: 48,
             maxPhysicalPages: 1024,
             maxRasterWindows,

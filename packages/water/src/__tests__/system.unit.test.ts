@@ -48,7 +48,6 @@ async function cookLakeAsset(): Promise<WaterBodyAsset> {
           },
           baseHeightM: 2,
           overlapPriority: 0,
-          maxWaveHeightM: 0,
           surfaceMaterialGuid: AssetGuid.format(AssetGuid.derive(packageId, 'material')),
           flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
           collision: { type: 'none', enabled: false },
@@ -66,18 +65,19 @@ async function cookLakeAsset(): Promise<WaterBodyAsset> {
   return packed.body as WaterBodyAsset;
 }
 
-describe('WaterSystem zero-copy steady-state snapshots & boundary baked-grid validation', () => {
+describe('WaterSystem zero-copy steady-state snapshots & boundary baked-grid publication', () => {
   it('reuses cached WaterBodySnapshot and WaterZoneBinding references until body or zone state changes', async () => {
-    let zoneGeneration = 1;
-    const water = new WaterSystem((guid) =>
-      guid === ZONE_GUID ? { generation: zoneGeneration, asset: zoneAsset } : undefined,
-    );
+    const water = new WaterSystem();
+    water.upsertZone({ guid: ZONE_GUID, asset: zoneAsset, sourceVersion: 1 });
     const lakeAsset = await cookLakeAsset();
-    const mounted = water.mountBody('lake-main', 'v1', lakeAsset).unwrap();
+    const mounted = water.upsertBody({ guid: 'lake-main', sourceVersion: 'v1', asset: lakeAsset });
 
-    // Steady-state calls return identical frozen object & binding references (zero allocations).
+    // Steady-state calls and idempotent upserts return identical frozen object & binding references.
     expect(water.snapshot('lake-main')).toBe(mounted);
     expect(water.snapshot('lake-main')?.binding).toBe(mounted.binding);
+    expect(water.upsertBody({ guid: 'lake-main', sourceVersion: 'v1', asset: lakeAsset })).toBe(
+      mounted,
+    );
     expect(
       water.queryBody('lake-main', {
         positionM: [0, 1, 0],
@@ -88,61 +88,97 @@ describe('WaterSystem zero-copy steady-state snapshots & boundary baked-grid val
     expect(water.snapshot('lake-main')).toBe(mounted);
 
     // Zone generation bump refreshes binding and snapshot cache once, then stabilizes again.
-    zoneGeneration = 2;
+    water.upsertZone({ guid: ZONE_GUID, asset: zoneAsset, sourceVersion: 2 });
     const rebound = water.snapshot('lake-main');
     expect(rebound).not.toBe(mounted);
-    expect(rebound?.binding).toMatchObject({ kind: 'bound', zoneGeneration: 2 });
+    expect(rebound?.binding).toMatchObject({
+      kind: 'bound',
+      zoneGuid: ZONE_GUID,
+      zoneGeneration: 2,
+    });
     expect(water.snapshot('lake-main')).toBe(rebound);
 
-    // clearDirty invalidates snapshot cache once, then stabilizes.
-    water.clearDirty('lake-main');
+    // acknowledgeBodyDirty invalidates snapshot cache once, then stabilizes.
+    water.acknowledgeBodyDirty('lake-main');
     const clean = water.snapshot('lake-main');
     expect(clean?.dirty).toBe(false);
     expect(water.snapshot('lake-main')).toBe(clean);
   });
 
-  it('validates WaterBakedQueryGrid once at publishBakedQueryGrid boundary', async () => {
-    const water = new WaterSystem(() => undefined);
+  it('snapshots WaterBakedQueryGrid payloads and gates queries on publication validity flags', async () => {
+    const water = new WaterSystem();
     const lakeAsset = await cookLakeAsset();
-    const mounted = water.mountBody('lake-baked', 'v1', lakeAsset).unwrap();
 
-    const invalidResult = water.publishBakedQueryGrid('lake-baked', mounted.sceneGeneration, {
-      enabled: true,
-      componentValid: true,
-      dataValid: true,
-      grid: {
-        width: 2,
-        height: 3,
-        originY: 0,
-        originXZ: [-4, -4],
-        spacingXZ: [2, 2],
-        samples: new Float32Array(2 * 3 * 4),
-      },
-    });
-    expect(invalidResult.ok).toBe(false);
-    if (!invalidResult.ok) {
-      expect(invalidResult.error.code).toBe('invalid-source');
-    }
+    // Rejects publication against an unregistered body.
+    expect(
+      water.publishBakedQueryGrid('unregistered-lake', {
+        kind: 'live-capture',
+        enabled: true,
+        componentValid: true,
+        dataValid: true,
+        grid: {
+          width: 3,
+          height: 3,
+          originY: 0,
+          originXZ: [-4, -4],
+          spacingXZ: [4, 4],
+          samples: new Float32Array(3 * 3 * 4),
+        },
+      }),
+    ).toBe(false);
 
+    const mounted = water.upsertBody({ guid: 'lake-baked', sourceVersion: 'v1', asset: lakeAsset });
     const validSamples = new Float32Array(3 * 3 * 4);
     for (let i = 0; i < 9; i++) {
       validSamples[i * 4 + 2] = 5;
       validSamples[i * 4 + 3] = 1;
     }
-    const validResult = water.publishBakedQueryGrid('lake-baked', mounted.sceneGeneration, {
-      enabled: true,
-      componentValid: true,
-      dataValid: true,
-      grid: {
-        width: 3,
-        height: 3,
-        originY: 0,
-        originXZ: [-4, -4],
-        spacingXZ: [4, 4],
-        samples: validSamples,
-      },
-    });
-    expect(validResult.ok).toBe(true);
+
+    expect(
+      water.publishBakedQueryGrid(
+        'lake-baked',
+        {
+          kind: 'live-capture',
+          enabled: true,
+          componentValid: true,
+          dataValid: true,
+          grid: {
+            width: 3,
+            height: 3,
+            originY: 0,
+            originXZ: [-4, -4],
+            spacingXZ: [4, 4],
+            samples: validSamples,
+          },
+        },
+        mounted.sceneGeneration,
+      ),
+    ).toBe(true);
     expect(water.hasBakedQueryGrid('lake-baked', mounted.sceneGeneration)).toBe(true);
+
+    // Caller mutation does not corrupt the published snapshot copy.
+    validSamples[2] = -999;
+    expect(water.bakedQueryGrid('lake-baked')?.samples[2]).toBe(5);
+
+    // Disabled or invalid publications hide bakedQueryGrid until re-enabled or cleared.
+    expect(
+      water.publishBakedQueryGrid('lake-baked', {
+        kind: 'live-capture',
+        enabled: true,
+        componentValid: true,
+        dataValid: false,
+        grid: {
+          width: 3,
+          height: 3,
+          originY: 0,
+          originXZ: [-4, -4],
+          spacingXZ: [4, 4],
+          samples: validSamples,
+        },
+      }),
+    ).toBe(true);
+    expect(water.hasBakedQueryGrid('lake-baked')).toBe(false);
+    expect(water.bakedQueryGrid('lake-baked')).toBeUndefined();
+    expect(water.clearBakedQueryGrid('lake-baked')).toBe(true);
   });
 });

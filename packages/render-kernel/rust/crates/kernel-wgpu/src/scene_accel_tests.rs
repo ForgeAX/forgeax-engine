@@ -250,3 +250,27 @@ fn far_field_flag_bypasses_near_tlas_cull_and_preserves_near_field_cull() {
     assert_eq!(scene.obj_flags[1] & OBJ_FLAG_RAY_TRACING_FAR_FIELD, 0);
     assert_ne!(scene.obj_flags[2] & OBJ_FLAG_RAY_TRACING_FAR_FIELD, 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_param_dirty_flag_stays_distinct_from_texture_table_invalidation() {
+    let mut state = SceneAccelerationState::new();
+    assert!(!state.rt_tex_dirty);
+    assert!(!state.rt_material_params_dirty);
+
+    // Updating scalar/UBO material parameters (e.g. animated water time) marks only
+    // `rt_material_params_dirty`, never `rt_tex_dirty`, so callers re-upload RT instance
+    // scalars in place without invalidating the frame bind-group cache.
+    state.mark_material_params_dirty();
+    assert!(state.rt_material_params_dirty);
+    assert!(!state.rt_tex_dirty);
+
+    state.clear(None);
+    assert!(!state.rt_material_params_dirty);
+    assert!(!state.rt_tex_dirty);
+
+    // Actual texture creation/destruction/rebind sets `rt_tex_dirty`.
+    state.mark_textures_dirty();
+    assert!(state.rt_tex_dirty);
+    assert!(!state.rt_material_params_dirty);
+}

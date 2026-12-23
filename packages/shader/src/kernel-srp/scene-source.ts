@@ -19,6 +19,7 @@ import type {
   KernelResourceKey,
   KernelStandardCustomShaderOptions,
   KernelStandardLightInput,
+  KernelStandardMaterialCustomBinding,
   KernelStandardMaterialInput,
   KernelStandardMeshInput,
   KernelStandardRenderObjectInput,
@@ -26,7 +27,11 @@ import type {
   KernelStandardTextureInput,
   KernelUniformFallbackDraw,
 } from './pipeline-types.js';
-import type { SceneDeltaWriter } from './scene-delta.js';
+import {
+  INSTANCES_FLAG_WRITE_INSTANCE_INDEX,
+  type SceneDeltaWriter,
+  type SceneInstancedBatchInput,
+} from './scene-delta.js';
 import { KernelSceneObjects, sceneObjectFlags } from './scene-objects.js';
 
 function encodeIncrementalParamZ(obj: KernelStandardRenderObjectInput): number {
@@ -35,6 +40,115 @@ function encodeIncrementalParamZ(obj: KernelStandardRenderObjectInput): number {
   const base = noRecvShadow ? (skinLocal ? 2 : -1) : skinLocal ? 1 : 0;
   if (obj.drawParams === undefined || noRecvShadow || skinLocal) return base;
   return obj.drawParams[6] ?? base;
+}
+
+interface CachedMaterialBindingInstanceState {
+  readonly baseScopedKey: KernelResourceKey;
+  readonly baseRevision: number;
+  readonly materialId: MaterialId;
+  readonly preserveBaseSlots: ReadonlySet<number> | undefined;
+  readonly rawBindings: readonly KernelStandardMaterialCustomBinding[];
+}
+
+function hasConcreteMaterialCustomBinding(binding: KernelStandardMaterialCustomBinding): boolean {
+  if (binding.kind === 'texture') {
+    return binding.textureId !== undefined || binding.textureKey !== undefined;
+  }
+  if (binding.kind === 'sampler') {
+    return binding.samplerId !== undefined || binding.samplerKey !== undefined;
+  }
+  if (binding.kind === 'buffer') {
+    return binding.bufferId !== undefined;
+  }
+  return binding.externalId !== undefined;
+}
+
+function sameMaterialCustomBindingEntry(
+  left: KernelStandardMaterialCustomBinding,
+  right: KernelStandardMaterialCustomBinding,
+): boolean {
+  if (left.binding !== right.binding || left.kind !== right.kind) return false;
+  if (left.kind === 'texture' && right.kind === 'texture') {
+    return (
+      left.textureId === right.textureId &&
+      left.textureKey === right.textureKey &&
+      left.cubeView === right.cubeView
+    );
+  }
+  if (left.kind === 'sampler' && right.kind === 'sampler') {
+    return left.samplerId === right.samplerId && left.samplerKey === right.samplerKey;
+  }
+  if (left.kind === 'buffer' && right.kind === 'buffer') {
+    return (
+      left.bufferId === right.bufferId && left.offset === right.offset && left.size === right.size
+    );
+  }
+  return (
+    left.kind === 'external-texture' &&
+    right.kind === 'external-texture' &&
+    left.externalId === right.externalId
+  );
+}
+
+function sameMaterialCustomBindings(
+  left: readonly KernelStandardMaterialCustomBinding[],
+  right: readonly KernelStandardMaterialCustomBinding[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    const leftEntry = left[index];
+    const rightEntry = right[index];
+    if (
+      leftEntry === undefined ||
+      rightEntry === undefined ||
+      !sameMaterialCustomBindingEntry(leftEntry, rightEntry)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameSlotSet(
+  left: ReadonlySet<number> | undefined,
+  right: ReadonlySet<number> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined || left.size !== right.size) return false;
+  for (const slot of left) {
+    if (!right.has(slot)) return false;
+  }
+  return true;
+}
+
+function mergeMaterialCustomBindings(
+  baseBindings: readonly KernelStandardMaterialCustomBinding[] | undefined,
+  scopedOverrides: readonly KernelStandardMaterialCustomBinding[],
+  preserveBaseSlots: ReadonlySet<number> | undefined,
+): readonly KernelStandardMaterialCustomBinding[] {
+  if (baseBindings === undefined || baseBindings.length === 0) return scopedOverrides;
+  const overrideSlotSet = new Set<number>();
+  for (const entry of scopedOverrides) overrideSlotSet.add(entry.binding);
+
+  const merged: KernelStandardMaterialCustomBinding[] = [];
+  const keptBaseSlots = new Set<number>();
+  for (const baseEntry of baseBindings) {
+    const keepUnmentioned = !overrideSlotSet.has(baseEntry.binding);
+    const keepAuthored =
+      preserveBaseSlots?.has(baseEntry.binding) === true &&
+      hasConcreteMaterialCustomBinding(baseEntry);
+    if (keepUnmentioned || keepAuthored) {
+      merged.push(baseEntry);
+      keptBaseSlots.add(baseEntry.binding);
+    }
+  }
+  for (const overrideEntry of scopedOverrides) {
+    if (!keptBaseSlots.has(overrideEntry.binding)) {
+      merged.push(overrideEntry);
+    }
+  }
+  return merged;
 }
 
 export interface KernelSceneSourceSyncMeta {
@@ -151,7 +265,9 @@ export interface KernelSceneSourceHost {
   getMaterialRecord?(key: KernelResourceKey):
     | {
         readonly queue: number;
-        readonly input?: KernelStandardMaterialInput;
+        readonly revision?: number | undefined;
+        readonly input?: KernelStandardMaterialInput | undefined;
+        readonly params?: Float32Array | undefined;
       }
     | undefined;
   registerCustomShader(
@@ -209,6 +325,7 @@ export class KernelSceneSource {
   private readonly ownedObjectIds = new Set<RenderObjectId>();
   private readonly ownedMeshKeys = new Set<KernelResourceKey>();
   private readonly ownedMaterialKeys = new Set<KernelResourceKey>();
+  private readonly bindingInstanceStates = new Map<string, CachedMaterialBindingInstanceState>();
   private readonly ownedTextureKeys = new Set<KernelResourceKey>();
   private readonly ownedSamplerKeys = new Set<KernelResourceKey>();
   private readonly ownedShaderKeys = new Set<KernelResourceKey>();
@@ -220,6 +337,9 @@ export class KernelSceneSource {
   private lodFadeUsed = false;
   private skinnedObjectsCount = 0;
   private currentFallbackDraws: readonly KernelUniformFallbackDraw[] = [];
+  private readonly instancedCounts = new Map<number, number>();
+  private readonly pendingInstancedBatches: SceneInstancedBatchInput[] = [];
+  private identityMatricesCache = new Float32Array(0);
 
   constructor(namespace: string, host: KernelSceneSourceHost) {
     this.namespace = namespace;
@@ -482,6 +602,72 @@ export class KernelSceneSource {
     return this.host.getMaterialRecord(this.scopeKey(key));
   }
 
+  /**
+   * Derives or updates a material instance (`instanceKey`) from an existing material (`baseKey`)
+   * on this scene source with per-instance `customBindings`, while preserving `baseKey`'s shader,
+   * render state, packed parameters, unmentioned custom binding slots, and any concrete base slots
+   * listed in `preserveBaseSlots`.
+   */
+  ensureMaterialBindingInstance(
+    baseKey: KernelResourceKey,
+    instanceKey: KernelResourceKey,
+    customBindings: readonly KernelStandardMaterialCustomBinding[],
+    preserveBaseSlots?: ReadonlySet<number>,
+  ): Result<MaterialId, KernelError> {
+    if (this.isDisposed) return this.disposedError('ensureMaterialBindingInstance');
+    const resolvedBaseKey = this.resolveResourceKey(baseKey, this.ownedMaterialKeys);
+    const baseRecord = this.host.getMaterialRecord?.(resolvedBaseKey);
+    if (baseRecord?.input === undefined) {
+      return kernelErr(
+        'kernel-handle-invalid',
+        'KernelSceneSource.ensureMaterialBindingInstance',
+        'existing material record with input',
+        `base material '${String(baseKey)}' is not registered on host`,
+      );
+    }
+    const scopedInstanceKey = this.scopeKey(instanceKey);
+    const baseRevision = baseRecord.revision ?? 0;
+    const cached = this.bindingInstanceStates.get(scopedInstanceKey);
+    if (
+      cached !== undefined &&
+      cached.baseScopedKey === resolvedBaseKey &&
+      cached.baseRevision === baseRevision &&
+      sameSlotSet(cached.preserveBaseSlots, preserveBaseSlots) &&
+      sameMaterialCustomBindings(cached.rawBindings, customBindings)
+    ) {
+      return ok(cached.materialId);
+    }
+    const scopedOverrides = this.scopeCustomBindings(customBindings);
+    const mergedBindings = mergeMaterialCustomBindings(
+      baseRecord.input.customBindings,
+      scopedOverrides,
+      preserveBaseSlots,
+    );
+    const mergedInput: KernelStandardMaterialInput = {
+      ...baseRecord.input,
+      key: scopedInstanceKey,
+      customBindings: mergedBindings,
+    };
+    const res =
+      baseRecord.params !== undefined
+        ? this.host.ensureMaterialWithParams(mergedInput, baseRecord.params)
+        : this.host.ensureMaterial(mergedInput);
+    if (!res.ok) return res;
+    this.ownedMaterialKeys.add(scopedInstanceKey);
+    const syncedRevision =
+      scopedInstanceKey === resolvedBaseKey
+        ? (this.host.getMaterialRecord?.(scopedInstanceKey)?.revision ?? baseRevision)
+        : baseRevision;
+    this.bindingInstanceStates.set(scopedInstanceKey, {
+      baseScopedKey: resolvedBaseKey,
+      baseRevision: syncedRevision,
+      materialId: res.value,
+      preserveBaseSlots,
+      rawBindings: customBindings,
+    });
+    return res;
+  }
+
   registerCustomShader(
     key: KernelResourceKey,
     code: SceneShaderSource,
@@ -589,6 +775,7 @@ export class KernelSceneSource {
   removeMaterial(key: KernelResourceKey): void {
     const scoped = this.scopeKey(key);
     this.ownedMaterialKeys.delete(scoped);
+    this.bindingInstanceStates.delete(scoped);
     this.host.removeMaterial(scoped);
   }
 
@@ -643,9 +830,12 @@ export class KernelSceneSource {
     }
     const scene = this.objects;
     scene.begin();
+    this.pendingInstancedBatches.length = 0;
     if (input.removedEntityIds !== undefined) {
       for (let i = 0; i < input.removedEntityIds.length; i++) {
-        scene.remove(input.removedEntityIds[i] as number);
+        const entityId = input.removedEntityIds[i] as number;
+        scene.remove(entityId);
+        this.instancedCounts.delete(entityId);
       }
     }
     if (input.upserts !== undefined) {
@@ -665,20 +855,28 @@ export class KernelSceneSource {
       scene.transforms.length > 0 ||
       scene.skinned > 0;
     const meta: KernelSceneSourceSyncMeta = {
-      hasTransparent: scene.transparent > 0,
+      hasTransparent: scene.transparent > (this.host.supportsScene4Bgl ? scene.waterSlw : 0),
       skinnedObjectCount: scene.skinned,
       shadowCastersChanged,
       upserts: scene.upserts.length,
       dirtyTransforms: scene.transforms.length,
       removed: scene.removed.length,
     };
-    const commitRes = this.commitSceneDelta((writer) => scene.write(writer), {
-      elapsedSeconds: input.elapsedSeconds,
-      deltaSeconds: input.deltaSeconds,
-      sortConfigBits: input.sortConfigBits,
-      lights: input.lights,
-      meta,
-    });
+    const commitRes = this.commitSceneDelta(
+      (writer) => {
+        scene.write(writer);
+        for (let i = 0; i < this.pendingInstancedBatches.length; i++) {
+          writer.setInstances(this.pendingInstancedBatches[i] as SceneInstancedBatchInput);
+        }
+      },
+      {
+        elapsedSeconds: input.elapsedSeconds,
+        deltaSeconds: input.deltaSeconds,
+        sortConfigBits: input.sortConfigBits,
+        lights: input.lights,
+        meta,
+      },
+    );
     if (!commitRes.ok) return commitRes;
     return ok(meta);
   }
@@ -689,6 +887,8 @@ export class KernelSceneSource {
     const toRemove = Array.from(this.ownedObjectIds);
     this.ownedObjectIds.clear();
     this.objects.clear();
+    this.instancedCounts.clear();
+    this.pendingInstancedBatches.length = 0;
     this.fallbackDrawsByEntity.clear();
     this.hasTransparentObjects = false;
     this.skinnedObjectsCount = 0;
@@ -708,6 +908,7 @@ export class KernelSceneSource {
     }
     this.ownedSkinRanges.length = 0;
     this.ownedMaterialKeys.clear();
+    this.bindingInstanceStates.clear();
     this.ownedMeshKeys.clear();
     this.ownedTextureKeys.clear();
     this.ownedSamplerKeys.clear();
@@ -723,65 +924,56 @@ export class KernelSceneSource {
     return ownedSet.has(scoped) ? scoped : key;
   }
 
-  private scopeMaterialInput(
+  private scopeCustomBindings(
+    bindings: readonly KernelStandardMaterialCustomBinding[],
+  ): readonly KernelStandardMaterialCustomBinding[] {
+    return bindings.map((binding) => {
+      if (binding.kind === 'texture' && binding.textureKey !== undefined) {
+        return {
+          ...binding,
+          textureKey: this.resolveResourceKey(binding.textureKey, this.ownedTextureKeys),
+        };
+      }
+      if (binding.kind === 'sampler' && binding.samplerKey !== undefined) {
+        return {
+          ...binding,
+          samplerKey: this.resolveResourceKey(binding.samplerKey, this.ownedSamplerKeys),
+        };
+      }
+      return binding;
+    });
+  }
+
+  private scopeExtendedMaps(
+    extendedMaps: NonNullable<KernelStandardMaterialInput['extendedMaps']>,
+  ): NonNullable<KernelStandardMaterialInput['extendedMaps']> {
+    return Object.fromEntries(
+      Object.entries(extendedMaps).map(([slotName, entry]) => {
+        if (entry === undefined || entry === null || typeof entry !== 'object') {
+          return [slotName, entry];
+        }
+        return [
+          slotName,
+          {
+            ...entry,
+            ...(entry.textureKey !== undefined
+              ? { textureKey: this.resolveResourceKey(entry.textureKey, this.ownedTextureKeys) }
+              : {}),
+            ...(entry.samplerKey !== undefined
+              ? { samplerKey: this.resolveResourceKey(entry.samplerKey, this.ownedSamplerKeys) }
+              : {}),
+          },
+        ];
+      }),
+    );
+  }
+
+  private scopeCustomShaderKeys(
     input: KernelStandardMaterialInput,
-    scopedKey: string,
-  ): KernelStandardMaterialInput {
-    const resolveTex = (k: KernelResourceKey | undefined): KernelResourceKey | undefined =>
-      k === undefined ? undefined : this.resolveResourceKey(k, this.ownedTextureKeys);
+  ): Partial<KernelStandardMaterialInput> {
     const resolveShader = (k: KernelResourceKey | undefined): KernelResourceKey | undefined =>
       k === undefined ? undefined : this.resolveResourceKey(k, this.ownedShaderKeys);
-    const resolveSampler = (k: KernelResourceKey | undefined): KernelResourceKey | undefined =>
-      k === undefined ? undefined : this.resolveResourceKey(k, this.ownedSamplerKeys);
-    const scopedCustomBindings =
-      input.customBindings === undefined
-        ? undefined
-        : input.customBindings.map((b) => {
-            if (b.kind === 'texture' && b.textureKey !== undefined) {
-              return { ...b, textureKey: resolveTex(b.textureKey) };
-            }
-            if (b.kind === 'sampler' && b.samplerKey !== undefined) {
-              return { ...b, samplerKey: resolveSampler(b.samplerKey) };
-            }
-            return b;
-          });
-    const scopedTextureKeyProps: Record<string, KernelResourceKey | undefined> = {};
-    for (const [prop, val] of Object.entries(input)) {
-      if (
-        val !== undefined &&
-        (prop.endsWith('TextureKey') || prop === 'gradientMapKey' || prop === 'albedoTextureKey')
-      ) {
-        scopedTextureKeyProps[prop] = resolveTex(val as KernelResourceKey);
-      }
-    }
-    const scopedExtendedMaps =
-      input.extendedMaps === undefined
-        ? undefined
-        : Object.fromEntries(
-            Object.entries(input.extendedMaps).map(([slotName, entry]) => {
-              if (entry === undefined || entry === null || typeof entry !== 'object') {
-                return [slotName, entry];
-              }
-              return [
-                slotName,
-                {
-                  ...entry,
-                  ...(entry.textureKey !== undefined
-                    ? { textureKey: resolveTex(entry.textureKey) }
-                    : {}),
-                  ...(entry.samplerKey !== undefined
-                    ? { samplerKey: resolveSampler(entry.samplerKey) }
-                    : {}),
-                },
-              ];
-            }),
-          );
     return {
-      ...input,
-      ...scopedTextureKeyProps,
-      key: scopedKey,
-      ...(scopedExtendedMaps === undefined ? {} : { extendedMaps: scopedExtendedMaps }),
-      ...(scopedCustomBindings === undefined ? {} : { customBindings: scopedCustomBindings }),
       ...(input.customShaderKey === undefined
         ? {}
         : { customShaderKey: resolveShader(input.customShaderKey) }),
@@ -800,6 +992,9 @@ export class KernelSceneSource {
       ...(input.customDeferredGbufferShaderKey === undefined
         ? {}
         : { customDeferredGbufferShaderKey: resolveShader(input.customDeferredGbufferShaderKey) }),
+      ...(input.compactDeferredShaderKey === undefined
+        ? {}
+        : { compactDeferredShaderKey: resolveShader(input.compactDeferredShaderKey) }),
       ...(input.customDeferredGbufferCompactShaderKey === undefined
         ? {}
         : {
@@ -813,6 +1008,39 @@ export class KernelSceneSource {
       ...(input.customRtHitEvalShaderKey === undefined
         ? {}
         : { customRtHitEvalShaderKey: resolveShader(input.customRtHitEvalShaderKey) }),
+    };
+  }
+
+  private scopeMaterialInput(
+    input: KernelStandardMaterialInput,
+    scopedKey: string,
+  ): KernelStandardMaterialInput {
+    const resolveTex = (k: KernelResourceKey | undefined): KernelResourceKey | undefined =>
+      k === undefined ? undefined : this.resolveResourceKey(k, this.ownedTextureKeys);
+    const resolveSampler = (k: KernelResourceKey | undefined): KernelResourceKey | undefined =>
+      k === undefined ? undefined : this.resolveResourceKey(k, this.ownedSamplerKeys);
+    const scopedCustomBindings =
+      input.customBindings === undefined
+        ? undefined
+        : this.scopeCustomBindings(input.customBindings);
+    const scopedTextureKeyProps: Record<string, KernelResourceKey | undefined> = {};
+    for (const [prop, val] of Object.entries(input)) {
+      if (
+        val !== undefined &&
+        (prop.endsWith('TextureKey') || prop === 'gradientMapKey' || prop === 'albedoTextureKey')
+      ) {
+        scopedTextureKeyProps[prop] = resolveTex(val as KernelResourceKey);
+      }
+    }
+    const scopedExtendedMaps =
+      input.extendedMaps === undefined ? undefined : this.scopeExtendedMaps(input.extendedMaps);
+    return {
+      ...input,
+      ...scopedTextureKeyProps,
+      ...this.scopeCustomShaderKeys(input),
+      key: scopedKey,
+      ...(scopedExtendedMaps === undefined ? {} : { extendedMaps: scopedExtendedMaps }),
+      ...(scopedCustomBindings === undefined ? {} : { customBindings: scopedCustomBindings }),
       ...(input.samplerKey === undefined ? {} : { samplerKey: resolveSampler(input.samplerKey) }),
       baseColorTextureKey: resolveTex(input.baseColorTextureKey),
       normalTextureKey: resolveTex(input.normalTextureKey),
@@ -834,6 +1062,63 @@ export class KernelSceneSource {
     if (baseQueue === 2346 || baseQueue === 2347) return 2489;
     if (baseQueue === 2348) return 2488;
     return Math.max(2451, Math.min(2487, baseQueue));
+  }
+
+  private updateIncrementalObjectParams(
+    row: import('./scene-objects.js').SceneObjectRecord,
+    obj: KernelStandardRenderObjectInput,
+    skinSlot: number,
+    transparent: boolean,
+    skinned: boolean,
+    paramZ: number,
+  ): void {
+    const invChannels =
+      obj.lightingChannels === undefined ? 0 : ~(obj.lightingChannels >>> 0) >>> 0;
+    const paramX = obj.lodFade ?? 0;
+    const encodedSlot = skinSlot !== 0 ? skinSlot : transparent && !skinned ? row.objectId : 0;
+    if (paramX !== 0) this.lodFadeUsed = true;
+    if (obj.drawParams !== undefined) {
+      this.objects.updateParams(
+        row,
+        obj.drawParams,
+        paramZ,
+        skinSlot || (obj.drawParams[7] ?? encodedSlot),
+        invChannels,
+        paramX,
+      );
+    } else {
+      this.objects.updateParams(row, obj.tint, paramZ, encodedSlot, invChannels, paramX);
+    }
+  }
+
+  private syncIncrementalObjectInstances(
+    entityId: number,
+    objectId: RenderObjectId,
+    obj: KernelStandardRenderObjectInput,
+    paramZ: number,
+  ): void {
+    const desiredInstances =
+      obj.instanceCount !== undefined && obj.instanceCount > 1 ? obj.instanceCount | 0 : 0;
+    const prevInstances = this.instancedCounts.get(entityId) ?? 0;
+    if (desiredInstances > 1) {
+      this.instancedCounts.set(entityId, desiredInstances);
+      this.pendingInstancedBatches.push({
+        objectId,
+        instanceCount: desiredInstances,
+        ...(obj.instanceParamY === undefined ? {} : { paramY: obj.instanceParamY }),
+        paramZ,
+        flags: INSTANCES_FLAG_WRITE_INSTANCE_INDEX,
+        matrices: this.ensureIdentityMatrices(desiredInstances),
+      });
+    } else if (prevInstances > 1) {
+      this.instancedCounts.delete(entityId);
+      this.pendingInstancedBatches.push({
+        objectId,
+        instanceCount: 0,
+        paramZ,
+        flags: 0,
+      });
+    }
   }
 
   private upsertIncrementalObject(obj: KernelStandardRenderObjectInput): void {
@@ -869,24 +1154,24 @@ export class KernelSceneSource {
       binding.skinned,
     );
     const paramZ = encodeIncrementalParamZ(obj);
-    const invChannels =
-      obj.lightingChannels === undefined ? 0 : ~(obj.lightingChannels >>> 0) >>> 0;
-    const paramX = obj.lodFade ?? 0;
-    const encodedSlot =
-      skinSlot !== 0 ? skinSlot : transparent && !binding.skinned ? row.objectId : 0;
-    if (paramX !== 0) this.lodFadeUsed = true;
-    if (obj.drawParams !== undefined) {
-      this.objects.updateParams(
-        row,
-        obj.drawParams,
-        paramZ,
-        skinSlot || (obj.drawParams[7] ?? encodedSlot),
-        invChannels,
-        paramX,
-      );
-    } else {
-      this.objects.updateParams(row, obj.tint, paramZ, encodedSlot, invChannels, paramX);
+    this.updateIncrementalObjectParams(row, obj, skinSlot, transparent, binding.skinned, paramZ);
+    this.syncIncrementalObjectInstances(obj.entityId, row.objectId, obj, paramZ);
+  }
+
+  private ensureIdentityMatrices(count: number): Float32Array {
+    const needed = count * 16;
+    if (this.identityMatricesCache.length < needed) {
+      const next = new Float32Array(needed);
+      for (let i = 0; i < count; i++) {
+        const base = i * 16;
+        next[base] = 1;
+        next[base + 5] = 1;
+        next[base + 10] = 1;
+        next[base + 15] = 1;
+      }
+      this.identityMatricesCache = next;
     }
+    return this.identityMatricesCache.subarray(0, needed);
   }
 
   private syncIncrementalFallback(

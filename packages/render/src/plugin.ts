@@ -47,11 +47,13 @@ import {
   RenderFeatureEnvironment,
   RenderTargetEnvironment,
 } from './components/index';
+import { Outline } from './components/outline.js';
 import { VolumetricCloudLayer } from './components/volumetric-cloud-layer';
 import { Cloth, Flesh } from './deformation/feature';
 import { VolumetricFog } from './volume/component';
 
 const RENDER_COMPONENTS: readonly Component[] = [
+  Outline,
   AmbientOcclusion,
   Atmosphere,
   LensEffects,

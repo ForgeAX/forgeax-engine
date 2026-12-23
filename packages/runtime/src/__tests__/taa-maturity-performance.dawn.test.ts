@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import {
+  ANTIALIAS_TAA,
   DynamicResolution,
   Materials,
   MeshFilter,
@@ -92,7 +93,7 @@ it.skipIf(process.env.TAA_MATURITY !== 'performance')(
       const window = async (
         name: string,
         scale: number | undefined,
-        antialias = 3,
+        antialias = ANTIALIAS_TAA,
         adaptive = false,
       ) => {
         carrier.mode(scale, antialias);

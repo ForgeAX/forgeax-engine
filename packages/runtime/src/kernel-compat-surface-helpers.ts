@@ -34,7 +34,7 @@ import {
   isExternalTextureSource,
   MeshFilter,
   MeshRenderer,
-  type MeshResidencyError,
+  MeshResidencyError,
   type PreparedMeshResidency,
   ReflectionProbe,
   type RenderError,
@@ -46,12 +46,7 @@ import {
 } from '@forgeax/engine-render';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
 import type { KernelStandardCameraInput } from '@forgeax/engine-render-kernel';
-import {
-  GlobalTransform,
-  Transform,
-  WaterBodyInstance,
-  WaterInfoOutputGenerations,
-} from '@forgeax/engine-scene';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import type { RhiCanvasTarget } from '@forgeax/engine-types/internal/rhi';
 import {
@@ -740,6 +735,7 @@ function raceWithAbort<T>(
 export function createKernelDynamicGeometryController(options: {
   readonly getGeneration: () => number;
   readonly getAttachedWorld: () => World | undefined;
+  readonly prepareBinding?: (world: World, entity: EntityHandle) => boolean;
   readonly getAssets: () => AssetRegistry;
   readonly getNativeDevice?: () => GPUDevice | undefined;
   readonly getRenderPath?: () => 'forward' | 'deferred' | undefined;
@@ -751,14 +747,14 @@ export function createKernelDynamicGeometryController(options: {
   let lifecycle = createDynamicGeometryLifecycle(undefined, options.maxMeshBytes);
   const candidateMeshes = new Map<
     string | number,
-    { readonly mesh: MeshAsset; readonly revision: number | undefined }
+    { readonly mesh: MeshAsset; readonly revision: number | undefined; readonly owner: object }
   >();
   let warmCacheGen = -1;
   const warmedPipelines = new Map<string, Promise<GPURenderPipeline>>();
   const warmSyncKeys = new Set<string>();
   const warmModules = new Map<string, GPUShaderModule>();
   const warmedMeshHandles = new WeakMap<object, Set<number>>();
-  const pendingByWorld = new WeakMap<
+  let pendingByWorld = new WeakMap<
     object,
     Array<{ readonly candidate: DynamicGeometryCandidate; readonly fixedStep: number | undefined }>
   >();
@@ -895,6 +891,78 @@ export function createKernelDynamicGeometryController(options: {
     pendingByWorld.set(ordering.world, bucket);
   };
 
+  // Candidates are immutable. Their original state cannot indicate cancellation
+  // or retirement. Invalidate the handle at retirement, keeping its accounting
+  // in the owning lifecycle until the submitted frame finishes.
+  const retire = (candidate: DynamicGeometryCandidate) => {
+    const owner = lifecycle;
+    const completion = owner.receipt(candidate)?.frame.completed;
+    const result = owner.retire(candidate);
+    if (result.ok) {
+      candidateMeshes.delete(candidate.candidateId);
+      const finish = () => {
+        owner.finalizeRetirement(candidate);
+      };
+      if (completion === undefined) finish();
+      else void completion.then(finish, finish);
+    }
+    return result;
+  };
+
+  const liveReservations = new Set<() => void>();
+  const prepareMeshResidency: KernelDynamicGeometryController['prepareMeshResidency'] = (
+    world,
+    meshHandle,
+  ) => {
+    const registry = resolveRegistry(world);
+    const fail = (code: MeshResidencyError['code']) =>
+      err(
+        new MeshResidencyError(
+          code,
+          'an attached World with a live mesh',
+          'retain the mesh through admission',
+        ),
+      );
+    if (world !== options.getAttachedWorld()) return fail('mesh-residency-world-not-attached');
+    const revision = registry.revision(meshHandle);
+    if (!revision.ok || !registry.retain(meshHandle, 'mesh').ok)
+      return fail('mesh-residency-invalid-handle');
+    const generation = options.getGeneration();
+    const release = () => {
+      if (liveReservations.delete(release)) registry.release(meshHandle);
+    };
+    liveReservations.add(release);
+    // Local draws read the World registry directly. Hold the selected version
+    // until the caller confirms its binding, cancels, or the renderer resets.
+    const isCurrent = () => {
+      if (
+        !liveReservations.has(release) ||
+        options.getAttachedWorld() !== world ||
+        generation !== options.getGeneration()
+      )
+        return false;
+      const current = registry.revision(meshHandle);
+      return current.ok && current.value === revision.value;
+    };
+    return ok({
+      isCurrent,
+      commit(entity: number) {
+        try {
+          if (!isCurrent()) return false;
+          const binding = world.get(entity as EntityHandle, MeshFilter);
+          return (
+            binding.ok &&
+            binding.value.assetHandle === meshHandle &&
+            (options.prepareBinding?.(world, entity as EntityHandle) ?? true)
+          );
+        } finally {
+          release();
+        }
+      },
+      cancel: release,
+    });
+  };
+
   return {
     validateWorldForDraw(world) {
       if (world.execution.health !== 'healthy') return false;
@@ -972,7 +1040,12 @@ export function createKernelDynamicGeometryController(options: {
     prepareDynamicGeometry(input) {
       const { content, revision } = toContentInput(input);
       const res = lifecycle.prepare(content, options.getGeneration());
-      if (res.ok) candidateMeshes.set(res.value.candidateId, { mesh: content.mesh, revision });
+      if (res.ok)
+        candidateMeshes.set(res.value.candidateId, {
+          mesh: content.mesh,
+          revision,
+          owner: res.value.owner,
+        });
       return res;
     },
     prepareDynamicGeometryCandidates(inputs) {
@@ -986,6 +1059,7 @@ export function createKernelDynamicGeometryController(options: {
           if (cand !== undefined && item !== undefined) {
             candidateMeshes.set(cand.candidateId, {
               mesh: item.content.mesh,
+              owner: cand.owner,
               revision: item.revision,
             });
           }
@@ -1095,58 +1169,28 @@ export function createKernelDynamicGeometryController(options: {
     isDynamicGeometryCurrent(candidate) {
       return (
         candidate.generation === options.getGeneration() &&
+        candidateMeshes.get(candidate.candidateId)?.owner === candidate.owner &&
         (candidate.state === 'prepared' ||
           candidate.state === 'accepted' ||
           candidate.state === 'published')
       );
     },
     cancelDynamicGeometry(candidate) {
-      return lifecycle.cancel(candidate);
-    },
-    retireDynamicGeometry(candidate) {
-      const receipt = lifecycle.receipt(candidate);
-      const res = lifecycle.retire(candidate);
-      if (res.ok) {
-        const done = receipt?.frame?.completed;
-        if (done !== undefined) {
-          void done.finally(() => {
-            lifecycle.finalizeRetirement(candidate);
-            candidateMeshes.delete(candidate.candidateId);
-          });
-        } else {
-          lifecycle.finalizeRetirement(candidate);
-          candidateMeshes.delete(candidate.candidateId);
-        }
+      const result = lifecycle.cancel(candidate);
+      if (result.ok) {
+        candidateMeshes.delete(candidate.candidateId);
+        const pending = pendingByWorld.get(candidate.world);
+        if (pending)
+          pendingByWorld.set(
+            candidate.world,
+            pending.filter((entry) => entry.candidate.candidateId !== candidate.candidateId),
+          );
       }
-      return res;
+      return result;
     },
-    retireSupersededDynamicGeometry(candidate, _successor) {
-      const receipt = lifecycle.receipt(candidate);
-      const res = lifecycle.retire(candidate);
-      if (res.ok) {
-        const done = receipt?.frame?.completed;
-        if (done !== undefined) {
-          void done.finally(() => {
-            lifecycle.finalizeRetirement(candidate);
-            candidateMeshes.delete(candidate.candidateId);
-          });
-        } else {
-          lifecycle.finalizeRetirement(candidate);
-          candidateMeshes.delete(candidate.candidateId);
-        }
-      }
-      return res;
-    },
-    prepareMeshResidency(world, meshHandle) {
-      const mesh = readMesh(world, meshHandle);
-      const byteLength = mesh.attributes.position?.byteLength ?? 0;
-      return ok({
-        meshHandle,
-        generation: options.getGeneration(),
-        byteLength,
-        ready: true,
-      } as unknown as PreparedMeshResidency);
-    },
+    retireDynamicGeometry: retire,
+    retireSupersededDynamicGeometry: retire,
+    prepareMeshResidency,
     onFrameSubmitted(world, frame) {
       const bucket = pendingByWorld.get(world);
       if (bucket === undefined || bucket.length === 0) return;
@@ -1174,6 +1218,8 @@ export function createKernelDynamicGeometryController(options: {
       lifecycle.dispose();
       lifecycle = createDynamicGeometryLifecycle(undefined, options.maxMeshBytes);
       candidateMeshes.clear();
+      for (const release of liveReservations) release();
+      pendingByWorld = new WeakMap();
       warmCacheGen = -1;
       warmedPipelines.clear();
       warmSyncKeys.clear();
@@ -1783,7 +1829,6 @@ export function buildCompatFeatureGraphInspection(
         readonly compactReceiver?: string | undefined;
       }
     | undefined,
-  waterDisplay?: { readonly immersion: 'above' | 'underwater' } | undefined,
   compileSuccesses = 1,
 ): RenderFeatureGraphInspection {
   const pass = renderPath === 'deferred' ? 'deferredDisplay' : 'forwardDisplay';
@@ -1791,7 +1836,6 @@ export function buildCompatFeatureGraphInspection(
     pass,
     kernel: kernelTopologyKey ?? '',
     ...(compactTopology !== undefined ? { topology: compactTopology } : {}),
-    ...(waterDisplay !== undefined ? { [pass]: { water: waterDisplay } } : {}),
   });
   return Object.freeze({
     planRevision: compileSuccesses,
@@ -1824,215 +1868,6 @@ export function buildCompatFeatureGraphInspection(
       preparedResourceKey: undefined,
     }),
   });
-}
-
-export function collectActiveWaterBodyEntities(world: World | undefined): readonly number[] {
-  if (world === undefined) return [];
-  const q = world.query({ read: [WaterBodyInstance] });
-  if (!q.ok) return [];
-  const ids: number[] = [];
-  q.value.forEach((row) => {
-    ids.push(Number(row.entity));
-  });
-  return ids;
-}
-
-/** Reads each body's accepted WaterInfo output generation from the World's water install. */
-function waterInfoOutputGenerationOf(world: World | undefined): (bodyEntity: number) => number {
-  if (world === undefined || !world.hasResource(WaterInfoOutputGenerations)) return () => 0;
-  const read = world.getResource(WaterInfoOutputGenerations);
-  return (bodyEntity) => read(bodyEntity) ?? 0;
-}
-
-export function buildCompatWaterGraphInspection(params: {
-  readonly world: World | undefined;
-  readonly frameId: number;
-  readonly deviceGeneration: number;
-  readonly graphGeneration: number;
-  readonly renderPath: string | undefined;
-  readonly ssrAdmitted: boolean;
-  readonly msaa: boolean;
-  readonly motionBlurActive: boolean;
-}): Record<string, unknown> | undefined {
-  const entities = collectActiveWaterBodyEntities(params.world);
-  if (entities.length === 0 || params.world === undefined) return undefined;
-  const compact = params.renderPath === 'deferred';
-  const ssr = params.ssrAdmitted;
-  const forwardSsr = !compact && ssr;
-  const msaa = !compact && params.msaa;
-  const motion = params.motionBlurActive;
-
-  const innerColorAccesses: { readonly resource: string; readonly usage: string }[] = [
-    { resource: compact ? 'hdrp-depth' : 'standard-scene-depth', usage: 'depth-stencil-write' },
-  ];
-  if (compact && !ssr) {
-    innerColorAccesses.push({ resource: 'scene-velocity', usage: 'color-attachment' });
-  }
-  if (forwardSsr) {
-    innerColorAccesses.push(
-      { resource: 'hzb', usage: 'sampled-read' },
-      { resource: 'water-no-water-raw-depth', usage: 'sampled-read' },
-    );
-  }
-  if (motion) {
-    innerColorAccesses.push({
-      resource: msaa ? 'standard-scene-temporal' : 'scene-velocity',
-      usage: 'color-attachment',
-    });
-  }
-
-  const passes: {
-    readonly name: string;
-    readonly kind: string;
-    readonly executionIndex: number;
-    readonly accesses: readonly { readonly resource: string; readonly usage: string }[];
-  }[] = [];
-  let execIdx = 0;
-  if (compact) {
-    passes.push(
-      {
-        name: 'water-tile-reset',
-        kind: 'compute',
-        executionIndex: execIdx++,
-        accesses: [{ resource: 'water-tile-list', usage: 'storage-write' }],
-      },
-      {
-        name: 'water-tile-classify',
-        kind: 'compute',
-        executionIndex: execIdx++,
-        accesses: [
-          { resource: 'hdrp-depth', usage: 'sampled-read' },
-          { resource: 'water-tile-list', usage: 'storage-write' },
-        ],
-      },
-      {
-        name: 'water-slw-inner-color',
-        kind: 'raster',
-        executionIndex: execIdx++,
-        accesses: innerColorAccesses,
-      },
-    );
-    if (ssr) {
-      passes.push({
-        name: 'water-ssr-trace',
-        kind: 'compute',
-        executionIndex: execIdx++,
-        accesses: [
-          { resource: 'water-tile-list', usage: 'storage-read' },
-          { resource: 'hdrp-depth', usage: 'sampled-read' },
-          { resource: 'water-ssr-radiance', usage: 'storage-write' },
-        ],
-      });
-    }
-    passes.push({
-      name: 'water-reflection-composite',
-      kind: 'raster',
-      executionIndex: execIdx++,
-      accesses: ssr ? [{ resource: 'water-ssr-radiance', usage: 'sampled-read' }] : [],
-    });
-  } else {
-    if (msaa) {
-      passes.push({
-        name: 'water-opaque-msaa-surface-resolve',
-        kind: 'compute',
-        executionIndex: execIdx++,
-        accesses: motion ? [{ resource: 'water-opaque-temporal-msaa', usage: 'sampled-read' }] : [],
-      });
-    }
-    passes.push({
-      name: 'water-slw-inner-color',
-      kind: 'raster',
-      executionIndex: execIdx++,
-      accesses: innerColorAccesses,
-    });
-  }
-
-  const resources: {
-    readonly label: string;
-    readonly descriptor: { readonly kind: string; readonly format?: string };
-  }[] = [];
-  if (compact) {
-    resources.push(
-      { label: 'hdrp-depth', descriptor: { kind: 'texture', format: 'depth32float' } },
-      { label: 'water-tile-list', descriptor: { kind: 'buffer' } },
-    );
-    if (ssr) {
-      resources.push({
-        label: 'water-ssr-radiance',
-        descriptor: { kind: 'texture', format: 'rgba16float' },
-      });
-    } else {
-      resources.push({
-        label: 'scene-velocity',
-        descriptor: { kind: 'texture', format: 'r32uint' },
-      });
-    }
-  } else {
-    if (forwardSsr) {
-      resources.push(
-        { label: 'hzb', descriptor: { kind: 'texture', format: 'r32float' } },
-        {
-          label: 'water-no-water-raw-depth',
-          descriptor: { kind: 'texture', format: 'depth32float' },
-        },
-      );
-    }
-    if (msaa && motion) {
-      resources.push({
-        label: 'water-opaque-temporal-msaa',
-        descriptor: { kind: 'texture', format: 'rgba16float' },
-      });
-    }
-    if (motion) {
-      resources.push({
-        label: msaa ? 'standard-scene-temporal' : 'scene-velocity',
-        descriptor: { kind: 'texture', format: msaa ? 'rgba16float' : 'r32uint' },
-      });
-    }
-  }
-
-  const outputGeneration = waterInfoOutputGenerationOf(params.world);
-  const rows = entities.map((entity) => ({
-    bodyGuid: `scene-entity:${entity}`,
-    frameGeneration: params.frameId,
-    outputGeneration: outputGeneration(entity),
-  }));
-
-  return {
-    generation: params.graphGeneration,
-    passes,
-    resources,
-    waterInfo: [
-      {
-        viewIdentity: 'primary',
-        frameGeneration: params.frameId,
-        deviceGeneration: params.deviceGeneration,
-        graphResourceVersion: String(params.graphGeneration),
-        targets: [],
-        rows,
-        unavailable: [],
-      },
-    ],
-  };
-}
-
-export function buildCompatWaterMeshMaterialBindings(
-  world: World | undefined,
-  frameId: number,
-): readonly {
-  readonly entityKey: number;
-  readonly bindings: readonly { readonly drawReceipt: { readonly frameId: number } }[];
-}[] {
-  const entities = collectActiveWaterBodyEntities(world);
-  if (entities.length === 0) return Object.freeze([]);
-  return Object.freeze(
-    entities.map((entityKey) =>
-      Object.freeze({
-        entityKey,
-        bindings: Object.freeze([Object.freeze({ drawReceipt: Object.freeze({ frameId }) })]),
-      }),
-    ),
-  );
 }
 
 function makeSubsurfaceDescriptorError(expected: string): RenderError {

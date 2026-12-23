@@ -1310,7 +1310,6 @@ export function syncUiPaintSource(
   emit: (event: Record<string, unknown>) => void,
 ): RenderError | undefined {
   if (uiSource === undefined) return undefined;
-  const expectedBytes = width * height * 4;
   if (uiSource.kind === 'rgba') {
     const bytes = uiSource.paint(timeMs, width, height);
     if (bytes === null) return undefined;
@@ -1337,13 +1336,13 @@ export function syncUiPaintSource(
     emit({ kind: 'error', error: errObj });
     return errObj;
   }
-  const firstImage = frame.images.find((img) => img.width === width && img.height === height);
-  if (firstImage !== undefined && firstImage.data.byteLength === expectedBytes) {
-    host.setUiOverlayRgba(width, height, firstImage.data.slice());
-  } else if (frame.passes.length > 0) {
-    host.setUiOverlayRgba(width, height, new Uint8Array(expectedBytes));
-  }
-  return undefined;
+  // Sparse images are paint inputs. Only the compositor can turn them into a frame.
+  const error = makeKernelCompatError(
+    'Sparse UI requires an initialized WebGPU compositor. Use native UI on a linked kernel.',
+    'ui-raster-failed',
+  );
+  emit({ kind: 'error', error });
+  return error;
 }
 
 export function createCompatInitialization(deferredPublication?: {

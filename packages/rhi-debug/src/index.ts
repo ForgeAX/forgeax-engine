@@ -148,6 +148,7 @@ export {
   type WorkOutputRead,
   workOutputs,
 } from './replay/session';
+export type { SteadyEntry } from './replay/timing';
 export {
   compareTapes,
   formatTapeDiffTable,

@@ -339,6 +339,32 @@ export function consumerFeatureDocFilename(featureId) {
   return `${featureId.replaceAll('.', '-')}.md`;
 }
 
+function formatFeatureExports(exportsList) {
+  if (!Array.isArray(exportsList) || exportsList.length === 0) return '';
+  const byFacade = new Map();
+  for (const item of exportsList) {
+    if (typeof item !== 'string' || item.length === 0) continue;
+    const hash = item.indexOf('#');
+    const facade = hash >= 0 ? item.slice(0, hash) : item;
+    const sym = hash >= 0 ? item.slice(hash + 1) : undefined;
+    let list = byFacade.get(facade);
+    if (!list) {
+      list = [];
+      byFacade.set(facade, list);
+    }
+    if (sym && !list.includes(sym)) list.push(sym);
+  }
+  const parts = [];
+  for (const [facade, syms] of byFacade.entries()) {
+    parts.push(
+      syms.length > 0
+        ? `\`${facade}\` (${syms.map((s) => `\`${s}\``).join(', ')})`
+        : `\`${facade}\``,
+    );
+  }
+  return parts.length > 0 ? ` · exports: ${parts.join('; ')}` : '';
+}
+
 /** Render a compact hierarchical Markdown feature tree for fast AI intuition. */
 export function renderFeatureTreeMarkdown(tree, options = {}) {
   const consumerOnly = options.consumerOnly === true;
@@ -347,7 +373,7 @@ export function renderFeatureTreeMarkdown(tree, options = {}) {
   const lines = [
     '# ForgeAX Engine Feature Tree',
     '',
-    'Start here to build a mental map of Engine capabilities. Open only the 1-2 feature docs you need for your current task.',
+    'Start here to build a mental map of Engine capabilities and exact public exports. Query signatures and defaults directly with `pnpm exec forgeax api "Sym1,Sym2,..."`; open only the 1–3 feature docs whose runtime contracts you need.',
     '',
   ];
   const walk = (nodes, depth) => {
@@ -355,9 +381,10 @@ export function renderFeatureTreeMarkdown(tree, options = {}) {
       const indent = '  '.repeat(depth);
       const statusBadge = node.status === 'experimental' ? ' *(experimental)*' : '';
       const link = node.doc ? ` ([doc](${docHref(node)}))` : '';
+      const exportsSuffix = formatFeatureExports(node.exports);
       const skill = node.skill ? ` · skill: \`${node.skill}\`` : '';
       lines.push(
-        `${indent}- **${node.title}** (\`${node.id}\`)${statusBadge} — ${node.summary}${link}${skill}`,
+        `${indent}- **${node.title}** (\`${node.id}\`)${statusBadge} — ${node.summary}${exportsSuffix}${link}${skill}`,
       );
       if (Array.isArray(node.children) && node.children.length > 0) {
         walk(node.children, depth + 1);

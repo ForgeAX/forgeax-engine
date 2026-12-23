@@ -19,7 +19,12 @@ import { basename, dirname, resolve } from 'node:path';
 import { UI_AUTHORING_PROFILE } from '@forgeax/engine-ui/authoring';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
-import { doctorCommand, initCommand, newCommand } from '../bootstrap-commands.js';
+import {
+  classifyProjectLocalDependencies,
+  doctorCommand,
+  initCommand,
+  newCommand,
+} from '../bootstrap-commands.js';
 import { MINIMUM_SUPPORTED_PNPM, pnpmVersionAtLeast } from '../engine-bootstrap.js';
 import { installPackAuthorDependencies } from './fixtures/pack-author-dependencies.js';
 
@@ -1402,6 +1407,119 @@ describe('doctorCommand', () => {
     expect(await doctorCommand({ root: project })).toMatchObject({
       ok: false,
       error: { code: 'project-local-dependency', detail: { dependencies: ['@forgeax/engine'] } },
+    });
+  });
+
+  it('classifies immutable file:*.tgz archives separately from mutable local bindings and avoids walking transitive node_modules on the archive fast path', async () => {
+    const { isMutableLocalDependencySpecifier } = await import('../run-snapshot.js');
+    expect(isMutableLocalDependencySpecifier('workspace:*')).toBe(true);
+    expect(isMutableLocalDependencySpecifier('link:../pkg')).toBe(true);
+    expect(isMutableLocalDependencySpecifier('file:../dir-pkg')).toBe(true);
+    expect(isMutableLocalDependencySpecifier('file:../forgeax-engine-0.8.0.tgz')).toBe(false);
+    expect(isMutableLocalDependencySpecifier('file:../forgeax-engine-0.8.0.tar.gz')).toBe(false);
+    expect(isMutableLocalDependencySpecifier('^0.8.0')).toBe(false);
+
+    const classified = classifyProjectLocalDependencies({
+      dependencies: {
+        '@forgeax/engine': 'file:../engine/forgeax-engine-0.8.0.tgz',
+        'local-dir': 'file:../local-dir',
+        'ws-pkg': 'workspace:*',
+        'linked-pkg': 'link:../linked-pkg',
+        'registry-pkg': '^1.2.3',
+      },
+      devDependencies: {
+        'archive-dev': 'file:../tools.tar.gz',
+      },
+    });
+    expect(classified).toEqual({
+      all: ['@forgeax/engine', 'archive-dev', 'linked-pkg', 'local-dir', 'ws-pkg'],
+      mutable: ['linked-pkg', 'local-dir', 'ws-pkg'],
+      archives: ['@forgeax/engine', 'archive-dev'],
+    });
+
+    // Verify the immutable archive fast path in doctorCommand succeeds without walking transitive
+    // node_modules packages (a transitive dependency declared by @forgeax/engine that is intentionally
+    // absent on disk would fail a full transitive snapshot walk, whereas direct archive verification
+    // validates the sealed tarball SHA-512 integrity, version, virtual-store placement, and exports).
+    const sdk = await sdkFixture(false);
+    const project = sdk.template;
+    const tarballDir = resolve(project, '..', 'engine-fastpath');
+    const tarballPath = resolve(tarballDir, 'forgeax-engine-0.8.0.tgz');
+    const specifier = 'file:../engine-fastpath/forgeax-engine-0.8.0.tgz';
+    const archiveBytes = Buffer.from('sealed-fastpath-tarball-payload');
+    const integrity = `sha512-${createHash('sha512').update(archiveBytes).digest('base64')}`;
+    await mkdir(tarballDir, { recursive: true });
+    await writeFile(tarballPath, archiveBytes);
+
+    const storeEntry = '@forgeax+engine@file+..+engine-fastpath+forgeax-engine-0.8.0.tgz';
+    const installedEngine = resolve(
+      project,
+      'node_modules',
+      '.pnpm',
+      storeEntry,
+      'node_modules',
+      '@forgeax',
+      'engine',
+    );
+    await mkdir(resolve(installedEngine, 'dist'), { recursive: true });
+    await writeFile(
+      resolve(installedEngine, 'package.json'),
+      `${JSON.stringify({
+        name: '@forgeax/engine',
+        version: '0.8.0',
+        main: './dist/index.mjs',
+        dependencies: { 'transitive-unwalked-pkg': '^1.0.0' },
+      })}\n`,
+    );
+    await writeFile(resolve(installedEngine, 'dist', 'index.mjs'), 'export const ok = true;\n');
+    await mkdir(resolve(project, 'node_modules', '@forgeax'), { recursive: true });
+    await symlink(
+      installedEngine,
+      resolve(project, 'node_modules', '@forgeax', 'engine'),
+      'junction',
+    );
+    await writeFile(
+      resolve(project, 'package.json'),
+      `${JSON.stringify({
+        name: 'tarball-fastpath-game',
+        version: '0.0.0',
+        packageManager: 'pnpm@12.15.0',
+        dependencies: { '@forgeax/engine': specifier },
+      })}\n`,
+    );
+    const lockYaml = [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@forgeax/engine':",
+      `        specifier: ${specifier}`,
+      `        version: ${specifier}`,
+      'packages:',
+      `  '@forgeax/engine@${specifier}':`,
+      `    resolution: {integrity: ${integrity}, tarball: ${specifier}}`,
+      '    version: 0.8.0',
+      'snapshots:',
+      `  '@forgeax/engine@${specifier}': {}`,
+      '',
+    ].join('\n');
+    await writeFile(resolve(project, 'pnpm-lock.yaml'), lockYaml);
+    await writeFile(resolve(project, 'node_modules', '.pnpm', 'lock.yaml'), lockYaml);
+    await writeWorkspaceInstallState(project, [project], []);
+    await writeFile(
+      resolve(project, 'node_modules', '.modules.yaml'),
+      [
+        'packageManager: pnpm@12.15.0',
+        'virtualStoreDir: .pnpm',
+        'virtualStoreDirMaxLength: 120',
+        '',
+      ].join('\n'),
+    );
+
+    const fastResult = await doctorCommand({ root: project });
+    expect(fastResult).toMatchObject({
+      ok: true,
+      value: { workspaceDependencies: ['@forgeax/engine'] },
     });
   });
 

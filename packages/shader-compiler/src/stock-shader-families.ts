@@ -67,19 +67,6 @@ export function stockShaderVariants(
     return projectStandardPbrFamily(source);
   }
   if (
-    fileName === 'water-info-raster.wgsl' &&
-    /^#ifdef WATER_INFO_FLOW$/m.test(source) &&
-    !/^\s*#define_import_path\s/m.test(source)
-  ) {
-    const project = (flow: boolean) =>
-      projectShaderConditionals(source, { WATER_INFO_FLOW: flow }, ['WATER_INFO_FLOW']);
-    const depth = project(false);
-    return (['water', 'ground', 'dilation'] as const).map((side) => ({
-      fileName: `water-info-raster-${side}.wgsl`,
-      source: `#define_import_path forgeax_material::water_info_raster_${side}\n${side === 'water' ? project(true) : depth}`,
-    }));
-  }
-  if (
     fileName === 'depth-of-field.wgsl' &&
     /^#ifndef DOF_MSAA$/m.test(source) &&
     /^#define_import_path forgeax_view::depth_of_field_msaa$/m.test(source)

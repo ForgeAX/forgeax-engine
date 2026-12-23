@@ -1,26 +1,63 @@
 import { err, ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import type { WaterBodySnapshot, WaterQueryResult } from '../contracts.js';
-import {
-  selectWaterView,
-  WATER_VIEW_ENTER_OFFSET_M,
-  WATER_VIEW_EXIT_OFFSET_M,
-  type WaterViewInput,
-} from '../view-state.js';
+import { selectWaterView, type WaterViewInput } from '../view-state.js';
 
 const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+const RIVER_POINTS = [
+  {
+    inputKey: 0,
+    positionM: [0, 12, -20] as const,
+    arriveTangentM: [0, 0, 40] as const,
+    leaveTangentM: [0, 0, 40] as const,
+    up: [0, 1, 0] as const,
+    rollAngle: 0,
+    angleUnit: 'degrees' as const,
+    widthM: 20,
+    depthM: 6,
+    velocityMPerSec: 1,
+    audioIntensity: 0,
+  },
+  {
+    inputKey: 1,
+    positionM: [0, 12, 20] as const,
+    arriveTangentM: [0, 0, 40] as const,
+    leaveTangentM: [0, 0, 40] as const,
+    up: [0, 1, 0] as const,
+    rollAngle: 0,
+    angleUnit: 'degrees' as const,
+    widthM: 20,
+    depthM: 6,
+    velocityMPerSec: 1,
+    audioIntensity: 0,
+  },
+];
 
 function makeBody(
   guid: string,
   overrides: Partial<WaterBodySnapshot['asset']> = {},
   worldMatrixM: readonly number[] = IDENTITY,
 ): WaterBodySnapshot {
+  const bodyType = overrides.type ?? 'lake';
+  const defaultCollision: WaterBodySnapshot['asset']['collision'] =
+    bodyType === 'ocean'
+      ? {
+          type: 'ocean-volume',
+          enabled: true,
+          collisionHalfExtentsM: [20, 20],
+          collisionHalfHeightM: 10,
+        }
+      : bodyType === 'river'
+        ? { type: 'river-prism', enabled: true, channelDepthM: 6 }
+        : { type: 'lake-volume', enabled: true, channelDepthM: 8 };
   return {
     guid,
     sourceAssetGuid: guid,
     worldMatrixM,
     sourceVersion: '1',
     sceneGeneration: 3,
+    collisionGeneration: 1,
     exclusionVolumes: [],
     binding: { kind: 'zone-unbound', retryOnCatalogChange: true },
     dependencies: [],
@@ -29,12 +66,12 @@ function makeBody(
       kind: 'water-body',
       type: 'lake',
       baseHeightM: 10,
+      channelDepthM: 8,
       overlapPriority: 1,
-      maxWaveHeightM: 0.4,
       surfaceMaterialGuid: '00000000-0000-7000-8000-000000000001',
       underwaterPostProcessMaterialGuid: '00000000-0000-7000-8000-000000000009',
       flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-      collision: { type: 'none', enabled: false },
+      collision: defaultCollision,
       queryFootprint: [
         [-20, -20],
         [20, -20],
@@ -75,7 +112,7 @@ function makeQueryResult(
     adjustedFlags: 0,
     valid: new Set(['location', 'immersion', 'waves']),
     surfaceM: [0, surfaceY, 0],
-    locationM: [0, surfaceY, 0],
+    locationM: [0, surfaceY - waveHeightM, 0],
     immersionM: surfaceY - camY,
     excluded: false,
     source: 'plane',
@@ -89,13 +126,11 @@ function makeQueryResult(
   };
 }
 
-describe('selectWaterView zero-FFI geometric camera underwater & Split-Lens state', () => {
+describe('selectWaterView zero-FFI stateless camera underwater & Split-Lens selection', () => {
   it('culls out-of-bounds XZ points, concave bays, and island holes before querying', () => {
     const queryBody = vi.fn(() =>
       err({ code: 'body-unregistered' as const, expected: 'none', hint: 'none' }),
     );
-    // L-shaped bay inside [-20, 20]^2 AABB with dry land in the upper-right quadrant (x > 0, z > 0)
-    // and an island hole at [-12, -8] x [-12, -8].
     const concaveBay = makeBody('bay-concave', {
       queryFootprint: [
         [-20, -20],
@@ -117,10 +152,10 @@ describe('selectWaterView zero-FFI geometric camera underwater & Split-Lens stat
           ],
           holes: [
             [
-              [-12, -12],
-              [-8, -12],
-              [-8, -8],
-              [-12, -8],
+              [-14, -14],
+              [-6, -14],
+              [-6, -6],
+              [-14, -6],
             ],
           ],
         },
@@ -128,9 +163,9 @@ describe('selectWaterView zero-FFI geometric camera underwater & Split-Lens stat
     });
 
     for (const dryPoint of [
-      [50, 5, 0], // outside AABB
-      [10, 5, 10], // inside AABB, outside L-shaped polygon
-      [-10, 5, -10], // inside outer polygon, inside island hole
+      [50, 5, 0],
+      [10, 5, 10],
+      [-10, 5, -10],
     ] as const) {
       const state = selectWaterView({
         view: makeView(dryPoint),
@@ -140,96 +175,143 @@ describe('selectWaterView zero-FFI geometric camera underwater & Split-Lens stat
       }).unwrap();
       expect(state.visualPpActive).toBe(false);
       expect(state.audioUnderwater).toBe(false);
-      expect(state.intersection).toBe('none');
+      expect(state.intersection).toBe('above-water');
     }
     expect(queryBody).not.toHaveBeenCalled();
   });
 
-  it('activates visualPpActive on Split-Lens near-plane intersection while keeping audioUnderwater gated on submersion', () => {
-    const body = makeBody('ocean-main');
+  it('activates stateless visualPpActive inside the wave/10cm fudge box while keeping audioUnderwater gated on submersion', () => {
+    const body = makeBody('ocean-main', {
+      type: 'ocean',
+      oceanExtentM: [40, 40],
+      waveSetGuid: '00000000-0000-7000-8000-000000000099',
+    });
     const surfaceY = 10.2;
+    const maxWaveHeightM = 0.4;
     const nearRadiusM = 0.06;
     const queryBody = (_guid: string, query: { positionM: readonly [number, number, number] }) =>
-      ok(makeQueryResult('ocean-main', surfaceY, query.positionM[1], 0.2, 0.4));
+      ok(makeQueryResult('ocean-main', surfaceY, query.positionM[1], 0.2, maxWaveHeightM));
 
-    // Above +nearPlaneCornerDistanceM -> camera frustum completely above water
+    // Above collision sweep trace distance (10.0 + 1.0m = 11.0m) -> completely dry
     const aboveFrustum = selectWaterView({
-      view: makeView([0, surfaceY + nearRadiusM + 0.02, 0], nearRadiusM),
+      view: makeView([0, 11.2, 0], nearRadiusM),
       sceneGeneration: 3,
       bodies: [body],
-      previouslyUnderwater: false,
       queryBody,
     }).unwrap();
     expect(aboveFrustum.visualPpActive).toBe(false);
     expect(aboveFrustum.audioUnderwater).toBe(false);
+    expect(aboveFrustum.intersection).toBe('above-water');
+    expect(aboveFrustum.selectedBody).toBeUndefined();
 
-    // Split-Lens (+0.03m <= +0.06m): near plane slices water -> visualPpActive true, audioUnderwater false!
+    // Split-Lens / fudge box (+0.03m above surface, immersion <= 0 but inside wave/10cm box): visualPpActive true, audioUnderwater false
     const splitLens = selectWaterView({
       view: makeView([0, surfaceY + 0.03, 0], nearRadiusM),
       sceneGeneration: 3,
       bodies: [body],
-      previouslyUnderwater: false,
       queryBody,
     }).unwrap();
     expect(splitLens.visualPpActive).toBe(true);
     expect(splitLens.audioUnderwater).toBe(false);
+    expect(splitLens.depthUnderwaterM).toBeLessThanOrEqual(0);
+    expect(splitLens.intersection).toBe('possibly-intersecting');
     expect(splitLens.selectedBody).toBe('ocean-main');
 
-    // Camera center submerged (-0.08m < 0) -> both visualPpActive and audioUnderwater true
+    // Camera center submerged (-0.08m below surface) -> both visualPpActive and audioUnderwater true
     const submerged = selectWaterView({
-      view: makeView([0, surfaceY + WATER_VIEW_ENTER_OFFSET_M, 0], nearRadiusM),
+      view: makeView([0, surfaceY - 0.08, 0], nearRadiusM),
       sceneGeneration: 3,
       bodies: [body],
-      previouslyUnderwater: false,
       queryBody,
     }).unwrap();
     expect(submerged.visualPpActive).toBe(true);
     expect(submerged.audioUnderwater).toBe(true);
+    expect(submerged.depthUnderwaterM).toBeCloseTo(0.08, 5);
 
-    // Exit hysteresis holds below nearRadiusM + WATER_VIEW_EXIT_OFFSET_M (+0.11m) and exits at +0.11m
-    const heldNearExit = selectWaterView({
-      view: makeView([0, surfaceY + nearRadiusM + 0.03, 0], nearRadiusM),
+    // Flat calm body (maxWaveHeightM = 0): 10cm (0.10m) box activates at +0.08m and deactivates statelessly at +0.12m
+    const calmLake = makeBody('calm-lake');
+    const calmQuery = (_guid: string, query: { positionM: readonly [number, number, number] }) =>
+      ok(makeQueryResult('calm-lake', 10, query.positionM[1], 0, 0));
+    const inside10cm = selectWaterView({
+      view: makeView([0, 10.08, 0], nearRadiusM),
       sceneGeneration: 3,
-      bodies: [body],
-      previouslyUnderwater: true,
-      queryBody,
+      bodies: [calmLake],
+      queryBody: calmQuery,
     }).unwrap();
-    expect(heldNearExit.visualPpActive).toBe(true);
+    expect(inside10cm.visualPpActive).toBe(true);
+    expect(inside10cm.audioUnderwater).toBe(false);
 
-    const exited = selectWaterView({
-      view: makeView([0, surfaceY + nearRadiusM + WATER_VIEW_EXIT_OFFSET_M, 0], nearRadiusM),
+    const outside10cm = selectWaterView({
+      view: makeView([0, 10.12, 0], nearRadiusM),
       sceneGeneration: 3,
-      bodies: [body],
-      previouslyUnderwater: true,
-      queryBody,
+      bodies: [calmLake],
+      queryBody: calmQuery,
     }).unwrap();
-    expect(exited.visualPpActive).toBe(false);
-    expect(exited.selectedBody).toBeUndefined();
+    expect(outside10cm.visualPpActive).toBe(false);
+    expect(outside10cm.selectedBody).toBeUndefined();
   });
 
-  it('selects the highest overlapping water surface and skips hidden or excluded bodies', () => {
-    const lowLake = makeBody('lake-low', { overlapPriority: 10 });
+  it('orders candidates by HasWaves > overlapPriority > maxSurfaceY and skips hidden or excluded bodies', () => {
+    const lowLake = makeBody('lake-low', { overlapPriority: 1 });
     const highRiver = makeBody('river-high', {
-      overlapPriority: 1,
+      type: 'river',
+      baseHeightM: 12,
+      overlapPriority: 10,
+      spline: { closed: false, points: RIVER_POINTS },
       underwaterPostProcessMaterialGuid: '00000000-0000-7000-8000-00000000000a',
     });
+    const waveLake = makeBody('lake-waves', {
+      overlapPriority: 0,
+      waveSetGuid: '00000000-0000-7000-8000-000000000088',
+      underwaterPostProcessMaterialGuid: '00000000-0000-7000-8000-00000000000b',
+    });
     const hiddenTop = makeBody('hidden-top', {
+      overlapPriority: 100,
       renderOptions: { castShadow: false, receiveShadow: false, visible: false },
     });
 
-    const state = selectWaterView({
+    // At Y=9.5, waveLake (HasWaves=true, surface 10) outranks non-wave lake-low; highRiver (surface 12 > 10.4) is also enqueued,
+    // and first underwater hit in priority order (waveLake) locks selection.
+    const submergedBoth = selectWaterView({
       view: makeView([0, 9.5, 0]),
       sceneGeneration: 3,
-      bodies: [lowLake, highRiver, hiddenTop],
+      bodies: [lowLake, highRiver, waveLake, hiddenTop],
       queryBody: (guid, query) =>
-        ok(makeQueryResult(guid, guid === 'river-high' ? 12 : 10, query.positionM[1])),
+        ok(
+          makeQueryResult(
+            guid,
+            guid === 'river-high' ? 12 : 10,
+            query.positionM[1],
+            0,
+            guid === 'lake-waves' ? 0.4 : 0,
+          ),
+        ),
     }).unwrap();
-    expect(state.selectedBody).toBe('river-high');
-    expect(state.immersionDepthM).toBeCloseTo(2.5, 5);
-    expect(state.postProcess?.materialGuid).toBe('00000000-0000-7000-8000-00000000000a');
+    expect(submergedBoth.selectedBody).toBe('lake-waves');
+    expect(submergedBoth.postProcess?.materialGuid).toBe('00000000-0000-7000-8000-00000000000b');
+
+    // At Y=11.0 (above waveLake 10+0.4, inside river-high 12), river-high is selected while hiddenTop is skipped.
+    const elevatedRiver = selectWaterView({
+      view: makeView([0, 11.0, 0]),
+      sceneGeneration: 3,
+      bodies: [lowLake, highRiver, waveLake, hiddenTop],
+      queryBody: (guid, query) =>
+        ok(
+          makeQueryResult(
+            guid,
+            guid === 'river-high' ? 12 : 10,
+            query.positionM[1],
+            0,
+            guid === 'lake-waves' ? 0.4 : 0,
+          ),
+        ),
+    }).unwrap();
+    expect(elevatedRiver.selectedBody).toBe('river-high');
+    expect(elevatedRiver.depthUnderwaterM).toBeCloseTo(1.0, 5);
+    expect(elevatedRiver.postProcess?.materialGuid).toBe('00000000-0000-7000-8000-00000000000a');
   });
 
-  it('rejects invalid non-finite view inputs with water-view-input-invalid', () => {
+  it('rejects invalid non-finite view inputs with invalid-view', () => {
     const invalid = selectWaterView({
       view: makeView([0, Number.NaN, 0]),
       sceneGeneration: 1,
@@ -238,7 +320,7 @@ describe('selectWaterView zero-FFI geometric camera underwater & Split-Lens stat
     });
     expect(invalid).toMatchObject({
       ok: false,
-      error: { code: 'water-view-input-invalid' },
+      error: { code: 'invalid-view' },
     });
   });
 });

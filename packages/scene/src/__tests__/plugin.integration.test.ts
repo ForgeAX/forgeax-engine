@@ -2,15 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { describe, expect, it } from 'vitest';
-import {
-  ChildOf,
-  GlobalTransform,
-  sceneHierarchyPlugin,
-  scenePlugin,
-  Transform,
-  WaterBodyInstance,
-  WaterZoneInstance,
-} from '../index';
+import { ChildOf, GlobalTransform, sceneHierarchyPlugin, scenePlugin, Transform } from '../index';
 
 describe('scenePlugin', () => {
   it('installs propagation without render or animation capabilities', async () => {
@@ -31,28 +23,27 @@ describe('scenePlugin', () => {
     );
   });
 
-  it('registers water instance schemas for Scene-authored body and Zone bindings by default', async () => {
+  it('keeps scenePlugin decoupled from Water subsystem component schemas by default', async () => {
     const world = new World();
     const ctx = await createWorldContext(world, [scenePlugin()]);
     try {
-      expect(world.components.resolve(WaterBodyInstance.name)).toBe(WaterBodyInstance);
-      expect(world.components.resolve(WaterZoneInstance.name)).toBe(WaterZoneInstance);
-      expect(WaterBodyInstance.fields.body.type).toBe('asset<water-body>');
-      expect(WaterZoneInstance.fields.zone.type).toBe('asset<water-zone>');
+      expect(world.components.resolve('WaterBodyInstance')).toBeUndefined();
+      expect(world.components.resolve('WaterZoneInstance')).toBeUndefined();
+      expect(world.components.resolve('WaterContactProbeSet')).toBeUndefined();
     } finally {
       await ctx.fiber.dispose();
     }
   });
 
-  it('isolates water component registration when using sceneHierarchyPlugin or water: false', async () => {
-    for (const plugin of [sceneHierarchyPlugin(), scenePlugin({ water: false })]) {
+  it('isolates water component registration across sceneHierarchyPlugin and scenePlugin', async () => {
+    for (const plugin of [sceneHierarchyPlugin(), scenePlugin()]) {
       const world = new World();
       const ctx = await createWorldContext(world, [plugin]);
       try {
         expect(world.components.resolve(Transform.name)).toBe(Transform);
         expect(world.components.resolve(ChildOf.name)).toBe(ChildOf);
-        expect(world.components.resolve(WaterBodyInstance.name)).toBeUndefined();
-        expect(world.components.resolve(WaterZoneInstance.name)).toBeUndefined();
+        expect(world.components.resolve('WaterBodyInstance')).toBeUndefined();
+        expect(world.components.resolve('WaterZoneInstance')).toBeUndefined();
 
         const oldParent = world.spawn({ component: Transform, data: { pos: [10, 0, 0] } }).unwrap();
         const newParent = world.spawn({ component: Transform, data: { pos: [20, 0, 0] } }).unwrap();

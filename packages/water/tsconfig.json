@@ -13,10 +13,10 @@
   ],
   "exclude": [
     "src/**/__tests__/**",
-    "src/caustics.ts",
-    "src/caustics/**",
     "src/scene.ts",
-    "src/scene/**",
+    "src/scene/inspect-water-scene.ts",
+    "src/scene/water-buoyancy.ts",
+    "src/scene/water-scene-plugin.ts",
     "src/render.ts",
     "src/render/**",
     "src/app.ts"

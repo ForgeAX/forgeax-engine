@@ -94,6 +94,23 @@ pub struct JsThreadStats {
     pub total_encode_submit_us: f64,
     pub last_plan_us: f64,
     pub last_encode_submit_us: f64,
+    pub total_sync_gpu_us: f64,
+    pub total_encode_us: f64,
+    pub total_vello_ui_us: f64,
+    pub total_acquire_us: f64,
+    pub total_hal_encode_us: f64,
+    pub total_submit_us: f64,
+    pub total_present_us: f64,
+    pub total_gpu_wait_us: f64,
+    pub last_sync_gpu_us: f64,
+    pub last_encode_us: f64,
+    pub last_vello_ui_us: f64,
+    pub last_acquire_us: f64,
+    pub last_hal_encode_us: f64,
+    pub last_submit_us: f64,
+    pub last_present_us: f64,
+    pub last_gpu_wait_us: f64,
+    pub gpu_in_flight_count: u32,
     pub dirty_rows_uploaded: f64,
     pub dirty_range_writes: f64,
     pub material_uploads: f64,
@@ -622,8 +639,80 @@ impl NativeRenderKernelHandle {
     }
 
     #[napi(catch_unwind)]
+    pub fn set_scene_light_modifiers(
+        &self,
+        ies: u32,
+        cookie: u32,
+        sampler: u32,
+        info: u32,
+    ) -> Result<()> {
+        let opt = |id: u32| (id != 0).then_some(id);
+        self.rt()?
+            .set_scene_light_modifiers(opt(ies), opt(cookie), opt(sampler), opt(info))
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn set_scene_light_function_atlas(&self, atlas: u32, info: u32) -> Result<()> {
+        let opt = |id: u32| (id != 0).then_some(id);
+        self.rt()?
+            .set_scene_light_function_atlas(opt(atlas), opt(info))
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn set_scene_cloud_shadow(&self, map: u32) -> Result<()> {
+        self.rt()?
+            .set_scene_cloud_shadow((map != 0).then_some(map))
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn write_texture_layer(
+        &self,
+        id: u32,
+        mip_level: u32,
+        layer: u32,
+        bytes: Uint8Array,
+    ) -> Result<()> {
+        self.rt()?
+            .write_texture_layer(id, mip_level, layer, bytes.as_ref().to_vec())
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn supports_occlusion_draws(&self) -> Result<bool> {
+        self.rt()?.supports_occlusion_draws().map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn set_scene_bounds_enabled(&self, enabled: bool) -> Result<()> {
+        self.rt()?.set_scene_bounds_enabled(enabled).map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn scene_bounds_bytes(&self) -> Result<f64> {
+        Ok(self.rt()?.scene_bounds_bytes().map_err(map_err)? as f64)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn set_scene_occlusion_draws_enabled(&self, enabled: bool) -> Result<()> {
+        self.rt()?.set_scene_occlusion_draws_enabled(enabled).map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn scene_occlusion_draws_bytes(&self) -> Result<f64> {
+        Ok(self.rt()?.scene_occlusion_draws_bytes().map_err(map_err)? as f64)
+    }
+
+    #[napi(catch_unwind)]
     pub fn supports_scene_4bgl(&self) -> Result<bool> {
         self.rt()?.supports_scene_4bgl().map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn supports_extended_lighting(&self) -> Result<bool> {
+        self.rt()?.supports_extended_lighting().map_err(map_err)
     }
 
     #[napi(catch_unwind)]
@@ -845,6 +934,23 @@ impl NativeRenderKernelHandle {
             total_encode_submit_us: s.total_encode_submit_us,
             last_plan_us: s.last_plan_us,
             last_encode_submit_us: s.last_encode_submit_us,
+            total_sync_gpu_us: s.total_sync_gpu_us,
+            total_encode_us: s.total_encode_us,
+            total_vello_ui_us: s.total_vello_ui_us,
+            total_acquire_us: s.total_acquire_us,
+            total_hal_encode_us: s.total_hal_encode_us,
+            total_submit_us: s.total_submit_us,
+            total_present_us: s.total_present_us,
+            total_gpu_wait_us: s.total_gpu_wait_us,
+            last_sync_gpu_us: s.last_sync_gpu_us,
+            last_encode_us: s.last_encode_us,
+            last_vello_ui_us: s.last_vello_ui_us,
+            last_acquire_us: s.last_acquire_us,
+            last_hal_encode_us: s.last_hal_encode_us,
+            last_submit_us: s.last_submit_us,
+            last_present_us: s.last_present_us,
+            last_gpu_wait_us: s.last_gpu_wait_us,
+            gpu_in_flight_count: s.gpu_in_flight_count,
             dirty_rows_uploaded: s.dirty_rows_uploaded as f64,
             dirty_range_writes: s.dirty_range_writes as f64,
             material_uploads: s.material_uploads as f64,

@@ -16,8 +16,11 @@ it('keeps the level scale of a visible asset when a deeper hierarchy enters the 
   const prepare = addRasterPass.mock.calls[0]?.[1].prepare;
   if (!prepare) throw new Error('Missing debug raster pass');
   const scales: number[] = [];
+  const tables: number[] = [];
+  const traversal: number[] = [];
   const resources = {
     writeUniform(bytes: Uint8Array) {
+      traversal.push(new DataView(bytes.buffer, bytes.byteOffset).getUint32(28, true));
       scales.push(new DataView(bytes.buffer, bytes.byteOffset).getUint32(12, true));
       return { offset: 0, length: bytes.length };
     },
@@ -25,7 +28,9 @@ it('keeps the level scale of a visible asset when a deeper hierarchy enters the 
       bindUniformSlice: vi.fn(),
       bindSceneObjects: vi.fn(),
       bindMeshVertexBuffer: vi.fn(),
-      bindBuffer: vi.fn(),
+      bindBuffer(binding: number, id: number) {
+        if (binding === 6) tables.push(id);
+      },
       finish: () => 1,
     }),
   };
@@ -36,12 +41,23 @@ it('keeps the level scale of a visible asset when a deeper hierarchy enters the 
     debugTriMetaBuffer: 2,
     debugMaxLodLevel: 3,
   };
-  for (const draws of [[draw], [draw, { ...draw, sceneRow: 1, debugMaxLodLevel: 8 }], [draw]]) {
+  for (const draws of [
+    [draw],
+    [draw, { ...draw, sceneRow: 1, drawPairBuffer: 4, debugMaxLodLevel: 8 }],
+    [draw],
+  ]) {
     const frame = {
       clusterLodMainPlan: {
         active: true,
         debugRasterShaderId: 1,
         draws,
+        dispatches: draws.map((d) => ({
+          drawPairsBuffer: d.drawPairBuffer,
+          emitDebugMeta: true,
+          debugBufferForEmit: d.drawPairBuffer + 1,
+          asset: { clustersBuffer: d.drawPairBuffer + 2 },
+          hierarchyTraverse: d.sceneRow === 1 ? {} : undefined,
+        })),
         maxLodLevel: Math.max(...draws.map((d) => d.debugMaxLodLevel)),
       },
     };
@@ -51,5 +67,7 @@ it('keeps the level scale of a visible asset when a deeper hierarchy enters the 
     );
   }
   // Each draw has a selected and fallback binding.
+  expect(tables).toEqual([3, 3, 3, 3, 6, 6, 3, 3]);
+  expect(traversal).toEqual([0, 0, 0, 0, 1, 1, 0, 0]);
   expect(scales).toEqual([3, 3, 3, 3, 8, 8, 3, 3]);
 });

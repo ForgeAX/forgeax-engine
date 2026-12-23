@@ -1,87 +1,74 @@
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
+import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { WaterContent } from '../content.js';
 import {
-  buildWaterMaterialFamily,
+  WATER_CONTENT_TEXTURE_BINDINGS,
+  WaterContent,
+  waterContentMaterialSlots,
+} from '../content.js';
+import {
   buildWaterPackOutputs,
-  type WaterBodyInput,
-  type WaterWaveSetInput,
-  type WaterZoneInput,
-  waterMaterialFamilySlots,
+  createWaterMaterialAsset,
+  createWaterMaterialFamilyClosure,
+  WATER_MATERIAL_SOURCE_KEYS,
+  type WaterBodySourceInput,
+  type WaterWaveSetSourceInput,
+  type WaterZoneSourceInput,
 } from '../index.js';
 
-describe('Water UE-aligned authoring ergonomics & built-in content', () => {
+describe('Water authoring ergonomics & built-in content', () => {
   const pkgId = definePackageId('019fc0e7-2000-7000-8000-000000000001');
 
-  it('supports root staticSwitches, per-branch branchStaticSwitches, and branchValues without manual patching', () => {
-    const family = buildWaterMaterialFamily(
-      pkgId,
-      'material/water',
-      { roughness: 0.03 },
-      {
-        stockTextures: true,
-        staticSwitches: { waterSsr: false },
-        branchStaticSwitches: {
-          ocean: { waterSsr: true, waterRefraction: true },
-          far: { waterSsr: false, waterRefraction: false },
-        },
-        branchValues: {
-          far: { roughness: 0.09, distantNormalStrength: 0.22 },
-        },
+  it('supports closure staticSwitches and per-kind createWaterMaterialAsset overrides cleanly', () => {
+    const closure = createWaterMaterialFamilyClosure(pkgId, {
+      staticSwitches: {
+        waterBakedSimulation: false,
+        waterFluidSimulation: true,
+        waterOceanPatch: true,
       },
-    );
+    });
+    const ocean = closure.assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.ocean] as MaterialAsset;
+    const far = closure.assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.farMesh] as MaterialAsset;
+    expect(ocean.staticSwitches).toEqual({
+      waterBakedSimulation: false,
+      waterFluidSimulation: true,
+      waterOceanPatch: true,
+    });
+    expect(far.staticSwitches).toEqual({
+      waterBakedSimulation: false,
+      waterFluidSimulation: false,
+      waterOceanPatch: false,
+    });
 
-    expect(family.outputs['material/water/root']?.staticSwitches?.waterSsr).toBe(false);
-    expect(family.outputs['material/water/ocean']?.staticSwitches?.waterSsr).toBe(true);
-    expect(family.outputs['material/water/ocean']?.staticSwitches?.waterRefraction).toBe(true);
-    expect(family.outputs['material/water/far']?.staticSwitches?.waterSsr).toBe(false);
-    expect(family.outputs['material/water/far']?.staticSwitches?.waterRefraction).toBe(false);
-    expect(family.outputs['material/water/far']?.values?.roughness).toBe(0.09);
-    expect(family.outputs['material/water/far']?.values?.distantNormalStrength).toBe(0.22);
-    expect(family.outputs['material/water/ocean']?.values?.roughness).toBe(0.03);
-    expect(family.outputs['material/water/ocean']?.values?.waterNormalTexture).toBeDefined();
-
-    expect(() =>
-      buildWaterMaterialFamily(
-        pkgId,
-        'material/water',
-        {},
-        {
-          branchStaticSwitches: { ['nonexistent' as 'ocean']: { waterSsr: false } },
-        },
-      ),
-    ).toThrow(/branchStaticSwitches/);
-    expect(() =>
-      buildWaterMaterialFamily(
-        pkgId,
-        'material/water',
-        {},
-        {
-          branchValues: { ['nonexistent' as 'ocean']: { roughness: 0.1 } },
-        },
-      ),
-    ).toThrow(/branchValues/);
+    const customFar = createWaterMaterialAsset({
+      kind: 'far-mesh',
+      textures: WATER_CONTENT_TEXTURE_BINDINGS,
+      overrides: { waterRoughness: 0.09, distantNormalStrength: 0.22 },
+    });
+    expect(customFar.values?.waterRoughness).toBe(0.09);
+    expect(customFar.values?.distantNormalStrength).toBe(0.22);
+    expect(ocean.values?.waterNormalTexture).toBeDefined();
   });
 
-  it('accepts WaterContent.materials directly in waterMaterialFamilySlots', () => {
-    const slots = waterMaterialFamilySlots(WaterContent.materials, 'ocean');
+  it('maps stock WaterContent material slots cleanly without retired lodMaterialGuid', () => {
+    const slots = waterContentMaterialSlots('ocean');
     expect(slots).toEqual({
       surfaceMaterialGuid: WaterContent.materials.ocean,
       waterInfoMaterialGuid: WaterContent.materials['water-info'],
-      lodMaterialGuid: WaterContent.materials['ocean-lod'],
       underwaterPostProcessMaterialGuid: WaterContent.materials.underwater,
     });
   });
 
-  it('cooks minimal UE-aligned WaterZoneInput, WaterWaveSetInput, and WaterBodyInput with automatic defaults', async () => {
+  it('cooks minimal WaterZoneSourceInput, WaterWaveSetSourceInput, and WaterBodySourceInput with automatic defaults', async () => {
     const guid = (k: string) => AssetGuid.format(AssetGuid.derive(pkgId, k));
-    const zone: WaterZoneInput = {
+    const zone: WaterZoneSourceInput = {
       kind: 'water-zone',
       extentM: { spanXM: 640, spanZM: 640 },
       farExtentM: { spanXM: 3200, spanZM: 3200 },
+      farWaterLevelM: 0,
       farOwnerBodyGuid: guid('body/ocean'),
     };
-    const waves: WaterWaveSetInput = {
+    const waves: WaterWaveSetSourceInput = {
       kind: 'water-wave-set',
       waveSource: {
         kind: 'generated',
@@ -89,7 +76,7 @@ describe('Water UE-aligned authoring ergonomics & built-in content', () => {
         generatorConfig: { count: 8, amplitudeMaxM: 0.12 },
       },
     };
-    const ocean: WaterBodyInput = {
+    const ocean: WaterBodySourceInput = {
       kind: 'water-body',
       type: 'ocean',
       zoneGuid: guid('zone/ocean'),
@@ -118,7 +105,6 @@ describe('Water UE-aligned authoring ergonomics & built-in content', () => {
       type: 'ocean',
       surfaceMaterialGuid: WaterContent.materials.ocean,
       waterInfoMaterialGuid: WaterContent.materials['water-info'],
-      lodMaterialGuid: WaterContent.materials['ocean-lod'],
       underwaterPostProcessMaterialGuid: WaterContent.materials.underwater,
       oceanExtentM: [640, 640],
     });

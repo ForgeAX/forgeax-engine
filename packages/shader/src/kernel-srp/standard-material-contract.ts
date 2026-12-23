@@ -862,8 +862,7 @@ export type KernelShadingModel =
   | 'eye'
   | 'depth'
   | 'distance'
-  | 'shadow-catcher'
-  | 'single-layer-water';
+  | 'shadow-catcher';
 
 const SHADING_MODEL_CODE_MAP: Readonly<Record<KernelShadingModel, number>> = {
   'default-lit': 0,
@@ -874,7 +873,6 @@ const SHADING_MODEL_CODE_MAP: Readonly<Record<KernelShadingModel, number>> = {
   'preintegrated-skin': 3,
   'subsurface-profile': 5,
   'two-sided-foliage': 6,
-  'single-layer-water': 10,
   'clear-coat': 11,
   cloth: 12,
   iridescence: 13,

@@ -1,4 +1,8 @@
-// River baked flow and surface normal texture codecs aligned with UE 5.8 ShallowWaterRiverActor.
+// Binary RGBA16Float / RGBA32Float BakedWaterSurfaceTexture & BakedWaterSurfaceNormalTexture codecs
+// for ShallowWaterRiver::Bake (ShallowWaterRiverActor.cpp:853-960).
+// Boundary note: Runtime WaterInfoTexture generation runs 100% on GPU (WaterInfoKernelFeature + WaterInfoMerge);
+// this module strictly decodes/encodes serialized ShallowWater baked simulation textures for CPU buoyancy/hydrology
+// queries (system.ts WaterBakedQueryGrid) when bReadBakedSim / headless baked river assets are loaded.
 import { halfFloat } from '@forgeax/engine-math';
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import { requireWaterValue, type Vec2, type WaterBakedQueryGrid } from './contracts.js';
@@ -71,35 +75,6 @@ function readRiverBakeSamples(
     samples[index] = sample;
   }
   return { format: texture.format, samples };
-}
-
-/** Encodes 4-channel river flow samples (heightOffsetM, depthM, vx, vz) into a TextureAsset. */
-export function encodeWaterRiverBakeTexture(
-  width: number,
-  height: number,
-  samples: Float32Array,
-  format: WaterRiverBakeFormat = 'rgba16float',
-): Result<TextureAsset, WaterRiverBakeDecodeError> {
-  if (!isAxisExtent(width) || !isAxisExtent(height) || samples.length !== width * height * 4) {
-    return err(INVALID_RIVER_BAKE);
-  }
-  const isFloat16 = format === 'rgba16float';
-  const data = new Uint8Array(width * height * (isFloat16 ? 8 : 16));
-  const view = new DataView(data.buffer);
-  for (let index = 0; index < samples.length; index++) {
-    const sample = requireWaterValue(samples[index]);
-    if (!Number.isFinite(sample) || (index % 4 === 1 && sample < 0)) return err(INVALID_RIVER_BAKE);
-    if (isFloat16) view.setUint16(index * 2, halfFloat.f32ToF16(sample), true);
-    else view.setFloat32(index * 4, sample, true);
-  }
-  return ok({
-    kind: 'texture',
-    shape: { viewDimension: '2d', extent: { width, height } },
-    format,
-    data,
-    colorSpace: 'linear',
-    mips: { kind: 'none' },
-  });
 }
 
 /** Decodes an RGBA16Float or RGBA32Float river flow TextureAsset into a WaterBakedQueryGrid. */

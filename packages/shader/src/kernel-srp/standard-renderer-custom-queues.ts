@@ -128,6 +128,15 @@ export function buildCustomShadowQueueEntry(
   };
 }
 
+function withFullSssColorFormats(
+  formats: readonly GPUTextureFormat[] | undefined,
+): readonly GPUTextureFormat[] | undefined {
+  if (formats === undefined || formats.length < 6 || formats[4] !== 'r32uint') return undefined;
+  const next = [...formats];
+  next[4] = 'rg32uint';
+  return next;
+}
+
 export function buildLazyDeferredGbufferQueueEntry(
   shaders: Map<KernelResourceKey, CachedCustomShaderRecord>,
   registerLazy: (
@@ -142,6 +151,36 @@ export function buildLazyDeferredGbufferQueueEntry(
   screenShadowKey: KernelResourceKey | undefined,
   skinned: boolean,
 ): KernelCustomDeferredGbufferQueue {
+  const resolveFullSssKey = (): KernelResourceKey | undefined => {
+    if (fullSssShaderKey !== undefined) return fullSssShaderKey;
+    const base = shaders.get(shaderKey);
+    const sssFormats = withFullSssColorFormats(base?.options.colorFormats);
+    if (base === undefined || sssFormats === undefined) return undefined;
+    const lazyKey = `${String(shaderKey)}:full-sss`;
+    if (!shaders.has(lazyKey)) {
+      const baseTemp = base.options.temporalVariant;
+      registerLazy(lazyKey, base.code, {
+        ...base.options,
+        colorFormats: sssFormats,
+        lazy: true,
+        ...(baseTemp === undefined
+          ? {}
+          : {
+              temporalVariant: {
+                key: `${String(baseTemp.key)}:full-sss`,
+                build: () => {
+                  const built = baseTemp.build();
+                  const tempSss = withFullSssColorFormats(built.options.colorFormats);
+                  return tempSss === undefined
+                    ? built
+                    : { ...built, options: { ...built.options, colorFormats: tempSss } };
+                },
+              },
+            }),
+      });
+    }
+    return lazyKey;
+  };
   const temporalId = (key: KernelResourceKey | undefined): ShaderProgramId | undefined => {
     const rec = key === undefined ? undefined : shaders.get(key);
     const variant = rec?.options.temporalVariant;
@@ -161,13 +200,10 @@ export function buildLazyDeferredGbufferQueueEntry(
     get shaderId(): ShaderProgramId {
       return shaders.get(shaderKey)?.shaderId ?? (0 as ShaderProgramId);
     },
-    ...(fullSssShaderKey === undefined
-      ? {}
-      : {
-          get fullSssShaderId(): ShaderProgramId | undefined {
-            return shaders.get(fullSssShaderKey)?.shaderId;
-          },
-        }),
+    get fullSssShaderId(): ShaderProgramId | undefined {
+      const key = resolveFullSssKey();
+      return key === undefined ? undefined : shaders.get(key)?.shaderId;
+    },
     ...(compactShaderKey === undefined
       ? {}
       : {
@@ -187,7 +223,7 @@ export function buildLazyDeferredGbufferQueueEntry(
         return temporalId(shaderKey) ?? (0 as ShaderProgramId);
       },
       get fullSssShaderId(): ShaderProgramId | undefined {
-        return temporalId(fullSssShaderKey);
+        return temporalId(resolveFullSssKey());
       },
       get compactShaderId(): ShaderProgramId | undefined {
         return temporalId(compactShaderKey);

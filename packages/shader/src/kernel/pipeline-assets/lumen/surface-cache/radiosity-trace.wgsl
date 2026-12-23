@@ -8,6 +8,7 @@
 //     * On miss: samples `lumen_sample_sky` (real sky visibility inside every card!).
 
 enable wgpu_ray_query;
+enable wgpu_binding_array;
 
 __FX_TPL_0__
 __FX_TPL_1__
@@ -38,8 +39,10 @@ struct ScCardTile {
   depth_min_max: u32,
 };
 
-@group(0) @binding(0) var<uniform> u_sc_dir: ScDirectUniforms;
-@group(0) @binding(1) var<uniform> u_lumen: LumenUniforms;
+// wgpu rejects implicit layouts that mix var<uniform> and binding_array in the same bind group;
+// the kernel uniform ring buffer has STORAGE usage so storage-read bindings work identically.
+@group(0) @binding(0) var<storage, read> u_sc_dir: ScDirectUniforms;
+@group(0) @binding(1) var<storage, read> u_lumen: LumenUniforms;
 @group(0) @binding(2) var scene_tlas: acceleration_structure;
 @group(0) @binding(3) var<storage, read> rt_instances: array<SceneRtInstance>;
 @group(0) @binding(4) var<storage, read> rt_triangles: array<SceneRtTriangle>;
@@ -57,6 +60,85 @@ struct ScCardTile {
 @group(0) @binding(16) var<storage, read_write> s_rad_probe_pos: array<vec4<f32>>;
 @group(0) @binding(17) var<storage, read_write> s_rad_probe_nrm: array<vec4<f32>>;
 @group(0) @binding(18) var<storage, read_write> s_rad_trace_rad: array<vec4<f32>>;
+@group(0) @binding(19) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
+@group(0) @binding(20) var s_rt_rep: sampler;
+
+const RAD_RT_TEX_TABLE_SIZE: u32 = 4096u;
+const RAD_RT_MAT_ALPHA_MASKED: u32 = 1u << 1u;
+const RAD_RT_MAT_FLIP_Y_BASE: u32 = 1u << 4u;
+const RAD_RT_MAT_HAS_ALPHA_TEX: u32 = 1u << 6u;
+
+fn rad_rt_mirror_coord(c: f32) -> f32 {
+  return 1.0 - abs(fract(c * 0.5) * 2.0 - 1.0);
+}
+
+fn rad_rt_sample_tex(slot: u32, uv: vec2<f32>, mf: u32) -> vec4<f32> {
+  let addr_u = (mf >> 16u) & 3u;
+  let addr_v = (mf >> 18u) & 3u;
+  if (addr_u == 0u && addr_v == 0u) {
+    return textureSampleLevel(t_rt_textures[slot], s_rt_rep, uv, 0.0);
+  }
+  if (addr_u != 0u && addr_v != 0u) {
+    let su = select(uv.x, rad_rt_mirror_coord(uv.x), addr_u == 2u);
+    let sv = select(uv.y, rad_rt_mirror_coord(uv.y), addr_v == 2u);
+    return textureSampleLevel(t_rt_textures[slot], s_lin, vec2<f32>(su, sv), 0.0);
+  }
+  let dims = vec2<f32>(max(textureDimensions(t_rt_textures[slot], 0), vec2<u32>(1u)));
+  let half_px = min(vec2<f32>(0.5) / dims, vec2<f32>(0.499));
+  var su = uv.x;
+  var sv = uv.y;
+  if (addr_u == 1u) {
+    su = clamp(su, half_px.x, 1.0 - half_px.x);
+  } else if (addr_u == 2u) {
+    su = clamp(rad_rt_mirror_coord(su), half_px.x, 1.0 - half_px.x);
+  }
+  if (addr_v == 1u) {
+    sv = clamp(sv, half_px.y, 1.0 - half_px.y);
+  } else if (addr_v == 2u) {
+    sv = clamp(rad_rt_mirror_coord(sv), half_px.y, 1.0 - half_px.y);
+  }
+  return textureSampleLevel(t_rt_textures[slot], s_rt_rep, vec2<f32>(su, sv), 0.0);
+}
+
+fn rad_rt_eval_alpha(inst_idx: u32, prim_idx: u32, bary: vec2<f32>, tri_len: u32) -> bool {
+  if (inst_idx >= arrayLength(&rt_instances)) {
+    return true;
+  }
+  let inst = rt_instances[inst_idx];
+  let mf = inst.geom.z;
+  if ((mf & RAD_RT_MAT_ALPHA_MASKED) == 0u) {
+    return true;
+  }
+  var uv = vec2<f32>(0.5, 0.5);
+  let tri_off = inst.geom.x;
+  if (prim_idx < inst.geom.y && (tri_off + prim_idx) < tri_len) {
+    let tri = rt_triangles[tri_off + prim_idx];
+    let uv0 = vec2<f32>(bitcast<f32>(tri.w0.x), bitcast<f32>(tri.w0.y));
+    let uv1 = vec2<f32>(bitcast<f32>(tri.w0.z), bitcast<f32>(tri.w0.w));
+    let uv2 = vec2<f32>(bitcast<f32>(tri.w1.x), bitcast<f32>(tri.w1.y));
+    uv = uv0 * (1.0 - bary.x - bary.y) + uv1 * bary.x + uv2 * bary.y;
+  }
+  let m_uv = vec2<f32>(
+    inst.uv_xform0.x * uv.x + inst.uv_xform0.z * uv.y + inst.uv_xform1.x,
+    inst.uv_xform0.y * uv.x + inst.uv_xform0.w * uv.y + inst.uv_xform1.y,
+  );
+  var alpha = 1.0;
+  let base_slot = inst.tex_slots.x & 0xffffu;
+  if (base_slot < RAD_RT_TEX_TABLE_SIZE) {
+    let uv_b = select(m_uv, vec2<f32>(m_uv.x, 1.0 - m_uv.y), (mf & RAD_RT_MAT_FLIP_Y_BASE) != 0u);
+    alpha *= rad_rt_sample_tex(base_slot, uv_b, mf).a;
+  }
+  if ((mf & RAD_RT_MAT_HAS_ALPHA_TEX) != 0u) {
+    let a_slot = inst.tex_slots.z & 0xffffu;
+    if (a_slot < RAD_RT_TEX_TABLE_SIZE) {
+      let uv_a = select(m_uv, vec2<f32>(m_uv.x, 1.0 - m_uv.y), ((mf >> 12u) & 1u) != 0u);
+      let raw_a = rad_rt_sample_tex(a_slot, uv_a, mf);
+      let ch = inst.geom.w & 3u;
+      alpha *= select(select(raw_a.r, raw_a.g, ch == 1u), select(raw_a.b, raw_a.a, ch == 3u), ch >= 2u);
+    }
+  }
+  return alpha > inst.uv_xform1.w;
+}
 
 fn rad_card_world_axes(card: GpuCardData) -> mat3x3<f32> {
   // GpuCardData stores WorldToLocalRot rows = [AxisX, AxisY, AxisZ] transposed,
@@ -234,14 +316,29 @@ fn cs_main(
   let max_dist = max(u_lumen.cam_pos_maxdist.w, 32.0);
 
   var rq: ray_query;
-  // RAY_FLAG_FORCE_OPAQUE (0x01): keep backface evaluation in WGSL below (lines 264-276) so
-  // single-sided backface blocking and double-sided meshes behave identically across Metal and DX12.
+  // UE 5.9.0 LumenRadiosityHardwareRayTracing: allow non-opaque alpha-masked candidate testing
+  // (opaque BLASes bypass candidate loop in hardware) while keeping backface evaluation in WGSL
+  // below so single-sided backface blocking and double-sided meshes match across Metal and DX12.
   rayQueryInitialize(
     &rq,
     scene_tlas,
-    RayDesc(0x01u, 0x03u, 0.005, max_dist, ray_origin, ray_dir),
+    RayDesc(0x00u, 0x03u, 0.005, max_dist, ray_origin, ray_dir),
   );
-  rayQueryProceed(&rq);
+  let tri_len = arrayLength(&rt_triangles);
+  var steps = 0u;
+  while (rayQueryProceed(&rq)) {
+    steps += 1u;
+    if (steps > 12u) {
+      rayQueryConfirmIntersection(&rq);
+      break;
+    }
+    let cand = rayQueryGetCandidateIntersection(&rq);
+    if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+      if (rad_rt_eval_alpha(cand.instance_custom_data, cand.primitive_index, cand.barycentrics, tri_len)) {
+        rayQueryConfirmIntersection(&rq);
+      }
+    }
+  }
   let hit = rayQueryGetCommittedIntersection(&rq);
 
   var rad = vec3<f32>(0.0);

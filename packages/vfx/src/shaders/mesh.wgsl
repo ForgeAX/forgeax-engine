@@ -1,6 +1,7 @@
 #define_import_path forgeax::vfx-render.particles.mesh
 #pragma variant_axis ATMOSPHERE_AVAILABLE
 #import forgeax_vfx::mesh_vertex::{ParticleMeshOutput, meshVertex, meshSurface}
+#import forgeax_view::common::{view, viewPreExposure}
 #import forgeax_material::standard_surface::{StandardSurfaceFactors, evaluateStandardSurface, material}
 #import forgeax_material::standard_surface::{materialTextureFilteringWitness}
 
@@ -39,10 +40,11 @@ fn vs_main(input: VertexInput) -> ParticleMeshOutput {
 @fragment
 fn fs_main(input: ParticleMeshOutput) -> @location(0) vec4<f32> {
   let surface = meshSurface(input);
-  return evaluateStandardSurface(surface, StandardSurfaceFactors(
+  let out = evaluateStandardSurface(surface, StandardSurfaceFactors(
     input.color * material.baseColor, material.metallic, material.roughness,
     material.emissive, material.emissiveIntensity,
     material.clearcoat, material.clearcoatRoughness,
     input.render_controls.x != 0.0, input.render_controls.y != 0.0,
   )).color;
+  return vec4<f32>(out.rgb * viewPreExposure(view), out.a);
 }

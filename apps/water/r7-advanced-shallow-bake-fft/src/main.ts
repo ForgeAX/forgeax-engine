@@ -19,13 +19,17 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine/render';
-import { Transform, WaterBodyInstance, WaterZoneInstance } from '@forgeax/engine/scene';
+import { Transform } from '@forgeax/engine/scene';
+import {
+  WATER_OCEAN_FFT_RESOURCE,
+  WaterBodyInstance,
+  WaterZoneInstance,
+} from '@forgeax/engine/water';
 import { Terrain } from '@forgeax/engine/terrain';
 import type { WaterAdvancedSimulationSource } from '@forgeax/engine/types';
 import { appWater } from '@forgeax/engine/water/app';
 import {
   WATER_OCEAN_FFT_KERNEL_FEATURE,
-  WATER_OCEAN_FFT_RESOURCE,
   type WaterOceanFftConfig,
 } from '@forgeax/engine/water/render';
 import { WaterSceneReconcile } from '@forgeax/engine/water/scene';

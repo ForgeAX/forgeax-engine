@@ -87,6 +87,11 @@ import { type KernelError, ok, type Result } from '../errors.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { TextureId } from '../handles.js';
+import {
+  createSmaaKernelFeature,
+  type SmaaKernelFeatureHandle,
+  type SmaaKernelFeatureOptions,
+} from '../pipeline/features/smaa-feature.js';
 import type { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import {
   type CapsuleShadowFallbackReason,
@@ -139,6 +144,7 @@ export class KernelSrpFeatureSuite {
   morphGeometry: MorphGeometryKernelFeatureHandle | undefined;
   gtao: GtaoKernelFeatureHandle | undefined;
   ssr: SsrKernelFeatureHandle | undefined;
+  smaa: SmaaKernelFeatureHandle | undefined;
   taa: TaaKernelFeatureHandle | undefined;
   tsr: TsrKernelFeatureHandle | undefined;
   autoExposure: AutoExposureKernelFeatureHandle | undefined;
@@ -567,6 +573,31 @@ export class KernelSrpFeatureSuite {
       graphGeneration,
     };
   }
+  enableSmaa(o?: SmaaKernelFeatureOptions): Result<SmaaKernelFeatureHandle, KernelError> {
+    if (this.smaa) {
+      if (
+        o?.quality !== undefined ||
+        o?.edgeMode !== undefined ||
+        o?.subsampleIndices !== undefined
+      ) {
+        this.smaa.setParams({
+          quality: o.quality,
+          edgeMode: o.edgeMode,
+          subsampleIndices: o.subsampleIndices,
+        });
+      }
+      if (o?.enabled !== undefined) this.setFeatureEnabled(this.smaa.feature.name, o.enabled);
+      return ok(this.smaa);
+    }
+    const r = this.registerOwned(
+      createSmaaKernelFeature(this.assets, {
+        outputFormat: this.outputFormat,
+        ...o,
+      }),
+    );
+    if (r.ok) this.smaa = r.value;
+    return r;
+  }
   enableTaa(o?: TaaKernelFeatureOptions): Result<TaaKernelFeatureHandle, KernelError> {
     const r = this.registerOwned(
       createTaaKernelFeature(this.assets, {
@@ -730,15 +761,31 @@ export class KernelSrpFeatureSuite {
     return r;
   }
   enableVolumetricFog(o?: FroxelVolumetricFogFeatureOptions) {
-    const r = this.registerOwned(
-      createFroxelVolumetricFogFeature(this.assets, {
-        hdrFormat: this.hdrFormat,
-        supportsCompute: this.renderer.supportsCompute,
-        historyPool: o?.historyPool ?? this.ensureHistoryPool(),
-        ...o,
-      }),
-    );
-    if (r.ok) this.volumetricFog = r.value;
+    const cr = createFroxelVolumetricFogFeature(this.assets, {
+      hdrFormat: this.hdrFormat,
+      supportsCompute: this.renderer.supportsCompute,
+      historyPool: o?.historyPool ?? this.ensureHistoryPool(),
+      ...o,
+    });
+    if (!cr.ok) return cr;
+    const comp = this.renderer.registerFeature(cr.value.computeFeature);
+    if (!comp.ok) {
+      cr.value.dispose();
+      return comp;
+    }
+    const opComp = this.renderer.registerFeature(cr.value.opaqueCompositeFeature);
+    if (!opComp.ok) {
+      this.renderer.unregisterFeature(cr.value.computeFeature.name);
+      cr.value.dispose();
+      return opComp;
+    }
+    const r = this.registerOwned(cr);
+    if (!r.ok) {
+      this.renderer.unregisterFeature(cr.value.opaqueCompositeFeature.name);
+      this.renderer.unregisterFeature(cr.value.computeFeature.name);
+      return r;
+    }
+    this.volumetricFog = r.value;
     return r;
   }
   setFeatureEnabled(name: string, enabled: boolean): boolean {
@@ -764,6 +811,10 @@ export class KernelSrpFeatureSuite {
       this.lumenActive = enabled;
       this.lumenFrameObserved = false;
     }
+    if (this.volumetricFog && name === this.volumetricFog.feature.name) {
+      this.renderer.setFeatureEnabled(this.volumetricFog.computeFeature.name, enabled);
+      this.renderer.setFeatureEnabled(this.volumetricFog.opaqueCompositeFeature.name, enabled);
+    }
     return this.renderer.setFeatureEnabled(name, enabled);
   }
   uninstallOwned(name: string): boolean {
@@ -786,8 +837,13 @@ export class KernelSrpFeatureSuite {
       if (this.gtao?.feature.name === name) this.gtao = undefined;
       if (this.atmosphere?.feature.name === name) this.atmosphere = undefined;
       if (this.ssr?.feature.name === name) this.ssr = undefined;
+      if (this.smaa?.feature.name === name) this.smaa = undefined;
       if (this.taa?.feature.name === name) [this.taa, this.taaFeatureActive] = [undefined, false];
-      if (this.volumetricFog?.feature.name === name) this.volumetricFog = undefined;
+      if (this.volumetricFog?.feature.name === name) {
+        this.renderer.unregisterFeature(this.volumetricFog.opaqueCompositeFeature.name);
+        this.renderer.unregisterFeature(this.volumetricFog.computeFeature.name);
+        this.volumetricFog = undefined;
+      }
       if (this.lumen?.feature.name === name) {
         [this.lumen, this.lumenActive, this.lumenFrameObserved] = [undefined, false, false];
       }
@@ -820,11 +876,14 @@ export class KernelSrpFeatureSuite {
     drs: boolean,
     getDraws: (emitMaterialClassification?: boolean) => SceneVelocityDrawItem[],
     gpuDriven = false,
+    preserveTemporalHistory = false,
   ): void {
     if (!active) {
       if (this.sceneVelocity && this.sceneVelocityEnabled) {
-        this.sceneVelocity.setActive(false);
-        this.sceneVelocity.setDraws([], false);
+        if (this.frameBatchDepth === 0 && !preserveTemporalHistory) {
+          this.sceneVelocity.setActive(false);
+          this.sceneVelocity.setDraws([], false);
+        }
         this.sceneVelocityEnabled = false;
         this.renderer.setFeatureEnabled(this.sceneVelocity.feature.name, false);
         this.renderer.setMotionBlurVelocityViewProvider(undefined);
@@ -978,8 +1037,8 @@ export class KernelSrpFeatureSuite {
       Math.max(1, Math.round(params.height * params.renderScale)),
     ];
     if (this.volumetricFog?.configureExtent(scaledW, scaledH)) {
-      this.renderer.setFeatureEnabled(this.volumetricFog.featureName, false);
-      this.renderer.setFeatureEnabled(this.volumetricFog.featureName, true);
+      this.setFeatureEnabled(this.volumetricFog.featureName, false);
+      this.setFeatureEnabled(this.volumetricFog.featureName, true);
     }
     return cam;
   }
@@ -1116,7 +1175,8 @@ export class KernelSrpFeatureSuite {
       if (submitEpochs) this.temporalSubmits.stageForBatch(submitEpochs);
       for (const p of executedPasses)
         if (!this.batchExecutedPassNames.includes(p)) this.batchExecutedPassNames.push(p);
-      this.pendingBatchNotifyStatus = status;
+      this.pendingBatchNotifyStatus =
+        this.pendingBatchNotifyStatus === 'pending-pipelines' ? 'pending-pipelines' : status;
     } else {
       this.batchExecutedPassNames.length = 0;
       this.temporalSubmits.commitImmediate(this.historyPool, submitEpochs);
@@ -1200,6 +1260,10 @@ export class KernelSrpFeatureSuite {
     this.atmosphere = undefined;
     this.morphGeometry = undefined;
     if (this.tsr) this.renderer.unregisterFeature(this.tsr.opaqueFeature.name);
+    if (this.volumetricFog) {
+      this.renderer.unregisterFeature(this.volumetricFog.opaqueCompositeFeature.name);
+      this.renderer.unregisterFeature(this.volumetricFog.computeFeature.name);
+    }
     this.shaftOcclusion = undefined;
     this.shaftBloom = undefined;
     [this.tsr, this.autoExposure, this.debugDraw, this.ssr, this.taa, this.volumetricFog] = [

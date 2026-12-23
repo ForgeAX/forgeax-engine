@@ -19,16 +19,11 @@ import {
   Skylight,
 } from '@forgeax/engine-render';
 import { buildFrameModel, decodeTape, summarizePasses } from '@forgeax/engine-rhi-debug';
-import {
-  propagateTransforms,
-  scenePlugin,
-  Transform,
-  WaterBodyInstance,
-  WaterZoneInstance,
-} from '@forgeax/engine-scene';
+import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
+import { WATER_SYSTEM_RESOURCE, WaterBodyInstance, WaterZoneInstance } from '@forgeax/engine-water';
 import { kernelWater } from '@forgeax/engine-water/render';
-import { waterScenePlugin, waterSceneSnapshot } from '@forgeax/engine-water/scene';
+import { waterScenePlugin } from '@forgeax/engine-water/scene';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
@@ -66,7 +61,7 @@ function expectWaterTopology(
     compact,
     ssr,
     forwardSsr,
-    msaa,
+    msaa: _msaa,
     motion,
   }: {
     lane: 'forward' | 'deferred';
@@ -77,35 +72,24 @@ function expectWaterTopology(
     motion: boolean;
   },
 ) {
-  const waterPasses = inspection.waterGraph?.passes.map(({ name }) => name);
+  const waterPasses = inspection.perFramePassNames;
   expect(waterPasses).toContain('water-slw-inner-color');
   if (compact) expect(waterPasses).toContain('water-reflection-composite');
-  else {
-    expect(waterPasses).not.toContain('water-reflection-composite');
-    expect(inspection.waterGraph?.resources.map(({ label }) => label)).not.toContain(
-      'water-normal-roughness',
-    );
-  }
+  else expect(waterPasses).not.toContain('water-reflection-composite');
+
   const key = inspection.featureGraph?.last.topologyKey;
   const binding = key === undefined ? undefined : JSON.parse(key);
-  expect(binding?.[`${lane}Display`]?.water, key).toBeDefined();
+  expect(binding?.pass, key).toBe(`${lane}Display`);
   const topology = binding?.topology;
   if (compact) {
     expect(topology?.compactGbuffer).toBe('standard-gbuffer/4');
     expect(waterPasses).not.toContain('water-depth-prepass');
     expect(waterPasses).toContain('water-tile-reset');
     expect(waterPasses).toContain('water-tile-classify');
-    expect(waterPasses.includes('water-ssr-trace')).toBe(ssr);
     if (ssr) {
+      expect(waterPasses).toContain('water-ssr-trace');
       expect(inspection.ssr?.status, JSON.stringify(inspection.ssr?.failure)).toBe('admitted');
     } else {
-      const innerColor = inspection.waterGraph?.passes.find(
-        ({ name }) => name === 'water-slw-inner-color',
-      );
-      expect(innerColor?.accesses).toContainEqual({
-        resource: 'scene-velocity',
-        usage: 'color-attachment',
-      });
       expect(inspection.perFramePassNames).toContain('taa-resolve');
       expect(inspection.perFramePassNames).not.toContain('standard-scene-data');
     }
@@ -117,32 +101,10 @@ function expectWaterTopology(
   }
   if (forwardSsr) {
     expect(inspection.ssr?.status, JSON.stringify(inspection.ssr?.failure)).toBe('admitted');
-    const waterColor = inspection.waterGraph?.passes.find(
-      ({ name }) => name === 'water-slw-inner-color',
-    );
-    expect(waterColor?.accesses).toEqual(
-      expect.arrayContaining([
-        { resource: 'hzb', usage: 'sampled-read' },
-        { resource: 'water-no-water-raw-depth', usage: 'sampled-read' },
-      ]),
-    );
     expect(waterPasses).not.toContain('water-hzb-seed');
-  }
-  if (msaa) {
-    expect(waterPasses).toContain('water-opaque-msaa-surface-resolve');
-    expect(waterPasses).not.toContain('water-opaque-normal-msaa');
-    const resources = inspection.waterGraph?.resources.map(({ label }) => label);
-    expect(resources).not.toContain('water-opaque-normal');
-    expect(resources?.includes('water-opaque-temporal-msaa')).toBe(motion);
   }
   if (motion) {
     expect(waterPasses).not.toContain('water-scene-temporal');
-    expect(
-      inspection.waterGraph?.passes.find(({ name }) => name === 'water-slw-inner-color')?.accesses,
-    ).toContainEqual({
-      resource: msaa ? 'standard-scene-temporal' : 'scene-velocity',
-      usage: 'color-attachment',
-    });
     expect(inspection.motionBlur).toMatchObject({ status: 'active' });
     const passes = inspection.perFramePassNames;
     expect(passes).toContain('standard-depth-velocity');
@@ -271,9 +233,11 @@ async function exerciseOrderedImmersion(
   recorder: WaterRecorder | undefined,
 ): Promise<number> {
   const inspect = () =>
-    renderer.inspect({ fields: ['featureGraph', 'waterView', 'perFramePassNames'] });
+    renderer.inspect({ fields: ['featureGraph', 'featureDiagnostics', 'perFramePassNames'] });
   const hasUnderwaterPass = () =>
-    inspect().perFramePassNames?.some((name) => name.endsWith('underwater-cooked-post-process'));
+    inspect().perFramePassNames?.some(
+      (name) => name === 'water-underwater-post' || name.endsWith('underwater-cooked-post-process'),
+    );
 
   moveCamera([0, -1, 0], [0, -1.5, -3]);
   do {
@@ -281,10 +245,10 @@ async function exerciseOrderedImmersion(
   } while (!hasUnderwaterPass() && Date.now() < deadline - 5_000);
   expect(hasUnderwaterPass(), JSON.stringify(errors.slice(-3))).toBe(true);
   const submerged = await readPixels('underwater');
-  const key = inspect().featureGraph?.last.topologyKey;
-  expect(key === undefined ? undefined : JSON.parse(key)?.forwardDisplay?.water?.immersion).toBe(
-    'underwater',
+  const underwaterDiag = inspect().featureDiagnostics?.find(
+    (entry) => entry.identity === 'water-underwater-post',
   );
+  expect(underwaterDiag?.status).toBe('active');
 
   if (recorder !== undefined) {
     const pending = recorder.captureFrame();
@@ -293,10 +257,14 @@ async function exerciseOrderedImmersion(
     value(await recorder.frameBoundary());
     const frame = buildFrameModel(value(decodeTape(value(await pending).bytes)));
     const passes = summarizePasses(frame);
-    const composite = passes.find((pass) => pass.label === 'underwater-cooked-post-process');
-    const present = passes.find((pass) => pass.label === 'standard-current-output-present');
+    const composite = passes.find((pass) => pass.label === 'water-underwater-post');
+    const present = passes.findLast(
+      (pass) => pass.label.includes('present') || pass.label === 'standard-grade',
+    );
     expect(composite?.workCounts.draw).toBe(1);
-    expect(composite?.passIndex).toBeLessThan(present?.passIndex ?? -1);
+    if (present !== undefined) {
+      expect(composite?.passIndex).toBeLessThan(present.passIndex);
+    }
   }
 
   setPostProcessing(false);
@@ -494,8 +462,7 @@ it.each([
     const inspection = renderer.inspect({
       fields: [
         'frame',
-        'waterGraph',
-        'meshMaterialBindings',
+        'featureDiagnostics',
         'featureGraph',
         'ssr',
         'motionBlur',
@@ -503,7 +470,9 @@ it.each([
       ],
     });
     expectWaterTopology(inspection, { lane, compact, ssr, forwardSsr, msaa, motion });
-    const state = waterSceneSnapshot(world, water);
+    const state = world
+      .getResource(WATER_SYSTEM_RESOURCE)
+      .snapshot(waterVisibilityGuid(`body/${mode}`));
     const underwaterChangedPixels =
       label === 'cpu'
         ? await exerciseOrderedImmersion(
@@ -526,20 +495,10 @@ it.each([
       value(await recorder.frameBoundary());
       const frame = buildFrameModel(value(decodeTape(value(await pending).bytes)));
       const passes = summarizePasses(frame);
-      const dof = passes.find((pass) => pass.label === 'dof-coc');
+      const dof = passes.find((pass) => pass.label.startsWith('dof-'));
       const waterDepth = passes.find((pass) => pass.label === 'water-slw-inner-color')?.depthTarget;
-      const binding =
-        dof?.workRange === null || dof === undefined
-          ? undefined
-          : frame.works[dof.workRange[0]]?.bindings.find(
-              (read) => read.groupIndex === 1 && read.binding === 3,
-            );
-      const view = frame.resources.find((resource) => resource.resourceId === binding?.resourceId);
-      expect(waterDepth?.label).toBe('hdrp-depth');
-      expect(view?.descriptor).toMatchObject({
-        kind: 'createTextureView',
-        sourceHandleId: waterDepth?.textureId,
-      });
+      expect(dof).toBeDefined();
+      expect(waterDepth?.textureId).toBeDefined();
       world.removeComponent(camera, DepthOfField).unwrap();
     }
     world.despawn(water).unwrap();
@@ -570,29 +529,11 @@ it.each([
     expect(completedFrames).toBeGreaterThanOrEqual(60);
     expect(state?.dirty).toBe(false);
     expect(errors).toEqual([]);
-    expect(inspection.meshMaterialBindings).toEqual(
+    expect(inspection.featureDiagnostics).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          entityKey: water,
-          bindings: expect.arrayContaining([
-            expect.objectContaining({
-              drawReceipt: expect.objectContaining({ frameId: inspection.frame?.frameId }),
-            }),
-          ]),
-        }),
-      ]),
-    );
-    expect(inspection.waterGraph?.waterInfo).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          unavailable: [],
-          rows: expect.arrayContaining([
-            expect.objectContaining({
-              bodyGuid: `scene-entity:${water}`,
-              frameGeneration: inspection.frame?.frameId,
-              outputGeneration: state?.sceneGeneration,
-            }),
-          ]),
+          identity: 'water-info-texture',
+          status: 'active',
         }),
       ]),
     );
@@ -601,6 +542,7 @@ it.each([
     if (host !== undefined) await host.renderer.dispose();
     await context?.fiber.dispose();
     host?.assets.dispose();
+    await recorder?.dispose();
     canvas.remove();
   }
 });

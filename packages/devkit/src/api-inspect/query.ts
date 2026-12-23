@@ -1,8 +1,22 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { type CommandResult, completeCommand, failCommand } from '../types.js';
+import {
+  BATCH_OMISSION_HINT,
+  condenseMultiLineJsDoc,
+  formatCompactComponentDeclaration,
+  packDeclarationWhitespace,
+  stripComponentFieldDocs,
+  stripJsDocComments,
+} from './compact.js';
+import { formatApiInspectOutput } from './format.js';
 import { facadeRank } from './index-cache.js';
 import {
+  BATCH_CONCISE_TARGET_CHARS,
+  BATCH_JSON_TARGET_CHARS,
+  BATCH_MAX_RELATED_DECL_CHARS,
+  BATCH_MAX_RELATED_TYPES,
+  type CachedComponentFields,
   type CompactFacadeSymbol,
   type IndexedAugmentationHit,
   type IndexedFacadeRecord,
@@ -60,6 +74,12 @@ const BUILTIN_TYPE_NAMES = new Set([
 export interface IndexStore {
   readonly fileTable: readonly string[];
   readonly files: readonly IndexedFileRecord[];
+  /** Cached ECS Component field defaults keyed by `${facade}::${rootSymbol}`. */
+  readonly componentDefaults?: Readonly<Record<string, CachedComponentFields>>;
+  /** Called once after a query when new Component defaults were extracted from runtime `.mjs`. */
+  readonly onComponentDefaultsExtracted?: (
+    updates: Readonly<Record<string, CachedComponentFields>>,
+  ) => void;
 }
 
 interface UnpackedSymbol {
@@ -81,6 +101,8 @@ function unpackSymbol(exportName: string, packed: CompactFacadeSymbol): Unpacked
 export class TextCache {
   private readonly cache = new Map<string, string | null>();
 
+  constructor(private readonly includeDocs = false) {}
+
   read(filePath: string): string | undefined {
     const existing = this.cache.get(filePath);
     if (existing !== undefined) return existing ?? undefined;
@@ -96,7 +118,8 @@ export class TextCache {
   slice(filePath: string, start: number, end: number): string | undefined {
     const text = this.read(filePath);
     if (text === undefined) return undefined;
-    const raw = text.slice(start, end).trim();
+    const rawText = text.slice(start, end).trim();
+    const raw = this.includeDocs ? rawText : stripJsDocComments(rawText);
     return raw.length > MAX_DECL_CHARS
       ? `${raw.slice(0, MAX_DECL_CHARS)}\n// ... (truncated)`
       : raw;
@@ -264,12 +287,34 @@ function resolveIdentifierInStore(
   return target ? sliceLocal(target.fileId, target.localName, store, textCache) : undefined;
 }
 
+interface RelatedTypeOptions {
+  readonly maxDepth: number;
+  readonly maxRelated: number;
+  readonly skipSecondary: boolean;
+  readonly maxDeclChars?: number;
+}
+
+const DEFAULT_RELATED_OPTIONS: RelatedTypeOptions = {
+  maxDepth: 4,
+  maxRelated: MAX_RELATED_TYPES,
+  skipSecondary: false,
+};
+
+const CONCISE_BATCH_RELATED_OPTIONS: RelatedTypeOptions = {
+  maxDepth: 1,
+  maxRelated: BATCH_MAX_RELATED_TYPES,
+  skipSecondary: true,
+  maxDeclChars: BATCH_MAX_RELATED_DECL_CHARS,
+};
+
 function resolveRelatedTypes(
   initialDecl: string,
   initialFileId: number,
   skipName: string,
   store: IndexStore,
   textCache: TextCache,
+  sharedEmitted?: Set<string>,
+  options: RelatedTypeOptions = DEFAULT_RELATED_OPTIONS,
 ): readonly string[] {
   const seen = new Set<string>([skipName]);
   const related: string[] = [];
@@ -287,7 +332,10 @@ function resolveRelatedTypes(
   const expand = (seeds: readonly TypeRef[], maxDepth: number): void => {
     const highQueue: QueueItem[] = [];
     const normalQueue: QueueItem[] = seeds.map((ref) => ({ ref, fileId: initialFileId, depth: 1 }));
-    while ((highQueue.length > 0 || normalQueue.length > 0) && related.length < MAX_RELATED_TYPES) {
+    while (
+      (highQueue.length > 0 || normalQueue.length > 0) &&
+      related.length < options.maxRelated
+    ) {
       const item = highQueue.shift() ?? normalQueue.shift();
       if (!item || seen.has(item.ref.name)) continue;
       seen.add(item.ref.name);
@@ -299,6 +347,13 @@ function resolveRelatedTypes(
         item.ref.ns,
       );
       if (!resolved) continue;
+      if (options.maxDeclChars !== undefined && resolved.text.length > options.maxDeclChars)
+        continue;
+      const emitKey = `${resolved.fileId}\0${item.ref.name}`;
+      if (sharedEmitted) {
+        if (sharedEmitted.has(emitKey)) continue;
+        sharedEmitted.add(emitKey);
+      }
       related.push(resolved.text);
       if (item.depth >= maxDepth) continue;
       const priorityRefs = collectPriorityTypeRefs(resolved.text);
@@ -316,21 +371,197 @@ function resolveRelatedTypes(
     }
   };
 
-  expand(collectReferencedTypes(primarySegment), 4);
-  if (secondarySegment && related.length < MAX_RELATED_TYPES) {
+  expand(collectReferencedTypes(primarySegment), options.maxDepth);
+  if (!options.skipSecondary && secondarySegment && related.length < options.maxRelated) {
     expand(collectReferencedTypes(secondarySegment), 1);
   }
   return related;
 }
 
+const COMPONENT_DECL_RE = /\bComponent<["'][^"']+["'],\s*\{/;
+
+function serializeComponentDefaultValue(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return { __forgeaxNum: 'NaN' };
+    if (!Number.isFinite(value)) return { __forgeaxNum: value > 0 ? 'Infinity' : '-Infinity' };
+    return Math.round(value * 1e6) / 1e6;
+  }
+  if (typeof value === 'boolean' || value === null || typeof value === 'string') return value;
+  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    const arr = Array.from(value as unknown as ArrayLike<number>);
+    if (arr.length <= 8) {
+      return arr.map((n) => serializeComponentDefaultValue(n));
+    }
+    return undefined;
+  }
+  if (
+    Array.isArray(value) &&
+    value.length <= 8 &&
+    value.every((v) => typeof v !== 'object' || v === null)
+  ) {
+    return value.map((v) => serializeComponentDefaultValue(v));
+  }
+  return undefined;
+}
+
+function hydrateComponentDefaultValue(value: unknown): unknown {
+  if (value !== null && typeof value === 'object') {
+    if (Array.isArray(value)) return value.map((item) => hydrateComponentDefaultValue(item));
+    const tag = (value as { readonly __forgeaxNum?: unknown }).__forgeaxNum;
+    if (tag === 'NaN') return Number.NaN;
+    if (tag === 'Infinity') return Number.POSITIVE_INFINITY;
+    if (tag === '-Infinity') return Number.NEGATIVE_INFINITY;
+  }
+  return value;
+}
+
+function hydrateComponentFields(fields: CachedComponentFields): CachedComponentFields {
+  const out: Record<string, { readonly default?: unknown }> = {};
+  for (const [name, spec] of Object.entries(fields)) {
+    out[name] = 'default' in spec ? { default: hydrateComponentDefaultValue(spec.default) } : spec;
+  }
+  return out;
+}
+
+function extractSerializableComponentFields(
+  fieldsObj: Record<string, { readonly default?: unknown }>,
+): CachedComponentFields {
+  const out: Record<string, { readonly default?: unknown }> = {};
+  for (const [name, spec] of Object.entries(fieldsObj)) {
+    if (spec === null || typeof spec !== 'object' || !('default' in spec)) continue;
+    const serialized = serializeComponentDefaultValue(spec.default);
+    if (serialized !== undefined) out[name] = { default: serialized };
+  }
+  return out;
+}
+
+interface ComponentDefaultsContext {
+  readonly cached: Map<string, CachedComponentFields>;
+  readonly extracted: Record<string, CachedComponentFields>;
+  readonly loadedFacades: Set<string>;
+}
+
+function createComponentDefaultsContext(store: IndexStore): ComponentDefaultsContext {
+  const cached = new Map<string, CachedComponentFields>();
+  if (store.componentDefaults !== undefined) {
+    for (const [k, v] of Object.entries(store.componentDefaults)) {
+      cached.set(k, hydrateComponentFields(v));
+    }
+  }
+  return { cached, extracted: {}, loadedFacades: new Set() };
+}
+
+function recordComponentDefaultsEntry(
+  defaultsCtx: ComponentDefaultsContext,
+  entryKey: string,
+  rawFields: Record<string, { readonly default?: unknown }>,
+): void {
+  const serialized = extractSerializableComponentFields(rawFields);
+  defaultsCtx.cached.set(entryKey, hydrateComponentFields(serialized));
+  defaultsCtx.extracted[entryKey] = serialized;
+}
+
+function readObjectFieldsProperty(
+  value: unknown,
+): Record<string, { default?: unknown }> | undefined {
+  if (value === null || typeof value !== 'object' || !('fields' in value)) return undefined;
+  const candidate = (value as { fields?: unknown }).fields;
+  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return undefined;
+  }
+  return candidate as Record<string, { default?: unknown }>;
+}
+
+function populateFacadeComponentDefaults(
+  facade: string,
+  mod: Record<string, unknown>,
+  defaultsCtx: ComponentDefaultsContext,
+): void {
+  if (defaultsCtx.loadedFacades.has(facade)) return;
+  defaultsCtx.loadedFacades.add(facade);
+  for (const [exportName, exportVal] of Object.entries(mod)) {
+    const candidate = readObjectFieldsProperty(exportVal);
+    if (candidate !== undefined) {
+      recordComponentDefaultsEntry(defaultsCtx, `${facade}::${exportName}`, candidate);
+    }
+  }
+}
+
+async function loadComponentFieldsFromRuntime(
+  facade: string,
+  runtimePath: string,
+  rootSymbol: string,
+  cacheKey: string,
+  defaultsCtx?: ComponentDefaultsContext,
+): Promise<Record<string, { default?: unknown }> | undefined> {
+  try {
+    const mod = (await import(pathToFileURL(runtimePath).href)) as Record<string, unknown>;
+    // Populate defaults for EVERY Component exported by this facade in one pass
+    // so subsequent queries against any Component in the facade need zero runtime imports.
+    if (defaultsCtx !== undefined) populateFacadeComponentDefaults(facade, mod, defaultsCtx);
+    const fields = readObjectFieldsProperty(mod[rootSymbol]);
+    if (defaultsCtx !== undefined && !defaultsCtx.cached.has(cacheKey)) {
+      if (fields !== undefined) recordComponentDefaultsEntry(defaultsCtx, cacheKey, fields);
+      else {
+        defaultsCtx.cached.set(cacheKey, {});
+        defaultsCtx.extracted[cacheKey] = {};
+      }
+    }
+    return fields;
+  } catch {
+    return undefined;
+  }
+}
+
+async function annotateComponentDefaults(
+  decl: string,
+  facade: string,
+  runtimePath: string | undefined,
+  rootSymbol: string,
+  includeDocs = false,
+  defaultsCtx?: ComponentDefaultsContext,
+): Promise<string> {
+  if (!COMPONENT_DECL_RE.test(decl)) return decl;
+  const cacheKey = `${facade}::${rootSymbol}`;
+  const cachedFields = defaultsCtx?.cached.get(cacheKey);
+  if (cachedFields !== undefined) {
+    return formatCompactComponentDeclaration(decl, cachedFields, includeDocs);
+  }
+  const fields =
+    runtimePath === undefined
+      ? undefined
+      : await loadComponentFieldsFromRuntime(
+          facade,
+          runtimePath,
+          rootSymbol,
+          cacheKey,
+          defaultsCtx,
+        );
+  return formatCompactComponentDeclaration(decl, fields, includeDocs);
+}
+
+function summarizeRuntimeNumber(value: number): number | string {
+  if (Number.isNaN(value)) return 'NaN';
+  if (!Number.isFinite(value)) return value > 0 ? 'Infinity' : '-Infinity';
+  return value;
+}
+
+function summarizeRuntimeTypedArray(view: ArrayBufferView): readonly (number | string)[] {
+  const arr = Array.from(view as unknown as ArrayLike<number>).map((n) =>
+    Number.isFinite(n) ? Math.round(n * 1e6) / 1e6 : summarizeRuntimeNumber(n),
+  );
+  return arr.length <= 16 ? arr : [...arr.slice(0, 16), `...(${arr.length} items)`];
+}
+
 function summarizeRuntimeValue(value: unknown, depth = 0): unknown {
+  if (typeof value === 'number') return summarizeRuntimeNumber(value);
   if (value === null || value === undefined || typeof value !== 'object') {
     return typeof value === 'function' ? '[Function]' : value;
   }
   if (depth >= 4) return Array.isArray(value) ? `[Array(${value.length})]` : '[Object]';
   if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
-    const arr = Array.from(value as unknown as ArrayLike<number>);
-    return arr.length <= 16 ? arr : [...arr.slice(0, 16), `...(${arr.length} items)`];
+    return summarizeRuntimeTypedArray(value);
   }
   if (Array.isArray(value)) {
     const capped = value.slice(0, 80).map((item) => summarizeRuntimeValue(item, depth + 1));
@@ -338,7 +569,9 @@ function summarizeRuntimeValue(value: unknown, depth = 0): unknown {
   }
   const out: Record<string, unknown> = {};
   const entries = Object.entries(value as Record<string, unknown>);
+  const isFieldSpec = 'type' in value && 'arrayMeta' in value;
   for (const [k, v] of entries.slice(0, 80)) {
+    if (isFieldSpec && k === 'arrayMeta') continue;
     out[k] = summarizeRuntimeValue(v, depth + 1);
   }
   if (entries.length > 80) out['...'] = `(${entries.length} keys total)`;
@@ -592,6 +825,8 @@ function resolveAugmentationFallback(
   facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
   store: IndexStore,
   textCache: TextCache,
+  sharedEmitted?: Set<string>,
+  relatedOptions: RelatedTypeOptions = DEFAULT_RELATED_OPTIONS,
 ): readonly ResolvedSymbol[] {
   const parts = rawQuery.split('.').filter(Boolean);
   const wantOwner = parts.length >= 2 ? parts[0] : undefined;
@@ -611,7 +846,15 @@ function resolveAugmentationFallback(
       const filePath = store.fileTable[hit.fileId];
       const decl = filePath ? textCache.slice(filePath, hit.start, hit.end) : undefined;
       if (!decl) continue;
-      const relatedTypes = resolveRelatedTypes(decl, hit.fileId, hit.symbol, store, textCache);
+      const relatedTypes = resolveRelatedTypes(
+        decl,
+        hit.fileId,
+        hit.symbol,
+        store,
+        textCache,
+        sharedEmitted,
+        relatedOptions,
+      );
       results.push({
         name: `${hit.symbol}.${wantMember}`,
         kind: 'augmentation-member',
@@ -655,6 +898,10 @@ async function queryExactFromIndex(
   store: IndexStore,
   textCache: TextCache,
   getWgslContracts: () => readonly WgslContractEntry[],
+  sharedEmitted?: Set<string>,
+  relatedOptions: RelatedTypeOptions = DEFAULT_RELATED_OPTIONS,
+  includeDocs = false,
+  defaultsCtx?: ComponentDefaultsContext,
 ): Promise<CommandResult<unknown>> {
   const segments = rawQuery.split('.').filter(Boolean);
   const rootSymbol = segments[0];
@@ -692,12 +939,15 @@ async function queryExactFromIndex(
                 return sliced ? { decl: sliced.text, declFileId: sliced.fileId } : undefined;
               })();
       if (!resolved) continue;
+      sharedEmitted?.add(`${resolved.declFileId}\0${sym.localName}`);
       const relatedTypes = resolveRelatedTypes(
         resolved.decl,
         resolved.declFileId,
         rootSymbol,
         store,
         textCache,
+        sharedEmitted,
+        relatedOptions,
       );
       dedupeMap.set(dedupeKey, {
         ...(record.runtimePath !== undefined ? { runtimePath: record.runtimePath } : {}),
@@ -727,18 +977,37 @@ async function queryExactFromIndex(
 
   const results: ResolvedSymbol[] = [];
   for (const { symbol, extra, runtimePath } of dedupeMap.values()) {
+    const declaration =
+      memberPath.length === 0
+        ? await annotateComponentDefaults(
+            symbol.declaration,
+            symbol.facade,
+            runtimePath,
+            rootSymbol,
+            includeDocs,
+            defaultsCtx,
+          )
+        : symbol.declaration;
     const runtimeValue = includeValues
       ? await resolveRuntimeExportValue(runtimePath, rootSymbol, memberPath)
       : undefined;
     results.push({
       ...symbol,
+      declaration,
       ...(extra.length > 0 ? { alsoExportedFrom: extra } : {}),
       ...(runtimeValue !== undefined ? { runtimeValue } : {}),
     });
   }
 
   if (results.length === 0) {
-    const augMatches = resolveAugmentationFallback(rawQuery, facadeEntries, store, textCache);
+    const augMatches = resolveAugmentationFallback(
+      rawQuery,
+      facadeEntries,
+      store,
+      textCache,
+      sharedEmitted,
+      relatedOptions,
+    );
     if (augMatches.length > 0) {
       return completeCommand({
         query: rawQuery,
@@ -789,6 +1058,219 @@ async function queryExactFromIndex(
   return completeCommand({ query: rawQuery, matchCount: results.length, matches: results });
 }
 
+function seedBatchQueriedSymbols(
+  rawQueries: readonly string[],
+  facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
+  sharedEmitted: Set<string>,
+): void {
+  for (const query of rawQueries) {
+    const segments = query.split('.').filter(Boolean);
+    if (segments.length !== 1) continue;
+    const rootSymbol = segments[0];
+    if (!rootSymbol) continue;
+    for (const [, record] of facadeEntries) {
+      const packed = record.symbols[rootSymbol];
+      if (!packed) continue;
+      const sym = unpackSymbol(rootSymbol, packed);
+      sharedEmitted.add(`${sym.fileId}\0${sym.localName}`);
+    }
+  }
+}
+
+function mapBatchResolvedSymbols(
+  items: readonly unknown[],
+  transform: (sym: ResolvedSymbol) => ResolvedSymbol,
+): readonly unknown[] {
+  return items.map((item) => {
+    if (
+      item === null ||
+      typeof item !== 'object' ||
+      !Array.isArray((item as { readonly matches?: unknown }).matches) ||
+      typeof (item as { readonly wgsl?: unknown }).wgsl === 'string'
+    ) {
+      return item;
+    }
+    const rec = item as { readonly matches: readonly ResolvedSymbol[] };
+    return { ...rec, matches: rec.matches.map(transform) };
+  });
+}
+
+function buildBatchPayload(
+  queryCount: number,
+  results: readonly unknown[],
+  omittedRelatedCount: number,
+  omittedDocs: boolean,
+): Record<string, unknown> {
+  return {
+    batch: true,
+    queryCount,
+    ...(omittedRelatedCount > 0 ? { omittedRelatedCount } : {}),
+    ...(omittedDocs ? { omittedDocs: true } : {}),
+    ...(omittedRelatedCount > 0 || omittedDocs ? { note: BATCH_OMISSION_HINT } : {}),
+    results,
+  };
+}
+
+function batchWithinBudget(payload: Record<string, unknown>): boolean {
+  const formattedLen = formatApiInspectOutput(payload).length;
+  if (formattedLen > BATCH_CONCISE_TARGET_CHARS) return false;
+  const jsonLen = JSON.stringify({
+    ok: true,
+    command: 'api',
+    value: payload,
+    artifacts: [],
+  }).length;
+  return jsonLen <= BATCH_JSON_TARGET_CHARS;
+}
+
+function transformBatchRelatedTypes(
+  results: readonly unknown[],
+  transform: (rel: string) => string,
+): { readonly results: readonly unknown[]; readonly shrank: boolean } {
+  let shrank = false;
+  const nextResults = mapBatchResolvedSymbols(results, (sym) => {
+    if (!sym.relatedTypes || sym.relatedTypes.length === 0) return sym;
+    const next = sym.relatedTypes.map((rel) => {
+      const updated = transform(rel);
+      if (updated.length < rel.length) shrank = true;
+      return updated;
+    });
+    return { ...sym, relatedTypes: next };
+  });
+  return { results: nextResults, shrank };
+}
+
+function transformBatchDeclarations(
+  results: readonly unknown[],
+  transform: (decl: string) => string,
+): { readonly results: readonly unknown[]; readonly shrank: boolean } {
+  let shrank = false;
+  const nextResults = mapBatchResolvedSymbols(results, (sym) => {
+    const updated = transform(sym.declaration);
+    if (updated.length < sym.declaration.length) shrank = true;
+    return { ...sym, declaration: updated };
+  });
+  return { results: nextResults, shrank };
+}
+
+interface RelatedTypeDropTarget {
+  readonly itemIdx: number;
+  readonly matchIdx: number;
+  readonly relIdx: number;
+  readonly len: number;
+}
+
+function findLargestRelatedTypeDrop(
+  results: readonly unknown[],
+): RelatedTypeDropTarget | undefined {
+  let dropIndex: RelatedTypeDropTarget | undefined;
+  for (let itemIdx = 0; itemIdx < results.length; itemIdx++) {
+    const item = results[itemIdx] as {
+      readonly matches?: readonly ResolvedSymbol[];
+      readonly wgsl?: unknown;
+    } | null;
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      !Array.isArray(item.matches) ||
+      typeof item.wgsl === 'string'
+    )
+      continue;
+    for (let matchIdx = 0; matchIdx < item.matches.length; matchIdx++) {
+      const rels = item.matches[matchIdx]?.relatedTypes;
+      if (!rels || rels.length === 0) continue;
+      for (let relIdx = 0; relIdx < rels.length; relIdx++) {
+        const len = rels[relIdx]?.length ?? 0;
+        if (!dropIndex || len >= dropIndex.len) {
+          dropIndex = { itemIdx, matchIdx, relIdx, len };
+        }
+      }
+    }
+  }
+  return dropIndex;
+}
+
+function removeBatchRelatedType(
+  results: readonly unknown[],
+  target: RelatedTypeDropTarget,
+): readonly unknown[] {
+  return results.map((item, i) => {
+    if (i !== target.itemIdx) return item;
+    const rec = item as { readonly matches: readonly ResolvedSymbol[] };
+    return {
+      ...rec,
+      matches: rec.matches.map((m, mi) => {
+        if (mi !== target.matchIdx || !m.relatedTypes) return m;
+        const next = m.relatedTypes.filter((_, ri) => ri !== target.relIdx);
+        const { relatedTypes: _prev, ...rest } = m;
+        return next.length > 0 ? { ...rest, relatedTypes: next } : rest;
+      }),
+    };
+  });
+}
+
+function compactBatchResultsForBudget(
+  queryCount: number,
+  initialResults: readonly unknown[],
+): Record<string, unknown> {
+  let results = initialResults;
+  let omittedRelatedCount = 0;
+  let omittedDocs = false;
+
+  const currentPayload = () =>
+    buildBatchPayload(queryCount, results, omittedRelatedCount, omittedDocs);
+  if (batchWithinBudget(currentPayload())) return currentPayload();
+
+  // Stage 1: Condense multi-line JSDoc in secondary related types.
+  const stage1 = transformBatchRelatedTypes(results, condenseMultiLineJsDoc);
+  results = stage1.results;
+  if (stage1.shrank) omittedDocs = true;
+  if (batchWithinBudget(currentPayload())) return currentPayload();
+
+  // Stage 2: Condense multi-line JSDoc in primary declarations.
+  const stage2 = transformBatchDeclarations(results, condenseMultiLineJsDoc);
+  results = stage2.results;
+  if (stage2.shrank) omittedDocs = true;
+  if (batchWithinBudget(currentPayload())) return currentPayload();
+
+  // Stage 3: Strip JSDoc from secondary related types.
+  const stage3 = transformBatchRelatedTypes(results, stripJsDocComments);
+  results = stage3.results;
+  if (stage3.shrank) omittedDocs = true;
+  if (batchWithinBudget(currentPayload())) return currentPayload();
+
+  // Stage 4: Progressively drop secondary related types from largest/last until within budget.
+  for (;;) {
+    const target = findLargestRelatedTypeDrop(results);
+    if (!target) break;
+    results = removeBatchRelatedType(results, target);
+    omittedRelatedCount += 1;
+    if (batchWithinBudget(currentPayload())) return currentPayload();
+  }
+
+  // Stage 5: Strip remaining JSDoc/field docs from primary declarations (keeps 100% of fields/types/defaults).
+  const stage5 = transformBatchDeclarations(results, (decl) =>
+    stripComponentFieldDocs(stripJsDocComments(decl)),
+  );
+  results = stage5.results;
+  if (stage5.shrank) omittedDocs = true;
+  if (batchWithinBudget(currentPayload())) return currentPayload();
+
+  // Stage 6: Pack Component and flat interface field lines cleanly without dropping any field or default.
+  for (const width of [110, 0]) {
+    results = mapBatchResolvedSymbols(results, (sym) => {
+      const { alsoExportedFrom: _extra, ...rest } = sym;
+      return {
+        ...rest,
+        declaration: packDeclarationWhitespace(sym.declaration, width),
+      };
+    });
+    if (batchWithinBudget(currentPayload())) return currentPayload();
+  }
+
+  return currentPayload();
+}
+
 export async function querySymbolsFromIndex(
   rawQuery: string,
   facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
@@ -796,19 +1278,27 @@ export async function querySymbolsFromIndex(
   includeValues: boolean,
   store: IndexStore,
   enginePkgPath: string,
+  includeDocs = false,
+  expand = false,
 ): Promise<CommandResult<unknown>> {
-  const textCache = new TextCache();
+  const textCache = new TextCache(includeDocs);
+  const defaultsCtx = createComponentDefaultsContext(store);
   let cachedWgsl: readonly WgslContractEntry[] | undefined;
   const getWgslContracts = (): readonly WgslContractEntry[] => {
     cachedWgsl ??= loadWgslContracts(enginePkgPath);
     return cachedWgsl;
+  };
+  const flushDefaults = (): void => {
+    if (Object.keys(defaultsCtx.extracted).length > 0) {
+      store.onComponentDefaultsExtracted?.(defaultsCtx.extracted);
+    }
   };
   const rawQueries = rawQuery
     .split(',')
     .map((q) => q.trim())
     .filter(Boolean);
   if (rawQueries.length <= 1) {
-    return queryExactFromIndex(
+    const res = await queryExactFromIndex(
       rawQueries[0] ?? '',
       facadeEntries,
       explicitFacade,
@@ -816,8 +1306,17 @@ export async function querySymbolsFromIndex(
       store,
       textCache,
       getWgslContracts,
+      undefined,
+      DEFAULT_RELATED_OPTIONS,
+      includeDocs,
+      defaultsCtx,
     );
+    flushDefaults();
+    return res;
   }
+  const sharedEmitted = new Set<string>();
+  seedBatchQueriedSymbols(rawQueries, facadeEntries, sharedEmitted);
+  const relatedOptions = expand ? DEFAULT_RELATED_OPTIONS : CONCISE_BATCH_RELATED_OPTIONS;
   const batchResults: unknown[] = [];
   for (const q of rawQueries) {
     const res = await queryExactFromIndex(
@@ -828,8 +1327,21 @@ export async function querySymbolsFromIndex(
       store,
       textCache,
       getWgslContracts,
+      sharedEmitted,
+      relatedOptions,
+      includeDocs,
+      defaultsCtx,
     );
     batchResults.push(res.ok ? res.value : { query: q, error: res.error });
   }
-  return completeCommand({ batch: true, queryCount: rawQueries.length, results: batchResults });
+  flushDefaults();
+  if (expand) {
+    return completeCommand({
+      batch: true,
+      queryCount: rawQueries.length,
+      expanded: true,
+      results: batchResults,
+    });
+  }
+  return completeCommand(compactBatchResultsForBudget(rawQueries.length, batchResults));
 }

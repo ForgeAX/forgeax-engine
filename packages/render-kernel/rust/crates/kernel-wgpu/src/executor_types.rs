@@ -77,6 +77,8 @@ pub(super) const BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED: u32 = 41;
 pub(super) const BINDING_KIND_SCENE_FAR_FIELD_TLAS: u32 = 42;
 /// UE 5.9.0 `ERayTracingSceneLayer::FarField` `SceneRtInstance` storage buffer binding.
 pub(super) const BINDING_KIND_SCENE_FAR_FIELD_RT_INSTANCES: u32 = 43;
+/// Scene 4-BGL `s_skin_joints` storage buffer binding (for skinned VSM/custom compute & raster passes).
+pub(super) const BINDING_KIND_SCENE_SKIN_JOINTS: u32 = 44;
 pub(super) const BINDING_TEX_SUBRESOURCE_FLAG: u32 = 1 << 30;
 pub(super) const COPY_TEX_TO_BUFFER_FLAG: u32 = 0x8000_0000;
 pub(super) const LOAD_OP_LOAD: u32 = 1;

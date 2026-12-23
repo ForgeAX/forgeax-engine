@@ -11,12 +11,23 @@ const excluded = new Set([
   '.forgeax-debug',
   '.forgeax-harness',
   '.worktrees',
+  '.cache',
+  '.tmp',
   'node_modules',
   'dist',
   'artifacts',
   'coverage',
+  'shots',
+  'screenshots',
   '.DS_Store',
 ]);
+
+const excludedPrefixPattern = /^\.(?:shots|screenshots)(?:$|[-_.])/i;
+
+/** True for disposable output/cache directories that must never trigger live reloads. */
+export function isExcludedInputDirectoryName(name: string): boolean {
+  return excluded.has(name) || excludedPrefixPattern.test(name);
+}
 
 // Natural-language evidence is intentionally outside the producer input
 // closure.  A README or a report can change while the authored program and
@@ -90,6 +101,50 @@ function testSourceOutsideScope(inputPaths: readonly string[] | undefined) {
 }
 
 type InputIdentity = Pick<BigIntStats, 'dev' | 'ino' | 'size' | 'mtimeNs' | 'ctimeNs' | 'mode'>;
+
+interface CachedReferenceScan {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly dynamic: boolean;
+  readonly references: readonly DocumentationReference[];
+}
+
+const REFERENCE_SCAN_CACHE_MAX = 4096;
+const referenceScanCache = new Map<string, CachedReferenceScan>();
+
+function sameReferenceStat(cached: CachedReferenceScan, metadata: InputIdentity): boolean {
+  return (
+    cached.dev === metadata.dev &&
+    cached.ino === metadata.ino &&
+    cached.size === metadata.size &&
+    cached.mtimeNs === metadata.mtimeNs &&
+    cached.ctimeNs === metadata.ctimeNs
+  );
+}
+
+function storeReferenceScan(
+  path: string,
+  metadata: InputIdentity,
+  dynamic: boolean,
+  references: readonly DocumentationReference[],
+): void {
+  if (referenceScanCache.size >= REFERENCE_SCAN_CACHE_MAX && !referenceScanCache.has(path)) {
+    const oldest = referenceScanCache.keys().next().value;
+    if (oldest !== undefined) referenceScanCache.delete(oldest);
+  }
+  referenceScanCache.set(path, {
+    dev: metadata.dev,
+    ino: metadata.ino,
+    size: metadata.size,
+    mtimeNs: metadata.mtimeNs,
+    ctimeNs: metadata.ctimeNs,
+    dynamic,
+    references,
+  });
+}
 
 function hashFile(hash: ReturnType<typeof createHash>, key: string, metadata: InputIdentity): void {
   hash.update(
@@ -210,6 +265,118 @@ function hasDynamicDocumentationDependency(source: string): boolean {
   );
 }
 
+type AuthorFileRecord = {
+  readonly path: string;
+  readonly metadata: InputIdentity;
+};
+
+type DocumentationFileRecord = {
+  readonly path: string;
+  readonly key: string;
+  readonly metadata: InputIdentity;
+};
+
+async function hashScopedInputs(
+  projectRoot: string,
+  scopedInputs: readonly string[],
+  hash: ReturnType<typeof createHash>,
+  walkDirectory: (path: string, relative: string, ancestors: ReadonlySet<string>) => Promise<void>,
+  authorFiles: readonly AuthorFileRecord[],
+): Promise<string> {
+  const assets = join(projectRoot, 'assets');
+  let assetsExist = true;
+  try {
+    await stat(assets);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+    assetsExist = false;
+  }
+  if (assetsExist) await walkDirectory(assets, '/assets', new Set());
+  const admitted = new Set(authorFiles.map((entry) => resolve(entry.path)));
+  for (let start = 0; start < scopedInputs.length; start += 32) {
+    const rows = await Promise.all(
+      scopedInputs.slice(start, start + 32).map(async (path) => {
+        path = resolve(path);
+        if (admitted.has(path)) return;
+        try {
+          return { path, metadata: await stat(path, { bigint: true }) };
+        } catch (cause) {
+          if (
+            (cause as NodeJS.ErrnoException).code !== 'ENOENT' &&
+            (cause as NodeJS.ErrnoException).code !== 'ENOTDIR'
+          )
+            throw cause;
+          return { path, metadata: undefined };
+        }
+      }),
+    );
+    for (const row of rows) {
+      if (!row) continue;
+      const key = relative(projectRoot, row.path);
+      if (row.metadata === undefined) hash.update(JSON.stringify([key, 'absent']));
+      else hashFile(hash, key, row.metadata);
+    }
+  }
+  return hash.digest('hex');
+}
+
+async function hashReferencedDocumentation(
+  projectRoot: string,
+  authorFiles: readonly AuthorFileRecord[],
+  documentationFiles: readonly DocumentationFileRecord[],
+  hash: ReturnType<typeof createHash>,
+): Promise<void> {
+  const referenced = new Set<string>();
+  let includeAllDocumentation = false;
+  const referenceFiles = authorFiles.filter(
+    (entry) => isReferenceSource(entry.path) && !isTestSource(entry.path),
+  );
+  scanReferences: for (let offset = 0; offset < referenceFiles.length; offset += 32) {
+    const rows = await Promise.all(
+      referenceFiles.slice(offset, offset + 32).map(async ({ path, metadata }) => {
+        const cached = referenceScanCache.get(path);
+        if (cached !== undefined && sameReferenceStat(cached, metadata)) {
+          return { path, dynamic: cached.dynamic, references: cached.references };
+        }
+        try {
+          const source = await readFile(path, 'utf8');
+          const dynamic = hasDynamicDocumentationDependency(source);
+          const references = dynamic ? [] : documentationReferences(source);
+          storeReferenceScan(path, metadata, dynamic, references);
+          return { path, dynamic, references };
+        } catch (cause) {
+          referenceScanCache.delete(path);
+          throw new Error(
+            `Cannot read live project input ${path}: ${cause instanceof Error ? cause.message : String(cause)}`,
+            { cause },
+          );
+        }
+      }),
+    );
+    for (const { path: sourcePath, dynamic, references } of rows) {
+      if (dynamic) {
+        includeAllDocumentation = true;
+        break scanReferences;
+      }
+      for (const { path, base } of references) {
+        if (path.includes('*') || base === 'unknown') {
+          includeAllDocumentation = true;
+          break scanReferences;
+        }
+        const resolved = resolveDocumentationReference(projectRoot, sourcePath, path, base);
+        if (resolved !== undefined) referenced.add(resolved);
+      }
+    }
+  }
+  const sortedDocs = [...documentationFiles].sort((left, right) =>
+    left.key.localeCompare(right.key),
+  );
+  for (const file of sortedDocs) {
+    if (includeAllDocumentation || referenced.has(resolve(file.path)))
+      hashFile(hash, file.key, file.metadata);
+  }
+}
+
 /** Local-filesystem change evidence, not a content digest or an atomic snapshot.
  * Read metadata only. ctime also detects same-size writes with restored mtime.
  * Follow author symlinks, fail closed on unreadable/missing/cyclic inputs.
@@ -217,22 +384,35 @@ function hasDynamicDocumentationDependency(source: string): boolean {
 export async function readLiveProjectInputs(
   root: string,
   inputPaths?: readonly string[],
+  ignoredPaths?: ReadonlySet<string>,
 ): Promise<string> {
   const projectRoot = resolve(root);
+  const resolvedIgnored =
+    ignoredPaths && ignoredPaths.size > 0
+      ? [...ignoredPaths].map((entry) => resolve(entry))
+      : undefined;
+  const isIgnoredPath = (candidate: string): boolean => {
+    if (resolvedIgnored === undefined) return false;
+    const normalized = resolve(candidate);
+    return resolvedIgnored.some((ignored) => isFilesystemPathWithin(ignored, normalized));
+  };
   const hash = createHash('sha256');
   const scopedInputs = inputPaths?.includes(projectRoot) ? undefined : inputPaths;
-  const authorFiles: string[] = [];
-  const documentationFiles: { path: string; key: string; metadata: InputIdentity }[] = [];
+  const authorFiles: AuthorFileRecord[] = [];
+  const documentationFiles: DocumentationFileRecord[] = [];
   const outsideScope = testSourceOutsideScope(scopedInputs);
   async function directory(
     path: string,
     relative: string,
     ancestors: ReadonlySet<string>,
   ): Promise<void> {
+    if (isIgnoredPath(path)) return;
     const canonical = await realpath(path);
     if (ancestors.has(canonical)) throw new Error(`Cyclic project input directory: ${path}`);
     const next = new Set([...ancestors, canonical]);
-    const names = (await readdir(path)).filter((name) => !excluded.has(name)).sort();
+    const names = (await readdir(path))
+      .filter((name) => !isExcludedInputDirectoryName(name))
+      .sort();
     // Bound filesystem concurrency without retaining a second per-file inventory.
     for (let offset = 0; offset < names.length; offset += 32) {
       const rows = await Promise.all(
@@ -244,19 +424,21 @@ export async function readLiveProjectInputs(
       for (const { name, metadata } of rows) {
         const key = `${relative}/${name}`;
         const filePath = join(path, name);
+        if (isIgnoredPath(filePath)) continue;
         if (metadata.isDirectory()) {
           await directory(filePath, key, next);
         } else if (metadata.isFile()) {
           if (outsideScope(key, filePath, join(canonical, name))) continue;
+          const { dev, ino, size, mtimeNs, ctimeNs, mode } = metadata;
+          const identity: InputIdentity = { dev, ino, size, mtimeNs, ctimeNs, mode };
           if (isAuthorFile(name)) {
-            authorFiles.push(filePath);
-            hashFile(hash, key, metadata);
+            authorFiles.push({ path: filePath, metadata: identity });
+            hashFile(hash, key, identity);
           } else if (scopedInputs === undefined) {
-            const { dev, ino, size, mtimeNs, ctimeNs, mode } = metadata;
             documentationFiles.push({
               path: filePath,
               key,
-              metadata: { dev, ino, size, mtimeNs, ctimeNs, mode },
+              metadata: identity,
             });
           }
         } else {
@@ -265,101 +447,13 @@ export async function readLiveProjectInputs(
       }
     }
   }
-  if (scopedInputs === undefined) {
-    // Before the project compiler publishes its scope, retain conservative
-    // startup observation. Accepted sessions use its actual observed paths.
-    await directory(projectRoot, '', new Set());
-  } else {
-    const assets = join(projectRoot, 'assets');
-    let assetsExist = true;
-    try {
-      await stat(assets);
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
-      assetsExist = false;
-    }
-    if (assetsExist) await directory(assets, '/assets', new Set());
-    const admitted = new Set(authorFiles.map((path) => resolve(path)));
-    for (let start = 0; start < scopedInputs.length; start += 32) {
-      const rows = await Promise.all(
-        scopedInputs.slice(start, start + 32).map(async (path) => {
-          path = resolve(path);
-          if (admitted.has(path)) return;
-          try {
-            return { path, metadata: await stat(path, { bigint: true }) };
-          } catch (cause) {
-            if (
-              (cause as NodeJS.ErrnoException).code !== 'ENOENT' &&
-              (cause as NodeJS.ErrnoException).code !== 'ENOTDIR'
-            )
-              throw cause;
-            return { path, metadata: undefined };
-          }
-        }),
-      );
-      for (const row of rows) {
-        if (!row) continue;
-        const key = relative(projectRoot, row.path);
-        if (row.metadata === undefined) hash.update(JSON.stringify([key, 'absent']));
-        else hashFile(hash, key, row.metadata);
-      }
-    }
-    return hash.digest('hex');
+  if (scopedInputs !== undefined) {
+    return hashScopedInputs(projectRoot, scopedInputs, hash, directory, authorFiles);
   }
-
-  // Natural-language documents stay outside the normal identity, but a
-  // document explicitly consumed by authored code is a real producer input.
-  // Read only author files to discover static references. Dynamic loaders are
-  // conservative: include every documentation candidate rather than silently
-  // accepting a stale project.
-  const referenced = new Set<string>();
-  let includeAllDocumentation = false;
-  // Test sources are authored inputs for their own runner, not modules in the
-  // live project graph. Their assertion helpers often use dynamic fs reads;
-  // scanning those calls would conservatively pull every README/evidence file
-  // into the runtime closure and make an unrelated document edit reload App.
-  const referenceFiles = authorFiles.filter(
-    (path) => isReferenceSource(path) && !isTestSource(path),
-  );
-  // A dynamic loader already admits every document. Further reference scans
-  // cannot widen that set; retain all file identity checks above without
-  // decoding the rest of a potentially large asset/evidence tree.
-  scanReferences: for (let offset = 0; offset < referenceFiles.length; offset += 32) {
-    const rows = await Promise.all(
-      referenceFiles.slice(offset, offset + 32).map(async (path) => {
-        try {
-          return { path, source: await readFile(path, 'utf8') };
-        } catch (cause) {
-          throw new Error(
-            `Cannot read live project input ${path}: ${cause instanceof Error ? cause.message : String(cause)}`,
-            { cause },
-          );
-        }
-      }),
-    );
-    for (const { path: sourcePath, source } of rows) {
-      if (hasDynamicDocumentationDependency(source)) {
-        includeAllDocumentation = true;
-        break scanReferences;
-      }
-      for (const { path, base } of documentationReferences(source)) {
-        if (path.includes('*')) {
-          includeAllDocumentation = true;
-          break scanReferences;
-        }
-        if (base === 'unknown') {
-          includeAllDocumentation = true;
-          break scanReferences;
-        }
-        const resolved = resolveDocumentationReference(projectRoot, sourcePath, path, base);
-        if (resolved !== undefined) referenced.add(resolved);
-      }
-    }
-  }
-  for (const file of documentationFiles.sort((left, right) => left.key.localeCompare(right.key))) {
-    if (includeAllDocumentation || referenced.has(resolve(file.path)))
-      hashFile(hash, file.key, file.metadata);
-  }
+  // Before the project compiler publishes its scope, retain conservative
+  // startup observation. Accepted sessions use its actual observed paths.
+  await directory(projectRoot, '', new Set());
+  await hashReferencedDocumentation(projectRoot, authorFiles, documentationFiles, hash);
   return hash.digest('hex');
 }
 

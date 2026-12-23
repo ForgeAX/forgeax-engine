@@ -10,11 +10,16 @@ import physics3d from '@forgeax/engine/physics-rapier3d';
 import {
   scenePlugin,
   Transform,
-  WaterContactProbeSet,
+} from '@forgeax/engine/scene';
+import { WaterContactProbeSet } from '../contact-probes';
+import {
+  appendImpulseRows,
+  buildWaterPackOutputs,
+  WaterFluidImpulseStream,
   WaterPontoonSet,
   WaterShallowCollider,
-} from '@forgeax/engine/scene';
-import { buildWaterPackOutputs, WaterSystem } from '@forgeax/engine/water';
+  WaterSystem,
+} from '@forgeax/engine/water';
 import { expect, it, vi } from 'vitest';
 import { oceanFoamRecipe } from '../../assets/ocean-foam';
 import {
@@ -54,66 +59,45 @@ it('spawns an ordinary native iron ball without buoyancy or contact probes', () 
 });
 
 it('releases water collision participation without retiring an already enqueued wave impulse', () => {
+  expect(oceanFoamRecipe().system).toBe('water-advanced');
   const world = new World();
   const entity = world.spawn(...ironBallPhysics(100, 0.6)).unwrap();
-  const water = new WaterSystem(() => undefined);
-  const instanceId = 'iron-ball-entry-fluid';
-  water.fluid
-    .reconcile([
-      {
-        instanceId,
-        recipeGuid: '019a0000-0000-7000-8000-000000000400',
-        recipeVersion: 'iron-ball-entry',
-        bodyGuid: '019a0000-0000-7000-8000-000000000401',
-        recipe: oceanFoamRecipe(),
-        bodyGeneration: 1,
-        resetRevision: 0,
-        centerM: [0, 0, 0],
-        enabled: true,
-      },
-    ])
+  const fluidEntity = world
+    .spawn({ component: WaterFluidImpulseStream, data: {} })
     .unwrap();
-  const sequence = water.fluid
-    .enqueueImpulse(instanceId, {
-      kind: 'splash',
-      positionM: [1.5, 0, -0.75],
+  const initialStream = world.get(fluidEntity, WaterFluidImpulseStream).unwrap();
+  const nextRows = appendImpulseRows(initialStream.rows, [
+    {
+      kind: 'direct',
+      positionM: { x: 1.5, y: 0, z: -0.75 },
+      velocityMps: { x: 0, y: -2.5, z: 0 },
       radiusM: 0.72,
-      heightDeltaM: -0.45,
-      foamStrength: 0.9,
-      lifetimeSeconds: 1.2,
-      startOffsetSeconds: 0,
-      strengthOverLifePower: 1.5,
+      lifetimeSeconds: 0.25,
+    },
+  ]);
+  world
+    .set(fluidEntity, WaterFluidImpulseStream, {
+      sequence: initialStream.sequence + 1,
+      rows: Array.from(nextRows),
     })
     .unwrap();
-  expect(sequence).toBe(1);
-  expect(water.fluid.inspect()[instanceId]?.queuedImpulses).toBe(1);
+  expect(world.get(fluidEntity, WaterFluidImpulseStream).unwrap().rows.length).toBe(10);
+  expect(world.get(fluidEntity, WaterFluidImpulseStream).unwrap().sequence).toBe(1);
 
   releaseIronBallWaterCollider(world, entity).unwrap();
 
   expect(world.hasComponent(entity, WaterShallowCollider)).toBe(false);
   expect(world.hasComponent(entity, Collider)).toBe(true);
   expect(world.hasComponent(entity, RigidBody)).toBe(true);
-  expect(water.fluid.inspect()[instanceId]?.queuedImpulses).toBe(1);
-  expect(water.fluid.takePendingImpulses(instanceId)).toEqual([
-    {
-      kind: 'splash',
-      positionM: [1.5, 0, -0.75],
-      radiusM: 0.72,
-      heightDeltaM: -0.45,
-      foamStrength: 0.9,
-      lifetimeSeconds: 1.2,
-      startOffsetSeconds: 0,
-      strengthOverLifePower: 1.5,
-      sequence: 1,
-    },
-  ]);
-  expect(water.fluid.inspect()[instanceId]?.queuedImpulses).toBe(0);
+  const retained = world.get(fluidEntity, WaterFluidImpulseStream).unwrap();
+  expect(retained.rows.length).toBe(10);
+  expect(retained.sequence).toBe(1);
 });
 
 it('observes native entry without buoyancy and stops water queries after capture while physics continues', async () => {
   const world = new World();
   const context = await createWorldContext(world, [scenePlugin(), physics3d]);
-  const water = new WaterSystem(() => undefined);
+  const water = new WaterSystem();
   const packed = (
     await buildWaterPackOutputs(
       {
@@ -121,7 +105,6 @@ it('observes native entry without buoyancy and stops water queries after capture
           kind: 'water-body',
           type: 'lake',
           baseHeightM: 0,
-          maxWaveHeightM: 0,
           overlapPriority: 0,
           shapeDilationM: 0,
           surfaceMaterialGuid: '00000000-0000-7000-8000-000000000001',
@@ -160,7 +143,13 @@ it('observes native entry without buoyancy and stops water queries after capture
     )
   ).unwrap().body;
   if (packed?.kind !== 'water-body') throw new Error('Expected cooked Water body');
-  water.mountBody('entry-water', '1', packed).unwrap();
+  water.upsertBody({
+    guid: 'entry-water',
+    sourceAssetGuid: '00000000-0000-7000-8000-000000000099',
+    worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    sourceVersion: '1',
+    asset: packed,
+  });
   const body = water.snapshot('entry-water');
   if (!body) throw new Error('Expected mounted Water body');
   const ball = world

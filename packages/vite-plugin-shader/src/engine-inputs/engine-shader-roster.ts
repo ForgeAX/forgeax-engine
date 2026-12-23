@@ -1,33 +1,12 @@
 import type { EngineShaderFile, loadEngineShaderEntries } from './load-engine-shader-entries.js';
 
-type WaterInfoRasterEntries = {
-  readonly waterInfoRasterWater: EngineShaderFile;
-  readonly waterInfoRasterGround: EngineShaderFile;
-  readonly waterInfoRasterDilation: EngineShaderFile;
-};
-
-export function waterInfoRasterEngineEntries<T extends WaterInfoRasterEntries>(entries: T) {
-  return [
-    entries.waterInfoRasterWater,
-    entries.waterInfoRasterGround,
-    entries.waterInfoRasterDilation,
-  ] as const;
-}
-
 type EngineShaderInputs = Awaited<ReturnType<typeof loadEngineShaderEntries>>;
 
 // Both publishers use the same shader families, in their original emission order.
 function engineShaderGroups(eng: EngineShaderInputs) {
   return {
     standard: [eng.defaultStandardPbr, eng.defaultStandardPbrSkin, ...eng.terrain],
-    basic: [
-      eng.unlit,
-      eng.pointsLines,
-      ...waterInfoRasterEngineEntries(eng),
-      eng.waterMeshRaster,
-      eng.waterMeshPrecise,
-      eng.waterMeshPreciseMsaa,
-    ],
+    basic: [eng.unlit, eng.pointsLines],
     view: [
       eng.cloudLayer,
       eng.taaResolve,

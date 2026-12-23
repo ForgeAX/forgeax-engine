@@ -1,3 +1,4 @@
+import { createWaterAppCloudCookers } from '../cloud-pack-cookers';
 import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine/types';
@@ -29,7 +30,7 @@ export default defineConfig(async ({ command }) => {
           relative(facts.root, path).replaceAll('\\', '/'),
         runtimeBinding: createStandaloneRuntimeAssetBinding('water-r6-legacy-rt-fluid'),
         ddc: { projectDdcRoot: resolve(here, '.forgeax/ddc/v2') },
-        cookers: [createMaterialPackCooker(), createTextureGeneratorPackCooker()],
+        cookers: [createMaterialPackCooker(), createTextureGeneratorPackCooker(), ...createWaterAppCloudCookers()],
         importers: [imageImporter],
       }),
       ...(command === 'serve'

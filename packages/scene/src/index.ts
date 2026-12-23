@@ -15,20 +15,6 @@ export {
 } from './components/mobility';
 export { MorphWeights, Name } from './components/name';
 export { GlobalTransform, Transform, TransformTreeChanged } from './components/transform';
-export {
-  WaterBodyInstance,
-  WaterContactProbeSet,
-  WaterDispersiveMotion,
-  WaterExclusionMode,
-  WaterExclusionVolume,
-  WaterFluidImpulseStream,
-  WaterFluidSimulation,
-  WaterInfoOutputGenerations,
-  WaterPontoonSet,
-  WaterShallowCollider,
-  WaterTerrainProvider,
-  WaterZoneInstance,
-} from './components/water';
 export { DEBUG_LINE_VERTEX_FLOATS, DebugLineLayers, DebugLines, debugLines } from './debug-lines';
 export {
   ComponentNotDefinedError,
@@ -86,12 +72,7 @@ export {
 } from './instances/scene-instances';
 export { setTransformLookAt } from './look-at';
 export * from './mobility-diagnostics';
-export {
-  registerWaterSceneComponents,
-  type ScenePluginOptions,
-  scenePlugin,
-  WATER_SCENE_COMPONENTS,
-} from './plugin';
+export { scenePlugin } from './plugin';
 export {
   readPresentationWorldMatrix,
   resetTransformInterpolation,

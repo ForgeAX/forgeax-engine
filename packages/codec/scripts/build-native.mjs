@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -8,6 +9,19 @@ import { resolveAsset } from './content-key.mjs';
 const owner = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(join(owner, 'package.json'));
 const { build, version } = createRequire(require.resolve('tsup'))('esbuild');
+// A cached pre-AOT factory can have the same WASM bytes as the current one.
+// Exercise its Embind invokers before recording this build's substrate identity.
+const probe = spawnSync(process.execPath, [join(owner, 'scripts/verify-transcoder.mjs')], {
+  encoding: 'utf8',
+  timeout: 30_000,
+});
+if (probe.status !== 0) {
+  const reason = probe.error?.message ?? probe.stderr?.trim().slice(-1200);
+  throw new Error(
+    'Native Basis requires a working AOT transcoder without dynamic Function construction. ' +
+      'Refresh it with pnpm -F @forgeax/engine-codec fetch-wasm or build:wasm.\n' + reason,
+  );
+}
 const sourcePath = join(owner, 'pkg/basis_transcoder.mjs');
 const source = await readFile(sourcePath, 'utf8');
 const digest = (bytes) => ({

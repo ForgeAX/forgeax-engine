@@ -65,6 +65,7 @@ const surfaceOnly = studioOnly || process.env.FORGEAX_SURFACE_ONLY === '1';
 const waterRecipePackRoots = [
   resolve(here, 'assets', 'water-r0-recipes.pack.ts'),
   resolve(here, 'assets', 'water-r0-base-terrain.pack.ts'),
+  resolve(monorepoRoot, 'packages', 'engine', 'content', 'assets', 'water'),
 ];
 const surfacePackRoots = [
   resolve(templatesDir, 'game-3d', 'assets', 'materials.pack.ts'),

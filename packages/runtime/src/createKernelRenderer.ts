@@ -197,6 +197,8 @@ export interface KernelRuntimeRenderer {
   readonly backendSelection?: KernelBackendSelectionReport | undefined;
   /** What a kernel that owns its device reports about it; absent for an explicit kernel. */
   readonly kernelDeviceCaps?: KernelDeviceCaps | undefined;
+  /** True when the selected WebGPU adapter is a CPU software/fallback adapter (e.g. SwiftShader/llvmpipe). */
+  readonly isSoftwareAdapter?: boolean | undefined;
   readonly outputFormat: GPUTextureFormat;
   readonly surfaceProfile?: 'dual-view' | 'raw-only' | undefined;
   readonly outputColorSpaceReport?: OutputColorSpaceReport | undefined;
@@ -300,6 +302,7 @@ function wrapKernelRuntimeRenderer(params: {
   readonly kernelBackendKind: KernelBackendKind;
   readonly backendSelection?: KernelBackendSelectionReport | undefined;
   readonly kernelDeviceCaps?: KernelDeviceCaps | undefined;
+  readonly isSoftwareAdapter?: boolean | undefined;
   readonly outputFormat: GPUTextureFormat;
   readonly surfaceProfile?: 'dual-view' | 'raw-only' | undefined;
   readonly outputColorSpaceReport?: OutputColorSpaceReport | undefined;
@@ -332,6 +335,7 @@ function wrapKernelRuntimeRenderer(params: {
     kernelBackendKind: params.kernelBackendKind,
     ...(params.backendSelection === undefined ? {} : { backendSelection: params.backendSelection }),
     ...(params.kernelDeviceCaps === undefined ? {} : { kernelDeviceCaps: params.kernelDeviceCaps }),
+    ...(params.isSoftwareAdapter === true ? { isSoftwareAdapter: true } : {}),
     outputFormat: params.outputFormat,
     surfaceProfile: params.surfaceProfile,
     get outputColorSpaceReport() {
@@ -651,6 +655,28 @@ function deriveBackendQualityLoss(
   return loss.length === 0 ? undefined : loss;
 }
 
+function buildKernelBackendSelectionReport(
+  decision: Awaited<ReturnType<typeof resolveKernelDeviceBackend>>,
+  attempted: readonly KernelDeviceBackend[],
+  selectedBackend: 'webgpu' | 'wgpu-webgl2',
+  webgpuFailureReason: string | undefined,
+  qualityLoss: ReturnType<typeof deriveBackendQualityLoss>,
+): KernelBackendSelectionReport {
+  const fallbackReason =
+    webgpuFailureReason ??
+    (decision.requested === 'auto' && selectedBackend === 'wgpu-webgl2'
+      ? decision.reason
+      : undefined);
+  return {
+    requested: decision.requested,
+    attempted,
+    selected: selectedBackend,
+    reason: webgpuFailureReason === undefined ? decision.reason : 'auto-webgpu-retry-webgl2',
+    ...(fallbackReason === undefined ? {} : { fallbackReason }),
+    ...(qualityLoss === undefined ? {} : { qualityLoss }),
+  };
+}
+
 /**
  * Assembles a renderer whose in-WASM kernel creates the device for `canvas` and presents to it.
  * WebGPU is probed before it is chosen, because a canvas that has produced a WebGPU context
@@ -741,19 +767,13 @@ async function createCanvasKernelRenderer(
   const kernelDeviceCaps = kernelDeviceCapsOf(backend, owned);
   const selectedBackend: 'webgpu' | 'wgpu-webgl2' = backend === 'webgpu' ? 'webgpu' : 'wgpu-webgl2';
   const qualityLoss = deriveBackendQualityLoss(kernelDeviceCaps);
-  const fallbackReason =
-    webgpuFailureReason ??
-    (decision.requested === 'auto' && selectedBackend === 'wgpu-webgl2'
-      ? decision.reason
-      : undefined);
-  const backendSelection: KernelBackendSelectionReport = {
-    requested: decision.requested,
+  const backendSelection = buildKernelBackendSelectionReport(
+    decision,
     attempted,
-    selected: selectedBackend,
-    reason: webgpuFailureReason === undefined ? decision.reason : 'auto-webgpu-retry-webgl2',
-    ...(fallbackReason === undefined ? {} : { fallbackReason }),
-    ...(qualityLoss === undefined ? {} : { qualityLoss }),
-  };
+    selectedBackend,
+    webgpuFailureReason,
+    qualityLoss,
+  );
   const negotiateColorSpace = (requested: OutputColorSpace): OutputColorSpaceReport =>
     hostBinding?.configure !== undefined
       ? negotiateHostTargetColorSpace(hostBinding.configure, requested)
@@ -779,6 +799,7 @@ async function createCanvasKernelRenderer(
       kernelBackendKind: owned.kernel.backendKind,
       backendSelection,
       kernelDeviceCaps,
+      ...(decision.isSoftwareAdapter === true ? { isSoftwareAdapter: true } : {}),
       ...(timingEnabled ? { consumeLastFrameTimingHandle: () => owned.takeFrameTiming?.() } : {}),
       ...(owned.captureKernelJournal === undefined
         ? {}

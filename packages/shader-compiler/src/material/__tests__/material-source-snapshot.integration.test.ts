@@ -6,8 +6,6 @@ import { createScriptablePackSourceSnapshot } from '@forgeax/engine-pack/source-
 import type { MaterialRootAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../compile.js';
-import { createShaderProgramCompiler } from '../../program-compiler.js';
-import { cookMaterialAsset } from '../cook.js';
 import {
   captureMaterialSourceSnapshot,
   collectMaterialSources,
@@ -99,33 +97,18 @@ it('owns a captured catalog across cooks while a new capture compiles changed so
   }
 });
 
-it('cooks the three WaterInfo materials and both post-process depth variants from the stock catalog', async () => {
+it('cooks both post-process depth variants from the stock catalog', async () => {
   const roots = materialShaderSourceRoots();
   const rows = await collectMaterialSources(roots, roots);
   const catalog = buildMaterialSourceCatalog({ roots, ...rows }).unwrap();
-  const compile = createShaderProgramCompiler();
   const [stockRoot] = roots;
   if (stockRoot === undefined) throw new Error('Missing stock shader root');
-  const guid = 'aaaaaaaa-bbbb-4000-8000-000000000001';
-  for (const side of ['water', 'ground', 'dilation']) {
-    const module = `forgeax_material::water_info_raster_${side}`;
-    expect(catalog.get(module).unwrap().path).toBe(
-      join(stockRoot, `water-info-raster-${side}.wgsl`),
-    );
-    const table = {
-      [guid]: {
-        kind: 'material',
-        passes: [{ name: 'forward', program: { module, bindings: 'group-0' } }],
-      },
-    } as const;
-    const cooked = (
-      await cookMaterialAsset({ material: guid, table, sources: catalog }, compile)
-    ).unwrap();
-    expect(cooked.passes[0]?.compile.reflection.entryPoints?.map((entry) => entry.name)).toEqual([
-      'vs_main',
-      'fs_main',
-    ]);
-  }
+  expect(catalog.get('forgeax_material::standard').unwrap().path).toBe(
+    join(stockRoot, 'default-standard-pbr.wgsl'),
+  );
+  expect(catalog.get('forgeax_material::pbr-skin').unwrap().path).toBe(
+    join(stockRoot, 'default-standard-pbr-skin.wgsl'),
+  );
   const imports = Object.fromEntries(
     ['forgeax_view::common', 'forgeax_view::depth_of_field_tiles'].map((id) => [
       id,
@@ -151,16 +134,16 @@ it('keeps historical standalone bytes, explicit overrides and project files with
   const standalone =
     '#define_import_path forgeax_view::depth_of_field\n// standalone single sample';
   const msaa = '#define_import_path forgeax_view::depth_of_field_msaa\n// standalone MSAA';
-  const ground =
-    '#define_import_path forgeax_material::water_info_raster_ground\n// explicit source';
-  const custom =
-    '#define_import_path project::raster\n#ifdef WATER_INFO_FLOW\n// user axis\n#endif';
+  const skinOverride = '#define_import_path forgeax_material::pbr-skin\n// explicit skin source';
+  const pbrSource =
+    '#define_import_path forgeax_material::standard\n#ifdef SKINNING_ENABLED\n// skin\n#else\n// rigid\n#endif';
+  const custom = '#define_import_path project::pbr\n#ifdef SKINNING_ENABLED\n// user axis\n#endif';
   const physical = new Map([
     [join(root, 'depth-of-field.wgsl'), standalone],
     [join(root, 'depth-of-field-msaa.wgsl'), msaa],
-    [join(root, 'water-info-raster.wgsl'), '#ifdef WATER_INFO_FLOW\n// flow\n#endif'],
-    [join(root, 'water-info-raster-ground.wgsl'), ground],
-    [join(project, 'water-info-raster.wgsl'), custom],
+    [join(root, 'default-standard-pbr.wgsl'), pbrSource],
+    [join(root, 'default-standard-pbr-skin.wgsl'), skinOverride],
+    [join(project, 'default-standard-pbr.wgsl'), custom],
   ]);
   const { engine, project: authored } = await collectMaterialSources([root, project], [root], {
     paths: async () => [...physical.keys()],
@@ -170,10 +153,10 @@ it('keeps historical standalone bytes, explicit overrides and project files with
       return source;
     },
   });
-  expect(engine).toHaveLength(5);
-  for (const source of [standalone, msaa, ground])
+  expect(engine).toHaveLength(6);
+  for (const source of [standalone, msaa, skinOverride])
     expect(engine.filter((row) => row.source === source)).toHaveLength(1);
   expect(authored).toEqual([
-    { path: join(project, 'water-info-raster.wgsl'), moduleId: 'project::raster', source: custom },
+    { path: join(project, 'default-standard-pbr.wgsl'), moduleId: 'project::pbr', source: custom },
   ]);
 });

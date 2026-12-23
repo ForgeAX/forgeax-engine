@@ -127,6 +127,10 @@ import {
   WGSL_KERNEL_BLOOM_EXTRACT_H,
   WGSL_KERNEL_CONTACT_SHADOW_MASK,
   WGSL_KERNEL_DEBUG_LINES,
+  WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_COMPACT,
+  WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_COMPACT_SKINNED,
+  WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_FULL,
+  WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_FULL_SKINNED,
   WGSL_KERNEL_DEFERRED_GBUFFER,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS,
@@ -2019,6 +2023,45 @@ function standardPrograms(
           }
         : undefined,
     );
+  const makeDeferredForwardOnlyGbuf = (
+    code: string,
+    skinned: boolean,
+    compact: boolean,
+    label: string,
+  ): (() => ShaderProgramId) =>
+    lazyShader(() =>
+      supported
+        ? {
+            code: applySpecularAa(code),
+            vertexEntryPoint: 'vs_main',
+            fragmentEntryPoint: compact ? 'fs_gbuffer_compact' : 'fs_gbuffer',
+            layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+            vertexBufferLayouts: skinned
+              ? KERNEL_VERTEX_LAYOUT_SKINNED
+              : KERNEL_VERTEX_LAYOUT_STANDARD,
+            colorTargets: compact
+              ? [
+                  { format: 'r32uint', blendMode: 'none' },
+                  { format: 'r32uint', blendMode: 'none' },
+                  { format: 'r32uint', blendMode: 'none' },
+                  { format: 'r32uint', blendMode: 'none' },
+                ]
+              : [
+                  { format: 'rg32uint', blendMode: 'none' },
+                  { format: 'r32uint', blendMode: 'none' },
+                  { format: 'r32uint', blendMode: 'none' },
+                  { format: 'rg32uint', blendMode: 'none' },
+                ],
+            depthStencil: {
+              format: 'depth32float',
+              depthWriteEnabled: false,
+              depthCompare: 'equal',
+            },
+            sampleCount: 1,
+            label,
+          }
+        : undefined,
+    );
   const deferredLightingBlend = {
     color: { operation: 'add' as const, srcFactor: 'one' as const, dstFactor: 'one' as const },
     alpha: { operation: 'add' as const, srcFactor: 'zero' as const, dstFactor: 'one' as const },
@@ -2468,6 +2511,30 @@ function standardPrograms(
       false,
       true,
     ),
+    deferredForwardOnlyGbufferCompact: makeDeferredForwardOnlyGbuf(
+      WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_COMPACT,
+      false,
+      true,
+      'standard.deferred-forward-only-gbuffer-compact',
+    ),
+    deferredForwardOnlyGbufferCompactSkinned: makeDeferredForwardOnlyGbuf(
+      WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_COMPACT_SKINNED,
+      true,
+      true,
+      'standard.deferred-forward-only-gbuffer-compact-skinned',
+    ),
+    deferredForwardOnlyGbufferFull: makeDeferredForwardOnlyGbuf(
+      WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_FULL,
+      false,
+      false,
+      'standard.deferred-forward-only-gbuffer-full',
+    ),
+    deferredForwardOnlyGbufferFullSkinned: makeDeferredForwardOnlyGbuf(
+      WGSL_KERNEL_DEFERRED_FORWARD_ONLY_GBUFFER_FULL_SKINNED,
+      true,
+      false,
+      'standard.deferred-forward-only-gbuffer-full-skinned',
+    ),
     deferredLighting: deferredLighting('cascaded', false, false),
     deferredLightingReflections: deferredLighting('cascaded', true, false),
     deferredLightingSubsurface: deferredLighting('cascaded', false, true),
@@ -2726,6 +2793,24 @@ function standardPrograms(
       'alpha',
     ),
   });
+  const presentBlitMsaaCache = new Map<GPUTextureFormat, ShaderProgramId>();
+  const getPresentBlitMsaaShader = (format: GPUTextureFormat): ShaderProgramId => {
+    const existing = presentBlitMsaaCache.get(format);
+    if (existing !== undefined) return existing;
+    const res = assets.registerShaderProgram({
+      code: WGSL_KERNEL_PRESENT_BLIT,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fragment',
+      layoutFamilyId: 0,
+      colorFormats: [format],
+      sampleCount: 4,
+      label: `standard.present-blit-msaa.${format}`,
+    });
+    const id = res.ok ? res.value : (0 as ShaderProgramId);
+    presentBlitMsaaCache.set(format, id);
+    if (id !== 0) allocatedShaders.push(id);
+    return id;
+  };
   const v2Cache = new Map<string, ShaderProgramId>();
   const getStandardOutputV2Shader = (
     entryPoint: StandardOutputV2EntryPoint,
@@ -2781,6 +2866,7 @@ function standardPrograms(
       if (id !== undefined && id !== 0) assets.destroyShaderProgram(id);
     }
     allocatedShaders.length = 0;
+    presentBlitMsaaCache.clear();
     v2Cache.clear();
     bloomComputeCache.clear();
     uniformPassPrograms.clear();
@@ -2793,6 +2879,7 @@ function standardPrograms(
     getStandardParent,
     shaders,
     getStandardOutputV2Shader,
+    getPresentBlitMsaaShader,
     getBloomDownsampleComputeShader,
     getUniformPbrShader,
     getUniformPbrOitShader,

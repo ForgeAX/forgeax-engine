@@ -1,47 +1,62 @@
+// SI-metric (m, m/s, m^-1) Water Content catalog & Pack definitions:
+
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
 import { definePack, gpuTextureOutputs } from '@forgeax/engine-pack/source';
 import {
   type Asset,
   type AssetGuid as AssetGuidBytes,
-  type GeneratedTextureDescriptor,
+  assertMaterialAsset,
   type MaterialAsset,
+  type MaterialParameter,
+  type MaterialValue,
   ok,
-  type SamplerAsset,
   type TextureGenerationRasterPass,
-  type TextureGeneratorAsset,
 } from '@forgeax/engine-types';
-import { buildWaterMaterialFamily, WATER_MATERIAL_FAMILY_KEYS } from './material-family.js';
+import {
+  createWaterMaterialAsset,
+  createWaterSurfaceTextureGeneratorRecipe,
+  WATER_LINEAR_REPEAT_SAMPLER_ASSET,
+  WATER_PROCEDURAL_GENERATOR_NAME,
+  type WaterMaterialKind,
+  type WaterProceduralTextureBindings,
+} from './material-family.js';
 
-function packageId(text: string): PackageId {
+function parsePackageId(text: string): PackageId {
   const parsed = PackageId.parse(text);
   if (!parsed.ok) throw new TypeError(`Water Content package id is invalid: ${text}`);
   return parsed.value;
 }
 
-/** Fixed Pack namespaces of the Water content library; GUIDs derive from these and source keys. */
+/** Fixed Pack namespaces of the Water content library; GUIDs derive from these and source keys (ABI-5). */
 export const WATER_CONTENT_PACKAGE_IDS = Object.freeze({
-  water: packageId('019fc0e7-1000-7000-8000-000000000004'),
-  waterVolume: packageId('019fc0e7-1000-7000-8000-000000000005'),
-  waterImpulse: packageId('019fc0e7-1000-7000-8000-000000000006'),
-  waterSurface: packageId('019fc0e7-1000-7000-8000-000000000007'),
+  water: parsePackageId('019fc0e7-1000-7000-8000-000000000004'),
+  waterImpulse: parsePackageId('019fc0e7-1000-7000-8000-000000000006'),
+  waterSurface: parsePackageId('019fc0e7-1000-7000-8000-000000000007'),
 });
 
 export const WATER_CONTENT_MATERIAL_NAMES = [
-  ...WATER_MATERIAL_FAMILY_KEYS,
-  'ocean-surf',
-  'ocean-surf-lod',
+  'ocean',
+  'lake',
+  'river',
+  'custom',
+  'river-to-lake-transition',
+  'river-to-ocean-transition',
+  'far-mesh',
+  'water-info',
+  'underwater',
 ] as const;
 export type WaterContentMaterialName = (typeof WATER_CONTENT_MATERIAL_NAMES)[number];
 
+export const WATER_CONTENT_SURFACE_TEXTURE_NAMES = [
+  'tiling-normal-height',
+  'river-flow-normal',
+  'foam-tiled',
+  'low-res-noise',
+] as const;
+export type WaterContentSurfaceTextureName = (typeof WATER_CONTENT_SURFACE_TEXTURE_NAMES)[number];
+
 export const WATER_CONTENT_TEXTURE_NAMES = [
-  'normal',
-  'river-diffuse',
-  'river-normal',
-  'foam',
-  'foam-normal',
-  'surf-foam',
-  'noise',
-  'volume-noise',
+  ...WATER_CONTENT_SURFACE_TEXTURE_NAMES,
   'impulse-noise',
 ] as const;
 export type WaterContentTextureName = (typeof WATER_CONTENT_TEXTURE_NAMES)[number];
@@ -64,149 +79,169 @@ export function waterContentMaterialGuid(name: WaterContentMaterialName): AssetG
 }
 
 export function waterContentTextureGuid(name: WaterContentTextureName): AssetGuidBytes {
-  return waterContentGuid(
-    name === 'volume-noise'
-      ? WATER_CONTENT_PACKAGE_IDS.waterVolume
-      : name === 'impulse-noise'
-        ? WATER_CONTENT_PACKAGE_IDS.waterImpulse
-        : WATER_CONTENT_PACKAGE_IDS.waterSurface,
-    WATER_CONTENT_SOURCE_KEYS.texture(name),
-  );
+  const pkg =
+    name === 'impulse-noise'
+      ? WATER_CONTENT_PACKAGE_IDS.waterImpulse
+      : WATER_CONTENT_PACKAGE_IDS.waterSurface;
+  return waterContentGuid(pkg, WATER_CONTENT_SOURCE_KEYS.texture(name));
 }
 
 export function waterContentSamplerGuid(): AssetGuidBytes {
   return waterContentGuid(WATER_CONTENT_PACKAGE_IDS.water, WATER_CONTENT_SOURCE_KEYS.sampler);
 }
 
-/** Stable GUID strings for all Water library assets, usable without eager Engine Content coupling. */
+/** Stable GUID strings for all Water library assets, usable without eager Engine Content coupling (ABI-5). */
 export const WaterContent = Object.freeze({
   materials: Object.freeze(
     Object.fromEntries(
-      WATER_CONTENT_MATERIAL_NAMES.map((name) => [
-        name,
-        AssetGuid.format(waterContentMaterialGuid(name)),
-      ]),
+      WATER_CONTENT_MATERIAL_NAMES.map((n) => [n, AssetGuid.format(waterContentMaterialGuid(n))]),
     ) as Record<WaterContentMaterialName, string>,
   ),
   textures: Object.freeze(
     Object.fromEntries(
-      WATER_CONTENT_TEXTURE_NAMES.map((name) => [
-        name,
-        AssetGuid.format(waterContentTextureGuid(name)),
-      ]),
+      WATER_CONTENT_TEXTURE_NAMES.map((n) => [n, AssetGuid.format(waterContentTextureGuid(n))]),
     ) as Record<WaterContentTextureName, string>,
   ),
   sampler: AssetGuid.format(waterContentSamplerGuid()),
 });
 
-type SurfaceTextureName = Exclude<WaterContentTextureName, 'volume-noise' | 'impulse-noise'>;
-type SurfaceRecipe = Omit<TextureGeneratorAsset, 'kind' | 'outputs' | 'inputs'> & {
-  readonly outputs: Readonly<Partial<Record<SurfaceTextureName, GeneratedTextureDescriptor>>>;
-};
-
-const shape2d = (size: number) =>
-  ({ viewDimension: '2d', extent: { width: size, height: size } }) as const;
-
-const surfaceOutput = (
-  size: number,
-  colorSpace: 'srgb' | 'linear' = 'linear',
-): GeneratedTextureDescriptor => ({
-  shape: shape2d(size),
-  format: colorSpace === 'srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm',
-  colorSpace,
-  mips: { kind: 'generate' },
+export const WATER_CONTENT_TEXTURE_BINDINGS: WaterProceduralTextureBindings = Object.freeze({
+  waterNormalTexture: WaterContent.textures['tiling-normal-height'],
+  riverFlowNormalTexture: WaterContent.textures['river-flow-normal'],
+  waterFoamTexture: WaterContent.textures['foam-tiled'],
+  riverTimeNoiseTexture: WaterContent.textures['low-res-noise'],
+  linearRepeatSampler: WaterContent.sampler,
 });
 
-const scalarField = (size: number) => ({ shape: shape2d(size), format: 'r32float' }) as const;
+export type WaterContentMaterialSlots = Readonly<{
+  surfaceMaterialGuid: string;
+  waterInfoMaterialGuid: string;
+  underwaterPostProcessMaterialGuid: string;
+  riverToLakeTransitionMaterialGuid?: string;
+  riverToOceanTransitionMaterialGuid?: string;
+}>;
 
-function rasterPass(
-  module: string,
-  fragmentEntry: string,
-  writes: readonly string[],
-  field?: string,
-): TextureGenerationRasterPass {
-  return {
-    kind: 'raster',
-    program: { module: `forgeax::${module}`, fragmentEntry },
-    reads: field === undefined ? {} : { sourceField: { kind: 'local', name: field } },
-    writes,
-  };
+/** Stock  Water material GUID slot assignment per WaterBody type. */
+export function waterContentMaterialSlots(
+  bodyType: 'river' | 'lake' | 'ocean' | 'custom',
+): WaterContentMaterialSlots {
+  return Object.freeze({
+    surfaceMaterialGuid: WaterContent.materials[bodyType],
+    waterInfoMaterialGuid: WaterContent.materials['water-info'],
+    underwaterPostProcessMaterialGuid: WaterContent.materials.underwater,
+    ...(bodyType === 'river'
+      ? {
+          riverToLakeTransitionMaterialGuid: WaterContent.materials['river-to-lake-transition'],
+          riverToOceanTransitionMaterialGuid: WaterContent.materials['river-to-ocean-transition'],
+        }
+      : {}),
+  });
 }
 
-const softenPasses: readonly TextureGenerationRasterPass[] = [
-  rasterPass('water_field_blur', 'blur', ['scratch'], 'field'),
-  rasterPass('water_field_blur', 'blur', ['field'], 'scratch'),
-  rasterPass('water_field_blur', 'blur', ['scratch'], 'field'),
-  rasterPass('water_field_blur', 'blur', ['field'], 'scratch'),
-];
+const f32Param = (name: string, def: number): MaterialParameter => ({
+  name,
+  type: 'f32',
+  default: def,
+});
+const vec3Param = (name: string, def: readonly [number, number, number]): MaterialParameter => ({
+  name,
+  type: 'vec3',
+  default: Object.freeze([...def]),
+});
 
-const SURFACE_TEXTURE_RECIPES: Readonly<Record<string, SurfaceRecipe>> = {
-  foam: {
-    values: {
-      radius: 8,
-      strength: 9,
-      _blurPad: 0,
-      _padding: [0, 0],
-      mean: [127.500418, 127.499643],
-      deviation: [6.80428636, 6.72820384],
-      center: [127.51, 127.51],
-      spread: [17.28, 16.36],
-    },
-    outputs: { foam: surfaceOutput(2048, 'srgb'), 'foam-normal': surfaceOutput(2048) },
-    transient: { field: scalarField(2048), scratch: scalarField(2048) },
+//  underwater post-process volume material V7 binary byte-truth parameters in SI units (m, m/s, m^-1).
+const UNDERWATER_POST_PROCESS_PARAMETERS: readonly MaterialParameter[] = Object.freeze([
+  vec3Param('absorptionPerM', [1 / 3, 1 / 15, 2 / 75]),
+  f32Param('fogPerM', 0.02),
+  vec3Param('fogScatterColor', [1.5, 3.0, 2.25]),
+  vec3Param('fogAmbientColor', [0.025, 0.1, 0.1875]),
+  vec3Param('bandColor', [0.08, 1.6, 2.4]),
+  f32Param('bandOpacity', 1.0),
+  f32Param('bandWidthM', 0.01),
+  f32Param('bandOffset', 0.5),
+  f32Param('wetAlphaM', 0.002),
+  f32Param('wetRadiusM', 0.01),
+  f32Param('wetHardness', 0.25),
+  f32Param('nearPlaneM', 0.1),
+  f32Param('scatteringAniso', 0.2),
+  f32Param('maxDepthM', 2500.0),
+  f32Param('fixedWaterDepthM', 5.12),
+  f32Param('targetWaveMaskDepthM', 20.48),
+  f32Param('velocityToMaskWavesMps', 1.0),
+]);
+
+/**  `DrawWaterInfo` orthographic WaterInfo capture material asset. */
+export function buildWaterInfoMaterialAsset(): MaterialAsset {
+  const asset: MaterialAsset = {
+    kind: 'material',
+    colorSpace: 'linear',
     passes: [
-      rasterPass('water_foam_field', 'foamField', ['field', 'foam']),
-      ...softenPasses,
-      rasterPass('water_field_normal', 'fieldNormal', ['foam-normal'], 'field'),
-    ],
-  },
-  'surf-foam': {
-    values: { seed: 619 },
-    outputs: { 'surf-foam': surfaceOutput(512, 'srgb') },
-    transient: { relief: { shape: shape2d(512), format: 'rgba16float' } },
-    passes: [
-      rasterPass('water_surf_foam', 'surfFoamRelief', ['relief']),
       {
-        kind: 'raster',
-        program: { module: 'forgeax::water_surf_foam', fragmentEntry: 'surfFoamMask' },
-        reads: { reliefTexture: { kind: 'local', name: 'relief' } },
-        writes: ['surf-foam'],
+        name: 'water-info',
+        program: { module: 'forgeax_material::water_info_raster_water', bindings: 'group-0' },
+        outputs: [{ name: 'waterInfo', format: 'rgba16float' }],
+        renderState: {
+          tags: { LightMode: 'WaterInfo' },
+          cullMode: 'none',
+          depthCompare: 'greater-equal',
+          depthWriteEnabled: true,
+        },
       },
     ],
-  },
-  river: {
-    values: {
-      strength: 4,
-      _padding: [0, 0],
-      mean: [127.498538, 127.502481],
-      deviation: [13.329364, 13.509888],
-      center: [126.97, 126.85],
-      spread: [22.39, 30.17],
-    },
-    outputs: { 'river-diffuse': surfaceOutput(512, 'srgb'), 'river-normal': surfaceOutput(512) },
-    transient: { field: scalarField(512) },
+  };
+  assertMaterialAsset(asset, 'water-info');
+  return asset;
+}
+
+/**  `underwater post-process volume material` post-process volume material asset (V7 byte-truth). */
+export function buildUnderwaterPostProcessMaterialAsset(): MaterialAsset {
+  const values: Record<string, MaterialValue> = {};
+  for (const param of UNDERWATER_POST_PROCESS_PARAMETERS) {
+    if (param.default !== undefined) {
+      values[param.name] = Array.isArray(param.default) ? [...param.default] : param.default;
+    }
+  }
+  const asset: MaterialAsset = {
+    kind: 'material',
+    domain: 'post-process',
+    colorSpace: 'linear',
+    parameters: UNDERWATER_POST_PROCESS_PARAMETERS,
+    values,
     passes: [
-      rasterPass('water_river_field', 'riverField', ['field', 'river-diffuse']),
-      rasterPass('water_field_normal', 'fieldNormal', ['river-normal'], 'field'),
+      {
+        name: 'underwater',
+        program: {
+          module: 'forgeax_material::water_underwater',
+          bindings: 'post-process',
+          sceneDepth: 'before-pass',
+          postProcess: {
+            placement: 'after-transparent',
+            input: 'current-output',
+            output: 'current-output',
+          },
+        },
+        outputs: [{ name: 'color', format: 'rgba16float', writeMask: 7 }],
+        renderState: {
+          tags: { LightMode: 'PostProcess' },
+          cullMode: 'none',
+          depthWriteEnabled: false,
+        },
+      },
     ],
-  },
-  normal: {
-    values: { radius: 3, _blurPad: 0, _padding: [0, 0] },
-    outputs: { normal: surfaceOutput(1024) },
-    transient: { field: scalarField(1024), scratch: scalarField(1024) },
-    passes: [
-      rasterPass('water_normal_field', 'normalField', ['field']),
-      ...softenPasses,
-      rasterPass('water_tiling_texture', 'tilingNormal', ['normal'], 'field'),
-    ],
-  },
-  noise: {
-    values: {},
-    outputs: { noise: surfaceOutput(64) },
-    transient: {},
-    passes: [rasterPass('water_flow_noise', 'flowNoise', ['noise'])],
-  },
-};
+  };
+  assertMaterialAsset(asset, 'water-underwater');
+  return asset;
+}
+
+const SURFACE_MATERIAL_KINDS: readonly WaterMaterialKind[] = Object.freeze([
+  'ocean',
+  'lake',
+  'river',
+  'custom',
+  'river-to-lake-transition',
+  'river-to-ocean-transition',
+  'far-mesh',
+]);
 
 export function createWaterContentMaterialsPack() {
   return definePack({
@@ -214,66 +249,20 @@ export function createWaterContentMaterialsPack() {
     packageId: WATER_CONTENT_PACKAGE_IDS.water,
     name: 'Engine Content / Water',
     build: () => {
-      const sampler = waterContentSamplerGuid();
-      const texture = (name: WaterContentTextureName) => ({
-        texture: waterContentTextureGuid(name),
-        sampler,
-      });
-      const family = buildWaterMaterialFamily(WATER_CONTENT_PACKAGE_IDS.water, 'material/water', {
-        waterNormalTexture: texture('normal'),
-        waterFlowTexture: texture('river-diffuse'),
-        waterFlowNormalTexture: texture('river-normal'),
-        waterFoamTexture: texture('foam'),
-        waterFoamNormalTexture: texture('foam-normal'),
-        waterNoiseTexture: texture('noise'),
-        waterVolumeNoiseTexture: texture('volume-noise'),
-      });
-      const oceanBase = family.outputs['material/water/ocean'];
-      if (oceanBase === undefined) throw new Error('Missing stock ocean water material');
-      const oceanSurfKey = WATER_CONTENT_SOURCE_KEYS.material('ocean-surf');
-      const oceanSurf: MaterialAsset = {
-        ...oceanBase,
-        values: {
-          ...oceanBase.values,
-          absorptionPerM: [0.26, 0.085, 0.045],
-          scatteringPerM: [0.005, 0.016, 0.028],
-          waterAlbedo: [0.85, 0.9, 0.93],
-          roughness: 0.055,
-          fresnelRoughness: 0.4,
-          normalTilingM: 5.12,
-          distantNormalTilingM: 120,
-          normalStrength: 0.35,
-          distantNormalStrength: 0.12,
-          foamTilingM: 15.36,
-          waterFoamTexture: texture('surf-foam'),
-          foamScatteringFollowsCoverage: 1,
-          surfaceCrestFoamAmount: 0.18,
-          surfaceCrestFoamPersistenceSeconds: 0.8,
-        },
+      const textures = WATER_CONTENT_TEXTURE_BINDINGS;
+      const outputs: Record<string, Asset> = {
+        [WATER_CONTENT_SOURCE_KEYS.sampler]: WATER_LINEAR_REPEAT_SAMPLER_ASSET,
+        [WATER_CONTENT_SOURCE_KEYS.material('water-info')]: buildWaterInfoMaterialAsset(),
+        [WATER_CONTENT_SOURCE_KEYS.material('underwater')]:
+          buildUnderwaterPostProcessMaterialAsset(),
       };
-      const oceanSurfLod: MaterialAsset = {
-        ...oceanSurf,
-        staticSwitches: {
-          ...oceanSurf.staticSwitches,
-          waterInfo: false,
-          waterVertexMapping: false,
-        },
-      };
-      return ok({
-        ...family.outputs,
-        [oceanSurfKey]: oceanSurf,
-        [WATER_CONTENT_SOURCE_KEYS.material('ocean-surf-lod')]: oceanSurfLod,
-        [WATER_CONTENT_SOURCE_KEYS.sampler]: {
-          kind: 'sampler',
-          addressModeU: 'repeat',
-          addressModeV: 'repeat',
-          addressModeW: 'repeat',
-          minFilter: 'linear',
-          magFilter: 'linear',
-          mipmapFilter: 'linear',
-          maxAnisotropy: 16,
-        } satisfies SamplerAsset,
-      });
+      for (const kind of SURFACE_MATERIAL_KINDS) {
+        outputs[WATER_CONTENT_SOURCE_KEYS.material(kind)] = createWaterMaterialAsset({
+          kind,
+          textures,
+        });
+      }
+      return ok(outputs);
     },
   });
 }
@@ -284,75 +273,29 @@ export function createWaterContentSurfaceTexturesPack() {
     packageId: WATER_CONTENT_PACKAGE_IDS.waterSurface,
     name: 'Engine Content / Water Surface Textures',
     build: () => {
+      const generated = gpuTextureOutputs(
+        WATER_CONTENT_PACKAGE_IDS.waterSurface,
+        WATER_PROCEDURAL_GENERATOR_NAME,
+        createWaterSurfaceTextureGeneratorRecipe(),
+      );
       const assets: Record<string, Asset> = {};
-      for (const [name, recipe] of Object.entries(SURFACE_TEXTURE_RECIPES)) {
-        const generated = gpuTextureOutputs(
-          WATER_CONTENT_PACKAGE_IDS.waterSurface,
-          `water-surface-${name}`,
-          { ...recipe, inputs: {} },
-        );
-        for (const [key, asset] of Object.entries(generated)) {
-          const sourceKey =
-            asset.kind === 'gpu-texture'
-              ? WATER_CONTENT_SOURCE_KEYS.texture(asset.source.output as SurfaceTextureName)
-              : key;
-          assets[sourceKey] = asset;
-        }
+      for (const [key, asset] of Object.entries(generated)) {
+        const outKey =
+          asset.kind === 'gpu-texture'
+            ? WATER_CONTENT_SOURCE_KEYS.texture(
+                asset.source.output as WaterContentSurfaceTextureName,
+              )
+            : key;
+        assets[outKey] = asset;
       }
       return ok(assets);
     },
   });
 }
 
-export function createWaterContentVolumeNoisePack() {
-  return definePack({
-    schemaVersion: '2.0.0',
-    packageId: WATER_CONTENT_PACKAGE_IDS.waterVolume,
-    name: 'Engine Content / Water Volume Noise',
-    build: () => {
-      const generated = gpuTextureOutputs(
-        WATER_CONTENT_PACKAGE_IDS.waterVolume,
-        'water-volume-noise',
-        {
-          values: {},
-          inputs: {},
-          transient: {},
-          outputs: {
-            noise: {
-              shape: { viewDimension: '3d', extent: { width: 128, height: 128, depth: 128 } },
-              format: 'r8unorm',
-              colorSpace: 'linear',
-              mips: { kind: 'none' },
-            },
-          },
-          passes: [
-            {
-              kind: 'compute-volume',
-              program: { module: 'forgeax::water_volume_noise' },
-              reads: {},
-              writes: ['noise'],
-            },
-          ],
-        },
-      );
-      const generatorKey = 'generator/water-volume-noise';
-      const generator = generated[generatorKey];
-      const texture = generated['gpu-texture/water-volume-noise/noise'];
-      if (generator === undefined || texture === undefined)
-        throw new Error('Water volume generator declaration is incomplete');
-      return ok({
-        [generatorKey]: generator,
-        [WATER_CONTENT_SOURCE_KEYS.texture('volume-noise')]: texture,
-      });
-    },
-  });
-}
-
 export function createWaterContentImpulseNoisePack() {
-  const size = 256;
-  const levelCount = 9;
-  const shape = shape2d(size);
-  const mips = { kind: 'custom', levelCount } as const;
+  const shape = { viewDimension: '2d', extent: { width: 256, height: 256 } } as const;
+  const mips = { kind: 'custom', levelCount: 9 } as const;
   const writes = ['noise', 'average'];
   const passes: TextureGenerationRasterPass[] = [
     {
@@ -362,7 +305,7 @@ export function createWaterContentImpulseNoisePack() {
       writes,
     },
   ];
-  for (let mipLevel = 1; mipLevel < levelCount; mipLevel++)
+  for (let mipLevel = 1; mipLevel < 9; mipLevel++) {
     passes.push({
       kind: 'raster',
       mipLevel,
@@ -370,6 +313,7 @@ export function createWaterContentImpulseNoisePack() {
       reads: { previous: { kind: 'local', name: 'average', mipLevel: mipLevel - 1 } },
       writes,
     });
+  }
   return definePack({
     schemaVersion: '2.0.0',
     packageId: WATER_CONTENT_PACKAGE_IDS.waterImpulse,
@@ -392,14 +336,4 @@ export function createWaterContentImpulseNoisePack() {
       );
     },
   });
-}
-
-/** Lazy factory for all four Water library packs; keeps base content independent of water. */
-export function createWaterContentPacks() {
-  return Object.freeze([
-    createWaterContentMaterialsPack(),
-    createWaterContentSurfaceTexturesPack(),
-    createWaterContentVolumeNoisePack(),
-    createWaterContentImpulseNoisePack(),
-  ] as const);
 }

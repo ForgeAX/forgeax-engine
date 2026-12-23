@@ -44,6 +44,8 @@ export interface ClusterLodBuilderOptions {
   readonly attributeWeight?: number;
   /** Allow multi-submesh / multi-material static meshes (S04 default `true`; `false` enforces v1 single-slot gate). */
   readonly allowMultiMaterial?: boolean;
+  /** Store Pack's static per-cluster raster bounds. Default false. */
+  readonly rasterBounds?: boolean;
 }
 
 export interface NormalizedClusterLodBuilderConfig {
@@ -57,6 +59,7 @@ export interface NormalizedClusterLodBuilderConfig {
   readonly lockHardEdges: boolean;
   readonly attributeWeight: number;
   readonly allowMultiMaterial: boolean;
+  readonly rasterBounds?: boolean;
 }
 
 export interface ClusterLodLevelBuildStats {

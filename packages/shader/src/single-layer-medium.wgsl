@@ -14,14 +14,6 @@
 #import forgeax_view::common::{meshes, instances}
 #endif
 #import forgeax_scene_temporal::{sceneViewZ, packSceneTemporalV1WithValidity}
-#pragma material_slot deformation
-#if WATER_WAVES_AVAILABLE == true
-#import forgeax_material::water_waves::{waterMeshTileVertex, waterMeshCoverageContains, waterDynamicBoundsContains, waterMaterialDrawData, waterMeshSourceBodyIndex, waterMeshInstanceTransformIndex}
-#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
-#import forgeax_material::slot::deformation::{deform_water_vertex}
-#import forgeax_material::water_deformation_input::{waterDeformationInput, waterVertexFlowXZ, waterVertexFlowMPerSec, waterMeshFarContinuity}
-#endif
-#endif
 #ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
 #import forgeax_material::parameters::{MATERIAL_SCENE_ROW_VEC4_COUNT}
 #endif
@@ -52,17 +44,15 @@ struct VsOut {
   @builtin(position) clipPosition: vec4<f32>,
   @location(0) positionOS: vec3<f32>,
   @location(1) positionWS: vec3<f32>,
-  @location(2) normalWSAndMask: vec4<f32>,
+  @location(2) normalWS: vec3<f32>,
   @location(3) tangentWS: vec4<f32>,
   @location(4) uv0: vec2<f32>,
   @location(5) viewDirectionWS: vec3<f32>,
   @location(6) @interpolate(flat) materialIndex: u32,
   @location(7) @interpolate(flat) surfaceInstanceIndex: u32,
-  @location(8) waterCoverageXZ: vec2<f32>,
-  @location(9) @interpolate(flat) waterTileIndex: u32,
-  @location(10) currentClip: vec4<f32>,
-  @location(11) previousClip: vec4<f32>,
-  @location(12) @interpolate(flat) motionValid: u32,
+  @location(8) currentClip: vec4<f32>,
+  @location(9) previousClip: vec4<f32>,
+  @location(10) @interpolate(flat) motionValid: u32,
 };
 
 #ifdef STORAGE_BUFFER_AVAILABLE
@@ -221,38 +211,16 @@ fn surfaceVertex(
 ) -> VsOut {
   let localFromWorld = entityWorld * localFromInstance;
   let previousLocalFromWorld = previousEntityWorld * previousLocalFromInstance;
-  var localPosition = vertex.position;
-#if WATER_WAVES_AVAILABLE == true
-  let tile = waterMeshTileVertex(localPosition, surfaceInstanceIndex);
-  localPosition = tile.position;
-#endif
-  var worldPosition = (localFromWorld * vec4<f32>(localPosition, 1.0)).xyz;
-  var previousWorldPosition = (previousLocalFromWorld * vec4<f32>(localPosition, 1.0)).xyz;
-  var worldNormal = normalize(transformNormal(localFromWorld, vertex.normal));
-  var waterMask = 1.0;
-#if WATER_WAVES_AVAILABLE == true
-#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
-  var waterVertexColor = vec4<f32>(1.0);
-#ifdef VERTEX_COLOR_AVAILABLE
-  waterVertexColor = vertex.color;
-#endif
-  let waterVertexFlow = waterVertexFlowMPerSec(waterVertexFlowXZ(waterVertexColor, localFromWorld));
-  let deformationInput = waterDeformationInput(tile.bodyIndex, tile.waveBodyIndex, worldPosition, previousWorldPosition,
-    worldNormal, cameraPos, tile.waveRelativeXZ, select(0u, 1u, tile.far), waterVertexFlow);
-  let deformation = waterMeshFarContinuity(deformationInput, deform_water_vertex(deformationInput), surfaceInstanceIndex);
-  worldPosition = deformation.currentPositionM;
-  previousWorldPosition = deformation.previousPositionM;
-  worldNormal = deformation.currentNormalYUp;
-  waterMask = deformation.waterMask;
-#endif
-#endif
+  let worldPosition = (localFromWorld * vec4<f32>(vertex.position, 1.0)).xyz;
+  let previousWorldPosition = (previousLocalFromWorld * vec4<f32>(vertex.position, 1.0)).xyz;
+  let worldNormal = normalize(transformNormal(localFromWorld, vertex.normal));
   let worldTangent = normalize((localFromWorld * vec4<f32>(vertex.tangent.xyz, 0.0)).xyz);
 
   var output: VsOut;
   output.clipPosition = worldViewProj * vec4<f32>(worldPosition, 1.0);
   output.positionOS = vertex.position;
   output.positionWS = worldPosition;
-  output.normalWSAndMask = vec4<f32>(worldNormal, waterMask);
+  output.normalWS = worldNormal;
   output.tangentWS = vec4<f32>(worldTangent, vertex.tangent.w);
   output.uv0 = vertex.uv;
   output.viewDirectionWS = mediumSurfaceToCameraDirection(
@@ -266,10 +234,6 @@ fn surfaceVertex(
   output.currentClip = view.temporalCurrentViewProj * vec4<f32>(worldPosition, 1.0);
   output.previousClip = view.temporalPreviousViewProj * vec4<f32>(previousWorldPosition, 1.0);
   output.motionValid = select(0u, 1u, motionValid);
-#if WATER_WAVES_AVAILABLE == true
-  output.waterCoverageXZ = tile.coverageXZ;
-  output.waterTileIndex = surfaceInstanceIndex;
-#endif
   return output;
 }
 
@@ -292,12 +256,8 @@ fn mediumVertex(vertex: VsIn, instanceIndex: u32) -> VsOut {
   return sceneIndexVertex(vertex, instanceIndex);
 #else
   let surfaceInstanceIndex = surfaceDirectFrameIndex(instanceIndex);
-  var transformIndex = instanceIndex;
-#if WATER_WAVES_AVAILABLE == true
-  transformIndex = waterMeshInstanceTransformIndex(instanceIndex);
-#endif
-  return surfaceVertex(vertex, meshes[0u].worldFromLocal, instances[transformIndex].localFromInstance,
-    meshes[0u].previousWorldFromLocal, instances[transformIndex].previousLocalFromInstance,
+  return surfaceVertex(vertex, meshes[0u].worldFromLocal, instances[instanceIndex].localFromInstance,
+    meshes[0u].previousWorldFromLocal, instances[instanceIndex].previousLocalFromInstance,
     view.worldViewProj, view.cameraPos, view.inverseViewProj, view.temporalProjection.z >= 0.5,
     surfaceInstanceIndex, 0u, meshMotionValid(meshes[0u].temporal.y));
 #endif
@@ -320,20 +280,11 @@ fn vs_scene_index(vertex: VsIn, @builtin(instance_index) drawIndex: u32) -> VsOu
 }
 #endif
 
-fn mediumGeometryCovered(input: VsOut) -> bool {
-  if (input.normalWSAndMask.w <= 0.0) { return false; }
-#if WATER_WAVES_AVAILABLE == true
-  if (!waterMeshCoverageContains(input.waterTileIndex, input.waterCoverageXZ)) { return false; }
-  if (!waterDynamicBoundsContains(waterMeshSourceBodyIndex(input.waterTileIndex), input.positionWS)) { return false; }
-#endif
-  return true;
-}
-
 fn makeSurfaceInput(input: VsOut, frame: SurfaceFrameFacts, frontFacing: bool) -> SingleLayerMediumSurfaceInput {
   var surfaceInput: SingleLayerMediumSurfaceInput;
   surfaceInput.positionOS = input.positionOS;
   surfaceInput.positionWS = input.positionWS;
-  surfaceInput.geometricNormalWS = input.normalWSAndMask.xyz;
+  surfaceInput.geometricNormalWS = input.normalWS;
   surfaceInput.tangentWS = input.tangentWS;
   surfaceInput.viewDirectionWS = input.viewDirectionWS;
   surfaceInput.uv0 = input.uv0;
@@ -554,25 +505,36 @@ fn fresnelWeight(normal: vec3<f32>, viewDirection: vec3<f32>, ior: f32) -> f32 {
   return saturate(f0 + (1.0 - f0) * pow(1.0 - max(dot(normal, viewDirection), 0.0), 5.0));
 }
 
-// Sun glint: the Three.js Water specular term. The mirrored sun direction against
-// the eye, raised to a shininess that follows the Surface roughness
-// (2 / roughness^2 - 2, ~137 for 0.12 where Three.js defaults to 100), scaled by
-// the main DirectionalLight colour (intensity premultiplied) at Three's 0.5 weight.
-// The lobe widens with the screen-space change of the normal across the pixel
-// (Toksvig-style), so far, sub-pixel waves blur into a soft sheen instead of
-// sparkling; near, resolved waves keep a tight highlight. The caller applies
-// Fresnel, the shadow factor and the foam cover.
-fn mediumSunGlint(
+// Physical dielectric microfacet direct specular (UE 5.8 BRDF.ush D_GGX &
+// Vis_SmithJointApprox) with screen-space normal-footprint roughness filtering.
+fn mediumDirectSpecularGGX(
   normal: vec3<f32>,
   viewDirection: vec3<f32>,
   lightDirection: vec3<f32>,
   roughness: f32,
   footprintVariance: f32,
 ) -> f32 {
-  let mirrored = reflect(-lightDirection, normal);
-  let cosine = max(dot(mirrored, viewDirection), 0.0);
-  let shininess = clamp(2.0 / (roughness * roughness + footprintVariance) - 2.0, 1.0, 1000.0);
-  return 0.5 * pow(cosine, shininess);
+  let dotNL = max(dot(normal, lightDirection), 0.0);
+  if (dotNL <= 0.0) {
+    return 0.0;
+  }
+  let dotNV = max(dot(normal, viewDirection), 0.00001);
+  let halfSum = lightDirection + viewDirection;
+  let halfLenSq = dot(halfSum, halfSum);
+  if (halfLenSq <= 1e-12) {
+    return 0.0;
+  }
+  let halfVector = halfSum * inverseSqrt(halfLenSq);
+  let dotNH = clamp(dot(normal, halfVector), 0.0, 1.0);
+  let alpha = clamp(roughness * roughness, 0.0016, 1.0);
+  let a2 = clamp(alpha * alpha + footprintVariance, 0.00000256, 1.0);
+  let effectiveAlpha = sqrt(a2);
+  let d = (dotNH * a2 - dotNH) * dotNH + 1.0;
+  let distribution = a2 / (3.14159265359 * d * d);
+  let visV = dotNL * (dotNV * (1.0 - effectiveAlpha) + effectiveAlpha);
+  let visL = dotNV * (dotNL * (1.0 - effectiveAlpha) + effectiveAlpha);
+  let visibility = 0.5 / max(visV + visL, 1e-6);
+  return distribution * visibility * dotNL;
 }
 
 fn surfaceFinite(value: f32) -> bool {
@@ -746,9 +708,9 @@ fn composeColor(input: SingleLayerMediumSurfaceInput, surface: SingleLayerMedium
     *surface.bodyAlbedo*(vec3<f32>(1.0)-transmittance)*(1.0-fresnel)*(1.0-foam)*view.lightColor*directionalShadow;
   let shaded=foamColor*(1.0-fresnel)+reflection*fresnel+glint+bodyDiffuse+surface.emission*(1.0-foam);
 #else
-  let glint = mediumSunGlint(orientedNormal, viewDirection, lightDirection, roughness, footprintVariance)
-    * fresnel * view.lightColor * directionalShadow * (1.0 - foam);
-  let shaded = foamColor * (1.0 - fresnel) + reflection * fresnel + glint;
+  let directSpecular = mediumDirectSpecularGGX(orientedNormal, viewDirection, lightDirection, roughness, footprintVariance)
+    * fresnel * directSunColor * directionalShadow * (1.0 - foam);
+  let shaded = foamColor * (1.0 - fresnel) + reflection * fresnel + directSpecular;
 #endif
   // The opaque fog pass already fogged the backdrop at its own depth. Fog the
   // water surface's own light at the water depth and keep that carried
@@ -769,10 +731,9 @@ fn fs_temporal(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @locat
   let surfaceInput = makeSurfaceInput(input, frame, frontFacing);
   applyViewClipping(surfaceInput.positionWS, false);
   let surface = evaluate_surface(surfaceInput);
-  if (!mediumGeometryCovered(input)) { discard; }
   if (!mediumColorVisible(input, surface, frame)) { discard; }
   return packSceneTemporalV1WithValidity(input.currentClip, input.previousClip, view.temporalProjection,
-    1.0 - saturate(surface.coverage * input.normalWSAndMask.w), input.motionValid != 0u);
+    1.0 - saturate(surface.coverage), input.motionValid != 0u);
 }
 
 @fragment
@@ -781,7 +742,6 @@ fn fs_nearest_layer(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @
   let surfaceInput = makeSurfaceInput(input, frame, frontFacing);
   applyViewClipping(surfaceInput.positionWS, false);
   let surface = evaluate_surface(surfaceInput);
-  if (!mediumGeometryCovered(input)) { discard; }
   if (surface.coverage <= 0.0) {
     discard;
   }
@@ -794,7 +754,6 @@ fn fs_color(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @location
   let surfaceInput = makeSurfaceInput(input, frame, frontFacing);
   applyViewClipping(surfaceInput.positionWS, false);
   let surface = evaluate_surface(surfaceInput);
-  if (!mediumGeometryCovered(input)) { discard; }
   if (!mediumColorVisible(input, surface, frame)) {
     discard;
   }
@@ -810,7 +769,6 @@ fn fs_main(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @location(
   let surfaceInput = makeSurfaceInput(input, frame, frontFacing);
   applyViewClipping(surfaceInput.positionWS, false);
   let surface = evaluate_surface(surfaceInput);
-  if (!mediumGeometryCovered(input)) { discard; }
   if (!mediumColorVisible(input, surface, frame)) {
     discard;
   }

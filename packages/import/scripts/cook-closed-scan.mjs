@@ -11,10 +11,12 @@ const allowOpen = args[0] === '--allow-open';
 if (allowOpen) args.shift();
 const keepIsolated = allowOpen && args[0] === '--keep-isolated';
 if (keepIsolated) args.shift();
+const rasterBounds = args[0] === '--raster-bounds';
+if (rasterBounds) args.shift();
 const [input, output, ordinary] = args;
 assert(
-  input && output && args.length <= 3,
-  'Usage: cook-closed-scan.mjs [--allow-open [--keep-isolated]] source.glb clusters.mesh [ordinary.mesh]',
+  input && output && args.length <= 3 && !args.some((arg) => arg.startsWith('--')),
+  'Usage: cook-closed-scan.mjs [--allow-open [--keep-isolated]] [--raster-bounds] source.glb clusters.mesh [ordinary.mesh]',
 );
 const start = performance.now();
 const hash = (b) => createHash('sha256').update(b).digest('hex');
@@ -96,7 +98,8 @@ for (let i = 0; i < n; i++) {
   rows[8 * i + 7] = uv[2 * i + 1];
 }
 const mesh = meshFromInterleaved(rows, indices).unwrap();
-const result = await buildScanClusterLod(mesh, '<scan>', keepIsolated ? 'keep-isolated' : allowOpen ? 'lock-open' : 'closed');
+const boundary = keepIsolated ? 'keep-isolated' : allowOpen ? 'lock-open' : 'closed';
+const result = await buildScanClusterLod(mesh, '<scan>', boundary, { rasterBounds });
 if (!result.ok) {
   console.error(
     JSON.stringify({
@@ -109,6 +112,11 @@ if (!result.ok) {
   process.exitCode = 1;
 } else {
   const { asset, report, bytes } = result.value;
+  assert.equal(
+    asset.rasterBoundsBytes !== undefined,
+    rasterBounds,
+    'Unexpected raster bounds state. Rebuild the importer before cooking.',
+  );
   assert(
     asset.fallbackIndices.length === indices.length &&
       asset.fallbackIndices.every((v, i) => v === indices[i]),
@@ -254,6 +262,7 @@ if (!result.ok) {
       sourceDigest: asset.header.sourceGeometryDigest,
       outputSha256: hash(bytes),
       bytes: bytes.length,
+      rasterBoundsBytes: asset.rasterBoundsBytes?.byteLength,
       directedSeamEdges: seams.length - report.openBoundaryEdgeCount,
       directedBoundaryEdges: seams.length,
       leafTriangles: fine.totalTriangles,

@@ -15,7 +15,7 @@ Start from the **Feature Tree** to build a quick mental map, then open only the 
 
 ## Engine contracts
 
-- **Roots & realms**: `forge.json#roots` selects plugin roots (`engine` runs game logic in the Engine Worker; `frontend` owns DOM/UI and Web Audio). Stable GUIDs own asset identity.
+- **Roots & realms**: `forge.json#roots` selects plugin roots (`engine` runs game logic in the Engine Worker; `frontend` owns DOM/UI and Web Audio). Stable GUIDs own asset identity. In split-worker mode, measure presented 3D FPS via `subscribeBrowserFrameCompleted(gameHost.canvas, ...)` from `@forgeax/engine/app` (`event.presentation === 'ready'`), not main-thread `requestAnimationFrame` or ECS `Update` ticks.
 - **Assets**: Author source under `assets/` (`*.pack.ts`, `*.pack.json`, `<file>.meta.json`); `dist/`, `pack-index.json`, DDC and `.forgeax/` are generated outputs. Bind runtime-created assets with `ctx.assets.create(...)` and release them in `ctx.effect()`.
 - **Plugins**: Game logic is a native Cordis `Plugin`; register cleanup via `ctx.effect()`.
 - **Imports**: Import only `@forgeax/engine` or `@forgeax/engine/<package-directory>`.

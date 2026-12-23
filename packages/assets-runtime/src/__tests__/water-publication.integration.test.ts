@@ -4,8 +4,6 @@ import {
   sceneAssetContribution,
   sceneEntityAddressKey,
   scenePlugin,
-  WaterBodyInstance,
-  WaterZoneInstance,
   worldDespawnScene,
   worldGetSceneInstanceState,
 } from '@forgeax/engine-scene';
@@ -19,7 +17,9 @@ import {
 import { describe, expect, it, onTestFinished } from 'vitest';
 import {
   buildWaterPackOutputs,
+  WaterBodyInstance,
   WaterSystem,
+  WaterZoneInstance,
   waterAssetDecoderContributions,
 } from '../../../water/src/index';
 import { AssetRegistry } from '../asset-registry';
@@ -70,14 +70,14 @@ const body: Asset = {
   type: 'river',
   spline: {
     closed: false,
+    interpolationVersion: 'water-spline/2',
     points: [0, 1].map((inputKey) => ({
       inputKey,
+      rotationQuat: [0, 0, 0, 1] as const,
       positionM: [inputKey, 0, 0] as const,
       arriveTangentM: [1, 0, 0] as const,
       leaveTangentM: [1, 0, 0] as const,
       up: [0, 1, 0] as const,
-      rollAngle: 0,
-      angleUnit: 'degrees',
       widthM: 1,
       depthM: 1,
       velocityMPerSec: 1,
@@ -86,8 +86,11 @@ const body: Asset = {
   },
   baseHeightM: 0,
   overlapPriority: 0,
-  maxWaveHeightM: 0,
   surfaceMaterialGuid: materialGuid,
+  waterInfoMaterialGuid: materialGuid,
+  underwaterPostProcessMaterialGuid: materialGuid,
+  riverToLakeTransitionMaterialGuid: materialGuid,
+  riverToOceanTransitionMaterialGuid: materialGuid,
   zoneGuid,
   flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
   collision: { type: 'river-prism', enabled: true },
@@ -180,7 +183,7 @@ describe('water source and Registry integration', () => {
         asset: { ...baseMaterial, values: { ...baseMaterial.values, roughness: 0.25 } },
         refs: [],
       },
-      { guid: bodyGuid, asset: flatBody, refs: [childMaterialGuid, zoneGuid] },
+      { guid: bodyGuid, asset: flatBody, refs: [childMaterialGuid, materialGuid, zoneGuid] },
       { guid: zoneGuid, asset: zone, refs: [] },
     ]);
     onTestFinished(() => assets.dispose());
@@ -227,9 +230,7 @@ describe('water source and Registry integration', () => {
     ]);
 
     const zoneWorldMatrixM = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 12, 2, -7, 1];
-    const liveZones = new Map<string, { generation: number; worldMatrixM: readonly number[] }>();
-    let zoneGeneration = 0;
-    const water = new WaterSystem((guid) => liveZones.get(guid));
+    const water = new WaterSystem();
     onTestFinished(() => assets.dispose());
     const bodyHandle = (await assets.load(bodyGuid, 'water-body')).unwrap();
     const bodyVersion = runtimeAssets(assets).version(bodyHandle).unwrap();
@@ -244,9 +245,11 @@ describe('water source and Registry integration', () => {
       } as unknown as Asset),
     ).toMatchObject({ ok: false, error: { code: 'asset-parse-failed' } });
     expect(runtimeAssets(assets).version(bodyHandle).unwrap()).toBe(bodyVersion);
-    const accepted = water
-      .mountBody(bodyGuid, bodyVersion, assets.read(bodyHandle).unwrap())
-      .unwrap();
+    const accepted = water.upsertBody({
+      guid: bodyGuid,
+      sourceVersion: bodyVersion,
+      asset: assets.read(bodyHandle).unwrap(),
+    });
     expect(accepted.binding).toEqual({
       kind: 'zone-unbound',
       requestedGuid: zoneGuid,
@@ -260,9 +263,10 @@ describe('water source and Registry integration', () => {
     ] as const) {
       const handle = (await assets.load(guid, 'water-body')).unwrap();
       const version = runtimeAssets(assets).version(handle).unwrap();
-      expect(water.mountBody(guid, version, assets.read(handle).unwrap()).unwrap().asset.type).toBe(
-        type,
-      );
+      expect(
+        water.upsertBody({ guid, sourceVersion: version, asset: assets.read(handle).unwrap() })
+          .asset.type,
+      ).toBe(type);
     }
     expect(water.snapshots()).toHaveLength(4);
     expect(water.snapshots().every((snapshot) => snapshot.binding.kind === 'zone-unbound')).toBe(
@@ -270,37 +274,35 @@ describe('water source and Registry integration', () => {
     );
 
     let zoneHandle = (await assets.load(zoneGuid, 'water-zone')).unwrap();
-    zoneGeneration += 1;
-    liveZones.set(zoneGuid, { generation: zoneGeneration, worldMatrixM: zoneWorldMatrixM });
-    expect(water.snapshot(bodyGuid)?.binding).toMatchObject({
-      kind: 'bound',
-      zoneGuid,
-      zoneGeneration,
+    const mountedZone = water.upsertZone({
+      guid: zoneGuid,
+      asset: assets.read(zoneHandle).unwrap(),
       worldMatrixM: zoneWorldMatrixM,
     });
     const boundAfterZoneLoad = water.snapshot(bodyGuid)?.binding;
+    expect(boundAfterZoneLoad?.kind).toBe('bound');
     if (boundAfterZoneLoad?.kind === 'bound') expect(boundAfterZoneLoad.worldMatrixM[12]).toBe(12);
     expect(water.snapshots().every((snapshot) => snapshot.binding.kind === 'bound')).toBe(true);
-    water.bindZoneIndex(bodyGuid, zoneGuid, zoneGeneration, 7).unwrap();
-    expect(water.zoneIndex(bodyGuid, zoneGuid, zoneGeneration)).toBe(7);
+    expect(water.waterZoneIndex(zoneGuid)).toBe(mountedZone.waterZoneIndex);
 
     assets.release(zoneHandle).unwrap();
-    liveZones.delete(zoneGuid);
-    zoneGeneration += 1;
+    water.removeZone(zoneGuid);
     expect(water.snapshot(bodyGuid)?.binding.kind).toBe('zone-unbound');
-    expect(water.zoneIndex(bodyGuid, zoneGuid, zoneGeneration - 1)).toBeUndefined();
+    expect(water.waterZoneIndex(zoneGuid)).toBeUndefined();
 
     zoneHandle = (await assets.load(zoneGuid, 'water-zone')).unwrap();
-    liveZones.set(zoneGuid, { generation: ++zoneGeneration, worldMatrixM: zoneWorldMatrixM });
+    const remountedZone = water.upsertZone({
+      guid: zoneGuid,
+      asset: assets.read(zoneHandle).unwrap(),
+      worldMatrixM: zoneWorldMatrixM,
+    });
     expect(water.snapshot(bodyGuid)?.binding).toMatchObject({
       kind: 'bound',
       zoneGuid,
-      zoneGeneration,
+      zoneGeneration: remountedZone.generation,
       worldMatrixM: zoneWorldMatrixM,
     });
-    expect(water.zoneIndex(bodyGuid, zoneGuid, zoneGeneration)).toBeUndefined();
-    water.bindZoneIndex(bodyGuid, zoneGuid, zoneGeneration, 3).unwrap();
-    expect(water.zoneIndex(bodyGuid, zoneGuid, zoneGeneration)).toBe(3);
+    expect(water.waterZoneIndex(zoneGuid)).toBe(remountedZone.waterZoneIndex);
     assets.release(zoneHandle).unwrap();
   });
 
@@ -526,8 +528,8 @@ describe('water source and Registry integration', () => {
             payload: {
               kind: 'water-wave-set',
               sourceMode: 'predefined',
-              waves: [{ directionXZ: [1, 0], wavelengthM: 8, amplitudeM: 1 }],
-              depthMaskM: 1,
+              inputDigest: 'fixture-wave-digest',
+              waves: [{ directionXZ: [1, 0], wavelengthM: 8, amplitudeM: 1, steepness: 0.5 }],
               maxWaveHeightM: 1,
               timeSource: 'fixed-step',
             },
@@ -667,8 +669,9 @@ describe('water source and Registry integration', () => {
     const world = new World({ assets });
     const context = await createWorldContext(world, [scenePlugin()]);
     world.components.register(SceneInstance).unwrap();
-    const liveZones = new Map<string, { generation: number }>();
-    const water = new WaterSystem((guid) => liveZones.get(guid));
+    world.components.register(WaterBodyInstance).unwrap();
+    world.components.register(WaterZoneInstance).unwrap();
+    const water = new WaterSystem();
     try {
       const bodySceneHandle = (await assets.load(bodySceneGuid, 'scene')).unwrap();
       expect(assets.inspect().assets.some((asset) => asset.guid === zoneGuid)).toBe(false);
@@ -679,9 +682,11 @@ describe('water source and Registry integration', () => {
       );
       const bodyBinding = world.get(bodyEntity, WaterBodyInstance).unwrap();
       const bodyAsset = assets.read(bodyBinding.body).unwrap();
-      const acceptedBody = water
-        .mountBody(bodyGuid, runtimeAssets(assets).version(bodyBinding.body).unwrap(), bodyAsset)
-        .unwrap();
+      const acceptedBody = water.upsertBody({
+        guid: bodyGuid,
+        sourceVersion: runtimeAssets(assets).version(bodyBinding.body).unwrap(),
+        asset: bodyAsset,
+      });
       expect(acceptedBody.binding.kind).toBe('zone-unbound');
 
       const zoneSceneHandle = (await assets.load(zoneSceneGuid, 'scene')).unwrap();
@@ -692,18 +697,20 @@ describe('water source and Registry integration', () => {
       );
       const zoneBinding = world.get(zoneEntity, WaterZoneInstance).unwrap();
       expect(assets.guidOf(zoneBinding.zone)).toBe(zoneGuid);
-      const zoneGeneration = 1;
-      liveZones.set(zoneGuid, { generation: zoneGeneration });
+      const mountedZone = water.upsertZone({
+        guid: zoneGuid,
+        asset: assets.read(zoneBinding.zone).unwrap(),
+      });
       expect(water.snapshot(bodyGuid)?.binding).toMatchObject({
         kind: 'bound',
         zoneGuid,
-        zoneGeneration,
+        zoneGeneration: mountedZone.generation,
         worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
       });
-      water.bindZoneIndex(bodyGuid, zoneGuid, zoneGeneration, 12).unwrap();
+      expect(water.waterZoneIndex(zoneGuid)).toBe(mountedZone.waterZoneIndex);
       worldDespawnScene(world, zoneRoot).unwrap();
-      liveZones.delete(zoneGuid);
-      expect(water.zoneIndex(bodyGuid, zoneGuid, zoneGeneration)).toBeUndefined();
+      water.removeZone(zoneGuid);
+      expect(water.waterZoneIndex(zoneGuid)).toBeUndefined();
       worldDespawnScene(world, bodyRoot).unwrap();
       assets.release(bodySceneHandle).unwrap();
       assets.release(zoneSceneHandle).unwrap();

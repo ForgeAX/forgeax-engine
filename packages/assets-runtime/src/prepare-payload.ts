@@ -1,6 +1,18 @@
 import { withMeshAabb } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { copyPackData, packArrayStorage } from '@forgeax/engine-pack/runtime';
+import {
+  type AssetReferenceCollector,
+  type CollectedAssetReference,
+  copyPackData,
+  getAssetReferenceCollector,
+  getPayloadPreparer,
+  hasAssetReferenceCollector,
+  hasPayloadPreparer,
+  type PayloadPreparer,
+  packArrayStorage,
+  registerAssetReferenceCollector,
+  registerPayloadPreparer,
+} from '@forgeax/engine-pack/runtime';
 import { validateTerrain } from '@forgeax/engine-terrain';
 import {
   type Asset,
@@ -8,7 +20,6 @@ import {
   type AssetErrorCode,
   type AssetErrorDetail,
   type AssetRef,
-  collectWaterAssetReferences,
   createMaterialError,
   err,
   type MaterialError,
@@ -21,6 +32,18 @@ import { prepareRuntimeIesProfile } from './loaders/contributions';
 import { validateMeshPayload } from './payload-validate.js';
 import { validateMaterialPasses } from './registry/validate-material.js';
 import { isBrowserResolvableVideoUrl } from './video-source-provider';
+
+export {
+  type AssetReferenceCollector,
+  type CollectedAssetReference,
+  getAssetReferenceCollector,
+  getPayloadPreparer,
+  hasAssetReferenceCollector,
+  hasPayloadPreparer,
+  type PayloadPreparer,
+  registerAssetReferenceCollector,
+  registerPayloadPreparer,
+};
 
 const assetErr = (
   code: AssetErrorCode,
@@ -81,9 +104,9 @@ export function copyPreparedAsset(asset: Asset): Asset {
   return structuredClone(asset);
 }
 
-/** Built-in kinds whose payload validator belongs to the package of their decoder. */
+/** Asset kinds whose payload validator belongs to the package of their registered decoder. */
 export function ownerValidatesPayload(kind: string): boolean {
-  return kind.startsWith('water-');
+  return hasPayloadPreparer(kind);
 }
 
 /**
@@ -91,6 +114,12 @@ export function ownerValidatesPayload(kind: string): boolean {
  * `ownerValidatesPayload` arrives here already validated by its decoder.
  */
 export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError | MaterialError> {
+  const registeredPreparer = getPayloadPreparer(asset.kind);
+  if (registeredPreparer !== undefined) {
+    const customPrepared = registeredPreparer(asset);
+    if (!customPrepared.ok) return customPrepared;
+    asset = customPrepared.value;
+  }
   if (asset.kind === 'subsurface-profile' && !subsurfaceProfileShape(asset))
     return err(
       assetErr(
@@ -155,28 +184,10 @@ export function validateAssetReferences(
       { guid, dependencyGuid: normalized, expectedKind: expectedLabel, actualKind },
     );
   };
-  if (
-    asset.kind === 'water-body' ||
-    asset.kind === 'water-simulation-recipe' ||
-    asset.kind === 'water-zone'
-  ) {
-    for (const [target, expectedKind, field] of collectWaterAssetReferences(asset, {
-      scope: 'authored',
-      runtimeOnly: true,
-    })) {
-      if (
-        !target &&
-        ((asset.kind === 'water-body' && field !== 'surfaceMaterialGuid') ||
-          asset.kind === 'water-zone')
-      )
-        continue;
-      const label =
-        asset.kind === 'water-body' &&
-        expectedKind === 'material' &&
-        field !== 'surfaceMaterialGuid'
-          ? 'bodyMaterialSlot'
-          : field;
-      const error = requireRef(target, expectedKind, label);
+  const collector = getAssetReferenceCollector(asset.kind);
+  if (collector !== undefined) {
+    for (const reference of collector(asset)) {
+      const error = requireRef(reference.target, reference.expectedKind, reference.field);
       if (error) return error;
     }
     return undefined;

@@ -402,4 +402,60 @@ describe('Geometry runtime decoder', () => {
       ).ok,
     ).toBe(false);
   });
+
+  it('decodes cluster-lod-root.bin attachments and rejects invalid codec or missing integrity', async () => {
+    const mesh = createBoxGeometry(1, 1, 1).unwrap();
+    const bodyBytes = packMeshBin(mesh, 'streaming-box', [], 'static-streams').unwrap();
+    const rootPackBytes = new Uint8Array([0x46, 0x58, 0x43, 0x52, 1, 0, 0, 0, 7, 11]);
+    const rootDescriptor: ArtifactDescriptor = {
+      path: 'cluster-lod-root.bin',
+      mediaType: 'application/octet-stream',
+      assetCodec: { name: 'forgeax-cluster-lod-root', version: '1' },
+      integrity: {
+        algorithm: 'sha256' as const,
+        digest: await digest(rootPackBytes),
+      },
+    };
+    const decoded = (
+      await decode(
+        { kind: 'mesh' },
+        {
+          ...meshBody(bodyBytes, '7'),
+          'cluster-lod-root.bin': { descriptor: rootDescriptor, bytes: rootPackBytes },
+        },
+      )
+    ).unwrap();
+    expect(decoded.clusterLodRootPack).toEqual(rootPackBytes);
+
+    expect(
+      (
+        await decode(
+          { kind: 'mesh' },
+          {
+            ...meshBody(bodyBytes, '7'),
+            'cluster-lod-root.bin': {
+              descriptor: {
+                ...rootDescriptor,
+                assetCodec: { name: 'forgeax-cluster-lod-root', version: '2' },
+              },
+              bytes: rootPackBytes,
+            },
+          },
+        )
+      ).ok,
+    ).toBe(false);
+
+    const { integrity: _missingIntegrity, ...withoutIntegrity } = rootDescriptor;
+    expect(
+      (
+        await decode(
+          { kind: 'mesh' },
+          {
+            ...meshBody(bodyBytes, '7'),
+            'cluster-lod-root.bin': { descriptor: withoutIntegrity, bytes: rootPackBytes },
+          },
+        )
+      ).ok,
+    ).toBe(false);
+  });
 });

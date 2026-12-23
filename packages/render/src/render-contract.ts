@@ -35,7 +35,6 @@ import type {
 } from './resource-scope';
 import type { ExternalTexture, ExternalTextureInput } from './textures/external-texture';
 import type { SurfaceDynamicInputFrame } from './water/dynamic-input';
-import type { WaterRenderGraphInspection } from './water/inspection';
 
 export {
   type AndroidBackendPolicy,
@@ -295,7 +294,7 @@ export type FrameReceiptObservation = K.FrameReceiptObservationCore<MaterialDraw
 export type RenderInspection = K.RenderInspectionCore<
   ReturnType<ShaderRegistry['programTemplateInspection']>,
   RhiCaps,
-  WaterRenderGraphInspection
+  never
 >;
 export interface RenderTargetEnvironmentCapture {
   readonly prepareFace: (
@@ -323,7 +322,7 @@ export type RendererOptions = K.RendererOptionsCore<
   RenderPublicationIdentity,
   RenderFeature<unknown>,
   InstallReceivedWorldSystems,
-  import('./water/kernel-water').CreateKernelWater,
+  import('./kernel/kernel-surface-subsystem').CreateKernelSurfaceSubsystem,
   Profiler,
   RhiCanvasTarget
 >;

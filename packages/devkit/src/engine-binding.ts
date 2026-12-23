@@ -2,6 +2,7 @@ import type { Dirent } from 'node:fs';
 import { existsSync } from 'node:fs';
 import { access, mkdir, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import { dirname, posix, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalHostJson, HostAssemblyError } from '@forgeax/engine-devkit/host/protocol';
@@ -59,11 +60,16 @@ export async function runtimeDependencyEntries(manifest: string): Promise<string
         if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
       }
     }
-    for (const dependency of Object.keys(dependencies))
-      if (dependency.startsWith('@forgeax/engine-'))
-        await visit(
+    const children = Object.keys(dependencies).filter((dependency) =>
+      dependency.startsWith('@forgeax/engine-'),
+    );
+    await Promise.all(
+      children.map((dependency) =>
+        visit(
           engineBindingRequire.resolve(`${dependency}/package.json`, { paths: [dirname(path)] }),
-        );
+        ),
+      ),
+    );
   }
   await visit(manifest);
   return entries;
@@ -74,8 +80,11 @@ export async function browserDependencyScanEntries(
   extraManifests: readonly string[] = [],
 ): Promise<string[]> {
   const entries = new Set<string>(['**/*.html', 'execution-bootstrap.ts']);
-  for (const target of [manifest, ...extraManifests]) {
-    for (const entry of await runtimeDependencyEntries(target)) entries.add(entry);
+  const groups = await Promise.all(
+    [manifest, ...extraManifests].map((target) => runtimeDependencyEntries(target)),
+  );
+  for (const group of groups) {
+    for (const entry of group) entries.add(entry);
   }
   return [...entries];
 }
@@ -291,6 +300,89 @@ function manifestRuntimeTargets(manifest: PackageManifest): readonly string[] {
   ].sort();
 }
 
+interface CachedRuntimeFileEntry {
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly digest: string;
+}
+
+interface EngineDigestDiskCache {
+  readonly schemaVersion: 1;
+  readonly files: Record<string, CachedRuntimeFileEntry>;
+}
+
+const ENGINE_DIGEST_CACHE_SCHEMA_VERSION = 1 as const;
+let engineDigestMemoryCache: Map<string, CachedRuntimeFileEntry> | undefined;
+let engineDigestCacheLoaded = false;
+
+function resolveEngineDigestCachePath(): string | undefined {
+  const xdg = process.env.XDG_CACHE_HOME;
+  if (xdg) return resolve(xdg, 'forgeax/engine-digest-v1.json');
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    return resolve(process.env.LOCALAPPDATA, 'ForgeaX/cache/engine-digest-v1.json');
+  }
+  const home = homedir();
+  return home ? resolve(home, '.cache/forgeax/engine-digest-v1.json') : undefined;
+}
+
+async function loadEngineDigestCache(): Promise<Map<string, CachedRuntimeFileEntry>> {
+  if (engineDigestMemoryCache !== undefined && engineDigestCacheLoaded) {
+    return engineDigestMemoryCache;
+  }
+  const map = engineDigestMemoryCache ?? new Map<string, CachedRuntimeFileEntry>();
+  engineDigestMemoryCache = map;
+  engineDigestCacheLoaded = true;
+  const cachePath = resolveEngineDigestCachePath();
+  if (cachePath !== undefined) {
+    try {
+      const parsed = JSON.parse(
+        await readFile(cachePath, 'utf8'),
+      ) as Partial<EngineDigestDiskCache>;
+      if (
+        parsed?.schemaVersion === ENGINE_DIGEST_CACHE_SCHEMA_VERSION &&
+        parsed.files !== null &&
+        typeof parsed.files === 'object'
+      ) {
+        for (const [k, v] of Object.entries(parsed.files)) {
+          if (
+            v !== null &&
+            typeof v === 'object' &&
+            typeof v.size === 'number' &&
+            typeof v.mtimeMs === 'number' &&
+            typeof v.ctimeMs === 'number' &&
+            typeof v.digest === 'string'
+          ) {
+            map.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Cache absent or corrupted; rebuild transparently.
+    }
+  }
+  return map;
+}
+
+async function persistEngineDigestCache(cache: Map<string, CachedRuntimeFileEntry>): Promise<void> {
+  const cachePath = resolveEngineDigestCachePath();
+  if (cachePath === undefined) return;
+  try {
+    // Bound persisted cache size so it cannot grow unbounded across checkouts.
+    const entries = [...cache.entries()].slice(-8192);
+    await mkdir(dirname(cachePath), { recursive: true });
+    await writeFileAtomic(
+      cachePath,
+      JSON.stringify({
+        schemaVersion: ENGINE_DIGEST_CACHE_SCHEMA_VERSION,
+        files: Object.fromEntries(entries),
+      } satisfies EngineDigestDiskCache),
+    );
+  } catch {
+    // Cache writes are best-effort.
+  }
+}
+
 async function collectRuntimeFiles(
   packageRoot: string,
   manifest: PackageManifest,
@@ -325,10 +417,54 @@ async function collectRuntimeFiles(
     if (info?.isFile()) paths.add(path);
   }
 
-  return mapFileHashes(packageRoot, [...paths].sort(), (path, { sha256 }) => ({
-    path,
-    digest: `sha256:${sha256}`,
-  }));
+  const sortedPaths = [...paths].sort();
+  const cache = await loadEngineDigestCache();
+  const uncached: string[] = [];
+  const statsByPath = new Map<
+    string,
+    { readonly size: number; readonly mtimeMs: number; readonly ctimeMs: number }
+  >();
+  const resolved = new Map<string, string>();
+  for (let i = 0; i < sortedPaths.length; i += 64) {
+    const batch = sortedPaths.slice(i, i + 64);
+    await Promise.all(
+      batch.map(async (relPath) => {
+        const absPath = resolve(packageRoot, relPath);
+        const info = await stat(absPath);
+        const cached = cache.get(absPath);
+        if (
+          cached !== undefined &&
+          cached.size === info.size &&
+          cached.mtimeMs === info.mtimeMs &&
+          cached.ctimeMs === info.ctimeMs
+        ) {
+          resolved.set(relPath, cached.digest);
+        } else {
+          statsByPath.set(relPath, {
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+            ctimeMs: info.ctimeMs,
+          });
+          uncached.push(relPath);
+        }
+      }),
+    );
+  }
+  if (uncached.length > 0) {
+    const hashed = await mapFileHashes(packageRoot, uncached, (path, { sha256 }) => ({
+      path,
+      digest: `sha256:${sha256}`,
+    }));
+    for (const item of hashed) {
+      resolved.set(item.path, item.digest);
+      const st = statsByPath.get(item.path);
+      if (st !== undefined) {
+        cache.set(resolve(packageRoot, item.path), { ...st, digest: item.digest });
+      }
+    }
+    void persistEngineDigestCache(cache);
+  }
+  return sortedPaths.map((path) => ({ path, digest: resolved.get(path) ?? '' }));
 }
 
 function runtimeDigest(files: readonly EngineRuntimeFile[]): string {
@@ -402,35 +538,42 @@ async function inspectEnginePackages<T>(
   const packageRoot = resolve(root, 'packages');
   try {
     await access(resolve(root, 'pnpm-workspace.yaml'));
-    const packages: T[] = [];
-    for await (const { name, root: packagePath, manifest } of enginePackageManifests(packageRoot)) {
-      if (typeof manifest.version !== 'string')
+    const manifests: Array<{
+      readonly name: string;
+      readonly root: string;
+      readonly manifest: PackageManifest;
+    }> = [];
+    for await (const entry of enginePackageManifests(packageRoot)) {
+      if (typeof entry.manifest.version !== 'string')
         return failCommand(
           'engine-package-version-missing',
           'every local Engine package to declare a version',
           'Restore the package manifest version before selecting a local Engine.',
-          { package: name, root: packagePath },
+          { package: entry.name, root: entry.root },
         );
-      const target = packageEntry(manifest);
-      const entryPath = target === undefined ? undefined : resolve(packagePath, target);
-      const runtimeFiles = await collectRuntimeFiles(packagePath, manifest);
-      let entryDigest: string | null = null;
-      let builtAt: string | null = null;
-      if (entryPath !== undefined && (await pathExists(entryPath))) {
-        const entryRelative = packageRelativePath(packagePath, entryPath);
-        const runtimeEntry = runtimeFiles.find((file) => file.path === entryRelative);
-        const [digest, metadata] = await Promise.all([
-          runtimeEntry?.digest ?? hashFile(entryPath).then((hash) => `sha256:${hash.sha256}`),
-          stat(entryPath),
-        ]);
-        entryDigest = digest;
-        builtAt = metadata.mtime.toISOString();
-      }
-      packages.push(
-        project(manifest, {
+      manifests.push(entry);
+    }
+    const packages = await Promise.all(
+      manifests.map(async ({ name, root: packagePath, manifest }) => {
+        const target = packageEntry(manifest);
+        const entryPath = target === undefined ? undefined : resolve(packagePath, target);
+        const runtimeFiles = await collectRuntimeFiles(packagePath, manifest);
+        let entryDigest: string | null = null;
+        let builtAt: string | null = null;
+        if (entryPath !== undefined && (await pathExists(entryPath))) {
+          const entryRelative = packageRelativePath(packagePath, entryPath);
+          const runtimeEntry = runtimeFiles.find((file) => file.path === entryRelative);
+          const [digest, metadata] = await Promise.all([
+            runtimeEntry?.digest ?? hashFile(entryPath).then((hash) => `sha256:${hash.sha256}`),
+            stat(entryPath),
+          ]);
+          entryDigest = digest;
+          builtAt = metadata.mtime.toISOString();
+        }
+        return project(manifest, {
           name,
           root: packagePath,
-          version: manifest.version,
+          version: manifest.version as string,
           entry: entryPath ?? null,
           built: entryDigest !== null,
           entryDigest,
@@ -438,9 +581,9 @@ async function inspectEnginePackages<T>(
           runtimeDigest: runtimeDigest(runtimeFiles),
           runtimeFiles,
           builtAt,
-        }),
-      );
-    }
+        });
+      }),
+    );
     if (packages.length === 0)
       return failCommand(
         'engine-workspace-empty',

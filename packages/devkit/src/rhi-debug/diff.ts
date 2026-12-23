@@ -45,12 +45,7 @@ export interface RhiDiffOutput {
   readonly table: string;
 }
 
-export const RHI_DIFF_OPTION_PROPERTIES = {
-  label: { type: 'string' },
-  maeThreshold: { type: 'number', minimum: 0 },
-  maxPasses: { type: 'integer', minimum: 1 },
-  heatmapDir: { type: 'string' },
-} as const;
+export { RHI_DIFF_OPTION_PROPERTIES } from './manifest.js';
 
 export type OpenedTapeReplayLease = OpenedReplayLease & {
   readonly artifact: ArtifactRef;

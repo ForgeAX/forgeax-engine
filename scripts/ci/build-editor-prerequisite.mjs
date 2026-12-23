@@ -398,7 +398,14 @@ function runBuild(contract, payloadClasses) {
 }
 
 const REQUIRED_PAYLOAD_FILES = {
-  'render-wasm': ['render_wasm.js', 'render_wasm_bg.wasm'],
+  'render-wasm': [
+    'render_wasm.js',
+    'render_wasm_bg.wasm',
+    'provenance.json',
+    'wechat/render_wasm.js',
+    'wechat/render_wasm_bg.wasm',
+    'wechat/provenance.json',
+  ],
   'fbx-wasm': ['fbx-wasm.mjs', 'fbx-wasm.wasm'],
   'wasm-codec': [
     'basis_transcoder.mjs',

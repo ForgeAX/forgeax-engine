@@ -43,8 +43,7 @@ export type KernelShadingModel =
   | 'eye'
   | 'depth'
   | 'distance'
-  | 'shadow-catcher'
-  | 'single-layer-water';
+  | 'shadow-catcher';
 
 export type StandardMaterialTier = 'tier0' | 'tier1';
 
@@ -1004,14 +1003,6 @@ export function buildSharedCompactGbufferAssignWgsl(
   sink: CompactGbufferTargetSink,
 ): string {
   const m = key.shadingModel;
-  if (m === 'single-layer-water') {
-    return /* wgsl */ `
-  let _w = encodeCompactWaterGBuffer(n, alpha, 0.02, roughness, 3u);
-  ${sink.assignA('_w.x')}
-  ${sink.assignB('_w.y')}
-  ${sink.assignC('encodeCompactBaseColor(base, ao)')}
-  ${sink.assignD('0u')}`;
-  }
   let modelExpr = 'COMPACT_DEFAULT_LIT';
   let customDExpr = '0u';
   if (m === 'subsurface') {
@@ -1029,6 +1020,9 @@ export function buildSharedCompactGbufferAssignWgsl(
     modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE, diff_trans_factor > 0.0)';
     customDExpr =
       'encodeStandardDiffuseTransmission(vec4<f32>(diff_trans_color, diff_trans_factor), true)';
+  } else if ((key.layerBits & 1) !== 0) {
+    modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_CLEAR_COAT, clearcoat_factor > 0.0)';
+    customDExpr = 'pack4x8unorm(vec4<f32>(clearcoat_factor, clearcoat_rough, 0.0, 0.0))';
   } else {
     modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_SUBSURFACE_PROFILE, sss_scatter_weight > 0.1)';
     customDExpr =
@@ -1059,11 +1053,6 @@ function buildCompactGbufferPackBodyWgsl(
   const chAssign = compactChannels ? '\n  out.receiver_channels = in.obj_meta.y;' : '';
   const tempAssign = withTemporal ? GBUFFER_TEMPORAL_ASSIGN_WGSL : '';
   const m = key.shadingModel;
-  if (m === 'single-layer-water') {
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/compact-build-compact-gbuffer-pack-body']
-      .replaceAll('__FX_TPL_0__', String(chAssign))
-      .replaceAll('__FX_TPL_1__', String(tempAssign));
-  }
   let modelExpr = 'COMPACT_DEFAULT_LIT';
   let customDExpr = '0u';
   if (m === 'subsurface') {
@@ -1081,6 +1070,9 @@ function buildCompactGbufferPackBodyWgsl(
     modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_TWO_SIDED_FOLIAGE, diff_trans_factor > 0.0)';
     customDExpr =
       'encodeStandardDiffuseTransmission(vec4<f32>(diff_trans_color, diff_trans_factor), true)';
+  } else if ((key.layerBits & 1) !== 0) {
+    modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_CLEAR_COAT, clearcoat_factor > 0.0)';
+    customDExpr = 'pack4x8unorm(vec4<f32>(clearcoat_factor, clearcoat_rough, 0.0, 0.0))';
   } else {
     modelExpr = 'select(COMPACT_DEFAULT_LIT, COMPACT_SUBSURFACE_PROFILE, sss_scatter_weight > 0.1)';
     customDExpr =
@@ -1102,13 +1094,8 @@ function buildFullGbufferPackBodyWgsl(
 ): string {
   const tempAssign = withTemporal ? GBUFFER_TEMPORAL_ASSIGN_WGSL : '';
   const m = key.shadingModel;
-  if (m === 'single-layer-water') {
-    return PIPELINE_WGSL_ASSETS['material/standard/lobes/build-full-gbuffer-pack-body'].replaceAll(
-      '__FX_TPL_0__',
-      String(tempAssign),
-    );
-  }
   const isColoredSss = m === 'subsurface' || m === 'preintegrated-skin';
+  const hasClearcoat = !isColoredSss && m !== 'two-sided-foliage' && (key.layerBits & 1) !== 0;
   const extraBits =
     m === 'preintegrated-skin'
       ? 'STANDARD_GBUFFER_SUBSURFACE_BIT | STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT'
@@ -1116,7 +1103,9 @@ function buildFullGbufferPackBodyWgsl(
         ? 'STANDARD_GBUFFER_SUBSURFACE_BIT'
         : m === 'two-sided-foliage'
           ? 'select(0u, STANDARD_GBUFFER_TWO_SIDED_FOLIAGE_BIT, diff_trans_factor > 0.0 && sss_scatter_weight <= 0.1)'
-          : '0u';
+          : hasClearcoat
+            ? 'select(0u, STANDARD_GBUFFER_CLEAR_COAT_BIT, clearcoat_factor > 0.0 && sss_scatter_weight <= 0.1)'
+            : '0u';
   return PIPELINE_WGSL_ASSETS['material/standard/lobes/extra-bits']
     .replaceAll('__FX_TPL_0__', String(isColoredSss ? 'true' : 'false'))
     .replaceAll('__FX_TPL_1__', String(hasDirectDfg ? 'true' : 'false'))
@@ -1126,7 +1115,9 @@ function buildFullGbufferPackBodyWgsl(
       String(
         isColoredSss
           ? 'pack_rgba8_unorm_u32(vec4<f32>(sqrt(saturate(sss_color)), saturate(sss_opacity)))'
-          : 'select(_g_out.lighting_context.y, _fol_ctx_y, diff_trans_factor > 0.0 && sss_scatter_weight <= 0.1)',
+          : hasClearcoat
+            ? 'select(_g_out.lighting_context.y, pack_rgba8_unorm_u32(vec4<f32>(clearcoat_factor, clearcoat_rough, 0.0, 0.0)), clearcoat_factor > 0.0 && sss_scatter_weight <= 0.1)'
+            : 'select(_g_out.lighting_context.y, _fol_ctx_y, diff_trans_factor > 0.0 && sss_scatter_weight <= 0.1)',
       ),
     )
     .replaceAll('__FX_TPL_4__', String(tempAssign));

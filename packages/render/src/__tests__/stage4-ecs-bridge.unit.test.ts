@@ -19,7 +19,7 @@ import { EcsSceneBridge } from '../bridge/ecs-scene-bridge.js';
 import { createBuiltinCloudFeatureSyncer } from '../cloud/syncer/cloud-sync.js';
 import { Instances, MeshFilter, MeshRenderer, ShadowParticipation } from '../components/index.js';
 import { Materials } from '../index.js';
-import { createBuiltinWaterFeatureSyncer } from '../water/kernel-water.js';
+import { createBuiltinWaterFeatureSyncer } from '../kernel/kernel-surface-subsystem.js';
 import { testAssets } from './helpers/runtime-assets.js';
 
 describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
@@ -375,6 +375,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
       hasTransparent: false,
       skinnedObjectCount: 0,
       getObjectId: (eid: number) => idByEntity.get(eid),
+      mirrorObjectWorld: (oid: number, matrix: Float32Array) => worlds.set(oid, matrix.slice()),
       getObjectByObjectId: (oid: number) => {
         const record = records.get(oid);
         return record && Object.assign(record, { world: worlds.get(oid), offset: 0 });
@@ -470,6 +471,54 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     };
   }
 
+  it('uses the submitted pose across repeated preparations, pending pipelines and reset', () => {
+    const { bridge, world, ringEntity, meshHandle, matHandle } = instanceRing(false);
+    world.despawn(ringEntity).unwrap();
+    const spawn = (x: number) =>
+      world
+        .spawn(
+          { component: Transform, data: { pos: [x, 0, -3] } },
+          { component: MeshFilter, data: { assetHandle: meshHandle } },
+          { component: MeshRenderer, data: { materials: [matHandle] } },
+        )
+        .unwrap();
+    let entity = spawn(1);
+    const collect = () => {
+      bridge.sync(world).unwrap();
+      const draws = bridge.collectVelocityDraws(() => ({
+        meshId: 1,
+        vertexCount: 24,
+        indexCount: 36,
+        isUint32Index: false,
+      }));
+      const draw = draws[0];
+      if (!draw) throw new Error('Missing rigid velocity draw');
+      return [draw.currModel[12], draw.prevModel[12], draw.writeVelocity];
+    };
+    const move = (x: number) => world.set(entity, Transform, { pos: [x, 0, -3] }).unwrap();
+    try {
+      expect(collect()).toEqual([1, 1, false]);
+      bridge.notifyFrameReceipt('ready');
+      move(2);
+      expect(collect()).toEqual([2, 1, true]);
+      expect(collect()).toEqual([2, 1, true]);
+      bridge.notifyFrameReceipt('pending-pipelines');
+      move(3);
+      expect(collect()).toEqual([3, 1, true]);
+      bridge.notifyFrameReceipt('ready');
+      expect(collect()).toEqual([3, 3, false]);
+      bridge.resetVelocityHistory();
+      move(4);
+      expect(collect()).toEqual([4, 4, false]);
+      bridge.notifyFrameReceipt('ready');
+      world.despawn(entity).unwrap();
+      entity = spawn(5);
+      expect(collect()).toEqual([5, 5, false]);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
   it('keeps ordinary instance depth and velocity aligned with all submitted color members', () => {
     const { bridge, world, batches, count } = instanceRing();
     bridge.sync(world).unwrap();
@@ -522,6 +571,8 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     };
     move(100);
     frame(true, false);
+    // Rejecting a view and aborting its enclosing batch can both report a discard.
+    bridge.notifyFrameReceipt('failed');
     move(42);
     const moved = frame(true);
     expect(moved[0]?.prevModel[12]).toBe(23);
@@ -593,6 +644,81 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
       bridge.notifyFrameReceipt('ready');
       previous = current;
     }
+    bridge.dispose();
+  });
+
+  it('compacts depth pairs by current frustum while keeping submitted history by source ordinal', () => {
+    const { world, bridge, ringEntity, transforms, records } = instanceRing(false);
+    const box = Float32Array.of(-0.5, -0.5, -0.5, 0.5, 0.5, 0.5);
+    bridge.getMeshLocalAabb = () => box;
+    const vp = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+    let data: Float32Array = new Float32Array(0);
+    let writes = 0;
+    let rejectWrite = false;
+    const api: SkinVelBufferApi = {
+      createBuffer(_, bytes) {
+        if (bytes) data = new Float32Array(bytes.slice().buffer);
+        return ok(1 as BufferId);
+      },
+      writeBuffer(_, __, bytes) {
+        if (rejectWrite)
+          return kernelErr('kernel-pass-resource-conflict', 'test', 'write', 'retry');
+        writes++;
+        data = new Float32Array(bytes.slice().buffer);
+        return ok(undefined);
+      },
+      destroyBuffer: () => ok(undefined),
+    };
+    const frame = (xs: number[], enabled = true, submit = true) => {
+      const next = transforms.slice(0, xs.length * 16);
+      xs.forEach((x, i) => {
+        next[i * 16 + 12] = x;
+        next[i * 16 + 13] = 0;
+        next[i * 16 + 14] = 0.5;
+      });
+      world.set(ringEntity, Instances, { transforms: next }).unwrap();
+      bridge.sync(world, { virtualShadowMapEnabled: true }).unwrap();
+      expect(records.size).toBe(xs.length);
+      const draws = bridge.collectVelocityDraws(
+        () => ({ meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false }),
+        api,
+        true,
+        false,
+        false,
+        false,
+        enabled ? vp : undefined,
+      );
+      bridge.notifyFrameReceipt(submit ? 'ready' : 'skipped');
+      return draws.map((d) => d.instanceCount);
+    };
+    expect(frame([4, 1.5, 0])).toEqual([2]);
+    expect([data[12], data[44]]).toEqual([1.5, 0]);
+    expect(frame([4, 1.5, 0])).toEqual([2]);
+    expect(writes).toBe(0);
+    expect(frame([0, 4, 0], true, false)).toEqual([2]);
+    expect(frame([1, 5, 0])).toEqual([2]);
+    expect([data[12], data[28]]).toEqual([1, 4]);
+    expect(frame([5, 6, 7])).toEqual([]);
+    expect(frame([5, 0, 7])).toEqual([1]);
+    expect([data[12], data[28]]).toEqual([0, 6]);
+    expect(frame([5, 0, 7], false)).toEqual([3]);
+    expect([data[12], data[44], data[76]]).toEqual([5, 0, 7]);
+    rejectWrite = true;
+    expect(frame([4, 1, 7])).toEqual([undefined, undefined, undefined]);
+    rejectWrite = false;
+    expect(frame([4, 1, 7])).toEqual([1]);
+    expect([data[12], data[28]]).toEqual([1, 1]);
+    for (const count of [31, 32, 33, 32]) {
+      const xs = Array.from({ length: count }, (_, i) => i * 4);
+      expect(frame(xs)).toEqual([1]);
+      expect(data[12]).toBe(0);
+      vp[12] = -4;
+      expect(frame(xs)).toEqual([1]);
+      expect([data[12], data[28]]).toEqual([4, 4]);
+      vp[12] = 0;
+    }
+    bridge.getMeshLocalAabb = () => undefined;
+    expect(frame([4, 1, 7])).toEqual([3]);
     bridge.dispose();
   });
 

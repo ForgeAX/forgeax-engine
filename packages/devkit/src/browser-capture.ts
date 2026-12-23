@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { BrowserFrameProgress } from '@forgeax/engine-app';
@@ -20,7 +20,12 @@ import {
   type WebSocket,
 } from 'playwright';
 import type { ViteDevServer } from 'vite';
-import { type CaptureRendererError, captureRenderFailure } from './capture-render-failure.js';
+import {
+  type CaptureRendererError,
+  captureRenderFailure,
+  type LatchedShaderError,
+  ShaderErrorLatch,
+} from './capture-render-failure.js';
 import { stopChildProcess } from './child-process.js';
 import {
   chromiumEnvironment,
@@ -28,7 +33,7 @@ import {
   needsChromiumPrivilegeDrop,
   unattendedRootBrowser,
 } from './chromium-sandbox.js';
-import { pathExists } from './filesystem-path.js';
+import { pathExists, writeFileAtomic } from './filesystem-path.js';
 import { openProjectViteServer, type ProjectViteServerHandle } from './host/project-server.js';
 import { observeBrowserStartup, type StartupUiState } from './host/startup-ui.js';
 import { createViteConfig, firstPackCatalogUrl, probePackCatalog } from './host.js';
@@ -113,6 +118,8 @@ export interface BrowserCaptureRequestWitness {
 
 export interface BrowserCaptureRequestReport {
   readonly total: number;
+  /** Completed HTTP 2xx/3xx requests without failure or resource miss (stripped from entries by default). */
+  readonly okRequestCount: number;
   readonly documents: number;
   readonly http: number;
   readonly https: number;
@@ -122,10 +129,10 @@ export interface BrowserCaptureRequestReport {
   readonly pending: number;
   /**
    * Failed, missing, HTTP 4xx/5xx and pending requests, plus every http(s)
-   * request of a single-HTML target. An ok run counts the remaining requests only.
+   * request of a single-HTML target. HTTP 2xx/3xx requests are omitted by default.
    */
   readonly notable: readonly BrowserCaptureRequestWitness[];
-  /** Every request, kept on failure or with FORGEAX_WORKSPACE_TIMING=1. */
+  /** Every request, kept only when FORGEAX_WORKSPACE_TIMING=1. */
   readonly entries?: readonly BrowserCaptureRequestWitness[];
 }
 
@@ -173,6 +180,8 @@ export interface BrowserCaptureRunReport {
   readonly singleHtml: BrowserCaptureRuntimeWitness['singleHtml'];
   readonly consoleErrors: readonly string[];
   readonly pageErrors: readonly string[];
+  /** First latched WGSL/shader/pipeline compilation error for this session, if any. */
+  readonly shaderError?: LatchedShaderError;
   /** Browser input limitations observed during an otherwise usable capture. */
   readonly inputWarnings: readonly string[];
   readonly closedAt?: string;
@@ -255,12 +264,27 @@ export interface BrowserCaptureSession {
     checkpoint?: string,
     options?: BrowserCaptureCheckpointOptions,
   ): Promise<BrowserCaptureRecord>;
+  /**
+   * Reload the current page in-place inside the same warm BrowserContext so
+   * Chromium retains its GPU process, WebGPU adapter, WGSL shader cache, and
+   * HTTP module cache while resetting observers, console/page errors, and
+   * shader error latches.
+   */
+  reload?(
+    serverUrl: string,
+    options?: {
+      readonly outputDir?: string;
+      readonly startupTimeoutMs?: number;
+    },
+  ): Promise<void>;
   report(): BrowserCaptureRunReport;
   close(): Promise<void>;
 }
 
 export interface BrowserCapture {
   open(options: BrowserCaptureOpenOptions): Promise<BrowserCaptureSession>;
+  /** Pre-launch the retained headless browser concurrently with project server startup. */
+  warmup?(options: BrowserCaptureOpenOptions): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -774,6 +798,7 @@ function rejectCapture(
   record: BrowserCaptureRecord,
   reportPath: string,
   onlyUiMissing = false,
+  shaderError: LatchedShaderError | null = null,
 ): never {
   const renderFailure = captureRenderFailure(record);
   const rendererError = record.runtime.rendererError;
@@ -787,15 +812,19 @@ function rejectCapture(
   fail(
     'browser-capture-runtime-failed',
     'non-flat canvas pixels, the requested browser backend/checkpoint, and no Engine or browser errors',
-    renderFailure?.reason === 'renderer-error'
-      ? renderFailure.hint
-      : 'Inspect the run report and repair the first browser runtime failure.',
+    shaderError !== null &&
+      (shaderError.severity === 'shader-compile' || renderFailure?.reason !== 'renderer-error')
+      ? `Shader/pipeline compilation error: ${shaderError.message}`
+      : renderFailure?.reason === 'renderer-error'
+        ? renderFailure.hint
+        : 'Inspect the run report and repair the first browser runtime failure.',
     {
       checkpoint: record.checkpoint,
       output: record.output,
       report: reportPath,
       ...(renderFailure === undefined ? {} : { reason: renderFailure.reason }),
       ...(rendererError == null ? {} : { rendererError }),
+      ...(shaderError === null ? {} : { shaderError }),
     },
   );
 }
@@ -1021,6 +1050,14 @@ function summarizeRequests(
 ): BrowserCaptureRequestReport {
   return {
     total: records.length,
+    okRequestCount: records.filter(
+      (record) =>
+        !record.failed &&
+        !record.resourceMiss &&
+        record.status !== null &&
+        record.status >= 200 &&
+        record.status < 400,
+    ).length,
     documents: records.filter((record) => record.resourceType === 'document').length,
     http: records.filter((record) => requestProtocol(record.url) === 'http:').length,
     https: records.filter((record) => requestProtocol(record.url) === 'https:').length,
@@ -1033,16 +1070,19 @@ function summarizeRequests(
   };
 }
 
-/** A failed run keeps its complete request evidence. */
+/**
+ * Strip HTTP 200 request entries from `run.json` by default so reports stay compact
+ * (<5 KB); keep failed/4xx/5xx/pending requests in `notable` and full `entries` only
+ * when `FORGEAX_WORKSPACE_TIMING=1` opts into per-request timing traces.
+ */
 function reportedRequests(
   records: readonly MutableRequestWitness[],
   summary: BrowserCaptureRequestReport,
-  ok: boolean,
   traceRequests = false,
 ): BrowserCaptureRequestReport {
-  return ok && !traceRequests
-    ? summary
-    : { ...summary, entries: records.map((record) => ({ ...record })) };
+  return traceRequests
+    ? { ...summary, entries: records.map((record) => ({ ...record })) }
+    : summary;
 }
 
 function singleHtmlRuntimeClean(
@@ -1327,10 +1367,41 @@ interface CaptureObserverState {
   readonly consoleErrors: string[];
   readonly pageErrors: string[];
   readonly inputWarnings: string[];
+  readonly shaderLatch: ShaderErrorLatch;
   readonly requestRecords: MutableRequestWitness[];
   readonly requestByObject: Map<Request, MutableRequestWitness>;
   readonly traceRequests: boolean;
   readonly cleanups: Array<() => void>;
+}
+
+function recordRuntimeShaderErrors(
+  latch: ShaderErrorLatch,
+  runtime: BrowserCaptureRuntimeWitness | null | undefined,
+): void {
+  if (runtime == null) return;
+  const rendererError = runtime.rendererError;
+  if (rendererError != null) {
+    if (rendererError.firstError != null) {
+      latch.record({
+        source: 'renderer',
+        code: rendererError.firstError.code,
+        message: rendererError.firstError.message,
+        frame: rendererError.firstError.frame,
+      });
+    }
+    latch.record({
+      source: 'renderer',
+      code: rendererError.code,
+      message: rendererError.message,
+      frame: rendererError.frame,
+    });
+  }
+  if (runtime.fatalError != null) {
+    latch.record({
+      source: 'fatal',
+      message: runtime.fatalError,
+    });
+  }
 }
 
 async function attachCapturePageObservers(
@@ -1382,8 +1453,17 @@ async function attachCapturePageObservers(
     ...(await blockExternalRequests(activePage, onExternalRequest)),
     observeBrowserErrors(
       activeExecution,
-      (message) => pushDiag(message.text(), state.consoleErrors),
-      (error) => pushDiag(String(error), state.pageErrors),
+      (message) => {
+        const text = message.text();
+        state.shaderLatch.record({ source: 'console', message: text });
+        if (message.type() === 'error') pushDiag(text, state.consoleErrors);
+      },
+      (error) => {
+        const text = String(error);
+        state.shaderLatch.record({ source: 'pageerror', message: text });
+        pushDiag(text, state.pageErrors);
+      },
+      true,
     ),
   );
   activePage.on('request', onRequest);
@@ -1491,9 +1571,12 @@ function evaluateCaptureOutcome(args: {
   const { observe, pixels, runtime, backend, captureBackend, observers, target, expectedReady } =
     args;
   const requestSummary = summarizeRequests(observers.requestRecords, target);
+  recordRuntimeShaderErrors(observers.shaderLatch, runtime);
+  const shaderError = observers.shaderLatch.read();
   const okWithoutUi =
     runtime.canvas !== null &&
     (observe || captureRenderFailure({ pixels, runtime }) === undefined) &&
+    (observe || shaderError === null) &&
     (backend === 'auto' || captureBackend === backend) &&
     runtime.engineFrameId !== null &&
     runtime.fatalError === null &&
@@ -1750,7 +1833,7 @@ async function executeCaptureCheckpoint(args: {
   };
   captures.push(record);
   await updateReport();
-  if (!ok) rejectCapture(record, reportPath, okWithoutUi);
+  if (!ok) rejectCapture(record, reportPath, okWithoutUi, observers.shaderLatch.read());
   return record;
 }
 
@@ -1845,6 +1928,7 @@ function createInitialCaptureReport(args: {
     observers,
     runtime,
   } = args;
+  const latchedShaderError = observers.shaderLatch.read();
   return {
     schemaVersion: '3.0.0',
     runId: id,
@@ -1884,12 +1968,12 @@ function createInitialCaptureReport(args: {
     requests: reportedRequests(
       observers.requestRecords,
       summarizeRequests(observers.requestRecords, target),
-      false,
       observers.traceRequests,
     ),
     singleHtml: runtime.singleHtml,
     consoleErrors: observers.consoleErrors,
     pageErrors: observers.pageErrors,
+    ...(latchedShaderError === null ? {} : { shaderError: latchedShaderError }),
     inputWarnings: observers.inputWarnings,
     boundary:
       'Browser-compositor capture is visual iteration evidence, not physical-GPU performance, HDR-display output, or release acceptance.',
@@ -1914,12 +1998,104 @@ function maybeOpenProjectViteServer(
   });
 }
 
+const GPU_PROBE_CACHE_SCHEMA_VERSION = 1 as const;
+const GPU_PROBE_CACHE_RELATIVE_PATH = '.forgeax/cache/gpu-probe.json';
+
+interface GpuProbeCacheDocument {
+  readonly schemaVersion: typeof GPU_PROBE_CACHE_SCHEMA_VERSION;
+  readonly entries: Record<string, 'hardware' | 'software'>;
+}
+
+async function gpuProbeDiskKey(
+  headless: boolean,
+  launchProfile: BrowserLaunchProfile,
+  nativeWindow: boolean,
+  browserPath: string | undefined,
+): Promise<string> {
+  let mtimeMs = 0;
+  let size = 0;
+  if (browserPath !== undefined) {
+    try {
+      const info = await stat(browserPath);
+      mtimeMs = info.mtimeMs;
+      size = info.size;
+    } catch {
+      // Ignore missing executable stat; key still scopes by path + OS/arch.
+    }
+  }
+  return JSON.stringify([
+    process.platform,
+    process.arch,
+    headless,
+    launchProfile,
+    nativeWindow,
+    browserPath ?? '',
+    mtimeMs,
+    size,
+  ]);
+}
+
+async function readDiskGpuProbe(
+  projectRoot: string,
+  key: string,
+): Promise<'hardware' | 'software' | undefined> {
+  try {
+    const raw = await readFile(resolve(projectRoot, GPU_PROBE_CACHE_RELATIVE_PATH), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<GpuProbeCacheDocument> | null;
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      parsed.schemaVersion !== GPU_PROBE_CACHE_SCHEMA_VERSION ||
+      parsed.entries === null ||
+      typeof parsed.entries !== 'object'
+    )
+      return undefined;
+    const value = parsed.entries[key];
+    return value === 'hardware' || value === 'software' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeDiskGpuProbe(
+  projectRoot: string,
+  key: string,
+  observed: 'hardware' | 'software',
+): Promise<void> {
+  const path = resolve(projectRoot, GPU_PROBE_CACHE_RELATIVE_PATH);
+  try {
+    let entries: Record<string, 'hardware' | 'software'> = {};
+    try {
+      const existing = JSON.parse(await readFile(path, 'utf8')) as Partial<GpuProbeCacheDocument>;
+      if (
+        existing?.schemaVersion === GPU_PROBE_CACHE_SCHEMA_VERSION &&
+        existing.entries !== null &&
+        typeof existing.entries === 'object'
+      ) {
+        entries = { ...existing.entries };
+      }
+    } catch {
+      // Create a fresh probe cache document.
+    }
+    if (entries[key] === observed) return;
+    entries[key] = observed;
+    await mkdir(dirname(path), { recursive: true });
+    await writeFileAtomic(
+      path,
+      `${JSON.stringify({ schemaVersion: GPU_PROBE_CACHE_SCHEMA_VERSION, entries }, null, 2)}\n`,
+    );
+  } catch {
+    // Read-only project roots must never fail browser capture.
+  }
+}
+
 function resetCaptureObservers(observers: CaptureObserverState): void {
   observers.consoleErrors.length =
     observers.pageErrors.length =
     observers.inputWarnings.length =
     observers.requestRecords.length =
       0;
+  observers.shaderLatch.reset();
   observers.requestByObject.clear();
 }
 
@@ -1936,6 +2112,93 @@ function resolveCaptureUrl(
       : new URL(serverUrl ?? viteUrl ?? `http://127.0.0.1:${port ?? 0}/`);
   if (deterministic) captureUrl.searchParams.set('forgeaxCapture', '1');
   return captureUrl;
+}
+
+async function resolveInitialCaptureBackend(
+  cfg: CaptureSessionConfig,
+  retained: RetainedBrowserPool | undefined,
+): Promise<{
+  readonly autoBackendKey: string;
+  readonly diskProbeKey: string | undefined;
+  readonly initialLaunchBackend: CaptureBackend;
+}> {
+  const { backend, headless, launchProfile, nativeWindow, browserPath, borrowsCarrier } = cfg;
+  const autoBackendKey = JSON.stringify([headless, launchProfile, nativeWindow, browserPath ?? '']);
+  const diskProbeKey =
+    backend === 'auto' && !borrowsCarrier
+      ? await gpuProbeDiskKey(headless, launchProfile, nativeWindow, browserPath)
+      : undefined;
+  let cachedAutoBackend =
+    backend === 'auto' ? retained?.autoBackend.get(autoBackendKey) : undefined;
+  if (cachedAutoBackend === undefined && diskProbeKey !== undefined) {
+    const diskObserved = await readDiskGpuProbe(cfg.facts.root, diskProbeKey);
+    if (diskObserved === 'software') {
+      cachedAutoBackend = 'software';
+      retained?.autoBackend.set(autoBackendKey, 'software');
+    }
+  }
+  const initialLaunchBackend: CaptureBackend =
+    backend === 'software' || cachedAutoBackend === 'software' ? 'software' : 'hardware';
+  return { autoBackendKey, diskProbeKey, initialLaunchBackend };
+}
+
+function shouldFallbackAutoToSoftware(
+  backend: CaptureBackend,
+  initialLaunchBackend: CaptureBackend,
+  observed: ReturnType<typeof classifyCaptureAdapter>,
+  carrierAttachment: BrowserCarrierAttachment | undefined,
+): boolean {
+  return (
+    backend === 'auto' &&
+    initialLaunchBackend === 'hardware' &&
+    observed !== 'hardware' &&
+    carrierAttachment === undefined
+  );
+}
+
+function maybeRecordAutoGpuProbe(
+  projectRoot: string,
+  backend: CaptureBackend,
+  diskProbeKey: string | undefined,
+  carrierAttachment: BrowserCarrierAttachment | undefined,
+  observed: ReturnType<typeof classifyCaptureAdapter>,
+): void {
+  if (
+    backend === 'auto' &&
+    diskProbeKey !== undefined &&
+    carrierAttachment === undefined &&
+    (observed === 'hardware' || observed === 'software')
+  ) {
+    void writeDiskGpuProbe(projectRoot, diskProbeKey, observed);
+  }
+}
+
+async function readOptionalNativeViewport(
+  page: Page,
+  nativeWindow: boolean,
+): Promise<
+  | { readonly width: number; readonly height: number; readonly deviceScaleFactor: number }
+  | undefined
+> {
+  if (!nativeWindow) return undefined;
+  return page.evaluate(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+    deviceScaleFactor: window.devicePixelRatio,
+  }));
+}
+
+function createCaptureObserverState(): CaptureObserverState {
+  return {
+    consoleErrors: [],
+    pageErrors: [],
+    inputWarnings: [],
+    shaderLatch: new ShaderErrorLatch(),
+    requestRecords: [],
+    requestByObject: new Map(),
+    traceRequests: process.env.FORGEAX_WORKSPACE_TIMING === '1',
+    cleanups: [],
+  };
 }
 
 async function openBrowserCaptureSession(
@@ -1967,15 +2230,7 @@ async function openBrowserCaptureSession(
   let carrierFallbackReason: string | undefined;
   let display: VirtualDisplay | undefined;
   let earlyLaunch: Promise<CaptureLaunch> | undefined;
-  const observers: CaptureObserverState = {
-    consoleErrors: [],
-    pageErrors: [],
-    inputWarnings: [],
-    requestRecords: [],
-    requestByObject: new Map(),
-    traceRequests: process.env.FORGEAX_WORKSPACE_TIMING === '1',
-    cleanups: [],
-  };
+  const observers = createCaptureObserverState();
   const removePageListeners = () => {
     for (const cleanup of observers.cleanups.splice(0)) cleanup();
   };
@@ -1998,16 +2253,8 @@ async function openBrowserCaptureSession(
         retained,
       );
     };
-    const autoBackendKey = JSON.stringify([
-      headless,
-      launchProfile,
-      nativeWindow,
-      browserPath ?? '',
-    ]);
-    const cachedAutoBackend =
-      backend === 'auto' ? retained?.autoBackend.get(autoBackendKey) : undefined;
-    const initialLaunchBackend: CaptureBackend =
-      backend === 'software' || cachedAutoBackend === 'software' ? 'software' : 'hardware';
+    const { autoBackendKey, diskProbeKey, initialLaunchBackend } =
+      await resolveInitialCaptureBackend(cfg, retained);
     if (!borrowsCarrier) {
       earlyLaunch = launch(initialLaunchBackend);
       earlyLaunch.catch(() => undefined);
@@ -2079,21 +2326,20 @@ async function openBrowserCaptureSession(
     let runtime = await openPage(initialLaunchBackend);
     let observed = classifyCaptureAdapter(runtime.adapter);
     const initialAdapterError = runtime.adapterError;
-    if (
-      backend === 'auto' &&
-      initialLaunchBackend === 'hardware' &&
-      observed !== 'hardware' &&
-      carrierAttachment === undefined
-    ) {
+    if (shouldFallbackAutoToSoftware(backend, initialLaunchBackend, observed, carrierAttachment)) {
       removePageListeners();
       // Evict the unusable hardware browser instead of keeping two Chromium processes resident,
       // and remember the software fallback so subsequent live reloads skip the hardware probe.
       await (evictBrowser?.() ?? releaseBrowser?.());
       browser = releaseBrowser = evictBrowser = page = undefined;
       retained?.autoBackend.set(autoBackendKey, 'software');
+      if (diskProbeKey !== undefined)
+        void writeDiskGpuProbe(cfg.facts.root, diskProbeKey, 'software');
       resetCaptureObservers(observers);
       runtime = await openPage('software');
       observed = classifyCaptureAdapter(runtime.adapter);
+    } else {
+      maybeRecordAutoGpuProbe(cfg.facts.root, backend, diskProbeKey, carrierAttachment, observed);
     }
     assertObservedBackend(backend, observed, runtime, launchProfile, initialAdapterError);
     if (page === undefined || (browser === undefined && carrierAttachment === undefined))
@@ -2103,22 +2349,19 @@ async function openBrowserCaptureSession(
         'Inspect the browser launch diagnostic and retry with --browser or --headless.',
       );
     const activePage = page;
-    const publicUrl = publicPageUrl(captureUrl.href);
+    let currentPublicUrl = publicPageUrl(captureUrl.href);
+    let currentOutputDirectory = cfg.outputDirectory;
+    let currentReportPath = reportPath;
     const execution = carrierAttachment?.execution;
     const surface = executionTargetFor(activePage, carrierAttachment);
-    const nativeViewport = nativeWindow
-      ? await activePage.evaluate(() => ({
-          width: window.innerWidth,
-          height: window.innerHeight,
-          deviceScaleFactor: window.devicePixelRatio,
-        }))
-      : undefined;
+    const nativeViewport = await readOptionalNativeViewport(activePage, nativeWindow);
     const captures: BrowserCaptureRecord[] = [];
     let latestRuntime: BrowserCaptureRuntimeWitness | null = runtime;
     let closed = false;
+    recordRuntimeShaderErrors(observers.shaderLatch, runtime);
     const report = createInitialCaptureReport({
       cfg,
-      publicUrl,
+      publicUrl: currentPublicUrl,
       carrierAttachment,
       carrierFallbackReason,
       observed,
@@ -2136,16 +2379,22 @@ async function openBrowserCaptureSession(
 
     const updateReport = async (): Promise<void> => {
       const requests = summarizeRequests(observers.requestRecords, target);
+      recordRuntimeShaderErrors(observers.shaderLatch, latestRuntime);
+      const shaderError = observers.shaderLatch.read();
       const ok =
         captures.length > 0 &&
         captures.every((capture) => capture.ok) &&
         observers.consoleErrors.length === 0 &&
         observers.pageErrors.length === 0 &&
+        shaderError === null &&
         latestRuntime?.fatalError == null &&
         singleHtmlRuntimeClean(target, latestRuntime, requests);
       Object.assign(report, {
-        requests: reportedRequests(observers.requestRecords, requests, ok, observers.traceRequests),
+        url: currentPublicUrl,
+        report: currentReportPath,
+        requests: reportedRequests(observers.requestRecords, requests, observers.traceRequests),
         singleHtml: latestRuntime?.singleHtml ?? null,
+        shaderError: shaderError ?? undefined,
         ok,
       });
       await writeRunReport(report);
@@ -2164,21 +2413,71 @@ async function openBrowserCaptureSession(
       await updateReport();
     };
 
+    const reload = async (
+      nextServerUrl: string,
+      reloadOptions: {
+        readonly outputDir?: string;
+        readonly startupTimeoutMs?: number;
+      } = {},
+    ): Promise<void> => {
+      if (closed || activePage.isClosed())
+        fail(
+          'browser-capture-session-closed',
+          'reload to run inside an open browser session',
+          'Open a fresh browser session before reloading.',
+          { report: currentReportPath },
+        );
+      const nextUrl = resolveCaptureUrl(
+        target,
+        nextServerUrl,
+        viteHandle?.url,
+        port,
+        options.deterministic === true,
+      );
+      resetCaptureObservers(observers);
+      captures.length = 0;
+      latestRuntime = null;
+      currentPublicUrl = publicPageUrl(nextUrl.href);
+      if (reloadOptions.outputDir !== undefined) {
+        currentOutputDirectory = resolve(cfg.facts.root, reloadOptions.outputDir);
+        currentReportPath = resolve(currentOutputDirectory, 'run.json');
+      }
+      const nextRuntime = await navigateAndAwaitReady(
+        surface.realm,
+        nextUrl.href,
+        reloadOptions.startupTimeoutMs ?? startupTimeoutMs,
+        options.requireUi === true,
+      );
+      latestRuntime = nextRuntime;
+      recordRuntimeShaderErrors(observers.shaderLatch, nextRuntime);
+      const nextObserved = classifyCaptureAdapter(nextRuntime.adapter);
+      if (nextObserved !== 'unknown') Object.assign(report, { backend: nextObserved });
+      await updateReport();
+    };
+
     return {
       page: activePage,
       ...(execution === undefined ? {} : { execution }),
-      url: publicUrl,
-      reportPath,
+      get url() {
+        return currentPublicUrl;
+      },
+      get reportPath() {
+        return currentReportPath;
+      },
       async capture(checkpoint, captureOptions = {}) {
         if (closed)
           fail(
             'browser-capture-session-closed',
             'capture to run inside an open browser session',
             'Open one session, complete all checkpoints, then close it.',
-            { report: reportPath },
+            { report: currentReportPath },
           );
         return executeCaptureCheckpoint({
-          cfg,
+          cfg: {
+            ...cfg,
+            outputDirectory: currentOutputDirectory,
+            reportPath: currentReportPath,
+          },
           surface,
           options,
           report,
@@ -2192,7 +2491,11 @@ async function openBrowserCaptureSession(
           captureOptions,
         });
       },
-      report: () => report,
+      reload,
+      report: () => {
+        const shaderError = observers.shaderLatch.read();
+        return shaderError === null ? report : { ...report, shaderError };
+      },
       close,
     };
   } catch (cause) {
@@ -2206,6 +2509,48 @@ async function openBrowserCaptureSession(
     ]);
     throw cause;
   }
+}
+
+async function warmupRetainedBrowser(
+  root: string,
+  options: BrowserCaptureOpenOptions,
+  retained: RetainedBrowserPool,
+): Promise<void> {
+  if (options.carrier !== undefined || needsChromiumPrivilegeDrop()) return;
+  const cfg = await resolveCaptureSessionConfig(root, options);
+  if (cfg.borrowsCarrier || !cfg.headless) return;
+  const autoBackendKey = JSON.stringify([
+    cfg.headless,
+    cfg.launchProfile,
+    cfg.nativeWindow,
+    cfg.browserPath ?? '',
+  ]);
+  let cachedAutoBackend =
+    cfg.backend === 'auto' ? retained.autoBackend.get(autoBackendKey) : undefined;
+  if (cachedAutoBackend === undefined && cfg.backend === 'auto') {
+    const diskKey = await gpuProbeDiskKey(
+      cfg.headless,
+      cfg.launchProfile,
+      cfg.nativeWindow,
+      cfg.browserPath,
+    );
+    const diskObserved = await readDiskGpuProbe(cfg.facts.root, diskKey);
+    if (diskObserved === 'software') {
+      cachedAutoBackend = 'software';
+      retained.autoBackend.set(autoBackendKey, 'software');
+    }
+  }
+  const launchBackend: CaptureBackend =
+    cfg.backend === 'software' || cachedAutoBackend === 'software' ? 'software' : 'hardware';
+  await retainedBrowser(
+    {
+      headless: cfg.headless,
+      env: chromiumEnvironment(launchBackend === 'software', undefined),
+      args: browserLaunchArgs(launchBackend, cfg.launchProfile, cfg.nativeWindow),
+      ...(cfg.browserPath === undefined ? {} : { executablePath: cfg.browserPath }),
+    },
+    retained,
+  );
 }
 
 /**
@@ -2225,6 +2570,10 @@ export function createBrowserCapture(
       const session = await openBrowserCaptureSession(root, openOptions, retained);
       sessions.add(session);
       return session;
+    },
+    async warmup(openOptions) {
+      if (retained === undefined) return;
+      await warmupRetainedBrowser(root, openOptions, retained).catch(() => undefined);
     },
     async close() {
       await Promise.allSettled([...sessions].map((session) => session.close()));

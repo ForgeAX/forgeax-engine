@@ -17,13 +17,15 @@ import {
   type WaterBodySource,
 } from '@forgeax/engine/types';
 import {
-  buildWaterMaterialFamily,
   buildWaterPackOutputs,
   cookWaterAsset,
-  type WaterMaterialFamilyKey,
-  waterMaterialFamilySlots,
+  createWaterMaterialAsset,
+  type WaterMaterialKind,
 } from '@forgeax/engine/water';
-import { WATER_CONTENT_PACKAGE_IDS, WaterContent } from '@forgeax/engine/water/content';
+import {
+  WATER_CONTENT_TEXTURE_BINDINGS,
+  waterContentMaterialSlots,
+} from '@forgeax/engine/water/content';
 import { presentationGuid } from '../../presentation-identity';
 import { terrainPresentation } from '../../terrain-presentation';
 import {
@@ -83,55 +85,17 @@ export default definePack({
   name: 'Water R3 Reflection Basin',
   build: async ({ packageId, readByGuid }) => {
     const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));
-    const family = { guids: WaterContent.materials };
-    const stockWaterFamily = buildWaterMaterialFamily(
-      WATER_CONTENT_PACKAGE_IDS.water,
-      'material/water',
-      {
-        waterNormalTexture: {
-          texture: WaterContent.textures.normal,
-          sampler: WaterContent.sampler,
-        },
-        waterFlowTexture: {
-          texture: WaterContent.textures['river-diffuse'],
-          sampler: WaterContent.sampler,
-        },
-        waterFlowNormalTexture: {
-          texture: WaterContent.textures['river-normal'],
-          sampler: WaterContent.sampler,
-        },
-        waterFoamTexture: {
-          texture: WaterContent.textures.foam,
-          sampler: WaterContent.sampler,
-        },
-        waterFoamNormalTexture: {
-          texture: WaterContent.textures['foam-normal'],
-          sampler: WaterContent.sampler,
-        },
-        waterNoiseTexture: {
-          texture: WaterContent.textures.noise,
-          sampler: WaterContent.sampler,
-        },
-        waterVolumeNoiseTexture: {
-          texture: WaterContent.textures['volume-noise'],
-          sampler: WaterContent.sampler,
-        },
-      },
-    );
     const deriveStockWater = (
-      key: WaterMaterialFamilyKey,
+      key: WaterMaterialKind,
       values?: Readonly<Record<string, MaterialValue>>,
       staticSwitches?: MaterialStaticSwitches,
     ): MaterialAsset => {
-      const base = stockWaterFamily.outputs[`material/water/${key}`];
-      if (base === undefined) throw new Error(`Missing stock water material ${key}`);
-      return {
-        ...base,
-        ...(staticSwitches === undefined
-          ? {}
-          : { staticSwitches: { ...base.staticSwitches, ...staticSwitches } }),
-        ...(values === undefined ? {} : { values: { ...base.values, ...values } }),
-      };
+      const base = createWaterMaterialAsset({
+        kind: key,
+        textures: WATER_CONTENT_TEXTURE_BINDINGS,
+        staticSwitches,
+      });
+      return values === undefined ? base : { ...base, values: { ...base.values, ...values } };
     };
     const waves = cookWaterAsset({
       kind: 'water-wave-set',
@@ -142,7 +106,6 @@ export default definePack({
           { directionXZ: [-0.3, 0.953939], wavelengthM: 3.5, amplitudeM: 0.045, steepness: 0.06 },
         ],
       },
-      depthMaskM: 2,
       maxWaveHeightM: 0.2,
       timeSource: 'scene-clock',
     });
@@ -167,7 +130,6 @@ export default definePack({
           { directionXZ: [-0.2, -0.979796], wavelengthM: 3.2, amplitudeM: 0.04, steepness: 0.08 },
         ],
       },
-      depthMaskM: 2,
       maxWaveHeightM: 0.35,
       timeSource: 'scene-clock',
     });
@@ -188,7 +150,6 @@ export default definePack({
       zoneGuid,
       baseHeightM: 0,
       overlapPriority: 1,
-      maxWaveHeightM: 0.2,
       waveSetGuid,
       shapeDilationM: 1,
       flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
@@ -209,9 +170,8 @@ export default definePack({
     const lake: WaterBodySource = {
       ...common,
       type: 'lake',
-      ...waterMaterialFamilySlots(family, 'lake'),
+      ...waterContentMaterialSlots('lake'),
       surfaceMaterialGuid: guid('material/clear/lake'),
-      lodMaterialGuid: guid('material/clear/lake-lod'),
       spline: {
         closed: true,
         interpolationVersion: 'water-spline/2',
@@ -223,11 +183,10 @@ export default definePack({
       ...common,
       type: 'river',
       overlapPriority: 2,
-      ...waterMaterialFamilySlots(family, 'river'),
+      ...waterContentMaterialSlots('river'),
       surfaceMaterialGuid: guid('material/clear/river'),
-      lodMaterialGuid: guid('material/clear/river-lod'),
-      riverToLakeTransitionMaterialGuid: guid('material/clear/river-to-lake'),
-      riverToOceanTransitionMaterialGuid: guid('material/clear/river-to-ocean'),
+      riverToLakeTransitionMaterialGuid: guid('material/clear/river-to-lake-transition'),
+      riverToOceanTransitionMaterialGuid: guid('material/clear/river-to-ocean-transition'),
       spline: {
         closed: false,
         interpolationVersion: 'water-spline/2',
@@ -239,9 +198,8 @@ export default definePack({
       ...common,
       type: 'ocean',
       overlapPriority: 0,
-      ...waterMaterialFamilySlots(family, 'ocean'),
+      ...waterContentMaterialSlots('ocean'),
       surfaceMaterialGuid: guid('material/clear/ocean'),
-      lodMaterialGuid: guid('material/clear/ocean-lod'),
       spline: {
         closed: true,
         interpolationVersion: 'water-spline/2',
@@ -250,7 +208,7 @@ export default definePack({
       oceanExtentM: [160, 160],
       centerOnWaterZone: false,
       collision: {
-        type: 'polygon',
+        type: 'box',
         enabled: true,
         collisionHalfHeightM: 10,
         collisionHalfExtentsM: [80, 80],
@@ -259,9 +217,8 @@ export default definePack({
     const custom: WaterBodySource = {
       ...common,
       type: 'custom',
-      ...waterMaterialFamilySlots(family, 'custom'),
+      ...waterContentMaterialSlots('custom'),
       surfaceMaterialGuid: guid('material/clear/custom'),
-      lodMaterialGuid: guid('material/clear/custom-lod'),
       flags: { affectsWaterInfo: false, affectsWaterMesh: false, affectsLandscape: false },
       spline: {
         closed: false,
@@ -343,7 +300,6 @@ export default definePack({
         'body/lake-peer': lake,
         'body/caustics': {
           ...lake,
-          maxWaveHeightM: 0.35,
           flags: { ...lake.flags, affectsWaterInfo: false },
         },
         'body/river': river,
@@ -499,13 +455,6 @@ export default definePack({
       },
       'material/custom-baked': deriveStockWater('custom', undefined, {
         waterBakedSimulation: true,
-        waterFixedHeight: false,
-        waterFixedDepth: false,
-      }),
-      'material/custom-baked-underwater': deriveStockWater('custom-underwater', undefined, {
-        waterBakedSimulation: true,
-        waterFixedHeight: false,
-        waterFixedDepth: false,
       }),
     });
   },

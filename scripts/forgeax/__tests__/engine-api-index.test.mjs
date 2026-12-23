@@ -142,10 +142,27 @@ test('splits the reference into a directory and small domain files it links', ()
     'query(',
   ])
     assert.ok(files['api/core.md'].includes(snippet), `api/core.md missing ${snippet}`);
-  for (const snippet of ['`WaterZoneInput {', '`WaterBodyInput {', '`WaterWaveSetInput {'])
+  for (const snippet of [
+    '`WaterZoneSourceInput {',
+    '`WaterBodySourceInput {',
+    '`WaterWaveSetSourceInput {',
+  ])
     assert.ok(files['api/water.md'].includes(snippet), `api/water.md missing ${snippet}`);
-  for (const snippet of ['meshAttributeWindow(', 'withVertexColors(', 'createMeshBuilder('])
+  for (const snippet of [
+    'meshAttributeWindow(',
+    'withVertexColors(',
+    'createMeshBuilder(',
+    'createRoundedBoxGeometry(',
+    'createShape2D(',
+    'createShapeGeometry(',
+    'displaceGeometry(',
+    'recomputeNormals(',
+    'remapBoxFaceUvs(',
+    'mergeGeometries(',
+  ])
     assert.ok(files['api/geometry.md'].includes(snippet), `api/geometry.md missing ${snippet}`);
+  for (const snippet of ['model(', 'loadModelingKernelPoly('])
+    assert.ok(files['api/modeling.md'].includes(snippet), `api/modeling.md missing ${snippet}`);
 });
 
 test('explicitly selected documents must exist and match source generation', () => {

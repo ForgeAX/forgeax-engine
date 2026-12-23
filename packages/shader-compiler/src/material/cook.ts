@@ -867,6 +867,427 @@ function applyModuleSlots(
 
 const SCENE_VISIBLE_ITEMS_BINDING = 2;
 const DEFAULT_SHADOW_CASTER = 'forgeax::default-shadow-caster';
+const SINGLE_LAYER_WATER_ROOT_MODULE = 'forgeax::single-layer-water';
+const SINGLE_LAYER_WATER_COOK_TEMPLATE_MODULE =
+  'forgeax_material::single_layer_water_cook_template';
+const WATER_INFO_RASTER_WATER_MODULE = 'forgeax_material::water_info_raster_water';
+const WATER_UNDERWATER_POST_PROCESS_MODULE = 'forgeax_material::water_underwater';
+const SINGLE_LAYER_WATER_USER_BINDING_OFFSET = 23;
+
+// Single-source authoritative projection of packages/water/src/shaders/water-info/stream-raster.wgsl.
+// Kept without a physical #define_import_path header on disk so WaterInfoKernelFeature can pass the
+// raw WGSL file directly to GPUDevice.createShaderModule without Naga-Oil directive errors.
+const WATER_INFO_STREAM_RASTER_SOURCE = `#define_import_path ${WATER_INFO_RASTER_WATER_MODULE}
+
+struct Raster {
+  a: vec4<f32>, // x = height of the capture plane, m
+};
+@group(0) @binding(0) var<uniform> u: Raster;
+
+struct VertexInput {
+  @location(0) position: vec4<f32>,
+  @location(1) flow: vec2<f32>,
+};
+
+struct VsOut {
+  @builtin(position) position: vec4<f32>,
+  @location(0) captureDepth: f32,
+  @location(1) flow: vec2<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexInput) -> VsOut {
+  var out: VsOut;
+  out.position = vec4<f32>(input.position.xyz, 1.0);
+  out.captureDepth = input.position.w;
+  out.flow = input.flow;
+  return out;
+}
+
+// R height in meters (capture plane minus captureDepth), GB flow (x, z) in m/s, A covered.
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(u.a.x - in.captureDepth, in.flow, 1.0);
+}
+`;
+
+function findWaterShaderRootPath(roots: readonly string[]): string | undefined {
+  for (const root of roots) {
+    const normalized = root.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (normalized.endsWith('/water/src/shaders')) {
+      return `${root.replace(/[\\/]+$/, '')}/water-info/stream-raster.wgsl`;
+    }
+  }
+  return undefined;
+}
+
+/** Register single-source WaterInfo raster projection when absent from a raw directory scan. */
+export function withEngineWaterCatalogSources(
+  sources: MaterialSourceCatalog,
+): MaterialSourceCatalog {
+  if (sources.get(WATER_INFO_RASTER_WATER_MODULE).ok) return sources;
+  const physicalPath = findWaterShaderRootPath(sources.roots);
+  return (
+    sources.withGeneratedSource(WATER_INFO_RASTER_WATER_MODULE, () => ({
+      source: WATER_INFO_STREAM_RASTER_SOURCE,
+      path: physicalPath ?? WATER_INFO_RASTER_WATER_MODULE,
+      ...(physicalPath === undefined ? { virtual: true as const } : {}),
+      provenance: 'engine',
+      slots: [],
+    })) ?? sources
+  );
+}
+
+function isSingleLayerWaterPassCook(cook: Pick<MaterialPassCook, 'unit' | 'pass'>): boolean {
+  return (
+    cook.unit.asset.surface?.model === 'single-layer-water' &&
+    cook.pass.program.module === SINGLE_LAYER_WATER_ROOT_MODULE
+  );
+}
+
+function relocateSingleLayerWaterParameterBindings(source: string): string {
+  return source.replace(
+    /(@group\(1\)\s*@binding\()(\d+)(\))/g,
+    (full, prefix: string, rawBinding: string, suffix: string) => {
+      const binding = Number(rawBinding);
+      if (binding >= 1 && binding < 46) {
+        return `${prefix}${binding + SINGLE_LAYER_WATER_USER_BINDING_OFFSET}${suffix}`;
+      }
+      return full;
+    },
+  );
+}
+
+function buildSingleLayerWaterCookTemplateSource(helperSource: string): string {
+  const strippedHelpers = helperSource.replace(/^\s*#define_import_path\s+[^\n]+\n?/m, '');
+  return `#define_import_path ${SINGLE_LAYER_WATER_COOK_TEMPLATE_MODULE}
+#pragma material_slot surface
+#pragma material_slot deformation
+#import forgeax_material::slot::surface::{evaluate_surface}
+#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
+#import forgeax_material::slot::deformation::{deform_water_vertex}
+#import forgeax_material::water_deformation_input::{waterDeformationInput, waterVertexFlowMPerSec, waterVertexFlowXZ}
+#else
+fn waterVertexFlowXZ(color: vec4<f32>, localToWorld: mat4x4<f32>) -> vec2<f32> {
+  let angle = color.g * 6.28318530718;
+  let worldFlow = (localToWorld * vec4<f32>(cos(angle), 0.0, sin(angle), 0.0)).xz;
+  return worldFlow / max(length(worldFlow), 0.000001) * clamp(color.r, 0.0, 1.0);
+}
+#endif
+#import forgeax_material::single_layer_water_surface_v1::{SingleLayerWaterSurfaceInput, SingleLayerWaterSurfaceData}
+#import forgeax_material::water_waves::{waterMeshTileVertex, waterMeshCoverageContains, waterDynamicBoundsContains, waterFarMeshOutsideBounds, waterMeshTileIsFar, waterBodyData, waterMaterialDrawData, waterMeshWavePhaseAt, waterMeshInstanceTransformIndex, waterBodyHeightDepth}
+#import forgeax_view::common::{view, transformNormal}
+#ifdef VIEW_CLIPPING_PLANES_AVAILABLE
+#import forgeax_clipping::planes::{applyViewClipping}
+#endif
+#ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
+#import forgeax_view::common::{sceneIndexDraw}
+#import forgeax_material::parameters::{MATERIAL_SCENE_ROW_VEC4_COUNT}
+struct WaterSceneMaterialRow { payload: array<vec4<f32>, MATERIAL_SCENE_ROW_VEC4_COUNT> };
+@group(1) @binding(46) var<storage, read> sceneMaterials: array<WaterSceneMaterialRow>;
+@group(3) @binding(2) var<storage, read> visibleItems: array<vec4<u32>>;
+#else
+#import forgeax_view::common::{meshes, instances}
+#endif
+
+@group(1) @binding(10) var surfaceBackdropTexture: texture_2d<f32>;
+@group(1) @binding(11) var surfaceRawDepthTexture: texture_2d<f32>;
+#if WATER_DYNAMIC_FOAM_AVAILABLE == true
+@group(1) @binding(12) var surfaceFoamSimulationSampler: sampler;
+@group(1) @binding(14) var surfaceFoamSimulationTexture: texture_2d<f32>;
+@group(1) @binding(15) var surfaceFoamHeightSampler: sampler;
+#endif
+
+${strippedHelpers}
+
+struct WaterVertexInput {
+  @location(0) position: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) tangent: vec4<f32>,
+#ifdef VERTEX_COLOR_AVAILABLE
+  @location(13) color: vec4<f32>,
+#endif
+};
+
+struct WaterVertexOutput {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) positionOS: vec3<f32>,
+  @location(1) positionWS: vec3<f32>,
+  @location(2) normalWS: vec3<f32>,
+  @location(3) uv: vec2<f32>,
+  @location(4) tangentWS: vec4<f32>,
+  @location(5) originalPositionWS: vec3<f32>,
+  @location(6) originalNormalWS: vec3<f32>,
+  @location(7) coverageXZ: vec2<f32>,
+  @location(8) vertexFlowXZ: vec2<f32>,
+  @location(9) @interpolate(flat) instanceIndex: u32,
+  @location(10) @interpolate(flat) materialIndex: u32,
+  @location(11) @interpolate(flat) bodyIndex: u32,
+#ifdef VERTEX_COLOR_AVAILABLE
+  @location(12) color: vec4<f32>,
+#endif
+};
+
+struct WaterFragmentOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) captureSky: vec4<f32>,
+  @location(2) reflectionWeight: vec4<f32>,
+};
+
+fn buildWaterVertexOutput(
+  vertex: WaterVertexInput,
+  localToWorld: mat4x4<f32>,
+  prevLocalToWorld: mat4x4<f32>,
+  instanceIndex: u32,
+  materialIndex: u32,
+) -> WaterVertexOutput {
+  let tile = waterMeshTileVertex(vertex.position, instanceIndex);
+  let origWorld = (localToWorld * vec4<f32>(tile.position, 1.0)).xyz;
+  let prevOrigWorld = (prevLocalToWorld * vec4<f32>(tile.position, 1.0)).xyz;
+  let origNormal = normalize(transformNormal(localToWorld, vertex.normal));
+  let worldTangent = normalize((localToWorld * vec4<f32>(vertex.tangent.xyz, 0.0)).xyz);
+#ifdef VERTEX_COLOR_AVAILABLE
+  let vColor = vertex.color;
+#else
+  let vColor = vec4<f32>(1.0);
+#endif
+  let flowXZ = waterVertexFlowXZ(vColor, localToWorld);
+  var worldPos = origWorld;
+  var worldNormal = origNormal;
+  var bodyIndex = tile.bodyIndex;
+#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
+  if (!tile.far) {
+    let deformIn = waterDeformationInput(
+      tile.bodyIndex,
+      tile.waveBodyIndex,
+      origWorld,
+      prevOrigWorld,
+      origNormal,
+      view.cameraPos,
+      tile.waveRelativeXZ,
+      0u,
+      waterVertexFlowMPerSec(flowXZ),
+    );
+    let deformed = deform_water_vertex(deformIn);
+    worldPos = deformed.currentPositionM;
+    worldNormal = deformed.currentNormalYUp;
+    bodyIndex = deformed.bodyRenderIndex;
+  }
+#else
+  _ = prevOrigWorld;
+#endif
+  var out: WaterVertexOutput;
+  out.clip = view.worldViewProj * vec4<f32>(worldPos, 1.0);
+  out.positionOS = vertex.position;
+  out.positionWS = worldPos;
+  out.normalWS = worldNormal;
+  out.uv = vertex.uv;
+  out.tangentWS = vec4<f32>(worldTangent, vertex.tangent.w);
+  out.originalPositionWS = origWorld;
+  out.originalNormalWS = origNormal;
+  out.coverageXZ = tile.coverageXZ;
+  out.vertexFlowXZ = flowXZ;
+  out.instanceIndex = instanceIndex;
+  out.materialIndex = materialIndex;
+  out.bodyIndex = bodyIndex;
+#ifdef VERTEX_COLOR_AVAILABLE
+  out.color = vertex.color;
+#endif
+  return out;
+}
+
+#ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
+fn sceneIndexWaterVertex(vertex: WaterVertexInput, drawIndex: u32) -> WaterVertexOutput {
+  let visibleItem = visibleItems[drawIndex];
+  let draw = sceneIndexDraw(visibleItem.x);
+  return buildWaterVertexOutput(vertex, draw.world, draw.previousWorld, visibleItem.z, visibleItem.y);
+}
+
+@vertex
+fn vs_scene_index(vertex: WaterVertexInput, @builtin(instance_index) drawIndex: u32) -> WaterVertexOutput {
+  return sceneIndexWaterVertex(vertex, drawIndex);
+}
+#endif
+
+@vertex
+fn vs_main(vertex: WaterVertexInput, @builtin(instance_index) instanceIndex: u32) -> WaterVertexOutput {
+#ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
+  return sceneIndexWaterVertex(vertex, instanceIndex);
+#else
+  let transformIndex = waterMeshInstanceTransformIndex(instanceIndex);
+  let localToWorld = meshes[0u].worldFromLocal * instances[transformIndex].localFromInstance;
+  let prevLocalToWorld = meshes[0u].previousWorldFromLocal * instances[transformIndex].previousLocalFromInstance;
+  return buildWaterVertexOutput(vertex, localToWorld, prevLocalToWorld, instanceIndex, 0u);
+#endif
+}
+
+@fragment
+fn fs_main(input: WaterVertexOutput, @builtin(front_facing) frontFacing: bool) -> WaterFragmentOutput {
+#ifdef VIEW_CLIPPING_PLANES_AVAILABLE
+  applyViewClipping(input.positionWS, false);
+#endif
+  let drawBody = waterMaterialDrawData.bodyIndex;
+  let activeBody = select(drawBody, input.bodyIndex, input.bodyIndex != 0u);
+  if (waterMeshTileIsFar(input.instanceIndex)) {
+    if (!waterFarMeshOutsideBounds(activeBody, input.positionWS)) {
+      discard;
+    }
+  } else if (
+    !waterMeshCoverageContains(input.instanceIndex, input.coverageXZ) ||
+    !waterDynamicBoundsContains(activeBody, input.positionWS)
+  ) {
+    discard;
+  }
+  let baseScene = waterSceneSample(input.clip.xy);
+  let sceneDepthM = waterConvertFromDeviceZ(baseScene.rawDepth, view.temporalProjection);
+  let pixelDepthM = waterConvertFromDeviceZ(input.clip.z, view.temporalProjection);
+  let bodyClock = waterBodyData[activeBody].timeAndMask.x;
+  let heightDepth = waterBodyHeightDepth(activeBody, input.originalPositionWS.xz, vec3<f32>(0.0));
+  let wavePhaseXZ = waterMeshWavePhaseAt(input.instanceIndex, input.coverageXZ, input.originalPositionWS.xz);
+#ifdef VERTEX_COLOR_AVAILABLE
+  let vColor = input.color;
+#else
+  let vColor = vec4<f32>(1.0);
+#endif
+  var surfaceInput: SingleLayerWaterSurfaceInput;
+  surfaceInput.positionOS = input.positionOS;
+  surfaceInput.positionWS = input.positionWS;
+  surfaceInput.geometricNormalWS = normalize(input.normalWS);
+  surfaceInput.tangentWS = input.tangentWS;
+  surfaceInput.viewDirectionWS = view.cameraPos - input.positionWS;
+  surfaceInput.uv0 = input.uv;
+  surfaceInput.uv1 = vec2<f32>(0.0);
+  surfaceInput.uv2 = vec2<f32>(0.0);
+  surfaceInput.uv3 = vec2<f32>(0.0);
+  surfaceInput.uv4 = vec2<f32>(0.0);
+  surfaceInput.uv5 = vec2<f32>(0.0);
+  surfaceInput.uv6 = vec2<f32>(0.0);
+  surfaceInput.uv7 = vec2<f32>(0.0);
+  surfaceInput.vertexColor = vColor;
+  surfaceInput.frontFacing = frontFacing;
+  surfaceInput.frameTime = bodyClock;
+  surfaceInput.instanceIndex = input.instanceIndex;
+  surfaceInput.eventRangeStart = 0u;
+  surfaceInput.eventRangeCount = 0u;
+  surfaceInput.pixelDepthM = max(pixelDepthM, 0.0) + heightDepth.y * 0.0;
+  surfaceInput.originalNormalWS = normalize(input.originalNormalWS);
+  surfaceInput.originalPositionWS = input.originalPositionWS;
+  surfaceInput.sceneDepthWithoutWaterM = sceneDepthM;
+  surfaceInput.vertexFlowXZ = input.vertexFlowXZ;
+  surfaceInput.wavePhaseXZ = wavePhaseXZ;
+  let surface = evaluate_surface(surfaceInput);
+  let refrOffset = surface.normalWS.xz * (surface.refractionPixelNormalStrength * 8.0);
+  let refracted = waterRefractedSceneSampleBilateralInRect(
+    baseScene,
+    input.clip.xy,
+    max(pixelDepthM, 0.0),
+    max(surface.refractionDepthBias, 0.0),
+    refrOffset,
+    view.temporalProjection,
+    vec2<f32>(0.0),
+    vec2<f32>(max(view.viewportWidth, 1.0), max(view.viewportHeight, 1.0)),
+  );
+  let waterDepthM = max(waterConvertFromDeviceZ(refracted.rawDepth, view.temporalProjection) - pixelDepthM, 0.0);
+  let extinction = max(surface.absorption + surface.scattering, vec3<f32>(1e-5));
+  let transmittance = exp(-extinction * waterDepthM);
+  let scatter = surface.scattering * (vec3<f32>(1.0) - transmittance) / extinction;
+  let behind = refracted.color * surface.colorScaleBehindWater * transmittance + scatter;
+  let coverage = clamp(surface.opacity, 0.0, 1.0);
+  let lit = mix(behind, surface.baseColor, coverage) + surface.emissive;
+  return WaterFragmentOutput(
+    vec4<f32>(lit, clamp(surface.coverage, 0.0, 1.0)),
+    vec4<f32>(0.0),
+    vec4<f32>(surface.roughness, surface.physicalIor, surface.phaseG, surface.foam),
+  );
+}
+`;
+}
+
+function validateWaterInfoGroup0Bindings(
+  program: MaterialPass['program'],
+  groups: CompileResult['bindings'],
+): Result<true, MaterialCookError> {
+  const group0 = groups[0]?.entries ?? [];
+  const validGroup0 =
+    group0.length <= 1 &&
+    group0.every((entry) => entry.binding === 0 && entry.buffer?.type === 'uniform') &&
+    groups.slice(1).every((group) => group.entries.length === 0);
+  if (!validGroup0) {
+    return cookCompileError(
+      'Engine WaterInfo capture uniform at group(0) binding(0) with zero group(1..3) bindings',
+      `material ${program.module} uses resources outside its WaterInfo group-0 contract`,
+      'keep WaterInfo stream-raster bindings limited to @group(0) @binding(0)',
+    );
+  }
+  return ok(true);
+}
+
+function validateWaterUnderwaterPostProcessBindings(
+  program: MaterialPass['program'],
+  compiled: CompileResult,
+  directEntry: string,
+  fragmentEntry: string | undefined,
+  vertexInputCount: number,
+): Result<true, MaterialCookError> {
+  const groups = compiled.bindings;
+  const entries = groups[0]?.entries ?? [];
+  const vertex = compiled.reflection.entryPoints?.find(
+    (ep) => ep.stage === 'vertex' && ep.name === directEntry,
+  );
+  const fragment = compiled.reflection.entryPoints?.find(
+    (ep) => ep.stage === 'fragment' && ep.name === fragmentEntry,
+  );
+  const byBinding = new Map(entries.map((entry) => [entry.binding, entry]));
+  const validUnderwater =
+    program.sceneDepth === 'before-pass' &&
+    vertexInputCount === 0 &&
+    vertex !== undefined &&
+    fragment !== undefined &&
+    byBinding.get(0)?.buffer?.type === 'uniform' &&
+    byBinding.get(1)?.texture?.viewDimension === '2d' &&
+    byBinding.get(2)?.texture?.sampleType === 'depth' &&
+    byBinding.get(3)?.texture?.viewDimension === '2d' &&
+    byBinding.get(4)?.buffer?.type === 'uniform' &&
+    byBinding.get(5)?.buffer?.type === 'read-only-storage' &&
+    byBinding.get(6)?.buffer?.type === 'read-only-storage' &&
+    groups.slice(2).every((group) => group.entries.length === 0);
+  if (!validUnderwater) {
+    return cookCompileError(
+      'Engine Water underwater post-process fullscreen ABI at group(0) bindings 0..6',
+      `material ${program.module} has an incompatible Water underwater fullscreen ABI`,
+      'preserve the authoritative Water underwater kernel bindings and fullscreen entry points',
+    );
+  }
+  return ok(true);
+}
+
+function validateEngineWaterSpecialPassBindings(
+  cook: MaterialPassCook,
+  compiled: CompileResult,
+  directEntry: string,
+  fragmentEntry: string | undefined,
+  vertexInputCount: number,
+): Result<true | false, MaterialCookError> {
+  if (cook.sourceRecord.provenance !== 'engine') return ok(false);
+  const { program } = cook.pass;
+  if (program.module === WATER_INFO_RASTER_WATER_MODULE && program.bindings === 'group-0') {
+    return validateWaterInfoGroup0Bindings(program, compiled.bindings);
+  }
+  if (
+    program.module === WATER_UNDERWATER_POST_PROCESS_MODULE &&
+    isPostProcessBinding(program.bindings)
+  ) {
+    return validateWaterUnderwaterPostProcessBindings(
+      program,
+      compiled,
+      directEntry,
+      fragmentEntry,
+      vertexInputCount,
+    );
+  }
+  return ok(false);
+}
 
 type MaterialVertexInputs = ReturnType<typeof materialVertexInputs>;
 type MaterialDynamicInputLayout = NonNullable<SurfaceCompositionRequest['dynamicInput']>;
@@ -961,9 +1382,16 @@ function expandTerrainPass(pass: MaterialPass): MaterialPass {
 function materialDeclaresSceneIndex(
   passes: readonly MaterialPass[],
   sources: MaterialSourceCatalog,
+  surfaceModel?: ResolvedMaterial['asset']['surface'],
 ): boolean {
   return passes.some((pass) => {
     if (pass.program.module === DEFAULT_SHADOW_CASTER) return false;
+    if (
+      surfaceModel?.model === 'single-layer-water' &&
+      pass.program.module === SINGLE_LAYER_WATER_ROOT_MODULE
+    ) {
+      return true;
+    }
     const source = sources.get(pass.program.module);
     return source.ok && declaresSceneIndexEntry(source.value.source);
   });
@@ -995,12 +1423,17 @@ function prepareMaterialCookUnit(
   if (!loweredContract.ok) return loweredContract;
   const schema = loweredContract.value.paramSchema;
   const derived: DerivedMaterialInterface = derive(schema);
+  const baseSources = withEngineWaterCatalogSources(request.sources);
   const lightingSources = passes?.some(
     (pass) => pass.program.bindings === 'render-lit-material-and-scene-depth',
   )
-    ? materialLightingSources(request.sources, derived)
-    : ok(request.sources);
+    ? materialLightingSources(baseSources, derived)
+    : ok(baseSources);
   if (!lightingSources.ok) return lightingSources;
+  const isSingleLayerWaterUnit =
+    resolved.value.asset.surface?.model === 'single-layer-water' &&
+    (passes ?? []).some((pass) => pass.program.module === SINGLE_LAYER_WATER_ROOT_MODULE);
+  const rawGeneratedModule = generateParameterModule(schema);
   const unit: MaterialCookUnit = {
     request: { ...request, sources: lightingSources.value },
     preparedSurfaces,
@@ -1010,12 +1443,18 @@ function prepareMaterialCookUnit(
     schema,
     derived,
     sceneRowStride: Math.max(16, derived.totalBytes),
-    generatedModule: generateParameterModule(schema),
+    generatedModule: isSingleLayerWaterUnit
+      ? relocateSingleLayerWaterParameterBindings(rawGeneratedModule)
+      : rawGeneratedModule,
     contractDefines: {
       ...loweredContract.value.defines,
       ...standardStaticSwitchDefines(resolvedAsset.staticSwitches, passes),
     },
-    materialHasSceneIndex: materialDeclaresSceneIndex(passes ?? [], request.sources),
+    materialHasSceneIndex: materialDeclaresSceneIndex(
+      passes ?? [],
+      lightingSources.value,
+      resolved.value.asset.surface,
+    ),
     mediumSurface:
       resolved.value.asset.surface?.model === 'single-layer-medium' ||
       resolved.value.asset.surface?.model === 'single-layer-water',
@@ -1582,7 +2021,8 @@ function prepareMaterialPass(
   const cook = classifyPassTemplate(unit, pass, context, sourceRecord.value);
   const dynamicInput = surfaceDynamicInputLayout(unit.asset);
   if (!dynamicInput.ok) return dynamicInput;
-  const usesSurfaceSlot = sourceRecord.value.slots.includes('surface');
+  const usesSurfaceSlot =
+    sourceRecord.value.slots.includes('surface') || isSingleLayerWaterPassCook(cook);
   const composed = usesSurfaceSlot
     ? composeSurfaceSlotPass(cook, templateResources, dynamicInput.value)
     : composeModuleSlotPass(cook);
@@ -1602,42 +2042,6 @@ function prepareMaterialPass(
     );
   }
   const compileDefines = passCompileDefines(cook, composed.value);
-  const validateWaterTransitionSelection = () => {
-    if (
-      unit.asset.surface?.deformation?.module === 'forgeax_material::water_deformation_default' &&
-      compileDefines.WATER_TRANSITION_AVAILABLE === true
-    ) {
-      const required = ['waveVelocityMaskThresholdMPerSec'];
-      if (!compileDefines.WATER_USE_FIXED_VELOCITY && !compileDefines.WATER_USE_BAKED_SIMULATION)
-        required.push('maximumFlowVelocityMPerSec');
-      for (const parameter of required) {
-        const type = unit.derived.parameterTypes.get(parameter);
-        if (type === 'f32') continue;
-        const error = createMaterialError('material-derived-interface-mismatch', {
-          code: 'material-derived-interface-mismatch',
-          stage: 'cook',
-          material: unit.request.material,
-          pass: pass.name,
-          module: unit.asset.surface.deformation.module,
-          layoutIdentity: unit.derived.layoutIdentity,
-          parameter,
-          expected: { member: parameter, type: 'f32' },
-          actual: { member: parameter, type: type ?? 'missing' },
-          action: 'recook',
-        });
-        return err({
-          ...error,
-          expected: `${parameter}: f32 for the selected default Water transition deformation`,
-          hint: `declare ${parameter}: f32 in the root material contract and recook`,
-        });
-      }
-    }
-
-    return undefined;
-  };
-  const validateWaterTransitionSelectionFailure = validateWaterTransitionSelection();
-  if (validateWaterTransitionSelectionFailure !== undefined)
-    return validateWaterTransitionSelectionFailure;
 
   const direct: MaterialRasterProgramInput = {
     source: entry.value.loweredSource,
@@ -1726,40 +2130,50 @@ function publishCompiledMaterialPass(
     compiled.bindings,
   );
   if (!systemInputs.ok) return systemInputs;
-  const bindingFailure = validateMaterialProgramBindings(
-    pass.program,
-    compiled.bindings,
-    systemInputs.value,
+  const specialWaterValidation = validateEngineWaterSpecialPassBindings(
+    cook,
+    compiled,
+    abi.value.directEntry,
+    fragmentEntry,
+    abi.value.vertexInputs.length,
   );
-  if (bindingFailure !== undefined) return err(bindingFailure);
-  const validatePostProcessEntry = () => {
-    if (isPostProcessBinding(pass.program.bindings)) {
-      const vertex = compiled.reflection.entryPoints?.find(
-        (entry) => entry.stage === 'vertex' && entry.name === abi.value.directEntry,
-      );
-      const fragment = compiled.reflection.entryPoints?.find(
-        (entry) => entry.stage === 'fragment' && entry.name === fragmentEntry,
-      );
-      if (
-        abi.value.vertexInputs.length !== 0 ||
-        vertex === undefined ||
-        fragment === undefined ||
-        !(pass.program.bindings === 'post-process' ? [1, 2, 3] : [1, 3]).every((binding) =>
-          fragment.bindings.some((read) => read.group === 0 && read.binding === binding),
-        )
-      ) {
-        return cookCompileError(
-          'a reflected fullscreen vertex entry and fragment reads of scene color, depth and pass inputs',
-          `material ${unit.request.material} pass ${pass.name} does not consume its fullscreen ABI`,
-          'remove vertex attributes and consume the declared post-process input resources, then re-cook',
+  if (!specialWaterValidation.ok) return specialWaterValidation;
+  if (!specialWaterValidation.value) {
+    const bindingFailure = validateMaterialProgramBindings(
+      pass.program,
+      compiled.bindings,
+      systemInputs.value,
+    );
+    if (bindingFailure !== undefined) return err(bindingFailure);
+    const validatePostProcessEntry = () => {
+      if (isPostProcessBinding(pass.program.bindings)) {
+        const vertex = compiled.reflection.entryPoints?.find(
+          (entry) => entry.stage === 'vertex' && entry.name === abi.value.directEntry,
         );
+        const fragment = compiled.reflection.entryPoints?.find(
+          (entry) => entry.stage === 'fragment' && entry.name === fragmentEntry,
+        );
+        if (
+          abi.value.vertexInputs.length !== 0 ||
+          vertex === undefined ||
+          fragment === undefined ||
+          !(pass.program.bindings === 'post-process' ? [1, 2, 3] : [1, 3]).every((binding) =>
+            fragment.bindings.some((read) => read.group === 0 && read.binding === binding),
+          )
+        ) {
+          return cookCompileError(
+            'a reflected fullscreen vertex entry and fragment reads of scene color, depth and pass inputs',
+            `material ${unit.request.material} pass ${pass.name} does not consume its fullscreen ABI`,
+            'remove vertex attributes and consume the declared post-process input resources, then re-cook',
+          );
+        }
       }
-    }
 
-    return undefined;
-  };
-  const validatePostProcessEntryFailure = validatePostProcessEntry();
-  if (validatePostProcessEntryFailure !== undefined) return validatePostProcessEntryFailure;
+      return undefined;
+    };
+    const validatePostProcessEntryFailure = validatePostProcessEntry();
+    if (validatePostProcessEntryFailure !== undefined) return validatePostProcessEntryFailure;
+  }
 
   return ok(
     cookedPassRecord(cook, composed, entry, compiled, sceneCompiled, {
@@ -1883,16 +2297,30 @@ function prepareCookSurface(
 ): ReturnType<typeof composeSurfaceSource> {
   const { material, sources } = cook.unit.request;
   const { name: pass, program } = cook.pass;
+  const isSlw = isSingleLayerWaterPassCook(cook);
+  const effectiveGeneratedParameters = isSlw
+    ? relocateSingleLayerWaterParameterBindings(generatedParameters)
+    : generatedParameters;
+  const effectiveSources = isSlw
+    ? (sources.withGeneratedSource(SINGLE_LAYER_WATER_COOK_TEMPLATE_MODULE, () => ({
+        source: buildSingleLayerWaterCookTemplateSource(cook.sourceRecord.source),
+        path: cook.sourceRecord.path,
+        virtual: true,
+        provenance: 'engine',
+        slots: ['deformation', 'surface'],
+      })) ?? sources)
+    : sources;
+  const templateModule = isSlw ? SINGLE_LAYER_WATER_COOK_TEMPLATE_MODULE : program.module;
   const selection = {
     ...surfaceCompositionSelection(cook, dynamicInput),
     ...(program.sceneDepth === 'before-pass' ? { sceneDepth: 'before-pass' as const } : {}),
   };
   const preparation = cook.unit.preparedSurfaces;
-  const cache = preparation?.sources === sources ? preparation.entries : undefined;
+  const cache = !isSlw && preparation?.sources === sources ? preparation.entries : undefined;
   const key =
     cache === undefined
       ? undefined
-      : JSON.stringify([pass, program.module, generatedParameters, selection]);
+      : JSON.stringify([pass, templateModule, effectiveGeneratedParameters, selection]);
   if (key !== undefined) {
     const prepared = cache?.get(key);
     if (prepared !== undefined) return ok(prepared);
@@ -1900,13 +2328,29 @@ function prepareCookSurface(
   const prepared = composeSurfaceSource({
     material,
     pass,
-    templateModule: program.module,
-    sources,
-    generatedParameters,
+    templateModule,
+    sources: effectiveSources,
+    generatedParameters: effectiveGeneratedParameters,
     ...selection,
   });
-  if (prepared.ok && key !== undefined) cache?.set(key, prepared.value);
-  return prepared;
+  if (!prepared.ok) return prepared;
+  const normalizedValue: SurfaceComposition = isSlw
+    ? {
+        ...prepared.value,
+        templateModule: SINGLE_LAYER_WATER_ROOT_MODULE,
+        sourceClosure: [
+          ...new Set(
+            prepared.value.sourceClosure.map((mod) =>
+              mod === SINGLE_LAYER_WATER_COOK_TEMPLATE_MODULE
+                ? SINGLE_LAYER_WATER_ROOT_MODULE
+                : mod,
+            ),
+          ),
+        ].sort(),
+      }
+    : prepared.value;
+  if (key !== undefined) cache?.set(key, normalizedValue);
+  return ok(normalizedValue);
 }
 
 function composeSurfaceSlotPass(
@@ -2018,7 +2462,7 @@ function prepareDirectEntry(
       cook.unit.generatedModule,
       generatedModuleForEntry.value,
       loweredSource,
-      cook.unit.mediumSurface
+      cook.unit.mediumSurface && !isSingleLayerWaterPassCook(cook)
         ? lowerImportSources(importsForEntry, (source) =>
             lowerMediumPhysicalBindings(source, cook.unit.derived.userRegionBindingEnd),
           )
@@ -2065,6 +2509,7 @@ function sceneIndexParameterModule(
 
 /** Relocate Engine template resources after the effective authored parameter region. */
 function lowerTemplateEntryBindings(cook: MaterialPassCook, source: string): string {
+  if (isSingleLayerWaterPassCook(cook)) return source;
   if (cook.unit.mediumSurface)
     return lowerMediumPhysicalBindings(source, cook.unit.derived.userRegionBindingEnd);
 
@@ -2170,22 +2615,6 @@ function defaultFragmentEntry(context: MaterialVariantContext): string | undefin
 const WATER_FRAGMENT_OUTPUTS: Readonly<
   Record<string, keyof typeof SINGLE_LAYER_WATER_PASS_OUTPUTS>
 > = {
-  fs_water_prepass: 'depth',
-  fs_water_coverage: 'coverage',
-  fs_water_depth_velocity: 'depth-velocity',
-  fs_water_forward_color_temporal: 'forward-color-temporal',
-  fs_water_forward_color_velocity: 'forward-color-velocity',
-  fs_water_deferred_compact: 'deferred-compact',
-  fs_water_deferred_compact_velocity: 'deferred-compact-velocity',
-  fs_water_deferred_compact_temporal: 'deferred-compact-temporal',
-  fs_water_deferred_full: 'deferred-full',
-  fs_water_deferred_full_velocity: 'deferred-full-velocity',
-  fs_water_deferred_full_temporal: 'deferred-full-temporal',
-  fs_water_visibility: 'visibility',
-  fs_water_color: 'color',
-  fs_water_forward_color: 'forward-color',
-  fs_water_velocity: 'velocity',
-  fs_water_shadow: 'shadow',
   fs_main: 'color',
 };
 
@@ -2244,26 +2673,9 @@ function stockSurfaceInputDefines(
 
 const WATER_SWITCH_DEFINES: readonly (readonly [string, keyof MaterialStaticSwitches, boolean])[] =
   [
-    ['WATER_ENABLE_WAVES', 'waterWaves', true],
-    ['WATER_USE_INFO', 'waterInfo', true],
     ['WATER_USE_BAKED_SIMULATION', 'waterBakedSimulation', false],
-    ['WATER_OCEAN_PATCH', 'waterOceanPatch', false],
-    ['WATER_VISUAL_NORMAL_DETAIL', 'waterVisualNormalDetail', false],
-    ['WATER_OCEAN_ADVECTION_THREE_PHASE', 'waterOceanAdvectionThreePhase', false],
-    ['WATER_OCEAN_DISPLACEMENT', 'waterOceanDisplacement', false],
-    ['WATER_USE_FIXED_VELOCITY', 'waterFixedVelocity', false],
-    ['WATER_USE_FIXED_HEIGHT', 'waterFixedHeight', false],
-    ['WATER_USE_FIXED_DEPTH', 'waterFixedDepth', false],
-    ['WATER_DYNAMIC_BOUNDS_CLIP', 'waterDynamicBoundsClip', false],
-    ['WATER_USE_FLOWMAP', 'waterFlowmap', true],
-    ['WATER_USE_NORMAL_TEXTURE', 'waterNormalTexture', true],
-    ['WATER_USE_REFRACTION', 'waterRefraction', true],
-    ['WATER_USE_REFLECTIONS', 'waterReflections', true],
-    ['WATER_USE_SSR', 'waterSsr', true],
-    ['WATER_RIVER', 'waterRiver', false],
     ['WATER_FLUID_SIMULATION', 'waterFluidSimulation', false],
-    ['WATER_TRANSITION_LAKE', 'waterTransitionLake', false],
-    ['WATER_TRANSITION_OCEAN', 'waterTransitionOcean', false],
+    ['WATER_OCEAN_PATCH', 'waterOceanPatch', false],
   ];
 
 function waterPassDefines(
@@ -2277,24 +2689,10 @@ function waterPassDefines(
     WATER_DEFAULT_DEFORMATION_AVAILABLE:
       unit.asset.surface?.deformation?.module === 'forgeax_material::water_deformation_default',
     WATER_SHADOW_PASS: context.pass === 'shadow',
-    WATER_VERTEX_FLOW_AVAILABLE: parameterNames.has('maximumFlowVelocityMPerSec'),
+    WATER_USE_NORMAL_TEXTURE: parameterNames.has('waterNormalTexture'),
+    WATER_FOAM_TEXTURE_AVAILABLE: parameterNames.has('waterFoamTexture'),
     WATER_DYNAMIC_FOAM_AVAILABLE:
-      parameterNames.has('waterFoamTexture') &&
-      parameterNames.has('waterFoamNormalTexture') &&
-      parameterNames.has('contactFoamAmount') &&
-      parameterNames.has('sceneDepthFoamAmount') &&
-      parameterNames.has('surfaceCrestFoamAmount'),
-    WATER_TRANSITION_AVAILABLE:
-      !(switches?.waterWaves ?? true) &&
-      (switches?.waterTransitionLake === true || switches?.waterTransitionOcean === true),
-    WATER_BAKED_HEIGHT_DEPTH_AVAILABLE:
-      switches?.waterBakedSimulation === true &&
-      (switches?.waterFixedHeight !== true || switches?.waterFixedDepth !== true),
-    WATER_HEIGHT_MAPPING_AVAILABLE:
-      (switches?.waterVertexMapping ?? true) &&
-      ((switches?.waterInfo ?? true) ||
-        switches?.waterBakedSimulation === true ||
-        switches?.waterFixedHeight === true),
+      switches?.waterFluidSimulation === true && parameterNames.has('waterFoamTexture'),
   };
   for (const [define, key, fallback] of WATER_SWITCH_DEFINES) {
     defines[define] = switches?.[key] ?? fallback;
@@ -2389,17 +2787,26 @@ function composeSceneSurfaceEntry(
   // Surface helper. Reusing the direct imports here silently swaps back
   // to the uniform provider and leaves MaterialParameters/private symbols
   // unresolved in the scene entry.
+  const isSlw = isSingleLayerWaterPassCook(cook);
   return ok({
-    source: lowerSceneSurfaceSource(cook.unit, sceneComposed.value),
-    imports: cook.unit.mediumSurface
-      ? lowerImportSources(sceneComposed.value.imports, (source) =>
-          lowerMediumPhysicalBindings(source, derived.userRegionBindingEnd),
-        )
-      : sceneComposed.value.imports,
+    source: lowerSceneSurfaceSource(cook.unit, sceneComposed.value, isSlw),
+    imports:
+      cook.unit.mediumSurface && !isSlw
+        ? lowerImportSources(sceneComposed.value.imports, (source) =>
+            lowerMediumPhysicalBindings(source, derived.userRegionBindingEnd),
+          )
+        : sceneComposed.value.imports,
   });
 }
 
-function lowerSceneSurfaceSource(unit: MaterialCookUnit, composed: SurfaceComposition): string {
+function lowerSceneSurfaceSource(
+  unit: MaterialCookUnit,
+  composed: SurfaceComposition,
+  isSingleLayerWater = false,
+): string {
+  if (isSingleLayerWater) {
+    return lowerSingleLayerMediumSceneMaterial(composed.source, unit.schema);
+  }
   if (unit.mediumSurface)
     return lowerMediumPhysicalBindings(
       lowerSingleLayerMediumSceneMaterial(composed.source, unit.schema),
@@ -2450,8 +2857,15 @@ function checkPassInterface(
 ): Result<void, MaterialCookError> {
   const { unit, pass, context } = cook;
   const standardFamily = cook.standardTemplate || cook.shadowTemplate;
+  const isSlw = isSingleLayerWaterPassCook(cook);
   const relocatedTextures = new Set(
-    standardFamily ? standardPhysicalTextureFields(unit.schema) : [],
+    standardFamily
+      ? standardPhysicalTextureFields(unit.schema)
+      : isSlw
+        ? unit.schema
+            .filter((parameter) => inferMaterialParameterKind(parameter) === 'texture')
+            .map((parameter) => parameter.name)
+        : [],
   );
   if (!entry.authoredInterface) {
     const checked = compareMaterialBindings(

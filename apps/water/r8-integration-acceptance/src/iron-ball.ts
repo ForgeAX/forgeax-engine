@@ -7,8 +7,14 @@ import {
   RigidBody,
   RigidBodyTypeValue,
 } from '@forgeax/engine/physics';
-import { WaterContactProbeSet, WaterPontoonSet, WaterShallowCollider } from '@forgeax/engine/scene';
-import { type Vec3, WaterQueryFlags, type WaterSystem } from '@forgeax/engine/water';
+import {
+  type Vec3,
+  WaterPontoonSet,
+  WaterQueryFlags,
+  WaterShallowCollider,
+  type WaterSystem,
+} from '@forgeax/engine/water';
+import { WaterContactProbeSet } from './contact-probes';
 
 /** Native iron balls join water collision only until entry, without buoyancy or probe queries. */
 export function ironBallPhysics(massKg: number, authoredRadiusM: number) {

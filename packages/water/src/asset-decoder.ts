@@ -35,27 +35,50 @@ export function waterBodyReferences(
   return references;
 }
 
+const WATER_TEXTURE_KINDS = ['texture', 'gpu-texture'] as const;
+type RuntimeReferenceKind = string | readonly [string, ...string[]];
+
 function collectRuntimeReferences(
   asset: WaterAssetPayload<WaterAssetKind>,
-): { guid: string; kind: string }[] {
+): { guid: string; kind: RuntimeReferenceKind }[] {
   if (asset.kind === 'water-body') return waterBodyReferences(asset, 'registry');
   if (asset.kind === 'water-zone') {
     return asset.farMaterialGuid ? [{ guid: asset.farMaterialGuid, kind: 'material' }] : [];
   }
   if (asset.kind !== 'water-simulation-recipe') return [];
-  const references = [
+  const references: { guid: string; kind: RuntimeReferenceKind }[] = [
     ...asset.materialGuids.map((guid) => ({ guid, kind: 'material' })),
-    ...asset.textureGuids.map((guid) => ({ guid, kind: 'texture' })),
+    ...asset.textureGuids.map((guid) => ({ guid, kind: WATER_TEXTURE_KINDS })),
   ];
   if (asset.system === 'water-advanced') {
     if (asset.riverBakeConfig) {
       references.push({ guid: asset.riverBakeConfig.sourceBodyGuid, kind: 'water-body' });
     }
     if (asset.oceanPatchConfig?.algorithm === 'ocean-spectrum-fft/2') {
-      references.push({ guid: asset.oceanPatchConfig.noiseTextureGuid, kind: 'texture' });
+      references.push({
+        guid: asset.oceanPatchConfig.noiseTextureGuid,
+        kind: WATER_TEXTURE_KINDS,
+      });
     }
   }
   return references;
+}
+
+function resolveRuntimeReference(
+  context: Parameters<NonNullable<AssetDecoderContribution<unknown>['decoder']['prepare']>>[1],
+  guid: string,
+  kinds: RuntimeReferenceKind,
+) {
+  if (typeof kinds === 'string') return context.reference(guid, kinds);
+  const primary = context.reference(guid, kinds[0]);
+  if (primary.ok) return primary;
+  for (let index = 1; index < kinds.length; index++) {
+    const fallbackKind = kinds[index];
+    if (fallbackKind === undefined) continue;
+    const candidate = context.reference(guid, fallbackKind);
+    if (candidate.ok) return candidate;
+  }
+  return primary;
 }
 
 function createWaterDecoderContribution<K extends WaterAssetKind>(
@@ -88,15 +111,8 @@ function createWaterDecoderContribution<K extends WaterAssetKind>(
         }
         const payload = admitted.value as WaterAssetPayload<WaterAssetKind>;
         for (const reference of collectRuntimeReferences(payload)) {
-          const resolved = context.reference(reference.guid, reference.kind);
+          const resolved = resolveRuntimeReference(context, reference.guid, reference.kind);
           if (!resolved.ok) return resolved;
-        }
-        if (payload.kind === 'water-simulation-recipe' && payload.system === 'fluid-simulation') {
-          const textureRef = context.reference(payload.impulseNoiseGuid, 'texture');
-          if (!textureRef.ok) {
-            const gpuTextureRef = context.reference(payload.impulseNoiseGuid, 'gpu-texture');
-            if (!gpuTextureRef.ok) return gpuTextureRef;
-          }
         }
         return admitted;
       },

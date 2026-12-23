@@ -35,6 +35,8 @@ pub const MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING: u32 = 26;
 pub const MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING: u32 = 27;
 /// UE 5.9 `FInstanceSceneData` / `InstancePayloadData` read-only storage buffer (`RandomID` + `PerInstanceCustomData`).
 pub const MESH_SCENE_INSTANCE_PAYLOAD_BINDING: u32 = 29;
+/// UE 5.9 3D `IntegratedLightScattering` volumetric fog texture (`forward_extras`, `texture_3d<f32>`).
+pub const MESH_SCENE_VOLUMETRIC_FOG_BINDING: u32 = 30;
 pub const REFLECTION_PROBE_TABLE_UNIFORM_BYTES: u64 = 800;
 /// Byte size of `PlanarReflectionUniform` (`mat4x4<f32>` 64B + 3 × `vec4<f32>` 48B = 112B).
 pub const PLANAR_REFLECTION_UNIFORM_BYTES: u64 = 112;
@@ -62,7 +64,7 @@ pub const SKY_SH_UNIFORM_BYTES: usize = 112;
 pub const SKYLIGHT_UNIFORM_BYTES: usize = 80;
 pub const MESH_SCENE_BGL_BINDINGS: &[u32] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27, MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
+    26, 27, MESH_SCENE_INSTANCE_PAYLOAD_BINDING, MESH_SCENE_VOLUMETRIC_FOG_BINDING,
 ];
 pub const MESH_SCENE_GROUP2_WGSL_BINDINGS: &[u32] = &[
     0,
@@ -87,6 +89,7 @@ pub const MESH_SCENE_GROUP2_WGSL_BINDINGS: &[u32] = &[
     MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
     MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
+    MESH_SCENE_VOLUMETRIC_FOG_BINDING,
 ];
 pub const MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS: &[u32] = &[
     0,
@@ -146,6 +149,9 @@ pub fn mesh_scene_group2_bindings(
         MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
         MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
     ]);
+    if forward_extras {
+        out.push(MESH_SCENE_VOLUMETRIC_FOG_BINDING);
+    }
     if raw_shadow {
         out.push(MESH_SCENE_RAW_SHADOW_BINDING);
     }
@@ -449,6 +455,18 @@ pub(crate) fn mesh_scene_layout_entries(
             count: None,
         },
     ]);
+    if forward_extras {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: MESH_SCENE_VOLUMETRIC_FOG_BINDING,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        });
+    }
     if raw_shadow {
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: MESH_SCENE_RAW_SHADOW_BINDING,
@@ -1814,14 +1832,14 @@ mod tests {
         assert_eq!(count_fragment_sampled_textures(&base_no_point), 7);
         assert!(5 + count_fragment_sampled_textures(&base) <= 16);
         assert!(7 + count_fragment_sampled_textures(&base) <= 16);
-        // - Tier 1 (forward_extras, >= 20 limit): G2=12 -> PBR=17, Deferred=19 <= 20!
-        assert_eq!(count_fragment_sampled_textures(&no_ext), 12);
+        // - Tier 1 (forward_extras, >= 20 limit): G2=13 -> PBR=18, Deferred/SLW=20 <= 20!
+        assert_eq!(count_fragment_sampled_textures(&no_ext), 13);
         assert!(
             7 + count_fragment_sampled_textures(&no_ext)
                 <= FORWARD_EXTRAS_MIN_SAMPLED_TEXTURES as usize
         );
-        // - Tier 2 (extended_lighting, >= 28 limit): G2=16 -> PBR=21, Deferred=23 <= 28!
-        assert_eq!(count_fragment_sampled_textures(&full), 16);
+        // - Tier 2 (extended_lighting, >= 28 limit): G2=17 -> PBR=22, Deferred/SLW=24 <= 28!
+        assert_eq!(count_fragment_sampled_textures(&full), 17);
         assert!(
             7 + count_fragment_sampled_textures(&full)
                 <= EXTENDED_LIGHTING_MIN_SAMPLED_TEXTURES as usize

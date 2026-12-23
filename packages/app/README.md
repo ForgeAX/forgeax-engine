@@ -15,6 +15,7 @@ Application assembly (`createApp`), Cordis plugin host lifecycle, Worker executi
 ## Engine configuration
 
 - Declare build/runtime quality settings via `EngineConfigurationDefinition` (`createEngineConfigurationControl`).
+- To route presets to different pipelines, supply `renderPathByPreset: { low: 'forward', medium: 'forward', high: 'deferred' }` on the configuration definition. The selected base preset (including a device default or saved choice) picks a path before mobile defaults apply. Per-group adjustments retain the base path. A fixed `settings.rendering.renderPath` or authored profile takes precedence. Omitted entries retain the usual renderer defaults.
 - `app.configuration.setQuality(...)` applies hot quality preset/group updates dynamically across workers; changes that alter texture residency or `settings.rendering.renderPath` return `configuration-recreate-required` so callers recreate cleanly.
 
 ## Worker execution

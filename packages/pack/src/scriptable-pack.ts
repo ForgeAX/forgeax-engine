@@ -8,6 +8,7 @@ import { validateTextureGenerator } from '@forgeax/engine-types';
 import { AssetGuid, isValidPackSourceKey, type PackageId } from './guid.js';
 import { type PackOutput, SCRIPTABLE_PACK_ASSET_KINDS } from './pack-authoring.js';
 
+export * from './asset-extension-registry.js';
 /**
  * Build-time Pack vocabulary shared by the source loader and output
  * producers. ScriptablePack and Pack authoring definitions live in the shared
@@ -15,6 +16,7 @@ import { type PackOutput, SCRIPTABLE_PACK_ASSET_KINDS } from './pack-authoring.j
  */
 export * from './guid.js';
 export * from './pack-authoring.js';
+export * from './pack-generation-registry.js';
 export * from './pack-parameter-bindings.js';
 export * from './plugin-asset.js';
 

@@ -25,8 +25,8 @@ describe('Standard physical admission', () => {
     try {
       deriveStandardLayerPlan(
         [
-          { name: 'clearcoat', type: 'f32' },
-          { name: 'clearcoatRoughness', type: 'f32' },
+          { name: 'sheenColor', type: 'vec3' },
+          { name: 'sheenRoughness', type: 'f32' },
         ],
         [
           {
@@ -46,8 +46,8 @@ describe('Standard physical admission', () => {
 
   it('accepts a physical Forward and shadow-caster pair', () => {
     const plan = deriveStandardLayerPlan([
-      { name: 'clearcoat', type: 'f32' },
-      { name: 'clearcoatRoughness', type: 'f32' },
+      { name: 'sheenColor', type: 'vec3' },
+      { name: 'sheenRoughness', type: 'f32' },
     ]);
     expect(plan.mode).toBe('physical');
     expect(plan.passFamily).toEqual(['forward', 'shadow']);

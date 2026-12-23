@@ -364,9 +364,9 @@ describe('Stage 23.6 Blocks D & E: Custom Inputs, Complete VRAM/Format Ledger, M
     expect(ledger1xRgba16.reprojectionFieldBytes).toBe(computeTsrReprojectionFieldBytes(inW, inH));
     expect(ledger1xRgba16.colorHistoryBytes).toBe(2 * outPx * 8);
     expect(ledger1xRgba16.stabilityHistoryBytes).toBe(2 * outPx * 4);
-    expect(ledger1xRgba16.dilatedHistoryBytes).toBe(2 * outPx * 8);
+    expect(ledger1xRgba16.dilatedHistoryBytes).toBe(2 * inPx * 8);
     expect(ledger1xRgba16.guideHistoryBytes).toBe(2 * outPx * 8);
-    expect(ledger1xRgba16.moireHistoryBytes).toBe(2 * outPx * 8);
+    expect(ledger1xRgba16.moireHistoryBytes).toBe(2 * inPx * 8);
     expect(ledger1xRgba16.coverageHistoryBytes).toBe(0);
     expect(ledger1xRgba16.resurrectionColorBytes).toBe(2 * outPx * 8);
     expect(ledger1xRgba16.resurrectionMetadataBytes).toBe(2 * outPx * 4);
@@ -387,9 +387,10 @@ describe('Stage 23.6 Blocks D & E: Custom Inputs, Complete VRAM/Format Ledger, M
       diagnosticAllocatedBytes: 0,
     });
     expect(ledger2xRgba16.historyPixelMultiplier).toBe(4);
-    const ratio2xOver1xRgba16 =
-      ledger2xRgba16.totalPersistentBytes / ledger1xRgba16.totalPersistentBytes;
-    expect(ratio2xOver1xRgba16).toBeCloseTo(2.44, 2);
+    // Only the color and stability pairs and their two snapshots grow with history scale.
+    expect(ledger2xRgba16.totalPersistentBytes - ledger1xRgba16.totalPersistentBytes).toBe(
+      3 * outPx * (8 + 4) * 4,
+    );
 
     // Format capability boundary:
     // (a) Compute shaders bind texture_storage_2d<rgba16float, write>, so rg11b10ufloat is unreachable on compute and falls back to rgba16float before allocation:

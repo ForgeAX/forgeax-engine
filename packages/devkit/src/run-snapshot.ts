@@ -72,6 +72,7 @@ interface SnapshotPlan {
   readonly files: SnapshotFile[];
   readonly links: Array<{ readonly target: string; readonly destination: string }>;
   readonly proofs: SnapshotProof[];
+  readonly sawMutableLocal?: boolean;
 }
 
 interface SnapshotProof {
@@ -140,6 +141,7 @@ interface DependencyProofRequest {
   readonly expectedBinding: string;
   readonly expectedEngineDigest: string | undefined;
   readonly pnpmVersion: string;
+  readonly immutableArchivesOnly?: boolean;
 }
 
 class SnapshotChangedError extends Error {}
@@ -767,17 +769,37 @@ export function isFileArchiveSpecifier(specifier: string): boolean {
   return specifier.startsWith('file:') && /\.(?:tgz|tar\.gz)$/i.test(specifier);
 }
 
-/** Require an Engine binding even when pnpm supplies the local specifier via an override. */
-export async function hasLocalEngineDependencyOverride(projectRoot: string): Promise<boolean> {
+/** True for mutable local bindings (`workspace:*`, `link:`, or `file:<dir>`), false for immutable `.tgz`/`.tar.gz` archives. */
+export function isMutableLocalDependencySpecifier(specifier: string): boolean {
+  const protocol = localDependencyProtocol(specifier);
+  return protocol !== undefined && !isFileArchiveSpecifier(specifier);
+}
+
+export type LocalDependencyOverrideKind = 'none' | 'archive' | 'mutable';
+
+/** Classify local Engine dependency overrides in `pnpm-workspace.yaml` as mutable vs immutable archive. */
+export async function classifyLocalEngineDependencyOverride(
+  projectRoot: string,
+): Promise<LocalDependencyOverrideKind> {
   const { workspaceRoot } = await pnpmRoots(await realpath(projectRoot));
-  if (workspaceRoot === undefined) return false;
+  if (workspaceRoot === undefined) return 'none';
   const manifest = parse(await readFile(join(workspaceRoot, 'pnpm-workspace.yaml'), 'utf8')) as {
     readonly overrides?: unknown;
   } | null;
-  return Object.entries(pnpmOverrides(manifest?.overrides, workspaceRoot)).some(
-    ([name, specifier]) =>
-      isEngineDependency(name) && localDependencyProtocol(specifier) !== undefined,
-  );
+  let hasArchive = false;
+  for (const [name, specifier] of Object.entries(
+    pnpmOverrides(manifest?.overrides, workspaceRoot),
+  )) {
+    if (!isEngineDependency(name) || localDependencyProtocol(specifier) === undefined) continue;
+    if (isMutableLocalDependencySpecifier(specifier)) return 'mutable';
+    hasArchive = true;
+  }
+  return hasArchive ? 'archive' : 'none';
+}
+
+/** Require an Engine binding even when pnpm supplies the local specifier via an override. */
+export async function hasLocalEngineDependencyOverride(projectRoot: string): Promise<boolean> {
+  return (await classifyLocalEngineDependencyOverride(projectRoot)) !== 'none';
 }
 
 function pnpmImporter(
@@ -1404,6 +1426,7 @@ async function verifyLockedArchiveIntegrity(
 async function verifyFileArchiveDependency(
   placement: DependencyPlacement,
   declaredTarget: string,
+  recordRuntimeProof = true,
 ): Promise<VerifiedPlacement> {
   const { name, specifier, actual, actualManifest, context, boundPackage, locator } = placement;
   const locked = await verifyLockedArchiveIntegrity(placement, declaredTarget);
@@ -1448,7 +1471,7 @@ async function verifyFileArchiveDependency(
   }
   if (isEngineDependency(name)) {
     await assertPublicPackageExports(actual.root, actualManifest);
-    await rememberEngineRuntimeProof(context.proofs, actual.root);
+    if (recordRuntimeProof) await rememberEngineRuntimeProof(context.proofs, actual.root);
   }
   return { installed: boundPackage ?? actual.root };
 }
@@ -1456,6 +1479,7 @@ async function verifyFileArchiveDependency(
 async function verifyFileDependency(
   placement: DependencyPlacement,
   hasEngineBinding: boolean,
+  recordRuntimeProof = true,
 ): Promise<VerifiedPlacement> {
   const { source, name, specifier, actual, actualManifest, context, boundPackage, locator } =
     placement;
@@ -1467,7 +1491,8 @@ async function verifyFileDependency(
     );
   const declaredTarget = await resolveDeclaredDependency(context, specifier, 'file:');
   const targetInfo = await stat(declaredTarget);
-  if (targetInfo.isFile()) return verifyFileArchiveDependency(placement, declaredTarget);
+  if (targetInfo.isFile())
+    return verifyFileArchiveDependency(placement, declaredTarget, recordRuntimeProof);
   if (!targetInfo.isDirectory())
     fail(
       'project-file-dependency-unsupported',
@@ -1572,6 +1597,7 @@ async function verifyRegistryDependency({
 async function verifyLocalDependency(
   dependency: Omit<DependencyPlacement, 'locator'>,
   hasEngineBinding: boolean,
+  recordRuntimeProof = true,
 ): Promise<VerifiedPlacement> {
   const { context, name, specifier, boundPackage } = dependency;
   const locator = lockEntry(context, name, specifier);
@@ -1586,7 +1612,8 @@ async function verifyLocalDependency(
     return { installed };
   }
   if (protocol === 'workspace:') return { installed: await verifyWorkspaceDependency(placement) };
-  if (protocol === 'file:') return verifyFileDependency(placement, hasEngineBinding);
+  if (protocol === 'file:')
+    return verifyFileDependency(placement, hasEngineBinding, recordRuntimeProof);
   return { installed: await verifyRegistryDependency(placement) };
 }
 
@@ -1719,6 +1746,8 @@ async function planSnapshot(
   const expandedPackages = new Set<string>();
   const contexts = new Map<string, PnpmContext>();
   const proofsByPath = new Map<string, SnapshotProof>();
+  let sawMutableLocal = false;
+  const immutableArchivesOnly = proofRequest?.immutableArchivesOnly === true;
   async function contextFor(source: string, installedBy?: PnpmContext): Promise<PnpmContext> {
     const canonical = await realpath(source);
     const existing = contexts.get(canonical);
@@ -1837,6 +1866,7 @@ async function planSnapshot(
           boundPackage,
         },
         binding !== null,
+        !immutableArchivesOnly,
       );
       installed = placement.installed;
       if (placement.fileCopy !== undefined)
@@ -1921,6 +1951,73 @@ async function planSnapshot(
     }
   }
 
+  async function verifyInstalledDependency(
+    source: string,
+    name: string,
+    specifier: string,
+    actual: InstalledPackage,
+    boundPackage: string | undefined,
+    installed: string,
+    context: PnpmContext | undefined,
+    peer: { context: PnpmContext; specifier: string } | undefined,
+  ): Promise<{ installed: string; context: PnpmContext | undefined }> {
+    const actualManifest = await readPackageManifest(actual.root);
+    const alias = npmAliasTarget(specifier);
+    if (actualManifest.name !== name && alias !== actualManifest.name)
+      fail(
+        'project-dependency-identity-mismatch',
+        'The installed package name does not match its dependency declaration.',
+        {
+          dependency: name,
+          from: source,
+          installed: actual.root,
+          actualName: actualManifest.name ?? null,
+        },
+      );
+    const placement = await proveDependencyPlacement(
+      peer?.context ?? context,
+      name,
+      peer?.specifier ?? specifier,
+      actual,
+      actualManifest,
+      boundPackage,
+      source,
+      installed,
+    );
+    return {
+      installed: placement.installed,
+      context: peer === undefined ? placement.context : context,
+    };
+  }
+
+  async function registerDependencyPackage(
+    installed: string,
+    target: string,
+    name: string,
+    protocol: LocalDependencyProtocol | undefined,
+    context: PnpmContext | undefined,
+  ): Promise<void> {
+    let destination = packages.get(installed);
+    const existing = destination !== undefined;
+    destination ??= join('dependencies', sha256(installed));
+    packages.set(installed, destination);
+    const dependencyTarget = join(target, 'node_modules', name);
+    if (dependencyTarget !== destination) links.push({ target: dependencyTarget, destination });
+    if (!existing && !immutableArchivesOnly && proofRequest === undefined) {
+      await collectInstalledPackagePayload(installed, destination);
+    }
+    if (!expandedPackages.has(installed) && !immutableArchivesOnly) {
+      expandedPackages.add(installed);
+      await dependencies(
+        installed,
+        destination,
+        false,
+        proofRequest !== undefined && protocol === 'workspace:' ? context : undefined,
+        proofRequest !== undefined && protocol === 'link:' ? context : undefined,
+      );
+    }
+  }
+
   async function dependencies(
     source: string,
     target: string,
@@ -1971,6 +2068,7 @@ async function planSnapshot(
           ? peerFromLink(linkConsumer, name, specifier)
           : undefined;
       const protocol = localDependencyProtocol(specifier);
+      if (isMutableLocalDependencySpecifier(specifier)) sawMutableLocal = true;
       requireLocalEngineBinding(name, specifier, protocol);
       const boundPackage = boundPackages.get(name);
       const actual = await installedPackage(source, name);
@@ -1988,51 +2086,20 @@ async function planSnapshot(
           { dependency: name, from: source },
         );
       if (actual !== undefined && proofRequest !== undefined) {
-        const actualManifest = await readPackageManifest(actual.root);
-        const alias = npmAliasTarget(specifier);
-        if (actualManifest.name !== name && alias !== actualManifest.name)
-          fail(
-            'project-dependency-identity-mismatch',
-            'The installed package name does not match its dependency declaration.',
-            {
-              dependency: name,
-              from: source,
-              installed: actual.root,
-              actualName: actualManifest.name ?? null,
-            },
-          );
-        const placement = await proveDependencyPlacement(
-          peer?.context ?? context,
-          name,
-          peer?.specifier ?? specifier,
-          actual,
-          actualManifest,
-          boundPackage,
+        const verified = await verifyInstalledDependency(
           source,
+          name,
+          specifier,
+          actual,
+          boundPackage,
           installed,
+          context,
+          peer,
         );
-        installed = placement.installed;
-        if (peer === undefined) context = placement.context;
+        installed = verified.installed;
+        context = verified.context;
       }
-      let destination = packages.get(installed);
-      const existing = destination !== undefined;
-      destination ??= join('dependencies', sha256(installed));
-      packages.set(installed, destination);
-      const dependencyTarget = join(target, 'node_modules', name);
-      if (dependencyTarget !== destination) links.push({ target: dependencyTarget, destination });
-      if (!existing) {
-        await collectInstalledPackagePayload(installed, destination);
-      }
-      if (!expandedPackages.has(installed)) {
-        expandedPackages.add(installed);
-        await dependencies(
-          installed,
-          destination,
-          false,
-          proofRequest !== undefined && protocol === 'workspace:' ? context : undefined,
-          proofRequest !== undefined && protocol === 'link:' ? context : undefined,
-        );
-      }
+      await registerDependencyPackage(installed, target, name, protocol, context);
     }
   }
   // Doctor validates installed dependencies, not the mutable consumer tree.
@@ -2042,7 +2109,13 @@ async function planSnapshot(
   const proofs = [...proofsByPath.values()].sort((left, right) =>
     left.path.localeCompare(right.path),
   );
-  return { binding: bindingIdentity, files, links, proofs };
+  return {
+    binding: bindingIdentity,
+    files,
+    links,
+    proofs,
+    ...(sawMutableLocal ? { sawMutableLocal: true } : {}),
+  };
 }
 
 function firstChangedRow<T>(
@@ -2083,14 +2156,35 @@ function snapshotChange(before: SnapshotPlan, after: SnapshotPlan) {
   );
 }
 
+export interface InspectRunDependencyClosureOptions {
+  /**
+   * When true (and no Engine binding is active), verify immutable `file:*.tgz` /
+   * `file:*.tar.gz` archives and direct lockfile integrity in a single pass
+   * without walking/stamping the transitive `node_modules` tree twice.
+   * Transparently falls back to the full dual-snapshot race check if any mutable
+   * local dependency is discovered after applying pnpm overrides.
+   */
+  readonly immutableArchivesOnly?: boolean;
+}
+
 /** Reuse the snapshot dependency owner without copying files or publishing a run. */
 export async function inspectRunDependencyClosure(
   projectRoot: string,
   binding: { readonly schemaVersion: string; readonly path: string } | null,
   engineDigest: string | undefined,
   pnpmVersion: string,
+  options?: InspectRunDependencyClosureOptions,
 ): Promise<void> {
   const root = resolve(projectRoot);
+  if (options?.immutableArchivesOnly === true && binding === null) {
+    const single = await planSnapshot(root, undefined, {
+      expectedBinding: JSON.stringify(binding),
+      expectedEngineDigest: engineDigest,
+      pnpmVersion,
+      immutableArchivesOnly: true,
+    });
+    if (!single.sawMutableLocal) return;
+  }
   const proofRequest = {
     expectedBinding: JSON.stringify(binding),
     expectedEngineDigest: engineDigest,

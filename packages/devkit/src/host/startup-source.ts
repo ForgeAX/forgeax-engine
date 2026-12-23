@@ -2,6 +2,7 @@
 
 import {
   DEFAULT_LOAD_PROGRESS_LABELS,
+  type LoadProgressLabelInput,
   type LoadProgressLabels,
   resolveLoadProgressLabels,
 } from '@forgeax/engine-types';
@@ -11,6 +12,7 @@ import {
   startupCacheSource,
   startupEntrySource,
 } from './startup-cache-source.js';
+import { renderStartupCover, STARTUP_COVER_STYLES } from './startup-cover.js';
 import { startupDiagnosticsCollectorSource } from './startup-diagnostics.js';
 import type { StartupUiOptions, StartupUiTemplate } from './startup-ui.js';
 import type { HostVersions } from './versions.js';
@@ -29,16 +31,28 @@ function scriptJson(value: unknown): string {
   return JSON.stringify(value).replaceAll('<', '\\u003c');
 }
 
-/** Minimal brand-free loading overlay styles for the pre-module host shell (D18). */
-const MINIMAL_LOADING_STYLES =
-  '#forgeax-loading{position:absolute;inset:0;z-index:2147483646;display:grid;place-items:center;padding:24px;box-sizing:border-box;background:#0b0d10;color:#e6e6e6;font:14px/1.5 system-ui,sans-serif;transition:opacity 150ms ease}#forgeax-loading[data-fading="true"]{opacity:0;pointer-events:none}#forgeax-loading-card{display:grid;gap:10px;width:min(360px,100%)}#forgeax-loading-title{margin:0;font-size:16px;font-weight:600}#forgeax-loading-row{display:flex;justify-content:space-between;gap:12px;font-size:12px;opacity:.8}#forgeax-loading-detail{overflow:hidden;white-space:nowrap;min-width:0}#forgeax-loading-progress{height:4px;border-radius:2px;background:rgb(230 235 245 / 16%);overflow:hidden}#forgeax-loading-fill{height:100%;width:0;background:#e6e6e6}#forgeax-loading-slow,#forgeax-loading-reload{display:none}';
+export const STARTUP_PROGRESS_IMPORTS =
+  'addLoadWork, beginLoadSession, beginLoadWork, describeLoadProgress, endLoadSession, ENGINE_STARTUP_PHASES, resolveLoadProgressLabels, subscribeLoadProgress';
 
-function renderMinimalLoading(
-  title: string,
-  labels: ReturnType<typeof resolveLoadProgressLabels>,
-): string {
-  const initialActivity = labels.phases['engine-code'] ?? labels.loading;
-  return `<div id="forgeax-loading" role="status" aria-live="polite"><div id="forgeax-loading-card"><p id="forgeax-loading-title">${escapeHtml(title)}</p><div id="forgeax-loading-row"><span id="forgeax-loading-status">${escapeHtml(initialActivity)}</span><span id="forgeax-loading-meta">0%</span></div><span id="forgeax-loading-detail"></span><div id="forgeax-loading-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="forgeax-loading-fill"></div></div><p id="forgeax-loading-slow">${escapeHtml(labels.slow)}</p><button id="forgeax-loading-reload" type="button">${escapeHtml(labels.reload)}</button></div></div>\n`;
+/** The Player and Web host observe the same work counters until the first ready frame. */
+export function startupProgressSource(input?: LoadProgressLabelInput): string {
+  return `const startupProgress = startupCover?.progress === undefined ? undefined : (() => {
+  beginLoadSession('startup', ENGINE_STARTUP_PHASES, { startedAt: 0 });
+  addLoadWork('engine-code', { total: 1, done: 1 });
+  const labels = resolveLoadProgressLabels(${scriptJson(input ?? null)} ?? undefined);
+  const unsubscribe = subscribeLoadProgress(snapshot => startupCover.progress(describeLoadProgress(snapshot, labels)));
+  let finishFrame, stopped = false;
+  const dispose = () => {
+    if (stopped) return;
+    stopped = true;
+    unsubscribe();
+    finishFrame?.();
+    endLoadSession('startup');
+  };
+  startupCover.onEntered?.(dispose);
+  return { firstFrame() { if (!stopped) finishFrame ??= beginLoadWork('first-frame'); }, dispose };
+})();
+`;
 }
 
 function startupMarkup(
@@ -64,6 +78,7 @@ export function hostStartupDocument(
   head = '',
 ): string {
   const labels = resolveLoadProgressLabels(input);
+  const defaultCover = ui.loading === undefined || ui.loading === 'default';
   const styles = [ui.loading, ui.failure]
     .filter((template): template is StartupUiTemplate => typeof template === 'object')
     .map((template) => template.css ?? '')
@@ -82,12 +97,12 @@ export function hostStartupDocument(
 <html lang="${escapeHtml(labels.lang)}">
   <head>
     <meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" /><link rel="icon" href="data:," /><title>${escapeHtml(title)}</title>
-    <style>html,body,#app-shell,#app{width:100%;height:100%;margin:0;overflow:hidden}body{background:transparent}#app{display:block}#app-shell{position:relative;isolation:isolate}#game-ui{position:absolute;inset:0;overflow:hidden;pointer-events:none}#forgeax-status{display:none;position:absolute;left:10px;bottom:8px;max-width:calc(100% - 20px);z-index:2147483645;padding:2px 6px;border-radius:4px;background:rgb(10 14 20 / 55%);color:#fff;opacity:.88;font:400 10px/14px system-ui,sans-serif;text-shadow:0 1px 2px rgb(0 0 0 / 80%);pointer-events:none;user-select:none}#forgeax-fps-history{position:absolute;left:clamp(12px,3vw,32px);top:clamp(12px,3vh,24px);width:276px;max-width:calc(100% - 24px);height:auto;z-index:2147483645;pointer-events:none;background:#101e23eb;border:1px solid #e9d4a869;border-radius:9px}${MINIMAL_LOADING_STYLES}#forgeax-loading-reload,#forgeax-fatal-copy,#forgeax-fatal-reload{border:1px solid rgb(230 235 245 / 35%);border-radius:5px;padding:7px 14px;background:transparent;color:inherit;cursor:pointer;font:inherit}#forgeax-fatal{position:absolute;inset:0;z-index:2147483647;display:none;place-items:center;overflow:auto;padding:24px;box-sizing:border-box;background:#0b0d10;color:#e6e6e6;font:15px/1.6 system-ui,sans-serif;text-align:center}#forgeax-fatal-content{display:grid;gap:12px;width:min(680px,100%);text-align:left}#forgeax-fatal-message{margin:0;font-size:18px}#forgeax-fatal-diagnostics-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}#forgeax-fatal-diagnostics-title{margin:0;font-size:15px;font-weight:600}#forgeax-fatal-copy-status{min-height:1.5em;margin:0;color:rgb(230 235 245 / 68%);font-size:12px}#forgeax-fatal-copy-status:empty{display:none}#forgeax-fatal-details{min-width:0;max-height:45vh;margin:0;padding:12px;border:1px solid rgb(230 235 245 / 16%);border-radius:5px;background:rgb(0 0 0 / 24%);font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}</style>
+    <style>html,body,#app-shell,#app{width:100%;height:100%;margin:0;overflow:hidden}body{background:transparent}#app{display:block}#app-shell{position:relative;isolation:isolate}#game-ui{position:absolute;inset:0;overflow:hidden;pointer-events:none}#forgeax-status{display:none;position:absolute;left:4px;bottom:4px;max-width:calc(100% - 8px);z-index:2147483645;color:#fff;opacity:.5;font:400 10px/14px system-ui,sans-serif;pointer-events:none;user-select:none}#forgeax-fps-history{position:absolute;left:clamp(12px,3vw,32px);top:clamp(12px,3vh,24px);width:276px;max-width:calc(100% - 24px);height:auto;z-index:2147483645;pointer-events:none;background:#101e23eb;border:1px solid #e9d4a869;border-radius:9px}${defaultCover ? STARTUP_COVER_STYLES : ''}#forgeax-loading-reload,#forgeax-fatal-copy,#forgeax-fatal-reload{border:1px solid rgb(230 235 245 / 35%);border-radius:5px;padding:7px 14px;background:transparent;color:inherit;cursor:pointer;font:inherit}#forgeax-fatal{position:absolute;inset:0;z-index:2147483647;display:none;place-items:center;overflow:auto;padding:24px;box-sizing:border-box;background:#0b0d10;color:#e6e6e6;font:15px/1.6 system-ui,sans-serif;text-align:center}#forgeax-fatal-content{display:grid;gap:12px;width:min(680px,100%);text-align:left}#forgeax-fatal-message{margin:0;font-size:18px}#forgeax-fatal-diagnostics-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}#forgeax-fatal-diagnostics-title{margin:0;font-size:15px;font-weight:600}#forgeax-fatal-copy-status{min-height:1.5em;margin:0;color:rgb(230 235 245 / 68%);font-size:12px}#forgeax-fatal-copy-status:empty{display:none}#forgeax-fatal-details{min-width:0;max-height:45vh;margin:0;padding:12px;border:1px solid rgb(230 235 245 / 16%);border-radius:5px;background:rgb(0 0 0 / 24%);font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}</style>
 <style>${ui.loading === 'none' ? '#app-shell{background:#000}' : ''}${customRoots === '' ? '' : `${customRoots}{display:grid;padding:0;background:#000;color:#e6e6e6;font:15px/1.6 system-ui,sans-serif;text-align:initial}`}${styles.replaceAll('<', '\\3c ')}</style>
 ${head === '' ? '' : `${head}\n`}  </head>
   <body>
     <div id="app-shell"><canvas id="app"></canvas><div id="game-ui"></div><div id="forgeax-status">${versionPrefix}<span id="forgeax-backend"></span><span id="forgeax-fps" aria-label="${escapeHtml(labels.host.completedFramesPerSecond)}">Render FPS --</span> <span id="forgeax-frame-gap"></span></div>
-${startupMarkup('forgeax-loading', 'status', ui.loading, renderMinimalLoading(title, labels))}
+${startupMarkup('forgeax-loading', 'status', ui.loading, defaultCover ? renderStartupCover(title, labels) : '')}
 ${startupMarkup('forgeax-fatal', 'alert', ui.failure, `<div id="forgeax-fatal" role="alert"><div id="forgeax-fatal-content"><p id="forgeax-fatal-message">${escapeHtml(labels.host.startupFailed)}</p><section id="forgeax-fatal-diagnostics" aria-labelledby="forgeax-fatal-diagnostics-title"><div id="forgeax-fatal-diagnostics-header"><h2 id="forgeax-fatal-diagnostics-title">${escapeHtml(labels.host.diagnostics)}</h2><button id="forgeax-fatal-copy" type="button">${escapeHtml(labels.host.copyDiagnostics)}</button></div><p id="forgeax-fatal-copy-status" aria-live="polite"></p><pre id="forgeax-fatal-details" tabindex="0"></pre></section><button id="forgeax-fatal-reload" type="button">${escapeHtml(labels.reload)}</button></div></div>\n`)}
     </div><noscript>${escapeHtml(labels.host.javascriptRequired)}</noscript>
   </body>
@@ -201,7 +216,7 @@ export function hostStartupScript(
   const startupCache = ${startupCacheSource(cacheIdentity, labels.host)};
   const diagnosticsEnv = ${startupDiagnosticsCollectorSource(resolvedVersions)};
   let phase = gamePage ? 'loading' : 'disabled', slowTimer, fadeTimer, elapsedTimer, slowVisibleSince, lastView, latestSubmitted, expectedSession, inputBinding, fadeCanvasWatch, detailLayout;
-  let slowRemainingMs = 15000, progressBound = false, shownPercent = 0, shownElapsed = '', shownDetail = '', shownActivity = labels.phases['engine-code'] ?? labels.loading;
+  let slowRemainingMs = 60000, progressBound = false, shownPercent = 0, shownElapsed = '', shownDetail = '', shownActivity = labels.phases['engine-code'] ?? labels.loading;
   let uiMessage = '', uiDiagnostics = '', uiRecovery = 'idle', uiCopyStatus = 'idle', inputEnabled = false, sessionGeneration = 0, enteredCallbacks = [], submittedFrames = new Set();
   let failureBody = '', failureSuffix = '', fatalRuntime = false;
   const uiListeners = new Set(), uiDisposers = new Map();

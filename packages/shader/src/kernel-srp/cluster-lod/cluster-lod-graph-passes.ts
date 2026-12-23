@@ -6,6 +6,7 @@ import type {
   KernelGraphFrameResources,
   KernelGraphRasterEncoder,
   KernelGraphTextureHandle,
+  KernelPipelineTargets,
   KernelRenderGraphBuilderLike,
 } from '../kernel-interfaces.js';
 import type { BindingSetId, BufferId, ShaderProgramId } from '../kernel-primitives.js';
@@ -23,12 +24,17 @@ import {
 } from '../kernel-primitives.js';
 import { applyPassViewportScissor } from '../standard-graph-passes.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
+import type { PreparedVisibilityRasterDraw } from '../visibility-buffer/vb-types.js';
 import { type ClusterLodConsumer, recordClusterLodConsumer } from './cluster-lod-consumers.js';
 import type {
   ClusterLodBatchDispatchPlan,
   ClusterLodPreparedViewPlan,
 } from './cluster-lod-controller.js';
-import type { ClusterLodPreparedInstanceDraw } from './cluster-lod-types.js';
+import {
+  CLUSTER_LOD_DRAW_PAIR_BYTES,
+  CLUSTER_LOD_FALLBACK_DRAW_OFFSET,
+  type ClusterLodPreparedInstanceDraw,
+} from './cluster-lod-types.js';
 
 const BGL_SLOT_VIEW = 0;
 const BGL_SLOT_MATERIAL = 1;
@@ -63,6 +69,7 @@ function resolveClusterLodRenderStateBits(renderStateBits: number, seededDepth: 
 }
 
 interface PreparedSelectBatchBindings {
+  readonly reserve?: { shader: ShaderProgramId; bg: BindingSetId } | undefined;
   readonly initShaderId: ShaderProgramId;
   readonly decideShaderId: ShaderProgramId;
   readonly emitShaderId: ShaderProgramId;
@@ -75,7 +82,7 @@ interface PreparedSelectBatchBindings {
   readonly decideWorkgroupsX: readonly number[];
   readonly traverseBg?: BindingSetId | undefined;
   readonly traverseWorkgroupsX: number;
-  readonly emitBg: BindingSetId;
+  readonly emitBg: BindingSetId | undefined;
   readonly emitWorkgroupsX: number;
   readonly shadowCut?: ClusterLodBatchDispatchPlan['shadowCut'];
   readonly finishBg: BindingSetId;
@@ -115,12 +122,19 @@ function prepareBatchSelectBindings(
   }
 
   const hier = batch.hierarchyTraverse;
+  let reserve: PreparedSelectBatchBindings['reserve'];
   let traverseBg: BindingSetId | undefined;
-  let emitBg: BindingSetId;
+  let emitBg: BindingSetId | undefined;
   let emitShaderId: ShaderProgramId;
   let emitWorkgroupsX: number;
   if (hier !== undefined) {
-    const frustumSlice = res.writeUniform(hier.frustumUniformBytes);
+    const hzb = plan.occlusion;
+    const deferred = hzb?.defers(batch) ? hzb : undefined;
+    const frustumSlice = res.writeUniform(
+      deferred
+        ? deferred.referenceFrustum(batch, hier.frustumUniformBytes)
+        : hier.frustumUniformBytes,
+    );
     const travSet = res.beginBindingSet();
     travSet.bindUniformSlice(0, batchSlice.offset, batchSlice.length);
     travSet.bindUniformSlice(1, frustumSlice.offset, frustumSlice.length);
@@ -131,19 +145,35 @@ function prepareBatchSelectBindings(
     travSet.bindBuffer(6, batch.decisionsBuffer);
     travSet.bindBuffer(7, hier.traverseCountersBuffer);
     travSet.bindBuffer(8, hier.visibleRecordsBuffer);
+    if (hier.compactReferences) travSet.bindBuffer(9, batch.countersBuffer);
     traverseBg = travSet.finish();
+    if (batch.indexPool) {
+      const args = new Uint32Array([
+        batch.batchSize,
+        batch.indexPool.capacity,
+        Number(!!deferred),
+        0,
+      ]);
+      const slice = res.writeUniform(new Uint8Array(args.buffer));
+      const allocation = res.beginBindingSet();
+      allocation.bindUniformSlice(0, slice.offset, slice.length);
+      allocation.bindBuffer(1, batch.countersBuffer);
+      reserve = { shader: batch.indexPool.shader, bg: allocation.finish() };
+    }
 
-    const emitVisSet = res.beginBindingSet();
-    emitVisSet.bindUniformSlice(0, batchSlice.offset, batchSlice.length);
-    emitVisSet.bindBuffer(1, batch.selectParamsBuffer);
-    emitVisSet.bindBuffer(2, asset.groupsBuffer);
-    emitVisSet.bindBuffer(3, asset.sourceIndicesBuffer);
-    emitVisSet.bindBuffer(4, hier.visibleRecordsBuffer);
-    emitVisSet.bindBuffer(5, hier.traverseCountersBuffer);
-    emitVisSet.bindBuffer(6, batch.countersBuffer);
-    emitVisSet.bindBuffer(7, batch.outputIndexBuffer);
-    emitVisSet.bindBuffer(8, batch.debugBufferForEmit);
-    emitBg = emitVisSet.finish();
+    if (!deferred) {
+      const emitVisSet = res.beginBindingSet();
+      emitVisSet.bindUniformSlice(0, batchSlice.offset, batchSlice.length);
+      emitVisSet.bindBuffer(1, batch.selectParamsBuffer);
+      emitVisSet.bindBuffer(2, hier.compactReferences ? asset.clustersBuffer : asset.groupsBuffer);
+      emitVisSet.bindBuffer(3, asset.sourceIndicesBuffer);
+      emitVisSet.bindBuffer(4, hier.visibleRecordsBuffer);
+      emitVisSet.bindBuffer(5, hier.traverseCountersBuffer);
+      emitVisSet.bindBuffer(6, batch.countersBuffer);
+      emitVisSet.bindBuffer(7, batch.outputIndexBuffer);
+      emitVisSet.bindBuffer(8, batch.debugBufferForEmit);
+      emitBg = emitVisSet.finish();
+    }
     emitShaderId = hier.emitVisibleShaderId;
     emitWorkgroupsX = Math.max(1, Math.ceil(hier.visibleRecordStride / 64));
   } else {
@@ -171,6 +201,7 @@ function prepareBatchSelectBindings(
   const finishBg = finishSet.finish();
 
   return {
+    reserve,
     initShaderId: plan.initShaderId,
     decideShaderId: plan.decideShaderId,
     emitShaderId,
@@ -201,7 +232,7 @@ function hasActiveClusterLodDispatches(frame: KernelStandardPipelineFrame): bool
   return false;
 }
 
-function encodePhaseBatchedClusterSelect(
+function encodeCut(
   pass: KernelGraphComputeEncoder,
   prepared: readonly PreparedSelectBatchBindings[],
 ): void {
@@ -222,6 +253,14 @@ function encodePhaseBatchedClusterSelect(
       pass.dispatch(item.decideShaderId, bg, 0, 0, wgX, item.batchSize, 1);
     }
   }
+}
+
+function encodeTraversal(
+  pass: KernelGraphComputeEncoder,
+  prepared: readonly PreparedSelectBatchBindings[],
+): void {
+  const n = prepared.length;
+  let firstReserve = n;
   for (let i = 0; i < n; i++) {
     const item = prepared[i];
     if (
@@ -230,14 +269,35 @@ function encodePhaseBatchedClusterSelect(
       item.traverseBg !== undefined
     ) {
       pass.dispatch(item.traverseShaderId, item.traverseBg, 0, 0, item.traverseWorkgroupsX, 1, 1);
+      if (item.reserve && firstReserve === n) firstReserve = i;
     }
   }
+  // Each batch owns its counters. Queue independent traversals before any
+  // reservation consumes those UAV writes, then publish ranges before emission.
+  for (let i = firstReserve; i < n; i++) {
+    const reserve = prepared[i]?.reserve;
+    if (reserve) pass.dispatch(reserve.shader, reserve.bg, 0, 0, 1, 1, 1);
+  }
+}
+
+function encodeEmission(
+  pass: KernelGraphComputeEncoder,
+  prepared: readonly PreparedSelectBatchBindings[],
+): void {
+  const n = prepared.length;
   for (let i = 0; i < n; i++) {
     const item = prepared[i];
-    if (item !== undefined) {
+    if (item?.emitBg !== undefined) {
       pass.dispatch(item.emitShaderId, item.emitBg, 0, 0, item.emitWorkgroupsX, item.batchSize, 1);
     }
   }
+}
+
+function encodeFinish(
+  pass: KernelGraphComputeEncoder,
+  prepared: readonly PreparedSelectBatchBindings[],
+): void {
+  const n = prepared.length;
   for (let i = 0; i < n; i++) {
     const item = prepared[i];
     if (item !== undefined) {
@@ -249,6 +309,9 @@ function encodePhaseBatchedClusterSelect(
 
 export function addClusterLodSelectPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  targets?: KernelPipelineTargets,
+  profileMain = false,
+  splitCut = false,
 ): Result<void, KernelError> {
   const zero = 0 as BufferId;
   const drawPairHandle = builder.importBuffer('cluster-lod-draw-pair', (f) => {
@@ -262,26 +325,92 @@ export function addClusterLodSelectPass(
   if (!drawPairHandle.ok) return drawPairHandle;
 
   const prepared: PreparedSelectBatchBindings[] = [];
-  return builder.addComputePass('cluster-lod-select', {
+  const common = {
     when: hasActiveClusterLodDispatches,
     bufferWrites: [drawPairHandle.value],
-    prepare(frame, res) {
-      prepared.length = 0;
-      const plans = frame.clusterLodPlans;
-      if (plans === undefined) return;
-      for (let pIdx = 0; pIdx < plans.length; pIdx++) {
-        const plan = plans[pIdx];
-        if (plan?.active !== true) continue;
-        for (let i = 0; i < plan.dispatches.length; i++) {
-          const batch = plan.dispatches[i];
-          if (batch !== undefined && !batch.reuseSelection) {
-            prepared.push(prepareBatchSelectBindings(res, plan, batch));
-          }
+  };
+  function prepare(frame: KernelStandardPipelineFrame, res: KernelGraphFrameResources) {
+    prepared.length = 0;
+    const plans = frame.clusterLodPlans;
+    if (plans === undefined) return;
+    for (let pIdx = 0; pIdx < plans.length; pIdx++) {
+      const plan = plans[pIdx];
+      if (plan?.active !== true) continue;
+      if (
+        plan.occlusion &&
+        plan === frame.clusterLodMainPlan &&
+        plan.dispatches.some((b) => b.hierarchyTraverse?.compactReferences)
+      ) {
+        const prepare = targets?.extraMeta?.['cluster-lod-prepare-depth'];
+        if (typeof prepare === 'function') prepare(frame, res);
+      }
+      for (let i = 0; i < plan.dispatches.length; i++) {
+        const batch = plan.dispatches[i];
+        if (batch !== undefined && !batch.reuseSelection) {
+          prepared.push(prepareBatchSelectBindings(res, plan, batch));
         }
       }
-    },
-    encode(pass: KernelGraphComputeEncoder) {
-      encodePhaseBatchedClusterSelect(pass, prepared);
+    }
+  }
+  function finish(pass: KernelGraphComputeEncoder) {
+    encodeFinish(pass, prepared);
+  }
+  if (profileMain) {
+    const phases = {
+      cut: (pass: KernelGraphComputeEncoder) => encodeCut(pass, prepared),
+      traverse: (pass: KernelGraphComputeEncoder) => encodeTraversal(pass, prepared),
+      emit: (pass: KernelGraphComputeEncoder) => encodeEmission(pass, prepared),
+      finish,
+    };
+    for (const [phase, encode] of Object.entries(phases)) {
+      const added = builder.addComputePass(`cluster-lod-select/main/${phase}`, {
+        ...common,
+        ...(phase === 'cut' ? { prepare } : {}),
+        encode,
+      });
+      if (!added.ok) return added;
+    }
+    return ok(undefined);
+  }
+  function consumeCut(pass: KernelGraphComputeEncoder) {
+    encodeTraversal(pass, prepared);
+    encodeEmission(pass, prepared);
+    finish(pass);
+  }
+  if (splitCut) {
+    // Like the draw pair, these graph handles represent the first batch. Each
+    // dispatch binds its own buffers, which carry the actual device dependencies.
+    const decisions = builder.importBuffer(
+      'cluster-lod-decisions',
+      (frame) => frame.clusterLodMainPlan?.dispatches[0]?.decisionsBuffer ?? zero,
+    );
+    if (!decisions.ok) return decisions;
+    const counters = builder.importBuffer(
+      'cluster-lod-counters',
+      (frame) => frame.clusterLodMainPlan?.dispatches[0]?.countersBuffer ?? zero,
+    );
+    if (!counters.ok) return counters;
+    const cutBuffers = [decisions.value, counters.value];
+    const cut = builder.addComputePass('cluster-lod-select/main/cut', {
+      when: common.when,
+      bufferWrites: cutBuffers,
+      prepare,
+      encode: (pass) => encodeCut(pass, prepared),
+    });
+    if (!cut.ok) return cut;
+    return builder.addComputePass('cluster-lod-select/main/traverse-emit-finish', {
+      when: common.when,
+      bufferReads: cutBuffers,
+      bufferWrites: [counters.value, drawPairHandle.value],
+      encode: consumeCut,
+    });
+  }
+  return builder.addComputePass('cluster-lod-select', {
+    ...common,
+    prepare,
+    encode(pass) {
+      encodeCut(pass, prepared);
+      consumeCut(pass);
     },
   });
 }
@@ -445,6 +574,8 @@ function packDebugRasterUniformScratch(
   maxLodLevel: number,
   firstIndex: number,
   firstDebugTri: number,
+  hitRow: number,
+  hierarchy: boolean,
 ): Uint8Array {
   DEBUG_DRAW_UBO_WORDS[0] = sceneRow >>> 0;
   DEBUG_DRAW_UBO_WORDS[1] = Math.max(3, Math.floor(vertexStrideBytes / 4)) >>> 0;
@@ -452,15 +583,59 @@ function packDebugRasterUniformScratch(
   DEBUG_DRAW_UBO_WORDS[3] = Math.max(1, maxLodLevel | 0) >>> 0;
   DEBUG_DRAW_UBO_WORDS[4] = firstIndex >>> 0;
   DEBUG_DRAW_UBO_WORDS[5] = firstDebugTri >>> 0;
-  DEBUG_DRAW_UBO_WORDS[6] = 0;
-  DEBUG_DRAW_UBO_WORDS[7] = 0;
+  DEBUG_DRAW_UBO_WORDS[6] = hitRow;
+  DEBUG_DRAW_UBO_WORDS[7] = hierarchy ? 1 : 0;
   return DEBUG_DRAW_UBO_BYTES;
+}
+
+function debugHitRow(
+  draw: PreparedVisibilityRasterDraw | undefined,
+  buffer: BufferId,
+  offset: number,
+): number {
+  return draw?.indirectBuffer === buffer && draw.indirectByteOffset === offset
+    ? draw.drawRowIndex + 1
+    : 0;
+}
+
+function bindDebugDraw(
+  frame: KernelStandardPipelineFrame,
+  res: KernelGraphFrameResources,
+  draw: ClusterLodPreparedInstanceDraw,
+  batch: ClusterLodBatchDispatchPlan,
+  fallback: boolean,
+  hitRow: number,
+  hit: KernelGraphTextureHandle | undefined,
+): BindingSetId {
+  const uniform = res.writeUniform(
+    packDebugRasterUniformScratch(
+      draw.sceneRow,
+      draw.vertexStrideBytes,
+      fallback,
+      draw.debugMaxLodLevel ?? batch.asset.maxLodLevel,
+      fallback ? (draw.fallbackFirstIndex ?? 0) : draw.selectedFirstIndex,
+      fallback ? 0 : draw.debugTriOffset,
+      hitRow,
+      batch.hierarchyTraverse !== undefined,
+    ),
+  );
+  const set = res.beginBindingSet();
+  set.bindUniformSlice(0, frame.viewUniformOffset, frame.viewUniformLength);
+  set.bindUniformSlice(1, uniform.offset, uniform.length);
+  set.bindSceneObjects(2);
+  set.bindMeshVertexBuffer(3, draw.meshId);
+  set.bindBuffer(4, fallback ? draw.fallbackIndexBuffer : draw.selectedIndexBuffer);
+  set.bindBuffer(5, batch.debugBufferForEmit);
+  set.bindBuffer(6, batch.asset.clustersBuffer);
+  if (hit) res.bindTexture(set, 7, hit);
+  return set.finish();
 }
 
 export function addClusterLodDebugRasterPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   mainDepth: KernelGraphTextureHandle,
   renderScale?: number,
+  hit?: KernelGraphTextureHandle,
 ): Result<KernelGraphTextureHandle, KernelError> {
   const scaleDesc =
     renderScale !== undefined && renderScale < 0.999
@@ -473,7 +648,9 @@ export function addClusterLodDebugRasterPass(
   if (!texRes.ok) return texRes;
 
   const pairs: PreparedDebugRasterPair[] = [];
+  const batches = new Map<BufferId, ClusterLodBatchDispatchPlan>();
   const passRes = builder.addRasterPass('cluster-lod-debug-raster', {
+    reads: hit ? [hit] : [],
     when: (frame) => !frame.compositeOnly && frame.clusterLodDebugActive === true,
     colorAttachments: [
       { target: texRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
@@ -488,55 +665,45 @@ export function addClusterLodDebugRasterPass(
     },
     prepare(frame, res) {
       pairs.length = 0;
+      batches.clear();
       const plan = frame.clusterLodMainPlan;
       if (plan?.active !== true || plan.debugRasterShaderId === 0) return;
+      for (const batch of plan.dispatches) batches.set(batch.drawPairsBuffer, batch);
+      // VB appends selected and fallback phases in plan order, possibly skipping draws.
+      // Match the actual indirect addresses, never derive a row from the plan ordinal.
+      const winner = frame.visibilityBufferPlan?.active ? hit : undefined;
+      const draws = winner ? frame.visibilityBufferPlan?.rasterDraws : undefined;
+      let selected = 0;
+      let fallback = 0;
+      if (draws) {
+        selected = draws.findIndex((d) => d.indirectBuffer !== undefined);
+        fallback = draws.findIndex(
+          (d) =>
+            d.indirectByteOffset !== undefined &&
+            d.indirectByteOffset % CLUSTER_LOD_DRAW_PAIR_BYTES === CLUSTER_LOD_FALLBACK_DRAW_OFFSET,
+        );
+      }
       for (let i = 0; i < plan.draws.length; i++) {
         const d = plan.draws[i];
         if (d === undefined || d.fallbackOnly === true || d.drawPairBuffer === 0) continue;
-        const debugBuf = d.debugTriMetaBuffer ?? plan.dummyDebugBuffer;
-        if (debugBuf === 0) continue;
-
-        const selUbo = res.writeUniform(
-          packDebugRasterUniformScratch(
-            d.sceneRow,
-            d.vertexStrideBytes,
-            false,
-            d.debugMaxLodLevel ?? plan.maxLodLevel,
-            d.selectedFirstIndex,
-            d.debugTriOffset,
-          ),
+        const batch = batches.get(d.drawPairBuffer);
+        if (!batch?.emitDebugMeta) continue;
+        const selectedRow = debugHitRow(
+          draws?.[selected],
+          d.drawPairBuffer,
+          d.selectedDrawByteOffset,
         );
-        const selSet = res.beginBindingSet();
-        selSet.bindUniformSlice(0, frame.viewUniformOffset, frame.viewUniformLength);
-        selSet.bindUniformSlice(1, selUbo.offset, selUbo.length);
-        selSet.bindSceneObjects(2);
-        selSet.bindMeshVertexBuffer(3, d.meshId);
-        selSet.bindBuffer(4, d.selectedIndexBuffer);
-        selSet.bindBuffer(5, debugBuf);
-        const selectedBg = selSet.finish();
-
-        const fbUbo = res.writeUniform(
-          packDebugRasterUniformScratch(
-            d.sceneRow,
-            d.vertexStrideBytes,
-            true,
-            d.debugMaxLodLevel ?? plan.maxLodLevel,
-            d.fallbackFirstIndex ?? 0,
-            0,
-          ),
+        const fallbackRow = debugHitRow(
+          draws?.[fallback],
+          d.drawPairBuffer,
+          d.fallbackDrawByteOffset,
         );
-        const fbSet = res.beginBindingSet();
-        fbSet.bindUniformSlice(0, frame.viewUniformOffset, frame.viewUniformLength);
-        fbSet.bindUniformSlice(1, fbUbo.offset, fbUbo.length);
-        fbSet.bindSceneObjects(2);
-        fbSet.bindMeshVertexBuffer(3, d.meshId);
-        fbSet.bindBuffer(4, d.fallbackIndexBuffer);
-        fbSet.bindBuffer(5, debugBuf);
-        const fallbackBg = fbSet.finish();
-
+        if (selectedRow) selected++;
+        if (fallbackRow) fallback++;
+        if (winner && !selectedRow && !fallbackRow) continue;
         pairs.push({
-          selectedBg,
-          fallbackBg,
+          selectedBg: bindDebugDraw(frame, res, d, batch, false, selectedRow, winner),
+          fallbackBg: bindDebugDraw(frame, res, d, batch, true, fallbackRow, winner),
           drawPairBuffer: d.drawPairBuffer,
           selectedDrawByteOffset: d.selectedDrawByteOffset,
           fallbackDrawByteOffset: d.fallbackDrawByteOffset,
@@ -546,10 +713,16 @@ export function addClusterLodDebugRasterPass(
             0,
         });
       }
+      batches.clear();
     },
     encode(pass, frame) {
       const plan = frame.clusterLodMainPlan;
       if (plan?.active !== true || plan.debugRasterShaderId === 0 || pairs.length === 0) return;
+      const shader =
+        hit && frame.visibilityBufferPlan?.active
+          ? plan.debugHitShaderId
+          : plan.debugRasterShaderId;
+      if (!shader) return;
       applyPassViewportScissor(pass, frame);
       let curBits = -1;
       for (let i = 0; i < pairs.length; i++) {
@@ -557,7 +730,7 @@ export function addClusterLodDebugRasterPass(
         if (p === undefined) continue;
         if (p.stateBits !== curBits) {
           curBits = p.stateBits;
-          pass.setShaderPipeline(plan.debugRasterShaderId, p.stateBits, 1, 0);
+          pass.setShaderPipeline(shader, p.stateBits, 1, 0);
         }
         pass.setBindGroup(0, p.selectedBg);
         pass.drawIndirect(p.drawPairBuffer, p.selectedDrawByteOffset);

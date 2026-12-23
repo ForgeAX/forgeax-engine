@@ -23,6 +23,7 @@ interface ImportedVsmBuffers {
   readonly pageFlags: KernelGraphBufferHandle;
   readonly slotMeta: KernelGraphBufferHandle;
   readonly depthPool: KernelGraphBufferHandle;
+  readonly staticDepthPool: KernelGraphBufferHandle;
   readonly counters: KernelGraphBufferHandle;
   readonly workLists: KernelGraphBufferHandle;
   readonly windows: KernelGraphBufferHandle;
@@ -60,6 +61,14 @@ function importVsmGraphBuffers(
     (f) => f.virtualShadowMapPlan?.depthPoolBuffer ?? zero,
   );
   if (!depthPool.ok) return depthPool;
+  const staticDepthPool = builder.importBuffer(
+    'vsm-static-depth-pool',
+    (f) =>
+      f.virtualShadowMapPlan?.staticDepthPoolBuffer ??
+      f.virtualShadowMapPlan?.depthPoolBuffer ??
+      zero,
+  );
+  if (!staticDepthPool.ok) return staticDepthPool;
   const counters = builder.importBuffer(
     'vsm-counters',
     (f) => f.virtualShadowMapPlan?.countersBuffer ?? zero,
@@ -95,6 +104,7 @@ function importVsmGraphBuffers(
     pageFlags: pageFlags.value,
     slotMeta: slotMeta.value,
     depthPool: depthPool.value,
+    staticDepthPool: staticDepthPool.value,
     counters: counters.value,
     workLists: workLists.value,
     windows: windows.value,
@@ -248,24 +258,39 @@ function addVsmAllocateAndClearPasses(
   if (!allocRes.ok) return allocRes;
 
   let clearBg: BindingSetId = 0 as BindingSetId;
+  let clearUseSeparate = false;
   return builder.addComputePass('vsm-clear-slots', {
     when: isVsmFrameActive,
-    bufferReads: [bufs.counters, bufs.workLists, bufs.clearIndirect],
-    bufferWrites: [bufs.depthPool],
+    bufferReads: [bufs.counters, bufs.workLists, bufs.slotMeta, bufs.pageFlags, bufs.clearIndirect],
+    bufferWrites: [bufs.depthPool, bufs.staticDepthPool],
     prepare(frame, res) {
+      clearBg = 0 as BindingSetId;
+      clearUseSeparate = false;
       const plan = frame.virtualShadowMapPlan;
       if (!plan) return;
+      const useSep = plan.separateStaticCache === true && plan.staticDepthPoolBuffer !== undefined;
       const b = res.beginBindingSet();
       b.bindBuffer(0, plan.frameUniformBuffer);
       b.bindBuffer(1, plan.countersBuffer);
       b.bindBuffer(2, plan.workListsBuffer);
-      b.bindBuffer(3, plan.depthPoolBuffer);
+      if (useSep) {
+        b.bindBuffer(3, plan.slotMetaBuffer);
+        b.bindBuffer(4, plan.pageFlagsBuffer);
+        b.bindBuffer(5, plan.staticDepthPoolBuffer as BufferId);
+        b.bindBuffer(6, plan.depthPoolBuffer);
+        clearUseSeparate = true;
+      } else {
+        b.bindBuffer(3, plan.depthPoolBuffer);
+      }
       clearBg = b.finish();
     },
     encode(pass, frame) {
       const plan = frame.virtualShadowMapPlan;
       if (!plan || clearBg === 0) return;
-      pass.dispatchIndirect(plan.shaders.clearDirtySlots, clearBg, plan.clearIndirectBuffer, 0);
+      const shader = clearUseSeparate
+        ? plan.shaders.initDirtySlotsSeparate
+        : plan.shaders.clearDirtySlots;
+      pass.dispatchIndirect(shader, clearBg, plan.clearIndirectBuffer, 0);
     },
   });
 }
@@ -393,11 +418,20 @@ const VSM_CLUSTER_LAYOUT: VsmRasterMeshLayoutSpec = {
   layouts: [],
 };
 
+const VSM_REFERENCE_LAYOUT: VsmRasterMeshLayoutSpec = {
+  ...VSM_CLUSTER_LAYOUT,
+  key: 'cluster-references',
+  cluster: 'references',
+};
+
 interface PreparedRasterItem {
+  readonly references?: boolean;
   readonly shaderId: ShaderProgramId;
   readonly stateBits: number;
   readonly vertexLayoutId: number;
+  readonly isStatic: boolean;
   readonly group1Bg: BindingSetId;
+  readonly group2Bg?: BindingSetId | undefined;
   readonly drawUniformByteOffset: number;
   readonly meshId: MeshId;
   readonly rawIndexBuffer: BufferId | undefined;
@@ -431,14 +465,38 @@ function buildRasterDrawItems(
     return opaqueGroup1Bg;
   };
 
-  const getMaskedBg = (texId: number, samplerId: number): BindingSetId => {
-    const key = `${texId}:${samplerId}`;
+  let skinnedOpaqueGroup1Bg: BindingSetId = 0 as BindingSetId;
+  const getSkinnedOpaqueBg = (): BindingSetId => {
+    if (skinnedOpaqueGroup1Bg !== 0) return skinnedOpaqueGroup1Bg;
+    const b1 = res.beginBindingSet();
+    b1.bindBuffer(0, plan.rasterDrawsBuffer, 0);
+    b1.bindSceneSkinJoints(1);
+    skinnedOpaqueGroup1Bg = b1.finish();
+    return skinnedOpaqueGroup1Bg;
+  };
+
+  const getMaskedBg = (texId: number, samplerId: number, skinned: boolean): BindingSetId => {
+    const key = `${skinned ? 'sk' : 'st'}:${texId}:${samplerId}`;
     const existing = maskedBgCache.get(key);
     if (existing !== undefined) return existing;
     const b1 = res.beginBindingSet();
     b1.bindBuffer(0, plan.rasterDrawsBuffer, 0);
     b1.bindTexture(1, texId as never);
     b1.bindSampler(2, samplerId as never);
+    if (skinned) b1.bindSceneSkinJoints(3);
+    const created = b1.finish();
+    maskedBgCache.set(key, created);
+    return created;
+  };
+
+  const getCustomMatGroup1Bg = (matId: number): BindingSetId => {
+    const key = `cm:${matId}`;
+    const existing = maskedBgCache.get(key);
+    if (existing !== undefined) return existing;
+    const b1 = res.beginBindingSet();
+    b1.bindMaterialSlot(0, matId as never, 0);
+    b1.bindMaterialSlot(1, matId as never, 1);
+    b1.bindMaterialSlot(2, matId as never, 2);
     const created = b1.finish();
     maskedBgCache.set(key, created);
     return created;
@@ -451,12 +509,22 @@ function buildRasterDrawItems(
     const drawIdx = drawCursor++;
     const shaderId = plan.shaders.resolveRasterShader(rd.rasterLayout);
     if (shaderId === 0) continue;
-    const group1Bg = rd.masked ? getMaskedBg(rd.baseColorTexId, rd.samplerId) : getOpaqueBg();
+    const isCustom = rd.customMaterialId !== undefined;
+    const group1Bg = isCustom
+      ? getCustomMatGroup1Bg(rd.customMaterialId as number)
+      : rd.masked
+        ? getMaskedBg(rd.baseColorTexId, rd.samplerId, rd.skinned)
+        : rd.skinned
+          ? getSkinnedOpaqueBg()
+          : getOpaqueBg();
+    const group2Bg = isCustom ? (rd.skinned ? getSkinnedOpaqueBg() : getOpaqueBg()) : undefined;
     out.push({
       shaderId,
       stateBits: rd.renderStateBits,
       vertexLayoutId: rd.rasterLayout.vertexLayoutId,
+      isStatic: rd.isStatic,
       group1Bg,
+      ...(group2Bg !== undefined ? { group2Bg } : {}),
       drawUniformByteOffset: drawIdx * VSM_RASTER_DRAW_UNIFORM_STRIDE,
       meshId: rd.meshId,
       rawIndexBuffer: undefined,
@@ -467,12 +535,18 @@ function buildRasterDrawItems(
   }
 
   if (plan.clusterBatches.length === 0) return;
-  const shaderId = plan.shaders.resolveRasterShader(VSM_CLUSTER_LAYOUT);
-  if (shaderId === 0) return;
   for (const cb of plan.clusterBatches) {
+    const shaderId = plan.shaders.resolveRasterShader(
+      cb.references ? VSM_REFERENCE_LAYOUT : VSM_CLUSTER_LAYOUT,
+    );
+    if (shaderId === 0) throw new Error('VSM cluster raster shader unavailable');
     const b1 = res.beginBindingSet();
     b1.bindBuffer(0, plan.rasterDrawsBuffer, 0);
     b1.bindMeshVertexBuffer(1, cb.batch.asset.meshId);
+    if (cb.references) {
+      b1.bindBuffer(2, plan.clusterWindowIndicesBuffer);
+      b1.bindBuffer(3, cb.batch.asset.sourceIndicesBuffer);
+    }
     const group1Bg = b1.finish();
     const instanceBase = cb.baseDrawOffsetU32 / plan.maxRasterWindows;
     for (let inst = 0; inst < cb.instanceDraws.length; inst++) {
@@ -482,10 +556,12 @@ function buildRasterDrawItems(
         shaderId,
         stateBits: id.renderStateBits,
         vertexLayoutId: 0,
+        isStatic: cb.isStaticBatch,
         group1Bg,
         drawUniformByteOffset: drawCursor++ * VSM_RASTER_DRAW_UNIFORM_STRIDE,
         meshId: id.meshId,
         rawIndexBuffer: plan.clusterWindowIndicesBuffer,
+        references: cb.references,
         isUint32Index: true,
         indirectBuffer: plan.clusterIndirectArgsBuffer,
         indirectByteOffset: (instanceBase + inst) * 20,
@@ -506,6 +582,7 @@ function addVsmRasterPass(
   if (!dummyTexRes.ok) return dummyTexRes;
 
   let sharedGroup0: BindingSetId = 0 as BindingSetId;
+  let sharedGroup0Static: BindingSetId = 0 as BindingSetId;
   const drawItems: PreparedRasterItem[] = [];
   const maskedBgCache = new Map<string, BindingSetId>();
 
@@ -521,6 +598,7 @@ function addVsmRasterPass(
       bufs.regularIndirect,
       bufs.clusterIndirect,
       bufs.depthPool,
+      bufs.staticDepthPool,
     ],
     colorAttachments: [
       {
@@ -532,6 +610,7 @@ function addVsmRasterPass(
     ],
     prepare(frame, res) {
       sharedGroup0 = 0 as BindingSetId;
+      sharedGroup0Static = 0 as BindingSetId;
       drawItems.length = 0;
       const plan = frame.virtualShadowMapPlan;
       if (!plan) return;
@@ -544,6 +623,19 @@ function addVsmRasterPass(
       b0.bindBuffer(5, plan.depthPoolBuffer);
       b0.bindBuffer(6, plan.regularIndirectArgsBuffer);
       sharedGroup0 = b0.finish();
+      if (plan.separateStaticCache === true && plan.staticDepthPoolBuffer !== undefined) {
+        const bs = res.beginBindingSet();
+        bs.bindBuffer(0, plan.frameUniformBuffer);
+        bs.bindSceneObjects(1);
+        bs.bindBuffer(2, plan.windowsBuffer);
+        bs.bindBuffer(3, plan.pageTableBuffer);
+        bs.bindBuffer(4, plan.pageFlagsBuffer);
+        bs.bindBuffer(5, plan.staticDepthPoolBuffer);
+        bs.bindBuffer(6, plan.regularIndirectArgsBuffer);
+        sharedGroup0Static = bs.finish();
+      } else {
+        sharedGroup0Static = sharedGroup0;
+      }
       buildRasterDrawItems(plan, res, maskedBgCache, drawItems);
     },
     encode(pass) {
@@ -554,7 +646,7 @@ function addVsmRasterPass(
       let curShader: ShaderProgramId | 0 = 0;
       let curState = -1;
       let curLayout = -1;
-      let group0Bound = false;
+      let curGroup0: BindingSetId = 0 as BindingSetId;
       let curMesh: MeshId | -1 = -1;
       let curIbKey = '';
 
@@ -570,15 +662,25 @@ function addVsmRasterPass(
           curState = it.stateBits;
           curLayout = it.vertexLayoutId;
           pass.setShaderPipeline(it.shaderId, it.stateBits, 1, it.vertexLayoutId);
-          group0Bound = false;
+          curGroup0 = 0 as BindingSetId;
           curMesh = -1;
         }
-        if (!group0Bound) {
-          pass.setBindGroup(0, sharedGroup0);
-          group0Bound = true;
+        const targetGroup0 = it.isStatic ? sharedGroup0Static : sharedGroup0;
+        if (curGroup0 !== targetGroup0) {
+          pass.setBindGroup(0, targetGroup0);
+          curGroup0 = targetGroup0;
         }
         DYN_OFFSET_SCRATCH[0] = it.drawUniformByteOffset >>> 0;
-        pass.setBindGroup(1, it.group1Bg, DYN_OFFSET_SCRATCH);
+        if (it.group2Bg !== undefined) {
+          pass.setBindGroup(1, it.group1Bg);
+          pass.setBindGroup(2, it.group2Bg, DYN_OFFSET_SCRATCH);
+        } else {
+          pass.setBindGroup(1, it.group1Bg, DYN_OFFSET_SCRATCH);
+        }
+        if (it.references) {
+          pass.drawIndirect(it.indirectBuffer, it.indirectByteOffset);
+          continue;
+        }
         if (it.rawIndexBuffer === undefined && it.meshId !== curMesh) {
           curMesh = it.meshId;
           pass.setVertexBuffer(0, it.meshId, 0);
@@ -628,6 +730,43 @@ export function addVirtualShadowMapPasses(
   if (!cullRes.ok) return cullRes;
   const rasterRes = addVsmRasterPass(builder, bufs);
   if (!rasterRes.ok) return rasterRes;
+
+  let mergeBg: BindingSetId = 0 as BindingSetId;
+  const mergeRes = builder.addComputePass('vsm-merge-static-slots', {
+    when: (frame) =>
+      isVsmFrameActive(frame) &&
+      frame.virtualShadowMapPlan?.separateStaticCache === true &&
+      frame.virtualShadowMapPlan.staticDepthPoolBuffer !== undefined,
+    bufferReads: [
+      bufs.counters,
+      bufs.workLists,
+      bufs.slotMeta,
+      bufs.pageFlags,
+      bufs.staticDepthPool,
+      bufs.clearIndirect,
+    ],
+    bufferWrites: [bufs.depthPool],
+    prepare(frame, res) {
+      mergeBg = 0 as BindingSetId;
+      const plan = frame.virtualShadowMapPlan;
+      if (!plan?.staticDepthPoolBuffer) return;
+      const b = res.beginBindingSet();
+      b.bindBuffer(0, plan.frameUniformBuffer);
+      b.bindBuffer(1, plan.countersBuffer);
+      b.bindBuffer(2, plan.workListsBuffer);
+      b.bindBuffer(3, plan.slotMetaBuffer);
+      b.bindBuffer(4, plan.pageFlagsBuffer);
+      b.bindBuffer(5, plan.staticDepthPoolBuffer);
+      b.bindBuffer(6, plan.depthPoolBuffer);
+      mergeBg = b.finish();
+    },
+    encode(pass, frame) {
+      const plan = frame.virtualShadowMapPlan;
+      if (!plan || mergeBg === 0) return;
+      pass.dispatchIndirect(plan.shaders.mergeStaticSlots, mergeBg, plan.clearIndirectBuffer, 0);
+    },
+  });
+  if (!mergeRes.ok) return mergeRes;
 
   const projTexRes = builder.createTexture('vsm-projected-shadow', {
     format: 'rgba8unorm',

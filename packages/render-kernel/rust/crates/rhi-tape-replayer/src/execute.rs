@@ -7,9 +7,7 @@ use forgeax_rhi_tape_recorder::texel_layout::compute_texture_layout;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::decode::{
-    is_command_closure_kind, BootstrapEntry, DecodedTape, ReplayError, TapeWorkEntry,
-};
+use crate::decode::{is_command_closure_kind, DecodedTape, ReplayError, TapeWorkEntry};
 use crate::descriptors::{
     parse_address_mode, parse_as_flags_and_mode, parse_bind_group_layout_entries,
     parse_blend_component, parse_color, parse_compare_function, parse_extent_3d, parse_filter_mode,
@@ -17,6 +15,7 @@ use crate::descriptors::{
     parse_stencil_face, parse_texture_aspect, parse_texture_dimension, parse_texture_format,
     parse_vertex_format, parse_view_dimension, replay_buffer_usages, replay_texture_usages,
 };
+use crate::steady::{plan_steady_state, SteadyPlan, SteadySnapshot, SteadySummary};
 
 pub const QUERIES_PER_SET: u32 = 4096;
 
@@ -155,7 +154,11 @@ impl ReplayTable {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimedRunOptions {
     #[serde(default)]
@@ -164,6 +167,78 @@ pub struct TimedRunOptions {
     pub skip_pass_indices: Vec<usize>,
     #[serde(default)]
     pub skip_event_indices: Vec<usize>,
+    #[serde(default = "default_true")]
+    pub steady: bool,
+}
+
+impl Default for TimedRunOptions {
+    fn default() -> Self {
+        Self {
+            isolate: false,
+            skip_pass_indices: Vec::new(),
+            skip_event_indices: Vec::new(),
+            steady: true,
+        }
+    }
+}
+
+struct CachedTimingResources {
+    total_queries: u32,
+    query_sets: Vec<wgpu::QuerySet>,
+    resolve_buf: wgpu::Buffer,
+    readback_buf: wgpu::Buffer,
+}
+
+impl CachedTimingResources {
+    fn new(device: &wgpu::Device, total_queries: u32) -> Self {
+        let set_count = if total_queries == 0 {
+            0
+        } else {
+            total_queries.div_ceil(QUERIES_PER_SET)
+        };
+        let mut query_sets = Vec::with_capacity(set_count as usize);
+        for s in 0..set_count {
+            let count = (total_queries - s * QUERIES_PER_SET).min(QUERIES_PER_SET);
+            query_sets.push(device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("rhi-tape-replayer.timing.qs"),
+                ty: wgpu::QueryType::Timestamp,
+                count,
+            }));
+        }
+        let byte_size = ((total_queries as u64) * 8).max(8);
+        let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rhi-tape-replayer.timing.resolve"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rhi-tape-replayer.timing.readback"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Self {
+            total_queries,
+            query_sets,
+            resolve_buf,
+            readback_buf,
+        }
+    }
+
+    fn dispose(&mut self) {
+        for qs in self.query_sets.drain(..) {
+            qs.destroy();
+        }
+        self.resolve_buf.destroy();
+        self.readback_buf.destroy();
+    }
+}
+
+impl Drop for CachedTimingResources {
+    fn drop(&mut self) {
+        self.dispose();
+    }
 }
 
 struct SeedDepthPipeline {
@@ -235,6 +310,10 @@ pub struct ReplayExecutor {
     pub tape: DecodedTape,
     pub table: ReplayTable,
     prepared: bool,
+    dirty: bool,
+    steady_plan: Option<Result<SteadyPlan, String>>,
+    steady: Option<SteadySnapshot>,
+    timing_cache: Option<CachedTimingResources>,
     seed_depth: Option<SeedDepthPipeline>,
 }
 
@@ -395,8 +474,36 @@ impl ReplayExecutor {
             tape,
             table: ReplayTable::default(),
             prepared: false,
+            dirty: false,
+            steady_plan: None,
+            steady: None,
+            timing_cache: None,
             seed_depth: None,
         })
+    }
+
+    pub fn steady_summary(&self) -> Option<&SteadySummary> {
+        match self.steady_plan.as_ref()? {
+            Ok(plan) => Some(&plan.summary),
+            Err(_) => None,
+        }
+    }
+
+    pub fn steady_blocker(&self) -> Option<&str> {
+        match self.steady_plan.as_ref()? {
+            Ok(_) => None,
+            Err(reason) => Some(reason.as_str()),
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        if let Some(mut s) = self.steady.take() {
+            s.dispose();
+        }
+        if let Some(mut t) = self.timing_cache.take() {
+            t.dispose();
+        }
+        self.table.dispose();
     }
 
     fn check_validation_scope(
@@ -418,16 +525,228 @@ impl ReplayExecutor {
     }
 
     pub fn reset_and_prepare(&mut self) -> Result<(), ReplayError> {
+        if self.prepared && !self.dirty {
+            return Ok(());
+        }
+        if let Some(mut s) = self.steady.take() {
+            s.dispose();
+        }
         let retained = self.tape.retained_handles.clone();
         self.table.reset(&retained);
         self.prepared = false;
         self.prepare_bootstrap()
     }
 
+    pub fn prepare_for_run(
+        &mut self,
+        prefer_steady: bool,
+        full_unskipped_frame: bool,
+    ) -> Result<(), ReplayError> {
+        if self.prepared && !self.dirty {
+            if prefer_steady && self.steady.is_none() {
+                if let Some(Ok(plan)) = self.steady_plan.as_ref() {
+                    if full_unskipped_frame || plan.can_clear_all_written_textures {
+                        let snap =
+                            SteadySnapshot::capture(&self.device, &self.queue, &self.table, plan)?;
+                        self.steady = Some(snap);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if prefer_steady {
+            if let Some(steady) = self.steady.as_ref() {
+                if full_unskipped_frame || steady.can_clear_all_written_textures {
+                    let retained = self.tape.steady_retained_handles.clone();
+                    self.table.reset(&retained);
+                    self.restore_steady_internal(full_unskipped_frame)?;
+                    self.dirty = false;
+                    return Ok(());
+                }
+            }
+        }
+
+        self.reset_and_prepare()?;
+        if prefer_steady && self.steady.is_none() {
+            if let Some(Ok(plan)) = self.steady_plan.as_ref() {
+                if full_unskipped_frame || plan.can_clear_all_written_textures {
+                    let snap =
+                        SteadySnapshot::capture(&self.device, &self.queue, &self.table, plan)?;
+                    self.steady = Some(snap);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_steady_internal(&mut self, full_unskipped_frame: bool) -> Result<(), ReplayError> {
+        let Some(steady) = self.steady.as_ref() else {
+            return Ok(());
+        };
+        let needs_resources = steady.needs_resource_work(full_unskipped_frame);
+        let as_indices = steady.mutated_as_bootstrap_indices.clone();
+        if !needs_resources && as_indices.is_empty() {
+            return Ok(());
+        }
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rhi-tape-replayer.steady-restore"),
+            });
+        let encode_res = (|| -> Result<(), ReplayError> {
+            if needs_resources {
+                if let Some(steady) = self.steady.as_ref() {
+                    steady.encode_restores(&mut enc, &self.table, full_unskipped_frame)?;
+                }
+            }
+            if !as_indices.is_empty() {
+                let mut blas_builds = Vec::new();
+                let mut tlas_builds = Vec::new();
+                for boot_idx in as_indices {
+                    let entry = &self.tape.bootstrap[boot_idx];
+                    let create_kind = entry
+                        .create
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(build_val) = entry.create.get("build").filter(|v| !v.is_null()) {
+                        let mut single = build_val.clone();
+                        if create_kind == "createBlas" {
+                            if let Some(obj) = single.as_object_mut() {
+                                obj.insert(
+                                    "blasHandleId".to_owned(),
+                                    Value::String(entry.handle_id.clone()),
+                                );
+                            }
+                            blas_builds.push(single);
+                        } else if create_kind == "createTlas" {
+                            if let Some(obj) = single.as_object_mut() {
+                                obj.insert(
+                                    "tlasHandleId".to_owned(),
+                                    Value::String(entry.handle_id.clone()),
+                                );
+                            }
+                            tlas_builds.push(single);
+                        }
+                    }
+                }
+                if !blas_builds.is_empty() || !tlas_builds.is_empty() {
+                    self.encode_as_build(
+                        &mut enc,
+                        &blas_builds,
+                        &tlas_builds,
+                        -1,
+                        "steadyRestoreAs",
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = encode_res {
+            let _ = pollster::block_on(scope.pop());
+            return Err(e);
+        }
+        self.queue.submit([enc.finish()]);
+        self.check_validation_scope(scope, -1, "steady-restore", "submit")
+    }
+
     fn prepare_bootstrap(&mut self) -> Result<(), ReplayError> {
         if self.prepared {
             return Ok(());
         }
+        let fast_res = self.prepare_bootstrap_batched();
+        if fast_res.is_ok() {
+            if self.steady_plan.is_none() {
+                self.steady_plan = Some(plan_steady_state(&self.device, &self.tape, &self.table));
+            }
+            self.prepared = true;
+            self.dirty = false;
+            return Ok(());
+        }
+        // Fallback on validation failure: replay bootstrap per-entry with per-entry scopes
+        // so the exact failing handle & stage are reported identically.
+        let retained = self.tape.retained_handles.clone();
+        self.table.reset(&retained);
+        self.prepare_bootstrap_per_entry()?;
+        if self.steady_plan.is_none() {
+            self.steady_plan = Some(plan_steady_state(&self.device, &self.tape, &self.table));
+        }
+        self.prepared = true;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn prepare_bootstrap_batched(&mut self) -> Result<(), ReplayError> {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let bootstrap_len = self.tape.bootstrap.len();
+        let mut pending_blas: Vec<Value> = Vec::new();
+        let mut pending_tlas: Vec<Value> = Vec::new();
+
+        let body_res = (|| -> Result<(), ReplayError> {
+            for idx in 0..bootstrap_len {
+                let handle_id = self.tape.bootstrap[idx].handle_id.as_str();
+                if self.tape.retained_handles.contains(handle_id)
+                    && self.table.has_handle(handle_id)
+                {
+                    continue;
+                }
+                let ev_idx = -(idx as i64) - 1;
+                let create = self.tape.bootstrap[idx].create.clone();
+                self.execute_event(&create, ev_idx, None)?;
+
+                let create_kind = self.tape.bootstrap[idx]
+                    .create
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(create_kind, "createBlas" | "createTlas") {
+                    if let Some(build_val) = self.tape.bootstrap[idx]
+                        .create
+                        .get("build")
+                        .filter(|v| !v.is_null())
+                    {
+                        let mut single = build_val.clone();
+                        let hid = self.tape.bootstrap[idx].handle_id.clone();
+                        if create_kind == "createBlas" {
+                            if let Some(obj) = single.as_object_mut() {
+                                obj.insert("blasHandleId".to_owned(), Value::String(hid));
+                            }
+                            pending_blas.push(single);
+                        } else {
+                            if let Some(obj) = single.as_object_mut() {
+                                obj.insert("tlasHandleId".to_owned(), Value::String(hid));
+                            }
+                            pending_tlas.push(single);
+                        }
+                    }
+                    continue;
+                }
+
+                self.seed_bootstrap_data_by_index(idx, ev_idx)?;
+            }
+
+            if !pending_blas.is_empty() || !pending_tlas.is_empty() {
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rhi-tape-replayer.bootstrap-as-batch"),
+                    });
+                self.encode_as_build(&mut enc, &pending_blas, &pending_tlas, -1, "bootstrapAs")?;
+                self.queue.submit([enc.finish()]);
+            }
+            Ok(())
+        })();
+
+        let scope_res = self.check_validation_scope(scope, -1, "bootstrap", "create");
+        body_res?;
+        scope_res?;
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        Ok(())
+    }
+
+    fn prepare_bootstrap_per_entry(&mut self) -> Result<(), ReplayError> {
         let bootstrap_len = self.tape.bootstrap.len();
         for idx in 0..bootstrap_len {
             let entry = self.tape.bootstrap[idx].clone();
@@ -452,64 +771,22 @@ impl ReplayExecutor {
             create_res?;
             scope_res?;
 
-            self.seed_bootstrap_entry(&entry, ev_idx)?;
+            self.seed_bootstrap_entry_per_entry(idx, ev_idx)?;
         }
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        self.prepared = true;
         Ok(())
     }
 
-    fn seed_bootstrap_entry(
-        &mut self,
-        entry: &BootstrapEntry,
-        ev_idx: i64,
-    ) -> Result<(), ReplayError> {
+    fn seed_bootstrap_data_by_index(&mut self, idx: usize, ev_idx: i64) -> Result<(), ReplayError> {
+        let entry = &self.tape.bootstrap[idx];
+        if entry.initial_data.is_empty() {
+            return Ok(());
+        }
         let create_kind = entry
             .create
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if matches!(create_kind, "createBlas" | "createTlas") {
-            if let Some(build_val) = entry.create.get("build").filter(|v| !v.is_null()) {
-                let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let mut enc = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("rhi-tape-replayer.bootstrap-as"),
-                    });
-                let encode_res = if create_kind == "createBlas" {
-                    let mut single = build_val.clone();
-                    if let Some(obj) = single.as_object_mut() {
-                        obj.insert(
-                            "blasHandleId".to_owned(),
-                            Value::String(entry.handle_id.clone()),
-                        );
-                    }
-                    self.encode_as_build(&mut enc, &[single], &[], ev_idx, create_kind)
-                } else {
-                    let mut single = build_val.clone();
-                    if let Some(obj) = single.as_object_mut() {
-                        obj.insert(
-                            "tlasHandleId".to_owned(),
-                            Value::String(entry.handle_id.clone()),
-                        );
-                    }
-                    self.encode_as_build(&mut enc, &[], &[single], ev_idx, create_kind)
-                };
-                if let Err(e) = encode_res {
-                    let _ = pollster::block_on(scope.pop());
-                    return Err(e);
-                }
-                self.queue.submit([enc.finish()]);
-                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-                self.check_validation_scope(scope, ev_idx, create_kind, "submit")?;
-            }
-            return Ok(());
-        }
-
-        if entry.initial_data.is_empty() {
-            return Ok(());
-        }
 
         if let Some(buf_rec) = self.table.buffers.get(&entry.handle_id) {
             for slice in &entry.initial_data {
@@ -570,7 +847,7 @@ impl ReplayExecutor {
             let mips = tex_rec.mip_level_count;
 
             for slice in &entry.initial_data {
-                let bytes = self.tape.slice_bytes(slice, ev_idx, create_kind)?.to_vec();
+                let bytes = self.tape.slice_bytes(slice, ev_idx, create_kind)?;
                 if bytes.len() != layout.total_bytes {
                     return Err(ReplayError::event_failed(
                         ev_idx,
@@ -584,8 +861,18 @@ impl ReplayExecutor {
                     ));
                 }
                 if fmt == wgpu::TextureFormat::Depth32Float {
-                    self.seed_depth32_initial_data(
-                        &tex_clone, width, height, layers, mips, &bytes, &layout, ev_idx,
+                    seed_depth32_initial_data(
+                        &self.device,
+                        &self.queue,
+                        &mut self.seed_depth,
+                        &tex_clone,
+                        width,
+                        height,
+                        layers,
+                        mips,
+                        bytes,
+                        &layout,
+                        ev_idx,
                     )?;
                     continue;
                 }
@@ -627,120 +914,56 @@ impl ReplayExecutor {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn seed_depth32_initial_data(
+    fn seed_bootstrap_entry_per_entry(
         &mut self,
-        texture: &wgpu::Texture,
-        width: u32,
-        height: u32,
-        layers: u32,
-        mips: u32,
-        bytes: &[u8],
-        layout: &forgeax_rhi_tape_recorder::texel_layout::TextureLayout,
+        idx: usize,
         ev_idx: i64,
     ) -> Result<(), ReplayError> {
-        if self.seed_depth.is_none() {
-            self.seed_depth = Some(SeedDepthPipeline::new(&self.device));
+        let create_kind = self.tape.bootstrap[idx]
+            .create
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(create_kind, "createBlas" | "createTlas") {
+            let create_kind_owned = create_kind.to_owned();
+            if let Some(build_val) = self.tape.bootstrap[idx]
+                .create
+                .get("build")
+                .filter(|v| !v.is_null())
+                .cloned()
+            {
+                let hid = self.tape.bootstrap[idx].handle_id.clone();
+                let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rhi-tape-replayer.bootstrap-as"),
+                    });
+                let encode_res = if create_kind_owned == "createBlas" {
+                    let mut single = build_val;
+                    if let Some(obj) = single.as_object_mut() {
+                        obj.insert("blasHandleId".to_owned(), Value::String(hid));
+                    }
+                    self.encode_as_build(&mut enc, &[single], &[], ev_idx, &create_kind_owned)
+                } else {
+                    let mut single = build_val;
+                    if let Some(obj) = single.as_object_mut() {
+                        obj.insert("tlasHandleId".to_owned(), Value::String(hid));
+                    }
+                    self.encode_as_build(&mut enc, &[], &[single], ev_idx, &create_kind_owned)
+                };
+                if let Err(e) = encode_res {
+                    let _ = pollster::block_on(scope.pop());
+                    return Err(e);
+                }
+                self.queue.submit([enc.finish()]);
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                self.check_validation_scope(scope, ev_idx, &create_kind_owned, "submit")?;
+            }
+            return Ok(());
         }
-        let helper = self.seed_depth.as_ref().unwrap();
-        let upload = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rhi-tape-replayer.seed-depth.upload"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: layers,
-            },
-            mip_level_count: mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rhi-tape-replayer.seed-depth.enc"),
-            });
-        for sub in &layout.slices {
-            let sub_bytes = &bytes[sub.byte_offset..sub.byte_offset + sub.byte_length];
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &upload,
-                    mip_level: sub.mip,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: sub.layer,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                sub_bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(sub.width * 4),
-                    rows_per_image: Some(sub.height),
-                },
-                wgpu::Extent3d {
-                    width: sub.width,
-                    height: sub.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let src_view = upload.create_view(&wgpu::TextureViewDescriptor {
-                label: None,
-                format: None,
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                usage: None,
-                aspect: wgpu::TextureAspect::All,
-                base_mip_level: sub.mip,
-                mip_level_count: Some(1),
-                base_array_layer: sub.layer,
-                array_layer_count: Some(1),
-            });
-            let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: None,
-                format: None,
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                usage: None,
-                aspect: wgpu::TextureAspect::DepthOnly,
-                base_mip_level: sub.mip,
-                mip_level_count: Some(1),
-                base_array_layer: sub.layer,
-                array_layer_count: Some(1),
-            });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &helper.bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&src_view),
-                }],
-            });
-            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &dst_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rpass.set_pipeline(&helper.pipeline);
-            rpass.set_bind_group(0, &bg, &[]);
-            rpass.draw(0..3, 0..1);
-        }
-        self.queue.submit([enc.finish()]);
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        upload.destroy();
-        let _ = ev_idx;
-        Ok(())
+
+        self.seed_bootstrap_data_by_index(idx, ev_idx)
     }
 
     pub fn replay_through_work(&mut self, work_index: usize) -> Result<(), ReplayError> {
@@ -749,7 +972,8 @@ impl ReplayExecutor {
             return Err(ReplayError::position_invalid(work_index, available));
         }
         let work: TapeWorkEntry = self.tape.works[work_index].clone();
-        self.reset_and_prepare()?;
+        self.prepare_for_run(true, false)?;
+        self.dirty = true;
 
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let run_res = (|| -> Result<(), ReplayError> {
@@ -969,24 +1193,23 @@ impl ReplayExecutor {
                 "per-pass timing needs a replay device with the timestamp-query feature",
             ));
         }
-        self.reset_and_prepare()?;
+        let full_unskipped =
+            options.skip_pass_indices.is_empty() && options.skip_event_indices.is_empty();
+        self.prepare_for_run(options.steady, full_unskipped)?;
+        self.dirty = true;
 
         let closed_passes: Vec<_> = self.tape.closed_passes().into_iter().cloned().collect();
         let total_queries = (closed_passes.len() * 2) as u32;
-        let set_count = if total_queries == 0 {
-            0
-        } else {
-            total_queries.div_ceil(QUERIES_PER_SET)
-        };
-        let mut timing_sets: Vec<wgpu::QuerySet> = Vec::with_capacity(set_count as usize);
-        for s in 0..set_count {
-            let count = (total_queries - s * QUERIES_PER_SET).min(QUERIES_PER_SET);
-            timing_sets.push(self.device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("rhi-tape-replayer.timing.qs"),
-                ty: wgpu::QueryType::Timestamp,
-                count,
-            }));
+        if total_queries > 0 {
+            let need_realloc = self
+                .timing_cache
+                .as_ref()
+                .is_none_or(|c| c.total_queries != total_queries);
+            if need_realloc {
+                self.timing_cache = Some(CachedTimingResources::new(&self.device, total_queries));
+            }
         }
+        let timing_cache = self.timing_cache.take();
 
         let skipped_passes: HashSet<usize> = options.skip_pass_indices.iter().copied().collect();
         let skipped_events: HashSet<usize> = options.skip_event_indices.iter().copied().collect();
@@ -1055,11 +1278,12 @@ impl ReplayExecutor {
                     }
                 }
 
-                let ts_override = slot_by_begin.get(&event_idx).map(|&slot| {
+                let ts_override = slot_by_begin.get(&event_idx).and_then(|&slot| {
+                    let cache = timing_cache.as_ref()?;
                     let begin_q = (slot * 2) as u32;
                     let set_idx = (begin_q / QUERIES_PER_SET) as usize;
                     let local_begin = begin_q % QUERIES_PER_SET;
-                    (&timing_sets[set_idx], local_begin, local_begin + 1)
+                    Some((&cache.query_sets[set_idx], local_begin, local_begin + 1))
                 });
                 self.execute_event(&ev, event_idx as i64, ts_override)?;
 
@@ -1081,61 +1305,70 @@ impl ReplayExecutor {
             Ok(())
         })();
         let scope_res = self.check_validation_scope(scope, 0, "timedReplay", "submit");
-        exec_res?;
-        scope_res?;
+        if let Err(e) = exec_res {
+            self.timing_cache = timing_cache;
+            return Err(e);
+        }
+        if let Err(e) = scope_res {
+            self.timing_cache = timing_cache;
+            return Err(e);
+        }
 
         let period_ns = self.queue.get_timestamp_period() as f64;
         let mut out = Vec::with_capacity(8 + (total_queries as usize) * 8);
         out.extend_from_slice(&period_ns.to_le_bytes());
         if total_queries == 0 {
+            self.timing_cache = timing_cache;
             return Ok(out);
         }
 
+        let cache = timing_cache.unwrap();
         let byte_size = (total_queries as u64) * 8;
-        let resolve_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rhi-tape-replayer.timing.resolve"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rhi-tape-replayer.timing.readback"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
         let mut resolve_enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        for (s_idx, qs) in timing_sets.iter().enumerate() {
+        for (s_idx, qs) in cache.query_sets.iter().enumerate() {
             let first_slot = (s_idx as u32) * QUERIES_PER_SET;
             let count = (total_queries - first_slot).min(QUERIES_PER_SET);
-            resolve_enc.resolve_query_set(qs, 0..count, &resolve_buf, (first_slot as u64) * 8);
+            resolve_enc.resolve_query_set(
+                qs,
+                0..count,
+                &cache.resolve_buf,
+                (first_slot as u64) * 8,
+            );
         }
-        resolve_enc.copy_buffer_to_buffer(&resolve_buf, 0, &readback_buf, 0, byte_size);
+        resolve_enc.copy_buffer_to_buffer(&cache.resolve_buf, 0, &cache.readback_buf, 0, byte_size);
         self.queue.submit([resolve_enc.finish()]);
 
         let (tx, rx) = mpsc::channel();
-        readback_buf
-            .slice(..)
+        cache
+            .readback_buf
+            .slice(0..byte_size)
             .map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        for qs in timing_sets {
-            qs.destroy();
-        }
-        match rx.recv() {
+        let read_res = match rx.recv() {
             Ok(Ok(())) => {
-                let mapped = readback_buf.slice(..).get_mapped_range().map_err(|e| {
-                    ReplayError::readback_failed(format!("timing get_mapped_range failed: {e}"))
-                })?;
-                out.extend_from_slice(&mapped[..byte_size as usize]);
-                drop(mapped);
-                readback_buf.unmap();
-                resolve_buf.destroy();
-                readback_buf.destroy();
-                Ok(out)
+                let mapped = cache
+                    .readback_buf
+                    .slice(0..byte_size)
+                    .get_mapped_range()
+                    .map_err(|e| {
+                        ReplayError::readback_failed(format!("timing get_mapped_range failed: {e}"))
+                    });
+                match mapped {
+                    Ok(view) => {
+                        out.extend_from_slice(&view[..byte_size as usize]);
+                        drop(view);
+                        cache.readback_buf.unmap();
+                        Ok(out)
+                    }
+                    Err(e) => {
+                        cache.readback_buf.unmap();
+                        Err(e)
+                    }
+                }
             }
             Ok(Err(e)) => Err(ReplayError::readback_failed(format!(
                 "timing buffer map failed: {e}"
@@ -1143,7 +1376,9 @@ impl ReplayExecutor {
             Err(e) => Err(ReplayError::readback_failed(format!(
                 "timing channel closed: {e}"
             ))),
-        }
+        };
+        self.timing_cache = Some(cache);
+        read_res
     }
 
     fn execute_event(
@@ -3686,4 +3921,120 @@ fn parse_pipeline_constants(val: Option<&Value>) -> Vec<(String, f64)> {
     obj.iter()
         .filter_map(|(k, v)| v.as_f64().map(|f| (k.clone(), f)))
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_depth32_initial_data(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    seed_depth: &mut Option<SeedDepthPipeline>,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mips: u32,
+    bytes: &[u8],
+    layout: &forgeax_rhi_tape_recorder::texel_layout::TextureLayout,
+    ev_idx: i64,
+) -> Result<(), ReplayError> {
+    if seed_depth.is_none() {
+        *seed_depth = Some(SeedDepthPipeline::new(device));
+    }
+    let helper = seed_depth.as_ref().unwrap();
+    let upload = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rhi-tape-replayer.seed-depth.upload"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("rhi-tape-replayer.seed-depth.enc"),
+    });
+    for sub in &layout.slices {
+        let sub_bytes = &bytes[sub.byte_offset..sub.byte_offset + sub.byte_length];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &upload,
+                mip_level: sub.mip,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: sub.layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            sub_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sub.width * 4),
+                rows_per_image: Some(sub.height),
+            },
+            wgpu::Extent3d {
+                width: sub.width,
+                height: sub.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let src_view = upload.create_view(&wgpu::TextureViewDescriptor {
+            label: None,
+            format: None,
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: None,
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: sub.mip,
+            mip_level_count: Some(1),
+            base_array_layer: sub.layer,
+            array_layer_count: Some(1),
+        });
+        let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: None,
+            format: None,
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: None,
+            aspect: wgpu::TextureAspect::DepthOnly,
+            base_mip_level: sub.mip,
+            mip_level_count: Some(1),
+            base_array_layer: sub.layer,
+            array_layer_count: Some(1),
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &helper.bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&src_view),
+            }],
+        });
+        let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &dst_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&helper.pipeline);
+        rpass.set_bind_group(0, &bg, &[]);
+        rpass.draw(0..3, 0..1);
+    }
+    queue.submit([enc.finish()]);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    upload.destroy();
+    let _ = ev_idx;
+    Ok(())
 }

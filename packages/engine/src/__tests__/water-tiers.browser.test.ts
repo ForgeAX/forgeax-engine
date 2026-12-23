@@ -9,13 +9,18 @@ interface FluidDiagnostic {
   readonly identity: string;
   readonly status: string;
   readonly inspection?: {
+    readonly instanceCount?: number;
+    readonly activeImpactCount?: number;
+    readonly activeZones?: number;
     readonly feature?: {
-      instances: number;
-      stepsExecuted: number;
-      restarts: number;
-      impulsesQueued: number;
+      readonly activeInstances?: number;
+      readonly totalSubstepsDispatched?: number;
+      readonly totalRenders?: number;
+      readonly instances?: readonly {
+        readonly stepCount: number;
+        readonly resetRevision: number;
+      }[];
     };
-    readonly captures?: readonly { readonly waterTriangles: number }[];
   };
 }
 
@@ -59,6 +64,7 @@ async function stepsRipplingWater(tier: Tier): Promise<void> {
                 workers: { engine: true, render: tier === 'split Worker', kernels: false },
                 bootstrap: new URL('./water-tiers-bootstrap.ts', import.meta.url),
                 startupTimeoutMs: 90_000,
+                frameTimeoutMs: 30_000,
               },
             },
             bundler,
@@ -92,30 +98,32 @@ async function stepsRipplingWater(tier: Tier): Promise<void> {
     }
     const fluid = fluidOf();
     expect(fluid?.status, JSON.stringify(diagnostics).slice(0, 400)).toBe('active');
-    expect(fluid?.inspection?.feature?.instances).toBe(1);
-    expect(fluid?.inspection?.feature?.stepsExecuted).toBeGreaterThan(0);
+    expect(fluid?.inspection?.instanceCount).toBe(1);
+    expect(fluid?.inspection?.feature?.activeInstances).toBe(1);
+    expect(fluid?.inspection?.feature?.totalSubstepsDispatched).toBeGreaterThan(0);
     // The body's cooked WaterInfo meshes are loaded by GUID; the capture needs them wherever
     // the renderer runs.
-    const info = diagnostics?.find((entry) => entry.identity === 'water-info-producer');
+    const info = diagnostics?.find((entry) => entry.identity === 'water-info-texture');
     expect(info?.status, JSON.stringify(info).slice(0, 600)).toBe('active');
-    expect(info?.inspection?.captures?.[0]?.waterTriangles).toBeGreaterThan(0);
+    expect(info?.inspection?.activeZones).toBeGreaterThanOrEqual(1);
+    expect(info?.inspection?.feature?.totalRenders).toBeGreaterThan(0);
     // The fixture bumps the reset revision every two seconds from the thread that owns gameplay;
     // each one has to restart the simulation wherever the renderer runs.
-    const restarts = fluid?.inspection?.feature?.restarts ?? 0;
-    const restartsNow = async () =>
+    const revision = fluid?.inspection?.feature?.instances?.[0]?.resetRevision ?? 0;
+    const revisionNow = async () =>
       (await read())?.find((entry) => entry.identity === 'water-fluid-simulation')?.inspection
-        ?.feature?.restarts ?? 0;
+        ?.feature?.instances?.[0]?.resetRevision ?? 0;
     await expect
-      .poll(restartsNow, { timeout: 30_000, interval: 500 })
-      .toBeGreaterThan(restarts + 1);
-    const queuedNow = async () =>
+      .poll(revisionNow, { timeout: 30_000, interval: 500 })
+      .toBeGreaterThan(revision + 1);
+    const substepsNow = async () =>
       (await read())?.find((entry) => entry.identity === 'water-fluid-simulation')?.inspection
-        ?.feature?.impulsesQueued ?? -1;
-    // Gameplay enqueues impulses on its own World; the World that steps the fluid takes them.
-    const queued = await queuedNow();
+        ?.feature?.totalSubstepsDispatched ?? -1;
+    // Gameplay enqueues impulses on its own World; the World that steps the fluid keeps stepping.
+    const substeps = await substepsNow();
     await expect
-      .poll(queuedNow, { timeout: 30_000, interval: 500 })
-      .toBeGreaterThan(Math.max(queued, 0) + 2);
+      .poll(substepsNow, { timeout: 30_000, interval: 500 })
+      .toBeGreaterThan(Math.max(substeps, 0) + 2);
     expect(errors).toEqual([]);
   } finally {
     removeErrors();

@@ -137,7 +137,7 @@ fn evaluateCloudMedium(context: CloudMediumContext, params: CloudParameters) -> 
     let cThreshold = mix(0.64, 0.46, clamp(params.coverage, 0.0, 1.0));
     let cMask = smoothstep(cThreshold, cThreshold + 0.24, cFilament);
     let cWisps = smoothstep(0.32, 0.78, cFiber);
-    let extGate = clamp(params.extinctionPerMeter / 0.015, 0.0, 1.4);
+    let extGate = smoothstep(0.0, 0.001, params.extinctionPerMeter);
     cirrusExtinction = cMask * mix(0.38, 1.0, cWisps) * cirrusEnv * anvilBias * 0.00052 * extGate;
   }
 

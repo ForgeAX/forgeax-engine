@@ -31,6 +31,8 @@ import {
 } from './cluster-lod-raster-wgsl.js';
 import { CLUSTER_LOD_DRAW_PAIR_BYTES } from './cluster-lod-types.js';
 
+export { classifyClusterRasterBounds } from './cluster-lod-fine-raster.js';
+
 const vertex = 1,
   fragment = 2,
   compute = 4;
@@ -148,7 +150,14 @@ const faceBits = RENDER_STATE_CULL_BACK | RENDER_STATE_CULL_FRONT | RENDER_STATE
 function batchLayout(view: ClusterLodPreparedViewPlan, index: number, first: number) {
   const batch = view.dispatches[index],
     initial = view.draws[first];
-  if (!batch || !initial || !batch.hierarchyTraverse || batch.reuseSelection) return;
+  if (
+    !batch ||
+    !initial ||
+    !batch.hierarchyTraverse ||
+    batch.hierarchyTraverse.compactReferences ||
+    batch.reuseSelection
+  )
+    return;
   const state = initial.renderStateBits & faceBits;
   if (state & RENDER_STATE_CULL_FRONT) return;
   for (let i = 0; i < batch.batchSize; i++) {

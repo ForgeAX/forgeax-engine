@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
+  ANTIALIAS_TAA,
   Camera,
   CameraView,
   CubeCamera,
@@ -283,7 +284,8 @@ it.each([
     await observe('before');
     expect(renderer.inspect().reflectionProbes.activeCount).toBe(3);
     if (cubeIntent === 0) {
-      for (const camera of cameras) world.set(camera, Camera, { antialias: 3 }).unwrap();
+      for (const camera of cameras)
+        world.set(camera, Camera, { antialias: ANTIALIAS_TAA }).unwrap();
       for (let frame = 0; frame < historyFrames; frame++) await draw();
       expect(renderer.inspect().temporal.resources.activeBytes).toBeGreaterThan(0);
       const historyCapture = recorder.captureFrame();

@@ -233,6 +233,11 @@ export type StandardProfile = {
           readonly shadowTargetPixelsPerEdge?: number;
           readonly maxShadowInstances?: number;
           readonly reuseShadowCuts?: boolean;
+          readonly splitSelectionCut?: boolean | undefined;
+          readonly profileSelection?: boolean | undefined;
+          readonly pooledIndexBytesPerRow?: number | undefined;
+          readonly shareTierIndexHeadroom?: boolean | undefined;
+          readonly compactVisibleReferences?: boolean | undefined;
           readonly twoPassOcclusion?: boolean | undefined;
           readonly gpuTraversalMode?: ClusterLodGpuTraversalMode;
           readonly motionHistoryMode?: ClusterLodMotionHistoryMode;
@@ -251,6 +256,8 @@ export type StandardProfile = {
     readonly forwardShadowViewFade?: true;
     readonly forwardShadowSpotFilter?: 'gather';
     readonly subsurfaceQuality?: 'low' | 'high';
+    /** Default camera antialiasing code when Camera.antialias is ANTIALIAS_INHERIT (-1). */
+    readonly defaultAntialias?: number | undefined;
     /** Opt-in WebGPU multi-level Virtual Shadow Map with a shared dirty-page cache, exclusive with directional CSM. */
     readonly virtualShadowMap?: boolean | import('../../core-index.js').VirtualShadowMapOptions;
     readonly gi?: StandardGiProfile | undefined;

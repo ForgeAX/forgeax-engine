@@ -10,6 +10,7 @@ import {
   CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES,
   CLUSTER_LOD_VISIBLE_RECORD_BYTES,
   type ClusterLodAssetTables,
+  type ClusterLodGpuBatchReadback,
   evaluateClusterLodHierarchyFilterCpu,
   extractFrustumPlanes,
   packClusterLodHzbUniform,
@@ -323,6 +324,9 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
         readonly eye: readonly [number, number, number];
         readonly target: readonly [number, number, number];
         readonly meshKey?: string;
+        readonly compact?: boolean;
+        readonly pooledIndexBytesPerRow?: number;
+        readonly shareTierIndexHeadroom?: boolean;
         readonly tierSafetyMultiplier?: number;
         readonly ortho?: boolean;
         readonly overrideProjectedScale?: number;
@@ -346,6 +350,11 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
             clusterLod: {
               enabled: true,
               gpuTraversalMode: 'hierarchy-frustum',
+              twoPassOcclusion: args.compact,
+              compactVisibleReferences: args.compact,
+              pooledIndexBytesPerRow: args.pooledIndexBytesPerRow,
+              shareTierIndexHeadroom: args.shareTierIndexHeadroom,
+              splitSelectionCut: args.compact,
               tierSafetyMultiplier: args.tierSafetyMultiplier,
               targetPixelsPerEdge: 1.5,
               ...(args.overrideProjectedScale !== undefined
@@ -573,6 +582,27 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
       );
 
       // A stride change must not retain all the old batches for two more frames.
+      const wideIB = draw?.selectedIndexBuffer;
+      for (const compact of [true, false]) {
+        const switched = await runView({
+          compact,
+          meshKey: 't04.wide',
+          tierSafetyMultiplier: 5,
+          eye: [0, 0, 80],
+          target: [0, 0, 0],
+          overrideProjectedScale: 0.5,
+          objects: [{ entityId: 2, world: translationMat4(0, 0, 0) }],
+        });
+        expect(renderer.getClusterLodMainDraws()[0]?.selectedIndexBuffer).toBe(wideIB);
+        expect(switched.gpu?.views[0]?.batches[0]?.compactReferences).toBe(compact);
+        expect(switched.gpu?.views[0]?.batches[0]?.deferredExpansion).toBe(false);
+        expect(switched.gpu?.submittedIndices).toBe(wideRes.gpu?.submittedIndices);
+        expect(switched.diag?.views[0]?.viewBatchBufferBytes).toBe(
+          (wideRes.diag?.views[0]?.viewBatchBufferBytes ?? 0) -
+            (compact ? wide.tables.clusterCount * 12 : 0),
+        );
+      }
+
       const largeView = await runView({
         meshKey: 't04.wide',
         tierSafetyMultiplier: 16,
@@ -602,6 +632,98 @@ describe('Stage 1C GPU traversal (T04), two-pass Reverse-Z HZB (T05), and direct
           (largeView.diag?.views[0]?.viewBatchBufferBytes ?? 0) +
           CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES,
       );
+      const shared = (pooledIndexBytesPerRow?: number, rows = 10, shareTierIndexHeadroom = false) =>
+        runView({
+          meshKey: 't04.wide',
+          compact: true,
+          pooledIndexBytesPerRow,
+          shareTierIndexHeadroom,
+          tierSafetyMultiplier: 5,
+          eye: [0, 0, 80],
+          target: [0, 0, 0],
+          overrideProjectedScale: 0.5,
+          objects: Array.from({ length: rows }, (_, i) => ({
+            entityId: i + 2,
+            world: translationMat4(0, 0, -i),
+          })),
+        });
+      const fixed = await shared();
+      const length = wide.tables.fallbackIndices.length;
+      async function checkTierHeadroom() {
+        const rowBudget = 16 * 1024 * 1024;
+        const original = await shared(rowBudget);
+        const originalDraw = original.gpu?.views[0]?.batches[0]?.instances?.[0]?.mainDraw;
+        expect(originalDraw?.pooledIndexCapacity).toBeUndefined();
+        const stride = originalDraw?.outputCapacity ?? 0;
+        const tierPool = await shared(rowBudget, 10, true);
+        const tierChunks = tierPool.gpu?.views[0]?.batches ?? [];
+        expectPooledRanges(tierChunks);
+        expect(tierPool.gpu?.submittedIndices).toBe(10 * length);
+        expect(tierPool.gpu?.fallbackInstances).toBe(0);
+        const expected = stride + 9 * Math.ceil(stride / 5);
+        expect(tierChunks[0]?.instances?.[0]?.mainDraw?.pooledIndexCapacity).toBe(expected);
+        expect(
+          (original.diag?.views[0]?.viewBatchBufferBytes ?? 0) -
+            (tierPool.diag?.views[0]?.viewBatchBufferBytes ?? 0),
+        ).toBe((10 * stride - expected) * 4 - 160);
+        // A full chunk and a singleton tail keep the original split. Only the
+        // former has headroom to share.
+        const mixed = await shared(rowBudget, 22, true);
+        const mixedChunks = mixed.gpu?.views[0]?.batches ?? [];
+        expect(mixedChunks.map((b) => b.instanceCount)).toEqual([21, 1]);
+        expect(mixedChunks[0]?.instances?.[0]?.mainDraw?.pooledIndexCapacity).toBeDefined();
+        expect(mixedChunks[1]?.instances?.[0]?.mainDraw?.pooledIndexCapacity).toBeUndefined();
+        expectPooledRanges(mixedChunks);
+        expect(mixed.gpu?.submittedIndices).toBe(22 * length);
+        expect(mixed.gpu?.fallbackInstances).toBe(0);
+      }
+      await checkTierHeadroom();
+      const packed = await shared(length * 4);
+      expect(packed.gpu?.submittedIndices).toBe(10 * length);
+      expect(packed.gpu?.fallbackInstances).toBe(0);
+      expect(packed.diag?.views[0]?.viewBatchBufferBytes).toBeLessThan(
+        fixed.diag?.views[0]?.viewBatchBufferBytes ?? 0,
+      );
+      const slots = packed.gpu?.views[0]?.batches[0]?.instances;
+      expect(slots?.map((x) => x.selectedFirstIndex)).toEqual(
+        Array.from({ length: 10 }, (_, i) => i * length),
+      );
+      expect(slots?.[0]?.mainDraw?.pooledIndexCapacity).toBe(10 * length);
+      expect(slots?.every((s) => s.pooledReservedIndices === length)).toBe(true);
+      expect(
+        (fixed.diag?.views[0]?.viewBatchBufferBytes ?? 0) -
+          (packed.diag?.views[0]?.viewBatchBufferBytes ?? 0),
+      ).toBe(10 * ((draw?.outputCapacity ?? 0) * 4 - length * 4 - 16));
+      const short = await shared(length * 4 - 4, 10, true);
+      expect(short.gpu?.submittedIndices).toBe(9 * length);
+      expect(short.gpu?.fallbackIndices).toBe(length);
+      const rejected = short.gpu?.views[0]?.batches[0]?.instances?.[9];
+      expect(rejected?.failedFlag).toBe(2);
+      expect(rejected?.pooledReservedIndices).toBe(0);
+      expect(rejected?.selectedIndexCount).toBe(0);
+      expect(rejected?.fallbackIndexCount).toBe(length);
+      const multi = await shared(3_000_000, 24);
+      const chunks = multi.gpu?.views[0]?.batches ?? [];
+      expect(new Set(chunks.map((chunk) => chunk.batchKey)).size).toBeGreaterThan(1);
+      expectPooledRanges(chunks);
+      expect(multi.gpu?.submittedIndices).toBe(24 * length);
+      expect(multi.gpu?.fallbackInstances).toBe(0);
+      for (const chunk of chunks) {
+        expect(chunk.instances).toHaveLength(chunk.instanceCount);
+        expect(chunk.submittedIndices).toBe(chunk.instanceCount * length);
+        expect(chunk.instances?.[0]?.mainDraw?.pooledIndexCapacity).toBeDefined();
+        for (const slot of chunk.instances ?? []) {
+          expect(slot.pooledReservedIndices).toBe(length);
+          expect(slot.selectedIndexCount).toBe(length);
+          expect(slot.failedFlag).toBe(0);
+        }
+        expect(chunk.instances?.map((s) => s.selectedFirstIndex)).toEqual(
+          chunk.instances?.map((_, i) => i * length),
+        );
+      }
+      const restored = await shared();
+      expect(restored.gpu?.submittedIndices).toBe(fixed.gpu?.submittedIndices);
+      expect(restored.gpu?.fallbackInstances).toBe(0);
     } finally {
       renderer.dispose();
       kernel.dispose();
@@ -1114,7 +1236,28 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32> 
   }, 60_000);
 });
 
-it('uses submitted depth to defer static clusters, retests disocclusion and restores paired commands', async () => {
+function expectPooledRanges(batches: readonly ClusterLodGpuBatchReadback[]) {
+  for (const batch of batches) {
+    let cursor = 0;
+    for (const slot of batch.instances ?? []) {
+      const cap = slot.mainDraw?.pooledIndexCapacity;
+      if (cap === undefined) continue;
+      const grant = slot.pooledReservedIndices ?? -1;
+      expect(grant).toBeGreaterThanOrEqual(slot.selectedIndexCount);
+      if (grant > 0) expect(slot.selectedFirstIndex).toBe(cursor);
+      cursor += grant;
+      expect(cursor).toBeLessThanOrEqual(cap);
+    }
+  }
+}
+
+it('uses submitted depth to defer static clusters, retests disocclusion and restores paired commands', () =>
+  verifySubmittedDepth(false));
+
+it('uses submitted depth and restores paired commands before Deferred GBuffer', () =>
+  verifySubmittedDepth(true));
+
+async function verifySubmittedDepth(deferredPath: boolean) {
   const kernel = await createOwnedHeadlessKernel();
   const renderer = KernelStandardSceneRenderer.create(kernel, {
     headless: true,
@@ -1154,8 +1297,11 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
     const back = translationMat4(0, 0, 0);
     const front = translationMat4(0, 0, 7);
     front[0] = front[5] = front[10] = 4;
+    let pooledIndexBytesPerRow: number | undefined;
+    let splitSelectionCut = false;
     let ticket = 9000;
     let historyVersion = 0;
+    let outputCapacityOverride: number | undefined;
     type Mode = 'lookUp' | 'reactive' | 'animated' | 'invalid' | 'moving';
     const sample = async (
       wall: boolean,
@@ -1205,7 +1351,8 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
         .renderCompositeFrame({
           width: 129,
           height: 129,
-          mrtGBuffer: true,
+          deferredPath,
+          mrtGBuffer: !deferredPath,
           lights: [],
           camera: {
             position: [0, 0, 10],
@@ -1222,6 +1369,10 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
             enabled: true,
             gpuTraversalMode: 'hierarchy-frustum',
             twoPassOcclusion: enabled,
+            compactVisibleReferences: enabled,
+            pooledIndexBytesPerRow: enabled ? pooledIndexBytesPerRow : undefined,
+            splitSelectionCut,
+            outputCapacityOverride,
             motionHistoryMode: 'rigid-transform',
             maxVisibleClustersOverride: cap,
           },
@@ -1255,12 +1406,15 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
       expect(slots.map((s) => s.mainDraw?.objectId).sort()).toEqual(
         draws.map((d) => d.objectId).sort(),
       );
+      expectPooledRanges(main.batches);
       expect(passes).toContain('standard-gbuffer');
+      if (deferredPath) expect(passes).toContain('standard-deferred-lighting');
       for (const slot of slots) {
         const route = slot.mainDraw;
         if (!route) throw new Error('Missing cluster draw attribution');
         for (const encoded of [route.selectedPasses, route.fallbackPasses]) {
-          expect(encoded).toContain('forward');
+          if (deferredPath) expect(encoded).not.toContain('forward');
+          else expect(encoded).toContain('forward');
           expect(encoded).toContain('gbuffer');
           expect(encoded.some((p) => p === 'depth' || p === 'velocity')).toBe(true);
         }
@@ -1272,6 +1426,10 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
       }
       expect(errors).toEqual([]);
       return {
+        pooled: slots.some((s) => s.mainDraw?.pooledIndexCapacity !== undefined),
+        compact: main.batches.every((b) => b.compactReferences),
+        deferred: main.batches.every((b) => b.deferredExpansion),
+        records: slots.reduce((n, s) => n + (s.visibleRecordCount ?? 0), 0),
         eligible: slots.filter((s) => s.mainDraw?.hzbEligible).length,
         velocityDepthWord,
         motion,
@@ -1291,19 +1449,84 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
     expect(equalBytes(cold.pixels, full.pixels)).toBe(true);
     expect(full.passes).toContain('cluster-lod-hzb-history');
     expect(full.passes).not.toContain('cluster-lod-hzb-retest');
+    // A fully hidden slot must stay untouched, even when its unoccluded cut
+    // would fit. Check the actual storage, not just the final indirect count.
+    const backDraw = renderer.getClusterLodMainDraws().find((d) => d.objectId === full.ids[0]);
+    if (!backDraw || !kernel.assets.beginReadBuffer || !kernel.assets.pollReadBuffer)
+      throw new Error('Missing back draw readback');
+    const offset = backDraw.selectedFirstIndex * 4;
+    const bytes = new Uint8Array(backDraw.outputCapacity * 4).fill(255);
+    kernel.assets.writeBuffer(backDraw.selectedIndexBuffer, offset, bytes).unwrap();
+    // Change only the pass boundary while the previous depth is live.
+    splitSelectionCut = true;
     const hidden = await sample(true, 'other');
+    const splitPasses = [
+      'cluster-lod-select/main/cut',
+      'cluster-lod-select/main/traverse-emit-finish',
+    ];
+    expect(hidden.passes.filter((name) => name.startsWith('cluster-lod-select'))).toEqual(
+      splitPasses,
+    );
+    expect(hidden.passes.indexOf('cluster-lod-hzb-main')).toBeGreaterThan(
+      hidden.passes.indexOf('cluster-lod-select/main/traverse-emit-finish'),
+    );
+    if (deferredPath) {
+      const order = [
+        'cluster-lod-hzb-main',
+        'standard-depth-prepass',
+        'cluster-lod-hzb-retest',
+        'cluster-lod-depth-recovery',
+        'cluster-lod-hzb-finalize',
+        'standard-depth-velocity',
+        'cluster-lod-hzb-history',
+        'standard-gbuffer',
+        'standard-deferred-lighting',
+      ];
+      expect(hidden.passes.filter((name) => order.includes(name))).toEqual(order);
+    }
+    const current = renderer.getClusterLodMainDraws().find((d) => d.objectId === full.ids[0]);
+    expect(current?.selectedIndexBuffer).toBe(backDraw.selectedIndexBuffer);
+    expect(current?.selectedFirstIndex).toBe(offset / 4);
+    const read = kernel.assets.beginReadBuffer(backDraw.selectedIndexBuffer, offset + bytes.length);
+    if (read === undefined) throw new Error('Missing index ticket');
+    const deadline = performance.now() + 5000;
+    let data = kernel.assets.pollReadBuffer(read);
+    while (!data) {
+      if (performance.now() > deadline) throw new Error('Index read timed out');
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      data = kernel.assets.pollReadBuffer(read);
+    }
+    const written = new Uint32Array(data.slice(offset).buffer).filter(
+      (x) => x !== 0xffffffff,
+    ).length;
+    expect(bytes.length).toBeGreaterThan(0);
+    expect(written).toBe(0);
     expect(hidden.passes).toContain('cluster-lod-depth-recovery');
     expect(hidden.selected).toBeLessThan(full.selected);
+    expect(hidden.compact).toBe(true);
+    expect(hidden.deferred).toBe(true);
+    expect(full.deferred).toBe(false);
+    expect(hidden.records).toBeGreaterThan(0);
+    expect(hidden.records).toBe(full.records);
     expect(hidden.eligible).toBe(2);
     expect(full.eligible).toBe(0);
     expect(equalBytes(hidden.pixels, full.pixels)).toBe(true);
     const cleared = await sample(false, 'other');
     expect(cleared.passes).toContain('cluster-lod-depth-recovery');
     expect(source.getObjectId(101)).toBeUndefined();
+    expect(cleared.passes.filter((name) => name.startsWith('cluster-lod-select'))).toEqual(
+      splitPasses,
+    );
+    splitSelectionCut = false;
     const open = await sample(false, 'other');
+    expect(open.passes.filter((name) => name.startsWith('cluster-lod-select'))).toEqual([
+      'cluster-lod-select',
+    ]);
     expect(cleared.selected).toBeGreaterThan(0);
     expect(cleared.selected).toBe(open.selected);
     expect(equalBytes(cleared.pixels, open.pixels)).toBe(true);
+    // Switch allocation with live history, then exercise reentry, disocclusion and overflow.
+    pooledIndexBytesPerRow = 256;
     const turned = await sample(false, 'other', undefined, true, 6);
     expect(turned.passes).toContain('cluster-lod-depth-recovery');
     const returned = await sample(false, 'other');
@@ -1347,6 +1570,7 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
     const lookUp = () => sampleMode(true, 'lookUp');
     await lookUp();
     const hiddenAgain = await sample(true, 'other');
+    expect(hiddenAgain.pooled).toBe(true);
     expect(hiddenAgain.backCutChanged).toBe(true);
     expect(hiddenAgain.fallback).toBe(0);
     expect(hiddenAgain.passes).toContain('cluster-lod-hzb-retest');
@@ -1356,6 +1580,7 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
     // Remove the wall during the same turn. The reentered row still writes
     // invalid velocity, but current depth must restore every visible index.
     const revealed = await sample(false, 'other');
+    expect(revealed.pooled).toBe(true);
     expect(revealed.backCutChanged).toBe(true);
     expect(revealed.fallback).toBe(0);
     expect(revealed.selected).toBe(open.selected);
@@ -1365,7 +1590,20 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
     // Static depth resumes on the following frame without a velocity write.
     const again = await sample(false, 'other');
     expect(again.velocityDepthWord).toBe(0);
+    outputCapacityOverride = open.selected - 1;
+    const insufficient = await sample(false, 'other');
+    expect(insufficient.deferred).toBe(true);
+    expect(insufficient.fallback).toBe(tables.fallbackIndices.length);
+    expect(insufficient.selected).toBe(0);
+    expect(equalBytes(insufficient.pixels, open.pixels)).toBe(true);
+    outputCapacityOverride = open.selected;
+    const exact = await sample(false, 'other');
+    expect(exact.deferred).toBe(true);
+    expect(exact.selected).toBe(open.selected);
+    expect(exact.fallback).toBe(0);
+    outputCapacityOverride = undefined;
     const overflow = await sample(false, 'other', 1);
+    expect(overflow.deferred).toBe(true);
     expect(overflow.fallback).toBe(tables.fallbackIndices.length);
     expect(overflow.selected).toBe(0);
     expect(equalBytes(overflow.pixels, open.pixels)).toBe(true);
@@ -1375,6 +1613,7 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
     expect(equalBytes(recovered.pixels, open.pixels)).toBe(true);
     for (const mode of ['moving', 'reactive', 'animated', 'invalid'] as const) {
       const visible = await sampleMode(false, mode);
+      expect(visible.deferred).toBe(false);
       expect(visible.selected).toBe(open.selected);
       expect(equalBytes(visible.pixels, open.pixels)).toBe(true);
       if (mode === 'invalid') expect(visible.velocityDepthWord).toBe(0xffffffff);
@@ -1406,4 +1645,4 @@ it('uses submitted depth to defer static clusters, retests disocclusion and rest
     renderer.dispose();
     kernel.dispose();
   }
-});
+}

@@ -125,6 +125,8 @@ fn __FX_TPL_18__(in: VsOut) -> __FX_TPL_19__ {
   var colored_sss_preintegrated = false;
   var colored_sss_color = vec3<f32>(0.0);
   var colored_sss_opacity = 0.0;
+  var clearcoat_factor = 0.0;
+  var clearcoat_rough = 0.045;
   if (is_compact) {
     let a_word = packed_normal.x;
     n = decodeStandardGBufferNormal(vec2<u32>(a_word, 0u)).xyz;
@@ -146,6 +148,10 @@ fn __FX_TPL_18__(in: VsOut) -> __FX_TPL_19__ {
     let custom_d = ctx_words.r;
     if (compact_shading_model == COMPACT_SUBSURFACE_PROFILE) {
       sss_profile = custom_d;
+    } else if (compact_shading_model == COMPACT_CLEAR_COAT) {
+      let cc_u = unpack4x8unorm(custom_d);
+      clearcoat_factor = cc_u.x;
+      clearcoat_rough = clamp(cc_u.y, 0.04, 1.0);
     } else if (compact_shading_model == COMPACT_TWO_SIDED_FOLIAGE) {
       diffuse_trans = decodeCompactDiffuseTransmission(b_word, custom_d);
       is_ue5_foliage = ((b_word >> 24u) & COMPACT_TWO_SIDED_FOLIAGE_UE5_BIT) != 0u;
@@ -186,6 +192,10 @@ fn __FX_TPL_18__(in: VsOut) -> __FX_TPL_19__ {
       colored_sss_preintegrated = (packed_normal.y & STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT) != 0u;
       colored_sss_color = sss_u.rgb * sss_u.rgb;
       colored_sss_opacity = sss_u.a;
+    } else if ((packed_normal.y & (STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT | STANDARD_GBUFFER_CLEAR_COAT_BIT)) == STANDARD_GBUFFER_CLEAR_COAT_BIT) {
+      let cc_u = unpack4x8unorm(ctx_words.g);
+      clearcoat_factor = cc_u.x;
+      clearcoat_rough = clamp(cc_u.y, 0.04, 1.0);
     } else {
       sss_profile = ctx_words.g;
       diffuse_trans = decodeStandardDiffuseTransmission(packed_normal.y, ctx_words.g);
@@ -390,14 +400,50 @@ __FX_TPL_28__
     if (kind == 3u || (light.direction_intensity.w > 0.0 && (atten > 0.0 || (colored_sss_active && !colored_sss_preintegrated)))) {
       let light_mod = kernel_light_modulation(i, light, world_pos);
       if (kind == 3u) {
-        direct_area = direct_area + rect_color * light_mod;
+        var rect_vis = 1.0;
+        if (recv_shadow && (light.flags_meta.y & 1u) != 0u && u_view.light_meta.y != 0u) {
+          let r_slot = spot_shadow_for(i);
+          if (r_slot >= 0) {
+            let r_to = light.position_range.xyz - world_pos;
+            let r_dir = r_to * inverseSqrt(max(dot(r_to, r_to), 1e-8));
+            let rp = sample_spot_shadow_pcf(u32(r_slot), world_pos, geom_n, r_dir, u_view.ground_color_bias.w, 0.04, in.pos.xy);
+            if (rp.y > 0.5) {
+              rect_vis = rp.x;
+            }
+          }
+        }
+        direct_area = direct_area + rect_color * light_mod * rect_vis;
       } else if (any(light_mod > vec3<f32>(0.0))) {
         let unshadowed_radiance = light.color_outer_cos.rgb * light.direction_intensity.w * light_mod * dir_solar_trans;
         let radiance = unshadowed_radiance * atten;
         if (atten > 0.0) {
           let brdf = eval_pbr_brdf_split(n, v, l, spec_l, spec_energy, f0, spec_f90, roughness, ndotv, ms_comp, kd_f0_d, kd_one_minus_m);
-          direct_diff_irr = direct_diff_irr + brdf.diffuse_irr * radiance;
-          direct_spec = direct_spec + brdf.specular * radiance;
+          var cc_atten = 1.0;
+          var cc_spec_rad = vec3<f32>(0.0);
+          if (clearcoat_factor > 0.0) {
+            let cc_ndl = max(dot(n, l), 0.0);
+            if (cc_ndl > 0.0) {
+              let cc_h_raw = v + spec_l;
+              let cc_h_len2 = dot(cc_h_raw, cc_h_raw);
+              if (cc_h_len2 > 1e-8) {
+                let cc_h = cc_h_raw * inverseSqrt(cc_h_len2);
+                let cc_ndh = max(dot(n, cc_h), 0.0);
+                let cc_vdh = max(dot(v, cc_h), 0.0);
+                let cc_a = max(clearcoat_rough * clearcoat_rough, 0.0016);
+                let cc_a2 = cc_a * cc_a;
+                let cc_denom = cc_ndh * cc_ndh * (cc_a2 - 1.0) + 1.0;
+                let cc_d = cc_a2 / max(PI * cc_denom * cc_denom, 1e-7);
+                let cc_vis = 0.25 / max(cc_vdh * cc_vdh, 1e-4);
+                let cc_om = 1.0 - cc_vdh;
+                let cc_f5 = cc_om * cc_om * cc_om * cc_om * cc_om;
+                let cc_f = 0.04 + 0.96 * cc_f5;
+                cc_atten = 1.0 - clearcoat_factor * cc_f;
+                cc_spec_rad = vec3<f32>(clearcoat_factor * cc_f * cc_d * cc_vis * cc_ndl * spec_energy) * radiance;
+              }
+            }
+          }
+          direct_diff_irr = direct_diff_irr + brdf.diffuse_irr * (radiance * cc_atten);
+          direct_spec = direct_spec + brdf.specular * (radiance * cc_atten) + cc_spec_rad;
           if (transmits) {
             let thin_t = deferred_thin_surface_transmission(dot(n, l), dot(v, l), is_ue5_foliage);
             direct_trans = direct_trans + trans_albedo * thin_t * radiance;
@@ -446,10 +492,8 @@ __FX_TPL_28__
   let _def_off_s = saturate(1.0 - _r2);
   let r_dir = normalize(mix(n, reflect(-v, n), _def_off_s * (sqrt(_def_off_s) + _r2)));
   let _rp_def = eval_scene_reflection_probes(world_pos, r_dir, roughness);
-  // Match planar-reflection-composite.wgsl: G-Buffer roughness floor is 0.045; treat at or below floor as exact mirror.
-  let _planar_glossy_roughness = select(roughness, 0.0, roughness <= 0.045);
   let planar_refl = samplePlanarReflection(
-    u_planar_reflection, t_planar_reflection, s_env_cube, world_pos, n, v, _planar_glossy_roughness,
+    u_planar_reflection, t_planar_reflection, s_env_cube, world_pos, n, v, roughness,
   );
   if (has_env) {
     let ibl_scale = u_view.env_meta.x;
@@ -487,7 +531,12 @@ __FX_TPL_28__
       env_irr_raw = max(_sh_a + _sh_b + u_view.env_sky_sh[6].xyz * _sh_diff, vec3<f32>(0.0)) * ibl_scale;
     }
     let env_irr = select(mix(env_irr_raw, probe_irr, probe_blend), vec3<f32>(0.0), _lumen_op_gi);
-    indirect_specular = env_rad * _single * _spec_ao + env_irr * _multi * ao;
+    var _spec_irr = env_irr;
+    if (_rp_def.a > 0.0 && metallic > 0.0 && !_lumen_op_gi && probe_blend < 0.999) {
+      let _rp_diff = eval_scene_reflection_probes(world_pos, n, 1.0);
+      _spec_irr = mix(_spec_irr, _rp_diff.rgb, _rp_def.a * (1.0 - probe_blend) * metallic);
+    }
+    indirect_specular = env_rad * _single * _spec_ao + _spec_irr * _multi * ao;
     // UE 5.8 ReflectionEnvironmentPixelShader.usf: SH/cubemap sky diffuse replaces fallback hemisphere fill (never double-count).
     indirect_diff_irr = _kd * env_irr * ao;
     if (transmits && !_lumen_op_gi) {
@@ -524,7 +573,12 @@ __FX_TPL_28__
         solid_rad = planar_refl.rgb;
       }
       let _solid_irr = select(base_hemi_irr, vec3<f32>(0.0), _lumen_op_gi);
-      indirect_specular = solid_rad * _single * _spec_ao + _solid_irr * _multi * ao;
+      var _solid_spec_irr = _solid_irr;
+      if (_rp_def.a > 0.0 && metallic > 0.0 && !_lumen_op_gi && probe_blend < 0.999) {
+        let _rp_diff = eval_scene_reflection_probes(world_pos, n, 1.0);
+        _solid_spec_irr = mix(_solid_spec_irr, _rp_diff.rgb, _rp_def.a * (1.0 - probe_blend) * metallic);
+      }
+      indirect_specular = solid_rad * _single * _spec_ao + _solid_spec_irr * _multi * ao;
     }
     if (transmits && !_lumen_op_gi) {
       let back_hemi = mix(u_view.ground_color_bias.rgb, u_view.sky_color_intensity.rgb, dot(-n, hemi_up) * 0.5 + 0.5) * sky_i;

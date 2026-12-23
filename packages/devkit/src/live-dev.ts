@@ -2,51 +2,77 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import {
-  createServer,
-  request as httpRequest,
-  type IncomingMessage,
-  type ServerResponse,
-} from 'node:http';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir, totalmem } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
-import {
-  type ExecutionReport,
-  type ExecutionSelection,
-  type ExecutionWorkersOptions,
-  isExecutionReport,
+import type {
+  ExecutionReport,
+  ExecutionSelection,
+  ExecutionWorkersOptions,
 } from '@forgeax/engine-app';
 import { sha256 } from '@forgeax/engine-types';
 import type { JSHandle } from 'playwright';
 import { WebSocket, WebSocketServer } from 'ws';
 import { animationPlayback, environmentAnimationPlayback } from './animation-playback.js';
-import { processAlive } from './backend-lifetime.js';
 import type { BrowserCapture, BrowserCaptureSession } from './browser-capture.js';
-import { captureRenderFailure } from './capture-render-failure.js';
+import { captureRenderFailure, type LatchedShaderError } from './capture-render-failure.js';
 import { backendHeapEnv, stopChildProcess } from './child-process.js';
 import { liveDevBrowserHeadless } from './chromium-sandbox.js';
 import { pruneCompileCache } from './compile-cache.js';
 import { environmentExecutionWorkers } from './execution-workers.js';
 import { executionHealth, failureSummary } from './failure-summary.js';
-import { writeFileAtomic } from './filesystem-path.js';
+import { isFilesystemPathWithin, writeFileAtomic } from './filesystem-path.js';
 import { observeBrowserStartup, readStartupObservation } from './host/startup-ui.js';
 import { LIVE_BRIDGE_OWNER_PARAM, ownerPageUrl } from './live-bridge-url.js';
 import {
-  acquireStartLock,
-  changedLiveOptions,
-  exited,
-  inspectStartLock,
-  type LiveOwnerOptions,
-  liveDaemonOrphans,
-  liveDaemonProcess,
-  liveDevBuildIdentity,
-  liveSessionRecordPath,
-  type RequestedOwnerOptions,
-  terminateLiveDaemon,
-} from './live-dev-owner.js';
+  CLI_ENTRY,
+  commandError,
+  createLiveDevClient,
+  currentLiveDevBuild,
+  LIVE_DEV_POLL_INTERVAL_MS,
+  LIVE_READY_WAIT_MS,
+  type LiveDevBackend,
+  type LiveDevSessionFile,
+  liveDevStatus,
+  readSession,
+  readStartupBudget,
+  readyResult,
+  removeLiveDevSession,
+  sameSessionOwner,
+  sessionPath,
+} from './live-dev-client.js';
+import {
+  createDebouncedProjectWatcher,
+  type DebouncedProjectWatcher,
+  deserializeProjectChildError,
+  detectFlatCanvasFailure,
+  executeExplicitLiveReload,
+  inspectLiveShaderFault as inspectLiveShaderFaultImpl,
+  isPlainRecord,
+  isSourceRevisionConflictError,
+  isValidReadyTimeoutMs,
+  LIVE_INPUT_WATCH_DEBOUNCE_MS,
+  type LiveShaderFault,
+  liveShaderFaultDetail,
+  type ProjectChildStructuredError,
+  parseProjectChildLine,
+  selectReloadProjectMode,
+  serializeProjectChildError,
+  startOnPreferredPort,
+  wrapLiveEvalCode,
+} from './live-dev-guards.js';
+
+export {
+  currentLiveDevBuild,
+  type LiveDevBackend,
+  liveDevStatus,
+  removeLiveDevSession,
+  startOnPreferredPort,
+  wrapLiveEvalCode,
+};
+
 import {
   type LookDriver,
   LookRequestError,
@@ -55,15 +81,13 @@ import {
   parseLookRequest,
 } from './live-look.js';
 import { liveProjectReadyLogLine, readLiveProjectInputs } from './live-project-inputs.js';
-import {
-  materializeViteDevPort,
-  probeLoopbackPort,
-  readLoopbackJson,
-  writeLoopbackJson,
-} from './loopback.js';
+import { probeLoopbackPort, readLoopbackJson, writeLoopbackJson } from './loopback.js';
 import type { LuminanceObservation } from './luminance-heatmap.js';
 import type { PlayOptions } from './play.js';
 import { createRunSnapshot, runStateDirectory } from './run-snapshot.js';
+
+export { safeJsonValue } from './safe-json.js';
+
 import {
   beforeDeadline,
   DEV_EXECUTION_TIMEOUT_MS,
@@ -77,11 +101,8 @@ import type {
   BrowserCarrierTarget,
   BrowserExecutionTarget,
 } from './tools/display-carrier.js';
-import type { CommandError, CommandResult } from './types.js';
+import type { CommandError } from './types.js';
 import { completeCommand, rejectCommand } from './types.js';
-
-// Both published entrypoints live beside the same DevKit CLI artifact.
-const CLI_ENTRY = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 
 export interface LiveDevStatus {
   readonly schemaVersion: '1.0.0';
@@ -114,10 +135,10 @@ export interface LiveDevStatus {
    * `dev start --rhi-capture true`, which restarts the owner.
    */
   readonly rhiCapture: boolean;
+  readonly shaderError?: LatchedShaderError | undefined;
   readonly error: string | undefined;
+  readonly errorDetail?: ProjectChildStructuredError | undefined;
 }
-
-export type LiveDevBackend = 'auto' | 'hardware' | 'software';
 
 /**
  * Optional process-local carrier injection for an embedding Engine owner.
@@ -137,20 +158,12 @@ export interface LiveDevDaemonOptions {
   readonly port?: number;
   readonly carrier?: BrowserCarrierAdapter;
   readonly carrierRun?: BrowserCarrierRunIdentity;
-}
-
-interface LiveDevSessionFile {
-  readonly controlToken?: string;
-  readonly root: string;
-  readonly sessionPath: string;
-  readonly endpoint: string;
-  readonly pid: number;
-  readonly revision: string;
-  readonly loadId: string;
-  /** DevKit code identity; `dev start` replaces an owner from another build. */
-  readonly build?: string;
-  /** Normalized browser options; `dev start` replaces an owner on an explicit change. */
-  readonly options?: LiveOwnerOptions;
+  /**
+   * True when running inside the dedicated `--__forgeax-live-daemon` process.
+   * Allows hosting the project Vite + Pack server directly in-process without
+   * spawning a third Node process or serializing structured errors over stdout JSON.
+   */
+  readonly dedicatedProcess?: boolean;
 }
 
 type LiveOwnerStatus = Omit<LiveDevStatus, 'unfinishedEval'>;
@@ -217,6 +230,7 @@ interface LiveDevDaemonState {
   stopPromise?: Promise<void>;
   ownerClaimed: boolean;
   readonly snapshot: boolean;
+  readonly dedicatedProcess: boolean;
   readonly controlToken: string | undefined;
   executionRoot: string;
   inputSnapshot: Awaited<ReturnType<typeof createRunSnapshot>> | undefined;
@@ -268,6 +282,14 @@ interface LiveDevDaemonState {
   bridgeNextId: number;
   bridgePending: TargetRequests<number, BridgeRequestProgress>;
   projectProcess: ChildProcess | undefined;
+  inProcessProject:
+    | {
+        readonly refreshInPlace?: () => Promise<
+          import('./host-binding.js').LiveProjectRefreshResult
+        >;
+        readonly close: () => Promise<void>;
+      }
+    | undefined;
   projectReply:
     | {
         readonly generation: number;
@@ -277,6 +299,8 @@ interface LiveDevDaemonState {
     | undefined;
   inputs: string | undefined;
   projectInputPaths: readonly string[] | undefined;
+  /** Output directories/files written by live captures (e.g. `dev look --output`) ignored by the watcher. */
+  readonly captureOutputPaths: Set<string>;
   inputCheck:
     | {
         readonly paths: readonly string[] | undefined;
@@ -284,11 +308,16 @@ interface LiveDevDaemonState {
       }
     | undefined;
   inputTimer: ReturnType<typeof setTimeout> | undefined;
+  inputWatcher: DebouncedProjectWatcher | undefined;
   reloadInFlight: Promise<void> | undefined;
   reloadRequested: false | 'inputs' | 'coalesce-if-current' | 'explicit';
   activeReloadReason: 'startup' | 'inputs' | 'explicit';
   /** True once the active reload cycle has opened its replacement browser page. */
   reloadPageOpened: boolean;
+  /** Consecutive `pack-source-revision-conflict` retries on the current input version. */
+  revisionConflictRetries: number;
+  /** Timestamp when a `pack-source-revision-conflict` settled into `failed`. */
+  lastConflictFailureAt: number | undefined;
   /** When the current page's App bridge closed without a reconnect yet. */
   bridgeLostAt?: number | undefined;
   /** Serializes session file writes so the last write carries the latest state. */
@@ -296,17 +325,6 @@ interface LiveDevDaemonState {
   sessionWritten?: boolean;
 }
 
-// A first live launch may have to build the shader and Pack closure before
-// Vite can publish its endpoint. Keep the caller's polling window aligned with
-// the bounded project-process build timeout below instead of failing exactly
-// when a cold, valid project becomes ready.
-const LIVE_DEV_POLL_INTERVAL_MS = 100;
-const LIVE_DEV_STARTUP_STATUS_TIMEOUT_MS = 1_000;
-const LIVE_DEV_REQUEST_TIMEOUT = 'live-request-timeout: the owner did not respond';
-// A runtime replacement after an edit rebuilds the project child and waits
-// for the first frame. Commands absorb that self-resolving window instead of
-// returning a not-ready failure that the caller can only poll around.
-const LIVE_READY_WAIT_MS = 120_000;
 /** Status error prefix for a startup failure that newer inputs replaced. */
 const LIVE_STARTUP_SUPERSEDED = 'live-startup-superseded';
 
@@ -320,11 +338,6 @@ function ciCaptureViewport(): { readonly width?: number; readonly height?: numbe
     width: readPositive('FORGEAX_BROWSER_CI_VIEWPORT_WIDTH', 320),
     height: readPositive('FORGEAX_BROWSER_CI_VIEWPORT_HEIGHT', 180),
   };
-}
-
-function sessionPath(root: string, snapshot = false): string {
-  if (snapshot) return resolve(runStateDirectory(root), 'session.json');
-  return liveSessionRecordPath(root);
 }
 
 function statusSnapshot(state: LiveDevDaemonState): LiveDevStatus {
@@ -360,10 +373,6 @@ function jsonResponse(response: ServerResponse, status: number, value: unknown):
   writeLoopbackJson(response, status, value, true);
 }
 
-function commandError(code: string, hint: string, detail: Record<string, unknown> = {}) {
-  return { code, expected: 'the live DevKit service to accept the request', hint, detail };
-}
-
 /** Keep the realm owner's diagnostic across the live command boundary. */
 function operationError(error: unknown, code: string, hint: string): CommandError {
   const diagnostic =
@@ -384,19 +393,6 @@ function operationError(error: unknown, code: string, hint: string): CommandErro
         ? (diagnostic.detail as Record<string, unknown>)
         : {},
   };
-}
-
-/** The build identity of this DevKit, recorded by owners and compared by `dev start`. */
-export function currentLiveDevBuild(): Promise<string> {
-  return liveDevBuildIdentity(CLI_ENTRY);
-}
-
-function sameSessionOwner(
-  expected: Pick<LiveDevSessionFile, 'pid' | 'endpoint'>,
-  recorded: unknown,
-): boolean {
-  const record = recorded as Partial<LiveDevSessionFile> | undefined;
-  return record?.pid === expected.pid && record.endpoint === expected.endpoint;
 }
 
 async function synchronizeSessionRecord(
@@ -454,16 +450,6 @@ function writeSessionFile(
 
 function sessionRealm(session: BrowserCaptureSession): BrowserExecutionTarget['realm'] {
   return session.execution?.realm ?? session.page;
-}
-
-async function readStartupBudget(
-  root: string,
-  fallback: number,
-): Promise<CommandResult<number | null>> {
-  const { readProjectStartupTimeoutMs } = await import('./project.js');
-  const policy = await readProjectStartupTimeoutMs(root);
-  if (!policy.ok) return policy;
-  return { ok: true, value: policy.value === undefined ? fallback : policy.value };
 }
 
 export async function waitForFirstFrame(
@@ -617,7 +603,10 @@ function assertLiveIdentity(
   return undefined;
 }
 
-function assertRuntimeHealth(status: LiveOwnerStatus): ReturnType<typeof commandError> | undefined {
+async function assertRuntimeHealth(
+  status: LiveOwnerStatus,
+): Promise<ReturnType<typeof commandError> | undefined> {
+  const { isExecutionReport } = await import('@forgeax/engine-app');
   const execution = status.execution;
   if (!isExecutionReport(execution) || execution.world.identity !== status.worldIdentity)
     return commandError(
@@ -790,7 +779,23 @@ function notifyLiveBridge(state: LiveDevDaemonState, message: BridgeNotification
 function recordedSessionFailure(state: LiveDevDaemonState): string | undefined {
   const report = state.session?.report();
   if (report === undefined) return undefined;
-  return report.pageErrors[0] ?? report.consoleErrors[0];
+  return report.shaderError?.message ?? report.pageErrors[0] ?? report.consoleErrors[0];
+}
+
+function inspectLiveShaderFault(
+  session: BrowserCaptureSession,
+): Promise<LiveShaderFault | undefined> {
+  return inspectLiveShaderFaultImpl(session, sessionRealm);
+}
+
+function registerCaptureOutputPath(state: LiveDevDaemonState, outputPath: string): void {
+  const resolved = resolve(outputPath);
+  if (resolved === state.root || !isFilesystemPathWithin(state.root, resolved)) return;
+  const assetsRoot = resolve(state.root, 'assets');
+  const srcRoot = resolve(state.root, 'src');
+  if (isFilesystemPathWithin(assetsRoot, resolved) || isFilesystemPathWithin(srcRoot, resolved))
+    return;
+  state.captureOutputPaths.add(resolved);
 }
 
 async function refreshBridgeStatus(state: LiveDevDaemonState): Promise<boolean> {
@@ -878,9 +883,23 @@ async function requireCurrentBridge(
       return false;
     }
     if (state.status.phase === 'failed') {
+      if (state.status.shaderError !== undefined) {
+        replyFailure(
+          409,
+          commandError('live-render-failed', state.status.shaderError.message, {
+            revision: state.status.revision,
+            shaderError: state.status.shaderError,
+          }),
+        );
+        return false;
+      }
       replyFailure(
         409,
-        commandError('live-not-ready', state.status.error ?? 'Project startup failed.'),
+        commandError('live-not-ready', state.status.error ?? 'Project startup failed.', {
+          ...(state.status.errorDetail === undefined
+            ? {}
+            : { errorDetail: state.status.errorDetail }),
+        }),
       );
       return false;
     }
@@ -1234,32 +1253,256 @@ function liveArtifactDirectory(revision: string): string {
 
 type ProjectProcessMode = 'keep' | 'in-place' | 'replace';
 
-/** A kept project child already serves this generation; in-place refreshes it without restart. */
+/** A kept project host already serves this generation; in-place refreshes it without restart. */
 async function ensureProjectProcess(
   state: LiveDevDaemonState,
   mode: ProjectProcessMode = 'replace',
-): Promise<void> {
-  if (mode === 'keep') return;
+): Promise<'keep' | 'in-place' | 'replaced'> {
+  if (mode === 'keep') return 'keep';
   if (mode === 'in-place') {
     const outcome = await traceDevStartup('project-process-refresh', () =>
       refreshProjectProcess(state, state.status.generation),
     );
-    if (outcome === 'ready') return;
+    if (outcome === 'ready') return 'in-place';
   }
   await traceDevStartup('project-process-ready', () =>
     replaceProjectProcess(state, state.status.generation),
   );
+  return 'replaced';
+}
+
+async function finalizeOpenedSessionStatus(
+  state: LiveDevDaemonState,
+  session: BrowserCaptureSession,
+  connected: boolean,
+): Promise<void> {
+  if (!connected) {
+    const firstError = recordedSessionFailure(state);
+    const shaderError = session.report().shaderError;
+    state.status = {
+      ...state.status,
+      phase: firstError !== undefined ? 'failed' : 'waiting',
+      url: session.url,
+      frameId: await submittedFrameId(session),
+      ...(shaderError === undefined ? {} : { shaderError }),
+      error:
+        firstError ??
+        'live-app-bridge-unavailable: the actual App execution realm has not connected',
+    };
+    return;
+  }
+  const shaderFault = await inspectLiveShaderFault(session);
+  if (shaderFault !== undefined) {
+    state.status = {
+      ...state.status,
+      phase: 'failed',
+      url: session.url,
+      frameId: await submittedFrameId(session),
+      ...(shaderFault.shaderError === undefined ? {} : { shaderError: shaderFault.shaderError }),
+      error: shaderFault.hint,
+    };
+    return;
+  }
+  state.revisionConflictRetries = 0;
+  state.lastConflictFailureAt = undefined;
+  state.status = {
+    ...state.status,
+    phase: state.reloadRequested ? 'reloading' : 'ready',
+    shaderError: undefined,
+    error: undefined,
+    errorDetail: undefined,
+    url: session.url,
+    frameId: await submittedFrameId(session),
+  };
+}
+
+function formatLiveFailureSummary(error: unknown): string {
+  if (error instanceof Error) {
+    const code = (error as { readonly code?: unknown }).code;
+    const hint = (error as { readonly hint?: unknown }).hint;
+    if (
+      typeof code === 'string' &&
+      typeof hint === 'string' &&
+      hint.length > 0 &&
+      error.message.startsWith(hint)
+    ) {
+      return error.message;
+    }
+  }
+  return failureSummary(error);
+}
+
+async function handleOpenSessionError(
+  state: LiveDevDaemonState,
+  error: unknown,
+  stopped: () => boolean,
+  projectMode: ProjectProcessMode | undefined,
+): Promise<void> {
+  if (stopped()) {
+    await stopProjectProcess(state);
+    return;
+  }
+  const structuredError = serializeProjectChildError(error);
+  const summary = formatLiveFailureSummary(error);
+  const superseded = await inputsSuperseded(state);
+  const retryConflict =
+    !superseded &&
+    !state.snapshot &&
+    isSourceRevisionConflictError(error) &&
+    state.revisionConflictRetries < 2;
+  const keepWarmHost =
+    projectMode === 'in-place' && projectHostAlive(state) && state.projectReply === undefined;
+  if (superseded || retryConflict) {
+    if (!keepWarmHost) await stopProjectProcess(state);
+    state.revisionConflictRetries = retryConflict ? state.revisionConflictRetries + 1 : 0;
+    state.reloadRequested ||= 'inputs';
+    state.status = {
+      ...state.status,
+      phase: 'reloading',
+      error: `${LIVE_STARTUP_SUPERSEDED}: ${summary}`,
+      errorDetail: structuredError,
+    };
+    await writeSessionFile(state);
+    return;
+  }
+  if (!keepWarmHost) {
+    await stopProjectProcess(state);
+    if (state.session !== undefined) {
+      await state.session.close().catch(() => undefined);
+      state.session = undefined;
+    }
+  }
+  state.revisionConflictRetries = 0;
+  state.lastConflictFailureAt = isSourceRevisionConflictError(error) ? Date.now() : undefined;
+  state.status = {
+    ...state.status,
+    phase: 'failed',
+    error: summary,
+    errorDetail: structuredError,
+  };
+  await writeSessionFile(state);
+}
+
+function isWarmSessionOpen(session: BrowserCaptureSession | undefined): boolean {
+  return (
+    session?.reload !== undefined &&
+    !(typeof session.page.isClosed === 'function' && session.page.isClosed())
+  );
+}
+
+async function ensureSessionBrowserCapture(
+  state: LiveDevDaemonState,
+  stopped: () => boolean,
+): Promise<void> {
+  if (state.browser !== undefined) return;
+  const { createBrowserCapture } = await traceDevStartup(
+    'browser-module-import',
+    () => import('./browser-capture.js'),
+  );
+  if (stopped()) return;
+  state.browser ??= createBrowserCapture(state.executionRoot, { retainBrowser: true });
+}
+
+async function openOrReloadBrowserSession(
+  state: LiveDevDaemonState,
+  options: {
+    readonly reuseSession?: boolean;
+    readonly projectOutcome: 'keep' | 'in-place' | 'replaced';
+    readonly revision: string;
+    readonly nextPageUrl: string | undefined;
+  },
+): Promise<boolean> {
+  const { reuseSession, projectOutcome, revision, nextPageUrl } = options;
+  if (
+    reuseSession === true &&
+    projectOutcome !== 'replaced' &&
+    nextPageUrl !== undefined &&
+    isWarmSessionOpen(state.session) &&
+    state.session?.reload !== undefined
+  ) {
+    try {
+      const reloadSessionInPlace = state.session.reload;
+      await traceDevStartup('browser-reload-in-place', () =>
+        reloadSessionInPlace(nextPageUrl, { outputDir: liveArtifactDirectory(revision) }),
+      );
+      return true;
+    } catch {
+      // Page crashed, closed, or failed in-place navigation; fall back to a fresh page.
+      await state.session?.close().catch(() => undefined);
+      state.session = undefined;
+    }
+  } else if (state.session !== undefined) {
+    await state.session.close().catch(() => undefined);
+    state.session = undefined;
+  }
+  const browser = state.browser;
+  if (browser === undefined) return false;
+  state.session = await traceDevStartup('browser-open', () =>
+    browser.open({
+      backend: state.status.backendRequested,
+      headless: state.status.headless,
+      launchProfile: 'development',
+      ...ciCaptureViewport(),
+      outputDir: liveArtifactDirectory(revision),
+      ...(nextPageUrl === undefined ? {} : { serverUrl: nextPageUrl }),
+      ...(state.carrier === undefined
+        ? {}
+        : {
+            carrier: state.carrier,
+            carrierGeneration: state.status.generation,
+            ...(state.carrierRun === undefined ? {} : { carrierRun: state.carrierRun }),
+          }),
+    }),
+  );
+  return false;
+}
+
+function attachSnapshotSessionListeners(
+  state: LiveDevDaemonState,
+  activeSession: BrowserCaptureSession,
+  stopped: () => boolean,
+): void {
+  const append = (level: string, text: string) => {
+    state.logs.push({ sequence: ++state.logSequence, level, text: text.slice(0, 4096) });
+    if (state.logs.length > 100) state.logs.shift();
+  };
+  activeSession.page.on('console', (message) => append(message.type(), message.text()));
+  activeSession.page.on('pageerror', (error) => append('error', error.message));
+  activeSession.page.on('close', () => {
+    if (!stopped() && state.reloadInFlight === undefined)
+      state.status = { ...state.status, phase: 'failed', error: 'run-page-lost' };
+  });
+}
+
+function applyBrowserReportToStatus(
+  state: LiveDevDaemonState,
+  activeSession: BrowserCaptureSession,
+): void {
+  const browserReport = activeSession.report();
+  state.status = {
+    ...state.status,
+    backend: browserReport.backend,
+    fallbackReason: browserReport.fallbackReason,
+    carrier: browserReport.carrier,
+    carrierTarget: browserReport.carrierTarget,
+    carrierFallbackReason: browserReport.carrierFallbackReason,
+  };
 }
 
 /**
  * Opens the page of a new generation. `projectMode: 'keep'` reuses the running
- * project child unchanged; `'in-place'` asks the running child to refresh
+ * project host unchanged; `'in-place'` asks the running host to refresh
  * edited modules/packs without restarting Node/Vite, falling back to full
- * process replacement on structural changes.
+ * replacement on structural changes. When `reuseSession` is true and the host
+ * stayed on the same server, reloads the existing Playwright Page in place to
+ * keep Chromium's GPU process, WebGPU adapter, and WGSL shader cache warm.
  */
 async function openSession(
   state: LiveDevDaemonState,
-  options: { readonly projectMode?: ProjectProcessMode } = {},
+  options: {
+    readonly projectMode?: ProjectProcessMode;
+    readonly reuseSession?: boolean;
+  } = {},
 ): Promise<void> {
   const stopped = () => state.status.phase === 'stopped';
   if (stopped()) return;
@@ -1281,127 +1524,80 @@ async function openSession(
     carrier: 'private-browser',
     carrierTarget: undefined,
     carrierFallbackReason: undefined,
+    shaderError: undefined,
+    errorDetail: undefined,
     // Keep a superseded predecessor's cause visible until this generation is ready.
     error: state.status.error?.startsWith(LIVE_STARTUP_SUPERSEDED) ? state.status.error : undefined,
   };
   await writeSessionFile(state);
   try {
-    await ensureProjectProcess(state, options.projectMode);
+    const prepareBrowser = async () => {
+      if (state.browser !== undefined) return;
+      await ensureSessionBrowserCapture(state, stopped);
+      if (stopped()) return;
+      if (state.carrier === undefined && state.status.headless) {
+        await traceDevStartup(
+          'browser-warmup',
+          () =>
+            state.browser?.warmup?.({
+              backend: state.status.backendRequested,
+              headless: state.status.headless,
+              launchProfile: 'development',
+              ...ciCaptureViewport(),
+            }) ?? Promise.resolve(),
+        );
+      }
+    };
+    const [projectOutcome] = await Promise.all([
+      ensureProjectProcess(state, options.projectMode),
+      prepareBrowser(),
+    ]);
     if (stopped()) return;
-    const { createBrowserCapture } = await traceDevStartup(
-      'browser-module-import',
-      () => import('./browser-capture.js'),
-    );
+    await ensureSessionBrowserCapture(state, stopped);
     if (stopped()) return;
-    // A reload opens its replacement page in the same warm browser.
-    state.browser ??= createBrowserCapture(state.executionRoot, { retainBrowser: true });
     state.bridgeToken = randomUUID();
     // Only a bridge this new page opened and then lost is reopened.
     state.bridgeLostAt = undefined;
-    const browser = state.browser;
-    state.session = await traceDevStartup('browser-open', () =>
-      browser.open({
-        backend: state.status.backendRequested,
-        headless: state.status.headless,
-        launchProfile: 'development',
-        ...ciCaptureViewport(),
-        outputDir: liveArtifactDirectory(revision),
-        ...(state.projectUrl === undefined
-          ? {}
-          : { serverUrl: ownerPageUrl(state.projectUrl, state.bridgeToken, state.gpuPassTiming) }),
-        ...(state.carrier === undefined
-          ? {}
-          : {
-              carrier: state.carrier,
-              carrierGeneration: state.status.generation,
-              ...(state.carrierRun === undefined ? {} : { carrierRun: state.carrierRun }),
-            }),
-      }),
-    );
+    const nextPageUrl =
+      state.projectUrl === undefined
+        ? undefined
+        : ownerPageUrl(state.projectUrl, state.bridgeToken, state.gpuPassTiming);
+    const reloadedInPlace = await openOrReloadBrowserSession(state, {
+      ...(options.reuseSession === undefined ? {} : { reuseSession: options.reuseSession }),
+      projectOutcome,
+      revision,
+      nextPageUrl,
+    });
     state.reloadPageOpened = true;
     if (stopped()) {
-      await state.session.close();
+      await state.session?.close();
       return;
     }
-    if (state.snapshot) {
-      const append = (level: string, text: string) => {
-        state.logs.push({ sequence: ++state.logSequence, level, text: text.slice(0, 4096) });
-        if (state.logs.length > 100) state.logs.shift();
-      };
-      state.session.page.on('console', (message) => append(message.type(), message.text()));
-      state.session.page.on('pageerror', (error) => append('error', error.message));
-      state.session.page.on('close', () => {
-        if (!stopped() && state.reloadInFlight === undefined)
-          state.status = { ...state.status, phase: 'failed', error: 'run-page-lost' };
-      });
+    const activeSession = state.session;
+    if (activeSession === undefined) return;
+    if (state.snapshot && !reloadedInPlace) {
+      attachSnapshotSessionListeners(state, activeSession, stopped);
     }
-    const browserReport = state.session.report();
-    state.status = {
-      ...state.status,
-      backend: browserReport.backend,
-      fallbackReason: browserReport.fallbackReason,
-      carrier: browserReport.carrier,
-      carrierTarget: browserReport.carrierTarget,
-      carrierFallbackReason: browserReport.carrierFallbackReason,
-    };
+    applyBrowserReportToStatus(state, activeSession);
     // A display host carrier owns the user's visible workspace and may be backgrounded
     // while the CLI keeps running. Only the private-browser fallback is safe
     // to foreground because it is Engine-owned for this run.
     if (!state.status.headless && state.status.carrier === 'private-browser')
-      await state.session.page.bringToFront();
+      await activeSession.page.bringToFront();
     const startupPolicy = await readStartupBudget(state.executionRoot, DEV_EXECUTION_TIMEOUT_MS);
     if (!startupPolicy.ok) throw startupPolicy.error;
-    const session = state.session;
     const firstFrame = await traceDevStartup('first-frame', () =>
-      waitForFirstFrame(session, startupPolicy.value),
+      waitForFirstFrame(activeSession, startupPolicy.value),
     );
     if (stopped()) return;
     const connected =
       firstFrame &&
       (await traceDevStartup('bridge-status', () => refreshBridgeStatus(state).catch(() => false)));
     if (stopped()) return;
-    if (!connected) {
-      const firstError = recordedSessionFailure(state);
-      state.status = {
-        ...state.status,
-        phase: firstError !== undefined ? 'failed' : 'waiting',
-        url: state.session.url,
-        frameId: await submittedFrameId(state.session),
-        error:
-          firstError ??
-          'live-app-bridge-unavailable: the actual App execution realm has not connected',
-      };
-    } else {
-      state.status = {
-        ...state.status,
-        phase: state.reloadRequested ? 'reloading' : 'ready',
-        error: undefined,
-        url: state.session.url,
-        frameId: await submittedFrameId(state.session),
-      };
-    }
+    await finalizeOpenedSessionStatus(state, activeSession, connected);
   } catch (error) {
-    await stopProjectProcess(state);
-    if (stopped()) return;
-    if (await inputsSuperseded(state)) {
-      // An edit saved during this generation's startup (for example while its
-      // plugins compiled) supersedes the failure. The surrounding reload loop
-      // starts the latest inputs; publishing `failed` first would make callers
-      // treat a self-resolving state as terminal.
-      state.reloadRequested ||= 'inputs';
-      state.status = {
-        ...state.status,
-        phase: 'reloading',
-        error: `${LIVE_STARTUP_SUPERSEDED}: ${failureSummary(error)}`,
-      };
-      await writeSessionFile(state);
-      return;
-    }
-    state.status = {
-      ...state.status,
-      phase: 'failed',
-      error: failureSummary(error),
-    };
+    await handleOpenSessionError(state, error, stopped, options.projectMode);
+    return;
   }
   await writeSessionFile(state);
 }
@@ -1480,16 +1676,17 @@ function projectChildAlive(state: LiveDevDaemonState): boolean {
   );
 }
 
-/** The running project child still serves the inputs this reload scanned. */
+/** True when either the in-process project host or the child project process is alive. */
+function projectHostAlive(state: LiveDevDaemonState): boolean {
+  return state.inProcessProject !== undefined || projectChildAlive(state);
+}
+
+/** The running project host still serves the inputs this reload scanned. */
 function projectChildServes(state: LiveDevDaemonState, served: unknown): boolean {
+  if (served === undefined || served !== state.inputs) return false;
+  if (state.inProcessProject !== undefined) return true;
   const child = state.projectProcess;
-  return (
-    served !== undefined &&
-    served === state.inputs &&
-    child !== undefined &&
-    child.exitCode === null &&
-    child.signalCode === null
-  );
+  return child !== undefined && child.exitCode === null && child.signalCode === null;
 }
 
 function dischargeCoveredReloadRequest(state: LiveDevDaemonState, current: boolean): boolean {
@@ -1501,16 +1698,68 @@ function dischargeCoveredReloadRequest(state: LiveDevDaemonState, current: boole
     state.reloadRequested === 'inputs' || state.reloadRequested === 'coalesce-if-current';
   // Do not discharge a pending reload request while compilation/browser startup
   // is still pending or failed, even if an edit has reverted to the old baseline.
-  if (current && accepted && coverable) {
-    logLiveInputTiming({
-      stage: 'input-reload-covered',
-      acceptedVersion: state.inputs,
-      inputPathCount: state.projectInputPaths?.length,
-      coveredRequest: state.reloadRequested,
-    });
+  if (current && ((accepted && coverable) || state.reloadRequested === 'coalesce-if-current')) {
+    if (accepted) {
+      logLiveInputTiming({
+        stage: 'input-reload-covered',
+        acceptedVersion: state.inputs,
+        inputPathCount: state.projectInputPaths?.length,
+        coveredRequest: state.reloadRequested,
+      });
+    }
     state.reloadRequested = false;
   }
   return accepted;
+}
+
+async function inputsChangedDuringTeardown(
+  state: LiveDevDaemonState,
+  served: string | undefined,
+  keepProject: boolean,
+): Promise<boolean> {
+  // A second edit can arrive while the old project process is being torn
+  // down. On initial startup nothing was torn down, so skip the redundant scan.
+  if (served === undefined && state.activeReloadReason === 'startup') return false;
+  const latestInputs = await checkProjectInputs(state);
+  if (latestInputs === state.inputs) return false;
+  if (keepProject) await stopProjectProcess(state);
+  state.inputs = latestInputs;
+  state.reloadRequested ||= 'inputs';
+  return true;
+}
+
+function canReuseBrowserSessionForReload(
+  state: LiveDevDaemonState,
+  keepProject: boolean,
+  tryInPlace: boolean,
+): boolean {
+  return (
+    (keepProject || tryInPlace) &&
+    !state.snapshot &&
+    state.carrier === undefined &&
+    isWarmSessionOpen(state.session)
+  );
+}
+
+async function teardownPreviousReloadState(
+  state: LiveDevDaemonState,
+  keepProject: boolean,
+  tryInPlace: boolean,
+  canReuseSession: boolean,
+): Promise<void> {
+  rejectBridgePending(
+    state,
+    bridgeError('live-reload-cancelled', 'The previous App execution was destroyed by reload.'),
+  );
+  state.bridge?.close();
+  state.bridge = undefined;
+  state.bridgeLostAt = undefined;
+  if (!keepProject && !tryInPlace) await stopProjectProcess(state);
+  if (!canReuseSession) {
+    await state.session?.close();
+    state.session = undefined;
+  }
+  state.evaluation = undefined;
 }
 
 async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): Promise<void> {
@@ -1525,7 +1774,9 @@ async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): 
     return;
   }
   const keepProject = pageOnly && projectChildServes(state, served);
-  const tryInPlace = !keepProject && !state.snapshot && projectChildAlive(state);
+  if (served !== undefined && state.inputs !== served) state.revisionConflictRetries = 0;
+  const tryInPlace = !keepProject && !state.snapshot && projectHostAlive(state);
+  const canReuseSession = canReuseBrowserSessionForReload(state, keepProject, tryInPlace);
   if (isStopped(state)) return;
   state.observation = undefined;
   state.status = {
@@ -1536,36 +1787,15 @@ async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): 
     loadId: randomUUID(),
   };
   await writeSessionFile(state);
-  rejectBridgePending(
-    state,
-    bridgeError('live-reload-cancelled', 'The previous App execution was destroyed by reload.'),
-  );
-  state.bridge?.close();
-  if (!keepProject && !tryInPlace) await stopProjectProcess(state);
-  await state.session?.close();
-  state.session = undefined;
-  state.evaluation = undefined;
-  // A second edit can arrive while the old project process is being torn
-  // down. Do not spend another cold build on that intermediate input: the
-  // reload loop will immediately consume the latest hash and start only the
-  // final project revision. This keeps a burst of edits within one startup
-  // window instead of serialising multiple browser launches.
-  const latestInputs = await checkProjectInputs(state);
-  if (latestInputs !== state.inputs) {
-    if (keepProject) await stopProjectProcess(state);
-    state.inputs = latestInputs;
-    state.reloadRequested ||= 'inputs';
-    return;
-  }
+  await teardownPreviousReloadState(state, keepProject, tryInPlace, canReuseSession);
+  if (await inputsChangedDuringTeardown(state, served, keepProject)) return;
   // This replacement will compile the version confirmed by both input scans.
   if (!keepProject && state.reloadRequested === 'inputs') state.reloadRequested = false;
   state.reloadPageOpened = false;
-  const projectMode: ProjectProcessMode = keepProject
-    ? 'keep'
-    : tryInPlace
-      ? 'in-place'
-      : 'replace';
-  await openSession(state, { projectMode });
+  await openSession(state, {
+    projectMode: selectReloadProjectMode(keepProject, tryInPlace),
+    reuseSession: canReuseSession,
+  });
   const current = await reconcileProjectInputs(state);
   const accepted = dischargeCoveredReloadRequest(state, current);
   if (current && accepted && !state.reloadRequested && state.status.phase === 'reloading')
@@ -1588,7 +1818,7 @@ function checkProjectInputs(state: LiveDevDaemonState): Promise<string> {
     paths,
     result: (async () => {
       try {
-        const version = await readLiveProjectInputs(state.root, paths);
+        const version = await readLiveProjectInputs(state.root, paths, state.captureOutputPaths);
         if (paths === state.projectInputPaths) return version;
       } catch (error) {
         if (paths === state.projectInputPaths) throw error;
@@ -1631,7 +1861,17 @@ async function reconcileProjectInputs(state: LiveDevDaemonState): Promise<boolea
   try {
     const inputs = await checkProjectInputs(state);
     if (isStopped(state)) return false;
-    if (inputs === state.inputs) return true;
+    const recoverConflict =
+      state.status.phase === 'failed' &&
+      state.reloadInFlight === undefined &&
+      isSourceRevisionConflictError(state.status.error) &&
+      (state.lastConflictFailureAt === undefined ||
+        Date.now() - state.lastConflictFailureAt >= 500);
+    if (inputs === state.inputs && !recoverConflict) return true;
+    if (recoverConflict) {
+      state.revisionConflictRetries = 0;
+      state.lastConflictFailureAt = undefined;
+    }
     const phase = state.status.phase;
     state.status = { ...state.status, phase: 'reloading' };
     if (state.reloadInFlight !== undefined) {
@@ -1654,24 +1894,68 @@ async function reconcileProjectInputs(state: LiveDevDaemonState): Promise<boolea
   return false;
 }
 
+function startProjectInputWatcher(state: LiveDevDaemonState): void {
+  state.inputWatcher?.close();
+  const deferFallbackPoll = (): void => {
+    if (isStopped(state)) return;
+    if (state.inputTimer !== undefined) clearTimeout(state.inputTimer);
+    // While real filesystem events are arriving, push the fallback safety-net
+    // poll out so rapid multi-file edit bursts never collide mid-burst with a poll.
+    pollProjectInputs(state, 2_000);
+  };
+  state.inputWatcher = createDebouncedProjectWatcher(
+    state.root,
+    () => {
+      if (!isStopped(state)) {
+        deferFallbackPoll();
+        void reconcileProjectInputs(state);
+      }
+    },
+    {
+      debounceMs: LIVE_INPUT_WATCH_DEBOUNCE_MS,
+      ignoredPaths: state.captureOutputPaths,
+      onActivity: deferFallbackPoll,
+    },
+  );
+  // Keep a lightweight fallback reconciliation loop so external symlinks or
+  // platform watcher drops still converge; direct commands also reconcile on demand.
+  pollProjectInputs(state, 1_000);
+}
+
 function pollProjectInputs(state: LiveDevDaemonState, delayMs = 1_000): void {
+  const baseDelayMs = 1_000;
+  const maxDelayMs = 5_000;
+  if (state.inputTimer !== undefined) clearTimeout(state.inputTimer);
   // Event delivery is not an authority. Poll even with no CLI requests, and
   // check again around operations and reload before publishing success.
   state.inputTimer = setTimeout(() => {
     const started = performance.now();
     const cpu = process.cpuUsage();
+    const reloadingBefore = state.reloadInFlight !== undefined;
     void reconcileProjectInputs(state).finally(() => {
+      if (isStopped(state)) return;
+      // When the in-process project host is rebuilding during a poll tick,
+      // process CPU and wall time reflect Vite/Pack compilation rather than
+      // idle input scanning; keep the base fallback cadence and cap backoff so
+      // watcher-unavailable background refreshes always converge promptly.
+      if (reloadingBefore || state.reloadInFlight !== undefined) {
+        pollProjectInputs(state, baseDelayMs);
+        return;
+      }
       const spent = process.cpuUsage(cpu);
       const costMs = Math.max(performance.now() - started, (spent.user + spent.system) / 1_000);
-      // Keep idle scanning near a 5% duty budget even on large/slow trees.
-      // This delay never applies to explicit command admission checks.
-      if (!isStopped(state)) pollProjectInputs(state, Math.max(1_000, costMs * 20));
+      pollProjectInputs(state, Math.min(maxDelayMs, Math.max(baseDelayMs, costMs * 20)));
     });
   }, delayMs);
   state.inputTimer.unref();
 }
 
 async function stopProjectProcess(state: LiveDevDaemonState): Promise<void> {
+  const inProcess = state.inProcessProject;
+  state.inProcessProject = undefined;
+  if (inProcess !== undefined) {
+    await inProcess.close().catch(() => undefined);
+  }
   const child = state.projectProcess;
   const pending = state.projectReply;
   state.projectProcess = undefined;
@@ -1690,34 +1974,6 @@ async function replacementProjectPort(previousUrl: string | undefined): Promise<
   const port = previousUrl === undefined ? 0 : Number(new URL(previousUrl).port);
   if (!Number.isSafeInteger(port) || port <= 0) return 0;
   return probeLoopbackPort(port).catch(() => 0);
-}
-
-/**
- * A strict Vite listen reports a held port as `Port N is already in use`; a
- * raw socket error carries `EADDRINUSE`. Both reach the child as the
- * CommandError's `detail.reason` (commandError) or its hint.
- */
-function isAddressInUse(error: CommandError, port: number): boolean {
-  const detail = error.detail as { readonly reason?: unknown } | undefined;
-  const text = `${typeof detail?.reason === 'string' ? detail.reason : ''}\n${error.hint}`;
-  return text.includes(`Port ${port} is already in use`) || /\bEADDRINUSE\b/.test(text);
-}
-
-/**
- * @internal Start the project backend on a reused port. Vite binds it strictly
- * seconds after the daemon's probe, so another listener can still take it; an
- * address-in-use failure then retries once on an OS-assigned port instead of
- * failing the generation. Every other failure (configuration, plugin, timeout)
- * is returned unchanged so it is neither repeated nor hidden.
- */
-export async function startOnPreferredPort<T>(
-  port: number,
-  start: (port: number) => Promise<CommandResult<T>>,
-): Promise<CommandResult<T>> {
-  const first = await start(port);
-  if (first.ok || port === 0 || !isAddressInUse(first.error, port)) return first;
-  process.stderr.write(`live project: port ${port} was taken; using an OS-assigned port\n`);
-  return start(0);
 }
 
 function waitForProjectReply(
@@ -1749,28 +2005,6 @@ function waitForProjectReply(
     };
     state.projectReply = entry;
   });
-}
-
-interface ProjectChildMessage {
-  readonly ready?: boolean;
-  readonly restartRequired?: boolean;
-  readonly reason?: string;
-  readonly error?: string;
-  readonly generation?: number;
-  readonly url?: string;
-  readonly inputPaths?: readonly string[];
-  readonly inputVersion?: string;
-  readonly inPlace?: boolean;
-}
-
-function parseProjectChildLine(line: string): ProjectChildMessage | undefined {
-  try {
-    const parsed: unknown = JSON.parse(line);
-    if (parsed !== null && typeof parsed === 'object') return parsed as ProjectChildMessage;
-  } catch {
-    // Preserve non-JSON build diagnostics until a structured terminal line.
-  }
-  return undefined;
 }
 
 function handleProjectChildOutputLine(
@@ -1806,14 +2040,64 @@ function handleProjectChildOutputLine(
     result.error !== undefined &&
     (result.generation === undefined || result.generation === pending.generation)
   ) {
-    pending.reject(new Error(result.error));
+    pending.reject(deserializeProjectChildError(result.error, result.errorDetail));
   }
+}
+
+async function appendDevLog(state: LiveDevDaemonState, line: string): Promise<void> {
+  const logPath = resolve(dirname(state.sessionPath), 'dev.log');
+  await mkdir(dirname(logPath), { recursive: true });
+  await writeFile(logPath, `${line}\n`, { flag: 'a' }).catch(() => undefined);
+}
+
+function applyInProcessProjectEnv(state: LiveDevDaemonState): void {
+  process.env.VITE_FORGEAX_ENGINE_BRIDGE = '1';
+  process.env.VITE_FORGEAX_ENGINE_BRIDGE_PORT = new URL(state.status.endpoint).port;
+  if (state.requestedWorkers !== undefined)
+    process.env.FORGEAX_EXECUTION_WORKERS = JSON.stringify(state.requestedWorkers);
+  process.env.FORGEAX_ANIMATION_PLAYBACK = JSON.stringify(state.animation);
+  if (state.rhiCapture) process.env.FORGEAX_ENGINE_RHI_DEBUG = '1';
 }
 
 async function refreshProjectProcess(
   state: LiveDevDaemonState,
   generation: number,
 ): Promise<'ready' | 'restart-required'> {
+  if (state.inProcessProject !== undefined) {
+    const refresh = state.inProcessProject.refreshInPlace;
+    if (!refresh) return 'restart-required';
+    const refreshed = await traceDevStartup('live-project-refresh-in-place', () => refresh());
+    if (refreshed.kind === 'restart-required') return 'restart-required';
+    const nextInputVersion = await traceDevStartup('compiled-input-scan', () =>
+      readLiveProjectInputs(state.executionRoot, refreshed.inputPaths, state.captureOutputPaths),
+    );
+    logLiveInputTiming({
+      stage: 'compiler-inputs-refreshed',
+      previousVersion: state.inputs,
+      acceptedVersion: nextInputVersion,
+      previousPathCount: state.projectInputPaths?.length,
+      inputPathCount: refreshed.inputPaths.length,
+      pendingReload: state.reloadRequested || 'none',
+    });
+    state.projectInputPaths = refreshed.inputPaths;
+    state.inputs = nextInputVersion;
+    await appendDevLog(
+      state,
+      liveProjectReadyLogLine(
+        state.executionRoot,
+        {
+          ready: true,
+          generation,
+          url: state.projectUrl,
+          inputPaths: refreshed.inputPaths,
+          inputVersion: nextInputVersion,
+          inPlace: true,
+        },
+        state.projectInputPaths,
+      ),
+    );
+    return 'ready';
+  }
   const child = state.projectProcess;
   if (
     child === undefined ||
@@ -1834,10 +2118,132 @@ async function refreshProjectProcess(
   return reply;
 }
 
+async function replaceProjectInProcess(
+  state: LiveDevDaemonState,
+  generation: number,
+  budget: number | null,
+): Promise<void> {
+  const startedAt = Date.now();
+  await stopProjectProcess(state);
+  const projectPort = state.requestedPort ?? (await replacementProjectPort(state.projectUrl));
+  applyInProcessProjectEnv(state);
+  await appendDevLog(state, 'live project: loading DevKit host');
+  const startOperation = (async () => {
+    const { readProjectFacts } = await import('./project.js');
+    const facts = await traceDevStartup('live-project-facts', () =>
+      readProjectFacts(state.executionRoot),
+    );
+    let inputPaths: readonly string[] | undefined;
+    let sessionController:
+      | {
+          inputPaths(): readonly string[];
+          refreshInPlace?(): Promise<import('./host-binding.js').LiveProjectRefreshResult>;
+        }
+      | undefined;
+    const built = facts.ok
+      ? await traceDevStartup('host-module-import', () => import('./host.js')).then(
+          async ({ startDevProjectWithHost }) => {
+            await appendDevLog(
+              state,
+              `live project: starting project backend after ${Date.now() - startedAt}ms`,
+            );
+            return traceDevStartup('host-start-project', () =>
+              startOnPreferredPort(projectPort, (port) =>
+                startDevProjectWithHost(
+                  {
+                    root: state.executionRoot,
+                    json: true,
+                    port,
+                    liveManaged: true,
+                    reuse: {
+                      generatedRoot: resolve(state.executionRoot, '.forgeax/generated/dev'),
+                      viteCacheDir: resolve(state.executionRoot, '.forgeax/dev/vite'),
+                    },
+                  },
+                  (paths) => {
+                    inputPaths = paths;
+                  },
+                  (session) => {
+                    sessionController = session;
+                  },
+                ),
+              ),
+            );
+          },
+        )
+      : facts;
+    if (!built.ok) {
+      await appendDevLog(state, JSON.stringify(built.error));
+      const summary = `${failureSummary(built.error)}; inspect ${resolve(state.executionRoot, '.forgeax/dev.log')}`;
+      throw deserializeProjectChildError(summary, serializeProjectChildError(built.error));
+    }
+    const url =
+      built.value !== null &&
+      typeof built.value === 'object' &&
+      'urls' in built.value &&
+      built.value.urls !== null &&
+      typeof built.value.urls === 'object' &&
+      'local' in built.value.urls &&
+      Array.isArray(built.value.urls.local)
+        ? (built.value.urls.local[0] as string | undefined)
+        : undefined;
+    const inputVersion = await traceDevStartup('compiled-input-scan', () =>
+      readLiveProjectInputs(state.executionRoot, inputPaths, state.captureOutputPaths),
+    );
+    if (url !== undefined) state.projectUrl = url;
+    if (inputPaths !== undefined) {
+      logLiveInputTiming({
+        stage: 'compiler-inputs-adopted',
+        previousVersion: state.inputs,
+        acceptedVersion: inputVersion,
+        previousPathCount: state.projectInputPaths?.length,
+        inputPathCount: inputPaths.length,
+        pendingReload: state.reloadRequested || 'none',
+      });
+      state.projectInputPaths = inputPaths;
+      state.inputs = inputVersion;
+    }
+    state.inProcessProject = {
+      ...(sessionController?.refreshInPlace === undefined
+        ? {}
+        : { refreshInPlace: sessionController.refreshInPlace }),
+      close: async () => {
+        const { disposeDevKitHosts } = await import('./host.js');
+        await disposeDevKitHosts();
+      },
+    };
+    await appendDevLog(
+      state,
+      liveProjectReadyLogLine(
+        state.executionRoot,
+        {
+          ready: true,
+          generation,
+          url,
+          ...(inputPaths === undefined ? {} : { inputPaths }),
+          inputVersion,
+        },
+        undefined,
+      ),
+    );
+  })();
+  if (budget === null) {
+    await startOperation;
+    return;
+  }
+  await beforeDeadline(startOperation, budget, () => {
+    throw new Error('live project backend build timed out');
+  });
+}
+
 async function replaceProjectProcess(state: LiveDevDaemonState, generation: number): Promise<void> {
   const policy = await readStartupBudget(state.executionRoot, DEV_PREPARATION_TIMEOUT_MS);
   if (!policy.ok) throw policy.error;
   const budget = policy.value;
+  if (state.dedicatedProcess && !state.snapshot) {
+    await replaceProjectInProcess(state, generation, budget);
+    return;
+  }
   await stopProjectProcess(state);
   const projectPort = state.requestedPort ?? (await replacementProjectPort(state.projectUrl));
   const child = spawn(
@@ -1963,7 +2369,11 @@ export async function runLiveProjectProcess(
   if (!built.ok) {
     process.stderr.write(`${JSON.stringify(built.error)}\n`);
     process.stdout.write(
-      `${JSON.stringify({ error: `${failureSummary(built.error)}; inspect ${resolve(root, '.forgeax/dev.log')}`, generation })}\n`,
+      `${JSON.stringify({
+        error: `${failureSummary(built.error)}; inspect ${resolve(root, '.forgeax/dev.log')}`,
+        errorDetail: serializeProjectChildError(built.error),
+        generation,
+      })}\n`,
     );
     process.exitCode = 1;
     return;
@@ -2022,7 +2432,8 @@ export async function runLiveProjectProcess(
       );
       process.stdout.write(
         `${JSON.stringify({
-          error: `${failureSummary(error)}; inspect ${resolve(root, '.forgeax/dev.log')}`,
+          error: `${formatLiveFailureSummary(error)}; inspect ${resolve(root, '.forgeax/dev.log')}`,
+          errorDetail: serializeProjectChildError(error),
           generation: nextGeneration,
         })}\n`,
       );
@@ -2129,20 +2540,25 @@ async function handleRequest(
     );
   const operation = url.pathname.slice(1);
   if (liveOperationPolicy(operation)?.readiness === undefined) {
-    const outcome = await runLiveOperation(state, operation, {}, request, response);
+    const body =
+      operation === 'reload'
+        ? await readLoopbackJson(request, { emptyObject: true }).catch(() => ({}))
+        : {};
+    const reloadInput = isPlainRecord(body) ? body : {};
+    const outcome = await runLiveOperation(state, operation, reloadInput, request, response);
     return jsonResponse(response, outcome.status, outcome.value);
   }
   let input: Record<string, unknown>;
   try {
     const parsed = await readLoopbackJson(request, { emptyObject: true });
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+    if (!isPlainRecord(parsed))
       return jsonFailure(
         response,
         400,
         'tool-invalid-args',
         'Send the operation arguments as a JSON object.',
       );
-    input = parsed as Record<string, unknown>;
+    input = parsed;
   } catch (error) {
     return jsonFailure(
       response,
@@ -2152,12 +2568,7 @@ async function handleRequest(
     );
   }
   const { readyTimeoutMs, ...args } = input;
-  if (
-    readyTimeoutMs !== undefined &&
-    (typeof readyTimeoutMs !== 'number' ||
-      !Number.isSafeInteger(readyTimeoutMs) ||
-      readyTimeoutMs < 0)
-  )
+  if (!isValidReadyTimeoutMs(readyTimeoutMs))
     return jsonFailure(
       response,
       400,
@@ -2226,10 +2637,19 @@ function lookDriver(
         readonly camera?: { readonly antialias?: unknown };
       } | null;
       const aa = value?.camera?.antialias;
-      // Match UE 5.8 r.TSR.History.SampleCount = 16 (ANTIALIAS_TSR = 5), Halton-8 for
-      // TAA (ANTIALIAS_TAA = 3), and +2 frames otherwise to drain the render-worker queue.
-      if (aa === 5) return 16;
-      if (aa === 3) return 8;
+      // Match UE 5.9 r.TSR.History.SampleCount = 16 (ANTIALIAS_TSR = 4), Halton-8 for
+      // TAA (ANTIALIAS_TAA = 2), and +2 frames otherwise to drain the render-worker queue.
+      if (aa === 4) return 16;
+      if (aa === 2) return 8;
+      if (typeof aa === 'number' && aa < 0) {
+        const effective = await bridgeEval(
+          state,
+          "return simulation.execution.inspectRenderer?.({ fields: ['observation', 'viewConfiguration'] }).then((read) => read.ok ? (read.value.viewConfiguration?.effective?.antialias ?? read.value.observation?.antialias) : undefined);",
+          15_000,
+        );
+        if (effective === 'tsr') return 16;
+        if (effective === 'taa') return 8;
+      }
       return 2;
     },
     // The Renderer owns capture progress; a realm without renderer inspection has none to wait for.
@@ -2445,6 +2865,7 @@ async function runLiveOperation(
     const artifact = value as Record<string, unknown>;
     if (typeof input.output === 'string' && typeof artifact.path === 'string') {
       const output = resolve(state.root, input.output);
+      registerCaptureOutputPath(state, output);
       await mkdir(dirname(output), { recursive: true });
       await writeFile(output, await readFile(artifact.path));
       artifact.path = output;
@@ -2481,14 +2902,14 @@ async function runLiveOperation(
     const target = await currentCaptureTarget(true);
     if (target === undefined) return;
     const { status: before, session } = target;
-    const requireHealthyCapture = (status: LiveOwnerStatus): boolean => {
+    const requireHealthyCapture = async (status: LiveOwnerStatus): Promise<boolean> => {
       if (!verifying) return true;
-      const error = assertRuntimeHealth(status);
+      const error = await assertRuntimeHealth(status);
       if (error === undefined) return true;
       replyFailure(409, error);
       return false;
     };
-    if (!requireHealthyCapture(before)) return;
+    if (!(await requireHealthyCapture(before))) return;
     let capturedCamera: unknown;
     const checkCameraReady = async (): Promise<boolean> => {
       try {
@@ -2517,6 +2938,8 @@ async function runLiveOperation(
       ...(args.requireUi === undefined ? {} : { requireUi: args.requireUi }),
       ...(typeof args.output === 'string' ? { output: args.output } : {}),
     });
+    if (typeof args.output === 'string')
+      registerCaptureOutputPath(state, resolve(state.root, args.output));
     if (!(await checkCameraReady()) || !admit()) return;
     const record = await session.capture(
       typeof args.checkpoint === 'string' ? args.checkpoint : undefined,
@@ -2527,7 +2950,7 @@ async function runLiveOperation(
       'The live instance changed while capturing; retry against the new status.',
       true,
     );
-    if (after === undefined || !requireHealthyCapture(after)) return;
+    if (after === undefined || !(await requireHealthyCapture(after))) return;
     const publishCapture = async () => {
       const report = session.report();
       const renderFailure = captureRenderFailure(record);
@@ -2646,6 +3069,22 @@ async function runLiveOperation(
         typeof input.output === 'string'
           ? resolve(state.root, input.output)
           : resolve(liveArtifactDirectory(before.revision), `look-${Date.now()}`);
+      registerCaptureOutputPath(state, outputDir);
+      const preFault = await inspectLiveShaderFault(session);
+      if (preFault !== undefined) {
+        if (preFault.shaderError !== undefined)
+          state.status = {
+            ...state.status,
+            shaderError: preFault.shaderError,
+            error: preFault.hint,
+          };
+        return fail(
+          409,
+          'live-render-failed',
+          preFault.hint,
+          liveShaderFaultDetail(preFault, before.revision),
+        );
+      }
       const look = await lookAtLive(
         lookDriver(state, session, outputDir),
         request,
@@ -2658,6 +3097,24 @@ async function runLiveOperation(
         true,
       );
       if (after === undefined) return;
+      const postFault = await inspectLiveShaderFault(session);
+      if (postFault !== undefined) {
+        if (postFault.shaderError !== undefined)
+          state.status = {
+            ...state.status,
+            shaderError: postFault.shaderError,
+            error: postFault.hint,
+          };
+        return fail(
+          409,
+          'live-render-failed',
+          postFault.hint,
+          liveShaderFaultDetail(postFault, after.revision, look.views),
+        );
+      }
+      const flatFailure = await detectFlatCanvasFailure(session, look.views, after.revision);
+      if (flatFailure !== undefined)
+        return fail(409, 'live-render-failed', flatFailure.hint, flatFailure.detail);
       reply(200, lookResponse(after, look, session, Date.now() - startedAt));
     } catch (error) {
       if (!(error instanceof LookRequestError)) throw error;
@@ -2744,6 +3201,7 @@ async function runLiveOperation(
         ? input.output
         : `.forgeax/profiles/${before.revision}-${String(Date.now())}.json`,
     );
+    registerCaptureOutputPath(state, output);
     await mkdir(dirname(output), { recursive: true });
     const bytes = `${JSON.stringify(capture, null, 2)}\n`;
     await writeFile(output, bytes, 'utf8');
@@ -2784,10 +3242,7 @@ async function runLiveOperation(
     if (!(await beginEvaluation(busyHint))) return;
     const timeout = typeof args.timeoutMs === 'number' ? Math.max(0, args.timeoutMs) : 30_000;
     notifyLiveBridge(state, { type: 'input-lease-open' });
-    const evaluationCode =
-      args.lease === true
-        ? `try { ${args.code} } finally { simulation?.input?.revokeInjectedLease?.(); if (simulation?.input?.revokeInjectedLease === undefined) simulation?.input?.clearInjected?.(); }`
-        : args.code;
+    const evaluationCode = wrapLiveEvalCode(args.code, { lease: args.lease === true });
     const evaluationCall = bridgeCall(state, evaluationCode, null);
     let leaseActive = args.lease === true;
     const revokeLease = (): void => {
@@ -2854,17 +3309,46 @@ async function runLiveOperation(
   async function dispatch(): Promise<void> {
     if (policy?.observation !== undefined) return await applyObservation(policy.observation);
     switch (operation) {
-      case 'reload':
-        await reloadSession(state, {
-          pageOnly:
-            state.inputSnapshot !== undefined &&
-            state.status.phase === 'ready' &&
-            state.status.bridgeConnected,
-        });
+      case 'reload': {
+        const { reused } = await executeExplicitLiveReload(
+          {
+            snapshot: state.snapshot,
+            isReadyClean: () =>
+              state.status.phase === 'ready' &&
+              state.status.bridgeConnected &&
+              state.status.error === undefined &&
+              state.status.shaderError === undefined &&
+              state.session !== undefined,
+            currentInputs: () => state.inputs,
+            reloadInFlight: () => state.reloadInFlight,
+            reloadRequested: () => state.reloadRequested,
+            activeReloadReason: () => state.activeReloadReason,
+            reloadPageOpened: () => state.reloadPageOpened,
+            markCoalesceIfCurrent: () => {
+              state.reloadRequested ||= 'coalesce-if-current';
+            },
+            checkInputs: () => checkProjectInputs(state),
+            hasLatchedFault: async () =>
+              state.session !== undefined &&
+              (await inspectLiveShaderFault(state.session)) !== undefined,
+            triggerReload: (options) =>
+              reloadSession(state, {
+                pageOnly:
+                  options?.pageOnly ??
+                  (state.inputSnapshot !== undefined &&
+                    state.status.phase === 'ready' &&
+                    state.status.bridgeConnected),
+              }),
+          },
+          input.force === true,
+          input.rebuild === true,
+        );
+        const status = publicStatus(statusSnapshot(state)) as Record<string, unknown>;
         return reply(
           state.status.phase === 'ready' ? 200 : 409,
-          readyResult({ ok: true, value: publicStatus(statusSnapshot(state)) }),
+          readyResult({ ok: true, value: reused ? { ...status, reused: true } : status }),
         );
+      }
       case 'stop':
         await stopLiveDaemon(state);
         return replySuccess(200, publicStatus(statusSnapshot(state)));
@@ -2982,6 +3466,8 @@ function stopLiveDaemon(state: LiveDevDaemonState): Promise<void> {
     if (state.observationTimer !== undefined) clearTimeout(state.observationTimer);
     if (state.inputTimer !== undefined) clearTimeout(state.inputTimer);
     state.inputTimer = undefined;
+    state.inputWatcher?.close();
+    state.inputWatcher = undefined;
     state.reloadRequested = false;
     state.status = {
       ...state.status,
@@ -3060,6 +3546,7 @@ export async function runLiveDevDaemon(
     root,
     ownerClaimed: false,
     snapshot: options.snapshot === true,
+    dedicatedProcess: options.dedicatedProcess === true,
     controlToken: options.snapshot ? randomUUID() : undefined,
     executionRoot: root,
     inputSnapshot: undefined,
@@ -3121,15 +3608,20 @@ export async function runLiveDevDaemon(
     bridgeNextId: 1,
     bridgePending: new TargetRequests(),
     projectProcess: undefined,
+    inProcessProject: undefined,
     projectReply: undefined,
     inputs: undefined,
     projectInputPaths: undefined,
+    captureOutputPaths: new Set(),
     inputCheck: undefined,
     inputTimer: undefined,
+    inputWatcher: undefined,
     reloadInFlight: undefined,
     reloadRequested: false,
     activeReloadReason: 'startup',
     reloadPageOpened: false,
+    revisionConflictRetries: 0,
+    lastConflictFailureAt: undefined,
   };
   state.server = createServer((request, response) => void handleRequest(state, request, response));
   // Stop may close the control server while the first browser session is opening.
@@ -3170,7 +3662,7 @@ export async function runLiveDevDaemon(
           await writeSessionFile(state);
         }
       } else {
-        pollProjectInputs(state);
+        startProjectInputWatcher(state);
         await reloadSession(state, { reason: 'startup' });
       }
     }
@@ -3182,689 +3674,10 @@ export async function runLiveDevDaemon(
   }
 }
 
-async function readSession(root: string, snapshot = false): Promise<LiveDevSessionFile> {
-  return JSON.parse(await readFile(sessionPath(root, snapshot), 'utf8')) as LiveDevSessionFile;
-}
+const liveDevClient = createLiveDevClient<LiveDevStatus, Exclude<LiveOperation, 'status'>>({
+  runDaemon: runLiveDevDaemon,
+  publicStatus,
+  startsOwnerOnDemand: (operation) => liveOperationPolicy(operation)?.startOwner === true,
+});
 
-async function requestJson(
-  session: LiveDevSessionFile,
-  path: string,
-  method: 'GET' | 'POST',
-  value?: unknown,
-  timeoutMs?: number,
-  signal?: AbortSignal,
-): Promise<unknown> {
-  return new Promise((resolveResponse, rejectResponse) => {
-    const request = httpRequest(
-      `${session.endpoint}${path}`,
-      {
-        method,
-        headers: {
-          'content-type': 'application/json',
-          ...(session.controlToken ? { authorization: `Bearer ${session.controlToken}` } : {}),
-        },
-      },
-      (response) => {
-        let raw = '';
-        response.setEncoding('utf8');
-        response.on('data', (chunk) => (raw += chunk));
-        response.on('end', () => {
-          try {
-            const parsed = JSON.parse(raw) as unknown;
-            resolveResponse(parsed);
-          } catch (error) {
-            rejectResponse(error);
-          }
-        });
-      },
-    );
-    const readyTimeoutMs =
-      value !== null &&
-      typeof value === 'object' &&
-      typeof Reflect.get(value, 'readyTimeoutMs') === 'number'
-        ? (Reflect.get(value, 'readyTimeoutMs') as number)
-        : LIVE_READY_WAIT_MS;
-    request.setTimeout(timeoutMs ?? (path === '/status' ? 5_000 : 330_000 + readyTimeoutMs), () =>
-      request.destroy(new Error(LIVE_DEV_REQUEST_TIMEOUT)),
-    );
-    request.on('error', rejectResponse);
-    if (signal !== undefined) {
-      const abort = () => request.destroy(new Error('The request was cancelled.'));
-      if (signal.aborted) abort();
-      else signal.addEventListener('abort', abort, { once: true });
-      request.once('close', () => signal.removeEventListener('abort', abort));
-    }
-    if (value !== undefined) request.write(JSON.stringify(value));
-    request.end();
-  });
-}
-
-type SessionRecord =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'invalid'; readonly error: string }
-  | { readonly kind: 'record'; readonly session: LiveDevSessionFile };
-
-function validSessionRecord(value: unknown): value is LiveDevSessionFile {
-  const record = value as Partial<LiveDevSessionFile> | null;
-  return (
-    record !== null &&
-    typeof record === 'object' &&
-    typeof record.endpoint === 'string' &&
-    Number.isSafeInteger(record.pid)
-  );
-}
-
-/** Records are written atomically; an unreadable one is debris from a crash or an older writer. */
-async function readSessionRecord(root: string, snapshot = false): Promise<SessionRecord> {
-  let error = '';
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
-    let raw: string;
-    try {
-      raw = await readFile(sessionPath(root, snapshot), 'utf8');
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'none' };
-      throw cause;
-    }
-    try {
-      const value = JSON.parse(raw) as unknown;
-      if (validSessionRecord(value)) return { kind: 'record', session: value };
-      error = 'live-session-invalid: the owner record has no endpoint';
-    } catch (cause) {
-      error = `live-session-invalid: ${cause instanceof Error ? cause.message : String(cause)}`;
-    }
-  }
-  return { kind: 'invalid', error };
-}
-
-/** Remove a record only while it still names the given owner (or any unreadable record). */
-async function removeSessionRecord(
-  root: string,
-  snapshot: boolean,
-  expected: LiveDevSessionFile | undefined,
-): Promise<void> {
-  const current = await readSessionRecord(root, snapshot);
-  if (current.kind === 'none') return;
-  if (
-    current.kind === 'record' &&
-    (expected === undefined || !sameSessionOwner(expected, current.session))
-  )
-    return;
-  await removeLiveDevSession(root, { snapshot });
-}
-
-function stoppedResult(root: string) {
-  return { ok: true, value: { root, phase: 'stopped' } };
-}
-
-function refused(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED';
-}
-
-export async function liveDevStatus(
-  rootInput: string,
-  options: { readonly snapshot?: boolean } = {},
-  requestTimeoutMs?: number,
-): Promise<unknown> {
-  const root = resolve(rootInput);
-  const record = await readSessionRecord(root, options.snapshot);
-  if (record.kind === 'none') return stoppedResult(root);
-  if (record.kind === 'invalid')
-    return { ok: true, value: { root, phase: 'unreachable', error: record.error } };
-  const { session } = record;
-  try {
-    return await requestJson(session, '/status', 'GET', undefined, requestTimeoutMs);
-  } catch (error) {
-    // Nothing listens and the recorded process is gone: a crash or reboot leftover.
-    if (refused(error) && !processAlive(session.pid)) {
-      await removeSessionRecord(root, options.snapshot === true, session);
-      return stoppedResult(root);
-    }
-    return completeCommand({
-      root,
-      phase: 'unreachable',
-      endpoint: session.endpoint,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-}
-
-async function projectRootSpellings(root: string): Promise<readonly string[]> {
-  const { resolveProjectDirectory } = await import('./project.js');
-  const canonicalRoot = await resolveProjectDirectory(root);
-  return canonicalRoot === root ? [root] : [root, canonicalRoot];
-}
-
-/** Owners whose record was lost keep a browser and project child alive; release them. */
-async function terminateOrphanOwners(root: string, snapshot: boolean): Promise<void> {
-  const orphans = await liveDaemonOrphans(
-    await projectRootSpellings(root),
-    snapshot ? 'snapshot' : 'live',
-  );
-  await Promise.all(orphans.map((pid) => terminateLiveDaemon(pid).catch(() => false)));
-}
-
-const LIVE_STOP_REQUEST_TIMEOUT_MS = 30_000;
-const LIVE_UNRESPONSIVE_MS = 10_000;
-
-async function stopOwnerRequest(session: LiveDevSessionFile): Promise<unknown> {
-  try {
-    const response = await requestJson(
-      session,
-      '/stop',
-      'POST',
-      undefined,
-      LIVE_STOP_REQUEST_TIMEOUT_MS,
-    );
-    if ((response as { ok?: unknown } | null)?.ok === true) return response;
-  } catch {
-    // The owner may already be stopped; the caller can recover through the recorded process.
-  }
-  return undefined;
-}
-
-/**
- * End the recorded owner process: graceful stop first, then a signal to a
- * verified owner. A pid that belongs to another program (reused after a crash
- * or reboot, or an embedding host) is never signalled.
- */
-async function endOwnerProcess(
-  root: string,
-  session: LiveDevSessionFile,
-  graceful: boolean,
-): Promise<CommandError | undefined> {
-  const stopped = graceful && (await stopOwnerRequest(session)) !== undefined;
-  if (!processAlive(session.pid)) return undefined;
-  const kind = await liveDaemonProcess(session.pid, await projectRootSpellings(root));
-  if (kind === 'daemon') {
-    if (stopped && (await exited(session.pid, 10_000))) return undefined;
-    if (await terminateLiveDaemon(session.pid)) return undefined;
-  } else if (kind === 'other' || stopped) return undefined;
-  return commandError(
-    'live-unreachable',
-    'The recorded owner does not respond and could not be stopped.',
-    { pid: session.pid, endpoint: session.endpoint },
-  );
-}
-
-/** Retire the recorded owner and its leftovers so a new owner can start. */
-async function retireOwner(
-  root: string,
-  snapshot: boolean,
-  session: LiveDevSessionFile | undefined,
-  graceful: boolean,
-): Promise<CommandError | undefined> {
-  if (session !== undefined) {
-    const failure = await endOwnerProcess(root, session, graceful);
-    if (failure !== undefined) return failure;
-  }
-  await removeSessionRecord(root, snapshot, session);
-  await terminateOrphanOwners(root, snapshot);
-  if (snapshot) await clearDeadRunClaim(root).catch(() => {});
-  return undefined;
-}
-
-/** Status of a recorded owner, tolerating a briefly busy owner. */
-async function recordedOwnerStatus(session: LiveDevSessionFile): Promise<unknown> {
-  const deadline = Date.now() + LIVE_UNRESPONSIVE_MS;
-  for (;;) {
-    try {
-      return await requestJson(session, '/status', 'GET');
-    } catch (error) {
-      if (refused(error) || !processAlive(session.pid) || Date.now() >= deadline) return undefined;
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 500));
-    }
-  }
-}
-
-type RequestedLiveOptions = RequestedOwnerOptions;
-
-type OwnerDecision =
-  | { readonly action: 'none' }
-  | { readonly action: 'reuse'; readonly status: unknown }
-  | {
-      readonly action: 'replace';
-      readonly reason: string;
-      readonly session: LiveDevSessionFile | undefined;
-      readonly reachable: boolean;
-    };
-
-/** Whether `dev start` can reuse the recorded owner, or must replace it. */
-async function inspectOwner(
-  root: string,
-  snapshot: boolean,
-  requested: RequestedLiveOptions,
-): Promise<OwnerDecision> {
-  const record = await readSessionRecord(root, snapshot);
-  if (record.kind === 'none') return { action: 'none' };
-  if (record.kind === 'invalid')
-    return { action: 'replace', reason: record.error, session: undefined, reachable: false };
-  const { session } = record;
-  const status = await recordedOwnerStatus(session);
-  const phase = ownerPhase(status);
-  const replace = (reason: string, reachable = true): OwnerDecision => ({
-    action: 'replace',
-    reason,
-    session,
-    reachable,
-  });
-  if (status === undefined) return replace('unresponsive', false);
-  // A failed owner retries from scratch; start means a running owner afterwards.
-  if (phase === 'stopped' || phase === 'failed' || phase === undefined) return replace(`${phase}`);
-  if (session.build !== (await currentLiveDevBuild())) return replace('build');
-  const changed = changedLiveOptions(session.options, requested);
-  if (changed.length > 0) return replace(`options: ${changed.join(', ')}`);
-  return { action: 'reuse', status };
-}
-
-async function clearDeadRunClaim(root: string): Promise<void> {
-  const path = resolve(runStateDirectory(root), 'owner.json');
-  let pid: number;
-  try {
-    ({ pid } = JSON.parse(await readFile(path, 'utf8')) as { pid: number });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw error;
-  }
-  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Invalid run owner claim.');
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-    await unlink(path);
-  }
-}
-
-/** `dev stop` is idempotent: any recorded, dead, unresponsive or unreadable owner ends stopped. */
-async function stopRecordedOwner(root: string, snapshot: boolean): Promise<unknown> {
-  const record = await readSessionRecord(root, snapshot);
-  if (record.kind === 'record') {
-    const response = await stopOwnerRequest(record.session);
-    if (response !== undefined) {
-      if (snapshot) await clearDeadRunClaim(root).catch(() => {});
-      return response;
-    }
-  }
-  const session = record.kind === 'record' ? record.session : undefined;
-  const failure = await retireOwner(root, snapshot, session, false);
-  return failure === undefined ? stoppedResult(root) : { ok: false, error: failure };
-}
-
-export async function liveDevControl(
-  rootInput: string,
-  operation: Exclude<LiveOperation, 'status'>,
-  value?: unknown,
-  options: {
-    readonly snapshot?: boolean;
-    /** Response deadline for an operation that runs longer than the default (a play). */
-    readonly requestTimeoutMs?: number;
-    /** Aborting closes the request; the owner cancels an admitted play. */
-    readonly signal?: AbortSignal;
-  } = {},
-): Promise<unknown> {
-  const root = resolve(rootInput);
-  if (operation === 'stop') return stopRecordedOwner(root, options.snapshot === true);
-  const onDemand = options.snapshot !== true && liveOperationPolicy(operation)?.startOwner === true;
-  const first = await sendToRecordedOwner(root, operation, value, options);
-  if (first.kind === 'response') return first.value;
-  if (!onDemand || first.kind === 'unreachable') return first.result;
-  // Nothing received the request, so starting an owner and sending it once is
-  // the same operation the agent would get after `dev start`.
-  const started = (await startLiveDev(root)) as { readonly ok?: unknown };
-  if (started.ok !== true) return started;
-  const second = await sendToRecordedOwner(root, operation, value, options);
-  return second.kind === 'response' ? second.value : second.result;
-}
-
-type OwnerDelivery =
-  | { readonly kind: 'response'; readonly value: unknown }
-  /** No owner received the request; `result` is what a caller without on-demand start sees. */
-  | { readonly kind: 'absent'; readonly result: unknown }
-  /** The owner may have received the request; it must not be sent again. */
-  | { readonly kind: 'unreachable'; readonly result: unknown };
-
-async function sendToRecordedOwner(
-  root: string,
-  operation: Exclude<LiveOperation, 'status'>,
-  value: unknown,
-  options: {
-    readonly snapshot?: boolean;
-    readonly requestTimeoutMs?: number;
-    readonly signal?: AbortSignal;
-  },
-): Promise<OwnerDelivery> {
-  const snapshot = options.snapshot;
-  const record = await readSessionRecord(root, snapshot);
-  if (record.kind !== 'record') {
-    const result =
-      operation === 'observe'
-        ? { ok: true, value: { status: { root, phase: 'stopped' }, image: null, logs: [] } }
-        : rejectCommand(
-            commandError(
-              'live-not-running',
-              'Start the live execution owner for this project; static project preview serves sealed files and cannot accept live commands.',
-              {
-                root,
-                operation,
-                executionOwner: snapshot ? 'run' : 'dev',
-                start: ['forgeax', snapshot ? 'run' : 'dev', 'start', '--root', root],
-              },
-            ),
-          );
-    return { kind: 'absent', result };
-  }
-  try {
-    return {
-      kind: 'response',
-      value: await requestJson(
-        record.session,
-        `/${operation}`,
-        'POST',
-        value,
-        options.requestTimeoutMs,
-        options.signal,
-      ),
-    };
-  } catch (error) {
-    const result = rejectCommand(
-      commandError('live-unreachable', 'The recorded owner did not respond; inspect dev status.', {
-        cause: error instanceof Error ? error.message : String(error),
-      }),
-    );
-    // A refused connection never reached an owner; a dead recorded pid cannot answer.
-    return refused(error) && !processAlive(record.session.pid)
-      ? { kind: 'absent', result }
-      : { kind: 'unreachable', result };
-  }
-}
-
-/** A successful lifecycle operation means controls can run now. */
-function readyResult(result: unknown): unknown {
-  const response = result as { ok: boolean; value?: { phase?: string; error?: string } };
-  if (!response.ok || response.value?.phase === 'ready') return result;
-  return rejectCommand(
-    commandError(
-      'live-not-ready',
-      response.value?.error ?? 'The owner is not ready; inspect dev status before retrying.',
-      { status: response.value },
-    ),
-  );
-}
-
-function ownerPhase(status: unknown): unknown {
-  const value = (status as { readonly value?: { readonly phase?: unknown } } | null)?.value;
-  return value?.phase;
-}
-
-/**
- * An existing owner that is still starting, waiting for its App bridge or
- * replacing its runtime (for example after an edit) resolves on its own; wait for it within the project
- * startup budget instead of reporting a transient phase as a failed start.
- */
-async function awaitExistingOwner(
-  root: string,
-  options: { readonly snapshot?: boolean },
-  existing: unknown,
-): Promise<unknown> {
-  if (!ownerTransitioning(ownerPhase(existing))) return existing;
-  const policy = await readStartupBudget(root, DEV_PREPARATION_TIMEOUT_MS);
-  if (!policy.ok) return policy;
-  const deadline = policy.value === null ? Infinity : Date.now() + policy.value;
-  let status = existing;
-  while (ownerTransitioning(ownerPhase(status)) && Date.now() < deadline) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, LIVE_DEV_POLL_INTERVAL_MS));
-    status = await liveDevStatus(root, options);
-  }
-  return status;
-}
-
-interface LiveStartOptions
-  extends Pick<
-    LiveDevDaemonOptions,
-    'snapshot' | 'headless' | 'backend' | 'workers' | 'animation' | 'rhiCapture' | 'port'
-  > {
-  /** Explicit process-local composition; never sent through detached CLI arguments. */
-  readonly inProcess?: {
-    readonly carrier?: BrowserCarrierAdapter;
-    readonly signal: AbortSignal;
-    /** Attach the actual daemon lifetime to the embedding owner's existing cleanup. */
-    readonly onStart?: (closed: Promise<void>) => void;
-  };
-}
-
-function requestedOptions(options: LiveStartOptions): RequestedLiveOptions {
-  return {
-    headless: options.headless,
-    backend: options.backend,
-    rhiCapture: options.rhiCapture,
-    gpuPassTiming: process.env.FORGEAX_GPU_PASS_TIMING === '1',
-    workers: options.workers,
-    animation: options.animation === undefined ? undefined : animationPlayback(options.animation),
-  };
-}
-
-function startLockPath(root: string, snapshot: boolean): string {
-  return snapshot
-    ? resolve(runStateDirectory(root), 'start.lock')
-    : resolve(root, '.forgeax', 'dev-start.lock');
-}
-
-async function startTimeout(lockPath?: string): Promise<CommandResult<never>> {
-  const lock = lockPath === undefined ? undefined : await inspectStartLock(lockPath);
-  const holderHint =
-    lock?.holderPid === undefined
-      ? ''
-      : ` Start lock ${lock.lockPath} is held by pid ${lock.holderPid} (alive=${String(lock.holderAlive)}).`;
-  return rejectCommand(
-    commandError(
-      'live-start-timeout',
-      `Startup did not finish before the deadline; dev status reports whether the owner is still running.${holderHint}`,
-      lock === undefined ? undefined : { startLock: lock },
-    ),
-  );
-}
-
-/**
- * `dev start` is idempotent: it reuses a healthy owner of this build with the
- * requested options and replaces any other recorded owner (dead, unresponsive,
- * failed, from another DevKit build or with different explicit options).
- */
-export async function startLiveDev(
-  rootInput: string,
-  options: LiveStartOptions = {},
-): Promise<unknown> {
-  const root = resolve(rootInput);
-  if (options.snapshot && options.inProcess)
-    return {
-      ok: false,
-      error: commandError('run-owner-invalid', 'Independent runs require a detached Engine owner.'),
-    };
-  const startupPolicy = await readStartupBudget(root, DEV_PREPARATION_TIMEOUT_MS);
-  if (!startupPolicy.ok) return startupPolicy;
-  const deadline = startupPolicy.value === null ? Infinity : Date.now() + startupPolicy.value;
-  const lockPath = startLockPath(root, options.snapshot === true);
-  // Parallel starts for one project converge on one owner.
-  const release = await traceDevStartup('start-lock', () => acquireStartLock(lockPath, deadline));
-  if (release === undefined) return startTimeout(lockPath);
-  try {
-    return await traceDevStartup('owner-ready', () => startLocked(root, options, deadline));
-  } finally {
-    await release();
-  }
-}
-
-async function startLocked(
-  root: string,
-  options: LiveStartOptions,
-  deadline: number,
-): Promise<unknown> {
-  const snapshot = options.snapshot === true;
-  let decision: OwnerDecision;
-  try {
-    decision = await inspectOwner(root, snapshot, requestedOptions(options));
-    if (decision.action === 'reuse')
-      return readyResult(await awaitExistingOwner(root, options, decision.status));
-    if (decision.action === 'none') await terminateOrphanOwners(root, snapshot);
-    else {
-      const failure = await retireOwner(root, snapshot, decision.session, decision.reachable);
-      if (failure !== undefined) return { ok: false, error: failure };
-    }
-  } catch (error) {
-    return rejectCommand(
-      commandError(
-        'live-discovery-invalid',
-        'Inspect the existing dev session before starting another owner.',
-        { cause: String(error) },
-      ),
-    );
-  }
-  if (snapshot) {
-    await clearDeadRunClaim(root).catch(() => {});
-    const claimed = await access(resolve(runStateDirectory(root), 'owner.json')).then(
-      () => true,
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return false;
-        throw error;
-      },
-    );
-    if (claimed)
-      return rejectCommand(
-        commandError(
-          'run-owner-busy',
-          'The previous run is starting or stopping. Wait for its lifecycle to finish; use stop to clear a dead owner.',
-        ),
-      );
-  }
-  const port = await materializeViteDevPort();
-  if (options.inProcess !== undefined) return startInProcess(root, options, port);
-  return startDetached(root, options, port, deadline);
-}
-
-function startInProcess(root: string, options: LiveStartOptions, port: number): Promise<unknown> {
-  const { inProcess, ...configuration } = options;
-  if (inProcess === undefined) throw new Error('Missing in-process owner composition.');
-  inProcess.signal.throwIfAborted();
-  const startup = new AbortController();
-  return new Promise((resolveReady, rejectReady) => {
-    const closed = runLiveDevDaemon(root, port, sessionPath(root, options.snapshot), {
-      ...configuration,
-      ...inProcess,
-      signal: AbortSignal.any([inProcess.signal, startup.signal]),
-      onReady: (status) => resolveReady(readyResult({ ok: true, value: publicStatus(status) })),
-    });
-    void closed.catch(rejectReady);
-    try {
-      inProcess.onStart?.(closed);
-    } catch (error) {
-      startup.abort(error);
-      rejectReady(error);
-    }
-  });
-}
-
-function daemonEnvironment(options: LiveStartOptions): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    ...(options.headless === undefined ? {} : { FORGEAX_DEV_HEADLESS: String(options.headless) }),
-    ...(options.backend === undefined ? {} : { FORGEAX_DEV_BACKEND: options.backend }),
-    ...(options.workers === undefined
-      ? {}
-      : { FORGEAX_EXECUTION_WORKERS: JSON.stringify(options.workers) }),
-    ...(options.animation === undefined
-      ? {}
-      : { FORGEAX_ANIMATION_PLAYBACK: JSON.stringify(animationPlayback(options.animation)) }),
-    ...(options.rhiCapture === undefined
-      ? {}
-      : { FORGEAX_DEV_RHI_CAPTURE: options.rhiCapture ? '1' : '0' }),
-    ...(options.port === undefined ? {} : { FORGEAX_DEV_PORT: String(options.port) }),
-  };
-}
-
-function ownerTransitioning(phase: unknown): boolean {
-  return phase === 'starting' || phase === 'waiting' || phase === 'reloading';
-}
-
-/** A short status timeout cannot decide the longer startup of our own still-live child. */
-async function ownStartupTimeout(
-  root: string,
-  options: LiveStartOptions,
-  status: unknown,
-  childPid: number | undefined,
-  port: number,
-): Promise<boolean> {
-  const value = (status as { value?: { phase?: unknown; error?: unknown } }).value;
-  if (value?.phase !== 'unreachable' || value.error !== LIVE_DEV_REQUEST_TIMEOUT) return false;
-  if (childPid === undefined) return false;
-  const recorded = await readSession(root, options.snapshot).catch(() => undefined);
-  return (
-    sameSessionOwner({ pid: childPid, endpoint: `http://127.0.0.1:${port}` }, recorded) &&
-    processAlive(childPid)
-  );
-}
-
-async function startDetached(
-  root: string,
-  options: LiveStartOptions,
-  port: number,
-  deadline: number,
-): Promise<unknown> {
-  const child = spawn(
-    process.execPath,
-    [
-      CLI_ENTRY,
-      '--__forgeax-live-daemon',
-      root,
-      String(port),
-      options.snapshot ? 'snapshot' : 'live',
-    ],
-    {
-      detached: true,
-      stdio: 'ignore',
-      env: {
-        ...daemonEnvironment(options),
-        ...(process.env.FORGEAX_WORKSPACE_TIMING === '1'
-          ? { FORGEAX_STARTUP_TIMING_LOG: resolve(root, '.forgeax/dev-startup.log') }
-          : {}),
-      },
-    },
-  );
-  child.unref();
-  const file = sessionPath(root, options.snapshot);
-  // Building the project child and opening the controlled Page are bounded by
-  // the same startup path as an ordinary `project preview`; a cold SDK tree
-  // can take longer than a short CLI polling window. Keep the daemon detached
-  // while the caller waits for its terminal starting state.
-  while (Date.now() < deadline) {
-    try {
-      await access(file);
-      // A readiness probe shares the startup budget; it does not own a full CLI status wait.
-      const status = await liveDevStatus(
-        root,
-        options,
-        Math.max(1, Math.min(LIVE_DEV_STARTUP_STATUS_TIMEOUT_MS, deadline - Date.now())),
-      );
-      const phase = ownerPhase(status);
-      if (
-        phase !== undefined &&
-        !ownerTransitioning(phase) &&
-        !(await ownStartupTimeout(root, options, status, child.pid, port))
-      )
-        return readyResult(status);
-    } catch {
-      // The daemon may not have published its session file yet.
-    }
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, LIVE_DEV_POLL_INTERVAL_MS));
-  }
-  return startTimeout();
-}
-
-export async function removeLiveDevSession(
-  rootInput: string,
-  options: { readonly snapshot?: boolean } = {},
-): Promise<void> {
-  try {
-    await unlink(sessionPath(resolve(rootInput), options.snapshot));
-  } catch {
-    // The service owns the session file and may remove it during shutdown.
-  }
-}
+export const { liveDevControl, startLiveDev } = liveDevClient;

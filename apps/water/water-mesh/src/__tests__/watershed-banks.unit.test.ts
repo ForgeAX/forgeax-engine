@@ -1,4 +1,4 @@
-import type { WaterSplinePoint } from '@forgeax/engine/water';
+import { resolveWaterSplinePoints, type WaterSplinePoint } from '@forgeax/engine/water';
 import { expect, it } from 'vitest';
 import {
   lakeShoreDistance,
@@ -26,7 +26,9 @@ function sampleHermiteSegment(a: WaterSplinePoint, b: WaterSplinePoint, t: numbe
   return { positionM, tangentM, widthM: a.widthM * (1 - t) + b.widthM * t };
 }
 
-const points: WaterSplinePoint[] = RIVER_PATH.map((p, i) => {
+const points: readonly WaterSplinePoint[] = resolveWaterSplinePoints({
+  closed: false,
+  points: RIVER_PATH.map((p, i) => {
   const before = RIVER_PATH[Math.max(0, i - 1)] ?? p;
   const after = RIVER_PATH[Math.min(RIVER_PATH.length - 1, i + 1)] ?? p;
   const divisor = i === 0 || i === RIVER_PATH.length - 1 ? 1 : 2;
@@ -49,6 +51,7 @@ const points: WaterSplinePoint[] = RIVER_PATH.map((p, i) => {
     velocityMPerSec: 2.8,
     audioIntensity: 0,
   };
+}),
 });
 
 it.each([0, 1])('keeps the open estuary seabed submerged in Terrain variant %i', (variant) => {

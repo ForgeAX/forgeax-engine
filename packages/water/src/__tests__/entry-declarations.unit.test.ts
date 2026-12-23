@@ -2,10 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import {
-  WATER_MESH_INSTANCE_SCHEMA_VERSION,
-  WATER_MESH_INSTANCE_STRIDE_BYTES,
-} from '../water-mesh.js';
+import { WATER_MESH_INSTANCE_STRIDE_BYTES, WATER_TILE_INSTANCE_FLAGS } from '../water-mesh.js';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 
@@ -83,7 +80,11 @@ describe('water entry declarations and barrels', () => {
   });
 
   it('retains WaterMesh instance ABI schema constants', () => {
-    expect(WATER_MESH_INSTANCE_SCHEMA_VERSION).toBe(8);
-    expect(WATER_MESH_INSTANCE_STRIDE_BYTES).toBe(96);
+    expect(WATER_MESH_INSTANCE_STRIDE_BYTES).toBe(32);
+    expect(WATER_TILE_INSTANCE_FLAGS).toEqual({
+      SHOULD_MORPH: 1 << 8,
+      CAN_MORPH_TWICE: 1 << 9,
+      FAR_MESH: 1 << 10,
+    });
   });
 });

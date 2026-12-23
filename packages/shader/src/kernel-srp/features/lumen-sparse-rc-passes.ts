@@ -471,6 +471,12 @@ export interface SparseRcPassContext {
   readonly linearSampler: SamplerId;
   readonly repeatSampler: SamplerId;
   readonly atmoIblCube?: KernelGraphTextureHandle | undefined;
+  readonly lightFunctionAtlas?: KernelGraphTextureHandle | undefined;
+  readonly bindLightMods: (
+    frame: KernelStandardPipelineFrame,
+    b: import('../kernel-interfaces.js').BindingSetBuilder,
+    startSlot: number,
+  ) => void;
   readonly scDoneDep?: KernelGraphBufferHandle | undefined;
   readonly wlgDep?: KernelGraphBufferHandle | undefined;
   readonly getWlgBufferId: () => BufferId;
@@ -663,8 +669,12 @@ function addSparseRcTraceAndFinalizePasses(
   }
 
   let trBg: BindingSetId | 0 = 0;
-  const rcTraceReads: readonly KernelGraphTextureHandle[] =
-    ctx.atmoIblCube !== undefined ? [h.finalIrr, h.occ, ctx.atmoIblCube] : [h.finalIrr, h.occ];
+  const rcTraceReads: readonly KernelGraphTextureHandle[] = [
+    h.finalIrr,
+    h.occ,
+    ...(ctx.atmoIblCube !== undefined ? [ctx.atmoIblCube] : []),
+    ...(ctx.lightFunctionAtlas !== undefined ? [ctx.lightFunctionAtlas] : []),
+  ];
   const rcTraceBufReads: readonly KernelGraphBufferHandle[] = [
     h.ubo,
     h.indirCurr,
@@ -718,6 +728,8 @@ function addSparseRcTraceAndFinalizePasses(
         bg.bindBuffer(26, cb.ctrl, 0);
         bg.bindBuffer(27, cb.hits, 0);
       }
+      ctx.bindLightMods(frame, bg, 28);
+      bg.bindSceneScIndirectAtlas(34);
       trBg = bg.finish();
     },
     encode(pass) {

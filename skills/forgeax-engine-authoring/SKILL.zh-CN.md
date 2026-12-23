@@ -10,7 +10,7 @@
 - **特性树与单特性文档（首选入口）**：[特性目录](references/feature-catalog.md)（层次化能力总览，直链 `references/features/` 下的独立特性文档）。
 - **工程规则与命令**：游戏根目录 `AGENTS.md`。
 - **能力与默认行为**：[Engine 概览](ENGINE-OVERVIEW.md)。
-- **导入路径与签名**：[API 索引](references/api-index.md)，或直接通过 `pnpm exec forgeax api <Symbol>` 按需查询精确的公共 TypeScript/WGSL 声明——支持点分成员（`Materials.standard`、`mat4.lookAt`）、逗号批量查询（`forgeax api "Atmosphere,Fog,PlanarReflection"`）、常量/参数表运行时值检查（`--values`）、符号/成员/模块增强搜索（`--search <词>`）、WGSL 表面契约查询（`--wgsl SurfaceInput`）与 `--facade <名>`，无需手翻 `node_modules`。
+- **导入路径与签名**：[API 索引](references/api-index.md)，或直接通过 `pnpm exec forgeax api <Symbol>` 按需查询精确的公共 TypeScript/WGSL 声明——支持点分成员（`Materials.standard`、`mat4.lookAt`）、逗号批量查询（`forgeax api "Atmosphere,Fog,PlanarReflection"`——建议把所需符号合并为 1–2 次批量查询；默认自动去重关联类型并精简 JSDoc 注释，需完整注释时加 `--docs`）、常量/参数表运行时值检查（`--values`）、符号/成员/模块增强搜索（`--search <词>`）、WGSL 表面契约查询（`--wgsl SurfaceInput`）与 `--facade <名>`，无需手翻 `node_modules`。
 - **CLI 参数**：`pnpm exec forgeax help --tree --json` 或 `pnpm exec forgeax help <command> --json`。
 
 在 Engine 安装目录外新建项目时需指定模板（`game-3d` 提供可运行的 3D 示例，`empty` 为空白起点；省略 `--template` 会返回 `engine-template-required`）：

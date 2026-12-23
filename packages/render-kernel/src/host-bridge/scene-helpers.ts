@@ -1284,18 +1284,81 @@ function directionalLightShaftFields(dl: Record<string, unknown>) {
     ),
   };
 }
+function resolveDirectionalShadowAngularRadius(dl: Record<string, unknown>): number | undefined {
+  if (fin(dl.shadowAngularRadius) !== undefined) return Number(dl.shadowAngularRadius);
+  if (fin(dl.sourceAngle) !== undefined && Number(dl.sourceAngle) >= 0) {
+    return 0.5 * Number(dl.sourceAngle) * (Math.PI / 180);
+  }
+  return undefined;
+}
+
+function buildDirectionalOptionalShadowFields(
+  dl: Record<string, unknown>,
+  defaultFilter?: 'pcfMobile3',
+): Partial<KernelStandardLightInput> {
+  const angularRadius = resolveDirectionalShadowAngularRadius(dl);
+  return {
+    ...(fin(dl.indirectLightingIntensity) !== undefined
+      ? { indirectLightingIntensity: Math.max(0, Number(dl.indirectLightingIntensity)) }
+      : {}),
+    ...(fin(dl.splitLambda) !== undefined ? { splitLambda: Number(dl.splitLambda) } : {}),
+    ...((fin(dl.mapSize, 0) ?? 0) > 0 ? { shadowMapSize: Math.round(Number(dl.mapSize)) } : {}),
+    ...(fin(dl.depthBias) !== undefined ? { shadowBias: Number(dl.depthBias) } : {}),
+    ...(fin(dl.normalBias) !== undefined ? { shadowNormalBias: Number(dl.normalBias) } : {}),
+    ...(fin(dl.shadowFilter) !== undefined
+      ? { shadowFilter: resolveDirectionalShadowFilter(Number(dl.shadowFilter), defaultFilter) }
+      : {}),
+    ...(angularRadius !== undefined ? { shadowAngularRadius: angularRadius } : {}),
+    ...(fin(dl.maxPenumbraTexels) !== undefined
+      ? { shadowMaxPenumbraTexels: Number(dl.maxPenumbraTexels) }
+      : {}),
+  };
+}
+
+export function resolveDirectionalDirection(
+  rawDirection: unknown,
+  worldMatrix?: ArrayLike<number>,
+): [number, number, number] {
+  if (rawDirection !== undefined && rawDirection !== null) {
+    const rd = v3Arr(rawDirection as ArrayLike<number>, 0, 0, 0);
+    const dl = Math.hypot(rd[0], rd[1], rd[2]);
+    if (dl > 1e-6) return [rd[0] / dl, rd[1] / dl, rd[2] / dl];
+  }
+  if (worldMatrix !== undefined && worldMatrix.length >= 11) {
+    // Only derive world -Z forward when the entity carries a non-identity rotation;
+    // an identity Transform (e.g. `{ pos: [0, 10, 0] }`) falls back to straight down `[0, -1, 0]`
+    // instead of silently aiming horizontally along `[0, 0, -1]`.
+    const fx = -(worldMatrix[8] ?? 0);
+    const fy = -(worldMatrix[9] ?? 0);
+    const fz = -(worldMatrix[10] ?? 1);
+    const fl = Math.hypot(fx, fy, fz);
+    if (fl > 1e-6) {
+      const nx = fx / fl;
+      const ny = fy / fl;
+      const nz = fz / fl;
+      const isIdentityForward =
+        Math.abs(nx) < 1e-5 && Math.abs(ny) < 1e-5 && Math.abs(nz + 1) < 1e-5;
+      if (!isIdentityForward) {
+        return [nx, ny, nz];
+      }
+    }
+  }
+  return [0, -1, 0];
+}
+
 export function buildDirectionalLightKernelInput(
   id: number,
   dl: Record<string, unknown>,
   defaultFilter?: 'pcfMobile3',
   lightEntityId?: number,
+  worldMatrix?: ArrayLike<number>,
 ): KernelStandardLightInput {
   return {
     id,
     kind: 'directional',
     lightEntityId,
     ...directionalLightShaftFields(dl),
-    direction: v3Arr((dl.direction as ArrayLike<number>) ?? [0, -1, 0], 0, -1, 0),
+    direction: resolveDirectionalDirection(dl.direction, worldMatrix),
     color: resolveLightLinearColor(dl.color, dl.useTemperature, dl.temperature),
     intensity: Number(dl.intensity ?? 1),
     castShadow: dl.castShadow === true,
@@ -1311,22 +1374,7 @@ export function buildDirectionalLightKernelInput(
       (fin(dl.contactShadowLength, 0) ?? 0) > 0 ? Number(dl.contactShadowLength) : 0,
     lightingChannels:
       dl.lightingChannels === undefined ? 0xffff_ffff : Number(dl.lightingChannels) >>> 0,
-    ...(fin(dl.indirectLightingIntensity) !== undefined
-      ? { indirectLightingIntensity: Math.max(0, Number(dl.indirectLightingIntensity)) }
-      : {}),
-    ...(fin(dl.splitLambda) !== undefined ? { splitLambda: Number(dl.splitLambda) } : {}),
-    ...((fin(dl.mapSize, 0) ?? 0) > 0 ? { shadowMapSize: Math.round(Number(dl.mapSize)) } : {}),
-    ...(fin(dl.depthBias) !== undefined ? { shadowBias: Number(dl.depthBias) } : {}),
-    ...(fin(dl.normalBias) !== undefined ? { shadowNormalBias: Number(dl.normalBias) } : {}),
-    ...(fin(dl.shadowFilter) !== undefined
-      ? { shadowFilter: resolveDirectionalShadowFilter(Number(dl.shadowFilter), defaultFilter) }
-      : {}),
-    ...(fin(dl.shadowAngularRadius) !== undefined
-      ? { shadowAngularRadius: Number(dl.shadowAngularRadius) }
-      : {}),
-    ...(fin(dl.maxPenumbraTexels) !== undefined
-      ? { shadowMaxPenumbraTexels: Number(dl.maxPenumbraTexels) }
-      : {}),
+    ...buildDirectionalOptionalShadowFields(dl, defaultFilter),
   };
 }
 function buildPointShadowFields(ps: Record<string, unknown> | undefined, r: number | undefined) {
@@ -1351,12 +1399,17 @@ export function buildPointLightKernelInput(
   m: Float32Array,
   pl: Record<string, unknown>,
   ps?: Record<string, unknown>,
+  entity?: number,
 ): KernelStandardLightInput {
   const r = (fin(pl.range, 0) ?? 0) > 0 ? Number(pl.range) : undefined;
   const sh = buildPointShadowFields(ps, r);
   return {
     id,
     kind: 'point',
+    volumetricShadowEntity:
+      (ps !== undefined || pl.castShadow === true) && pl.castVolumetricShadow === true
+        ? entity
+        : undefined,
     position: v3Arr(m, 0, 0, 0, 12),
     color: resolveLightLinearColor(pl.color, pl.useTemperature, pl.temperature),
     intensity: Number(pl.intensity ?? 1),
@@ -1712,6 +1765,7 @@ function resolveMediumWaterOitFlags(params: {
   readonly hasSingleLayerMedium: boolean;
   readonly hasActiveWater: boolean;
   readonly waterUnderwater?: boolean | undefined;
+  readonly volumetricFogMaxDist?: number | undefined;
   readonly supportsScene4Bgl: boolean;
   readonly oitActive: boolean;
 }): Record<string, unknown> {
@@ -1725,6 +1779,9 @@ function resolveMediumWaterOitFlags(params: {
       ? { hasWaterSlw: true, needOpaqueDepthSnapshot: params.supportsScene4Bgl }
       : {},
     params.waterUnderwater ? { waterUnderwater: true } : {},
+    params.volumetricFogMaxDist !== undefined && params.volumetricFogMaxDist > 0
+      ? { volumetricFogMaxDist: params.volumetricFogMaxDist }
+      : {},
     params.oitActive ? { oitEnabled: true } : {},
   );
 }
@@ -1797,6 +1854,7 @@ export function buildCompositeFrameInputFromHost(params: {
   readonly hasSingleLayerMedium: boolean;
   readonly hasActiveWater: boolean;
   readonly waterUnderwater?: boolean | undefined;
+  readonly volumetricFogMaxDist?: number | undefined;
   readonly oitActive: boolean;
   readonly visibleSurface?: KernelStandardFrameInput['visibleSurface'] | undefined;
   readonly wantsVisibleSurface?: boolean | undefined;
@@ -2431,6 +2489,7 @@ export type KernelRenderWorldBaseOptions = Readonly<Record<'width' | 'height', n
   readonly visibleSurface?: boolean | undefined;
   readonly forwardPrepass?: KernelStandardFrameInput['forwardPrepass'];
   readonly directOutput?: boolean | undefined;
+  readonly defaultAntialias?: number | undefined;
   readonly mrtGBuffer?: boolean | undefined;
   readonly compactGbuffer?: boolean | undefined;
   readonly compactGbufferChannels?: boolean | undefined;

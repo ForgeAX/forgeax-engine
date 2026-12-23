@@ -1065,6 +1065,8 @@ function buildFeatureViewUboBytes(
   f32[291] = frame.elapsedSeconds ?? 0;
   f32[320] = 1;
   f32[321] = 0; // per-pixel translucent_fog_transmission path in fog.wgsl
+  const preExp = frame.preExposure;
+  f32[327] = preExp !== undefined && Number.isFinite(preExp) && preExp > 0 ? preExp : 1;
   // groundSolar @ bytes 1376..1392 (floats 344..347): unit solar transmittance when atmosphere is inactive.
   f32[344] = 1;
   f32[345] = 1;

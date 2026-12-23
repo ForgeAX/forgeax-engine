@@ -9,7 +9,7 @@ import { expect, it } from 'vitest';
 import { createViteConfig } from '../../host.js';
 import { readProjectFacts } from '../../project.js';
 
-it('lowers native bundle syntax without changing BigInt or logical-assignment effects', async () => {
+it('lowers native syntax and keeps source paths out of WeChat chunk names and imports', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'forgeax-wechat-syntax-'));
   const repository = resolve(import.meta.dirname, '../../../../..');
   try {
@@ -23,10 +23,16 @@ it('lowers native bundle syntax without changing BigInt or logical-assignment ef
     const config = await createViteConfig(facts.value, 'build', './', { target: 'wechat' });
     const target = config.build?.target;
     if (target === undefined) throw new Error('Expected an explicit native syntax target');
+    const output = config.build?.rollupOptions?.output;
+    if (!output) throw new Error('Expected native bundle output options');
+    // Generated program IDs may encode an absolute project path in the module name.
+    const lazy = 'map_source__5B_22_2Fhome_2Fproject_2Flevel.js';
+    await writeFile(resolve(root, lazy), 'export const value = 1;');
     const entry = resolve(root, 'native-syntax.js');
     await writeFile(
       entry,
-      `export function exercise() {
+      `export const load = () => import('./${lazy}');
+      export function exercise() {
         let reads = 0, writes = 0, seeds = 0, current;
         const state = {
           get value() { reads++; return current; },
@@ -56,13 +62,17 @@ it('lowers native bundle syntax without changing BigInt or logical-assignment ef
         rollupOptions: {
           preserveEntrySignatures: 'strict',
           input: entry,
-          output: { format: 'cjs' },
+          output,
         },
       },
     });
     if (Array.isArray(result) || !('output' in result)) throw new Error('Expected one bundle');
-    const chunk = result.output.find((item) => item.type === 'chunk');
+    const chunk = result.output.find((item) => item.type === 'chunk' && item.isEntry);
     if (chunk?.type !== 'chunk') throw new Error('Expected a JavaScript chunk');
+    const dependency = result.output.find((item) => item.type === 'chunk' && item.isDynamicEntry);
+    if (!dependency) throw new Error('Missing dynamic program chunk');
+    expect(dependency.fileName).not.toContain('_2Fhome_2Fproject');
+    expect(chunk.code).toContain(dependency.fileName);
     const unsupported: string[] = [];
     const visit = (node: ts.Node): void => {
       if (

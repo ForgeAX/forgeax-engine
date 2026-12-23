@@ -612,12 +612,13 @@ describe('software browser session', () => {
     }
     const report = JSON.parse(await readFile(session.reportPath, 'utf8'));
     expect(report.ok).toBe(false);
-    expect(report.requests).toMatchObject({ total: 3, https: 1, pending: 1 });
+    expect(report.requests).toMatchObject({ total: 3, okRequestCount: 2, https: 1, pending: 1 });
     expect(report.requests.notable.map(({ url }: { url: string }) => url)).toEqual([
       'https://cdn.example.com/font.woff2',
       pathToFileURL(resolve(root, 'release', 'late.bin')).href,
     ]);
-    expect(report.requests.entries).toHaveLength(3);
+    // HTTP 200 entries are stripped by default to keep run.json compact (<5 KB).
+    expect(report.requests.entries).toBeUndefined();
   });
 
   it('reports a renderer error and a canvas that went flat after its witness as not rendered', async () => {
@@ -1191,6 +1192,7 @@ describe('software browser session', () => {
       browserMocks.page.locator.mockImplementation(
         () =>
           ({
+            waitFor: browserMocks.waitForCover,
             first: () => ({ boundingBox: async () => ({ x: 0, y: 0, width: 1280, height: 720 }) }),
           }) as never,
       );
@@ -1273,5 +1275,84 @@ describe('software browser session', () => {
       await capture.close();
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('latches the first WGSL warning without eviction by Invalid RenderPipeline spam and keeps run.json compact (<5 KB)', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
+    vi.stubEnv('DISPLAY', ':fixture');
+    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-wgsl-latch-'));
+    const executable = resolve(root, 'chrome');
+    await Promise.all([
+      writeFile(executable, ''),
+      writeFile(
+        resolve(root, 'forge.json'),
+        `${JSON.stringify({ id: 'wgsl-latch', name: 'WGSL Latch', schemaVersion: '3.0.0', roots: {} })}\n`,
+      ),
+      writeFile(resolve(root, 'package.json'), `${JSON.stringify({ name: 'wgsl-latch' })}\n`),
+      writeFile(resolve(root, 'main.ts'), 'export default {};\n'),
+    ]);
+    const browser = createBrowserCapture(root);
+    const session = await browser.open({
+      backend: 'software',
+      browser: executable,
+      headless: false,
+      deterministic: true,
+      runId: 'wgsl-latch',
+    });
+    try {
+      // Simulate 250 HTTP 200 Vite module requests + 1 failed 404 request.
+      for (let i = 0; i < 250; i++) {
+        emitRequest(`http://127.0.0.1:43123/node_modules/.vite/deps/mod-${i}.js`, 200);
+      }
+      emitRequest('http://127.0.0.1:43123/assets/missing.png', 404);
+
+      // Chromium/Dawn logs WGSL & WebGPU validation errors as console warnings.
+      const onConsole = pageHandler('console');
+      const wgslMsg = 'Error while parsing WGSL: :27:8 error: unresolved value "badUniform"';
+      onConsole({ type: () => 'warning', text: () => wgslMsg, location: () => ({ url: '' }) });
+      for (let i = 0; i < 20; i++) {
+        onConsole({
+          type: () => 'warning',
+          text: () => '[Invalid RenderPipeline] is invalid.',
+          location: () => ({ url: '' }),
+        });
+      }
+
+      const rejected = await session.capture('frame').then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(rejected).toMatchObject({
+        code: 'browser-capture-runtime-failed',
+        hint: expect.stringContaining('unresolved value "badUniform"'),
+        detail: {
+          shaderError: {
+            severity: 'shader-compile',
+            message: wgslMsg,
+            count: 21,
+          },
+        },
+      });
+    } finally {
+      await session.close();
+      await browser.close();
+    }
+    const rawReport = await readFile(session.reportPath, 'utf8');
+    expect(Buffer.byteLength(rawReport)).toBeLessThan(5_000);
+    const report = JSON.parse(rawReport);
+    expect(report.ok).toBe(false);
+    expect(report.shaderError).toMatchObject({
+      severity: 'shader-compile',
+      message: expect.stringContaining('unresolved value "badUniform"'),
+      count: 21,
+    });
+    expect(report.requests).toMatchObject({
+      total: 251,
+      okRequestCount: 250,
+      resourceMisses: 1,
+    });
+    expect(report.requests.entries).toBeUndefined();
+    expect(report.requests.notable).toHaveLength(1);
+    await rm(root, { recursive: true, force: true });
   });
 });

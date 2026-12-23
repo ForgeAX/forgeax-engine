@@ -60,8 +60,12 @@ import {
   EcsTerrainSync,
 } from '../terrain/submitted';
 import type { SurfaceDynamicInputFrame } from '../water/dynamic-input';
-import { type CreateKernelWater, WaterHostDriver } from '../water/kernel-water';
 import { ReceiptGeometryObservationStore, type ReceiptLookupKey } from './ecs-geometry-inventory';
+import { EcsOutlineSync, type OutlineHostAdapter } from './ecs-outline-sync.js';
+import {
+  type CreateKernelSurfaceSubsystem,
+  SurfaceSubsystemHostDriver,
+} from './kernel-surface-subsystem';
 export type KernelDisplayCameraView = K.KernelDisplayCameraView;
 type HostSyncOpts = Partial<
   Record<'autoSyncAssets' | 'autoSyncEcsFeatures', boolean | undefined>
@@ -69,7 +73,7 @@ type HostSyncOpts = Partial<
   readonly resolveSkin?: EcsSceneSourceOptions['resolveSkin'];
   readonly lumenHwrt?: fsync.EcsLumenAutowireConfig | undefined;
   readonly gi?: K.StandardGiProfile | undefined;
-  readonly water?: CreateKernelWater | undefined;
+  readonly water?: CreateKernelSurfaceSubsystem | undefined;
 };
 export type KernelRenderHostOptions = K.KernelStandardRendererOptions &
   HostSyncOpts & { readonly sceneSourceNamespace?: string | undefined };
@@ -78,6 +82,10 @@ type AttachOpts = HostSyncOpts &
     readonly namespace?: string | undefined;
   };
 export type KernelRenderWorldOptions = K.KernelRenderWorldBaseOptions & {
+  /** Compact ordinary instance depth and velocity streams for this single camera. */
+  readonly cullInstanceDepth?: boolean | undefined;
+  /** Reuse an active two-pass cluster HZB for rigid Deferred instance depth. Requires cullInstanceDepth. */
+  readonly occludeStaticInstanceDepth?: boolean | undefined;
   readonly excludedEntities?: ReadonlySet<EntityHandle> | undefined;
   readonly cameraEntity?: EntityHandle | undefined;
   readonly displayCameraViews?: readonly KernelDisplayCameraView[] | undefined;
@@ -96,7 +104,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
   private readonly lightFunctionAtlas: K.KernelIdLightFunctionAtlas | K.KernelLightFunctionAtlas;
   private readonly gpuVertexSync = new EcsGpuVertexSync();
   private terrainSync: EcsTerrainSync | undefined;
-  private readonly water: WaterHostDriver;
+  private readonly water: SurfaceSubsystemHostDriver;
   private readonly cloud: CloudHostDriver;
   private readonly adapted = new AdaptedRenderFeatureHost();
   private readonly pubExtras = new PublishedHostExtrasStore<World, EntityHandle>(
@@ -136,7 +144,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     private readonly autoSyncEcsFeatures: boolean,
     lumenCfg?: fsync.EcsLumenAutowireConfig,
     giCfg?: K.StandardGiProfile,
-    createWater?: CreateKernelWater,
+    createWater?: CreateKernelSurfaceSubsystem,
   ) {
     super(renderer, kernel, assets, hdrFormat, outputFormat, K.LUMEN_HWRT_FEATURE_IDENTITY);
     ecsSource.setStreamingDevice(assets, () => kernel.onSubmittedWorkDone?.() ?? Promise.resolve());
@@ -154,6 +162,19 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       bootCaps.backendKind === 'wgpu-native' && !bootCaps.supportsStorageBuffer ? 'fast' : 'rgb';
     const selfHost = this;
     this.autowireSync = new fsync.EcsAutowireSync(lumenCfg, defAerial);
+    this.outlineAdapter = {
+      assets,
+      hdrFormat,
+      get supportsMsaaDepth() {
+        return selfHost.srp.getCapabilities().rhiCaps.depthTextureLoad;
+      },
+      get rgba16floatRenderable() {
+        return selfHost.srp.getCapabilities().rhiCaps.rgba16floatRenderable === true;
+      },
+      registerFeature: (feature) => this.renderer.registerFeature(feature),
+      setFeatureEnabled: (name, enabled) => this.renderer.setFeatureEnabled(name, enabled),
+      invalidateFeatureGraph: () => this.renderer.invalidateFeatureGraph(),
+    };
     this.envAdapter = {
       kernel: this.kernel,
       get rgba16floatRenderable() {
@@ -169,10 +190,11 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       hdrFormat,
       ensureHistoryPool: () => this.srp.ensureHistoryPool(),
       getAtmosphere: () => this.srp.atmosphere,
+      getVolumetricFog: () => this.srp.volumetricFog,
       setFeatureEnabled: (n, e) => this.setFeatureEnabled(n, e),
       onOwnedDisposer: (n, fn) => this.srp.ownedFeatureDisposers.set(n, fn),
     });
-    this.water = new WaterHostDriver({
+    this.water = new SurfaceSubsystemHostDriver({
       createWater,
       ecsSource,
       renderer,
@@ -181,7 +203,6 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       registerOwned: (cr) => this.srp.registerOwned(cr),
       setFeatureEnabled: (n, e) => this.setFeatureEnabled(n, e),
       readbackTicket: (tid) => this.readbackTicket(tid),
-      resolveCloudTexture: (w, h) => this.cloud.resolveTexture(w, h),
     });
     ecsSource.registerFeature(
       fsync.createOitSubsurfaceFeatureSyncer(
@@ -359,6 +380,13 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     }
     return r;
   }
+  override enableVolumetricFog = (o?: K.FroxelVolumetricFogFeatureOptions) => {
+    const r = this.srp.enableVolumetricFog(o);
+    if (r.ok && this.cloud.layer) {
+      r.value.setCloudShadowSource?.(this.cloud.layer.atmosphereShadow);
+    }
+    return r;
+  };
   setSurfaceDynamicInput = (f: SurfaceDynamicInputFrame | undefined) =>
     this.cloud.setSurfaceDynamicInput(f);
   getSurfaceDynamicInput = () => this.cloud.getSurfaceDynamicInput();
@@ -489,6 +517,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         selectedView: K.buildSelectedViewFromCamera(
           extractWorldViewToKernel(world, {
             defaultDirectionalShadowFilter: this.qualityBudgets?.defaultDirectionalShadowFilter,
+            defaultAntialias: this.defaultAntialias,
             width: v.width,
             height: v.height,
             cameraEntity: v.cameraEntity,
@@ -521,6 +550,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     },
     enableGtao: (o) => this.enableGtao(o),
     enableSsr: (o) => (this.srp.ssr ? K.ok(this.srp.ssr) : this.enableSsr(o)),
+    enableSmaa: (o) => (this.srp.smaa ? K.ok(this.srp.smaa) : this.enableSmaa(o)),
     enableTaa: (o) => (this.srp.taa ? K.ok(this.srp.taa) : this.enableTaa(o)),
     enableTsr: (o) => (this.srp.tsr ? K.ok(this.srp.tsr) : this.enableTsr(o)),
     enableVolumetricFog: (o) =>
@@ -538,6 +568,8 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         h,
       ),
   };
+  private readonly outlineSync = new EcsOutlineSync();
+  private readonly outlineAdapter: OutlineHostAdapter;
   private readonly cameraPostEffectsAdapter: K.CameraPostEffectsHostAdapter = {
     hdrFormat: this.hdrFormat,
     registerFeature: (f) => {
@@ -625,8 +657,8 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       const extChanged = this.srp.volumetricFog.configureExtent(vw, vh);
       this.srp.volumetricFog.setLightFunctionAtlas(lfBindings);
       if (extChanged) {
-        this.renderer.setFeatureEnabled(this.srp.volumetricFog.featureName, false);
-        this.renderer.setFeatureEnabled(this.srp.volumetricFog.featureName, true);
+        this.srp.setFeatureEnabled(this.srp.volumetricFog.featureName, false);
+        this.srp.setFeatureEnabled(this.srp.volumetricFog.featureName, true);
       }
     }
   }
@@ -741,7 +773,8 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     isComp: boolean,
     visActive: boolean,
   ) {
-    const wantVel = this.shouldRecordSceneVelocity(isComp, visActive, cam);
+    const wantVel =
+      cam.skipTemporal === true ? false : this.shouldRecordSceneVelocity(isComp, visActive, cam);
     const suppress = isComp || visActive;
     this.srp.syncCapsuleShadows(
       this.ecsSource.getCapsuleShadowState(),
@@ -769,8 +802,18 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
             this.activeClusterLodEnabled,
             this.sceneVelocityGpuDriven,
             emitMatClass === true,
+            options.cullInstanceDepth &&
+              !options.displayCameraViews?.length &&
+              !this.srp.frameBatchDepth
+              ? cam.viewProj
+              : undefined,
+            options.occludeStaticInstanceDepth === true &&
+              options.renderPath === 'deferred' &&
+              typeof options.clusterLod === 'object' &&
+              options.clusterLod?.twoPassOcclusion === true,
           ),
         this.sceneVelocityGpuDriven,
+        cam.skipTemporal === true,
       );
       this.editorAssistanceSync.sync(
         world,
@@ -821,6 +864,29 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     }
     return { dispRes, wantsVisibleSurface, preparedVs };
   }
+
+  private forwardPrepassDisabled(options: KernelRenderWorldOptions, isDirect: boolean): boolean {
+    return (
+      isDirect ||
+      (options.forwardPrepass === false &&
+        (options.renderPath !== 'deferred' || !this.renderer.supportsScene4Bgl))
+    );
+  }
+
+  private setViewportFrameParams(
+    camera: K.KernelStandardCameraInput,
+    options: KernelRenderWorldOptions,
+  ): void {
+    this.viewportOutput.setFrameParams({
+      width: options.width,
+      height: options.height,
+      near: camera.near ?? 0.1,
+      far: camera.far ?? 1000,
+      isOrtho: (camera as { isOrtho?: boolean }).isOrtho === true,
+      exposure: camera.exposure ?? 1,
+    });
+  }
+
   private admitSkylightSelection(world: World): K.Result<K.EcsSkylightSelection, K.KernelError> {
     const selection = this.envSync.selectSkylight(world);
     if (!selection.diagnostics.conflict) return K.ok(selection);
@@ -837,11 +903,15 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     if (!this.lastRenderedWorld) return;
     this.autowireSync.resetTemporalHistory();
     this.srp.tsr?.resetHistory();
+    this.srp.sceneVelocity?.resetHistory();
     this.ecsSource.resetVelocityHistory();
     this.motionBlurSync.reset();
     this.terrainSync?.clear();
     this.terrainSync = undefined;
     this.temporalJitterFrame = 0;
+  }
+  private resolveWorldDefaultAntialias(override: number | undefined): number | undefined {
+    return override ?? this.defaultAntialias;
   }
   // Callers that project this method with ReturnType keep the ordinary
   // synchronous contract. A pending receipt requires an explicit opt-in.
@@ -869,6 +939,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       this.lastRenderedWorld = world;
       this.frameNumber += 1;
       this.temporalJitterFrame += 1;
+      const defaultAntialias = this.resolveWorldDefaultAntialias(options.defaultAntialias);
       const view = extractWorldViewToKernel(
         world,
         {
@@ -880,6 +951,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
           cameraEntity: options.cameraEntity,
           contactShadows: options.contactShadows,
           defaultDirectionalShadowFilter: this.qualityBudgets?.defaultDirectionalShadowFilter,
+          defaultAntialias,
         },
         selection,
       );
@@ -894,10 +966,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         Boolean(options.displayCameraViews?.length) && options.cameraEntity === undefined;
       this.prepareAdaptedFrameFeatures(world, view.camera, isComp, options);
       const isDirect = options.directOutput === true && options.renderPath !== 'deferred';
-      const fwdPreDisabled =
-        isDirect ||
-        (options.forwardPrepass === false &&
-          (options.renderPath !== 'deferred' || !this.renderer.supportsScene4Bgl));
+      const fwdPreDisabled = this.forwardPrepassDisabled(options, isDirect);
       if (this.autoSyncEcsFeatures) {
         this.autowireSync.sync(
           world,
@@ -907,6 +976,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
             disablePrepassEffects: fwdPreDisabled,
             disableSsr: options.forwardInlineSsr?.enabled === true,
             disableGtao: options.forwardFullDepthSsao?.enabled === true,
+            defaultAntialias,
           },
         );
         this.preOpaqueAoConfig = this.autowireSync.getAmbientOcclusionInput();
@@ -962,14 +1032,6 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       });
       if (!sr.ok) return sr;
       this.syncTerrainForFrame(world);
-      if (this.autoSyncEcsFeatures) {
-        this.water.syncAdvanced(
-          world,
-          view.camera.position,
-          (o) => this.enableWaterAdvanced(o),
-          (n, on) => this.setFeatureEnabled(n, on),
-        );
-      }
       this.lastCameraPosition = view.camera.position;
       this.displayCameraViews.configure(undefined);
       this.ecsSource.prepareTextureBakes();
@@ -1020,14 +1082,17 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         ecsDrs,
       );
       if (visActive) {
-        this.viewportOutput.setFrameParams({
-          width: options.width,
-          height: options.height,
-          near: view.camera.near ?? 0.1,
-          far: view.camera.far ?? 1000,
-          isOrtho: (view.camera as { isOrtho?: boolean }).isOrtho === true,
-          exposure: view.camera.exposure ?? 1,
-        });
+        this.setViewportFrameParams(view.camera, options);
+      }
+      if (this.autoSyncEcsFeatures) {
+        const outline = this.outlineSync.sync(
+          world,
+          this.outlineAdapter,
+          view,
+          options.cameraEntity,
+          isComp || visActive || options.outputTextureId !== undefined,
+        );
+        if (!outline.ok) return outline;
       }
       const viewCam = this.motionBlurSync.augmentCamera(
         world,
@@ -1074,10 +1139,12 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         hasCameraPostEffects: this.cameraPostEffectsSync.hasActiveEffects(),
       });
       this.syncFrameLightShafts(world, cam, lights, view.fog, isDirect, isComp, visActive);
-      const [scaledW, scaledH] = [
-        Math.max(1, Math.round(options.width * renderScale)),
-        Math.max(1, Math.round(options.height * renderScale)),
-      ];
+      const { width: scaledW, height: scaledH } = K.resolveRenderScaledExtent(
+        options.width,
+        options.height,
+        renderScale,
+        options.fixedSceneScale,
+      );
       this.cloud.syncMediumFrame(
         world,
         cam,
@@ -1105,9 +1172,15 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         // Overlap CPU view preparation with the previous native present. Still
         // acknowledge the scene before this frame can be admitted or rejected.
         const committed = this.renderer.flushStagedSceneDelta();
-        if (!committed.ok) return committed;
+        if (!committed.ok) {
+          this.ecsSource.notifyFrameReceipt('failed');
+          return committed;
+        }
       }
-      if (!dispRes.ok) return dispRes;
+      if (!dispRes.ok) {
+        this.ecsSource.notifyFrameReceipt('failed');
+        return dispRes;
+      }
       const occRb = this.srp.takeOcclusionReadback();
       const extraReadbacks = this.gatherFrameReadbacks(options.extraReadbacks, occRb);
       const submitEpochs = this.srp.temporalSubmits.beginSubmission(this.srp.historyPool);
@@ -1140,7 +1213,8 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
           renderScale,
           hasSingleLayerMedium: this.ecsSource.hasSingleLayerMediumMaterials,
           hasActiveWater: this.ecsSource.hasActiveWater,
-          waterUnderwater: this.water.subsystemsStatus.waterUnderwaterActive,
+          waterUnderwater: this.water.isCameraUnderwater,
+          volumetricFogMaxDist: this.srp.volumetricFog?.getActiveMaxDistance?.(),
           oitActive: this.oitState.oitActive,
           visibleSurface: preparedVs?.kernelData,
           wantsVisibleSurface,
@@ -1213,6 +1287,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         submitEpochs,
       );
     } else {
+      this.ecsSource.notifyFrameReceipt('failed');
       this.srp.temporalSubmits.discardImmediate(this.srp.historyPool, submitEpochs);
       if (preparedVs !== undefined) this.visibleSurfaceTracker.discardPreparedFrame();
     }
@@ -1429,7 +1504,15 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     if (st === 'ready') this.terrainSync?.notifyFrameSubmitted();
     this.adapted.notifySubmitted();
   }
-  endFrameBatch = () => this.srp.endFrameBatch((st) => this.notifySubmitted(st));
+  override abortFrameBatch = () => {
+    this.srp.abortFrameBatch();
+    this.ecsSource.notifyFrameReceipt('failed');
+  };
+  endFrameBatch = () => {
+    const result = this.srp.endFrameBatch((st) => this.notifySubmitted(st));
+    if (!result.ok) this.ecsSource.notifyFrameReceipt('failed');
+    return result;
+  };
   registerSubmittedTerrainReceipt(
     world: World,
     receipt: FrameReceipt,
@@ -1463,6 +1546,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       this.pointsLinesHandle = undefined;
       this.pointsLinesEnabled = false;
     }
+    this.outlineSync.dispose();
     this.editorAssistanceSync.dispose();
     this.lightModifiers?.dispose();
     this.lightFunctionAtlas.dispose();

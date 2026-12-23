@@ -12,19 +12,6 @@ export const asRecord = (value: unknown): ValidationRecord | undefined =>
 export const isRecord = (value: unknown): value is ValidationRecord =>
   asRecord(value) !== undefined;
 
-export function mergeDefined(
-  ...sources: readonly (Readonly<Record<string, unknown>> | undefined)[]
-): Record<string, unknown> {
-  const merged: Record<string, unknown> = {};
-  for (const source of sources) {
-    if (!source) continue;
-    for (const [key, value] of Object.entries(source)) {
-      if (value !== undefined) merged[key] = value;
-    }
-  }
-  return merged;
-}
-
 export function fieldsOf(rule: ValidationRule, names: string): Record<string, ValidationRule> {
   const fields: Record<string, ValidationRule> = {};
   for (const name of names.split(' ')) {
@@ -37,10 +24,12 @@ export const finite = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 export const positive = (value: unknown): value is number => finite(value) && value > 0;
 export const nonnegative = (value: unknown): value is number => finite(value) && value >= 0;
+export const atLeast =
+  (min: number): ValidationRule =>
+  (value) =>
+    finite(value) && value >= min;
 export const gpuFinite = (value: unknown): value is number =>
   finite(value) && Number.isFinite(Math.fround(value));
-export const gpuPositive = (value: unknown): value is number =>
-  gpuFinite(value) && Math.fround(value) > 0;
 
 export const numRange =
   (min: number, max: number, openMin = false, openMax = false): ValidationRule =>
@@ -86,7 +75,6 @@ export const nullable =
   (rule: ValidationRule): ValidationRule =>
   (value) =>
     value === null || rule(value);
-export const anyVal: ValidationRule = () => true;
 
 export function finiteVec(value: unknown, size: number): value is readonly number[] {
   return Array.isArray(value) && value.length === size && value.every(finite);
@@ -104,19 +92,16 @@ export const arr =
   (value) =>
     Array.isArray(value) && value.length >= min && value.length <= max && value.every(item);
 
-function recordSchema(
+export function closedRecord(
   fields: Readonly<Record<string, ValidationRule>>,
-  closed: boolean,
   extra?: (record: ValidationRecord) => boolean,
 ): (value: unknown) => value is ValidationRecord {
   const entries = Object.entries(fields);
   return (value: unknown): value is ValidationRecord => {
     const record = asRecord(value);
     if (!record) return false;
-    if (closed) {
-      for (const key in record) {
-        if (Object.hasOwn(record, key) && !Object.hasOwn(fields, key)) return false;
-      }
+    for (const key in record) {
+      if (Object.hasOwn(record, key) && !Object.hasOwn(fields, key)) return false;
     }
     for (const [key, rule] of entries) {
       if (!rule(Object.hasOwn(record, key) ? record[key] : undefined)) return false;
@@ -124,13 +109,3 @@ function recordSchema(
     return extra === undefined || extra(record);
   };
 }
-
-export const closedRecord = (
-  fields: Readonly<Record<string, ValidationRule>>,
-  extra?: (record: ValidationRecord) => boolean,
-) => recordSchema(fields, true, extra);
-
-export const openRecord = (
-  fields: Readonly<Record<string, ValidationRule>>,
-  extra?: (record: ValidationRecord) => boolean,
-) => recordSchema(fields, false, extra);

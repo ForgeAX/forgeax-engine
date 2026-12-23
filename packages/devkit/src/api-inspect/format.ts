@@ -1,11 +1,62 @@
 import {
+  BATCH_OMISSION_HINT,
+  condenseMultiLineJsDoc,
+  isCompactComponentDeclaration,
+  packDeclarationWhitespace,
+  stripComponentFieldDocs,
+  stripJsDocComments,
+} from './compact.js';
+import {
+  BATCH_CONCISE_TARGET_CHARS,
   MAX_DECL_CHARS,
   type ResolvedSymbol,
   type SearchMatch,
   type WgslContractEntry,
 } from './types.js';
 
-function formatResolvedSymbolBlocks(m: ResolvedSymbol): readonly string[] {
+const HARD_TEXT_BUDGET_BYTES = BATCH_CONCISE_TARGET_CHARS;
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+function clipToUtf8Bytes(text: string, maxBytes: number): string {
+  if (utf8Bytes(text) <= maxBytes) return text;
+  const suffix = '\n// ... (truncated)';
+  const targetBytes = Math.max(0, maxBytes - utf8Bytes(suffix));
+  let lo = 0;
+  let hi = Math.min(text.length, targetBytes);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (utf8Bytes(text.slice(0, mid)) <= targetBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  if (lo > 0 && text.charCodeAt(lo - 1) >= 0xd800 && text.charCodeAt(lo - 1) <= 0xdbff) {
+    lo -= 1;
+  }
+  const slice = text.slice(0, lo);
+  const nl = slice.lastIndexOf('\n');
+  const clean = nl > slice.length * 0.5 ? slice.slice(0, nl) : slice;
+  return `${clean.trimEnd()}${suffix}`;
+}
+
+function formatCompactJson(value: unknown): string {
+  const raw = JSON.stringify(value, null, 2);
+  // Collapse short primitive arrays (e.g. vec3/vec4 defaults) onto one line.
+  return raw.replace(
+    /\[\n([ \t]+(?:-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|"[^"\n]{0,24}"|true|false|null),?\n){1,8}[ \t]+\]/g,
+    (block) =>
+      block
+        .replace(/\[\n\s+/g, '[')
+        .replace(/,\n\s+/g, ', ')
+        .replace(/\n\s+\]/g, ']'),
+  );
+}
+
+function formatResolvedSymbolBlocks(
+  m: ResolvedSymbol,
+  includeRelatedTypes = true,
+): readonly string[] {
   const blocks: string[] = [];
   const header =
     m.kind === 'augmentation-member'
@@ -15,16 +66,324 @@ function formatResolvedSymbolBlocks(m: ResolvedSymbol): readonly string[] {
     header.push(`// also exported from: ${m.alsoExportedFrom.join(', ')}`);
   }
   blocks.push(`${header.join('\n')}\n${m.declaration}`);
-  if (m.runtimeValue !== undefined) {
-    const json = JSON.stringify(m.runtimeValue, null, 2);
+  // Compact ECS Component declarations already include every field's type and default value inline.
+  if (m.runtimeValue !== undefined && !isCompactComponentDeclaration(m.declaration)) {
+    const json = formatCompactJson(m.runtimeValue);
     const clipped =
       json.length > MAX_DECL_CHARS ? `${json.slice(0, MAX_DECL_CHARS)}\n// ... (truncated)` : json;
     blocks.push(`// --- Runtime Value (--values) ---\n${clipped}`);
   }
-  if (m.relatedTypes && m.relatedTypes.length > 0) {
+  if (includeRelatedTypes && m.relatedTypes && m.relatedTypes.length > 0) {
     blocks.push(`// --- Related Types ---\n${m.relatedTypes.join('\n\n')}`);
   }
   return blocks;
+}
+
+function formatBatchOmissionNote(omittedRelated: number, omittedDocs: boolean): string | undefined {
+  if (omittedRelated > 0 && omittedDocs) {
+    return `// (${omittedRelated} related types and verbose JSDoc omitted for concise batch output; ${BATCH_OMISSION_HINT})`;
+  }
+  if (omittedRelated > 0) {
+    return `// (${omittedRelated} related types omitted for concise batch output; ${BATCH_OMISSION_HINT})`;
+  }
+  if (omittedDocs) {
+    return `// (verbose JSDoc omitted for concise batch output; ${BATCH_OMISSION_HINT})`;
+  }
+  return undefined;
+}
+
+function batchItemLabel(item: Record<string, unknown>, index: number): string {
+  if (typeof item.query === 'string' && item.query.trim().length > 0) return item.query.trim();
+  if (typeof item.wgsl === 'string' && item.wgsl.trim().length > 0) return item.wgsl.trim();
+  if (Array.isArray(item.matches) && item.matches.length > 0) {
+    const first = item.matches[0] as { readonly name?: unknown } | undefined;
+    if (typeof first?.name === 'string' && first.name.trim().length > 0) return first.name.trim();
+  }
+  return `#${index + 1}`;
+}
+
+function formatOmittedSymbolsFooter(omittedNames: readonly string[], maxBytes: number): string {
+  const suffix = '; query individually with `forgeax api <Symbol>`)';
+  const noun = omittedNames.length === 1 ? 'symbol' : 'symbols';
+  const prefix = `// (omitted ${omittedNames.length} ${noun} to stay <= 8.8 KB: `;
+  const full = `${prefix}${omittedNames.join(', ')}${suffix}`;
+  if (utf8Bytes(full) <= maxBytes) return full;
+  const kept: string[] = [];
+  for (let i = 0; i < omittedNames.length; i++) {
+    const remaining = omittedNames.length - (i + 1);
+    const tail = remaining > 0 ? `, +${remaining} more` : '';
+    const candidate = `${prefix}${[...kept, omittedNames[i]].join(', ')}${tail}${suffix}`;
+    if (utf8Bytes(candidate) > maxBytes) break;
+    kept.push(omittedNames[i] as string);
+  }
+  if (kept.length === 0) {
+    return `// (omitted ${omittedNames.length} ${noun} to stay <= 8.8 KB${suffix}`;
+  }
+  const remaining = omittedNames.length - kept.length;
+  return `${prefix}${kept.join(', ')}${remaining > 0 ? `, +${remaining} more` : ''}${suffix}`;
+}
+
+function fitSectionsToByteBudget(
+  sections: readonly string[],
+  labels: readonly string[],
+  separator: string,
+  maxBytes: number,
+  hoistImports: boolean,
+): { readonly text: string; readonly omittedNames: readonly string[] } {
+  const joinSubset = (subset: readonly string[]): string =>
+    (hoistImports ? hoistSharedBatchImports(subset) : subset).join(separator);
+
+  const full = joinSubset(sections);
+  if (utf8Bytes(full) <= maxBytes) {
+    return { text: full, omittedNames: [] };
+  }
+
+  const footerLimit = Math.min(360, Math.floor(maxBytes / 2));
+  for (let keep = sections.length - 1; keep >= 1; keep--) {
+    const omittedNames = labels.slice(keep);
+    const footer = formatOmittedSymbolsFooter(omittedNames, footerLimit);
+    const body = joinSubset(sections.slice(0, keep));
+    const combined = `${body}\n\n${footer}`;
+    if (utf8Bytes(combined) <= maxBytes) {
+      return { text: combined, omittedNames };
+    }
+  }
+
+  const omittedNames = labels.slice(1);
+  const footer =
+    omittedNames.length > 0 ? formatOmittedSymbolsFooter(omittedNames, footerLimit) : undefined;
+  const bodyBudget = footer !== undefined ? maxBytes - utf8Bytes(footer) - 2 : maxBytes;
+  const clippedFirst = clipToUtf8Bytes(sections[0] ?? '', Math.max(64, bodyBudget));
+  const combined = footer !== undefined ? `${clippedFirst}\n\n${footer}` : clippedFirst;
+  return { text: combined, omittedNames };
+}
+
+function hoistSharedBatchImports(sections: readonly string[]): readonly string[] {
+  const byPkg = new Map<string, string[]>();
+  const stripped: string[] = [];
+  for (const section of sections) {
+    const m = section.match(/^\/\/ import \{ ([A-Za-z0-9_$, ]+) \} from '([^']+)';\n([\s\S]*)$/);
+    if (!m?.[1] || !m[2] || m[3] === undefined) {
+      stripped.push(section);
+      continue;
+    }
+    const list = byPkg.get(m[2]) ?? [];
+    for (const name of m[1]
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)) {
+      if (!list.includes(name)) list.push(name);
+    }
+    byPkg.set(m[2], list);
+    stripped.push(m[3]);
+  }
+  if (byPkg.size === 0) return sections;
+  const headers = [...byPkg.entries()].map(
+    ([pkg, names]) => `// import { ${names.join(', ')} } from '${pkg}';`,
+  );
+  return [`${headers.join('\n')}\n\n${stripped[0] ?? ''}`, ...stripped.slice(1)];
+}
+
+interface CompactedBatchPrimary {
+  readonly sections: readonly string[];
+  readonly separator: string;
+  readonly hoisted: boolean;
+  readonly text: string;
+  readonly compactedDocs: boolean;
+}
+
+function compactBatchPrimaryText(
+  sections: readonly string[],
+  budgetBytes: number,
+): CompactedBatchPrimary {
+  let current = [...sections];
+  let separator = '\n\n---\n\n';
+  let text = current.join(separator);
+  let compactedDocs = false;
+  if (utf8Bytes(text) <= budgetBytes) {
+    return { sections: current, separator, hoisted: false, text, compactedDocs };
+  }
+
+  const condensed = current.map((s) => condenseMultiLineJsDoc(s));
+  const condensedText = condensed.join(separator);
+  if (utf8Bytes(condensedText) < utf8Bytes(text)) {
+    current = condensed;
+    text = condensedText;
+    compactedDocs = true;
+  }
+  if (utf8Bytes(text) <= budgetBytes) {
+    return { sections: current, separator, hoisted: false, text, compactedDocs };
+  }
+
+  const stripped = current.map((s) => stripComponentFieldDocs(stripJsDocComments(s)));
+  const strippedText = stripped.join(separator);
+  if (utf8Bytes(strippedText) < utf8Bytes(text)) {
+    current = stripped;
+    text = strippedText;
+    compactedDocs = true;
+  }
+  if (utf8Bytes(text) <= budgetBytes) {
+    return { sections: current, separator, hoisted: false, text, compactedDocs };
+  }
+
+  for (const width of [110, 0]) {
+    current = current.map((s) =>
+      packDeclarationWhitespace(s.replace(/^\/\/ also exported from:[^\n]*\n/gm, ''), width),
+    );
+    separator = width === 0 ? '\n' : '\n\n---\n\n';
+    text = current.join(separator);
+    if (utf8Bytes(text) <= budgetBytes) {
+      return { sections: current, separator, hoisted: false, text, compactedDocs };
+    }
+  }
+
+  const hoisted = hoistSharedBatchImports(current);
+  const hoistedText = hoisted.join(separator);
+  if (utf8Bytes(hoistedText) < utf8Bytes(text)) {
+    return { sections: current, separator, hoisted: true, text: hoistedText, compactedDocs };
+  }
+  return { sections: current, separator, hoisted: false, text, compactedDocs };
+}
+
+function appendRelatedWithinBudget(
+  primaryText: string,
+  dedupedRelated: readonly string[],
+  priorOmittedRelated: number,
+  initialOmittedDocs: boolean,
+  allowCondense: boolean,
+): string {
+  const noteReserve = 160;
+  let omittedDocs = initialOmittedDocs;
+  const relatedHeader = '\n\n// --- Related Types ---\n';
+  const keptRelated: string[] = [];
+  let usedBytes =
+    utf8Bytes(primaryText) + (dedupedRelated.length > 0 ? utf8Bytes(relatedHeader) : 0);
+  const budgetForRelated = HARD_TEXT_BUDGET_BYTES - noteReserve;
+
+  for (const rel of dedupedRelated) {
+    let candidate = rel;
+    const sepBytes = keptRelated.length > 0 ? 2 : 0;
+    if (allowCondense && usedBytes + sepBytes + utf8Bytes(candidate) > budgetForRelated) {
+      const condensed = condenseMultiLineJsDoc(candidate);
+      if (utf8Bytes(condensed) < utf8Bytes(candidate)) {
+        candidate = condensed;
+        omittedDocs = true;
+      }
+    }
+    const addition = sepBytes + utf8Bytes(candidate);
+    if (usedBytes + addition > budgetForRelated) continue;
+    keptRelated.push(candidate);
+    usedBytes += addition;
+  }
+
+  const omittedCount = priorOmittedRelated + (dedupedRelated.length - keptRelated.length);
+  const parts = [primaryText];
+  if (keptRelated.length > 0) {
+    parts.push(`// --- Related Types ---\n${keptRelated.join('\n\n')}`);
+  }
+  const note = formatBatchOmissionNote(omittedCount, omittedDocs);
+  if (note !== undefined) {
+    const candidate = [...parts, note].join('\n\n');
+    if (utf8Bytes(candidate) <= HARD_TEXT_BUDGET_BYTES) return candidate;
+  }
+  const joined = parts.join('\n\n');
+  return utf8Bytes(joined) <= HARD_TEXT_BUDGET_BYTES
+    ? joined
+    : clipToUtf8Bytes(joined, HARD_TEXT_BUDGET_BYTES);
+}
+
+function formatBatchOutput(v: Record<string, unknown>): string {
+  const results = v.results as readonly Record<string, unknown>[];
+  const expanded = v.expanded === true;
+  const priorOmittedRelated = typeof v.omittedRelatedCount === 'number' ? v.omittedRelatedCount : 0;
+  const priorOmittedDocs = v.omittedDocs === true;
+  const primarySections: string[] = [];
+  const labels: string[] = [];
+  const primaryDecls = new Set<string>();
+  const relatedCandidates: string[] = [];
+  const seenRelated = new Set<string>();
+
+  for (let i = 0; i < results.length; i++) {
+    const item = results[i] as Record<string, unknown>;
+    labels.push(batchItemLabel(item, i));
+    if (item.error !== undefined) {
+      primarySections.push(
+        `// [${String(item.query ?? item.wgsl ?? '')}] ${JSON.stringify(item.error)}`,
+      );
+      continue;
+    }
+    if (typeof item.wgsl === 'string' && Array.isArray(item.matches)) {
+      primarySections.push(
+        (item.matches as readonly WgslContractEntry[]).map(formatWgslMatch).join('\n\n'),
+      );
+      continue;
+    }
+    if (Array.isArray(item.matches)) {
+      const matches = item.matches as readonly ResolvedSymbol[];
+      primarySections.push(
+        matches.flatMap((m) => formatResolvedSymbolBlocks(m, false)).join('\n\n'),
+      );
+      for (const m of matches) {
+        primaryDecls.add(m.declaration.trim());
+        for (const rel of m.relatedTypes ?? []) {
+          const normalized = rel.trim();
+          if (normalized.length > 0 && !seenRelated.has(normalized)) {
+            seenRelated.add(normalized);
+            relatedCandidates.push(rel);
+          }
+        }
+      }
+      continue;
+    }
+    primarySections.push(formatApiInspectOutput(item));
+  }
+
+  const dedupedRelated = relatedCandidates.filter((rel) => !primaryDecls.has(rel.trim()));
+  if (expanded) {
+    const primaryText = primarySections.join('\n\n---\n\n');
+    const fullExpanded =
+      dedupedRelated.length === 0
+        ? primaryText
+        : `${primaryText}\n\n// --- Related Types ---\n${dedupedRelated.join('\n\n')}`;
+    if (utf8Bytes(fullExpanded) <= HARD_TEXT_BUDGET_BYTES) {
+      return fullExpanded;
+    }
+    if (utf8Bytes(primaryText) <= HARD_TEXT_BUDGET_BYTES) {
+      return appendRelatedWithinBudget(
+        primaryText,
+        dedupedRelated,
+        priorOmittedRelated,
+        priorOmittedDocs,
+        false,
+      );
+    }
+    return fitSectionsToByteBudget(
+      primarySections,
+      labels,
+      '\n\n---\n\n',
+      HARD_TEXT_BUDGET_BYTES,
+      false,
+    ).text;
+  }
+
+  const noteReserve = 160;
+  const compacted = compactBatchPrimaryText(primarySections, HARD_TEXT_BUDGET_BYTES - noteReserve);
+  if (utf8Bytes(compacted.text) > HARD_TEXT_BUDGET_BYTES) {
+    return fitSectionsToByteBudget(
+      compacted.sections,
+      labels,
+      compacted.separator,
+      HARD_TEXT_BUDGET_BYTES,
+      compacted.hoisted,
+    ).text;
+  }
+  return appendRelatedWithinBudget(
+    compacted.text,
+    dedupedRelated,
+    priorOmittedRelated,
+    priorOmittedDocs || compacted.compactedDocs,
+    true,
+  );
 }
 
 function formatWgslMatch(m: WgslContractEntry): string {
@@ -81,13 +440,7 @@ export function formatApiInspectOutput(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   const v = value as Record<string, unknown>;
   if (v.batch === true && Array.isArray(v.results)) {
-    return (v.results as readonly Record<string, unknown>[])
-      .map((item) =>
-        item.error !== undefined
-          ? `// [${String(item.query ?? item.wgsl ?? '')}] ${JSON.stringify(item.error)}`
-          : formatApiInspectOutput(item),
-      )
-      .join('\n\n---\n\n');
+    return formatBatchOutput(v);
   }
   if (v.wgslList === true && Array.isArray(v.modules)) return formatWgslModuleList(v);
   if (typeof v.wgsl === 'string' && Array.isArray(v.matches)) {
@@ -98,7 +451,7 @@ export function formatApiInspectOutput(value: unknown): string {
   if (typeof v.search === 'string' && Array.isArray(v.matches)) return formatSearchMatches(v);
   if (Array.isArray(v.matches)) {
     return (v.matches as readonly ResolvedSymbol[])
-      .flatMap(formatResolvedSymbolBlocks)
+      .flatMap((m) => formatResolvedSymbolBlocks(m))
       .join('\n\n');
   }
   return JSON.stringify(value);

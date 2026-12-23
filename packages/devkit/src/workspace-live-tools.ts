@@ -2,6 +2,7 @@ import { defineTool, type ToolContribution, toolJsonSchema } from '@forgeax/engi
 import { animationPlayback, animationPlaybackSchema } from './animation-playback.js';
 import { executionWorkers, executionWorkersSchema } from './execution-workers.js';
 import { liveDevControl, liveDevStatus, startLiveDev } from './live-dev.js';
+import { safeJsonValue } from './safe-json.js';
 
 /** Both dev and run select the same execution controls. Page and capture defaults belong to each owner. */
 export function liveExecutionOptions(
@@ -58,7 +59,7 @@ export function createWorkspaceLiveTools(defaultRoot?: string): readonly ToolCon
     };
   };
   const root = (args: Record<string, unknown>) => String(args.root ?? defaultRoot);
-  const json = async (value: unknown) => JSON.parse(JSON.stringify(await value));
+  const json = async (value: unknown) => safeJsonValue(await value);
   return [
     defineTool(descriptor('start'), (args) => {
       const headless = args.headless !== false;

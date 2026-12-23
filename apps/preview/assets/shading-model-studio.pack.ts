@@ -2,7 +2,7 @@ import { hairStudioMaterials } from './hair-studio-materials';
 import { AssetGuid, definePack } from '@forgeax/engine/pack/source';
 import { Materials } from '@forgeax/engine/render';
 import { ok, type MaterialAsset, type TextureAsset } from '@forgeax/engine/types';
-import { STUDIO_PACKAGE_ID, studioMaterialGuid } from '../src/surface-standard-evidence-identity';
+import { STUDIO_PACKAGE_ID } from '../src/surface-standard-evidence-identity';
 
 import { glassStudioMaterials } from './glass-studio-materials';
 
@@ -104,21 +104,38 @@ const studioMaterials = {
     sheenColor: [0.9, 0.26, 0.41],
     sheenRoughness: 0.4,
   }),
-  'material/studio-cloth-black': {
-    kind: 'material', parent: studioMaterialGuid('cloth'), values: { sheenColor: [0, 0, 0] },
-  },
-  'material/studio-physical-sheen': Materials.standard({
-    ...swatch, staticSwitches: { sheen: true }, sheenColor: [0.9, 0.26, 0.41], sheenRoughness: 0.4,
+  'material/studio-cloth-black': Materials.surface({
+    shadingModel: 'cloth',
+    ...swatch,
+    sheenColor: [0, 0, 0],
+    sheenRoughness: 0.4,
   }),
-  'material/studio-physical-sheen-black': {
-    kind: 'material', parent: studioMaterialGuid('physical-sheen'), values: { sheenColor: [0, 0, 0] },
-  },
-  'material/studio-cloth-zero': {
-    kind: 'material', parent: studioMaterialGuid('cloth'), values: { clothWeight: 0 },
-  },
-  'material/studio-cloth-half': {
-    kind: 'material', parent: studioMaterialGuid('cloth'), values: { clothWeight: 0.5 },
-  },
+  'material/studio-physical-sheen': Materials.standard({
+    ...swatch,
+    staticSwitches: { sheen: true },
+    sheenColor: [0.9, 0.26, 0.41],
+    sheenRoughness: 0.4,
+  }),
+  'material/studio-physical-sheen-black': Materials.standard({
+    ...swatch,
+    staticSwitches: { sheen: true },
+    sheenColor: [0, 0, 0],
+    sheenRoughness: 0.4,
+  }),
+  'material/studio-cloth-zero': Materials.surface({
+    shadingModel: 'cloth',
+    ...swatch,
+    sheenColor: [0.9, 0.26, 0.41],
+    sheenRoughness: 0.4,
+    clothWeight: 0,
+  }),
+  'material/studio-cloth-half': Materials.surface({
+    shadingModel: 'cloth',
+    ...swatch,
+    sheenColor: [0.9, 0.26, 0.41],
+    sheenRoughness: 0.4,
+    clothWeight: 0.5,
+  }),
   'material/studio-unlit': Materials.surface({
     shadingModel: 'unlit',
     baseColor: studioPaint.baseColor,
@@ -135,11 +152,12 @@ const studioMaterials = {
     parameters: [],
     values: { clearcoatRoughness: 0.06 },
   }),
-  'material/studio-clear-coat-zero': {
-    kind: 'material',
-    parent: studioMaterialGuid('clear-coat'),
-    values: { clearcoat: 0 },
-  },
+  'material/studio-clear-coat-zero': Materials.surface({
+    shadingModel: 'clear-coat',
+    ...studioPaint,
+    clearcoat: 0,
+    clearcoatRoughness: 0.06,
+  }),
 } satisfies Record<string, MaterialAsset>;
 
 export default definePack({

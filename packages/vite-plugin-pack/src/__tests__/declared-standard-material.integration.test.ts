@@ -259,9 +259,10 @@ it('publishes a clearcoat template before selecting its WebGPU programs', async 
   const passes = template.resolved.passes ?? [];
   expect(passes.map((pass) => pass.renderState?.tags)).toEqual([
     { LightMode: 'Forward' },
+    { LightMode: 'Deferred' },
     { LightMode: 'ShadowCaster' },
   ]);
-  expect(passes.map((pass) => pass.name)).toEqual(['forward', 'shadow-caster']);
+  expect(passes.map((pass) => pass.name)).toEqual(['forward', 'deferred', 'shadow-caster']);
   expect(payload.colorSpace).toBe('linear');
   expect(template.resolved.values).toMatchObject({
     baseColor: [0.62, 0.045, 0.018, 1],
@@ -312,6 +313,7 @@ it('publishes a clearcoat template before selecting its WebGPU programs', async 
   expect(projection.passes.flatMap((pass) => pass.programs)).toEqual([]);
   for (const [name, lightMode] of [
     ['forward', 'Forward'],
+    ['deferred', 'Deferred'],
     ['shadow-caster', 'ShadowCaster'],
   ] as const) {
     const context = materialProgramContextForPass(DEFAULT_MATERIAL_VARIANT_CONTEXT, lightMode);

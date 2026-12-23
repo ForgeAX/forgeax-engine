@@ -6,17 +6,17 @@
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { terrainContribution } from '@forgeax/engine-assets-runtime/terrain';
-import { World } from '@forgeax/engine-ecs';
+import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
+import { AssetGuid as WaterAssetGuid } from '@forgeax/engine-pack/guid';
 import { createKernelCompatRenderer, createRenderPublisher } from '@forgeax/engine-runtime';
 import { RENDER_WORLD_COMPONENTS } from '@forgeax/engine-runtime/internal/publication';
 import {
   GlobalTransform,
   propagateTransforms,
+  scenePlugin,
   Transform,
-  WaterBodyInstance,
-  WaterZoneInstance,
 } from '@forgeax/engine-scene';
 import {
   type AssetHandle,
@@ -24,10 +24,21 @@ import {
   ok,
   type TerrainAsset,
   type TextureAsset,
-  type WaterBodyAsset,
-  type WaterZoneAsset,
 } from '@forgeax/engine-types';
+import {
+  buildWaterPackOutputs,
+  createWaterMaterialAsset,
+  deriveWaterMaterialFamilyGuids,
+  WaterBodyInstance,
+  WaterZoneInstance,
+  waterAssetDecoderContributions,
+} from '@forgeax/engine-water';
 import { appWater } from '@forgeax/engine-water/app';
+import {
+  buildUnderwaterPostProcessMaterialAsset,
+  buildWaterInfoMaterialAsset,
+  WaterContent,
+} from '@forgeax/engine-water/content';
 import { describe, expect, it, vi } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { definePackageId } from '../../../pack/src/pack-authoring';
@@ -54,7 +65,6 @@ import {
   VolumetricFogSamplingValue,
 } from '../../../render/src/index';
 import type { Terrain as TerrainComponent } from '../../../terrain/src/index';
-import { buildWaterMaterialFamily, waterAssetDecoderContributions } from '../../../water/src/index';
 
 vi.mock('@forgeax/engine-render', () => import('../../../render/src/index'));
 vi.mock('@forgeax/engine-render/internal', () => import('../../../render/src/internal'));
@@ -160,6 +170,8 @@ async function renderWorldThroughWorkerBridgeDetailed(
   const features = opts.features ?? [];
   const identity = { source: 'wave1a-worker-e2e', epoch: 1 } as const;
   const workerAssets = new AssetRegistry();
+  for (const contribution of waterAssetDecoderContributions)
+    workerAssets.installDecoder(contribution.kind, contribution.decoder);
   workerAssets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
   workerAssets.installDecoder(terrainContribution.kind, terrainContribution.decoder);
   workerAssets.installDecoder(cloudMaterialDecoder.kind, cloudMaterialDecoder.decoder);
@@ -343,7 +355,7 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
     expect(cyanCount).toBeGreaterThan(200);
   }, 60_000);
 
-  it('renders WaterBodyInstance + WaterZoneInstance with flat buildWaterMaterialFamily through Worker bridge', async () => {
+  it('renders WaterBodyInstance + WaterZoneInstance with Stage-2 UE 5.8 water assets through Worker bridge', async () => {
     const renderWaterWorker = async (
       absorptionPerM: readonly [number, number, number],
     ): Promise<readonly [number, number, number]> => {
@@ -353,181 +365,283 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
       assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
       assets.installDecoder(terrainContribution.kind, terrainContribution.decoder);
       const world = new World({ assets });
-      world.components.register(Terrain).unwrap();
-
-      const pkgId = definePackageId('01900000-0000-7000-8000-00000000bbbb', 'worker-water-parity');
-      const family = buildWaterMaterialFamily(pkgId, 'material/water', {
-        absorptionPerM: [...absorptionPerM],
-        scatteringPerM: [0.01, 0.01, 0.01],
-        foamAmount: 0.0,
-        surfaceCrestFoamAmount: 0.0,
-      });
-      const oceanRaw = family.outputs['material/water/ocean'];
-      if (oceanRaw === undefined) {
-        throw new Error('Missing generated water material family ocean output');
-      }
-      publishRuntimeAssets(assets, [
+      const ctx = await createWorldContext(world, [
         {
-          guid: family.guids.ocean,
-          asset: {
-            kind: 'material',
-            passes: [{ name: 'color', program: { module: 'forgeax::single-layer-water' } }],
-            parameters: oceanRaw.parameters,
-            values: oceanRaw.values,
-          } as unknown as MaterialAsset,
+          name: 'worker-water-assets',
+          provide: 'assets',
+          apply: (c) => c.provide('assets', assets),
         },
+        scenePlugin(),
+        appWater.plugin(),
       ]);
-      (await assets.load(family.guids.ocean, 'material')).unwrap();
-
-      const sandMat = assets
-        .create(
-          Materials.standard({ baseColor: [0.95, 0.95, 0.95, 1], roughness: 0.9, metallic: 0 }),
-        )
-        .unwrap();
-      const terrainHandle = assets
-        .create({
-          kind: 'terrain',
-          columns: 8,
-          rows: 8,
-          spacing: 8,
-          subsectionVertices: 8,
-          heights: new Float32Array(64).fill(-0.8),
-          weights: new Float32Array(64).fill(1),
-          layers: [{ material: sandMat, blend: 'weight', period: 8 }],
-        } as unknown as TerrainAsset)
-        .unwrap();
-      const zoneHandle = assets
-        .create({
-          kind: 'water-zone',
-          extentM: { spanXM: 256, spanZM: 256 },
-          tileSizeM: 16,
-          tessellationFactor: 8,
-          lodScale: 1,
-          waterInfo: {
-            resolution: { widthPx: 128, heightPx: 128 },
-            format: 'rgba16f',
-            blurRadius: 0,
-            localTessellation: true,
-          },
-          farExtentM: { spanXM: 2048, spanZM: 2048 },
-        } as WaterZoneAsset as never)
-        .unwrap();
-      const mkPt = (inputKey: number, x: number, z: number) => ({
-        inputKey,
-        interpolationMode: 'linear' as const,
-        rotationQuat: [0, 0, 0, 1] as const,
-        positionM: [x, 0, z] as const,
-        arriveTangentM: [0, 0, 0] as const,
-        leaveTangentM: [0, 0, 0] as const,
-        up: [0, 1, 0] as const,
-        rollAngle: 0,
-        angleUnit: 'degrees' as const,
-        widthM: 8,
-        depthM: 0.8,
-        velocityMPerSec: 0,
-        audioIntensity: 0,
-      });
-      const bodyHandle = assets
-        .create({
-          kind: 'water-body',
-          type: 'ocean',
-          baseHeightM: 0,
-          overlapPriority: 0,
-          maxWaveHeightM: 0.2,
-          spline: {
-            closed: true,
-            points: [mkPt(0, -32, -32), mkPt(1, 32, -32), mkPt(2, 32, 32), mkPt(3, -32, 32)],
-            interpolationVersion: 'water-spline/2',
-          },
-          surfaceMaterialGuid: family.guids.ocean,
-          flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-          collision: { type: 'none', enabled: false },
-          queryFootprint: [
-            [-32, -32],
-            [32, -32],
-            [32, 32],
-            [-32, 32],
-          ],
-          oceanExtentM: [64, 64],
-          oceanCenterM: [0, 0],
-          fixedWaterDepthM: 0.8,
-        } as WaterBodyAsset as never)
-        .unwrap();
-
-      world
-        .spawn(
-          { component: Transform, data: { pos: [-28, 0, -28] } },
-          { component: GlobalTransform, data: {} },
-          { component: Terrain, data: { asset: terrainHandle } },
-        )
-        .unwrap();
-      world
-        .spawn(
-          { component: Transform, data: { pos: [0, 0, 0] } },
-          { component: WaterZoneInstance, data: { zone: zoneHandle } },
-        )
-        .unwrap();
-      world
-        .spawn(
-          { component: Transform, data: { pos: [0, 0, 0] } },
-          { component: WaterBodyInstance, data: { body: bodyHandle } },
-        )
-        .unwrap();
-      world
-        .spawn({
-          component: DirectionalLight,
-          data: {
-            direction: new Float32Array([0.1, -0.95, -0.1]),
-            color: new Float32Array([1, 1, 1]),
-            intensity: 3.0,
-            castShadow: false,
-          },
-        })
-        .unwrap();
-      world
-        .spawn({
-          component: Skylight,
-          data: { color: new Float32Array([0.4, 0.5, 0.6]), intensity: 0.4 },
-        })
-        .unwrap();
-      const eye: [number, number, number] = [0, 8, 0.1];
-      const target: [number, number, number] = [0, 0, 0];
-      world
-        .spawn(
-          {
-            component: Transform,
-            data: {
-              pos: new Float32Array(eye),
-              quat: quat.fromLookAt(quat.create(), eye, target, [0, 0, -1]),
-            },
-          },
-          { component: GlobalTransform, data: {} },
-          {
-            component: Camera,
-            data: {
-              ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.2, far: 200 }),
-              clearColor: new Float32Array([0.05, 0.05, 0.05, 1]),
-            },
-          },
-        )
-        .unwrap();
-      propagateTransforms(world);
-
-      const px = await renderWorldThroughWorkerBridge(world, assets);
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let n = 0;
-      for (let y = 20; y < 44; y++) {
-        for (let x = 20; x < 44; x++) {
-          const o = (y * 64 + x) * 4;
-          r += px[o] ?? 0;
-          g += px[o + 1] ?? 0;
-          b += px[o + 2] ?? 0;
-          n++;
-        }
+      if (world.components.resolve('Terrain') === undefined) {
+        world.components.register(Terrain).unwrap();
       }
-      return [r / n, g / n, b / n];
+
+      try {
+        const pkgId = definePackageId(
+          '01900000-0000-7000-8000-00000000bbbb',
+          'worker-water-parity',
+        );
+        const guids = deriveWaterMaterialFamilyGuids(pkgId);
+        const oceanGuid = WaterAssetGuid.format(guids.ocean);
+        const farMeshGuid = WaterAssetGuid.format(guids.farMesh);
+        const zoneGuid = WaterAssetGuid.format(WaterAssetGuid.derive(pkgId, 'water/zone'));
+        const bodyGuid = WaterAssetGuid.format(WaterAssetGuid.derive(pkgId, 'water/ocean'));
+
+        const oceanMat = createWaterMaterialAsset({
+          kind: 'ocean',
+          overrides: {
+            absorptionDistanceM: [
+              1 / Math.max(absorptionPerM[0], 1e-3),
+              1 / Math.max(absorptionPerM[1], 1e-3),
+              1 / Math.max(absorptionPerM[2], 1e-3),
+            ],
+            absorptionScale: 1.0,
+            scatteringScalePerM: 0.01,
+            enableWaves: 0.0,
+            enableOceanFoam: 0.0,
+            foamOpacity: 0.0,
+            nearNormalStrength: 0.0,
+            distantNormalStrength: 0.0,
+            distantNormalStrengthB: 0.0,
+          },
+        });
+        const farMat = createWaterMaterialAsset({
+          kind: 'far-mesh',
+          overrides: {
+            absorptionDistanceM: [
+              1 / Math.max(absorptionPerM[0], 1e-3),
+              1 / Math.max(absorptionPerM[1], 1e-3),
+              1 / Math.max(absorptionPerM[2], 1e-3),
+            ],
+            absorptionScale: 1.0,
+            scatteringScalePerM: 0.01,
+            foamOpacity: 0.0,
+          },
+        });
+
+        const mkPt = (inputKey: number, x: number, z: number) => ({
+          inputKey,
+          positionM: [x, 0, z] as const,
+          arriveTangentM: [0, 0, 0] as const,
+          leaveTangentM: [0, 0, 0] as const,
+          up: [0, 1, 0] as const,
+          widthM: 8,
+          depthM: 0.8,
+          velocityMPerSec: 0,
+          audioIntensity: 0,
+        });
+
+        const cooked = await buildWaterPackOutputs(
+          {
+            'water/zone': {
+              kind: 'water-zone',
+              extentM: { spanXM: 128, spanZM: 128 },
+              tileSizeM: 16,
+              tessellationFactor: 4,
+              lodScale: 1,
+              farMaterialGuid: farMeshGuid,
+              farExtentM: { spanXM: 512, spanZM: 512 },
+              waterInfo: {
+                resolution: { widthPx: 128, heightPx: 128 },
+                format: 'rgba16f',
+                blurRadius: 0,
+                localTessellation: false,
+              },
+            },
+            'water/ocean': {
+              kind: 'water-body',
+              type: 'ocean',
+              zoneGuid,
+              baseHeightM: 0,
+              overlapPriority: 0,
+              surfaceMaterialGuid: oceanGuid,
+              flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
+              collision: { type: 'none', enabled: false },
+              queryFootprint: [
+                [-4, -4],
+                [4, -4],
+                [4, 4],
+                [-4, 4],
+              ],
+              spline: {
+                closed: true,
+                points: [mkPt(0, -4, -4), mkPt(1, 4, -4), mkPt(2, 4, 4), mkPt(3, -4, 4)],
+              },
+              oceanExtentM: [128, 128],
+              fixedWaterDepthM: 0.8,
+            },
+          },
+          { packageId: pkgId },
+        );
+        if (!cooked.ok)
+          throw new Error(`buildWaterPackOutputs failed: ${JSON.stringify(cooked.error)}`);
+
+        const runtimeSlwAsset = (raw: MaterialAsset): MaterialAsset =>
+          ({
+            kind: 'material',
+            passes: raw.passes,
+            parameters: raw.parameters,
+            values: raw.values,
+          }) as unknown as MaterialAsset;
+
+        const waterRefs = (asset: unknown): string[] => {
+          const rec = asset as Record<string, unknown>;
+          const out: string[] = [];
+          for (const key of [
+            'zoneGuid',
+            'farMaterialGuid',
+            'surfaceMaterialGuid',
+            'waterInfoMaterialGuid',
+            'underwaterPostProcessMaterialGuid',
+            'riverToLakeTransitionMaterialGuid',
+            'riverToOceanTransitionMaterialGuid',
+            'waveSetGuid',
+            'visibleMeshGuid',
+            'waterInfoMeshGuid',
+            'dilatedWaterInfoMeshGuid',
+          ]) {
+            const v = rec[key];
+            if (typeof v === 'string' && v.length > 0) out.push(v);
+          }
+          if (Array.isArray(rec.riverSegmentMeshGuids)) {
+            for (const g of rec.riverSegmentMeshGuids) if (typeof g === 'string') out.push(g);
+          }
+          const coll = rec.collision as { meshGuid?: unknown } | undefined;
+          if (typeof coll?.meshGuid === 'string') out.push(coll.meshGuid);
+          return out;
+        };
+
+        publishRuntimeAssets(assets, [
+          { guid: oceanGuid, asset: runtimeSlwAsset(oceanMat) },
+          { guid: farMeshGuid, asset: runtimeSlwAsset(farMat) },
+          { guid: WaterContent.materials['water-info'], asset: buildWaterInfoMaterialAsset() },
+          {
+            guid: WaterContent.materials.underwater,
+            asset: buildUnderwaterPostProcessMaterialAsset(),
+          },
+          ...Object.entries(cooked.value).map(([sourceKey, asset]) => ({
+            guid: WaterAssetGuid.format(WaterAssetGuid.derive(pkgId, sourceKey)),
+            asset,
+            refs: waterRefs(asset),
+          })),
+        ]);
+        (await assets.load(oceanGuid, 'material')).unwrap();
+        (await assets.load(farMeshGuid, 'material')).unwrap();
+        const zoneHandle = (await assets.load(zoneGuid, 'water-zone')).unwrap();
+        const bodyHandle = (await assets.load(bodyGuid, 'water-body')).unwrap();
+        const cookedBody = assets.read(bodyHandle).unwrap();
+        for (const meshGuid of [
+          cookedBody.waterInfoMeshGuid,
+          cookedBody.dilatedWaterInfoMeshGuid,
+          cookedBody.visibleMeshGuid,
+        ]) {
+          if (meshGuid !== undefined) (await assets.load(meshGuid, 'mesh')).unwrap();
+        }
+
+        const sandMat = assets
+          .create(
+            Materials.standard({ baseColor: [0.95, 0.95, 0.95, 1], roughness: 0.9, metallic: 0 }),
+          )
+          .unwrap();
+        const terrainHandle = assets
+          .create({
+            kind: 'terrain',
+            columns: 8,
+            rows: 8,
+            spacing: 8,
+            subsectionVertices: 8,
+            heights: new Float32Array(64).fill(-0.8),
+            weights: new Float32Array(64).fill(1),
+            layers: [{ material: sandMat, blend: 'weight', period: 8 }],
+          } as unknown as TerrainAsset)
+          .unwrap();
+
+        world
+          .spawn(
+            { component: Transform, data: { pos: [-28, 0, -28] } },
+            { component: GlobalTransform, data: {} },
+            { component: Terrain, data: { asset: terrainHandle } },
+          )
+          .unwrap();
+        world
+          .spawn(
+            { component: Transform, data: { pos: [0, 0, 0] } },
+            { component: GlobalTransform, data: {} },
+            { component: WaterZoneInstance, data: { zone: zoneHandle } },
+          )
+          .unwrap();
+        world
+          .spawn(
+            { component: Transform, data: { pos: [0, 0, 0] } },
+            { component: GlobalTransform, data: {} },
+            { component: WaterBodyInstance, data: { body: bodyHandle } },
+          )
+          .unwrap();
+        world
+          .spawn({
+            component: DirectionalLight,
+            data: {
+              direction: new Float32Array([0.1, -0.95, -0.1]),
+              color: new Float32Array([1, 1, 1]),
+              intensity: 3.0,
+              castShadow: false,
+            },
+          })
+          .unwrap();
+        world
+          .spawn({
+            component: Skylight,
+            data: { color: new Float32Array([0.4, 0.5, 0.6]), intensity: 0.4 },
+          })
+          .unwrap();
+        const eye: [number, number, number] = [0, 8, 0.1];
+        const target: [number, number, number] = [0, 0, 0];
+        world
+          .spawn(
+            {
+              component: Transform,
+              data: {
+                pos: new Float32Array(eye),
+                quat: quat.fromLookAt(quat.create(), eye, target, [0, 0, -1]),
+              },
+            },
+            { component: GlobalTransform, data: {} },
+            {
+              component: Camera,
+              data: {
+                ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.2, far: 200 }),
+                clearColor: new Float32Array([0.05, 0.05, 0.05, 1]),
+              },
+            },
+          )
+          .unwrap();
+        propagateTransforms(world);
+
+        const { bytes: px, inspection } = await renderWorldThroughWorkerBridgeDetailed(
+          world,
+          assets,
+          { frames: 2 },
+        );
+        expect(inspection.perFramePassNames).toContain('water-slw-inner-color');
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let n = 0;
+        for (let y = 20; y < 44; y++) {
+          for (let x = 20; x < 44; x++) {
+            const o = (y * 64 + x) * 4;
+            r += px[o] ?? 0;
+            g += px[o + 1] ?? 0;
+            b += px[o + 2] ?? 0;
+            n++;
+          }
+        }
+        return [r / n, g / n, b / n];
+      } finally {
+        await ctx.fiber.dispose();
+      }
     };
 
     const cyanRgb = await renderWaterWorker([3.0, 0.05, 0.05]);

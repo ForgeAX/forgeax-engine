@@ -27,7 +27,6 @@ export const WATER_CONTENT_ASSET_PACKS = Object.freeze([
   'water/impulse-noise.pack.ts',
   'water/materials.pack.ts',
   'water/surface-textures.pack.ts',
-  'water/volume-noise.pack.ts',
 ] as const);
 
 /**

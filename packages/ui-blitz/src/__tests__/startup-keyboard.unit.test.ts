@@ -153,7 +153,7 @@ it('enters slow Reload, reads fatal diagnostics and restores the ordinary guide 
   loading.key('Tab');
   expect(loading.background.activeElement).toBeNull();
   expect(slowReload.getBoundingClientRect().width).toBe(0);
-  advance(14999);
+  advance(59999);
   expect(slowReload.getBoundingClientRect().width).toBe(0);
   advance(1);
   expect(slowReload.getBoundingClientRect().width).toBeGreaterThan(0);

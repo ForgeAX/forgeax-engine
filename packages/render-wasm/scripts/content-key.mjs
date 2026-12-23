@@ -102,6 +102,10 @@ export async function computeContentSha256() {
   const inputs = [
     join(PKG_ROOT, '../../scripts/lib/rust-build-paths.mjs'),
     ...(await collectRustSources(join(PKG_ROOT, 'src'))),
+    join(PKG_ROOT, 'wechat/Cargo.toml'),
+    join(PKG_ROOT, 'wechat/Cargo.lock'),
+    join(PKG_ROOT, 'wechat/lib.rs'),
+    join(PKG_ROOT, 'scripts/build-wechat.mjs'),
     join(PKG_ROOT, 'Cargo.toml'),
     join(PKG_ROOT, 'Cargo.lock'),
     join(PKG_ROOT, 'rust-toolchain.toml'),
@@ -122,6 +126,10 @@ export async function computeContentSha256() {
     hash.update('\0');
   }
   hash.update(await hashWgpuSource(join(PKG_ROOT, '../../third_party/wgpu')));
+  // The release contains both the browser carrier and the linked WeChat carrier.
+  // Use Blitz's own source closure, including its pinned fork and vendored Vello.
+  const { sourceInputs } = await import('../../ui-blitz/scripts/content-key.mjs');
+  hash.update(JSON.stringify(await sourceInputs()));
   return hash.digest('hex');
 }
 

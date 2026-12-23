@@ -27,6 +27,10 @@ export const TAA_SCENE_VELOCITY_WGSL = [
   '@group(1) @binding(16) var postOpaqueDepth : texture_depth_2d;',
   taa
     .replace(/^#define_import_path.*$/gm, '')
+    .replace(
+      '  prevPreExposureCorrection : f32,\n};',
+      '  prevPreExposureCorrection : f32,\n  postOpaqueReactivity : f32,\n};',
+    )
     .replace('var currentTemporal : texture_2d<f32>;', 'var currentTemporal : texture_2d<u32>;')
     .replace(
       'fn closestCurrentTemporal(pixel : vec2<i32>, dimensions : vec2<i32>) -> TaaCurrentTemporal {',
@@ -51,17 +55,17 @@ export const TAA_SCENE_VELOCITY_WGSL = [
               if (qz > postZ) { postZ = qz; postNearest = pq; }
             }
           }
-          // UE 5.8 TemporalAA.usf: keep 3x3 closest-depth dilation for post-opaque water,
+          // UE 5.8 TemporalAA.usf:2278: keep 3x3 closest-depth dilation for post-opaque water,
           // keep 1px sky-horizon silhouette (postMinZ <= 1e-7) at reactive = 0 for flicker suppression,
-          // and keep interior water pixels at reactive = 0.05 so neighborhood clipping stays active
-          // (preventing unclamped 99% history smearing / frosted glass on animated waves) while
-          // maintaining ~90% temporal accumulation stability (0.95 * 0.95) on 0-wave mirror reflections.
+          // drive animated waves at BlendFinal = 1/4 (reactive = 1 - 0.75/0.95) via postOpaqueReactivity,
+          // and floor static 0-wave mirrors at reactive = 0.05 (~90% accumulation stability).
           if (postZ > opaqueMaxZ + 1e-7) {
             let wUv = (vec2<f32>(postNearest) + 0.5) / vec2<f32>(pSize);
             let wNdc = vec4<f32>(wUv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), postZ, 1.0);
             let wHom = velocityView.inverseViewProj * wNdc;
             let wPos = wHom / wHom.w;
-            let wReactive = select(0.05, 0.0, postMinZ <= 1e-7);
+            let wInteriorReactive = clamp(max(0.05, params.postOpaqueReactivity), 0.05, 0.85);
+            let wReactive = select(wInteriorReactive, 0.0, postMinZ <= 1e-7);
             let wPack = packSceneTemporalV1WithValidity(
               velocityView.temporalCurrentViewProj * wPos,
               velocityView.temporalPreviousViewProj * wPos,

@@ -50,6 +50,8 @@ import {
   captureDevPluginPrograms,
   devProgramSession,
   devProgramSessionQuery,
+  invalidateDevProgramImmutableCache,
+  isImmutableDevProgramModuleId,
   markDevProgramResources,
   normalizeDevProgramUrl,
   withDevProgramSession,
@@ -862,6 +864,8 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
             environment.moduleGraph.invalidateModule(node, undefined, timestamp, true);
             for (const importer of node.importers) invalidateNode(importer);
           };
+          invalidateDevProgramImmutableCache(server, changedPaths);
+          const changedSet = new Set(changedPaths.map((file) => normalizePath(file)));
           for (const file of changedPaths) {
             for (const node of environment.moduleGraph.getModulesByFile(file) ?? [])
               invalidateNode(node);
@@ -872,6 +876,10 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
             const inGenerated =
               normalizedFile !== undefined &&
               [...generatedPrefixes].some((prefix) => normalizedFile.startsWith(prefix));
+            const immutableUnchanged =
+              isImmutableDevProgramModuleId(cleanId) &&
+              (normalizedFile === undefined || !changedSet.has(normalizedFile));
+            if (immutableUnchanged && !id.includes(devProgramSessionQuery)) continue;
             if (
               staleIds.has(cleanId) ||
               staleIds.has(id) ||

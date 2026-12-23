@@ -151,6 +151,7 @@ export class EcsCloudSync {
   private enabled = false;
   private shadowEnabled = false;
   private issue: CloudSyncIssue | undefined;
+  private lastWarnedIssueKey: string | undefined;
   sync(
     world: World,
     host: CloudSyncHostAdapter,
@@ -195,9 +196,26 @@ export class EcsCloudSync {
     this.enabled = false;
     this.shadowEnabled = false;
     this.issue = undefined;
+    this.lastWarnedIssueKey = undefined;
   }
   status(): CloudSyncStatus {
     return { active: this.enabled, issue: this.issue, feature: this.handle?.inspect() };
+  }
+  private recordInvalidLayer(
+    error: Extract<CloudSyncIssue, { readonly kind: 'invalid-layer' }>['error'],
+  ): void {
+    this.issue = { kind: 'invalid-layer', error };
+    const detail = error.detail as {
+      readonly field?: string;
+      readonly value?: unknown;
+    };
+    const key = `${error.code}:${detail.field ?? ''}:${String(detail.value ?? '')}`;
+    if (this.lastWarnedIssueKey !== key) {
+      this.lastWarnedIssueKey = key;
+      console.warn(
+        `[forgeax/cloud] VolumetricCloudLayer skipped (${error.code}): ${detail.field ?? 'input'}=${JSON.stringify(detail.value)} — expected ${error.expected}`,
+      );
+    }
   }
   private resolveLayer(
     world: World,
@@ -296,9 +314,10 @@ export class EcsCloudSync {
     }
     const extracted = extractStandardCloudLayer(world, this.extraction);
     if (!extracted.ok) {
-      this.issue = { kind: 'invalid-layer', error: extracted.error };
+      this.recordInvalidLayer(extracted.error);
       return undefined;
     }
+    this.lastWarnedIssueKey = undefined;
     const value = extracted.value;
     if (value === undefined) return undefined;
     const fields = cookedFields(value);

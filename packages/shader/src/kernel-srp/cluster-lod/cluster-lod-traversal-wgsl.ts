@@ -6,11 +6,12 @@ import type { KernelBindGroupLayoutEntry } from '../kernel-interfaces.js';
 import {
   CLUSTER_LOD_WGSL_COMMON_HELPERS,
   WGSL_CLUSTER_MATERIAL_SPAN_HELPER,
+  WGSL_DEBUG_TRIANGLE_WRITER,
 } from './cluster-lod-wgsl.js';
 
 const GPU_STAGE_COMPUTE = 0x4;
 
-/** 112 bytes: 6 frustum planes (6 x vec4<f32>) + meta vec4<u32>([enableFrustum, nodeCount, visibleStride, 0]). */
+/** 112 bytes: 6 frustum planes (6 x vec4<f32>) + meta vec4<u32>([enableFrustum, nodeCount, visibleStride, optional source index count]). */
 export const CLUSTER_LOD_FRUSTUM_UNIFORM_BYTES = 112;
 /** 16 bytes per instance: [visitedNodes, candidateClusters, failedOrOverflow, visibleRecords]. */
 export const CLUSTER_LOD_TRAVERSE_COUNTERS_STRIDE_BYTES = 16;
@@ -23,6 +24,7 @@ export function packClusterLodFrustumUniform(
   nodeCount: number,
   visibleRecordStride: number,
   out?: Uint8Array,
+  sourceLength = 0,
 ): Uint8Array {
   const bytes =
     out !== undefined && out.byteLength >= CLUSTER_LOD_FRUSTUM_UNIFORM_BYTES
@@ -36,7 +38,8 @@ export function packClusterLodFrustumUniform(
   u32[24] = enableFrustum ? 1 : 0;
   u32[25] = Math.max(0, nodeCount | 0) >>> 0;
   u32[26] = Math.max(1, visibleRecordStride | 0) >>> 0;
-  u32[27] = 0;
+  // Pooled rows validate the full cut before either cold emission or HZB.
+  u32[27] = sourceLength;
   return bytes;
 }
 
@@ -156,7 +159,7 @@ export const CLUSTER_LOD_TRAVERSE_BGL: readonly KernelBindGroupLayoutEntry[] = [
   { binding: 8, visibility: GPU_STAGE_COMPUTE, buffer: { type: 'storage' } },
 ];
 
-export function buildClusterLodTraverseWgsl(): string {
+export function buildClusterLodTraverseWgsl(compact = false): string {
   return /* wgsl */ `${CLUSTER_LOD_WGSL_COMMON_HELPERS}
 ${WGSL_TRAVERSAL_STRUCTS}
 
@@ -168,7 +171,9 @@ ${WGSL_TRAVERSAL_STRUCTS}
 @group(0) @binding(5) var<storage, read> s_clusters: array<ClusterLodCluster>;
 @group(0) @binding(6) var<storage, read> s_accept: array<u32>;
 @group(0) @binding(7) var<storage, read_write> s_trav_counters: array<ClusterLodTraverseCountersAtomic>;
-@group(0) @binding(8) var<storage, read_write> s_visible_records: array<ClusterLodVisibleRecord>;
+@group(0) @binding(8) var<storage, read_write> s_visible_records: array<${compact ? 'u32' : 'ClusterLodVisibleRecord'}>;
+
+${compact ? '@group(0) @binding(9) var<storage,read_write> cut:array<ClusterLodCountersAtomic>;' : ''}
 
 // Pop one wave at a time. The median-split binary tree has at most 32
 // splits for u32 cluster counts. Each split can defer at most 64 siblings.
@@ -226,6 +231,7 @@ fn cs_cluster_lod_traverse(
   let max_slot = u_batch.groupCount + 1u;
   let vis_stride = u_frustum.metaU.z;
   let vis_base = inst * vis_stride;
+  ${compact ? 'var localIndices = 0u; var localRecords = 0u;' : ''}
 
   loop {
     let cur_cnt = workgroupUniformLoad(&wg_curr_count);
@@ -334,17 +340,36 @@ fn cs_cluster_lod_traverse(
             continue;
           }
         }
+        ${
+          compact
+            ? `let sourceLength = u_frustum.metaU.w;
+        if (sourceLength != 0u) {
+          let cap = min(sel.drawParamsU.x, u_batch.outputStrideU32);
+          if (c.firstIndex > sourceLength || c.indexCount > sourceLength - c.firstIndex ||
+              c.indexCount > cap - min(cap, localIndices)) {
+            atomicStore(&cut[inst].failed, 1u);
+          } else {
+            localIndices += c.indexCount;
+            localRecords++;
+          }
+        }`
+            : ''
+        }
         let out_idx = atomicAdd(&s_trav_counters[inst].visibleRecords, 1u);
         if (out_idx >= vis_stride || vis_base + out_idx >= arrayLength(&s_visible_records)) {
           atomicStore(&wg_overflow, 1u);
           break;
         }
-        s_visible_records[vis_base + out_idx] = ClusterLodVisibleRecord(
+        s_visible_records[vis_base + out_idx] = ${
+          compact
+            ? 'cid'
+            : `ClusterLodVisibleRecord(
           cid,
           c.producer,
           c.firstIndex,
           c.indexCount,
-        );
+        )`
+        };
       }
     }
     if (local_visited > 0u) {
@@ -371,6 +396,21 @@ fn cs_cluster_lod_traverse(
       break;
     }
   }
+  ${
+    compact
+      ? `if (u_frustum.metaU.w != 0u) {
+    if (atomicLoad(&wg_overflow) != 0u) {
+      atomicStore(&cut[inst].failed, 1u);
+    } else if (localRecords != 0u) {
+      let cap = min(sel.drawParamsU.x, u_batch.outputStrideU32);
+      let before = atomicAdd(&cut[inst].used, localIndices);
+      if (localIndices > cap - min(cap, before)) { atomicStore(&cut[inst].failed, 1u); }
+      atomicAdd(&cut[inst].emittedClusters, localRecords);
+      atomicAdd(&cut[inst].emittedTris, localIndices / 3u);
+    }
+  }`
+      : ''
+  }
 }
 `;
 }
@@ -388,79 +428,7 @@ export const CLUSTER_LOD_EMIT_VISIBLE_BGL: readonly KernelBindGroupLayoutEntry[]
   { binding: 8, visibility: GPU_STAGE_COMPUTE, buffer: { type: 'storage' } },
 ];
 
-export function buildClusterLodEmitVisibleWgsl(): string {
-  return /* wgsl */ `${CLUSTER_LOD_WGSL_COMMON_HELPERS}
-${WGSL_TRAVERSAL_STRUCTS}
-
-@group(0) @binding(0) var<uniform> u_batch: ClusterLodBatchUniform;
-@group(0) @binding(1) var<storage, read> s_select_params: array<ClusterLodSelectUniform>;
-@group(0) @binding(2) var<storage, read> s_groups: array<ClusterLodGroup>;
-@group(0) @binding(3) var<storage, read> s_src_indices: array<u32>;
-@group(0) @binding(4) var<storage, read> s_visible_records: array<ClusterLodVisibleRecord>;
-@group(0) @binding(5) var<storage, read> s_trav_counters: array<ClusterLodTraverseCountersRead>;
-@group(0) @binding(6) var<storage, read_write> s_counters: array<ClusterLodCountersAtomic>;
-@group(0) @binding(7) var<storage, read_write> s_dst_indices: array<u32>;
-@group(0) @binding(8) var<storage, read_write> s_debug_tris: array<vec4<u32>>;
-${WGSL_CLUSTER_MATERIAL_SPAN_HELPER}
-
-@compute @workgroup_size(64, 1, 1)
-fn cs_cluster_lod_emit_visible(
-  @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>,
-) {
-  let inst = wid.y;
-  let rec_local = gid.x;
-  if (
-    inst >= u_batch.batchSize ||
-    inst >= arrayLength(&s_select_params) ||
-    inst >= arrayLength(&s_trav_counters) ||
-    inst >= arrayLength(&s_counters)
-  ) {
-    return;
-  }
-  let tc = s_trav_counters[inst];
-  if (tc.failedOrOverflow != 0u) {
-    if (rec_local == 0u) {
-      atomicStore(&s_counters[inst].failed, 1u);
-    }
-    return;
-  }
-  if (rec_local >= tc.visibleRecords) {
-    return;
-  }
-  let vis_stride = max(1u, u_batch.pad0);
-  let rec_idx = inst * vis_stride + rec_local;
-  if (rec_idx >= arrayLength(&s_visible_records)) {
-    atomicStore(&s_counters[inst].failed, 1u);
-    return;
-  }
-  let rec = s_visible_records[rec_idx];
-  let sel = s_select_params[inst];
-  let span = resolveClusterMaterialSpan(rec.cid, sel.lodParamsU.y, rec.firstIndex, rec.indexCount);
-  let src_first = span.x;
-  let count = span.y;
-  if (count == 0u) {
-    return;
-  }
-  let local_first = atomicAdd(&s_counters[inst].used, count);
-  let cap = min(sel.drawParamsU.x, u_batch.outputStrideU32);
-  let out_base = inst * u_batch.outputStrideU32;
-  if (
-    local_first > cap ||
-    count > cap - local_first ||
-    out_base + local_first + count > arrayLength(&s_dst_indices) ||
-    src_first + count > arrayLength(&s_src_indices)
-  ) {
-    atomicStore(&s_counters[inst].failed, 1u);
-    return;
-  }
-  atomicAdd(&s_counters[inst].emittedClusters, 1u);
-  atomicAdd(&s_counters[inst].emittedTris, count / 3u);
-  for (var i = 0u; i < count; i = i + 1u) {
-    s_dst_indices[out_base + local_first + i] = s_src_indices[src_first + i];
-  }
-
-  if (u_batch.emitDebugMeta != 0u && (sel.drawParamsU.z & 1u) != 0u) {
+const debugVisibleTriangles = /* wgsl */ `  if (u_batch.emitDebugMeta != 0u && (sel.drawParamsU.z & 1u) != 0u) {
     let mode_bits = sel.lodParamsU.y;
     let is_ortho = (mode_bits & 1u) != 0u;
     let zero_based_lvl = (mode_bits & 2u) != 0u;
@@ -495,21 +463,138 @@ fn cs_cluster_lod_emit_visible(
       );
       err_ratio = 0.22 + 0.78 * raw_ratio;
     }
-    let dbg_base = inst * u_batch.debugTriStride;
-    let tri_base = local_first / 3u;
-    let tri_count = count / 3u;
-    let first_tri = (src_first - rec.firstIndex) / 3u;
-    let tri_meta = vec4<u32>(rec.cid + 1u, producer, lod_level, bitcast<u32>(err_ratio));
-    for (var t = 0u; t < tri_count; t = t + 1u) {
-      let local_tri = tri_base + t;
-      let dst_tri = dbg_base + local_tri;
-      if (local_tri < u_batch.debugTriStride && dst_tri < arrayLength(&s_debug_tris)) {
-        // Keep the cluster-local index across material slices and atomic output reservations.
-        let level_and_tri = (tri_meta.z & 0xFFFFu) | ((first_tri + t) << 16u);
-        s_debug_tris[dst_tri] = vec4<u32>(tri_meta.xy, level_and_tri, tri_meta.w);
+    writeDebugSpan(inst, local_first / 3u, count / 3u, (src_first - rec.firstIndex) / 3u, rec.cid, lod_level, err_ratio);
+  }`;
+
+// One ordered scan of bounded row counts, never of clusters or indices.
+// The second half of the counter binding keeps (firstIndex, _, granted, _)
+// across both HZB phases. The original readback prefix is unchanged.
+export const CLUSTER_LOD_INDEX_POOL_BGL: readonly KernelBindGroupLayoutEntry[] = [
+  { binding: 0, visibility: GPU_STAGE_COMPUTE, buffer: { type: 'uniform' } },
+  { binding: 1, visibility: GPU_STAGE_COMPUTE, buffer: { type: 'storage' } },
+];
+
+export const CLUSTER_LOD_INDEX_POOL_WGSL = /* wgsl */ `
+struct Pool { rows: u32, capacity: u32, deferred: u32, reserved: u32 }
+@group(0) @binding(0) var<uniform> pool: Pool;
+@group(0) @binding(1) var<storage, read_write> counts: array<vec4u>;
+
+@compute @workgroup_size(1)
+fn reserveIndexRanges() {
+  var next = 0u;
+  for(var row = 0u; row < pool.rows; row++) {
+    let cut = counts[row];
+    var failed = cut.y;
+    var length = 0u;
+    if (failed == 0u) {
+      if (cut.x <= pool.capacity - next) {
+        length = cut.x;
+      } else {
+        failed = 2u;
       }
     }
+    counts[pool.rows + row] = vec4u(select(0u, next, length != 0u), 0u, length, 0u);
+    next += length;
+    // Non-deferred rows are counted again by the ordinary emission dispatch.
+    if (pool.deferred == 0u || failed != 0u) {
+      counts[row] = vec4u(0u, failed, 0u, 0u);
+    }
   }
+}
+`;
+
+export function buildClusterLodEmitVisibleWgsl(compact = false): string {
+  return /* wgsl */ `${CLUSTER_LOD_WGSL_COMMON_HELPERS}
+${WGSL_TRAVERSAL_STRUCTS}
+
+@group(0) @binding(0) var<uniform> u_batch: ClusterLodBatchUniform;
+@group(0) @binding(1) var<storage, read> s_select_params: array<ClusterLodSelectUniform>;
+@group(0) @binding(2) var<storage, read> ${compact ? 's_clusters: array<ClusterLodCluster>' : 's_groups: array<ClusterLodGroup>'};
+@group(0) @binding(3) var<storage, read> s_src_indices: array<u32>;
+@group(0) @binding(4) var<storage, read> s_visible_records: array<${compact ? 'u32' : 'ClusterLodVisibleRecord'}>;
+@group(0) @binding(5) var<storage, read> s_trav_counters: array<ClusterLodTraverseCountersRead>;
+@group(0) @binding(6) var<storage, read_write> s_counters: array<ClusterLodCountersAtomic>;
+@group(0) @binding(7) var<storage, read_write> s_dst_indices: array<u32>;
+${WGSL_DEBUG_TRIANGLE_WRITER}
+${WGSL_CLUSTER_MATERIAL_SPAN_HELPER}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_cluster_lod_emit_visible(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>,
+) {
+  let inst = wid.y;
+  let rec_local = gid.x;
+  if (
+    inst >= u_batch.batchSize ||
+    inst >= arrayLength(&s_select_params) ||
+    inst >= arrayLength(&s_trav_counters) ||
+    inst >= arrayLength(&s_counters)
+  ) {
+    return;
+  }
+  let tc = s_trav_counters[inst];
+  if (tc.failedOrOverflow != 0u) {
+    if (rec_local == 0u) {
+      atomicStore(&s_counters[inst].failed, 1u);
+    }
+    return;
+  }
+  if (rec_local >= tc.visibleRecords) {
+    return;
+  }
+  let vis_stride = max(1u, u_batch.pad0 & 0x7fffffffu);
+  let rec_idx = inst * vis_stride + rec_local;
+  if (rec_idx >= arrayLength(&s_visible_records)) {
+    atomicStore(&s_counters[inst].failed, 1u);
+    return;
+  }
+  ${
+    compact
+      ? `let cid = s_visible_records[rec_idx];
+  if (cid >= arrayLength(&s_clusters)) {
+    atomicStore(&s_counters[inst].failed, 1u);
+    return;
+  }
+  let c = s_clusters[cid];
+  let rec = ClusterLodVisibleRecord(cid, c.producer, c.firstIndex, c.indexCount);`
+      : 'let rec = s_visible_records[rec_idx];'
+  }
+  let sel = s_select_params[inst];
+  let span = resolveClusterMaterialSpan(rec.cid, sel.lodParamsU.y, rec.firstIndex, rec.indexCount);
+  let src_first = span.x;
+  let count = span.y;
+  if (count == 0u) {
+    return;
+  }
+  var cap = min(sel.drawParamsU.x, u_batch.outputStrideU32);
+  var out_base = inst * u_batch.outputStrideU32;
+  ${
+    compact
+      ? `if ((u_batch.pad0 & 0x80000000u) != 0u) {
+    if (atomicLoad(&s_counters[inst].failed) != 0u) { return; }
+    out_base = atomicLoad(&s_counters[u_batch.batchSize + inst].used);
+    cap = atomicLoad(&s_counters[u_batch.batchSize + inst].emittedClusters);
+  }`
+      : ''
+  }
+  let local_first = atomicAdd(&s_counters[inst].used, count);
+  if (
+    local_first > cap ||
+    count > cap - local_first ||
+    out_base + local_first + count > arrayLength(&s_dst_indices) ||
+    src_first + count > arrayLength(&s_src_indices)
+  ) {
+    atomicStore(&s_counters[inst].failed, 1u);
+    return;
+  }
+  atomicAdd(&s_counters[inst].emittedClusters, 1u);
+  atomicAdd(&s_counters[inst].emittedTris, count / 3u);
+  for (var i = 0u; i < count; i = i + 1u) {
+    s_dst_indices[out_base + local_first + i] = s_src_indices[src_first + i];
+  }
+
+${compact ? '' : debugVisibleTriangles}
 }
 `;
 }

@@ -59,8 +59,15 @@
   env_rad = planar_refl.rgb + env_rad * (1.0 - planar_refl.a);
   env_cc = planar_refl_cc.rgb + env_cc * (1.0 - planar_refl_cc.a);
   let _is_tr_lumen = (mat_flags & 1u) != 0u;
-  if (!_is_tr_lumen && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 4u) != 0u) {
+  let _lumen_op_gi = !_is_tr_lumen && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 4u) != 0u;
+  if (_lumen_op_gi) {
     env_irr = vec3<f32>(0.0);
+  }
+  var _spec_irr = env_irr;
+  let _rp_no_gi = (1.0 - _probe_blend) * (1.0 - _lumen_tr_gi.a);
+  if (_rp_base.a > 0.0 && metallic > 0.0 && !_lumen_op_gi && _rp_no_gi > 1e-4) {
+    let _rp_diff = eval_scene_reflection_probes(in.world_pos, n, 1.0);
+    _spec_irr = mix(_spec_irr, _rp_diff.rgb * u_mat.normal_extra.z, _rp_base.a * _rp_no_gi * metallic);
   }
   if (!_is_tr_lumen && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 8u) != 0u) {
     env_rad = planar_refl.rgb;

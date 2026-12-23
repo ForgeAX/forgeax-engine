@@ -26,7 +26,8 @@ export type CatalogBuildErrorCode =
   | 'catalog-scan-failed'
   | 'catalog-raw-source-unsupported'
   | 'catalog-scriptable-pack-invalid'
-  | 'catalog-host-kind-conflict';
+  | 'catalog-host-kind-conflict'
+  | 'pack-source-revision-conflict';
 
 export interface CatalogBuildError {
   readonly code: CatalogBuildErrorCode;
@@ -271,17 +272,26 @@ export async function buildCatalogProjection(
   const scanned = await scanInventory(roots, options.scanOptions);
   timing('scan-inventory');
   if (!scanned.ok) {
+    const isConflict = scanned.error.code === 'pack-source-revision-conflict';
     const message =
       scanned.error.detail === undefined
         ? scanned.error.message
         : `${scanned.error.message}; detail=${JSON.stringify(scanned.error.detail)}`;
+    const conflictPath =
+      isConflict && 'path' in scanned.error.detail && typeof scanned.error.detail.path === 'string'
+        ? scanned.error.detail.path
+        : '<scan>';
     const error: CatalogBuildError = {
-      code: 'catalog-scan-failed',
-      path: '<scan>',
+      code: isConflict ? 'pack-source-revision-conflict' : 'catalog-scan-failed',
+      path: conflictPath,
       message,
-      expected: 'one inventory scan across all Catalog roots to pass Pack scanning',
+      expected: isConflict
+        ? scanned.error.expected
+        : 'one inventory scan across all Catalog roots to pass Pack scanning',
       actual: message,
-      hint: 'repair the roots before treating any Catalog rows as authoritative',
+      hint: isConflict
+        ? scanned.error.hint
+        : 'repair the roots before treating any Catalog rows as authoritative',
       subjects: [...roots],
       cause: scanned.error,
     };

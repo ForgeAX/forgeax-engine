@@ -120,6 +120,8 @@ const fixtures = vi.hoisted(() => {
   });
   const project = { url: 'http://127.0.0.1:43124/' };
   const spawn = vi.fn((_command: string, args: readonly string[], _options?: SpawnOptions) => {
+    child.exitCode = null;
+    child.signalCode = null;
     const generation = Number(args[3]);
     queueMicrotask(() => {
       child.stdout.emit(
@@ -250,6 +252,7 @@ afterEach(() => {
 beforeEach(() => {
   vi.clearAllMocks();
   fixtures.project.url = 'http://127.0.0.1:43124/';
+  fixtures.readLiveProjectInputs.mockImplementation(async () => 'fixture-inputs');
   fixtures.browser.open.mockImplementation(async () => fixtures.session);
   fixtures.session.report.mockImplementation(() => ({
     backend: 'hardware' as const,
@@ -724,9 +727,9 @@ describe('live DevKit borrowed carrier boundary', () => {
       second.answer(second.evals[0], 8);
       expect(await next).toMatchObject({ ok: true, value: { revision, result: 8 } });
 
-      // Reload opens a new owner page with a new token; the old one is refused.
+      // Forced reload opens a new owner page with a new token; the old one is refused.
       const previous = ownerBridgeUrl(port);
-      await request(port, '/reload', 'POST');
+      await request(port, '/reload', 'POST', { force: true });
       expect(fixtures.browser.open).toHaveBeenCalledTimes(2);
       expect(ownerBridgeUrl(port)).not.toBe(previous);
       const stale = bridgePage(previous, sockets);
@@ -1137,7 +1140,8 @@ describe('live readiness waiting', () => {
       // The input change is observed before the successful compiler publishes
       // its accepted scope/version; that readiness already covers the request.
       await vi.waitFor(() => expect(observedChange).toBe(true), { timeout: 3000 });
-      const explicit = reason === 'explicit' ? request(port, '/reload', 'POST') : undefined;
+      const explicit =
+        reason === 'explicit' ? request(port, '/reload', 'POST', { force: true }) : undefined;
       // Let the HTTP request enter the owner before publishing the child.
       if (explicit) await new Promise((resolve) => setImmediate(resolve));
       publishReady?.();
@@ -1197,8 +1201,12 @@ describe('live readiness waiting', () => {
       message.type === 'status' ? { worldIdentity: 'coalesce-world' } : {},
     );
     try {
-      await vi.waitFor(async () =>
-        expect(await request(port, '/status', 'GET')).toMatchObject({ value: { phase: 'ready' } }),
+      await vi.waitFor(
+        async () =>
+          expect(await request(port, '/status', 'GET')).toMatchObject({
+            value: { phase: 'ready' },
+          }),
+        { timeout: 5000 },
       );
       expect(fixtures.spawn).toHaveBeenCalledTimes(1);
 
@@ -1220,6 +1228,243 @@ describe('live readiness waiting', () => {
       // Coalesced case avoids the duplicate cold reload (2 spawns total, not 3).
       // Newer-edit case still performs a 3rd spawn so v3 is never missed.
       expect(fixtures.spawn).toHaveBeenCalledTimes(scenario === 'coalesced' ? 2 : 3);
+    } finally {
+      if (prevSpawnImpl) fixtures.spawn.mockImplementation(prevSpawnImpl);
+      bridge.close();
+      await request(port, '/stop', 'POST');
+      await daemon;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('dev reload is idempotent on ready fault-free inputs (reused: true), awaits post-page-open in-flight reload, reuses backend on --force, rebuilds on --rebuild or latched fault', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-idempotent-reload-'));
+    const port = await freePort();
+    await mkdir(join(root, '.forgeax'), { recursive: true });
+    fixtures.page.evaluate.mockResolvedValue('2');
+    let diskVersion = 'v1';
+    let releaseSecondFirstFrame: (() => void) | undefined;
+    let secondPageOpened = false;
+    let openCount = 0;
+    const prevOpenImpl = fixtures.browser.open.getMockImplementation();
+    const prevWaitImpl = fixtures.page.waitForFunction.getMockImplementation();
+    const prevReportImpl = fixtures.session.report.getMockImplementation();
+    fixtures.readLiveProjectInputs.mockImplementation(async () => diskVersion);
+    fixtures.browser.open.mockImplementation(async () => {
+      openCount += 1;
+      if (openCount === 2) secondPageOpened = true;
+      return fixtures.session;
+    });
+    fixtures.page.waitForFunction.mockImplementation(async () => {
+      if (openCount === 2 && releaseSecondFirstFrame === undefined) {
+        await new Promise<void>((resolve) => {
+          releaseSecondFirstFrame = resolve;
+        });
+      }
+      await vi.waitFor(
+        async () =>
+          expect(await request(port, '/status', 'GET')).toMatchObject({
+            value: { bridgeConnected: true },
+          }),
+        { timeout: 3000 },
+      );
+      return { jsonValue: async () => true, dispose: async () => {} };
+    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
+      carrier: {} as BrowserCarrierAdapter,
+    });
+    const bridge = reconnectingBridge(port, (message) =>
+      message.type === 'status' ? { worldIdentity: 'idempotent-world' } : {},
+    );
+    try {
+      await vi.waitFor(
+        async () =>
+          expect(await request(port, '/status', 'GET')).toMatchObject({
+            value: { phase: 'ready' },
+          }),
+        { timeout: 5000 },
+      );
+      expect(fixtures.spawn).toHaveBeenCalledTimes(1);
+      expect(fixtures.browser.open).toHaveBeenCalledTimes(1);
+
+      // 1. Already ready + unchanged inputs + no fault -> returns immediately with reused: true.
+      const started = performance.now();
+      const reused = await request(port, '/reload', 'POST');
+      expect(performance.now() - started).toBeLessThan(500);
+      expect(reused).toMatchObject({
+        ok: true,
+        value: { phase: 'ready', reused: true },
+      });
+      expect(fixtures.spawn).toHaveBeenCalledTimes(1);
+      expect(fixtures.browser.open).toHaveBeenCalledTimes(1);
+
+      // 2. Edit triggers input reload; explicit dev reload arrives AFTER reloadPageOpened === true
+      // for the exact same inputVersion -> awaits in-flight reload without a duplicate build.
+      diskVersion = 'v2';
+      await vi.waitFor(
+        () => expect(secondPageOpened && releaseSecondFirstFrame !== undefined).toBe(true),
+        {
+          timeout: 3000,
+        },
+      );
+      const awaitingInFlight = request(port, '/reload', 'POST');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      releaseSecondFirstFrame?.();
+      const awaitedResult = await awaitingInFlight;
+      expect(awaitedResult).toMatchObject({ ok: true, value: { phase: 'ready' } });
+      expect(fixtures.spawn).toHaveBeenCalledTimes(2);
+      expect(fixtures.browser.open).toHaveBeenCalledTimes(2);
+
+      // 3. Explicit --force on already-ready fault-free matching inputs refreshes the browser page
+      // without duplicating the backend build (projectMode: 'keep').
+      const forced = await request(port, '/reload', 'POST', { force: true });
+      expect(forced).toMatchObject({ ok: true, value: { phase: 'ready' } });
+      expect((forced as { value?: { reused?: unknown } }).value?.reused).toBeUndefined();
+      expect(fixtures.spawn).toHaveBeenCalledTimes(2);
+      expect(fixtures.browser.open).toHaveBeenCalledTimes(3);
+
+      // 3b. Explicit --rebuild still forces a full cold backend rebuild + page reload.
+      const rebuilt = await request(port, '/reload', 'POST', { rebuild: true });
+      expect(rebuilt).toMatchObject({ ok: true, value: { phase: 'ready' } });
+      expect((rebuilt as { value?: { reused?: unknown } }).value?.reused).toBeUndefined();
+      expect(fixtures.spawn).toHaveBeenCalledTimes(3);
+      expect(fixtures.browser.open).toHaveBeenCalledTimes(4);
+
+      // 4. Latched shader fault forces a full reload even without --force/--rebuild on unchanged inputs.
+      let faultLatched = true;
+      fixtures.session.report.mockImplementation(() => ({
+        backend: 'hardware' as const,
+        carrier: 'borrowed' as const,
+        carrierTarget: fixtures.target,
+        carrierFallbackReason: undefined,
+        pageErrors: [],
+        consoleErrors: [],
+        ...(faultLatched
+          ? {
+              shaderError: {
+                severity: 'error' as const,
+                source: 'console' as const,
+                message: 'WGSL compilation error: unresolved symbol',
+                count: 1,
+              },
+            }
+          : {}),
+      }));
+      const prevOpenAfterFault = fixtures.browser.open.mock.calls.length;
+      fixtures.browser.open.mockImplementation(async () => {
+        faultLatched = false;
+        return fixtures.session;
+      });
+      const recovered = await request(port, '/reload', 'POST');
+      expect(recovered).toMatchObject({ ok: true, value: { phase: 'ready' } });
+      expect(fixtures.browser.open.mock.calls.length).toBe(prevOpenAfterFault + 1);
+      expect(fixtures.spawn).toHaveBeenCalledTimes(4);
+    } finally {
+      if (prevOpenImpl) fixtures.browser.open.mockImplementation(prevOpenImpl);
+      if (prevWaitImpl) fixtures.page.waitForFunction.mockImplementation(prevWaitImpl);
+      if (prevReportImpl) fixtures.session.report.mockImplementation(prevReportImpl);
+      bridge.close();
+      await request(port, '/stop', 'POST');
+      await daemon;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers cleanly from pack-source-revision-conflict during active startup scan without staying failed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-conflict-recovery-'));
+    const port = await freePort();
+    await mkdir(join(root, '.forgeax'), { recursive: true });
+    fixtures.page.evaluate.mockResolvedValue('2');
+    const makeEmitter = () => {
+      const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      return {
+        on(event: string, listener: (...args: unknown[]) => void) {
+          listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+          return this;
+        },
+        once(event: string, listener: (...args: unknown[]) => void) {
+          const wrapped = (...args: unknown[]) => {
+            listeners.set(
+              event,
+              (listeners.get(event) ?? []).filter((candidate) => candidate !== wrapped),
+            );
+            listener(...args);
+          };
+          return this.on(event, wrapped);
+        },
+        off(event: string, listener: (...args: unknown[]) => void) {
+          listeners.set(
+            event,
+            (listeners.get(event) ?? []).filter((candidate) => candidate !== listener),
+          );
+          return this;
+        },
+        emit(event: string, ...args: unknown[]) {
+          for (const listener of listeners.get(event) ?? []) listener(...args);
+          return true;
+        },
+        setEncoding() {
+          return this;
+        },
+      };
+    };
+    let spawnCount = 0;
+    const prevSpawnImpl = fixtures.spawn.getMockImplementation();
+    fixtures.spawn.mockImplementation((_command, args) => {
+      spawnCount += 1;
+      const gen = Number(args[3]);
+      const mockChild = Object.assign(makeEmitter(), {
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        stdout: makeEmitter(),
+        stderr: { pipe: vi.fn() },
+        kill: vi.fn(() => {
+          mockChild.exitCode = 0;
+          mockChild.emit('exit', 0, null);
+          mockChild.emit('close', 0, null);
+          return true;
+        }),
+      });
+      queueMicrotask(() => {
+        if (spawnCount === 1) {
+          mockChild.stdout.emit(
+            'data',
+            `${JSON.stringify({
+              error:
+                'scan-failed <- pack-source-revision-conflict: source file changed during scan',
+              generation: gen,
+            })}\n`,
+          );
+          return;
+        }
+        mockChild.stdout.emit(
+          'data',
+          `${JSON.stringify({
+            ready: true,
+            generation: gen,
+            url: fixtures.project.url,
+            inputPaths: [join(root, 'assets/plugin.ts')],
+            inputVersion: 'fixture-inputs',
+          })}\n`,
+        );
+      });
+      return mockChild as unknown as typeof fixtures.child;
+    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
+      carrier: {} as BrowserCarrierAdapter,
+    });
+    const bridge = reconnectingBridge(port, (message) =>
+      message.type === 'status' ? { worldIdentity: 'conflict-recovered-world' } : {},
+    );
+    try {
+      await vi.waitFor(
+        async () =>
+          expect(await request(port, '/status', 'GET')).toMatchObject({
+            value: { phase: 'ready' },
+          }),
+        { timeout: 5000 },
+      );
+      expect(spawnCount).toBe(2);
     } finally {
       if (prevSpawnImpl) fixtures.spawn.mockImplementation(prevSpawnImpl);
       bridge.close();
@@ -1321,8 +1566,9 @@ describe('live readiness waiting', () => {
     });
     const bridge = reconnectingBridge(port, (message) => {
       if (message.type === 'status') return { worldIdentity: 'wait-world' };
-      evaluated.push(message.code ?? '');
-      if (message.code === 'hold')
+      const code = message.code ?? '';
+      evaluated.push(code);
+      if (code === 'hold' || code.includes('const __code = "hold"'))
         return new Promise((resolve) => {
           releaseHeld = () => resolve('held');
         });
@@ -1560,7 +1806,7 @@ describe('live readiness waiting guards', () => {
       }
       const code = message.code ?? '';
       fixture.evaluated.push(code);
-      if (code === 'hold')
+      if (code === 'hold' || code.includes('const __code = "hold"'))
         return new Promise((resolve) => {
           releaseHeld = () => resolve('held');
         });

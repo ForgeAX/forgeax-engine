@@ -59,6 +59,8 @@ export type DevKitAppOptions = Pick<
   readonly wechat?: {
     /** Fixed scene short-axis budget; default 720, 0 selects native resolution. UI stays native. */
     readonly maxRenderShortSide?: number;
+    /** Include all Noto SC ranges for runtime text from the network or user input. */
+    readonly fontCoverage?: 'project' | 'all';
   };
   /** Native Desktop Host window defaults, independent of browser/WeChat targets. */
   readonly desktop?: {

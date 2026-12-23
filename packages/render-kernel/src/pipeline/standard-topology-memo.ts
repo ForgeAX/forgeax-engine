@@ -1,4 +1,6 @@
 import {
+  type ClusterLodPreparedViewPlan,
+  encodeFeatureTopologyKey,
   isVirtualShadowMapOptionEnabled,
   type KernelStandardCameraInput,
   type KernelStandardFrameInput,
@@ -11,6 +13,7 @@ import type { StandardRendererPassHost } from './standard-renderer-pass-host.js'
 export interface BuiltStandardTopologyResult {
   readonly topology: KernelStandardGraphTopology;
   readonly topoKey: string;
+  readonly featureKey: string;
 }
 
 export interface StandardTopologyMemoInput {
@@ -22,6 +25,7 @@ export interface StandardTopologyMemoInput {
   readonly hasForwardOnlyDeferredMat: boolean;
   readonly hasFullDeferredContextYMat: boolean;
   readonly hasDeferredGbufferMat: boolean;
+  readonly hasSlwDeferredMat?: boolean | undefined;
   readonly hasShadowLight: boolean;
   readonly shadowUseStaticLayer: boolean;
   readonly shadowAtlasWidth: number;
@@ -123,19 +127,6 @@ function serializeCameraPostEffects(cam: KernelStandardCameraInput): string {
       ? ''
       : `${oeFlags}:${oe.temperature ?? ''}:${oe.tint ?? ''}:${oe.saturation ?? ''}:${oe.contrast ?? ''}`;
   return [cam.bloomQuality ?? '', bloomSig, aoSig, mbSig, oeSig].join('|');
-}
-
-function serializeFeatures(
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-): string {
-  if (features.length === 0) return '';
-  let out = '';
-  for (let i = 0; i < features.length; i++) {
-    const f = features[i];
-    if (f === undefined) continue;
-    out += `${f.name}:${f.stage}:${f.enabled !== false ? 1 : 0};`;
-  }
-  return out;
 }
 
 function serializeEnvironmentAndOutputInput(
@@ -251,7 +242,8 @@ function buildMemoSignature(m: StandardTopologyMemoInput): string {
     boolBit(m.nativeUi === 'compositor', 14) |
     boolBit(m.nativeUi === 'texture', 15) |
     boolBit(inp.forwardPrepass === 'auto', 16) |
-    boolBit(inp.forwardPrepass === true, 17);
+    boolBit(inp.forwardPrepass === true, 17) |
+    boolBit(m.hasSlwDeferredMat === true, 18);
 
   return [
     m.width,
@@ -274,7 +266,6 @@ function buildMemoSignature(m: StandardTopologyMemoInput): string {
     serializeBackgroundAndDeferredInput(inp),
     serializeCameraCoreFlags(inp.camera),
     serializeCameraPostEffects(inp.camera),
-    serializeFeatures(m.features),
   ].join('#');
 }
 
@@ -285,6 +276,7 @@ export function buildStandardTopologyMemoInput(
     readonly hasForwardOnlyDeferredMat: boolean;
     readonly hasFullDeferredContextYMat: boolean;
     readonly hasDeferredGbufferMat: boolean;
+    readonly hasSlwDeferredMat?: boolean | undefined;
   },
   input: Omit<KernelStandardFrameInput, 'objects'>,
   sh: {
@@ -368,7 +360,14 @@ export class StandardTopologyMemoizer {
     compute: () => BuiltStandardTopologyResult,
   ): BuiltStandardTopologyResult {
     const sig = buildMemoSignature(memoInput);
-    if (this.lastResult !== undefined && this.lastSignature === sig) {
+    // A feature can resize its attachments without changing its name or stage.
+    // Evaluate the graph's own key against the matching view topology.
+    if (
+      this.lastResult !== undefined &&
+      this.lastSignature === sig &&
+      this.lastResult.featureKey ===
+        encodeFeatureTopologyKey(memoInput.features, this.lastResult.topology)
+    ) {
       this.hits += 1;
       return this.lastResult;
     }
@@ -387,4 +386,87 @@ export class StandardTopologyMemoizer {
   stats(): { readonly hits: number; readonly misses: number } {
     return { hits: this.hits, misses: this.misses };
   }
+}
+
+export function isStandardContactShadowDisallowed(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  directTargetOutput: boolean,
+): boolean {
+  return (
+    directTargetOutput ||
+    input.compositeOnly === true ||
+    input.outputDepthTextureId !== undefined ||
+    (input.deferredPath !== true && input.forwardPrepass === false)
+  );
+}
+
+export function resolveStandardTopologyForwardRouteInput(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+): 'none' | 'route-a' | 'route-b' | undefined {
+  if (input.compositeOnly === true || input.outputDepthTextureId !== undefined) return 'none';
+  return input.forwardScreenRoute === 'auto' ? undefined : input.forwardScreenRoute;
+}
+
+export function hasCubemapOnlyForwardIbl(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+): boolean {
+  return (
+    input.envPrefilter2dTextureId === undefined &&
+    (input.envCubeIntensity ?? 0) > 0 &&
+    (input.envCubeTextureId !== undefined || input.envCubeSource === 'physical-atmosphere')
+  );
+}
+
+export function resolveStandardVisibilityTopologyOverlay(
+  host: StandardRendererPassHost,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  baseBuilt: { readonly topology: KernelStandardGraphTopology; readonly topoKey: string },
+  activeFeatures: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  width: number,
+  height: number,
+  clusterLodMainPlan?: ClusterLodPreparedViewPlan,
+) {
+  const visibilityPlan = host.prepareVisibilityBufferForTopology(
+    input,
+    baseBuilt.topology,
+    activeFeatures,
+    width,
+    height,
+    clusterLodMainPlan,
+  );
+  if (visibilityPlan?.active !== true) {
+    return { topology: baseBuilt.topology, topoKey: baseBuilt.topoKey, visibilityPlan };
+  }
+  const hasVbDebugRb =
+    input.visibilityHitReadbackTicketId !== undefined ||
+    input.visibilityMaskReadbackTicketId !== undefined ||
+    input.visibilityGbufferReadbackTickets !== undefined;
+  return {
+    topology: {
+      ...baseBuilt.topology,
+      visibilityBuffer: true,
+      ...(hasVbDebugRb ? { visibilityDebugReadbacks: true } : {}),
+    },
+    topoKey: `${baseBuilt.topoKey}:vb1${hasVbDebugRb ? ':vbrb' : ''}`,
+    visibilityPlan,
+  };
+}
+
+export function canUseStandardGeneralOcclusion(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  directTargetOutput: boolean,
+  sampleCount: number,
+  hasScreenShadow: boolean,
+  supportsHzbOcclusion: boolean,
+): boolean {
+  return (
+    input.visibleSurface === undefined &&
+    input.occlusionCulling === true &&
+    input.geometryLane !== 'direct' &&
+    !directTargetOutput &&
+    input.outputDepthTextureId === undefined &&
+    sampleCount === 1 &&
+    !hasScreenShadow &&
+    supportsHzbOcclusion
+  );
 }

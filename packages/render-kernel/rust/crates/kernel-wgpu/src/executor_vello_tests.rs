@@ -79,6 +79,169 @@ fn run_pass(
     ran
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn vello_chunk_budget_tracks_pending_ui_across_frames() {
+    // Batches retain the same encoder boundaries without timing a device wait.
+    fn command_buffers(exec: &mut WgpuKernelExecutor, passes: u32) -> usize {
+        let mut commands = Vec::new();
+        for label in 1..=passes {
+            commands.extend([
+                (2 << 16) | u32::from(PHYS_BEGIN_COMPUTE_PASS),
+                label,
+                (1 << 16) | u32::from(PHYS_END_COMPUTE_PASS),
+            ]);
+        }
+        exec.begin_frame_batch();
+        assert_eq!(exec.execute_physical_stream(&commands, &[]).unwrap(), passes);
+        let count = exec.frame_batch.command_buffers.len();
+        exec.end_frame_batch();
+        count
+    }
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    for (passes, expected) in [(95, 1), (96, 1), (127, 1), (128, 2)] {
+        assert_eq!(command_buffers(&mut exec, passes), expected, "{passes} passes");
+    }
+
+    let tex_id = 1;
+    exec.create_dynamic_texture(tex_id, 16, 16, 0);
+    let (mut scene, resources) = exec.init_vello_gpu_pool(16, 16, 1).pop().unwrap();
+    scene.set_paint(AlphaColor::<Srgb>::from_rgba8(255, 0, 0, 255));
+    scene.fill_rect(&Rect::new(0.0, 0.0, 16.0, 16.0));
+    let (recycle_tx, recycled) = std::sync::mpsc::channel();
+    let queue = |exec: &mut WgpuKernelExecutor, scene, resources| {
+        exec.queue_vello_gpu_ui(PendingVelloGpuUi {
+            tex_id,
+            width: 16,
+            height: 16,
+            reallocated: false,
+            scene,
+            resources,
+            ext_images: Vec::new(),
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
+            recycle_tx: recycle_tx.clone(),
+        });
+    };
+    queue(&mut exec, scene, resources);
+    assert_eq!(command_buffers(&mut exec, 96), 2);
+    let (mut scene, resources) = recycled.try_recv().unwrap();
+    assert_eq!(command_buffers(&mut exec, 96), 1);
+    assert_eq!(exec.vello_ui_raster_count(), 1);
+    let pixels = readback_rgba8_tex(&exec, &exec.dynamic_textures[&tex_id].texture, 16, 16);
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+
+    // A queued scene with no shapes still clears the previous contents.
+    scene.reset();
+    queue(&mut exec, scene, resources);
+    assert_eq!(command_buffers(&mut exec, 96), 2);
+    assert_eq!(exec.vello_ui_raster_count(), 2);
+    let pixels = readback_rgba8_tex(&exec, &exec.dynamic_textures[&tex_id].texture, 16, 16);
+    assert!(pixels.iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn vello_recording_slots_do_not_allocate_render_target_depth() {
+    let mut exec = WgpuKernelExecutor::new_headless().expect("headless wgpu adapter");
+    for (w, h) in [(1024, 640), (192, 256), (640, 1024)] {
+        let slots = exec.init_vello_gpu_pool(w, h, 3);
+        let renderer = &exec.vello_gpu_host.as_ref().unwrap().renderer;
+        assert_eq!(exec.vello_gpu_memory_bytes(), renderer.gpu_memory_bytes());
+        assert_eq!(exec.estimated_ui_vram_bytes(), renderer.gpu_memory_bytes());
+        drop(slots);
+    }
+}
+
+#[test]
+fn vello_ui_estimate_tracks_full_surface_resize_trim_and_repaint() {
+    let mut exec = WgpuKernelExecutor::new_headless().expect("headless wgpu adapter");
+    let id = 4;
+    exec.create_dynamic_texture(id, 1, 1, 0);
+    for (w, h) in [(128, 96), (128, 96), (96, 128)] {
+        let ui = make_backdrop_ui(&mut exec, id, w, h);
+        exec.queue_vello_gpu_ui(ui);
+        assert!(run_pass(&mut exec, id, None));
+        let host = exec.vello_gpu_host.as_ref().unwrap();
+        let depth_bytes = u64::from(w) * u64::from(h) * 4;
+        let backdrop_bytes = host.backdrop.as_ref().map_or(0, |t| {
+            u64::from(t.width()) * u64::from(t.height()) * 4
+        });
+        let renderer_bytes = host.renderer.gpu_memory_bytes();
+        assert_eq!(
+            exec.estimated_ui_vram_bytes(),
+            renderer_bytes + depth_bytes + backdrop_bytes + u64::from(w) * u64::from(h) * 4
+        );
+    }
+
+    exec.trim_pool_textures();
+    let host = exec.vello_gpu_host.as_ref().unwrap();
+    assert_eq!(exec.vello_gpu_memory_bytes(), host.renderer.gpu_memory_bytes());
+    let ui = make_backdrop_ui(&mut exec, id, 96, 128);
+    exec.queue_vello_gpu_ui(ui);
+    assert!(run_pass(&mut exec, id, None));
+    let (width, height, rgba) = exec.readback_dynamic_texture_rgba8(id).expect("readback");
+    assert_eq!((width, height), (96, 128));
+    assert!(rgba.chunks_exact(4).any(|p| p[3] != 0));
+}
+
+#[test]
+fn vello_compositor_retires_full_scene_storage_after_early_or_retained_encoding() {
+    use crate::ui_compositor::{UiCompositorPlan, UiPropertyTrees};
+    let mut exec = WgpuKernelExecutor::new_headless().expect("headless wgpu adapter");
+    let (id, w, h) = (8, 128, 96);
+    exec.create_dynamic_texture(id, 1, 1, 0);
+    let plan = || UiCompositorPlan {
+        ui_width: w,
+        ui_height: h,
+        compositor_epoch: 1,
+        scale_bits: 1.0f64.to_bits(),
+        full_invalidate: true,
+        trees: UiPropertyTrees::new_with_roots(w, h),
+        ops: Vec::new(),
+        active_tiles: Vec::new(),
+        active_vector_layers: Vec::new(),
+    };
+    for early in [true, false] {
+        let mut ui = make_backdrop_ui(&mut exec, id, w, h);
+        if early {
+            ui.scene.reset();
+            ui.scene.fill_rect(&Rect::new(0.0, 0.0, 32.0, 24.0));
+        }
+        exec.queue_vello_gpu_ui(ui);
+        if early {
+            let mut encoder = exec.device.create_command_encoder(&Default::default());
+            exec.encode_pending_vello_ui(&mut encoder).unwrap();
+            exec.queue.submit([encoder.finish()]);
+            assert!(exec.retained_vello_ui.is_none());
+        } else {
+            assert!(run_pass(&mut exec, id, None));
+        }
+        let other = id + 1;
+        exec.create_dynamic_texture(other, 1, 1, 0);
+        exec.queue_vello_compositor_only_update(other, plan());
+        exec.destroy_dynamic_texture(other);
+        assert!(exec.vello_gpu_host.as_ref().unwrap().depth.is_some());
+        assert_eq!(exec.dynamic_textures[&id].width, w);
+        exec.queue_vello_compositor_only_update(id, plan());
+        let host = exec.vello_gpu_host.as_ref().unwrap();
+        assert!(host.depth.is_none() && host.backdrop.is_none());
+        let reserved = &exec.dynamic_textures[&id];
+        assert_eq!((reserved.width, reserved.height), (1, 1));
+
+        // Standalone readback still needs an actual target. Further property updates keep it.
+        run_pass(&mut exec, id, None);
+        let standalone = exec.dynamic_textures[&id].texture.clone();
+        exec.queue_vello_compositor_only_update(id, plan());
+        assert_eq!(exec.dynamic_textures[&id].texture, standalone);
+        let (rw, rh, rgba) = exec.readback_dynamic_texture_rgba8(id).expect("empty layers");
+        assert_eq!((rw, rh), (w, h));
+        assert!(rgba.iter().all(|&v| v == 0));
+    }
+}
+
 #[test]
 fn native_ui_pass_always_rasterizes_when_ui_is_dirty() {
     let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {

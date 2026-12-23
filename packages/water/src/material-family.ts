@@ -1,585 +1,979 @@
+// SI-metric (m, m/s, m^-1) implementation of Water surface material family & procedural textures:
+
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
+import { gpuTextureOutputs } from '@forgeax/engine-pack/source';
 import {
+  type Asset,
+  type AssetGuid as AssetGuidBytes,
+  assertMaterialAsset,
   type MaterialAsset,
   type MaterialParameter,
   type MaterialStaticSwitches,
+  type MaterialTextureReference,
   type MaterialValue,
+  type SamplerAsset,
+  type TextureGeneratorAsset,
   WATER_DEFORMATION_INPUTS,
   WATER_DEFORMATION_VERSION,
 } from '@forgeax/engine-types';
 
-export const WATER_MATERIAL_FAMILY_KEYS = [
-  'root',
-  'instance',
-  'river',
-  'lake',
-  'ocean',
-  'custom',
-  'river-to-lake',
-  'river-to-ocean',
-  'river-lod',
-  'lake-lod',
-  'ocean-lod',
-  'custom-lod',
-  'far',
-  'hlod',
-  'water-info',
-  'underwater',
-  'custom-underwater',
-] as const;
-export type WaterMaterialFamilyKey = (typeof WATER_MATERIAL_FAMILY_KEYS)[number];
-export const DEFAULT_WATER_SURFACE_MODULE = 'forgeax_material::water_surface' as const;
-export const DEFAULT_WATER_DEFORMATION_MODULE =
+export type TextureGeneratorRecipe = Omit<TextureGeneratorAsset, 'kind'>;
+
+/** Root pass program identifier matched by `packages/shader-compiler/src/material/cook.ts:871`. */
+export const SINGLE_LAYER_WATER_PASS_MODULE = 'forgeax::single-layer-water' as const;
+
+/** Authoritative SLW surface slot WGSL module (`ABI-3` whitelist `water-surface.wgsl`). */
+export const WATER_SURFACE_SHADER_MODULE = 'forgeax_material::water_surface' as const;
+
+/** Authoritative SLW vertex deformation slot WGSL module (`ABI-3` whitelist `water-deformation-default.wgsl`). */
+export const WATER_DEFAULT_DEFORMATION_MODULE =
   'forgeax_material::water_deformation_default' as const;
 
-export interface WaterMaterialBranchModules {
-  readonly surfaceModule?: string;
-  readonly deformationModule?: string;
-}
+/** Zero-byte GPU procedural water detail normal/foam/noise generator shader module. */
+export const WATER_NORMAL_FIELD_SHADER_MODULE = 'forgeax_material::water_normal_field' as const;
 
-export interface WaterMaterialFamilyOptions extends WaterMaterialBranchModules {
-  readonly branchModules?: Partial<Record<WaterMaterialFamilyKey, WaterMaterialBranchModules>>;
-  /** Auto-bind stock `WaterContent.textures` & `WaterContent.sampler` for any omitted texture keys. */
-  readonly stockTextures?: boolean;
-  /** Optional static-switch overrides applied on the shared `root` surface material (inherited by derived surface branches). */
-  readonly staticSwitches?: MaterialStaticSwitches;
-  /** Optional per-branch static-switch overrides applied after branch derivation (e.g. `{ far: { waterSsr: false, waterRefraction: false } }`). */
-  readonly branchStaticSwitches?: Partial<Record<WaterMaterialFamilyKey, MaterialStaticSwitches>>;
-  /** Optional per-branch parameter value overrides applied after branch derivation (e.g. `{ far: { roughness: 0.085 } }`). */
-  readonly branchValues?: Partial<
-    Record<WaterMaterialFamilyKey, Readonly<Record<string, MaterialValue>>>
-  >;
-}
+/** Deterministic procedural texture generator identifier for `gpuTextureOutputs`. */
+export const WATER_PROCEDURAL_GENERATOR_NAME = 'water-surface-fields' as const;
 
-export type WaterMaterialFamilySlots = Readonly<{
-  surfaceMaterialGuid: string;
-  waterInfoMaterialGuid: string;
-  lodMaterialGuid: string;
-  underwaterPostProcessMaterialGuid: string;
-  riverToLakeTransitionMaterialGuid?: string;
-  riverToOceanTransitionMaterialGuid?: string;
-}>;
+/** Default Pack namespace UUID for standalone Water material family closures. */
+export const DEFAULT_WATER_MATERIAL_PACKAGE_ID_STRING =
+  '019fc0e7-1000-7000-8000-000000000004' as const;
 
-export interface WaterMaterialFamily {
-  readonly guids: Readonly<Record<WaterMaterialFamilyKey, string>>;
-  readonly outputs: Readonly<Record<string, MaterialAsset>>;
-}
+/**
+ * Queue >= 3000 prevents `ecs-scene-velocity-sync.ts:741` from routing `WaterBodyCustom` static meshes
+ * into the pre-opaque `scene-velocity` depth prepass (`V6-NEW-13a`), while `slw-material-lowering.ts`
+ * lowers runtime SLW draws onto dedicated `SINGLE_LAYER_WATER_KERNEL_QUEUE = 2550`.
+ */
+export const WATER_MATERIAL_ASSET_RENDER_QUEUE = 3000;
 
-const param = (
-  name: string,
-  type: MaterialParameter['type'],
-  value: MaterialValue,
-): MaterialParameter => ({ name, type, default: value });
-
-/** Author-time optical values are stored in inverse meters. */
-export const WATER_SURFACE_PARAMETERS: readonly MaterialParameter[] = Object.freeze([
-  param('absorptionPerM', 'vec3', [1.25, 1 / 12, 1 / 28]),
-  param('scatteringPerM', 'vec3', [0.05, 0.05, 0.05]),
-  param('foamScatteringPerM', 'vec3', [0.5, 0.5, 0.5]),
-  param('coefficientMask', 'f32', 1),
-  param('roughness', 'f32', 0.02),
-  param('fresnelRoughness', 'f32', 0.12),
-  param('specular', 'f32', 0.225),
-  param('waterAlbedo', 'vec3', [0.85, 0.85, 0.85]),
-  param('causticsMaxIntensity', 'f32', 1),
-  param('criticalAngleDot', 'f32', 0.225),
-  param('criticalAngleWidth', 'f32', 0.01),
-  param('criticalAngleBendWidth', 'f32', -0.75),
-  param('refractionBottomAmount', 'f32', 1),
-  param('lipRefraction', 'f32', 0.95),
-  param('opacityMaskDepthOffsetM', 'f32', 0.24),
-  param('simulationWaterDepthM', 'f32', 0),
-  param('fluidNormalStrength', 'f32', 1),
-  param('fluidDisplacementMultiplier', 'f32', 1),
-  param('maximumFluidDisplacementM', 'f32', 10.24),
-  param('showFluidSimulation', 'f32', 1),
-  param('phaseG', 'f32', 0.1),
-  param('refractionPixelNormalStrength', 'f32', 1.15),
-  param('distantRefractionPixelNormalStrength', 'f32', 1.02),
-  param('refractionDistanceM', 'f32', 50),
-  param('colorScaleBehindWater', 'vec3', [1, 1, 1]),
-  param('maximumOpticalDistanceM', 'f32', 1000),
-  param('maximumFlowVelocityMPerSec', 'f32', 10.24),
-  param('waveVelocityMaskThresholdMPerSec', 'f32', 1),
-  param('flowSpeed', 'f32', 1),
-  param('flowMapTiling', 'f32', 1),
-  param('flowmapDepthBiasM', 'f32', 0.64),
-  param('flowmapDepthDensityPerM', 'f32', 0.3),
-  param('flowmapDetectionVelocityMPerSec', 'f32', 0.64),
-  param('flowmapSpeed', 'f32', 0.003),
-  param('flowmapTimeModulationSizeM', 'f32', 27.5),
-  param('flowmapFlip', 'vec4', [1, -1, 0, 0]),
-  param('riverNormalTilingM', 'f32', 5.12),
-  param('normalFlatness', 'f32', 0.5),
-  param('normalTilingM', 'f32', 5.12),
-  param('distantNormalTilingM', 'f32', 120),
-  param('normalSpeed', 'f32', 0.75),
-  param('normalStrength', 'f32', 0.25),
-  param('distantNormalStrength', 'f32', 0.06),
-  param('normalFarStartM', 'f32', 65),
-  param('normalFarRangeM', 'f32', 200),
-  param('foamTilingM', 'f32', 15.36),
-  param('foamVelocityMPerSec', 'vec2', [0, 0]),
-  param('foamDepthMinimumM', 'f32', 0.08),
-  param('foamContrast', 'f32', 1),
-  param('foamAmount', 'f32', 1),
-  param('foamRoughness', 'f32', 0.4),
-  param('foamAttachment', 'f32', 0.4),
-  param('foamNormalIntensity', 'f32', 0.5),
-  param('foamNormalUvOffset', 'f32', 0.0019529999699443579),
-  param('foamNormalZ', 'f32', 2),
-  param('foamNormalMultiplier', 'vec3', [0.5, 0.5, 1]),
-  param('foamEmissiveColor', 'vec3', [0, 0, 0]),
-  param('foamPower', 'f32', 0.2),
-  param('foamBoost', 'f32', 1),
-  param('foamHeightBias', 'f32', -1),
-  param('foamFrontScaleM', 'f32', 6.54),
-  param('foamFrontHeightBias', 'f32', -0.5),
-  param('foamScatteringMip', 'f32', 8),
-  param('foamScatteringFollowsCoverage', 'f32', 0),
-  param('foamScatterBias', 'f32', 0.25),
-  param('waveCaptureSizeM', 'f32', 100),
-  param('fluidSimulationSizeM', 'f32', 20.48),
-  param('simulationLocationM', 'vec3', [0, 0, 0]),
-  param('simulationFoamContrast', 'f32', 0),
-  param('oceanPatchDomainM', 'f32', 2.5),
-  param('oceanPatchNormalStrength', 'f32', 1),
-  param('oceanPatchAdvectionSpeed', 'f32', 1),
-  param('WPOWaveScale', 'f32', 1),
-  param('BakedWaterSimSize', 'f32', 256),
-  param('oceanPatchPulseSeconds', 'f32', 1),
-  param('oceanPatchBracketAngleDegrees', 'f32', 0),
-  param('oceanPatchBracketSpeedMPerSec', 'f32', 0),
-  param('refractionDepthBias', 'f32', 0),
-  param('surfaceCrestFoamAmount', 'f32', 0),
-  param('surfaceCrestFoamCompressionMinimum', 'f32', 0.12),
-  param('surfaceCrestFoamCompressionRange', 'f32', 0.32),
-  param('surfaceCrestFoamPersistenceSeconds', 'f32', 0),
-  param('surfaceCrestFoamDriftMPerSec', 'vec2', [0.16, -0.38]),
-  param('sceneDepthFoamAmount', 'f32', 0),
-  param('sceneDepthFoamWidthM', 'f32', 1.2),
-  param('contactFoamAmount', 'f32', 1),
-  ...[
-    'waterNormalTexture',
-    'waterFlowTexture',
-    'waterFoamTexture',
-    'waterFlowNormalTexture',
-    'waterFoamNormalTexture',
-    'waterNoiseTexture',
-  ].map((name): MaterialParameter => ({ name, type: 'texture' })),
-  { name: 'waterVolumeNoiseTexture', type: 'texture_3d' },
-  ...['waterOceanPatchTexture', 'NormalDetailTex'].map(
-    (name): MaterialParameter => ({ name, type: 'texture', sampleType: 'unfilterable-float' }),
-  ),
+/**
+ *  `Water_Material` (`@ 0x8f7b`): `TwoSided = true`, `depthWriteEnabled = true`.
+ * Explicit `cullMode: 'none'` ensures underwater upward views rasterize the water backface and
+ * trigger `Water_Underside` Snell's Window & TIR (`V8-101`).
+ */
+export const WATER_SURFACE_FORWARD_PASSES: NonNullable<MaterialAsset['passes']> = Object.freeze([
+  Object.freeze({
+    name: 'forward',
+    program: Object.freeze({ module: SINGLE_LAYER_WATER_PASS_MODULE }),
+    renderState: Object.freeze({
+      tags: Object.freeze({ LightMode: 'Forward' }),
+      queue: WATER_MATERIAL_ASSET_RENDER_QUEUE,
+      cullMode: 'none' as const,
+      depthWriteEnabled: true,
+    }),
+  }),
 ]);
 
-export const WATER_UNDERWATER_PARAMETERS: readonly MaterialParameter[] = Object.freeze([
-  param('underwaterAbsorptionPerM', 'vec3', [1 / 3, 1 / 15, 2 / 75]),
-  param('underwaterFogPerM', 'f32', 0.02),
-  param('underwaterMaximumDistanceM', 'f32', 2500),
-  param('underwaterAmbientColor', 'vec3', [0.025, 0.1, 0.1875]),
-  param('underwaterScatterColor', 'vec3', [1.5, 3, 2.25]),
-  param('underwaterPhaseG', 'f32', 0.2),
-  param('underwaterNearPlaneM', 'f32', 0.1),
-  param('underwaterWetAlphaM', 'f32', 0.002),
-  param('underwaterWetLocationM', 'f32', 0),
-  param('underwaterWetRadiusM', 'f32', 0.01),
-  param('underwaterWetHardness', 'f32', 0.25),
-  param('underwaterBandWidthM', 'f32', 0.01),
-  param('underwaterBandOffset', 'f32', 0.5),
-  param('underwaterBandColor', 'vec3', [0.08, 1.6, 2.4]),
-  param('underwaterBandOpacity', 'f32', 1),
-  param('maximumFlowVelocityMPerSec', 'f32', 10.24),
+/** Unified trilinear repeat sampler shared by Water Content and Pack closures (`V8-101`). */
+export const WATER_LINEAR_REPEAT_SAMPLER_ASSET: SamplerAsset = Object.freeze({
+  kind: 'sampler',
+  magFilter: 'linear',
+  minFilter: 'linear',
+  mipmapFilter: 'linear',
+  addressModeU: 'repeat',
+  addressModeV: 'repeat',
+  addressModeW: 'repeat',
+  maxAnisotropy: 8,
+});
+
+export type WaterMaterialKind =
+  | 'ocean'
+  | 'lake'
+  | 'river'
+  | 'custom'
+  | 'river-to-lake-transition'
+  | 'river-to-ocean-transition'
+  | 'far-mesh';
+
+export interface WaterSurfaceNumericParameters {
+  // WaterAttributes (@ 0x2e49..0x43ce)
+  readonly waterAlbedo: readonly [number, number, number];
+  readonly waterRoughness: number;
+  readonly waterFresnelRoughness: number;
+  readonly waterSpecular: number;
+  readonly fresnelSpecular: number;
+  readonly waterFresnelExponent: number;
+  readonly refractionNear: number;
+  readonly refractionFar: number;
+  readonly refractionDistanceM: number;
+  readonly refractionDepthBiasM: number;
+  // Water_Material participating medium (@ 0x1415d, 0x157ac..0x15b93)
+  readonly absorptionDistanceM: readonly [number, number, number];
+  readonly absorptionScale: number;
+  readonly scatteringColor: readonly [number, number, number];
+  readonly scatteringScalePerM: number;
+  readonly foamScatteringColor: readonly [number, number, number];
+  readonly foamScatteringScalePerM: number;
+  readonly anisotropy: number;
+  readonly colorScaleBehindWater: readonly [number, number, number];
+  // WaterOpacityMaskFromDepth (@ 0x4f1c: -24.0 cm -> -0.24 m)
+  readonly waterOpacityMaskOffsetM: number;
+  // WaterTextureSurface (@ 0x16949..0x170e1) & Water_Material (@ 0x143a9..0x144cd)
+  readonly nearWaterScaleM: number;
+  readonly distantWaterScaleM: number;
+  readonly distantWaterSpeed: number;
+  readonly nearNormalStrength: number;
+  readonly distantNormalStrength: number;
+  readonly distantNormalStrengthB: number;
+  readonly farNormalFresnelPower: number;
+  readonly waterDistantNormalOffsetM: number;
+  readonly waterDistantNormalLengthM: number;
+  // Grid2D_OceanPatch (@ 0x24f6b1: 150.0 cm -> 1.50 m)
+  readonly oceanPatchDomainSizeM: number;
+  // Static-equivalent preset switches & WaveVelocityMask (@ 0x1ae2e: 100.0 cm/s -> 1.0 m/s)
+  readonly enableWaves: number;
+  readonly enableRiver: number;
+  readonly enableOceanFoam: number;
+  readonly enableWaveVelocityMask: number;
+  readonly velocityToMaskWavesMps: number;
+  // WaterRiverFlowmaps (@ 0xab77..0xb30f)
+  readonly riverTimeModulationSizeM: number;
+  readonly riverNormalFlatness: number;
+  readonly riverFlowmapDepthDensityPerM: number;
+  readonly riverFlowmapDepthBiasM: number;
+  readonly riverFlowmapSpeedPerMps: number;
+  readonly riverFlowmapDetectionVelocityMps: number;
+  readonly riverFoamScaleM: number;
+  // BeachFoam (@ 0x27121..0x29de0)
+  readonly foamDistanceM: number;
+  readonly depthForDfFoamM: number;
+  readonly foamDepthMinM: number;
+  readonly foamMacroScaleM: number;
+  readonly frontFoamScaleM: number;
+  readonly foamAttachment: number;
+  readonly foamContrast: number;
+  readonly foamPower: number;
+  readonly foamBoost: number;
+  readonly foamHeightBias: number;
+  readonly frontFoamHeightBias: number;
+  readonly foamScatterBias: number;
+  readonly foamTextureBlendMin: number;
+  readonly foamTextureBlendWidth: number;
+  readonly foamRoughness: number;
+  readonly foamOpacity: number;
+  readonly foamNormalIntensity: number;
+  readonly foamWaveNormalZ: number;
+  readonly foamEmissive: readonly [number, number, number];
+  // SampleFluidSimulation (@ 0x1d96d..0x20dcd)
+  readonly simFoamScaleM: number;
+  readonly simFoamContrast: number;
+  readonly simFoamDepthMinM: number;
+  readonly simFlowmapDetection: number;
+  readonly simulationFlowmapSpeed: number;
+  // Water_Underside (@ 0x1c155..0x1c665 V7 byte truth)
+  readonly criticalAngleDot: number;
+  readonly criticalAngleWidth: number;
+  readonly criticalAngleBendWidth: number;
+  readonly refractionBottomAmount: number;
+  readonly lipRefraction: number;
+  readonly causticsMaxIntensity: number;
+}
+
+/**
+ *  `Water_Material` + `Water_Material_Inst` binary byte-truth defaults in SI meters.
+ */
+export const WATER_BASE_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
+  waterAlbedo: Object.freeze([0.85, 0.85, 0.85] as const),
+  waterRoughness: 0.02,
+  waterFresnelRoughness: 0.1,
+  waterSpecular: 0.225,
+  fresnelSpecular: 0.225,
+  waterFresnelExponent: 5.0,
+  refractionNear: 1.15,
+  refractionFar: 1.02,
+  refractionDistanceM: 50.0,
+  refractionDepthBiasM: 0.0,
+
+  absorptionDistanceM: Object.freeze([0.1, 1.5, 3.5] as const),
+  absorptionScale: 8.0,
+  scatteringColor: Object.freeze([1.0, 1.0, 1.0] as const),
+  scatteringScalePerM: 0.05,
+  foamScatteringColor: Object.freeze([1.0, 1.0, 1.0] as const),
+  foamScatteringScalePerM: 0.5,
+  anisotropy: 0.1,
+  colorScaleBehindWater: Object.freeze([1.0, 1.0, 1.0] as const),
+
+  waterOpacityMaskOffsetM: -0.24,
+
+  nearWaterScaleM: 5.12,
+  distantWaterScaleM: 35.0,
+  distantWaterSpeed: 0.75,
+  nearNormalStrength: 0.25,
+  distantNormalStrength: 0.3,
+  distantNormalStrengthB: 0.25,
+  farNormalFresnelPower: 9.0,
+  waterDistantNormalOffsetM: 50.0,
+  waterDistantNormalLengthM: 100.0,
+  oceanPatchDomainSizeM: 1.5,
+
+  enableWaves: 1.0,
+  enableRiver: 0.0,
+  enableOceanFoam: 0.0,
+  enableWaveVelocityMask: 0.0,
+  velocityToMaskWavesMps: 1.0,
+
+  riverTimeModulationSizeM: 27.5,
+  riverNormalFlatness: 0.5,
+  riverFlowmapDepthDensityPerM: 0.3,
+  riverFlowmapDepthBiasM: 0.64,
+  riverFlowmapSpeedPerMps: 0.3,
+  riverFlowmapDetectionVelocityMps: 0.64,
+  riverFoamScaleM: 5.12,
+
+  foamDistanceM: 2.56,
+  depthForDfFoamM: 0.64,
+  foamDepthMinM: 0.64,
+  foamMacroScaleM: 15.36,
+  frontFoamScaleM: 6.54,
+  foamAttachment: 0.4,
+  foamContrast: 1.0,
+  foamPower: 0.2,
+  foamBoost: 1.0,
+  foamHeightBias: -1.0,
+  frontFoamHeightBias: -0.5,
+  foamScatterBias: 0.25,
+  foamTextureBlendMin: 0.4,
+  foamTextureBlendWidth: 0.4,
+  foamRoughness: 0.4,
+  foamOpacity: 1.0,
+  foamNormalIntensity: 0.5,
+  foamWaveNormalZ: 2.0,
+  foamEmissive: Object.freeze([0.0, 0.0, 0.0] as const),
+
+  simFoamScaleM: 3.5,
+  simFoamContrast: 0.0,
+  simFoamDepthMinM: 0.08,
+  simFlowmapDetection: 1.5,
+  simulationFlowmapSpeed: 0.75,
+
+  // Water_Underside V7 binary truth:
+  // CriticalAngleDot @ 0x1c155 = 0.225 (6666663e)
+  // CriticalAngleWidth @ 0x1c299 = 0.01 (0ad7233c)
+  // CriticalAngleBendWidth @ 0x1c521 = -0.75 (000040bf)
+  // RefractionBottomAmount @ 0x1c3dd = 1.0 (0000803f)
+  // LipRefraction @ 0x1c665 = 0.95 (3333733f)
+  criticalAngleDot: 0.225,
+  criticalAngleWidth: 0.01,
+  criticalAngleBendWidth: -0.75,
+  refractionBottomAmount: 1.0,
+  lipRefraction: 0.95,
+  causticsMaxIntensity: 0.4,
+});
+
+/**  `Water_Material_CustomMesh`: inherits `Water_Material` base defaults directly. */
+export const WATER_CUSTOM_PARAMETERS: Readonly<WaterSurfaceNumericParameters> =
+  WATER_BASE_PARAMETERS;
+
+/**  `Water_Material_Ocean` (`@ 0x158ec..0x15b48`). */
+export const WATER_OCEAN_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
+  ...WATER_BASE_PARAMETERS,
+  refractionDepthBiasM: 0.0,
+  enableWaves: 1.0,
+  enableOceanFoam: 1.0,
+});
+
+/**  `Water_Material_Lake` (`@ 0x15918..0x15e9a`). */
+export const WATER_LAKE_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
+  ...WATER_BASE_PARAMETERS,
+  enableWaves: 1.0,
+  enableOceanFoam: 0.0,
+  simFoamScaleM: 15.36,
+  simFoamContrast: 0.2,
+});
+
+/**  `Water_Material_River` (`@ 0x14e16..0x15ce1`). */
+export const WATER_RIVER_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
+  ...WATER_BASE_PARAMETERS,
+  enableRiver: 1.0,
+  enableWaves: 0.0,
+  enableOceanFoam: 0.0,
+  riverFlowmapDepthBiasM: 0.96,
+  riverFlowmapDepthDensityPerM: 0.5,
+  riverFlowmapDetectionVelocityMps: 0.64,
+  riverFlowmapSpeedPerMps: 0.2,
+  riverFoamScaleM: 15.36,
+  riverNormalFlatness: 0.5,
+});
+
+/**  `Water_Material_River_To_Lake_Transition` (`@ 0x15b78`). */
+export const WATER_RIVER_TO_LAKE_TRANSITION_PARAMETERS: Readonly<WaterSurfaceNumericParameters> =
+  Object.freeze({
+    ...WATER_RIVER_PARAMETERS,
+    enableWaves: 1.0,
+    enableOceanFoam: 0.0,
+    enableWaveVelocityMask: 1.0,
+  });
+
+/**  `Water_Material_River_To_Ocean_Transition` (`@ 0x15c78..0x15eb2`). */
+export const WATER_RIVER_TO_OCEAN_TRANSITION_PARAMETERS: Readonly<WaterSurfaceNumericParameters> =
+  Object.freeze({
+    ...WATER_RIVER_PARAMETERS,
+    enableWaves: 1.0,
+    enableOceanFoam: 1.0,
+    enableWaveVelocityMask: 1.0,
+  });
+
+/**
+ *  `Water_FarMesh` (`@ 0x22e8..0x2a5f`):
+ * `Parent = Water_Material`, `RefractionDepthBias = 0.0`, `EnableWaves = false`, `EnableWaterVSMapping = false`.
+ */
+export const WATER_FAR_MESH_PARAMETERS: Readonly<WaterSurfaceNumericParameters> = Object.freeze({
+  ...WATER_BASE_PARAMETERS,
+  refractionDepthBiasM: 0.0,
+  enableWaves: 0.0,
+  enableRiver: 0.0,
+  enableOceanFoam: 0.0,
+  enableWaveVelocityMask: 0.0,
+  causticsMaxIntensity: 0.0,
+});
+
+export function getWaterPresetParameters(
+  kind: WaterMaterialKind,
+): Readonly<WaterSurfaceNumericParameters> {
+  switch (kind) {
+    case 'ocean':
+      return WATER_OCEAN_PARAMETERS;
+    case 'lake':
+      return WATER_LAKE_PARAMETERS;
+    case 'river':
+      return WATER_RIVER_PARAMETERS;
+    case 'custom':
+      return WATER_CUSTOM_PARAMETERS;
+    case 'river-to-lake-transition':
+      return WATER_RIVER_TO_LAKE_TRANSITION_PARAMETERS;
+    case 'river-to-ocean-transition':
+      return WATER_RIVER_TO_OCEAN_TRANSITION_PARAMETERS;
+    case 'far-mesh':
+      return WATER_FAR_MESH_PARAMETERS;
+  }
+}
+
+export const WATER_SURFACE_MATERIAL_PARAMETER_SCHEMA: readonly MaterialParameter[] = Object.freeze([
+  { name: 'waterAlbedo', type: 'vec3', default: [...WATER_BASE_PARAMETERS.waterAlbedo] },
+  { name: 'waterRoughness', type: 'f32', default: WATER_BASE_PARAMETERS.waterRoughness },
+  {
+    name: 'waterFresnelRoughness',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.waterFresnelRoughness,
+  },
+  { name: 'waterSpecular', type: 'f32', default: WATER_BASE_PARAMETERS.waterSpecular },
+  { name: 'fresnelSpecular', type: 'f32', default: WATER_BASE_PARAMETERS.fresnelSpecular },
+  {
+    name: 'waterFresnelExponent',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.waterFresnelExponent,
+  },
+  { name: 'refractionNear', type: 'f32', default: WATER_BASE_PARAMETERS.refractionNear },
+  { name: 'refractionFar', type: 'f32', default: WATER_BASE_PARAMETERS.refractionFar },
+  {
+    name: 'refractionDistanceM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.refractionDistanceM,
+  },
+  {
+    name: 'refractionDepthBiasM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.refractionDepthBiasM,
+  },
+  {
+    name: 'absorptionDistanceM',
+    type: 'vec3',
+    default: [...WATER_BASE_PARAMETERS.absorptionDistanceM],
+  },
+  { name: 'absorptionScale', type: 'f32', default: WATER_BASE_PARAMETERS.absorptionScale },
+  {
+    name: 'scatteringColor',
+    type: 'vec3',
+    default: [...WATER_BASE_PARAMETERS.scatteringColor],
+  },
+  {
+    name: 'scatteringScalePerM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.scatteringScalePerM,
+  },
+  {
+    name: 'foamScatteringColor',
+    type: 'vec3',
+    default: [...WATER_BASE_PARAMETERS.foamScatteringColor],
+  },
+  {
+    name: 'foamScatteringScalePerM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.foamScatteringScalePerM,
+  },
+  { name: 'anisotropy', type: 'f32', default: WATER_BASE_PARAMETERS.anisotropy },
+  {
+    name: 'colorScaleBehindWater',
+    type: 'vec3',
+    default: [...WATER_BASE_PARAMETERS.colorScaleBehindWater],
+  },
+  {
+    name: 'waterOpacityMaskOffsetM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.waterOpacityMaskOffsetM,
+  },
+  { name: 'nearWaterScaleM', type: 'f32', default: WATER_BASE_PARAMETERS.nearWaterScaleM },
+  {
+    name: 'distantWaterScaleM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.distantWaterScaleM,
+  },
+  { name: 'distantWaterSpeed', type: 'f32', default: WATER_BASE_PARAMETERS.distantWaterSpeed },
+  {
+    name: 'nearNormalStrength',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.nearNormalStrength,
+  },
+  {
+    name: 'distantNormalStrength',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.distantNormalStrength,
+  },
+  {
+    name: 'distantNormalStrengthB',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.distantNormalStrengthB,
+  },
+  {
+    name: 'farNormalFresnelPower',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.farNormalFresnelPower,
+  },
+  {
+    name: 'waterDistantNormalOffsetM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.waterDistantNormalOffsetM,
+  },
+  {
+    name: 'waterDistantNormalLengthM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.waterDistantNormalLengthM,
+  },
+  {
+    name: 'oceanPatchDomainSizeM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.oceanPatchDomainSizeM,
+  },
+  { name: 'enableWaves', type: 'f32', default: WATER_BASE_PARAMETERS.enableWaves },
+  { name: 'enableRiver', type: 'f32', default: WATER_BASE_PARAMETERS.enableRiver },
+  { name: 'enableOceanFoam', type: 'f32', default: WATER_BASE_PARAMETERS.enableOceanFoam },
+  {
+    name: 'enableWaveVelocityMask',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.enableWaveVelocityMask,
+  },
+  {
+    name: 'velocityToMaskWavesMps',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.velocityToMaskWavesMps,
+  },
+  {
+    name: 'riverTimeModulationSizeM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.riverTimeModulationSizeM,
+  },
+  {
+    name: 'riverNormalFlatness',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.riverNormalFlatness,
+  },
+  {
+    name: 'riverFlowmapDepthDensityPerM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.riverFlowmapDepthDensityPerM,
+  },
+  {
+    name: 'riverFlowmapDepthBiasM',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.riverFlowmapDepthBiasM,
+  },
+  {
+    name: 'riverFlowmapSpeedPerMps',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.riverFlowmapSpeedPerMps,
+  },
+  {
+    name: 'riverFlowmapDetectionVelocityMps',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.riverFlowmapDetectionVelocityMps,
+  },
+  { name: 'riverFoamScaleM', type: 'f32', default: WATER_BASE_PARAMETERS.riverFoamScaleM },
+  { name: 'foamDistanceM', type: 'f32', default: WATER_BASE_PARAMETERS.foamDistanceM },
+  { name: 'depthForDfFoamM', type: 'f32', default: WATER_BASE_PARAMETERS.depthForDfFoamM },
+  { name: 'foamDepthMinM', type: 'f32', default: WATER_BASE_PARAMETERS.foamDepthMinM },
+  { name: 'foamMacroScaleM', type: 'f32', default: WATER_BASE_PARAMETERS.foamMacroScaleM },
+  { name: 'frontFoamScaleM', type: 'f32', default: WATER_BASE_PARAMETERS.frontFoamScaleM },
+  { name: 'foamAttachment', type: 'f32', default: WATER_BASE_PARAMETERS.foamAttachment },
+  { name: 'foamContrast', type: 'f32', default: WATER_BASE_PARAMETERS.foamContrast },
+  { name: 'foamPower', type: 'f32', default: WATER_BASE_PARAMETERS.foamPower },
+  { name: 'foamBoost', type: 'f32', default: WATER_BASE_PARAMETERS.foamBoost },
+  { name: 'foamHeightBias', type: 'f32', default: WATER_BASE_PARAMETERS.foamHeightBias },
+  {
+    name: 'frontFoamHeightBias',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.frontFoamHeightBias,
+  },
+  { name: 'foamScatterBias', type: 'f32', default: WATER_BASE_PARAMETERS.foamScatterBias },
+  {
+    name: 'foamTextureBlendMin',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.foamTextureBlendMin,
+  },
+  {
+    name: 'foamTextureBlendWidth',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.foamTextureBlendWidth,
+  },
+  { name: 'foamRoughness', type: 'f32', default: WATER_BASE_PARAMETERS.foamRoughness },
+  { name: 'foamOpacity', type: 'f32', default: WATER_BASE_PARAMETERS.foamOpacity },
+  {
+    name: 'foamNormalIntensity',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.foamNormalIntensity,
+  },
+  { name: 'foamWaveNormalZ', type: 'f32', default: WATER_BASE_PARAMETERS.foamWaveNormalZ },
+  { name: 'foamEmissive', type: 'vec3', default: [...WATER_BASE_PARAMETERS.foamEmissive] },
+  { name: 'simFoamScaleM', type: 'f32', default: WATER_BASE_PARAMETERS.simFoamScaleM },
+  { name: 'simFoamContrast', type: 'f32', default: WATER_BASE_PARAMETERS.simFoamContrast },
+  { name: 'simFoamDepthMinM', type: 'f32', default: WATER_BASE_PARAMETERS.simFoamDepthMinM },
+  {
+    name: 'simFlowmapDetection',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.simFlowmapDetection,
+  },
+  {
+    name: 'simulationFlowmapSpeed',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.simulationFlowmapSpeed,
+  },
+  { name: 'criticalAngleDot', type: 'f32', default: WATER_BASE_PARAMETERS.criticalAngleDot },
+  {
+    name: 'criticalAngleWidth',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.criticalAngleWidth,
+  },
+  {
+    name: 'criticalAngleBendWidth',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.criticalAngleBendWidth,
+  },
+  {
+    name: 'refractionBottomAmount',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.refractionBottomAmount,
+  },
+  { name: 'lipRefraction', type: 'f32', default: WATER_BASE_PARAMETERS.lipRefraction },
+  { name: 'waterNormalTexture', type: 'texture' },
+  { name: 'riverFlowNormalTexture', type: 'texture' },
+  { name: 'waterFoamTexture', type: 'texture' },
+  { name: 'riverTimeNoiseTexture', type: 'texture' },
+  {
+    name: 'waterOceanPatchTexture',
+    type: 'texture',
+    sampleType: 'unfilterable-float',
+    optional: true,
+  },
+  {
+    name: 'causticsMaxIntensity',
+    type: 'f32',
+    default: WATER_BASE_PARAMETERS.causticsMaxIntensity,
+  },
 ]);
 
-const WGSL_MODULE_ID_RE = /^[A-Za-z_][A-Za-z0-9_.-]*(?:::[A-Za-z_][A-Za-z0-9_.-]*)*$/;
-const NON_SURFACE_BRANCH_KEYS = new Set<WaterMaterialFamilyKey>([
-  'water-info',
-  'underwater',
-  'custom-underwater',
-]);
+export interface WaterProceduralTextureBindings {
+  readonly waterNormalTexture: MaterialTextureReference;
+  readonly riverFlowNormalTexture: MaterialTextureReference;
+  readonly waterFoamTexture: MaterialTextureReference;
+  readonly riverTimeNoiseTexture: MaterialTextureReference;
+  readonly linearRepeatSampler?: AssetGuidBytes | string | undefined;
+  readonly waterOceanPatchTexture?: MaterialTextureReference | undefined;
+}
 
-const FIXED_NO_INFO_SWITCHES: MaterialStaticSwitches = {
-  waterVertexMapping: false,
-  waterDynamicBoundsClip: false,
-  waterInfo: false,
-  waterFixedHeight: true,
-  waterFixedDepth: true,
-};
+export interface CreateWaterMaterialOptions {
+  readonly kind: WaterMaterialKind;
+  readonly textures?: WaterProceduralTextureBindings | undefined;
+  readonly overrides?: Partial<WaterSurfaceNumericParameters> | undefined;
+  readonly staticSwitches?:
+    | Pick<
+        MaterialStaticSwitches,
+        'waterBakedSimulation' | 'waterFluidSimulation' | 'waterOceanPatch'
+      >
+    | undefined;
+}
 
-const DERIVED_BRANCH_SPECS: readonly [
-  key: WaterMaterialFamilyKey,
-  base: WaterMaterialFamilyKey,
-  switches?: MaterialStaticSwitches,
-  values?: Readonly<Record<string, MaterialValue>>,
-][] = [
-  ['instance', 'root', { waterWaves: true, waterInfo: true }],
-  [
-    'river',
-    'instance',
-    { waterWaves: false, waterRiver: true, waterFlowmap: true },
-    {
-      flowmapDepthBiasM: 0.96,
-      flowmapDepthDensityPerM: 0.5,
-      flowmapDetectionVelocityMPerSec: 0.64,
-      flowmapSpeed: 0.002,
-      riverNormalTilingM: 15.36,
-      normalFlatness: 0.5,
-      refractionDepthBias: 0,
-      flowmapFlip: [1, -1, 0, 0],
-    },
-  ],
-  [
-    'lake',
-    'instance',
-    { waterWaves: true },
-    { simulationFoamContrast: 0.2, refractionDepthBias: 0 },
-  ],
-  ['ocean', 'instance', { waterWaves: true }, { refractionDepthBias: 0 }],
-  ['custom', 'root', { waterWaves: true, ...FIXED_NO_INFO_SWITCHES }],
-  ['river-to-lake', 'river', { waterTransitionLake: true, waterInfo: true }],
-  ['river-to-ocean', 'river', { waterTransitionOcean: true, waterInfo: true }],
-  ['far', 'root', { waterWaves: false, ...FIXED_NO_INFO_SWITCHES }],
-  ['hlod', 'far'],
-  [
-    'custom-underwater',
-    'underwater',
-    { waterInfo: false, waterFixedHeight: true, waterFixedDepth: true },
-  ],
-];
+function numericParametersToValues(
+  preset: Readonly<WaterSurfaceNumericParameters>,
+  overrides?: Partial<WaterSurfaceNumericParameters>,
+): Record<string, MaterialValue> {
+  const merged = overrides === undefined ? preset : { ...preset, ...overrides };
+  const out: Record<string, MaterialValue> = {};
+  for (const [key, val] of Object.entries(merged)) {
+    if (val === undefined) continue;
+    out[key] = Array.isArray(val) ? [...val] : (val as number);
+  }
+  return out;
+}
 
-function validateWaterShaderModuleId(
-  value: string | undefined,
-  slot: 'surfaceModule' | 'deformationModule',
-  scope: string,
+function attachTextureBindings(
+  values: Record<string, MaterialValue>,
+  textures: WaterProceduralTextureBindings | undefined,
+  includeOceanPatch: boolean,
 ): void {
-  if (value === undefined) return;
-  if (value.trim().length === 0 || value.trim() !== value || !WGSL_MODULE_ID_RE.test(value)) {
-    const requiredFn =
-      slot === 'surfaceModule'
-        ? 'fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurfaceData'
-        : 'fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput';
-    throw new Error(
-      `buildWaterMaterialFamily: invalid ${scope} ${slot} "${value}"; expected a non-empty WGSL #define_import_path module identifier exporting ${requiredFn}`,
-    );
+  if (textures === undefined) return;
+  const samplerField =
+    textures.linearRepeatSampler === undefined ? {} : { sampler: textures.linearRepeatSampler };
+  values.waterNormalTexture = { texture: textures.waterNormalTexture, ...samplerField };
+  values.riverFlowNormalTexture = { texture: textures.riverFlowNormalTexture, ...samplerField };
+  values.waterFoamTexture = { texture: textures.waterFoamTexture, ...samplerField };
+  values.riverTimeNoiseTexture = { texture: textures.riverTimeNoiseTexture, ...samplerField };
+  if (includeOceanPatch && textures.waterOceanPatchTexture !== undefined) {
+    values.waterOceanPatchTexture = { texture: textures.waterOceanPatchTexture };
   }
 }
 
-function validateWaterMaterialFamilyOptions(options: WaterMaterialFamilyOptions): void {
-  validateWaterShaderModuleId(options.surfaceModule, 'surfaceModule', 'root');
-  validateWaterShaderModuleId(options.deformationModule, 'deformationModule', 'root');
-  if (options.branchModules) {
-    for (const [rawKey, branch] of Object.entries(options.branchModules)) {
-      const key = rawKey as WaterMaterialFamilyKey;
-      if (!WATER_MATERIAL_FAMILY_KEYS.includes(key) || NON_SURFACE_BRANCH_KEYS.has(key)) {
-        throw new Error(
-          `buildWaterMaterialFamily: branchModules key "${rawKey}" is not a Single-Layer Water surface branch`,
-        );
-      }
-      if (!branch) continue;
-      validateWaterShaderModuleId(branch.surfaceModule, 'surfaceModule', `branch "${key}"`);
-      validateWaterShaderModuleId(branch.deformationModule, 'deformationModule', `branch "${key}"`);
-    }
-  }
-  if (options.branchStaticSwitches) {
-    for (const rawKey of Object.keys(options.branchStaticSwitches)) {
-      if (!WATER_MATERIAL_FAMILY_KEYS.includes(rawKey as WaterMaterialFamilyKey)) {
-        throw new Error(
-          `buildWaterMaterialFamily: branchStaticSwitches key "${rawKey}" is not a valid water material family branch`,
-        );
-      }
-    }
-  }
-  if (options.branchValues) {
-    for (const rawKey of Object.keys(options.branchValues)) {
-      if (!WATER_MATERIAL_FAMILY_KEYS.includes(rawKey as WaterMaterialFamilyKey)) {
-        throw new Error(
-          `buildWaterMaterialFamily: branchValues key "${rawKey}" is not a valid water material family branch`,
-        );
-      }
-    }
-  }
-}
+/**
+ * Constructs a validated Single-Layer Water `MaterialAsset` with explicit two-sided
+ * `renderState: { cullMode: 'none', depthWriteEnabled: true, queue: 3000 }`.
+ */
+export function createWaterMaterialAsset(options: CreateWaterMaterialOptions): MaterialAsset {
+  const preset = getWaterPresetParameters(options.kind);
+  const isFarMesh = options.kind === 'far-mesh';
+  const staticSwitches: MaterialStaticSwitches = {
+    waterBakedSimulation: options.staticSwitches?.waterBakedSimulation === true,
+    waterFluidSimulation: options.staticSwitches?.waterFluidSimulation === true,
+    waterOceanPatch: options.staticSwitches?.waterOceanPatch === true,
+  };
+  const values = numericParametersToValues(preset, options.overrides);
+  attachTextureBindings(values, options.textures, staticSwitches.waterOceanPatch === true);
 
-function applySurfaceBranchModules(
-  asset: MaterialAsset,
-  key: WaterMaterialFamilyKey,
-  options: WaterMaterialFamilyOptions,
-): MaterialAsset {
-  if (!asset.surface || NON_SURFACE_BRANCH_KEYS.has(key)) return asset;
-  const branch = options.branchModules?.[key];
-  const surfaceModule =
-    branch?.surfaceModule ?? options.surfaceModule ?? DEFAULT_WATER_SURFACE_MODULE;
-  const isWaveDeformed =
-    asset.staticSwitches?.waterWaves === true ||
-    asset.staticSwitches?.waterTransitionLake === true ||
-    asset.staticSwitches?.waterTransitionOcean === true;
-  const defaultDeformation = isWaveDeformed
-    ? (options.deformationModule ?? DEFAULT_WATER_DEFORMATION_MODULE)
-    : DEFAULT_WATER_DEFORMATION_MODULE;
-  const deformationModule = branch?.deformationModule ?? defaultDeformation;
-  if (
-    asset.surface.module === surfaceModule &&
-    asset.surface.deformation?.module === deformationModule
-  ) {
-    return asset;
-  }
-  return {
-    ...asset,
+  const asset: MaterialAsset = {
+    kind: 'material',
+    domain: 'surface',
+    colorSpace: 'linear',
+    parameters: WATER_SURFACE_MATERIAL_PARAMETER_SCHEMA,
+    staticSwitches,
     surface: {
-      ...asset.surface,
-      module: surfaceModule,
-      deformation: {
-        module: deformationModule,
-        version: WATER_DEFORMATION_VERSION,
-        inputs: WATER_DEFORMATION_INPUTS,
-      },
-    },
-  };
-}
-
-function stockWaterSurfaceTextureDefaults(): Readonly<Record<string, MaterialValue>> {
-  const pkg = (suffix: string) => {
-    const parsed = PackageId.parse(`019fc0e7-1000-7000-8000-00000000000${suffix}`);
-    if (!parsed.ok) throw new TypeError(`Invalid stock Water package id suffix: ${suffix}`);
-    return parsed.value;
-  };
-  const sampler = AssetGuid.format(AssetGuid.derive(pkg('4'), 'sampler/water-repeat'));
-  const volumePkg = pkg('5');
-  const surfacePkg = pkg('7');
-  const entries = [
-    ['waterNormalTexture', surfacePkg, 'normal'],
-    ['waterFlowTexture', surfacePkg, 'river-diffuse'],
-    ['waterFlowNormalTexture', surfacePkg, 'river-normal'],
-    ['waterFoamTexture', surfacePkg, 'foam'],
-    ['waterFoamNormalTexture', surfacePkg, 'foam-normal'],
-    ['waterNoiseTexture', surfacePkg, 'noise'],
-    ['waterVolumeNoiseTexture', volumePkg, 'volume-noise'],
-  ] as const;
-  return Object.fromEntries(
-    entries.map(([slot, ownerPkg, name]) => [
-      slot,
-      { texture: AssetGuid.format(AssetGuid.derive(ownerPkg, `texture/water/${name}`)), sampler },
-    ]),
-  );
-}
-
-/** Ordinary root/child assets with consumer-authored Pack texture references. */
-export function buildWaterMaterialFamily(
-  packageId: PackageId,
-  prefix = 'material/water',
-  values: Readonly<Record<string, MaterialValue>> = {},
-  options: WaterMaterialFamilyOptions = {},
-): WaterMaterialFamily {
-  validateWaterMaterialFamilyOptions(options);
-  const rootValues: Record<string, MaterialValue> = {};
-  const mergedInput = options.stockTextures
-    ? { ...stockWaterSurfaceTextureDefaults(), ...values }
-    : values;
-  for (const [k, v] of Object.entries(mergedInput)) {
-    if (v !== undefined) rootValues[k] = v;
-  }
-
-  const guids = Object.fromEntries(
-    WATER_MATERIAL_FAMILY_KEYS.map((key) => [
-      key,
-      AssetGuid.format(AssetGuid.derive(packageId, `${prefix}/${key}`)),
-    ]),
-  ) as Record<WaterMaterialFamilyKey, string>;
-
-  const assets: Partial<Record<WaterMaterialFamilyKey, MaterialAsset>> = {
-    root: {
-      kind: 'material',
-      domain: 'surface',
-      colorSpace: 'linear',
-      parameters: WATER_SURFACE_PARAMETERS,
-      values: rootValues,
-      surface: {
-        model: 'single-layer-water',
-        module: DEFAULT_WATER_SURFACE_MODULE,
-        deformation: {
-          module: DEFAULT_WATER_DEFORMATION_MODULE,
-          version: WATER_DEFORMATION_VERSION,
-          inputs: WATER_DEFORMATION_INPUTS,
-        },
-      },
-      staticSwitches: {
-        waterWaves: true,
-        waterVertexMapping: true,
-        waterDynamicBoundsClip: true,
-        waterInfo: true,
-        waterBakedSimulation: false,
-        waterOceanPatch: false,
-        waterVisualNormalDetail: false,
-        waterOceanDisplacement: false,
-        waterFixedVelocity: false,
-        waterFixedHeight: false,
-        waterFixedDepth: false,
-        waterFlowmap: rootValues.waterFlowNormalTexture !== undefined,
-        waterNormalTexture: rootValues.waterNormalTexture !== undefined,
-        waterRefraction: true,
-        waterReflections: true,
-        waterSsr: true,
-        waterRiver: false,
-        ...options.staticSwitches,
-      },
-      passes: [
-        {
-          name: 'forward',
-          program: { module: 'forgeax::single-layer-water' },
-          renderState: {
-            tags: { LightMode: 'Forward' },
-            queue: 2000,
-            cullMode: 'none',
-            depthWriteEnabled: true,
-          },
-        },
-        {
-          name: 'shadow',
-          program: {
-            module: 'forgeax::single-layer-water',
-            vertexEntry: 'vs_water_shadow',
-            fragmentEntry: 'fs_water_shadow',
-          },
-          renderState: {
-            tags: { LightMode: 'ShadowCaster' },
-            cullMode: 'none',
-            depthWriteEnabled: true,
-          },
-        },
-      ],
-    },
-    'water-info': {
-      kind: 'material',
-      colorSpace: 'linear',
-      passes: [
-        {
-          name: 'water-info',
-          program: { module: 'forgeax_material::water_info_raster_water', bindings: 'group-0' },
-          outputs: [{ name: 'waterInfo', format: 'rgba16float' }],
-          renderState: {
-            tags: { LightMode: 'WaterInfo' },
-            cullMode: 'none',
-            depthCompare: 'greater',
-            depthWriteEnabled: true,
-          },
-        },
-      ],
-    },
-    underwater: {
-      kind: 'material',
-      domain: 'post-process',
-      colorSpace: 'linear',
-      parameters: WATER_UNDERWATER_PARAMETERS,
-      staticSwitches: {
-        waterInfo: true,
-        waterBakedSimulation: false,
-        waterFixedVelocity: false,
-        waterFixedHeight: false,
-        waterFixedDepth: false,
-      },
-      passes: [
-        {
-          name: 'underwater',
-          program: {
-            module: 'forgeax_material::water_underwater',
-            bindings: 'post-process',
-            sceneDepth: 'before-pass',
-            postProcess: {
-              placement: 'after-tonemap',
-              input: 'current-output',
-              output: 'current-output',
-            },
-          },
-          outputs: [{ name: 'color', format: 'rgba16float', writeMask: 7 }],
-          renderState: {
-            tags: { LightMode: 'PostProcess' },
-            cullMode: 'none',
-            depthWriteEnabled: false,
-          },
-        },
-      ],
-    },
-  };
-
-  const derive = (
-    baseKey: WaterMaterialFamilyKey,
-    switches?: MaterialStaticSwitches,
-    overrides?: Readonly<Record<string, MaterialValue>>,
-  ): MaterialAsset => {
-    const base = assets[baseKey];
-    if (!base) throw new Error(`Missing base Water material family member ${baseKey}`);
-    const mergedValues = { ...base.values, ...overrides };
-    const mergedSwitches =
-      base.staticSwitches === undefined && switches === undefined
-        ? undefined
-        : { ...base.staticSwitches, ...switches };
-    return {
-      ...base,
-      ...(Object.keys(mergedValues).length === 0 ? {} : { values: mergedValues }),
-      ...(mergedSwitches === undefined ? {} : { staticSwitches: mergedSwitches }),
-    };
-  };
-
-  for (const [key, baseKey, switches, overrides] of DERIVED_BRANCH_SPECS) {
-    assets[key] = derive(baseKey, switches, overrides);
-  }
-  for (const body of ['river', 'lake', 'ocean', 'custom'] as const) {
-    assets[`${body}-lod`] = derive(body, { waterInfo: false, waterVertexMapping: false });
-  }
-
-  for (const key of WATER_MATERIAL_FAMILY_KEYS) {
-    const asset = assets[key];
-    if (!asset) continue;
-    const extraSwitches = options.branchStaticSwitches?.[key];
-    const extraValues = options.branchValues?.[key];
-    if (extraSwitches === undefined && extraValues === undefined) continue;
-    const mergedValues =
-      extraValues === undefined ? asset.values : { ...asset.values, ...extraValues };
-    const mergedSwitches =
-      extraSwitches === undefined
-        ? asset.staticSwitches
-        : { ...asset.staticSwitches, ...extraSwitches };
-    assets[key] = {
-      ...asset,
-      ...(mergedValues === undefined || Object.keys(mergedValues).length === 0
+      model: 'single-layer-water',
+      module: WATER_SURFACE_SHADER_MODULE,
+      ...(isFarMesh
         ? {}
-        : { values: mergedValues }),
-      ...(mergedSwitches === undefined ? {} : { staticSwitches: mergedSwitches }),
-    };
-  }
+        : {
+            deformation: {
+              module: WATER_DEFAULT_DEFORMATION_MODULE,
+              version: WATER_DEFORMATION_VERSION,
+              inputs: WATER_DEFORMATION_INPUTS,
+            },
+          }),
+    },
+    passes: WATER_SURFACE_FORWARD_PASSES,
+    values,
+  };
+  assertMaterialAsset(asset, `water-${options.kind}`);
+  return asset;
+}
 
-  return Object.freeze({
-    guids: Object.freeze(guids),
-    outputs: Object.freeze(
-      Object.fromEntries(
-        WATER_MATERIAL_FAMILY_KEYS.map((key) => {
-          const asset = assets[key];
-          if (!asset) throw new Error(`Missing Water material family member ${key}`);
-          return [`${prefix}/${key}`, applySurfaceBranchModules(asset, key, options)];
-        }),
-      ),
-    ),
+export function createOceanWaterMaterialAsset(
+  textures?: WaterProceduralTextureBindings,
+  overrides?: Partial<WaterSurfaceNumericParameters>,
+  staticSwitches?: CreateWaterMaterialOptions['staticSwitches'],
+): MaterialAsset {
+  return createWaterMaterialAsset({ kind: 'ocean', textures, overrides, staticSwitches });
+}
+
+export function createLakeWaterMaterialAsset(
+  textures?: WaterProceduralTextureBindings,
+  overrides?: Partial<WaterSurfaceNumericParameters>,
+  staticSwitches?: CreateWaterMaterialOptions['staticSwitches'],
+): MaterialAsset {
+  return createWaterMaterialAsset({ kind: 'lake', textures, overrides, staticSwitches });
+}
+
+export function createRiverWaterMaterialAsset(
+  textures?: WaterProceduralTextureBindings,
+  overrides?: Partial<WaterSurfaceNumericParameters>,
+  staticSwitches?: CreateWaterMaterialOptions['staticSwitches'],
+): MaterialAsset {
+  return createWaterMaterialAsset({ kind: 'river', textures, overrides, staticSwitches });
+}
+
+export function createCustomWaterMaterialAsset(
+  textures?: WaterProceduralTextureBindings,
+  overrides?: Partial<WaterSurfaceNumericParameters>,
+  staticSwitches?: CreateWaterMaterialOptions['staticSwitches'],
+): MaterialAsset {
+  return createWaterMaterialAsset({ kind: 'custom', textures, overrides, staticSwitches });
+}
+
+export function createFarMeshWaterMaterialAsset(
+  textures?: WaterProceduralTextureBindings,
+  overrides?: Partial<WaterSurfaceNumericParameters>,
+): MaterialAsset {
+  return createWaterMaterialAsset({
+    kind: 'far-mesh',
+    textures,
+    overrides: { refractionDepthBiasM: 0.0, ...overrides, causticsMaxIntensity: 0.0 },
   });
 }
 
-/** Body slots keep independent material identities even when their roots are shared. */
-export function waterMaterialFamilySlots(
-  family: Pick<WaterMaterialFamily, 'guids'> | Readonly<Record<WaterMaterialFamilyKey, string>>,
-  type: 'river' | 'lake' | 'ocean' | 'custom',
-): WaterMaterialFamilySlots {
-  const guids = 'guids' in family ? family.guids : family;
+export interface WaterSurfaceTextureGeneratorOptions {
+  readonly normalResolution?: number | undefined;
+  readonly noiseResolution?: number | undefined;
+}
+
+/**
+ * Zero-byte GPU procedural texture recipe generating the 4 tileable water detail maps:
+ * - `tiling-normal-height` (`T_Water_TilingNormal_With_Height_02_Softened`)
+ * - `river-flow-normal` (`RiverFlowmap_Normal`)
+ * - `foam-tiled` (`T_WaterFlow_01_Foam_Tiled` + `_N`)
+ * - `low-res-noise` (`LowResBlurredNoise`)
+ */
+export function createWaterSurfaceTextureGeneratorRecipe(
+  options: WaterSurfaceTextureGeneratorOptions = {},
+): TextureGeneratorRecipe {
+  const detailSize = Math.max(64, Math.trunc(options.normalResolution ?? 512));
+  const noiseSize = Math.max(32, Math.trunc(options.noiseResolution ?? 128));
+  const detailShape = {
+    viewDimension: '2d' as const,
+    extent: { width: detailSize, height: detailSize },
+  };
+  const noiseShape = {
+    viewDimension: '2d' as const,
+    extent: { width: noiseSize, height: noiseSize },
+  };
+  const fullMips = { kind: 'generate' as const };
+
+  return {
+    values: {},
+    inputs: {},
+    outputs: {
+      'tiling-normal-height': {
+        shape: detailShape,
+        mips: fullMips,
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+      },
+      'river-flow-normal': {
+        shape: detailShape,
+        mips: fullMips,
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+      },
+      'foam-tiled': {
+        shape: detailShape,
+        mips: fullMips,
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+      },
+      'low-res-noise': {
+        shape: noiseShape,
+        mips: fullMips,
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+      },
+    },
+    transient: {},
+    passes: [
+      {
+        kind: 'raster',
+        program: {
+          module: WATER_NORMAL_FIELD_SHADER_MODULE,
+          fragmentEntry: 'fs_water_normal_field',
+        },
+        reads: {},
+        writes: ['tiling-normal-height'],
+      },
+      {
+        kind: 'raster',
+        program: {
+          module: WATER_NORMAL_FIELD_SHADER_MODULE,
+          fragmentEntry: 'fs_water_flow_normal',
+        },
+        reads: {},
+        writes: ['river-flow-normal'],
+      },
+      {
+        kind: 'raster',
+        program: {
+          module: WATER_NORMAL_FIELD_SHADER_MODULE,
+          fragmentEntry: 'fs_water_foam_field',
+        },
+        reads: {},
+        writes: ['foam-tiled'],
+      },
+      {
+        kind: 'raster',
+        program: {
+          module: WATER_NORMAL_FIELD_SHADER_MODULE,
+          fragmentEntry: 'fs_water_low_res_noise',
+        },
+        reads: {},
+        writes: ['low-res-noise'],
+      },
+    ],
+  };
+}
+
+export const WATER_MATERIAL_SOURCE_KEYS = Object.freeze({
+  sampler: 'sampler/water-repeat',
+  generator: `generator/${WATER_PROCEDURAL_GENERATOR_NAME}`,
+  tilingNormalHeight: 'texture/water/tiling-normal-height',
+  riverFlowNormal: 'texture/water/river-flow-normal',
+  foamTiled: 'texture/water/foam-tiled',
+  lowResNoise: 'texture/water/low-res-noise',
+  ocean: 'material/water/ocean',
+  lake: 'material/water/lake',
+  river: 'material/water/river',
+  custom: 'material/water/custom',
+  riverToLakeTransition: 'material/water/river-to-lake-transition',
+  riverToOceanTransition: 'material/water/river-to-ocean-transition',
+  farMesh: 'material/water/far-mesh',
+} as const);
+
+export interface WaterMaterialFamilyGuids {
+  readonly sampler: AssetGuidBytes;
+  readonly generator: AssetGuidBytes;
+  readonly tilingNormalHeight: AssetGuidBytes;
+  readonly riverFlowNormal: AssetGuidBytes;
+  readonly foamTiled: AssetGuidBytes;
+  readonly lowResNoise: AssetGuidBytes;
+  readonly ocean: AssetGuidBytes;
+  readonly lake: AssetGuidBytes;
+  readonly river: AssetGuidBytes;
+  readonly custom: AssetGuidBytes;
+  readonly riverToLakeTransition: AssetGuidBytes;
+  readonly riverToOceanTransition: AssetGuidBytes;
+  readonly farMesh: AssetGuidBytes;
+}
+
+export interface WaterMaterialFamilyClosure {
+  readonly packageId: PackageId;
+  readonly guids: WaterMaterialFamilyGuids;
+  readonly assetsBySourceKey: Readonly<Record<string, Asset>>;
+}
+
+export function resolveWaterMaterialPackageId(packageId?: PackageId | string): PackageId {
+  if (packageId instanceof Uint8Array) return packageId as PackageId;
+  const raw = packageId ?? DEFAULT_WATER_MATERIAL_PACKAGE_ID_STRING;
+  const parsed = PackageId.parse(raw);
+  if (!parsed.ok) {
+    throw new TypeError(`Invalid Water material PackageId: ${String(raw)}`);
+  }
+  return parsed.value;
+}
+
+export function deriveWaterMaterialFamilyGuids(
+  packageIdInput?: PackageId | string,
+): WaterMaterialFamilyGuids {
+  const pkg = resolveWaterMaterialPackageId(packageIdInput);
+  const derive = (key: string): AssetGuidBytes => AssetGuid.derive(pkg, key) as AssetGuidBytes;
   return Object.freeze({
-    surfaceMaterialGuid: guids[type],
-    waterInfoMaterialGuid: guids['water-info'],
-    lodMaterialGuid: guids[`${type}-lod`],
-    underwaterPostProcessMaterialGuid:
-      guids[type === 'custom' ? 'custom-underwater' : 'underwater'],
-    ...(type === 'river'
-      ? {
-          riverToLakeTransitionMaterialGuid: guids['river-to-lake'],
-          riverToOceanTransitionMaterialGuid: guids['river-to-ocean'],
-        }
-      : {}),
+    sampler: derive(WATER_MATERIAL_SOURCE_KEYS.sampler),
+    generator: derive(WATER_MATERIAL_SOURCE_KEYS.generator),
+    tilingNormalHeight: derive(WATER_MATERIAL_SOURCE_KEYS.tilingNormalHeight),
+    riverFlowNormal: derive(WATER_MATERIAL_SOURCE_KEYS.riverFlowNormal),
+    foamTiled: derive(WATER_MATERIAL_SOURCE_KEYS.foamTiled),
+    lowResNoise: derive(WATER_MATERIAL_SOURCE_KEYS.lowResNoise),
+    ocean: derive(WATER_MATERIAL_SOURCE_KEYS.ocean),
+    lake: derive(WATER_MATERIAL_SOURCE_KEYS.lake),
+    river: derive(WATER_MATERIAL_SOURCE_KEYS.river),
+    custom: derive(WATER_MATERIAL_SOURCE_KEYS.custom),
+    riverToLakeTransition: derive(WATER_MATERIAL_SOURCE_KEYS.riverToLakeTransition),
+    riverToOceanTransition: derive(WATER_MATERIAL_SOURCE_KEYS.riverToOceanTransition),
+    farMesh: derive(WATER_MATERIAL_SOURCE_KEYS.farMesh),
+  });
+}
+
+export interface CreateWaterMaterialFamilyClosureOptions
+  extends WaterSurfaceTextureGeneratorOptions {
+  readonly staticSwitches?: CreateWaterMaterialOptions['staticSwitches'];
+}
+
+export function createWaterMaterialFamilyClosure(
+  packageIdInput?: PackageId | string,
+  options: CreateWaterMaterialFamilyClosureOptions = {},
+): WaterMaterialFamilyClosure {
+  const packageId = resolveWaterMaterialPackageId(packageIdInput);
+  const guids = deriveWaterMaterialFamilyGuids(packageId);
+  const generatedTextures = gpuTextureOutputs(
+    packageId,
+    WATER_PROCEDURAL_GENERATOR_NAME,
+    createWaterSurfaceTextureGeneratorRecipe(options),
+  );
+
+  const assetsBySourceKey: Record<string, Asset> = {
+    [WATER_MATERIAL_SOURCE_KEYS.sampler]: WATER_LINEAR_REPEAT_SAMPLER_ASSET,
+  };
+
+  for (const [rawKey, asset] of Object.entries(generatedTextures)) {
+    if (asset.kind === 'texture-generator') {
+      assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.generator] = asset;
+    } else if (asset.kind === 'gpu-texture') {
+      switch (asset.source.output) {
+        case 'tiling-normal-height':
+          assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.tilingNormalHeight] = asset;
+          break;
+        case 'river-flow-normal':
+          assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.riverFlowNormal] = asset;
+          break;
+        case 'foam-tiled':
+          assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.foamTiled] = asset;
+          break;
+        case 'low-res-noise':
+          assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.lowResNoise] = asset;
+          break;
+        default:
+          assetsBySourceKey[rawKey] = asset;
+          break;
+      }
+    } else {
+      assetsBySourceKey[rawKey] = asset;
+    }
+  }
+
+  const textures: WaterProceduralTextureBindings = {
+    waterNormalTexture: AssetGuid.format(guids.tilingNormalHeight),
+    riverFlowNormalTexture: AssetGuid.format(guids.riverFlowNormal),
+    waterFoamTexture: AssetGuid.format(guids.foamTiled),
+    riverTimeNoiseTexture: AssetGuid.format(guids.lowResNoise),
+    linearRepeatSampler: AssetGuid.format(guids.sampler),
+  };
+
+  const staticSwitches = options.staticSwitches;
+  assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.ocean] = createOceanWaterMaterialAsset(
+    textures,
+    undefined,
+    staticSwitches,
+  );
+  assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.lake] = createLakeWaterMaterialAsset(
+    textures,
+    undefined,
+    staticSwitches,
+  );
+  assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.river] = createRiverWaterMaterialAsset(
+    textures,
+    undefined,
+    staticSwitches,
+  );
+  assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.custom] = createCustomWaterMaterialAsset(
+    textures,
+    undefined,
+    staticSwitches,
+  );
+  assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.riverToLakeTransition] = createWaterMaterialAsset({
+    kind: 'river-to-lake-transition',
+    textures,
+    staticSwitches,
+  });
+  assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.riverToOceanTransition] = createWaterMaterialAsset({
+    kind: 'river-to-ocean-transition',
+    textures,
+    staticSwitches,
+  });
+  assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.farMesh] = createFarMeshWaterMaterialAsset(textures);
+
+  return Object.freeze({
+    packageId,
+    guids,
+    assetsBySourceKey: Object.freeze(assetsBySourceKey),
   });
 }

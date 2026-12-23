@@ -1,7 +1,7 @@
 #define_import_path forgeax::vfx-render.particles.billboard
 #pragma variant_axis ATMOSPHERE_AVAILABLE
 #pragma variant_axis STORAGE_BUFFER_AVAILABLE
-#import forgeax_view::common::{View, view}
+#import forgeax_view::common::{View, view, viewPreExposure}
 #import forgeax_view::fog::{forward_fog, vertex_height_fog, ndc_world}
 // View-and-scene-depth layout: the renderer binds the View copy selected by the
 // particle blend, so each billboard fogs itself at its own depth.
@@ -108,5 +108,5 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let alpha = softParticle(input.position, input.color.a * edge, input.fade_distance);
   let rgb = input.color.rgb + emissive * (0.35 + core * 0.65) + vec3<f32>(highlight);
   let fogged = forward_fog(view, ndc_world(view, input.clip_position.xyz), input.clip_position.w, rgb * alpha, alpha);
-  return vec4<f32>(fogged, alpha);
+  return vec4<f32>(fogged * viewPreExposure(view), alpha);
 }

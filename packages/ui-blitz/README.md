@@ -58,6 +58,15 @@ the raster work. The portable Vello feature adds no wgpu dependency to the UI WA
 The [shared data contract](../types/src/ui-paint.ts) is the public type authority,
 and [rust/gpu.rs](rust/gpu.rs) defines the native packed instance and shader bindings.
 
+On WeChat, use `createBlitzUi({ native: nativeWgpu.UiDocument, ...options })`
+from the initialized [linked render module](../render-wasm/wechat/lib.rs).
+Use the renderer's `native` UI callback to call `ui.paintIntoKernel`. Vello
+scenes and image updates stay in Rust. A new kernel or target forces a repaint.
+
+For standalone WebGPU consumers use the portable preparation API below.
+
+When the native compositor packs multiple dirty patches, it preserves replay order and includes filter aprons in the rectangles. For a single page with gaps it also measures a narrower shelf layout. It uses that layout only if the page still fits and requires fewer pixels. Multi-page batches keep their original boundaries. This planning is local to raster batches and does no work on clean or transform-only frames.
+
 Pass `{ kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) }`
 as `RendererOptions.ui`. A CPU reference uses `{ kind: 'rgba', paint: time => ui.paint(time) }`.
 The caller owns document disposal and must not mutate transferred preparation.

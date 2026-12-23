@@ -1,690 +1,1066 @@
-// Single-track ECS -> Kernel WaterInfo capture sync aligned to UE 5.8 `WaterInfoRendering.cpp`
-// and `FWaterViewExtension::SetupView` with 150m hysteresis sliding window and steady-state caching.
-import type { World } from '@forgeax/engine-ecs';
+// SI-metric & ForgeaX RH Y-up implementation of WaterInfo scene synchronization:
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp:641-862
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterInfoRendering.cpp:310-648
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp:252-256, 417-452
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyLakeComponent.cpp:165-176
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyRiverComponent.cpp:328-343
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyOceanComponent.cpp:54-57, 512-521
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterTerrainComponent.cpp:12-43
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp:632-706
+
+import { runtimeAssetReference, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
+import type { Component, EntityHandle, World } from '@forgeax/engine-ecs';
+import { MeshFilter, type VisibilitySnapshot } from '@forgeax/engine-render';
 import type { KernelError, Result } from '@forgeax/engine-render-kernel';
-import type { TerrainAsset } from '@forgeax/engine-types';
-import { requireWaterValue } from '../contracts.js';
+import { ChildOf } from '@forgeax/engine-scene';
+import { Terrain } from '@forgeax/engine-terrain';
+import {
+  type MeshAsset,
+  type TerrainAsset,
+  WATER_BODY_DEFAULT_SHAPE_DILATION_M,
+} from '@forgeax/engine-types';
+import { clampOceanHeightOffsetM, WATER_OCEAN_DEFAULT_EXTENT_M } from '../body-geometry.js';
+import type { WaterBodyAsset, WaterBodySnapshot } from '../contracts.js';
 import { type WaterDependencyMeshView, waterDependencyMeshView } from '../dependency-mesh.js';
+import { WaterTerrainProvider } from '../scene/components.js';
 import {
-  WATER_SYSTEM_RESOURCE,
-  type WaterBodySnapshot,
-  type WaterDependencySnapshot,
-  type WaterInfoFormat,
-  type WaterSystem,
-  type WaterZoneGroundSnapshot,
-  type WaterZoneSnapshot,
-  type WaterZoneTerrainProviderInput,
-  type WaterZoneViewWindow,
-  waterInfoZoneTransformSupported,
-} from '../index.js';
-import { transformPoint } from '../mesh-transforms.js';
-import { resolveWaterZoneViewWindow } from '../zone-view-window.js';
+  readAssetHandleGuid,
+  readAssetHandleVersion,
+  readAttachedComponentRecord as readAttachedRecord,
+  readEntityWorldMatrix as readEntityMatrix,
+} from '../scene/ecs-helpers.js';
+import type { WaterSystem, WaterZoneSnapshot } from '../system.js';
+import type { WaterZoneViewWindow } from '../zone-view-window.js';
+import * as WI from './water-info-kernel-feature.js';
 import {
-  WATER_INFO_DILATION_OFFSET_M,
-  WATER_INFO_KERNEL_FEATURE,
-  WATER_INFO_MAX_VELOCITY_M_PER_SEC,
-  type WaterInfoBed,
-  type WaterInfoCapture,
-  type WaterInfoCaptureContext,
-  type WaterInfoExecutionMode,
-  type WaterInfoFrameWork,
-  type WaterInfoKernelFeatureHandle,
-  type WaterInfoKernelFeatureOptions,
-  type WaterInfoKernelInspection,
-  type WaterInfoPublished,
-  type WaterInfoRefusal,
-} from './water-info-kernel-feature.js';
+  type CollectedWaterBodyRecord,
+  projectLocalBoundsToWorld,
+  type WaterRenderFrameSnapshot,
+  WaterRenderWorldCollector,
+} from './water-render-world-collector.js';
 
-export interface WaterInfoTriangleSource {
-  readonly mesh: WaterDependencyMeshView;
-  readonly worldMatrixM: readonly number[];
-  readonly kind: 'water' | 'dilation';
-  readonly flowXZByVertex?: Float32Array;
-}
-
-export interface WaterInfoTerrainSource {
-  readonly terrain: TerrainAsset;
-  readonly worldMatrixM: readonly number[];
-}
-
-export interface WaterInfoSyncHostAdapter {
+export type WaterInfoSyncHostAdapter = {
+  readonly supportsCompute: boolean;
+  readonly supportsStorageTexture?: boolean | undefined;
+  readonly rgba32floatRenderable?: boolean | undefined;
+  readonly rgba16floatRenderable?: boolean | undefined;
   enableWaterInfo(
-    options?: WaterInfoKernelFeatureOptions,
-  ): Result<WaterInfoKernelFeatureHandle, KernelError>;
+    opts?: WI.WaterInfoKernelFeatureOptions,
+  ): Result<WI.WaterInfoKernelFeatureHandle, KernelError>;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
-  readonly supportsCompute?: boolean | undefined;
-}
+};
 
 export type WaterInfoSyncIssue =
-  | { readonly kind: 'source-retry'; readonly zoneGuid: string; readonly reason: string }
-  | { readonly kind: 'refused'; readonly capture: string; readonly reason: WaterInfoRefusal }
-  | { readonly kind: 'feature-failed'; readonly error: KernelError };
-
-export interface WaterInfoCaptureFacts {
-  readonly zoneGuid: string;
-  readonly centerXZ: readonly [number, number];
-  readonly extentXZ: readonly [number, number];
-  readonly sizePx: readonly [number, number];
-  readonly format: WaterInfoFormat;
-  readonly waterYMinM: number;
-  readonly waterYMaxM: number;
-  readonly groundYMinM: number;
-  readonly groundTriangles: number;
-  readonly waterTriangles: number;
-  readonly dilationTriangles: number;
-}
+  | { readonly kind: 'feature-failed'; readonly error: KernelError }
+  | { readonly kind: 'invalid-zone-transform'; readonly zoneGuid: string }
+  | {
+      readonly kind: 'source-retry';
+      readonly zoneGuid: string;
+      readonly bodyGuid?: string;
+      readonly reason: string;
+    };
 
 export interface WaterInfoSyncStatus {
   readonly active: boolean;
-  readonly mode: WaterInfoExecutionMode;
+  readonly mode: WI.WaterInfoExecutionMode;
+  readonly frameNumber: number;
+  readonly activeZones: number;
+  readonly scheduledZones: number;
   readonly issues: readonly WaterInfoSyncIssue[];
-  readonly publishedZones: readonly string[];
-  readonly captures: readonly WaterInfoCaptureFacts[];
-  readonly bedReaders: number;
-  readonly feature: WaterInfoKernelInspection | undefined;
+  readonly feature: WI.WaterInfoKernelFeatureInspection | undefined;
 }
 
-interface ZoneCaptureItem {
-  readonly zone: WaterZoneSnapshot;
-  readonly capture: WaterInfoCapture;
-  readonly groundGeneration?: number;
-  readonly bodies: readonly WaterBodySnapshot[];
-}
-
-interface CachedZoneCapture {
-  readonly revisionKey: string;
-  readonly viewWindow: WaterZoneViewWindow;
-  readonly item: ZoneCaptureItem;
-}
-
-/** UE 5.8 `CVarWaterFallbackDepth = 3000.0f` cm (`WaterZoneActor.cpp:39-42, 771-775`). */
-const FALLBACK_GROUND_DEPTH_M = 30;
+type BoundsXZ = Readonly<{ minX: number; minZ: number; maxX: number; maxZ: number }>;
+type WorldAabb3D = BoundsXZ & Readonly<{ minY: number; maxY: number }>;
+type PreparedZoneRecord = Readonly<{
+  snapshot: WaterZoneSnapshot;
+  boundsXZ: BoundsXZ;
+  priority: number;
+}>;
+type PreparedBodyRecord = Readonly<{
+  guid: string;
+  sourceKey: string;
+  worldMatrixM: readonly number[];
+  worldBounds: WorldAabb3D;
+  surfaceMinYM: number;
+  dilatedBoundsXZ: BoundsXZ;
+  waterMeshView: WaterDependencyMeshView;
+  dilatedMeshView: WaterDependencyMeshView | undefined;
+}>;
+type GroundCandidate = Readonly<{
+  dedupKey: string;
+  worldMatrixM: readonly number[];
+  worldBounds: WorldAabb3D;
+  waterZoneOverride: string | undefined;
+  terrain?: TerrainAsset | undefined;
+  meshView?: WaterDependencyMeshView | undefined;
+}>;
 const EMPTY_ISSUES: readonly WaterInfoSyncIssue[] = Object.freeze([]);
 
-function transformWorldY(matrix: readonly number[], x: number, y: number, z: number): number {
-  return (matrix[1] ?? 0) * x + (matrix[5] ?? 0) * y + (matrix[9] ?? 0) * z + (matrix[13] ?? 0);
-}
+const overlapsXZ = (left: BoundsXZ, right: BoundsXZ): boolean =>
+  left.minX <= right.maxX &&
+  left.maxX >= right.minX &&
+  left.minZ <= right.maxZ &&
+  left.maxZ >= right.minZ;
 
-export function waterInfoRasterProjection(
-  context: Pick<WaterInfoCaptureContext, 'centerXZ' | 'extentXZ' | 'groundYMinM' | 'waterYMinM'>,
-  captureZM: number,
-) {
-  const depthSpanM = Math.max(captureZM - Math.min(context.groundYMinM, context.waterYMinM), 1e-6);
-  const [spanXM, spanZM] = context.extentXZ;
-  const minXM = context.centerXZ[0] - spanXM * 0.5;
-  const minZM = context.centerXZ[1] - spanZM * 0.5;
-
-  return (
-    outVertices: number[],
-    worldPoint: readonly [number, number, number],
-    flowX = 0,
-    flowZ = 0,
-  ) => {
-    const distanceFromTopM = captureZM - Math.fround(worldPoint[1]);
-    const ndcX = ((Math.fround(worldPoint[0]) - minXM) / spanXM) * 2 - 1;
-    const ndcY = 1 - ((Math.fround(worldPoint[2]) - minZM) / spanZM) * 2;
-    const ndcDepth01 = Math.max(0, Math.min(1, distanceFromTopM / depthSpanM));
-    outVertices.push(ndcX, ndcY, ndcDepth01, distanceFromTopM, flowX, flowZ);
-  };
-}
-
-export function appendWaterInfoMeshVertices(
-  outVertices: number[],
-  source: WaterInfoTriangleSource,
-  project: ReturnType<typeof waterInfoRasterProjection>,
-): void {
-  if (source.worldMatrixM.length !== 16) return;
-  const { position, indices, submeshes } = source.mesh;
-  const flowXZ = source.flowXZByVertex;
-
-  for (const submesh of submeshes) {
-    if (
-      submesh.topology !== 'triangle-list' ||
-      submesh.indexOffset < 0 ||
-      submesh.indexOffset + submesh.indexCount > indices.length ||
-      submesh.indexCount % 3 !== 0
-    ) {
-      continue;
-    }
-    const endIndex = submesh.indexOffset + submesh.indexCount;
-    for (let index = submesh.indexOffset; index < endIndex; index += 3) {
-      const rollbackLength = outVertices.length;
-      for (let corner = 0; corner < 3; corner++) {
-        const vertexIndex = requireWaterValue(indices[index + corner]);
-        const posOffset = position.offset + vertexIndex * position.stride;
-        const worldPoint =
-          vertexIndex < position.count
-            ? transformPoint(source.worldMatrixM, [
-                position.data[posOffset] ?? 0,
-                position.data[posOffset + 1] ?? 0,
-                position.data[posOffset + 2] ?? 0,
-              ])
-            : undefined;
-        if (!worldPoint?.every(Number.isFinite)) {
-          outVertices.length = rollbackLength;
-          break;
-        }
-        const flowX = flowXZ ? (flowXZ[vertexIndex * 2] ?? 0) : 0;
-        const flowZ = flowXZ ? (flowXZ[vertexIndex * 2 + 1] ?? 0) : 0;
-        project(outVertices, worldPoint, flowX, flowZ);
+function projectBoxToWorld(
+  mat: readonly number[],
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+): WorldAabb3D | undefined {
+  if (mat.length !== 16 || !mat.every(Number.isFinite) || maxX < minX || maxY < minY || maxZ < minZ)
+    return undefined;
+  const b = projectLocalBoundsToWorld(mat, [minX, minY, minZ], [maxX, maxY, maxZ]);
+  return Number.isFinite(b.minM[0] + b.minM[1] + b.minM[2] + b.maxM[0] + b.maxM[1] + b.maxM[2])
+    ? {
+        minX: b.minM[0],
+        minY: b.minM[1],
+        minZ: b.minM[2],
+        maxX: b.maxM[0],
+        maxY: b.maxM[1],
+        maxZ: b.maxM[2],
       }
-    }
-  }
+    : undefined;
 }
 
-export function appendWaterInfoGroundVertices(
-  outVertices: number[],
-  { terrain, worldMatrixM }: WaterInfoTerrainSource,
-  project: ReturnType<typeof waterInfoRasterProjection>,
+function computeMeshLocalAabb(view: WaterDependencyMeshView): WorldAabb3D | undefined {
+  const { position } = view;
+  if (position.count <= 0) return undefined;
+  let [minX, minY, minZ, maxX, maxY, maxZ] = [
+    Infinity,
+    Infinity,
+    Infinity,
+    -Infinity,
+    -Infinity,
+    -Infinity,
+  ];
+  for (let idx = 0; idx < position.count; idx++) {
+    const base = position.offset + idx * position.stride;
+    const [px, py, pz] = [
+      Number(position.data[base] ?? 0),
+      Number(position.data[base + 1] ?? 0),
+      Number(position.data[base + 2] ?? 0),
+    ];
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (pz < minZ) minZ = pz;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+    if (pz > maxZ) maxZ = pz;
+  }
+  return { minX, minY, minZ, maxX, maxY, maxZ };
+}
+
+function resolveTerrainHeightRange(terrain: TerrainAsset): readonly [number, number] {
+  if (terrain.heightRange?.length === 2) {
+    const [lo, hi] = [Number(terrain.heightRange[0] ?? 0), Number(terrain.heightRange[1] ?? 0)];
+    if (Number.isFinite(lo + hi)) return [Math.min(lo, hi), Math.max(lo, hi)];
+  }
+  let [minH, maxH] = [Infinity, -Infinity];
+  for (let idx = 0; idx < terrain.heights.length; idx++) {
+    const sample = Number(terrain.heights[idx] ?? 0);
+    if (Number.isFinite(sample)) {
+      if (sample < minH) minH = sample;
+      if (sample > maxH) maxH = sample;
+    }
+  }
+  return Number.isFinite(minH) ? [minH, maxH] : [0, 0];
+}
+
+function writeVertex48B(
+  out: Float32Array,
+  dst: number,
+  px: number,
+  py: number,
+  pz: number,
+  tx: number,
+  ty: number,
+  tz: number,
+  tw: number,
 ): void {
-  const { columns, rows, spacing, heights } = terrain;
-  const buildRow = (row: number) =>
-    Array.from({ length: columns }, (_, column) =>
-      transformPoint(worldMatrixM, [
-        column * spacing,
-        requireWaterValue(heights[row * columns + column]),
-        row * spacing,
-      ]),
-    );
-
-  let currentRow = buildRow(0);
-  for (let row = 0; row < rows - 1; row++) {
-    const nextRow = buildRow(row + 1);
-    for (let column = 0; column < columns - 1; column++) {
-      const v00 = requireWaterValue(currentRow[column]);
-      const v10 = requireWaterValue(currentRow[column + 1]);
-      const v01 = requireWaterValue(nextRow[column]);
-      const v11 = requireWaterValue(nextRow[column + 1]);
-      project(outVertices, v00);
-      project(outVertices, v10);
-      project(outVertices, v01);
-      project(outVertices, v10);
-      project(outVertices, v11);
-      project(outVertices, v01);
-    }
-    currentRow = nextRow;
-  }
+  out[dst] = px;
+  out[dst + 1] = py;
+  out[dst + 2] = pz;
+  out[dst + 4] = 1.0;
+  out[dst + 8] = tx;
+  out[dst + 9] = ty;
+  out[dst + 10] = tz;
+  out[dst + 11] = tw;
 }
 
-function findValidBodyMeshDependency(
-  body: WaterBodySnapshot,
-  field: 'waterInfoMeshGuid' | 'dilatedWaterInfoMeshGuid',
-): WaterDependencySnapshot | undefined {
-  const targetGuid = body.asset[field]?.toLowerCase();
-  if (!targetGuid) return undefined;
-  return body.dependencies.find(
-    (dep) =>
-      dep.kind === 'mesh' &&
-      dep.field === field &&
-      dep.status === 'valid' &&
-      dep.guid.toLowerCase() === targetGuid,
-  );
-}
-
-function decodeRiverFlowByVertex(
-  body: WaterBodySnapshot,
-  mesh: WaterDependencyMeshView,
-): Float32Array | undefined {
-  const color = body.asset.type === 'river' ? mesh.color : undefined;
-  if (!color || color.count !== mesh.position.count) return undefined;
-  const flowXZ = new Float32Array(color.count * 2);
-  const matrix = body.worldMatrixM;
-
-  for (let vertexIndex = 0; vertexIndex < color.count; vertexIndex++) {
-    const baseOffset = color.offset + vertexIndex * color.stride;
-    const red = color.data[baseOffset];
-    const green = color.data[baseOffset + 1];
-    if (!Number.isFinite(red) || !Number.isFinite(green)) return undefined;
-    const speed = Math.max(0, Math.min(1, Number(red))) * WATER_INFO_MAX_VELOCITY_M_PER_SEC;
-    const angle = Number(green) * Math.PI * 2;
-    const cosA = Math.cos(angle);
-    const sinA = Math.sin(angle);
-    const dirX = (matrix[0] ?? 0) * cosA + (matrix[8] ?? 0) * sinA;
-    const dirZ = (matrix[2] ?? 0) * cosA + (matrix[10] ?? 0) * sinA;
-    const dirLen = Math.hypot(dirX, dirZ);
-    if (dirLen > 1e-6) {
-      flowXZ[vertexIndex * 2] = (dirX / dirLen) * speed;
-      flowXZ[vertexIndex * 2 + 1] = (dirZ / dirLen) * speed;
+function countTriangleListIndices(submeshes: WaterDependencyMeshView['submeshes']): number {
+  let totalIdx = 0;
+  for (const sub of submeshes) {
+    if (sub.topology === 'triangle-list' && sub.indexCount >= 3) {
+      totalIdx += sub.indexCount - (sub.indexCount % 3);
     }
   }
-  return flowXZ;
+  return totalIdx;
 }
 
-function isTerrainProviderRenderable(provider: WaterZoneTerrainProviderInput): boolean {
-  const terrain = provider.terrainAsset;
-  return Boolean(
-    terrain?.kind === 'terrain' && terrain.columns >= 2 && terrain.rows >= 2 && terrain.spacing > 0,
-  );
-}
-
-function computeZoneCaptureRevisionKey(
-  zone: WaterZoneSnapshot,
-  viewWindow: WaterZoneViewWindow,
-  infoBodies: readonly WaterBodySnapshot[],
-  ground: WaterZoneGroundSnapshot | undefined,
-): string {
-  const bodySig = infoBodies
-    .map((b) => `${b.guid}:${b.sceneGeneration}:${b.sourceVersion}`)
-    .join(',');
-  const groundSig = ground
-    ? `${ground.generation}:${ground.providers.map((p) => `${p.entity}:${p.terrainVersion}`).join(',')}`
-    : '0';
-  return `${zone.generation}|${viewWindow.centerXZ[0]},${viewWindow.centerXZ[1]}|${viewWindow.extentXZ[0]},${viewWindow.extentXZ[1]}|${bodySig}|${groundSig}`;
-}
-
-function collectZoneWaterTriangleSources(
-  zoneGuid: string,
-  infoBodies: readonly WaterBodySnapshot[],
-  issues: WaterInfoSyncIssue[],
-):
-  | {
-      readonly triangleSources: readonly WaterInfoTriangleSource[];
-      readonly waterYMinM: number;
-      readonly waterYMaxBaseM: number;
-    }
-  | undefined {
-  const triangleSources: WaterInfoTriangleSource[] = [];
-  let rawWaterMinY = Number.POSITIVE_INFINITY;
-  let rawWaterMaxY = Number.NEGATIVE_INFINITY;
-
-  for (const body of infoBodies) {
-    const waterMesh = waterDependencyMeshView(
-      findValidBodyMeshDependency(body, 'waterInfoMeshGuid')?.payload,
-    );
-    const flowXZ = waterMesh ? decodeRiverFlowByVertex(body, waterMesh) : undefined;
-    if (!waterMesh || (body.asset.type === 'river' && !flowXZ)) {
-      issues.push({ kind: 'source-retry', zoneGuid, reason: 'body-mesh-unavailable' });
-      return undefined;
-    }
-    triangleSources.push({
-      mesh: waterMesh,
-      worldMatrixM: body.worldMatrixM,
-      kind: 'water',
-      ...(flowXZ ? { flowXZByVertex: flowXZ } : {}),
-    });
-
-    if (body.asset.dilatedWaterInfoMeshGuid) {
-      const dilationMesh = waterDependencyMeshView(
-        findValidBodyMeshDependency(body, 'dilatedWaterInfoMeshGuid')?.payload,
+function packDependencyMeshVertices(
+  position: WaterDependencyMeshView['position'],
+  flow: NonNullable<WaterDependencyMeshView['color']> | undefined,
+): Float32Array {
+  const vertices = new Float32Array(position.count * 12);
+  for (let idx = 0; idx < position.count; idx++) {
+    const pBase = position.offset + idx * position.stride;
+    const px = Number(position.data[pBase] ?? 0);
+    const py = Number(position.data[pBase + 1] ?? 0);
+    const pz = Number(position.data[pBase + 2] ?? 0);
+    if (flow !== undefined) {
+      const cBase = flow.offset + idx * flow.stride;
+      const alpha = Math.max(
+        0,
+        Math.min(1, flow.components >= 4 ? Number(flow.data[cBase + 3] ?? 1) : 1),
       );
-      if (!dilationMesh) return undefined;
-      triangleSources.push({
-        mesh: dilationMesh,
-        worldMatrixM: body.worldMatrixM,
-        kind: 'dilation',
+      const cz = flow.components >= 3 ? Number(flow.data[cBase + 2] ?? 0) : 0;
+      writeVertex48B(
+        vertices,
+        idx * 12,
+        px,
+        py,
+        pz,
+        Number(flow.data[cBase] ?? 0),
+        Number(flow.data[cBase + 1] ?? 0),
+        cz,
+        3 + alpha,
+      );
+    } else {
+      writeVertex48B(vertices, idx * 12, px, py, pz, 1, 0, 0, 1);
+    }
+  }
+  return vertices;
+}
+
+function packTriangleListIndices(
+  indices: WaterDependencyMeshView['indices'],
+  submeshes: WaterDependencyMeshView['submeshes'],
+  totalIdx: number,
+): Uint32Array {
+  const indexData = new Uint32Array(totalIdx);
+  let cursor = 0;
+  for (const sub of submeshes) {
+    if (sub.topology !== 'triangle-list' || sub.indexCount < 3) continue;
+    const end = sub.indexOffset + sub.indexCount - (sub.indexCount % 3);
+    for (let idx = sub.indexOffset; idx < end; idx++) {
+      indexData[cursor++] = Number(indices[idx] ?? 0) >>> 0;
+    }
+  }
+  return indexData;
+}
+
+/** ABI-6: Packs MeshView into 48B standard vertex layout (COLOR_0 in tangent.xyz, tangent.w = 3 + a). */
+export function packWaterInfoDependencyMesh(
+  view: WaterDependencyMeshView,
+  encodeFlow: boolean,
+): WI.WaterInfoPackedMeshPayload | undefined {
+  const { position, color, indices, submeshes } = view;
+  if (position.count <= 0) return undefined;
+  const totalIdx = countTriangleListIndices(submeshes);
+  if (totalIdx < 3) return undefined;
+
+  const flow = encodeFlow && color !== undefined && color.components >= 2 ? color : undefined;
+  const vertices = packDependencyMeshVertices(position, flow);
+  const indexData = packTriangleListIndices(indices, submeshes, totalIdx);
+  return { vertices, indices: indexData };
+}
+
+function sampleAxisIndices(limit: number, step: number): number[] {
+  const safeStep = Math.max(1, Math.floor(step));
+  const out: number[] = [];
+  for (let cur = 0; cur < limit - 1; cur += safeStep) out.push(cur);
+  out.push(limit - 1);
+  return out;
+}
+
+export function packWaterInfoTerrainHeightfield(
+  terrain: TerrainAsset,
+  lodStep: number,
+): WI.WaterInfoPackedMeshPayload | undefined {
+  const { columns, rows, spacing, heights } = terrain;
+  if (columns < 2 || rows < 2 || !(spacing > 0) || heights.length < columns * rows)
+    return undefined;
+  const [cols, rws] = [sampleAxisIndices(columns, lodStep), sampleAxisIndices(rows, lodStep)];
+  const [gCols, gRows] = [cols.length, rws.length];
+  if (gCols < 2 || gRows < 2) return undefined;
+
+  const vertices = new Float32Array(gCols * gRows * 12);
+  for (let rIdx = 0; rIdx < gRows; rIdx++) {
+    const srcRow = rws[rIdx] ?? 0;
+    for (let cIdx = 0; cIdx < gCols; cIdx++) {
+      const srcCol = cols[cIdx] ?? 0;
+      const rawY = Number(heights[srcRow * columns + srcCol] ?? 0);
+      writeVertex48B(
+        vertices,
+        (rIdx * gCols + cIdx) * 12,
+        srcCol * spacing,
+        Number.isFinite(rawY) ? rawY : 0,
+        srcRow * spacing,
+        1,
+        0,
+        0,
+        1,
+      );
+    }
+  }
+
+  const indices = new Uint32Array((gCols - 1) * (gRows - 1) * 6);
+  let cur = 0;
+  for (let rIdx = 0; rIdx < gRows - 1; rIdx++) {
+    const [r0, r1] = [rIdx * gCols, (rIdx + 1) * gCols];
+    for (let cIdx = 0; cIdx < gCols - 1; cIdx++) {
+      const [v00, v10, v01, v11] = [r0 + cIdx, r0 + cIdx + 1, r1 + cIdx, r1 + cIdx + 1];
+      indices[cur++] = v00;
+      indices[cur++] = v01;
+      indices[cur++] = v10;
+      indices[cur++] = v10;
+      indices[cur++] = v01;
+      indices[cur++] = v11;
+    }
+  }
+  return { vertices, indices };
+}
+
+/**  WaterInfoRendering.cpp:488-529 (GatherLandscapeLODOverrides). */
+export function computeLandscapeOptimalLodStep(
+  zoneExtentXZ: readonly [number, number],
+  rtSizePx: readonly [number, number],
+  terrainSpacingM: number,
+  mat: readonly number[],
+): number {
+  const unitsPerPx =
+    Math.max(zoneExtentXZ[0], zoneExtentXZ[1]) / Math.max(1, Math.min(rtSizePx[0], rtSizePx[1]));
+  const col0 = Math.hypot(mat[0] ?? 1, mat[1] ?? 0, mat[2] ?? 0);
+  const col2 = Math.hypot(mat[8] ?? 0, mat[9] ?? 0, mat[10] ?? 1);
+  const unitsPerQuad = 2.0 * terrainSpacingM * Math.max(col0, col2, 1.0e-6);
+  return !(unitsPerQuad > 0) || unitsPerPx <= unitsPerQuad
+    ? 1
+    : 2 ** Math.min(Math.max(0, Math.floor(Math.log2(unitsPerPx / unitsPerQuad))), 12);
+}
+
+const fmtNum = (val: number): string => (Number.isFinite(val) ? val.toFixed(5) : '0');
+
+function buildZoneCaptureDigest(
+  ctx: WI.WaterInfoContext,
+  groundDraws: readonly WI.WaterInfoMeshDraw[],
+  waterDraws: readonly WI.WaterInfoMeshDraw[],
+  dilationDraws: readonly WI.WaterInfoMeshDraw[],
+): string {
+  const parts = [
+    `${ctx.widthPx}x${ctx.heightPx}:${ctx.format}:b${ctx.velocityBlurRadius}`,
+    `c=${fmtNum(ctx.centerXZ[0])},${fmtNum(ctx.centerXZ[1])}|e=${fmtNum(ctx.extentXZ[0])},${fmtNum(ctx.extentXZ[1])}`,
+    `y=${fmtNum(ctx.waterYMinM)},${fmtNum(ctx.waterYMaxM)},${fmtNum(ctx.groundYMinM)},${fmtNum(ctx.captureYM)}`,
+  ];
+  for (const [tag, list] of [
+    ['G', groundDraws],
+    ['W', waterDraws],
+    ['D', dilationDraws],
+  ] as const) {
+    parts.push(`${tag}[${list.length}]`);
+    for (const draw of list) parts.push(draw.meshKey, draw.worldMatrixM.map(fmtNum).join(','));
+  }
+  return parts.join('|');
+}
+
+function computeBodyWorldBounds(
+  asset: WaterBodyAsset,
+  worldMatrixM: readonly number[],
+  waterMeshView: WaterDependencyMeshView,
+): { readonly worldBounds: WorldAabb3D; readonly surfaceMinYM: number } | undefined {
+  // B7-02: Strict ForgeaX CalcBounds (Lake:165-173, River:328-343, Ocean:512-521); zero -1.28 m expansion.
+  const waveOffM = Number.isFinite(asset.maxWaveHeightOffsetM)
+    ? (asset.maxWaveHeightOffsetM ?? 0)
+    : 0;
+  const chanDepthM = Math.max(
+    0,
+    Number.isFinite(asset.channelDepthM) ? (asset.channelDepthM ?? 0) : 0,
+  );
+  const box = computeMeshLocalAabb(waterMeshView);
+  if (asset.type === 'ocean') {
+    const [extX, extZ] = asset.oceanExtentM ?? WATER_OCEAN_DEFAULT_EXTENT_M;
+    const [cx, cz] = asset.oceanCenterM ?? [0, 0];
+    const surfY = asset.baseHeightM + clampOceanHeightOffsetM(asset.heightOffsetM);
+    const [loX, hiX] = [
+      Math.min(box?.minX ?? Infinity, cx - extX * 0.5),
+      Math.max(box?.maxX ?? -Infinity, cx + extX * 0.5),
+    ];
+    const [loZ, hiZ] = [
+      Math.min(box?.minZ ?? Infinity, cz - extZ * 0.5),
+      Math.max(box?.maxZ ?? -Infinity, cz + extZ * 0.5),
+    ];
+    const worldBounds = projectBoxToWorld(
+      worldMatrixM,
+      loX,
+      surfY - chanDepthM,
+      loZ,
+      hiX,
+      surfY + Math.max(chanDepthM, waveOffM),
+      hiZ,
+    );
+    const surfBounds = projectBoxToWorld(worldMatrixM, loX, surfY, loZ, hiX, surfY, hiZ);
+    return worldBounds
+      ? { worldBounds, surfaceMinYM: surfBounds?.minY ?? worldBounds.minY }
+      : undefined;
+  }
+  if (!box) return undefined;
+  const worldBounds = projectBoxToWorld(
+    worldMatrixM,
+    box.minX,
+    box.minY - chanDepthM,
+    box.minZ,
+    box.maxX,
+    box.maxY + waveOffM,
+    box.maxZ,
+  );
+  const surfBounds = projectBoxToWorld(
+    worldMatrixM,
+    box.minX,
+    box.minY,
+    box.minZ,
+    box.maxX,
+    box.maxY,
+    box.maxZ,
+  );
+  return worldBounds
+    ? { worldBounds, surfaceMinYM: surfBounds?.minY ?? worldBounds.minY }
+    : undefined;
+}
+
+function selectOwningZoneGuid(
+  explicitZoneGuid: string | undefined,
+  bodyBoundsXZ: BoundsXZ,
+  zones: ReadonlyMap<string, PreparedZoneRecord>,
+): string | undefined {
+  if (explicitZoneGuid && explicitZoneGuid.length > 0)
+    return zones.has(explicitZoneGuid) ? explicitZoneGuid : undefined;
+  //  WaterSystem::FindWaterZone (WaterSubsystem.cpp:632-706): highest OverlapPriority wins.
+  let [bestGuid, bestPri] = [undefined as string | undefined, Number.NEGATIVE_INFINITY];
+  for (const [guid, zone] of zones) {
+    if (
+      overlapsXZ(bodyBoundsXZ, zone.boundsXZ) &&
+      (bestGuid === undefined || zone.priority > bestPri)
+    ) {
+      [bestGuid, bestPri] = [guid, zone.priority];
+    }
+  }
+  return bestGuid;
+}
+
+function buildZoneCapture(
+  zoneGuid: string,
+  zoneRecord: PreparedZoneRecord,
+  zoneBodies: readonly PreparedBodyRecord[],
+  groundCandidates: readonly GroundCandidate[],
+  window: WaterZoneViewWindow,
+): WI.WaterInfoCapture | undefined {
+  let [waterYMinM, waterYMaxM, surfaceYMinM] = [Infinity, -Infinity, Infinity];
+  for (const body of zoneBodies) {
+    waterYMinM = Math.min(waterYMinM, body.worldBounds.minY);
+    waterYMaxM = Math.max(waterYMaxM, body.worldBounds.maxY);
+    surfaceYMinM = Math.min(surfaceYMinM, body.surfaceMinYM);
+  }
+  if (!Number.isFinite(waterYMinM + waterYMaxM)) return undefined;
+  // Guarantee waterYMinM stays strictly below the lowest water surface so explicit channelDepthM = 0
+  // never encodes normalized_water_z == 0.0 and collides with DecodeWaterInfoZHeight's empty sentinel.
+  if (waterYMinM >= surfaceYMinM - 1e-3) {
+    waterYMinM = surfaceYMinM - WI.DEFAULT_WATER_INFO_FALLBACK_DEPTH_M;
+  }
+
+  const { waterInfo } = zoneRecord.snapshot.asset;
+  const [widthPx, heightPx] = [waterInfo.resolution.widthPx, waterInfo.resolution.heightPx];
+  const velocityBlurRadius = Math.max(
+    0,
+    Math.min(WI.MAX_WATER_INFO_VELOCITY_BLUR_RADIUS, Math.round(waterInfo.blurRadius)),
+  );
+  const capBounds: BoundsXZ = {
+    minX: window.centerXZ[0] - window.extentXZ[0] * 0.5,
+    minZ: window.centerXZ[1] - window.extentXZ[1] * 0.5,
+    maxX: window.centerXZ[0] + window.extentXZ[0] * 0.5,
+    maxZ: window.centerXZ[1] + window.extentXZ[1] * 0.5,
+  };
+
+  //  WaterZoneActor.cpp:718-775: Accumulate GroundZMin/Max from overlapping ground primitives.
+  let [groundYMinM, groundYMaxM, groundCount] = [Infinity, -Infinity, 0];
+  const groundDraws: WI.WaterInfoMeshDraw[] = [];
+  for (const cand of groundCandidates) {
+    if (cand.waterZoneOverride !== undefined && cand.waterZoneOverride !== zoneGuid) continue;
+    if (!overlapsXZ(cand.worldBounds, zoneRecord.boundsXZ)) continue;
+    groundCount += 1;
+    groundYMinM = Math.min(groundYMinM, cand.worldBounds.minY);
+    groundYMaxM = Math.max(groundYMaxM, cand.worldBounds.maxY);
+    if (!overlapsXZ(cand.worldBounds, capBounds)) continue;
+    if (cand.terrain !== undefined) {
+      const terrainAsset = cand.terrain;
+      const lod = computeLandscapeOptimalLodStep(
+        window.extentXZ,
+        [widthPx, heightPx],
+        terrainAsset.spacing,
+        cand.worldMatrixM,
+      );
+      const packMesh = () => packWaterInfoTerrainHeightfield(terrainAsset, lod);
+      groundDraws.push({
+        meshKey: `${cand.dedupKey}:lod${lod}`,
+        worldMatrixM: cand.worldMatrixM,
+        packMesh,
+      });
+    } else if (cand.meshView !== undefined) {
+      const meshView = cand.meshView;
+      groundDraws.push({
+        meshKey: cand.dedupKey,
+        worldMatrixM: cand.worldMatrixM,
+        packMesh: () => packWaterInfoDependencyMesh(meshView, false),
       });
     }
+  }
+  if (groundCount === 0) {
+    //  WaterZoneActor.cpp:771-775: FallbackDepth = 3000.0f cm (30.0 m).
+    [groundYMaxM, groundYMinM] = [waterYMaxM, waterYMinM - WI.DEFAULT_WATER_INFO_FALLBACK_DEPTH_M];
+  }
 
-    const matrix = body.worldMatrixM;
-    const waveAmpM =
-      Math.hypot(matrix[1] ?? 0, matrix[5] ?? 0, matrix[9] ?? 0) * body.asset.maxWaveHeightM;
-    const { position } = waterMesh;
-    for (let i = 0; i < position.count; i++) {
-      const off = position.offset + i * position.stride;
-      const worldY = transformWorldY(
-        matrix,
-        position.data[off] ?? 0,
-        position.data[off + 1] ?? 0,
-        position.data[off + 2] ?? 0,
-      );
-      rawWaterMinY = Math.min(rawWaterMinY, worldY - waveAmpM);
-      rawWaterMaxY = Math.max(rawWaterMaxY, worldY + waveAmpM);
+  //  WaterZoneActor.cpp:850: CaptureZ = Max(WaterZMax, GroundZMax) + CaptureZOffset (0.64 m).
+  const captureYM = Math.max(waterYMaxM, groundYMaxM) + WI.DEFAULT_WATER_INFO_CAPTURE_Z_OFFSET_M;
+  const [waterDraws, dilationDraws]: [WI.WaterInfoMeshDraw[], WI.WaterInfoMeshDraw[]] = [[], []];
+  for (const body of zoneBodies) {
+    if (overlapsXZ(body.worldBounds, capBounds)) {
+      const packMesh = () => packWaterInfoDependencyMesh(body.waterMeshView, true);
+      waterDraws.push({
+        meshKey: `water:${body.sourceKey}`,
+        worldMatrixM: body.worldMatrixM,
+        packMesh,
+      });
+    }
+    const dilView = body.dilatedMeshView;
+    if (dilView !== undefined && overlapsXZ(body.dilatedBoundsXZ, capBounds)) {
+      dilationDraws.push({
+        meshKey: `dilated:${body.sourceKey}`,
+        worldMatrixM: body.worldMatrixM,
+        packMesh: () => packWaterInfoDependencyMesh(dilView, false),
+      });
     }
   }
 
-  if (!Number.isFinite(rawWaterMinY)) {
-    return { triangleSources, waterYMinM: 0, waterYMaxBaseM: 0 };
-  }
-  const pad = triangleSources.length > 0 && rawWaterMinY === rawWaterMaxY ? 5e-5 : 0;
-  return {
-    triangleSources,
-    waterYMinM: rawWaterMinY - pad,
-    waterYMaxBaseM: rawWaterMaxY + pad,
-  };
-}
-
-function collectZoneTerrainSources(
-  ground: WaterZoneGroundSnapshot | undefined,
-  waterYMinM: number,
-  waterYMaxBaseM: number,
-): {
-  readonly terrainSources: readonly WaterInfoTerrainSource[];
-  readonly groundYMinM: number;
-  readonly groundYMaxM: number;
-} {
-  let groundYMinM = Number.POSITIVE_INFINITY;
-  let groundYMaxM = Number.NEGATIVE_INFINITY;
-  const terrainSources: WaterInfoTerrainSource[] = [];
-
-  for (const provider of ground?.providers ?? []) {
-    const terrain = requireWaterValue(provider.terrainAsset);
-    for (let row = 0; row < terrain.rows; row++) {
-      const worldZ = row * terrain.spacing;
-      for (let column = 0; column < terrain.columns; column++) {
-        const worldY = transformWorldY(
-          provider.worldMatrixM,
-          column * terrain.spacing,
-          requireWaterValue(terrain.heights[row * terrain.columns + column]),
-          worldZ,
-        );
-        groundYMinM = Math.min(groundYMinM, worldY);
-        groundYMaxM = Math.max(groundYMaxM, worldY);
-      }
-    }
-    terrainSources.push({ terrain, worldMatrixM: provider.worldMatrixM });
-  }
-
-  if (!Number.isFinite(groundYMinM)) {
-    return {
-      terrainSources,
-      groundYMinM: waterYMinM - FALLBACK_GROUND_DEPTH_M,
-      groundYMaxM: waterYMaxBaseM,
-    };
-  }
-  return { terrainSources, groundYMinM, groundYMaxM };
-}
-
-function buildZoneCaptureItem(
-  worldIdentity: string,
-  effectiveViewId: string,
-  zone: WaterZoneSnapshot,
-  viewWindow: WaterZoneViewWindow,
-  infoBodies: readonly WaterBodySnapshot[],
-  ground: WaterZoneGroundSnapshot | undefined,
-  revisionKey: string,
-  issues: WaterInfoSyncIssue[],
-): ZoneCaptureItem | undefined {
-  const waterSources = collectZoneWaterTriangleSources(zone.guid, infoBodies, issues);
-  if (!waterSources) return undefined;
-  const { triangleSources, waterYMinM, waterYMaxBaseM } = waterSources;
-  const { terrainSources, groundYMinM, groundYMaxM } = collectZoneTerrainSources(
-    ground,
-    waterYMinM,
-    waterYMaxBaseM,
-  );
-
-  const waterInfoConfig = zone.asset.waterInfo;
-  const waterYMaxM =
-    triangleSources.length > 0 ? waterYMaxBaseM : Math.max(waterYMaxBaseM, groundYMaxM);
-  const context: WaterInfoCaptureContext = {
-    centerXZ: viewWindow.centerXZ,
-    extentXZ: viewWindow.extentXZ,
-    widthPx: waterInfoConfig.resolution.widthPx,
-    heightPx: waterInfoConfig.resolution.heightPx,
-    format: waterInfoConfig.format,
+  const context: WI.WaterInfoContext = {
+    widthPx,
+    heightPx,
+    format: waterInfo.format,
+    centerXZ: window.centerXZ,
+    extentXZ: window.extentXZ,
     waterYMinM,
     waterYMaxM,
     groundYMinM,
-    blurRadius: Math.min(16, Math.max(0, Math.round(waterInfoConfig.blurRadius))),
-    sourceDigest: revisionKey,
+    captureYM,
+    velocityBlurRadius,
+    undergroundDilationDepthOffsetM: WI.DEFAULT_WATER_INFO_UNDERGROUND_DILATION_DEPTH_OFFSET_M,
+    dilationOverwriteMinimumDistanceM: WI.DEFAULT_WATER_INFO_DILATION_OVERWRITE_MIN_DISTANCE_M,
   };
-
-  const captureZM = Math.max(waterYMaxM, groundYMaxM) + WATER_INFO_DILATION_OFFSET_M;
-  const project = waterInfoRasterProjection(context, captureZM);
-  const groundVertices: number[] = [];
-  const waterVertices: number[] = [];
-  const dilationVertices: number[] = [];
-
-  for (const terrainSource of terrainSources) {
-    appendWaterInfoGroundVertices(groundVertices, terrainSource, project);
-  }
-  for (const triangleSource of triangleSources) {
-    appendWaterInfoMeshVertices(
-      triangleSource.kind === 'dilation' ? dilationVertices : waterVertices,
-      triangleSource,
-      project,
-    );
-  }
-
-  const gpuFormat = waterInfoConfig.format === 'rgba32f' ? 'rgba32float' : 'rgba16float';
-  return {
-    zone,
-    ...(ground ? { groundGeneration: ground.generation } : {}),
-    bodies: infoBodies,
-    capture: {
-      key: JSON.stringify([effectiveViewId, worldIdentity, zone.guid, gpuFormat]),
-      group: JSON.stringify([effectiveViewId, gpuFormat]),
-      context,
-      captureZM,
-      groundVertices: new Float32Array(groundVertices),
-      waterVertices: new Float32Array(waterVertices),
-      dilationVertices: new Float32Array(dilationVertices),
-    },
-  };
+  const digest = buildZoneCaptureDigest(context, groundDraws, waterDraws, dilationDraws);
+  return { key: zoneGuid, digest, context, groundDraws, waterDraws, dilationDraws };
 }
 
-function resolveZoneCaptureItem(
-  waterSystem: WaterSystem,
-  worldIdentity: string,
-  viewId: string,
-  cameraPositionM: readonly [number, number, number],
-  zone: WaterZoneSnapshot,
-  cache: Map<string, CachedZoneCapture>,
+function collectSupportedWaterInfoZones(
+  snapshot: WaterRenderFrameSnapshot,
   issues: WaterInfoSyncIssue[],
-): { readonly cacheKey: string; readonly item: ZoneCaptureItem } | undefined {
-  if (!waterInfoZoneTransformSupported(zone.worldMatrixM)) {
-    issues.push({
-      kind: 'source-retry',
-      zoneGuid: zone.guid,
-      reason: 'zone-transform-unsupported',
+): Map<string, PreparedZoneRecord & { readonly window: WaterZoneViewWindow }> {
+  const zones = new Map<string, PreparedZoneRecord & { readonly window: WaterZoneViewWindow }>();
+  for (const zone of snapshot.sortedZones) {
+    if (!zone.waterInfoTransformSupported) {
+      issues.push({ kind: 'invalid-zone-transform', zoneGuid: zone.guid });
+      continue;
+    }
+    zones.set(zone.guid, {
+      snapshot: zone.snapshot,
+      boundsXZ: {
+        minX: zone.boundsXZ.minM[0],
+        minZ: zone.boundsXZ.minM[1],
+        maxX: zone.boundsXZ.maxM[0],
+        maxZ: zone.boundsXZ.maxM[1],
+      },
+      priority: zone.priority,
+      window: zone.window,
     });
-    return undefined;
   }
+  return zones;
+}
 
-  const boundBodies = waterSystem.snapshots(zone);
-  if (waterSystem.zoneGroundQuerySnapshot(zone.guid)?.pending || boundBodies.length === 0) {
-    return undefined;
-  }
-
-  const infoBodies = boundBodies.filter((body) => body.asset.flags.affectsWaterInfo);
-  for (const body of infoBodies) {
-    if (!findValidBodyMeshDependency(body, 'waterInfoMeshGuid')) {
-      issues.push({ kind: 'source-retry', zoneGuid: zone.guid, reason: 'body-mesh-unavailable' });
-      return undefined;
+function computeDilatedBodyBoundsXZ(
+  asset: WaterBodyAsset,
+  worldMatrixM: readonly number[],
+  worldBounds: WorldAabb3D,
+  dilatedView: WaterDependencyMeshView | undefined,
+): BoundsXZ {
+  const padM = Math.max(0, asset.shapeDilationM ?? WATER_BODY_DEFAULT_SHAPE_DILATION_M);
+  const dilBox = dilatedView ? computeMeshLocalAabb(dilatedView) : undefined;
+  const projected = dilBox
+    ? projectBoxToWorld(
+        worldMatrixM,
+        dilBox.minX,
+        dilBox.minY,
+        dilBox.minZ,
+        dilBox.maxX,
+        dilBox.maxY,
+        dilBox.maxZ,
+      )
+    : undefined;
+  return (
+    projected ?? {
+      minX: worldBounds.minX - padM,
+      minZ: worldBounds.minZ - padM,
+      maxX: worldBounds.maxX + padM,
+      maxZ: worldBounds.maxZ + padM,
     }
-    if (
-      body.asset.dilatedWaterInfoMeshGuid &&
-      !findValidBodyMeshDependency(body, 'dilatedWaterInfoMeshGuid')
-    ) {
-      return undefined;
-    }
-  }
-
-  const ground = waterSystem.zoneGroundSnapshot(zone.guid);
-  if (
-    (ground && ground.zoneGeneration !== zone.generation) ||
-    !(ground?.providers ?? []).every(isTerrainProviderRenderable)
-  ) {
-    return undefined;
-  }
-
-  const effectiveViewId = zone.asset.waterInfo.localTessellation ? viewId : 'shared';
-  const cacheKey = `${effectiveViewId}\u0000${worldIdentity}\u0000${zone.guid}`;
-  const cached = cache.get(cacheKey);
-  const viewWindow = resolveWaterZoneViewWindow(
-    zone,
-    effectiveViewId,
-    cameraPositionM,
-    cached?.viewWindow,
   );
-  const revisionKey = computeZoneCaptureRevisionKey(zone, viewWindow, infoBodies, ground);
-  if (cached?.revisionKey === revisionKey) {
-    return { cacheKey, item: cached.item };
-  }
-
-  const builtItem = buildZoneCaptureItem(
-    worldIdentity,
-    effectiveViewId,
-    zone,
-    viewWindow,
-    infoBodies,
-    ground,
-    revisionKey,
-    issues,
-  );
-  if (!builtItem) return undefined;
-  cache.set(cacheKey, { revisionKey, viewWindow, item: builtItem });
-  return { cacheKey, item: builtItem };
 }
 
 export class EcsWaterInfoSync {
-  private handle: WaterInfoKernelFeatureHandle | undefined;
-  private mode: WaterInfoExecutionMode = 'compute';
-  private enabled = false;
-  private issues: readonly WaterInfoSyncIssue[] = EMPTY_ISSUES;
-  private activeItems: ZoneCaptureItem[] = [];
-  private pendingSubmission:
-    | {
-        readonly waterSystem: WaterSystem;
-        readonly items: readonly ZoneCaptureItem[];
-        readonly work: WaterInfoFrameWork | undefined;
-        readonly admittedCleanly: boolean;
-      }
-    | undefined;
-  private bedReaders = 0;
-  private servedBedReaders = 0;
-  private readonly zoneCache = new Map<string, CachedZoneCapture>();
+  private handle: WI.WaterInfoKernelFeatureHandle | undefined;
+  private boundAdapter: WaterInfoSyncHostAdapter | undefined;
+  private featureEnabled = false;
+  private lastFrameNumber = 0;
+  private lastSubmittedFrame = -1;
+  private currentIssues: readonly WaterInfoSyncIssue[] = EMPTY_ISSUES;
+  private readonly fallbackCollector = new WaterRenderWorldCollector();
 
   sync(
     world: World,
-    host: WaterInfoSyncHostAdapter,
-    _frame: number,
-    viewId: string,
-    cameraOrigin: ArrayLike<number>,
+    adapter: WaterInfoSyncHostAdapter,
+    frameNumber: number,
+    displayView: string,
+    cameraPosition: ArrayLike<number>,
+    frameSnapshot?: WaterRenderFrameSnapshot,
   ): void {
-    this.issues = EMPTY_ISSUES;
-    this.servedBedReaders = this.bedReaders;
-    this.bedReaders = 0;
-    this.pendingSubmission = undefined;
-    this.activeItems = [];
+    this.lastFrameNumber = frameNumber;
+    if (this.boundAdapter !== undefined && this.boundAdapter !== adapter) {
+      this.disableAndClearHandle();
+      this.handle = undefined;
+      this.boundAdapter = undefined;
+    }
+    if (this.handle?.disposed) [this.handle, this.featureEnabled] = [undefined, false];
 
-    if (!world.hasResource(WATER_SYSTEM_RESOURCE)) {
-      this.zoneCache.clear();
-      this.handle?.set([]);
-      this.setFeatureEnabled(host, false);
+    const snapshot =
+      frameSnapshot ??
+      this.fallbackCollector.collect(world, {
+        viewId: displayView,
+        cameraPosition,
+        readOnlyWindows: false,
+      });
+
+    const issues: WaterInfoSyncIssue[] = [];
+    const zones = collectSupportedWaterInfoZones(snapshot, issues);
+
+    if (zones.size === 0) {
+      this.currentIssues = issues.length > 0 ? Object.freeze(issues) : EMPTY_ISSUES;
+      this.disableAndClearHandle(adapter);
       return;
     }
 
-    const waterSystem = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
-    const cameraPositionM: readonly [number, number, number] = [
-      Number(cameraOrigin[0] ?? 0),
-      Number(cameraOrigin[1] ?? 0),
-      Number(cameraOrigin[2] ?? 0),
-    ];
-    const collectedIssues: WaterInfoSyncIssue[] = [];
-    const liveCacheKeys = new Set<string>();
+    const bodiesByZone = this.prepareAffectingBodiesByZone(world, snapshot, zones, issues);
+    if (bodiesByZone.size === 0) {
+      this.currentIssues = issues.length > 0 ? Object.freeze(issues) : EMPTY_ISSUES;
+      this.disableAndClearHandle(adapter);
+      return;
+    }
 
-    for (const zone of waterSystem.zoneSnapshots()) {
-      const resolved = resolveZoneCaptureItem(
-        waterSystem,
-        world.identity,
-        viewId,
-        cameraPositionM,
-        zone,
-        this.zoneCache,
-        collectedIssues,
+    const groundCandidates = this.collectGroundPrimitives(
+      world,
+      snapshot.waterSystem,
+      snapshot.visibility,
+    );
+    const captures: WI.WaterInfoCapture[] = [];
+
+    for (const [zoneGuid, zoneRecord] of zones) {
+      const zoneBodies = bodiesByZone.get(zoneGuid);
+      //  WaterZoneActor.cpp:679 (V6-NEW-02): Early exit when 0 AffectsWaterInfo bodies exist.
+      if (!zoneBodies || zoneBodies.length === 0) continue;
+      const capture = buildZoneCapture(
+        zoneGuid,
+        zoneRecord,
+        zoneBodies,
+        groundCandidates,
+        zoneRecord.window,
       );
-      if (!resolved) continue;
-      liveCacheKeys.add(resolved.cacheKey);
-      this.activeItems.push(resolved.item);
-    }
-    for (const key of this.zoneCache.keys()) {
-      if (!liveCacheKeys.has(key)) this.zoneCache.delete(key);
+      if (capture) captures.push(capture);
     }
 
-    if (host.supportsCompute === false) this.mode = 'raster';
-    if (this.activeItems.length > 0 && !this.handle) {
-      const featureResult =
-        host.supportsCompute === undefined
-          ? host.enableWaterInfo()
-          : host.enableWaterInfo({ supportsCompute: host.supportsCompute });
-      if (featureResult.ok) {
-        this.handle = featureResult.value;
-        this.mode = featureResult.value.mode;
-      } else {
-        collectedIssues.push({ kind: 'feature-failed', error: featureResult.error });
-      }
-    }
-    if (!this.handle) {
-      this.issues = collectedIssues;
+    if (captures.length === 0) {
+      this.currentIssues = issues.length > 0 ? Object.freeze(issues) : EMPTY_ISSUES;
+      this.disableAndClearHandle(adapter);
       return;
     }
 
-    const admission = this.handle.set(this.activeItems.map((entry) => entry.capture));
-    for (const refused of admission.refused) {
-      collectedIssues.push({ kind: 'refused', capture: refused.key, reason: refused.reason });
-    }
-    this.issues = collectedIssues;
-    this.pendingSubmission = {
-      waterSystem,
-      items: this.activeItems,
-      work: this.handle.frameWork(),
-      admittedCleanly: admission.refused.length === 0,
-    };
-    this.setFeatureEnabled(host, this.activeItems.length > 0);
-  }
-
-  submitted(_frameId: number): void {
-    const pending = this.pendingSubmission;
-    this.pendingSubmission = undefined;
-    this.handle?.submitted();
-    if (!pending?.admittedCleanly || !pending.work) return;
-    const renderedGroups = new Set(pending.work.groups);
-    for (const item of pending.items) {
-      if (!renderedGroups.has(item.capture.group)) continue;
-      if (item.groundGeneration !== undefined) {
-        pending.waterSystem.acceptZoneGround(item.zone.guid, item.groundGeneration);
+    if (this.handle === undefined) {
+      const enabled = adapter.enableWaterInfo({
+        supportsCompute: adapter.supportsCompute,
+        supportsStorageTexture: adapter.supportsStorageTexture,
+        rgba32floatRenderable: adapter.rgba32floatRenderable,
+        rgba16floatRenderable: adapter.rgba16floatRenderable,
+      });
+      if (!enabled.ok) {
+        this.currentIssues = Object.freeze([
+          ...issues,
+          { kind: 'feature-failed', error: enabled.error },
+        ]);
+        return;
       }
-      for (const body of item.bodies) {
-        if (pending.waterSystem.snapshot(body.guid)?.sceneGeneration === body.sceneGeneration) {
-          pending.waterSystem.clearDirty(body.guid);
-        }
-      }
+      [this.handle, this.boundAdapter, this.featureEnabled] = [enabled.value, adapter, false];
     }
+
+    const scheduleRes = this.handle.setCaptures(captures);
+    if (!scheduleRes.ok) {
+      this.setAdapterFeatureEnabled(adapter, false);
+      this.currentIssues = Object.freeze([
+        ...issues,
+        { kind: 'feature-failed', error: scheduleRes.error },
+      ]);
+      return;
+    }
+    // V6-NEW-02: Disable feature on steady-state 0-dirty frames so RenderGraph skips all slot passes.
+    this.setAdapterFeatureEnabled(adapter, scheduleRes.value > 0);
+    this.currentIssues = issues.length > 0 ? Object.freeze(issues) : EMPTY_ISSUES;
   }
 
-  published(zoneGuid: string): WaterInfoPublished | undefined {
-    if (!this.enabled) return undefined;
-    const matchingItem = this.activeItems.find((item) => item.zone.guid === zoneGuid);
-    return matchingItem ? this.handle?.published(matchingItem.capture.key) : undefined;
+  published(zoneGuid: string): WI.WaterInfoPublished | undefined {
+    return this.handle?.published(zoneGuid);
   }
 
-  bed(zoneGuid: string): WaterInfoBed | undefined {
-    const bedDescriptor = this.published(zoneGuid)?.bed;
-    if (bedDescriptor !== undefined) this.bedReaders++;
-    return bedDescriptor;
+  submitted(frameNumber: number): void {
+    this.lastSubmittedFrame = frameNumber;
   }
 
   status(): WaterInfoSyncStatus {
+    const feature = this.handle?.inspect();
+    const mode =
+      this.handle?.mode ??
+      WI.resolveWaterInfoExecutionMode({
+        supportsCompute: this.boundAdapter?.supportsCompute,
+        supportsStorageTexture: this.boundAdapter?.supportsStorageTexture,
+      });
+    const [activeZones, scheduledZones] = [feature?.activeZones ?? 0, feature?.scheduledZones ?? 0];
     return {
-      active: this.enabled,
-      mode: this.mode,
-      issues: this.issues,
-      publishedZones: this.activeItems
-        .filter((item) => this.handle?.published(item.capture.key))
-        .map((item) => item.zone.guid),
-      captures: this.activeItems.map(({ zone, capture }) => ({
-        zoneGuid: zone.guid,
-        centerXZ: capture.context.centerXZ,
-        extentXZ: capture.context.extentXZ,
-        sizePx: [capture.context.widthPx, capture.context.heightPx],
-        format: capture.context.format,
-        waterYMinM: capture.context.waterYMinM,
-        waterYMaxM: capture.context.waterYMaxM,
-        groundYMinM: capture.context.groundYMinM,
-        groundTriangles: capture.groundVertices.length / 18,
-        waterTriangles: capture.waterVertices.length / 18,
-        dilationTriangles: capture.dilationVertices.length / 18,
-      })),
-      bedReaders: Math.max(this.bedReaders, this.servedBedReaders),
-      feature: this.handle?.inspect(),
+      active: activeZones > 0,
+      mode,
+      frameNumber: Math.max(this.lastFrameNumber, this.lastSubmittedFrame),
+      activeZones,
+      scheduledZones,
+      issues: this.currentIssues,
+      feature,
     };
   }
 
-  private setFeatureEnabled(host: WaterInfoSyncHostAdapter, enabled: boolean): void {
-    if (this.enabled !== enabled) {
-      host.setFeatureEnabled(WATER_INFO_KERNEL_FEATURE, enabled);
-      this.enabled = enabled;
+  clear(): void {
+    this.fallbackCollector.clear();
+    this.currentIssues = EMPTY_ISSUES;
+    this.disableAndClearHandle();
+  }
+
+  /** Retains registered Feature shell while freeing dynamic RTs/meshes (V8-201). */
+  dispose(): void {
+    this.clear();
+  }
+
+  private setAdapterFeatureEnabled(adapter: WaterInfoSyncHostAdapter, enabled: boolean): void {
+    const featureName = this.handle?.feature.name ?? WI.WATER_INFO_KERNEL_FEATURE;
+    if (this.featureEnabled !== enabled) {
+      adapter.setFeatureEnabled(featureName, enabled);
+      this.featureEnabled = enabled;
     }
+  }
+
+  private disableAndClearHandle(adapter = this.boundAdapter): void {
+    if (this.handle !== undefined && !this.handle.disposed) this.handle.clear();
+    if (adapter !== undefined) this.setAdapterFeatureEnabled(adapter, false);
+    else this.featureEnabled = false;
+  }
+
+  private resolveBodyMeshes(
+    world: World,
+    body: CollectedWaterBodyRecord,
+  ):
+    | {
+        readonly kind: 'ready';
+        readonly waterView: WaterDependencyMeshView;
+        readonly dilatedView: WaterDependencyMeshView | undefined;
+      }
+    | { readonly kind: 'pending'; readonly reason: string } {
+    const { asset, bodyRevision } = body;
+    const snapshot: WaterBodySnapshot | undefined = body.fromWaterSystem
+      ? body.snapshot
+      : undefined;
+    const readByGuid = (
+      guid: string | undefined,
+    ): WaterDependencyMeshView | 'missing' | undefined => {
+      if (!guid) return undefined;
+      const dep = snapshot?.dependencies.find(
+        (e) =>
+          e.kind === 'mesh' && e.status === 'valid' && e.guid.toLowerCase() === guid.toLowerCase(),
+      );
+      const depView = dep?.payload ? waterDependencyMeshView(dep.payload) : undefined;
+      if (depView) return depView;
+      const registry = world.assets;
+      const handle = registry ? runtimeAssetReference(registry, guid) : undefined;
+      if (registry && handle !== undefined && handle > 0) {
+        const res = runtimeAssets(registry).resolveStoredAsset<MeshAsset>(handle);
+        const view =
+          res.ok && res.value.kind === 'mesh' ? waterDependencyMeshView(res.value) : undefined;
+        if (view) return view;
+      }
+      return 'missing';
+    };
+
+    if (bodyRevision <= 1 && asset.waterInfoMeshGuid) {
+      const waterView = readByGuid(asset.waterInfoMeshGuid);
+      if (waterView === 'missing' || waterView === undefined)
+        return { kind: 'pending', reason: `missing-water-info-mesh:${asset.waterInfoMeshGuid}` };
+      const dilatedView = readByGuid(asset.dilatedWaterInfoMeshGuid);
+      return dilatedView === 'missing'
+        ? { kind: 'pending', reason: `missing-dilated-mesh:${asset.dilatedWaterInfoMeshGuid}` }
+        : { kind: 'ready', waterView, dilatedView };
+    }
+
+    const runtimeViews = body.getRuntimeWaterInfoViews();
+    return runtimeViews !== undefined
+      ? { kind: 'ready', waterView: runtimeViews.waterView, dilatedView: runtimeViews.dilatedView }
+      : { kind: 'pending', reason: 'uncooked-geometry-unavailable' };
+  }
+
+  private prepareAffectingBodiesByZone(
+    world: World,
+    frameSnapshot: WaterRenderFrameSnapshot,
+    zones: ReadonlyMap<string, PreparedZoneRecord>,
+    issues: WaterInfoSyncIssue[],
+  ): Map<string, PreparedBodyRecord[]> {
+    const byZone = new Map<string, PreparedBodyRecord[]>();
+    for (const body of frameSnapshot.visibleBodies) {
+      if (body.fromWaterSystem && body.snapshot.binding.kind === 'zone-unbound') continue;
+      const { asset, worldMatrixM } = body;
+      //  WaterZoneActor.cpp:657-660 & WaterBodyCustomComponent.h:25: skip !AffectsWaterInfo().
+      if (
+        asset.type === 'custom' ||
+        !asset.flags.affectsWaterInfo ||
+        !asset.flags.affectsWaterMesh
+      ) {
+        continue;
+      }
+      const meshes = this.resolveBodyMeshes(world, body);
+      if (meshes.kind === 'pending') {
+        const retryZone = body.boundZoneGuid ?? asset.zoneGuid ?? zones.keys().next().value;
+        if (retryZone)
+          issues.push({
+            kind: 'source-retry',
+            zoneGuid: retryZone,
+            bodyGuid: body.guid,
+            reason: meshes.reason,
+          });
+        continue;
+      }
+      const computedBounds = computeBodyWorldBounds(asset, worldMatrixM, meshes.waterView);
+      const worldBounds = computedBounds?.worldBounds;
+      const zoneGuid = worldBounds
+        ? selectOwningZoneGuid(body.boundZoneGuid ?? asset.zoneGuid, worldBounds, zones)
+        : undefined;
+      if (!computedBounds || !worldBounds || !zoneGuid) continue;
+
+      const dilatedBoundsXZ = computeDilatedBodyBoundsXZ(
+        asset,
+        worldMatrixM,
+        worldBounds,
+        meshes.dilatedView,
+      );
+      const list = byZone.get(zoneGuid) ?? [];
+      list.push({
+        guid: body.guid,
+        sourceKey: body.sourceKey,
+        worldMatrixM,
+        worldBounds,
+        surfaceMinYM: computedBounds.surfaceMinYM,
+        dilatedBoundsXZ,
+        waterMeshView: meshes.waterView,
+        dilatedMeshView: meshes.dilatedView,
+      });
+      byZone.set(zoneGuid, list);
+    }
+    return byZone;
+  }
+
+  private collectGroundPrimitives(
+    world: World,
+    waterSystem: WaterSystem | undefined,
+    visibility: VisibilitySnapshot,
+  ): GroundCandidate[] {
+    const candidates: GroundCandidate[] = [];
+    const seenKeys = new Set<string>();
+    const registry = world.assets;
+    const records = registry ? runtimeAssets(registry) : undefined;
+
+    const addTerrain = (
+      dedupKey: string,
+      terrain: TerrainAsset,
+      mat: readonly number[],
+      waterZoneOverride: string | undefined,
+    ) => {
+      if (
+        seenKeys.has(dedupKey) ||
+        terrain.columns < 2 ||
+        terrain.rows < 2 ||
+        !(terrain.spacing > 0)
+      )
+        return;
+      const [minY, maxY] = resolveTerrainHeightRange(terrain);
+      const worldBounds = projectBoxToWorld(
+        mat,
+        0,
+        minY,
+        0,
+        (terrain.columns - 1) * terrain.spacing,
+        maxY,
+        (terrain.rows - 1) * terrain.spacing,
+      );
+      if (worldBounds) {
+        seenKeys.add(dedupKey);
+        candidates.push({ dedupKey, worldMatrixM: mat, worldBounds, waterZoneOverride, terrain });
+      }
+    };
+
+    const addMesh = (
+      dedupKey: string,
+      meshView: WaterDependencyMeshView,
+      mat: readonly number[],
+      waterZoneOverride: string | undefined,
+    ) => {
+      if (seenKeys.has(dedupKey)) return;
+      const box = computeMeshLocalAabb(meshView);
+      const worldBounds = box
+        ? projectBoxToWorld(mat, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ)
+        : undefined;
+      if (worldBounds) {
+        seenKeys.add(dedupKey);
+        candidates.push({ dedupKey, worldMatrixM: mat, worldBounds, waterZoneOverride, meshView });
+      }
+    };
+
+    const addHandle = (
+      kind: 'terrain' | 'mesh',
+      eNum: number,
+      handle: number,
+      mat: readonly number[],
+      zoneOvr: string | undefined,
+    ) => {
+      if (!registry || !records || handle <= 0) return;
+      const key = `${kind}:e${eNum}:${readAssetHandleGuid(registry, handle) ?? handle}@${readAssetHandleVersion(records, handle)}`;
+      if (kind === 'terrain') {
+        const res = records.resolveStoredAsset<TerrainAsset>(handle);
+        if (res.ok && res.value.kind === 'terrain') addTerrain(key, res.value, mat, zoneOvr);
+      } else {
+        const res = records.resolveStoredAsset<MeshAsset>(handle);
+        const view =
+          res.ok && res.value.kind === 'mesh' ? waterDependencyMeshView(res.value) : undefined;
+        if (view) addMesh(key, view, mat, zoneOvr);
+      }
+    };
+
+    const providerMap = new Map<
+      number,
+      { readonly terrainHandle: number; readonly zoneOverride: string | undefined }
+    >();
+    const providerQuery = world.query({ read: [WaterTerrainProvider] });
+    if (providerQuery.ok) {
+      providerQuery.value.forEach((row) => {
+        const val = row.get(WaterTerrainProvider) as {
+          readonly terrain?: unknown;
+          readonly waterZoneOverride?: string;
+        };
+        const rawOvr = val.waterZoneOverride?.trim() ?? '';
+        const info = {
+          terrainHandle: Number(val.terrain ?? 0),
+          zoneOverride: rawOvr.length > 0 ? rawOvr : undefined,
+        };
+        providerMap.set(Number(row.entity), info);
+        if (info.terrainHandle > 0 && visibility.effective(row.entity) !== 'hidden') {
+          addHandle(
+            'terrain',
+            Number(row.entity),
+            info.terrainHandle,
+            readEntityMatrix(world, row.entity),
+            info.zoneOverride,
+          );
+        }
+      });
+    }
+
+    const findProvider = (
+      entity: EntityHandle,
+    ):
+      | { readonly terrainHandle: number; readonly zoneOverride: string | undefined }
+      | undefined => {
+      let cur: EntityHandle | null = entity;
+      for (let depth = 0; depth < 32 && cur !== null; depth++) {
+        const currentEntity: EntityHandle = cur;
+        const hit = providerMap.get(Number(currentEntity));
+        if (hit !== undefined) return hit;
+        const link = world.get(currentEntity, ChildOf);
+        cur = link.ok ? link.value.parent : null;
+      }
+      return undefined;
+    };
+
+    if (providerMap.size > 0) {
+      const meshQuery = world.query({
+        read: [(world.components.resolve('MeshFilter') as Component | undefined) ?? MeshFilter],
+      });
+      if (meshQuery.ok) {
+        meshQuery.value.forEach((row) => {
+          if (visibility.effective(row.entity) === 'hidden') return;
+          const anc = findProvider(row.entity);
+          const rec = anc ? readAttachedRecord(world, row.entity, MeshFilter) : undefined;
+          if (anc && rec)
+            addHandle(
+              'mesh',
+              Number(row.entity),
+              Number(rec.assetHandle ?? 0),
+              readEntityMatrix(world, row.entity),
+              anc.zoneOverride,
+            );
+        });
+      }
+    }
+
+    // WaterZone::bAutoIncludeLandscapesAsTerrain = true (WaterZoneActor.h:214, WaterZoneActor.cpp:724-750).
+    const terrainQuery = world.query({
+      read: [(world.components.resolve('Terrain') as typeof Terrain | undefined) ?? Terrain],
+    });
+    if (terrainQuery.ok) {
+      terrainQuery.value.forEach((row) => {
+        if (visibility.effective(row.entity) === 'hidden') return;
+        const rec = readAttachedRecord(world, row.entity, Terrain);
+        if (rec)
+          addHandle(
+            'terrain',
+            Number(row.entity),
+            Number(rec.asset ?? 0),
+            readEntityMatrix(world, row.entity),
+            findProvider(row.entity)?.zoneOverride,
+          );
+      });
+    }
+
+    if (waterSystem !== undefined) {
+      for (const zone of waterSystem.zoneSnapshots()) {
+        for (const prov of waterSystem.zoneGroundSnapshot(zone.guid)?.providers ?? []) {
+          const suffix = `e${prov.entity}:${prov.terrainGuid}@${prov.terrainVersion}`;
+          const maybeMesh = (prov as { readonly terrainMesh?: WaterDependencyMeshView })
+            .terrainMesh;
+          if (prov.terrainAsset)
+            addTerrain(`terrain:${suffix}`, prov.terrainAsset, prov.worldMatrixM, zone.guid);
+          else if (maybeMesh) addMesh(`mesh:${suffix}`, maybeMesh, prov.worldMatrixM, zone.guid);
+        }
+      }
+    }
+
+    candidates.sort((left, right) => left.dedupKey.localeCompare(right.dedupKey));
+    return candidates;
   }
 }

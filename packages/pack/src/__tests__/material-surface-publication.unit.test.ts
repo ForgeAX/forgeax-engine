@@ -128,7 +128,7 @@ describe('Surface Pack publication', () => {
     const { createMaterialPackCooker } = await import(compilerModule);
     const material = {
       kind: 'material' as const,
-      staticSwitches: { clearcoat: true },
+      staticSwitches: { sheen: true },
       passes: [
         {
           name: 'forward',
@@ -146,10 +146,10 @@ describe('Surface Pack publication', () => {
         },
       ],
       parameters: [
-        { name: 'clearcoat', type: 'f32' as const },
-        { name: 'clearcoatRoughness', type: 'f32' as const },
+        { name: 'sheenColor', type: 'vec3' as const },
+        { name: 'sheenRoughness', type: 'f32' as const },
       ],
-      values: { clearcoat: 0, clearcoatRoughness: 0.5 },
+      values: { sheenColor: [0, 0, 0], sheenRoughness: 0.5 },
     };
     await expect(
       createMaterialPackCooker().cook({

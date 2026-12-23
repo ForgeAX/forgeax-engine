@@ -479,6 +479,7 @@ export function createCloudKernelFeature(
     colorFormats: readonly GPUTextureFormat[],
     colorTargets?: readonly KernelColorTargetDesc[],
     vertexEntryPoint = 'vs_main',
+    sampleCount?: 1 | 4,
   ): Result<ShaderProgramId, KernelError> => {
     const existing = programs.get(key);
     if (existing !== undefined) return ok(existing);
@@ -491,6 +492,7 @@ export function createCloudKernelFeature(
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
       ...(colorTargets !== undefined ? { colorTargets } : { colorFormats }),
+      ...(sampleCount === 4 ? { sampleCount: 4 as const } : {}),
       label: `${CLOUD_KERNEL_FEATURE}.${key}`,
     });
     if (registered.ok) programs.set(key, registered.value);
@@ -1172,9 +1174,19 @@ export function createCloudKernelFeature(
     };
 
     if (inPlaceResolve) {
+      // UE 5.9 VolumetricRenderTarget.cpp:1123 (`ComposeVolumetricRenderTargetOverScene`):
+      // under Forward 4x MSAA, composite directly onto `SceneTextures.Color.Target` (`msaaColor`)
+      // with `loadOp: 'load'` and hardware premultiplied transmittance blend so all 4 MSAA
+      // subsamples stay intact for downstream SLW / transparent passes without an extra blit.
+      const msaaColor = targets.msaaColor;
+      const useMsaaColor = msaaColor !== undefined;
       return builder.addRasterPass(SkyPass.cloudResolve, {
         reads: [depthView, ...writes],
-        colorAttachments: [{ target: sourceColor, loadOp: 'load', storeOp: 'store' }],
+        colorAttachments: [
+          useMsaaColor
+            ? { target: msaaColor, resolveTarget: sourceColor, loadOp: 'load', storeOp: 'auto' }
+            : { target: sourceColor, loadOp: 'load', storeOp: 'store' },
+        ],
         when: active,
         prepare: (frame, resources) => {
           const slice = resources.writeUniform(frameBytes);
@@ -1188,15 +1200,19 @@ export function createCloudKernelFeature(
           finishResolveFrame(frame);
         },
         encode: (pass, frame) => {
-          let shader = programs.get('compose.in-place') as ShaderProgramId;
-          if (useMsaaDepthForFrame(frame, resolved1x)) {
-            const msaaRes = program(
-              'compose.in-place.msaa',
-              () => buildCloudComposeInPlaceWgsl(true),
+          const msaaDepth = useMsaaDepthForFrame(frame, resolved1x);
+          const key = `compose.in-place${msaaDepth ? '.msaa' : ''}${useMsaaColor ? '.msaa4' : ''}`;
+          let shader = programs.get(key);
+          if (shader === undefined) {
+            const res = program(
+              key,
+              () => buildCloudComposeInPlaceWgsl(msaaDepth),
               [],
               inPlaceTargets,
+              'vs_main',
+              useMsaaColor ? 4 : undefined,
             );
-            if (msaaRes.ok) shader = msaaRes.value;
+            shader = res.ok ? res.value : (programs.get('compose.in-place') as ShaderProgramId);
           }
           pass.drawFullscreen(shader, composeBindings as BindingSetId);
         },

@@ -1,1410 +1,2004 @@
-// Single-pass conservative shallow-water fluid simulation aligned with UE 5.8 ShallowWaterSubsystem.
+// Pure 1:1 SI-metric (m, m/s, m/s^2, s) & ForgeaX RH Y-up RenderGraph GPU shallow-water solver
+// shallow-water fluid simulation feature:
+//   (SimStage[3..12]: MovingWindow_ShiftGrids, Rigid SDF & NDC Particle Collisions, FlowVelocityForce,
+//    5x5 DistributeOverlapVolume, 3x3 ExtrapolateVelocities, Semi-Lagrangian MAC Bicubic AdvectWater &
+//    5-tap FoamSpread, 5x5 ExtrapolateHeight, Staggered MAC UpdateVelocity + Manning Riverbed Friction +
+//    0.999 Dissipation, UpdateDepth with DepthLimiter + Thin-Film Dissipation + Radial Absorption,
+//    ExtrapolateRenderHeight, ComputeNormals -> NormalRT = (Normal.x, Normal.z, Height_m, Foam) + VelocityRT)
+// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterSubsystem.cpp (lines 467-667, 1293-1406)
+// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterRiverActor.cpp (lines 853-960: Bake)
+
+import type * as RK from '@forgeax/engine-render-kernel';
 import {
-  type BindingSetId,
-  type KernelAssetApi,
-  type KernelError,
-  type KernelGraphTextureHandle,
-  type KernelRenderFeature,
-  type KernelRenderGraphBuilderLike,
-  type KernelStandardPipelineFrame,
   ok,
-  type Result,
-  type ShaderProgramId,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   TEXTURE_FORMAT_RGBA32_FLOAT,
   type TextureFormatCode,
-  type TextureId,
 } from '@forgeax/engine-render-kernel';
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
-import type { WaterFluidFrame, WaterFluidRecipe } from '../fluid-simulation.js';
-import type { WaterInfoBed } from './water-info-kernel-feature.js';
+import { SHALLOW_WATER_BODY_SIM_DEFAULTS } from '../fluid-simulation.js';
+import { expandWaterWgslTemplate, WATER_RENDER_WGSL_ASSETS } from '../shaders/embedded.js';
+import { WATER_INFO_KERNEL_FEATURE, type WaterInfoPublished } from './water-info-kernel-feature.js';
 
-export type { WaterInfoBed as WaterFluidBed } from './water-info-kernel-feature.js';
+type BindingSetId = RK.BindingSetId;
+type KernelAssetApi = RK.KernelAssetApi;
+type KernelError = RK.KernelError;
+type KernelGraphFrameResources = RK.KernelGraphFrameResources;
+type KernelGraphTextureHandle = RK.KernelGraphTextureHandle;
+type KernelRenderFeature<F> = RK.KernelRenderFeature<F>;
+type KernelRenderFeatureStage = RK.KernelRenderFeatureStage;
+type KernelRenderGraphBuilderLike<F> = RK.KernelRenderGraphBuilderLike<F>;
+type KernelStandardPipelineFrame = RK.KernelStandardPipelineFrame;
+type Result<T, E> = RK.Result<T, E>;
+type ShaderProgramId = RK.ShaderProgramId;
+type TextureId = RK.TextureId;
 
-export const WATER_FLUID_KERNEL_FEATURE = 'kernel.water-fluid';
-export const WATER_FLUID_FEATURE_IDENTITY = 'water-fluid-simulation';
-export const WATER_FLUID_SHALLOW_RASTER_PASS = 'water-fluid-shallow-raster';
-export const WATER_FLUID_PACK_RASTER_PASS = 'water-fluid-pack-raster';
-export const WATER_FLUID_BAKE_RASTER_PASS = 'water-fluid-bake-raster';
-export const MAX_WATER_FLUID_INSTANCES = 4;
-export const MAX_WATER_FLUID_STEPS = 16;
-export const MAX_WATER_FLUID_IMPULSES = 64;
-export const MAX_WATER_FLUID_SOURCES = 8;
-export const MAX_WATER_FLUID_COLLIDERS = 8;
+export const WATER_FLUID_KERNEL_FEATURE = 'kernel.water-fluid' as const;
+export const WATER_FLUID_FEATURE_IDENTITY = 'water-fluid-simulation' as const;
 
-const COLLIDER_STIFFNESS = 31;
-const IDLE_DECAY_NEPERS = 14;
+export const MIN_WATER_FLUID_RESOLUTION_PX = 8;
+export const MAX_WATER_FLUID_RESOLUTION_PX = 2048;
+export const DEFAULT_MAX_FLUID_INSTANCES = 2;
+export const DEFAULT_MAX_FLUID_SUBSTEPS_PER_FRAME = 4;
+
+const COMPUTE_WORKGROUP_SIZE = 8;
+const MAX_SHADER_COLLIDERS = 12;
+const MAX_SHADER_IMPACTS = 16;
+const MAX_SHADER_SOURCES = 8;
+
+// 116 * vec4<f32> = 464 f32 = 1,856 bytes (16-byte aligned)
+const SUBSTEP_UNIFORM_FLOATS = 464;
+
+// 88 * vec4<f32> = 352 f32 = 1,408 bytes (16-byte aligned; includes SimStage[11] colliders & impacts)
+const FIELD_UNIFORM_FLOATS = 352;
+
+// Standard WebGPU GPUTextureUsage bitmask flags (WebGPU spec §24.1)
+const GPU_TEX_COPY_SRC = 0x01;
+const GPU_TEX_COPY_DST = 0x02;
+const GPU_TEX_TEXTURE_BINDING = 0x04;
+const GPU_TEX_STORAGE_BINDING = 0x08;
+const GPU_TEX_RENDER_ATTACHMENT = 0x10;
+
+const COMPUTE_TARGET_USAGE =
+  GPU_TEX_COPY_SRC | GPU_TEX_COPY_DST | GPU_TEX_TEXTURE_BINDING | GPU_TEX_STORAGE_BINDING;
+const RASTER_TARGET_USAGE =
+  GPU_TEX_COPY_SRC | GPU_TEX_COPY_DST | GPU_TEX_TEXTURE_BINDING | GPU_TEX_RENDER_ATTACHMENT;
+const IDLE_BED_USAGE = GPU_TEX_COPY_DST | GPU_TEX_TEXTURE_BINDING;
 
 export type WaterFluidExecutionMode = 'compute' | 'raster' | 'disabled';
+export type WaterFluidStateFormat = 'rgba32float' | 'rgba16float';
+export type WaterFluidBakeFormat = 'rgba16float' | 'rgba32float';
+
+export interface WaterFluidColliderInput {
+  readonly shape: 'sphere' | 'capsule' | 'box' | 0 | 1 | 2;
+  /** 3D collider center in ForgeaX RH Y-up SI meters (x, y = vertical elevation, z). */
+  readonly positionM: readonly [number, number, number];
+  /** Unit quaternion (x, y, z, w) in ForgeaX RH Y-up world space. */
+  readonly rotationQuat?: readonly [number, number, number, number] | undefined;
+  /** 3D linear velocity in ForgeaX RH Y-up m/s (x, y, z). */
+  readonly velocityMps?: readonly [number, number, number] | undefined;
+  readonly radiusM?: number | undefined;
+  readonly halfHeightM?: number | undefined;
+  readonly halfExtentsM?: readonly [number, number, number] | undefined;
+  readonly weight?: number | undefined;
+}
+
+export interface WaterFluidImpactInput {
+  /** 3D impact center in ForgeaX RH Y-up SI meters (x, y = vertical elevation, z). */
+  readonly positionM: readonly [number, number, number];
+  /** 3D impact velocity in ForgeaX RH Y-up m/s (x, y, z). */
+  readonly velocityMps?: readonly [number, number, number] | undefined;
+  readonly radiusM: number;
+  readonly foamBoost?: number | undefined;
+}
+
+export interface WaterFluidRiverEndpointInput {
+  readonly kind: 'source' | 'sink';
+  readonly centerXZ: readonly [number, number];
+  readonly halfWidthM: number;
+  readonly halfLengthM: number;
+  readonly yawRadians?: number | undefined;
+  readonly depthOrDrainKeep: number;
+  readonly velocityXZ?: readonly [number, number] | undefined;
+  readonly velocityMode?: 'none' | 'add' | 'set' | undefined;
+}
+
+export interface WaterFluidFrameInput {
+  readonly key: string;
+  readonly bodyGuid: string;
+  readonly centerXZ: readonly [number, number];
+  readonly extentXZ: readonly [number, number];
+  readonly resolution: readonly [number, number];
+  readonly deltaSeconds: number;
+  readonly referenceWaterYM?: number | undefined;
+  readonly flatRestDepthM?: number | undefined;
+  readonly useWaterInfoTexture?: boolean | undefined;
+  readonly outputVelocity?: boolean | undefined;
+  readonly bakeRiver?: boolean | undefined;
+  readonly bakeFormat?: WaterFluidBakeFormat | undefined;
+  readonly resetRevision?: number | undefined;
+  readonly paused?: boolean | undefined;
+  readonly secondsUntilDestroyed?: number | undefined;
+  readonly numSubsteps?: number | undefined;
+  readonly maxFrameDeltaSeconds?: number | undefined;
+  readonly gravityMps2?: number | undefined;
+  readonly manningFriction?: number | undefined;
+  readonly velocityDissipation?: number | undefined;
+  readonly maxVelocityMps?: number | undefined;
+  readonly maxDepthM?: number | undefined;
+  readonly foamStrength?: number | undefined;
+  readonly foamDamping?: number | undefined;
+  readonly smoothingHeightCutoffM?: number | undefined;
+  readonly colliders?: readonly WaterFluidColliderInput[] | undefined;
+  readonly impacts?: readonly WaterFluidImpactInput[] | undefined;
+  readonly riverEndpoints?: readonly WaterFluidRiverEndpointInput[] | undefined;
+}
+
+export interface WaterFluidField {
+  readonly bodyGuid: string;
+  /** NormalRT (rgba16float): (Normal.x, Normal.z, Height_m, Foam) bound to @group(1) @binding(13). */
+  readonly texture: TextureId;
+  /** Optional VelocityRT (rgba16float): cell-centered (Velocity.x, Velocity.z, 0, 0) in m/s. */
+  readonly velocityTexture?: TextureId | undefined;
+  readonly centerXZ: readonly [number, number];
+  readonly extentXZ: readonly [number, number];
+  readonly resolution: readonly [number, number];
+  readonly referenceWaterYM: number;
+}
+
+export interface WaterFluidBakedRiverOutput {
+  readonly bodyGuid: string;
+  /** (heightOffsetM, depthM, vx_mps, vz_mps) matching decodeWaterRiverBakeTexture. */
+  readonly gridTexture: TextureId;
+  /** Unit Y-up normal (nx, ny, nz, 1.0) matching decodeWaterRiverBake. */
+  readonly normalTexture: TextureId;
+  readonly format: WaterFluidBakeFormat;
+  readonly centerXZ: readonly [number, number];
+  readonly extentXZ: readonly [number, number];
+  readonly resolution: readonly [number, number];
+  readonly referenceWaterYM: number;
+}
+
+export interface WaterFluidInstanceInspection {
+  readonly key: string;
+  readonly bodyGuid: string;
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly centerXZ: readonly [number, number];
+  readonly extentXZ: readonly [number, number];
+  readonly stateFormat: WaterFluidStateFormat;
+  readonly hasVelocityRt: boolean;
+  readonly hasRiverBake: boolean;
+  readonly scheduledSubsteps: number;
+  readonly stepCount: number;
+  readonly resetRevision: number;
+}
+
+export interface WaterFluidKernelFeatureInspection {
+  readonly mode: WaterFluidExecutionMode;
+  readonly supported: boolean;
+  readonly stateFormat: WaterFluidStateFormat;
+  readonly activeInstances: number;
+  readonly scheduledInstances: number;
+  readonly totalSubstepsDispatched: number;
+  readonly instances: readonly WaterFluidInstanceInspection[];
+}
 
 export interface WaterFluidKernelFeatureOptions {
+  readonly name?: string | undefined;
+  readonly stage?: KernelRenderFeatureStage | undefined;
+  readonly before?: readonly string[] | undefined;
+  readonly after?: readonly string[] | undefined;
+  readonly maxInstances?: number | undefined;
+  readonly maxSubstepsPerFrame?: number | undefined;
   readonly supportsCompute?: boolean | undefined;
   readonly supportsStorageTexture?: boolean | undefined;
   readonly rgba32floatRenderable?: boolean | undefined;
   readonly rgba16floatRenderable?: boolean | undefined;
 }
 
-export function resolveWaterFluidExecutionMode(
-  options: WaterFluidKernelFeatureOptions = {},
-): WaterFluidExecutionMode {
-  const supportsCompute = options.supportsCompute ?? true;
-  if (supportsCompute && (options.supportsStorageTexture ?? supportsCompute)) {
-    return 'compute';
-  }
-  return (options.rgba32floatRenderable ?? false) || (options.rgba16floatRenderable ?? true)
-    ? 'raster'
-    : 'disabled';
-}
-
-type FluidStateFormat = 'rgba16float' | 'rgba32float';
-type PairXZ = readonly [number, number];
-
-const STEP_HEADER_FLOATS = 32;
-const STEP_SOURCES_OFFSET = STEP_HEADER_FLOATS + MAX_WATER_FLUID_IMPULSES * 8;
-const STEP_COLLIDERS_OFFSET = STEP_SOURCES_OFFSET + MAX_WATER_FLUID_SOURCES * 12;
-const STEP_TAIL_OFFSET = STEP_COLLIDERS_OFFSET + MAX_WATER_FLUID_COLLIDERS * 8;
-const STEP_UNIFORM_FLOATS = STEP_TAIL_OFFSET + 4;
-const TEXTURE_USAGE_COMPUTE = 0x01 | 0x04 | 0x08;
-const TEXTURE_USAGE_RASTER = 0x01 | 0x04 | 0x10;
-
-function expandShaderTemplate(template: string, ...replacements: (string | number)[]): string {
-  return replacements.reduce<string>(
-    (acc, value, index) => acc.replaceAll(`__FX_RTPL_${index}__`, String(value)),
-    template,
-  );
-}
-
-const WGSL_FULLSCREEN_VS = RENDER_WGSL_ASSETS['water/fluid/fullscreen-vs'];
-const WGSL_STEP_UNIFORMS = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/step-uniforms'],
-  MAX_WATER_FLUID_IMPULSES * 2,
-  MAX_WATER_FLUID_SOURCES * 3,
-  MAX_WATER_FLUID_COLLIDERS * 2,
-);
-const WGSL_BED_SAMPLING = RENDER_WGSL_ASSETS['water/fluid/bed-sampling'];
-const WGSL_IMPULSE_INJECTION = `
-  let count = min(u32(u.flags.z + 0.5), ${MAX_WATER_FLUID_IMPULSES}u);
-  for (var i = 0u; i < count; i = i + 1u) {
-    let shape = u.impulses[i * 2u];
-    let weight = 1.0 - smoothstep(0.0, 1.0, distance(world, shape.xy) / max(shape.z, 1e-4));
-    height = height + shape.w * weight;
-    foam = max(foam, u.impulses[i * 2u + 1u].x * weight);
-  }`;
-const WGSL_SHALLOW_CORE = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/shallow-core'],
-  WGSL_BED_SAMPLING,
-  MAX_WATER_FLUID_COLLIDERS,
-  WGSL_IMPULSE_INJECTION,
-  MAX_WATER_FLUID_SOURCES,
-);
-const buildShallowComputeWgsl = (format: FluidStateFormat): string =>
-  expandShaderTemplate(
-    RENDER_WGSL_ASSETS['water/fluid/build-shallow-compute'],
-    WGSL_STEP_UNIFORMS,
-    format,
-    WGSL_SHALLOW_CORE,
-  );
-const WGSL_SHALLOW_RASTER = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/shallow-raster'],
-  WGSL_STEP_UNIFORMS,
-  WGSL_FULLSCREEN_VS,
-  WGSL_SHALLOW_CORE,
-);
-const WGSL_FIELD_STRUCT = RENDER_WGSL_ASSETS['water/fluid/field-struct'];
-const WGSL_FIELD_UNIFORMS = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/field-uniforms'],
-  WGSL_FIELD_STRUCT,
-);
-const WGSL_FIELD_EVAL = RENDER_WGSL_ASSETS['water/fluid/field-eval'];
-const WGSL_ELEVATION = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/elevation'],
-  WGSL_BED_SAMPLING,
-);
-const WGSL_FIELD_COMPUTE = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/field-compute-fluid-kernel-feature'],
-  WGSL_FIELD_UNIFORMS,
-  WGSL_ELEVATION,
-  expandShaderTemplate(
-    RENDER_WGSL_ASSETS['water/fluid/field-compute-expand-shader-template'],
-    WGSL_FIELD_EVAL,
-  ),
-);
-const WGSL_FIELD_RASTER = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/field-raster-expand-shader-template'],
-  WGSL_FIELD_STRUCT,
-  WGSL_ELEVATION,
-  expandShaderTemplate(
-    RENDER_WGSL_ASSETS['water/fluid/field-raster-fragment'],
-    WGSL_FULLSCREEN_VS,
-    WGSL_FIELD_EVAL,
-  ),
-);
-const WGSL_BAKE_CORE = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/bake-core'],
-  WGSL_BED_SAMPLING,
-);
-const WGSL_BAKE_COMPUTE = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/bake-compute'],
-  WGSL_FIELD_UNIFORMS.replace('out_field:', 'out_grid:'),
-  WGSL_BAKE_CORE,
-);
-const WGSL_BAKE_RASTER = expandShaderTemplate(
-  RENDER_WGSL_ASSETS['water/fluid/bake-raster'],
-  WGSL_FIELD_STRUCT,
-  WGSL_FULLSCREEN_VS,
-  WGSL_BAKE_CORE,
-);
-
-export interface WaterFluidField {
-  readonly texture: TextureId;
-  readonly centerXZ: PairXZ;
-  readonly extentXZ: PairXZ;
-}
-
-export interface WaterFluidGridSource {
-  readonly kind: 'source' | 'sink';
-  readonly centerXZ: PairXZ;
-  readonly halfExtentXZ: PairXZ;
-  readonly yawRadians: number;
-  readonly levelY: number;
-  readonly drainPerSecond: number;
-  readonly velocityXZ: PairXZ;
-  readonly additiveVelocity: boolean;
-}
-
-export interface WaterFluidGridCollider {
-  readonly centerXZ: PairXZ;
-  readonly halfExtentXZ: PairXZ;
-  readonly bottomY: number;
-  readonly topY: number;
-  readonly round: boolean;
-}
-
-export interface WaterFluidGrid {
-  readonly id: string;
-  readonly bodyGuid: string;
-  readonly generation: number;
-  readonly reset: boolean;
-  readonly resolution: PairXZ;
-  readonly centerXZ: PairXZ;
-  readonly extentXZ: PairXZ;
-  readonly levelY: number;
-  readonly useBed: boolean;
-  readonly restDepthM: number;
-  readonly steps: number;
-  readonly dt: number;
-  readonly gravity: number;
-  readonly velocityLossPerSecond: number;
-  readonly maximumVelocity: number;
-  readonly dryDepthM: number;
-  readonly maximumDepthM: number;
-  readonly bake: boolean;
-  readonly foamInjectionPerSecond: number;
-  readonly foamSpeed: number;
-  readonly foamSlopeMinimum: number;
-  readonly foamSlopeRange: number;
-  readonly foamLossPerSecond: number;
-  readonly impulses: readonly (readonly [number, number, number, number, number])[];
-  readonly sources: readonly WaterFluidGridSource[];
-  readonly colliders: readonly WaterFluidGridCollider[];
-}
-
-export type WaterFluidRefusal =
-  | 'instance-capacity'
-  | 'step-capacity'
-  | 'solver-unsupported'
-  | 'source-capacity'
-  | 'capability-unsupported'
-  | 'texture-failed';
-
-export interface WaterFluidAdmission {
-  readonly accepted: readonly WaterFluidFrame[];
-  readonly acceptedGrids: readonly string[];
-  readonly refused: readonly { readonly instanceId: string; readonly reason: WaterFluidRefusal }[];
-}
-
-interface BakeTexturePair {
-  readonly grid: TextureId;
-  readonly normal: TextureId;
-}
-
-export interface WaterFluidBake extends BakeTexturePair {
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface WaterFluidKernelInspection {
-  readonly mode: WaterFluidExecutionMode;
-  readonly stateFormat: FluidStateFormat | 'none';
-  readonly instances: number;
-  readonly bytes: number;
-  readonly stepsExecuted: number;
-  readonly impulsesQueued: number;
-  readonly impulsesDropped: number;
-  readonly restarts: number;
-}
+export type WaterFluidResolveWaterInfo = (bodyGuid: string) => WaterInfoPublished | undefined;
 
 export interface WaterFluidKernelFeatureHandle {
-  readonly mode: WaterFluidExecutionMode;
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
+  readonly mode: WaterFluidExecutionMode;
+  readonly supported: boolean;
+  readonly disposed: boolean;
   setFrames(
-    frames: readonly WaterFluidFrame[],
-    bed?: (bodyGuid: string) => WaterInfoBed | undefined,
-    grids?: readonly WaterFluidGrid[],
-    colliders?: readonly WaterFluidGridCollider[],
-  ): WaterFluidAdmission;
-  bake(id: string): WaterFluidBake | undefined;
-  releaseBake(id: string): void;
+    frames: readonly WaterFluidFrameInput[],
+    resolveWaterInfo: WaterFluidResolveWaterInfo,
+  ): Result<number, KernelError>;
   field(bodyGuid: string): WaterFluidField | undefined;
-  inspect(): WaterFluidKernelInspection;
+  bakedRiver(bodyGuid: string): WaterFluidBakedRiverOutput | undefined;
+  hasScheduledSteps(): boolean;
+  inspect(): WaterFluidKernelFeatureInspection;
+  clear(): void;
+  resetForDeviceLoss(): void;
   dispose(): void;
 }
 
-interface PlannedSubstep {
-  readIndex: number;
-  writeIndex: number;
-  readonly uniform: Float32Array;
-  readonly uniformBytes: Uint8Array;
+interface CompiledFluidShaders {
+  readonly substepShader: ShaderProgramId;
+  readonly fieldShader: ShaderProgramId;
+  readonly bakeShader16: ShaderProgramId;
+  readonly bakeShader32: ShaderProgramId;
 }
 
-interface FluidInstanceState {
-  readonly slot: number;
-  readonly format: FluidStateFormat;
-  readonly width: number;
-  readonly height: number;
-  readonly states: readonly [TextureId, TextureId];
-  readonly field: TextureId;
-  bakeTextures?: BakeTexturePair;
-  isGridMode: boolean;
-  bakeRequested: boolean;
-  generation: number;
+interface PersistentFluidInstanceState {
+  readonly key: string;
   bodyGuid: string;
-  stateWritten: [boolean, boolean];
-  latestStateIndex: number;
-  centerXZ: [number, number];
-  extentXZ: [number, number];
-  readonly plannedSteps: PlannedSubstep[];
+  widthPx: number;
+  heightPx: number;
+  stateFormat: WaterFluidStateFormat;
+  stateATexture: TextureId;
+  stateBTexture: TextureId;
+  normalRtTexture: TextureId;
+  velocityRtTexture: TextureId | undefined;
+  bakeFormat: WaterFluidBakeFormat | undefined;
+  bakeGridTexture: TextureId | undefined;
+  bakeNormalTexture: TextureId | undefined;
+  centerXZ: readonly [number, number];
+  extentXZ: readonly [number, number];
+  referenceWaterYM: number;
+  resetRevision: number;
+  hasCommittedState: boolean;
+  committedUseWaterInfo: boolean;
+  hasValidField: boolean;
+  hasValidBake: boolean;
   stepCount: number;
-  readonly queuedForces: Float32Array;
-  queuedForceCount: number;
-  bed?: WaterInfoBed | undefined;
-  fieldSourceIndex: number;
-  readonly fieldUniform: Float32Array;
-  readonly fieldUniformBytes: Uint8Array;
-  fieldDirty: boolean;
-  fieldValid: boolean;
-  disturbed: boolean;
-  idleSeconds: number;
 }
 
-interface SubstepSolverProfile {
-  readonly cellSizeX: number;
-  readonly cellSizeZ: number;
-  readonly dt: number;
-  readonly gravityOverCellStep: number;
-  readonly velocityRetention: number;
-  readonly maxVelocity: number;
-  readonly restDepthM: number;
-  readonly dryDepthM: number;
-  readonly depthCapM: number;
-  readonly evaporationM: number;
-  readonly fadeBackRatio: number;
-  readonly foamInjection: number;
-  readonly inverseFoamSpeed: number;
-  readonly foamSlopeMinimum: number;
-  readonly inverseFoamSlopeRange: number;
-  readonly foamRetention: number;
-  readonly bedLevelOffsetY: number;
-  readonly surfaceLevelY: number;
+interface SubstepUniformPair {
+  readonly pass0F32: Float32Array;
+  readonly pass0Bytes: Uint8Array;
+  readonly pass1F32: Float32Array;
+  readonly pass1Bytes: Uint8Array;
 }
 
-interface SubstepCellMotion {
-  readonly cellX: number;
-  readonly cellZ: number;
-  readonly shiftCellsX: number;
-  readonly shiftCellsZ: number;
-  readonly impulseCount: number;
+interface FluidExecutionSlot {
+  boundInstance: PersistentFluidInstanceState | undefined;
+  bedTextureId: TextureId | undefined;
+  scheduledSubsteps: number;
+  needsSubsteps: boolean;
+  needsNormalField: boolean;
+  needsVelocityField: boolean;
+  needsBakeFormat: WaterFluidBakeFormat | undefined;
+  readonly substepUniforms: readonly SubstepUniformPair[];
+  readonly normalFieldUniformF32: Float32Array;
+  readonly normalFieldUniformBytes: Uint8Array;
+  readonly velocityFieldUniformF32: Float32Array;
+  readonly velocityFieldUniformBytes: Uint8Array;
+  readonly bakeUniformF32: Float32Array;
+  readonly bakeUniformBytes: Uint8Array;
 }
 
-function cflDepthCap(gravity: number, dt: number, cellSizeX: number): number {
-  return gravity > 0 ? (0.25 * cellSizeX * cellSizeX) / (gravity * dt * dt) : 1e9;
-}
-
-function createFluidTextures(
-  assets: KernelAssetApi,
-  width: number,
-  height: number,
-  usage: number,
-  specs: readonly (readonly [label: string, format: TextureFormatCode])[],
-): TextureId[] | undefined {
-  const created: TextureId[] = [];
-  for (const [label, format] of specs) {
-    const res = assets.createTexture({ width, height, format, usage, label });
-    if (!res.ok) {
-      for (const id of created) assets.destroyTexture(id);
-      return undefined;
-    }
-    created.push(res.value);
+export function resolveWaterFluidExecutionMode(
+  options: WaterFluidKernelFeatureOptions,
+): WaterFluidExecutionMode {
+  if (options.rgba16floatRenderable === false) {
+    return 'disabled';
   }
-  return created;
+  if (options.supportsCompute === true && options.supportsStorageTexture !== false) {
+    return 'compute';
+  }
+  return 'raster';
 }
 
-function packCollidersAndSources(
-  uniform: Float32Array,
-  colliders: readonly WaterFluidGridCollider[],
-  sources: readonly WaterFluidGridSource[],
-  surfaceLevelY: number,
-  dt: number,
-): void {
-  uniform.fill(0, STEP_SOURCES_OFFSET, STEP_UNIFORM_FLOATS);
-  for (let index = 0; index < sources.length; index++) {
-    const source = sources[index] as WaterFluidGridSource;
-    const isSink = source.kind === 'sink';
-    const hasVelocity = source.velocityXZ[0] !== 0 || source.velocityXZ[1] !== 0;
-    const velocityMode = !isSink && hasVelocity ? (source.additiveVelocity ? 1 : 2) : 0;
-    const velocityScale = velocityMode === 1 ? dt : velocityMode === 2 ? 1 : 0;
-    const levelValue = isSink
-      ? Math.exp(-source.drainPerSecond * dt)
-      : source.levelY - surfaceLevelY;
-    uniform.set(
-      [
-        source.centerXZ[0],
-        source.centerXZ[1],
-        source.halfExtentXZ[0],
-        source.halfExtentXZ[1],
-        Math.cos(source.yawRadians),
-        Math.sin(source.yawRadians),
-        isSink ? 1 : 0,
-        levelValue,
-        source.velocityXZ[0] * velocityScale,
-        source.velocityXZ[1] * velocityScale,
-        velocityMode,
-        0,
-      ],
-      STEP_SOURCES_OFFSET + index * 12,
-    );
-  }
-  const colliderCount = Math.min(colliders.length, MAX_WATER_FLUID_COLLIDERS);
-  for (let index = 0; index < colliderCount; index++) {
-    const collider = colliders[index] as WaterFluidGridCollider;
-    uniform.set(
-      [
-        collider.centerXZ[0],
-        collider.centerXZ[1],
-        collider.halfExtentXZ[0],
-        collider.halfExtentXZ[1],
-        collider.bottomY - surfaceLevelY,
-        collider.topY - surfaceLevelY,
-        collider.round ? 1 : 0,
-        0,
-      ],
-      STEP_COLLIDERS_OFFSET + index * 8,
-    );
-  }
-  uniform[STEP_TAIL_OFFSET] = colliderCount;
-  uniform[STEP_TAIL_OFFSET + 1] = colliderCount > 0 ? COLLIDER_STIFFNESS : 0;
+function toFormatCode(format: 'rgba16float' | 'rgba32float'): TextureFormatCode {
+  return format === 'rgba32float' ? TEXTURE_FORMAT_RGBA32_FLOAT : TEXTURE_FORMAT_RGBA16_FLOAT;
 }
 
-function planSingleSubstep(
-  instance: FluidInstanceState,
-  stepIndex: number,
-  motion: SubstepCellMotion,
-  profile: SubstepSolverProfile,
-  colliders: readonly WaterFluidGridCollider[],
-  sources: readonly WaterFluidGridSource[],
-): PlannedSubstep {
-  let stepPlan = instance.plannedSteps[stepIndex];
-  if (!stepPlan) {
-    const uniform = new Float32Array(STEP_UNIFORM_FLOATS);
-    stepPlan = {
-      readIndex: 0,
-      writeIndex: 0,
-      uniform,
-      uniformBytes: new Uint8Array(uniform.buffer),
+function clampFluidResolutionAxis(rawPx: number): number {
+  if (!Number.isFinite(rawPx)) {
+    return SHALLOW_WATER_BODY_SIM_DEFAULTS.resolutionMaxAxis;
+  }
+  return Math.max(
+    MIN_WATER_FLUID_RESOLUTION_PX,
+    Math.min(MAX_WATER_FLUID_RESOLUTION_PX, Math.trunc(rawPx)),
+  );
+}
+
+function normalizeShapeCode(shape: WaterFluidColliderInput['shape']): number {
+  if (shape === 'sphere' || shape === 0) return 0;
+  if (shape === 'capsule' || shape === 1) return 1;
+  return 2;
+}
+
+function createExecutionSlot(maxSubsteps: number): FluidExecutionSlot {
+  const substepUniforms: SubstepUniformPair[] = [];
+  for (let idx = 0; idx < maxSubsteps; idx++) {
+    const pass0F32 = new Float32Array(SUBSTEP_UNIFORM_FLOATS);
+    const pass1F32 = new Float32Array(SUBSTEP_UNIFORM_FLOATS);
+    substepUniforms.push({
+      pass0F32,
+      pass0Bytes: new Uint8Array(pass0F32.buffer, 0, pass0F32.byteLength),
+      pass1F32,
+      pass1Bytes: new Uint8Array(pass1F32.buffer, 0, pass1F32.byteLength),
+    });
+  }
+  const normalFieldUniformF32 = new Float32Array(FIELD_UNIFORM_FLOATS);
+  const velocityFieldUniformF32 = new Float32Array(FIELD_UNIFORM_FLOATS);
+  const bakeUniformF32 = new Float32Array(FIELD_UNIFORM_FLOATS);
+  return {
+    boundInstance: undefined,
+    bedTextureId: undefined,
+    scheduledSubsteps: 0,
+    needsSubsteps: false,
+    needsNormalField: false,
+    needsVelocityField: false,
+    needsBakeFormat: undefined,
+    substepUniforms,
+    normalFieldUniformF32,
+    normalFieldUniformBytes: new Uint8Array(
+      normalFieldUniformF32.buffer,
+      0,
+      normalFieldUniformF32.byteLength,
+    ),
+    velocityFieldUniformF32,
+    velocityFieldUniformBytes: new Uint8Array(
+      velocityFieldUniformF32.buffer,
+      0,
+      velocityFieldUniformF32.byteLength,
+    ),
+    bakeUniformF32,
+    bakeUniformBytes: new Uint8Array(bakeUniformF32.buffer, 0, bakeUniformF32.byteLength),
+  };
+}
+
+function buildFluidShaderSources(stateFormat: WaterFluidStateFormat): {
+  readonly computeSubstepWgsl: string;
+  readonly rasterSubstepWgsl: string;
+  readonly computeFieldWgsl: string;
+  readonly rasterFieldWgsl: string;
+  readonly computeBake16Wgsl: string;
+  readonly computeBake32Wgsl: string;
+  readonly rasterBakeWgsl: string;
+} {
+  const stepUniforms = WATER_RENDER_WGSL_ASSETS['fluid/step-uniforms'];
+  const bedSampling = WATER_RENDER_WGSL_ASSETS['fluid/bed-sampling'];
+  const shallowCore = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/shallow-core'], [
+    bedSampling,
+  ]);
+  const fullscreenVs = WATER_RENDER_WGSL_ASSETS['fluid/fullscreen-vs'];
+
+  const computeSubstepWgsl = expandWaterWgslTemplate(
+    WATER_RENDER_WGSL_ASSETS['fluid/build-shallow-compute'],
+    [stepUniforms, stateFormat, shallowCore],
+  );
+  const rasterSubstepWgsl = expandWaterWgslTemplate(
+    WATER_RENDER_WGSL_ASSETS['fluid/shallow-raster'],
+    [stepUniforms, fullscreenVs, shallowCore],
+  );
+
+  const fieldStruct = WATER_RENDER_WGSL_ASSETS['fluid/field-struct'];
+  const fieldUniforms = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/field-uniforms'], [
+    fieldStruct,
+  ]);
+  const elevation = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/elevation'], [
+    bedSampling,
+  ]);
+  const fieldEval = WATER_RENDER_WGSL_ASSETS['fluid/field-eval'];
+  const fieldBody = `${elevation}\n\n${fieldEval}`;
+
+  const computeFieldWgsl = expandWaterWgslTemplate(
+    WATER_RENDER_WGSL_ASSETS['fluid/field-compute-expand-shader-template'],
+    [
+      expandWaterWgslTemplate(
+        WATER_RENDER_WGSL_ASSETS['fluid/field-compute-fluid-kernel-feature'],
+        [fieldUniforms, fieldBody, ''],
+      ),
+    ],
+  );
+  const rasterFieldWgsl = expandWaterWgslTemplate(
+    WATER_RENDER_WGSL_ASSETS['fluid/field-raster-fragment'],
+    [
+      expandWaterWgslTemplate(
+        WATER_RENDER_WGSL_ASSETS['fluid/field-raster-expand-shader-template'],
+        [fieldStruct, fullscreenVs, fieldBody],
+      ),
+      '',
+    ],
+  );
+
+  const bakeCore = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/bake-core'], [
+    bedSampling,
+  ]);
+  const computeBake16Wgsl = expandWaterWgslTemplate(
+    WATER_RENDER_WGSL_ASSETS['fluid/bake-compute'],
+    [fieldStruct, bakeCore, 'rgba16float'],
+  );
+  const computeBake32Wgsl = expandWaterWgslTemplate(
+    WATER_RENDER_WGSL_ASSETS['fluid/bake-compute'],
+    [fieldStruct, bakeCore, 'rgba32float'],
+  );
+  const rasterBakeWgsl = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/bake-raster'], [
+    fieldStruct,
+    fullscreenVs,
+    bakeCore,
+  ]);
+
+  return {
+    computeSubstepWgsl,
+    rasterSubstepWgsl,
+    computeFieldWgsl,
+    rasterFieldWgsl,
+    computeBake16Wgsl,
+    computeBake32Wgsl,
+    rasterBakeWgsl,
+  };
+}
+
+export { buildFluidShaderSources as buildWaterFluidShaderSources };
+
+function packZoneBedFields(
+  waterInfo: WaterInfoPublished | undefined,
+  useWaterInfoRequested: boolean,
+  flatRestDepthM: number,
+): {
+  readonly useWaterInfoFlag: number;
+  readonly zoneBounds: readonly [number, number, number, number];
+  readonly zoneAxes: readonly [number, number, number, number];
+  readonly zoneHeights: readonly [number, number, number, number];
+} {
+  if (!useWaterInfoRequested || waterInfo === undefined) {
+    return {
+      useWaterInfoFlag: 0.0,
+      zoneBounds: [0.0, 0.0, 0.0, 0.0],
+      zoneAxes: [1.0, 0.0, 0.0, 1.0],
+      zoneHeights: [0.0, 0.0, 0.0, Math.max(0.0, flatRestDepthM)],
     };
-    instance.plannedSteps[stepIndex] = stepPlan;
   }
-  const readIndex = instance.latestStateIndex;
-  const writeIndex = 1 - readIndex;
-  const bed = instance.bed;
-  stepPlan.uniform.set([
-    motion.cellX * profile.cellSizeX,
-    motion.cellZ * profile.cellSizeZ,
-    instance.extentXZ[0],
-    instance.extentXZ[1],
-    motion.shiftCellsX,
-    motion.shiftCellsZ,
-    0,
-    0,
-    profile.gravityOverCellStep,
-    profile.velocityRetention,
-    profile.maxVelocity,
-    profile.dt / profile.cellSizeX,
-    instance.stateWritten[readIndex] ? 1 : 0,
-    bed ? 1 : 0,
-    motion.impulseCount,
-    profile.restDepthM,
-    profile.dryDepthM,
-    profile.depthCapM,
-    profile.evaporationM,
-    profile.fadeBackRatio,
-    profile.foamInjection,
-    profile.inverseFoamSpeed,
-    profile.foamSlopeMinimum,
-    profile.inverseFoamSlopeRange,
-    bed?.minX ?? 0,
-    bed?.minZ ?? 0,
-    bed?.invSpanX ?? 0,
-    bed?.invSpanZ ?? 0,
-    profile.foamRetention,
-    profile.bedLevelOffsetY,
-    profile.cellSizeX,
-    sources.length,
-  ]);
-  packCollidersAndSources(stepPlan.uniform, colliders, sources, profile.surfaceLevelY, profile.dt);
-  stepPlan.readIndex = readIndex;
-  stepPlan.writeIndex = writeIndex;
-  instance.stateWritten[writeIndex] = true;
-  instance.latestStateIndex = writeIndex;
-  instance.centerXZ = [motion.cellX * profile.cellSizeX, motion.cellZ * profile.cellSizeZ];
-  return stepPlan;
+  const ctx = waterInfo.context;
+  const invSpanX = ctx.extentXZ[0] > 1e-5 ? 1.0 / ctx.extentXZ[0] : 0.0;
+  const invSpanZ = ctx.extentXZ[1] > 1e-5 ? 1.0 / ctx.extentXZ[1] : 0.0;
+  return {
+    useWaterInfoFlag: invSpanX > 0.0 && invSpanZ > 0.0 ? 1.0 : 0.0,
+    zoneBounds: [ctx.centerXZ[0], ctx.centerXZ[1], invSpanX, invSpanZ],
+    zoneAxes: [1.0, 0.0, 0.0, 1.0],
+    zoneHeights: [ctx.groundYMinM, ctx.waterYMinM, ctx.waterYMaxM, Math.max(0.0, flatRestDepthM)],
+  };
 }
 
-function updateFieldUniformAndDirtyFlag(
-  instance: FluidInstanceState,
-  bedChanged: boolean,
-  normalHeightScale: number,
-  dryDepthM: number,
-  restDepthM: number,
-  cellSizeX: number,
-  cellSizeZ: number,
-  bedLevelOffsetY: number,
+function packRiverSourcesUniforms(
+  out: Float32Array,
+  sourceBase: number,
+  sources: readonly WaterFluidRiverEndpointInput[],
+  sourceCount: number,
 ): void {
-  instance.fieldSourceIndex = instance.latestStateIndex;
-  const isDirty = instance.stepCount > 0 || bedChanged || !instance.fieldValid;
-  instance.fieldDirty = isDirty;
-  if (!isDirty && !instance.bakeRequested) return;
-
-  const bed = instance.bed;
-  instance.fieldUniform.set([
-    instance.stateWritten[instance.fieldSourceIndex] ? 1 : 0,
-    normalHeightScale / (2 * cellSizeX),
-    normalHeightScale / (2 * cellSizeZ),
-    dryDepthM,
-    instance.centerXZ[0],
-    instance.centerXZ[1],
-    instance.extentXZ[0],
-    instance.extentXZ[1],
-    bed?.minX ?? 0,
-    bed?.minZ ?? 0,
-    bed?.invSpanX ?? 0,
-    bed?.invSpanZ ?? 0,
-    bed ? 1 : 0,
-    restDepthM,
-    bedLevelOffsetY,
-    0,
-  ]);
-}
-
-function buildFrameSolverProfile(
-  recipe: WaterFluidRecipe,
-  dt: number,
-  cellSizeX: number,
-  cellSizeZ: number,
-  bedLevelOffsetY: number,
-  surfaceLevelY: number,
-): SubstepSolverProfile {
-  const params = recipe.parameters;
-  const isRipple = recipe.solverMode === 'ripple';
-  const gravity = params.gravityMPerSecSquared;
-  return {
-    cellSizeX,
-    cellSizeZ,
-    dt,
-    gravityOverCellStep: (gravity * dt) / cellSizeX,
-    velocityRetention: isRipple
-      ? Math.sqrt(Math.min(Math.max(1 - params.rippleDamping, 0), 1))
-      : Math.exp(-params.fluidDampingPerSecond * dt),
-    maxVelocity: (0.25 * cellSizeX) / dt,
-    restDepthM: params.constantWaterDepthM,
-    dryDepthM: params.shallowEdgeLengthM,
-    depthCapM: cflDepthCap(gravity, dt, cellSizeX),
-    evaporationM: params.evaporationMPerSecond * dt,
-    fadeBackRatio: 1 - Math.exp(-params.shallowFadingBackPerSecond * dt),
-    foamInjection: !isRipple && recipe.shallowFoamEnabled ? params.shallowFoamInjection * dt : 0,
-    inverseFoamSpeed: 1 / params.shallowVelocityForFoamMPerSecond,
-    foamSlopeMinimum: params.shallowFoamSlopeMinimum,
-    inverseFoamSlopeRange: 1 / params.shallowFoamSlopeRange,
-    foamRetention: isRipple
-      ? Math.min(Math.max(params.rippleFoamDamping, 0), 1)
-      : Math.exp(-params.shallowFoamFadePerSecond * dt),
-    bedLevelOffsetY,
-    surfaceLevelY,
-  };
-}
-
-function buildGridSolverProfile(
-  grid: WaterFluidGrid,
-  cellSizeX: number,
-  cellSizeZ: number,
-  bedLevelOffsetY: number,
-): SubstepSolverProfile {
-  return {
-    cellSizeX,
-    cellSizeZ,
-    dt: grid.dt,
-    gravityOverCellStep: (grid.gravity * grid.dt) / cellSizeX,
-    velocityRetention: Math.exp(-grid.velocityLossPerSecond * grid.dt),
-    maxVelocity: Math.min(grid.maximumVelocity, (0.25 * cellSizeX) / grid.dt),
-    restDepthM: grid.restDepthM,
-    dryDepthM: grid.dryDepthM,
-    depthCapM: Math.min(grid.maximumDepthM, cflDepthCap(grid.gravity, grid.dt, cellSizeX)),
-    evaporationM: 0,
-    fadeBackRatio: 0,
-    foamInjection: grid.foamInjectionPerSecond * grid.dt,
-    inverseFoamSpeed: 1 / Math.max(grid.foamSpeed, 1e-6),
-    foamSlopeMinimum: grid.foamSlopeMinimum,
-    inverseFoamSlopeRange: 1 / Math.max(grid.foamSlopeRange, 1e-6),
-    foamRetention: Math.exp(-grid.foamLossPerSecond * grid.dt),
-    bedLevelOffsetY,
-    surfaceLevelY: grid.levelY,
-  };
-}
-
-function registerFluidShaders(
-  assets: KernelAssetApi,
-  isRasterMode: boolean,
-  rasterStateFormat: FluidStateFormat,
-  rasterFieldFormat: FluidStateFormat,
-): Result<Map<string, ShaderProgramId>, KernelError> {
-  const programs = new Map<string, ShaderProgramId>();
-  const specs = isRasterMode
-    ? ([
-        ['shallow', WGSL_SHALLOW_RASTER, [rasterStateFormat]],
-        ['field', WGSL_FIELD_RASTER, [rasterFieldFormat]],
-        ['bake', WGSL_BAKE_RASTER, [rasterFieldFormat, rasterFieldFormat]],
-      ] as const)
-    : ([
-        ['field', WGSL_FIELD_COMPUTE],
-        ['bake', WGSL_BAKE_COMPUTE],
-        ['shallow.rgba16float', buildShallowComputeWgsl('rgba16float')],
-        ['shallow.rgba32float', buildShallowComputeWgsl('rgba32float')],
-      ] as const);
-
-  for (const spec of specs) {
-    const label = `${WATER_FLUID_KERNEL_FEATURE}.${spec[0]}`;
-    const registered = assets.registerShaderProgram(
-      spec.length === 3
-        ? {
-            code: spec[1],
-            vertexEntryPoint: 'vs_fullscreen',
-            fragmentEntryPoint: 'fs_main',
-            layoutFamilyId: 0,
-            colorFormats: spec[2],
-            primitiveTopology: 'triangle-list',
-            label,
-          }
-        : { code: spec[1], computeEntryPoint: 'cs_main', layoutFamilyId: 0, label },
-    );
-    if (!registered.ok) {
-      for (const programId of programs.values()) assets.destroyShaderProgram(programId);
-      return registered;
-    }
-    programs.set(spec[0], registered.value);
+  for (let i = 0; i < sourceCount; i++) {
+    const src = sources[i];
+    if (!src) continue;
+    const yaw = src.yawRadians ?? 0.0;
+    const velXZ = src.velocityXZ ?? [0.0, 0.0];
+    const velMode = src.velocityMode === 'set' ? 2.0 : src.velocityMode === 'add' ? 1.0 : 0.0;
+    const offset = sourceBase + i * 12;
+    out[offset + 0] = src.centerXZ[0];
+    out[offset + 1] = src.centerXZ[1];
+    out[offset + 2] = Math.max(1e-4, src.halfWidthM);
+    out[offset + 3] = Math.max(1e-4, src.halfLengthM);
+    out[offset + 4] = Math.cos(yaw);
+    out[offset + 5] = Math.sin(yaw);
+    out[offset + 6] = src.kind === 'sink' ? 1.0 : 0.0;
+    out[offset + 7] = src.depthOrDrainKeep;
+    out[offset + 8] = velXZ[0];
+    out[offset + 9] = velXZ[1];
+    out[offset + 10] = velMode;
+    out[offset + 11] = 0.0;
   }
-  return ok(programs);
 }
 
-function createDisabledFluidHandle(): WaterFluidKernelFeatureHandle {
-  const reason = 'capability-unsupported' as const;
-  return {
-    mode: 'disabled',
-    feature: {
-      name: WATER_FLUID_KERNEL_FEATURE,
-      stage: 'before-shadow',
-      enabled: false,
-      install: () => ok(undefined),
-    },
-    setFrames: (frames, _bed, grids = []) => ({
-      accepted: [],
-      acceptedGrids: [],
-      refused: [
-        ...frames.map((frame) => ({ instanceId: frame.instance.instanceId, reason })),
-        ...grids.map((grid) => ({ instanceId: grid.id, reason })),
-      ],
-    }),
-    bake: () => undefined,
-    releaseBake: () => {},
-    field: () => undefined,
-    inspect: () => ({
-      mode: 'disabled',
-      stateFormat: 'none',
-      instances: 0,
-      bytes: 0,
-      stepsExecuted: 0,
-      impulsesQueued: 0,
-      impulsesDropped: 0,
-      restarts: 0,
-    }),
-    dispose: () => {},
-  };
-}
-
-function resetInstanceHistoryIfChanged(
-  instance: FluidInstanceState,
-  generation: number,
-  forceReset: boolean,
-  counters: { restarts: number },
+function writeSubstepUniformBuffer(
+  out: Float32Array,
+  frame: WaterFluidFrameInput,
+  prevCenterXZ: readonly [number, number],
+  unitShiftXZ: readonly [number, number],
+  simDt: number,
+  dxM: number,
+  passStage: 0 | 1,
+  stateValid: boolean,
+  referenceWaterYM: number,
+  bedPack: ReturnType<typeof packZoneBedFields>,
 ): void {
-  if (instance.generation === generation && !forceReset) return;
-  instance.generation = generation;
-  counters.restarts++;
-  instance.stateWritten = [false, false];
-  instance.queuedForceCount = 0;
-  instance.fieldValid = false;
-  instance.fieldDirty = true;
-  instance.disturbed = false;
-  instance.idleSeconds = 0;
+  out.fill(0);
+  const D = SHALLOW_WATER_BODY_SIM_DEFAULTS;
+  const gravity = frame.gravityMps2 ?? D.gravityMps2;
+  const dtOverDx = dxM > 1e-6 ? simDt / dxM : 0.0;
+
+  // [0..3] grid
+  out[0] = frame.centerXZ[0];
+  out[1] = frame.centerXZ[1];
+  out[2] = frame.extentXZ[0];
+  out[3] = frame.extentXZ[1];
+  // [4..7] prevGridAndShift
+  out[4] = prevCenterXZ[0];
+  out[5] = prevCenterXZ[1];
+  out[6] = unitShiftXZ[0];
+  out[7] = unitShiftXZ[1];
+  // [8..11] simCore
+  out[8] = simDt;
+  out[9] = dxM;
+  out[10] = dtOverDx;
+  out[11] = gravity;
+  // [12..15] simFlags
+  out[12] = passStage;
+  out[13] = stateValid ? 1.0 : 0.0;
+  out[14] = bedPack.useWaterInfoFlag;
+  out[15] = referenceWaterYM;
+  // [16..19] zoneBounds
+  out[16] = bedPack.zoneBounds[0];
+  out[17] = bedPack.zoneBounds[1];
+  out[18] = bedPack.zoneBounds[2];
+  out[19] = bedPack.zoneBounds[3];
+  // [20..23] zoneAxes
+  out[20] = bedPack.zoneAxes[0];
+  out[21] = bedPack.zoneAxes[1];
+  out[22] = bedPack.zoneAxes[2];
+  out[23] = bedPack.zoneAxes[3];
+  // [24..27] zoneHeights
+  out[24] = bedPack.zoneHeights[0];
+  out[25] = bedPack.zoneHeights[1];
+  out[26] = bedPack.zoneHeights[2];
+  out[27] = bedPack.zoneHeights[3];
+  // [28..31] physicsParams
+  out[28] = frame.manningFriction ?? D.manningFriction;
+  out[29] = frame.velocityDissipation ?? D.velocityDissipation;
+  out[30] = frame.maxVelocityMps ?? D.maxVelocityMps;
+  out[31] = frame.maxDepthM ?? D.maxDepthM;
+  // [32..35] depthParams (shallow-water depth update radial sponge UnitSpaceFalloffStart = 0.499)
+  out[32] = D.integrationDepthMaxVelocityMps;
+  out[33] = D.fadeOutShallowStartDxFactor;
+  out[34] = D.fadeOutShallowSpeedMps;
+  out[35] = D.unitSpaceRadialFalloffStart;
+  // [36..39] foamAndFade
+  out[36] = frame.foamStrength ?? D.foamStrength;
+  out[37] = frame.foamDamping ?? D.foamDamping;
+  out[38] = D.foamHeightOffsetM;
+  out[39] = frame.secondsUntilDestroyed ?? 15.0;
+  // [40..43] collisionParams
+  out[40] = D.sdfSoftCollisionFalloffM;
+  out[41] = D.colliderMinRelativeSpeedMps;
+  out[42] = D.impactSoftCollisionFalloffRatio;
+  out[43] = D.flowVelocityForceGain;
+
+  const colliders = frame.colliders ?? [];
+  const impacts = frame.impacts ?? [];
+  const sources = frame.riverEndpoints ?? [];
+  const colliderCount = Math.min(colliders.length, MAX_SHADER_COLLIDERS);
+  const impactCount = Math.min(impacts.length, MAX_SHADER_IMPACTS);
+  const sourceCount = Math.min(sources.length, MAX_SHADER_SOURCES);
+
+  // [44..47] counts
+  out[44] = colliderCount;
+  out[45] = impactCount;
+  out[46] = sourceCount;
+  out[47] = D.borderWidthCells;
+
+  // [48..239] colliders (12 * 16 floats) and [240..367] impacts (16 * 8 floats)
+  packCollidersAndImpactsUniforms(out, 48, 240, colliders, colliderCount, impacts, impactCount);
+
+  // [368..463] river sources/sinks (8 * 12 floats)
+  packRiverSourcesUniforms(out, 368, sources, sourceCount);
 }
 
-function updateInstanceBedBinding(
-  instance: FluidInstanceState,
-  nextBed: WaterInfoBed | undefined,
+function packCollidersAndImpactsUniforms(
+  out: Float32Array,
+  colliderBase: number,
+  impactBase: number,
+  colliders: readonly WaterFluidColliderInput[],
+  colliderCount: number,
+  impacts: readonly WaterFluidImpactInput[],
+  impactCount: number,
+): void {
+  for (let i = 0; i < colliderCount; i++) {
+    const col = colliders[i];
+    if (!col) continue;
+    const shapeCode = normalizeShapeCode(col.shape);
+    const weight = col.weight ?? 1.0;
+    const quat = col.rotationQuat ?? [0, 0, 0, 1];
+    const vel = col.velocityMps ?? [0, 0, 0];
+    const radius = Math.max(1e-4, col.radiusM ?? 0.5);
+    const halfHeight = Math.max(0.0, col.halfHeightM ?? 0.5);
+    const halfExt = col.halfExtentsM ?? [radius, halfHeight, radius];
+
+    const offset = colliderBase + i * 16;
+    out[offset + 0] = col.positionM[0];
+    out[offset + 1] = col.positionM[1];
+    out[offset + 2] = col.positionM[2];
+    out[offset + 3] = shapeCode;
+    out[offset + 4] = shapeCode === 2 ? Math.max(1e-4, halfExt[0]) : radius;
+    out[offset + 5] =
+      shapeCode === 0 ? radius : shapeCode === 1 ? halfHeight : Math.max(1e-4, halfExt[1]);
+    out[offset + 6] = shapeCode === 2 ? Math.max(1e-4, halfExt[2]) : radius;
+    out[offset + 7] = weight;
+    out[offset + 8] = quat[0];
+    out[offset + 9] = quat[1];
+    out[offset + 10] = quat[2];
+    out[offset + 11] = quat[3];
+    out[offset + 12] = vel[0];
+    out[offset + 13] = vel[1];
+    out[offset + 14] = vel[2];
+    out[offset + 15] = 0.0;
+  }
+
+  for (let i = 0; i < impactCount; i++) {
+    const imp = impacts[i];
+    if (!imp) continue;
+    const vel = imp.velocityMps ?? [0, 0, 0];
+    const offset = impactBase + i * 8;
+    out[offset + 0] = imp.positionM[0];
+    out[offset + 1] = imp.positionM[1];
+    out[offset + 2] = imp.positionM[2];
+    out[offset + 3] = Math.max(0.0, imp.radiusM);
+    out[offset + 4] = vel[0];
+    out[offset + 5] = vel[1];
+    out[offset + 6] = vel[2];
+    out[offset + 7] = Math.max(0.0, imp.foamBoost ?? 0.0);
+  }
+}
+
+function writeFieldUniformBuffer(
+  out: Float32Array,
+  frame: WaterFluidFrameInput,
+  widthPx: number,
+  heightPx: number,
+  stateValid: boolean,
+  referenceWaterYM: number,
+  bedPack: ReturnType<typeof packZoneBedFields>,
+  outputMode: 0 | 1,
+): void {
+  out.fill(0);
+  const D = SHALLOW_WATER_BODY_SIM_DEFAULTS;
+  const dxX = frame.extentXZ[0] / Math.max(1, widthPx);
+  const dxZ = frame.extentXZ[1] / Math.max(1, heightPx);
+
+  out[0] = stateValid ? 1.0 : 0.0;
+  out[1] = dxX;
+  out[2] = dxZ;
+  out[3] = bedPack.useWaterInfoFlag;
+
+  out[4] = frame.centerXZ[0];
+  out[5] = frame.centerXZ[1];
+  out[6] = frame.extentXZ[0];
+  out[7] = frame.extentXZ[1];
+
+  out[8] = bedPack.zoneBounds[0];
+  out[9] = bedPack.zoneBounds[1];
+  out[10] = bedPack.zoneBounds[2];
+  out[11] = bedPack.zoneBounds[3];
+
+  out[12] = bedPack.zoneAxes[0];
+  out[13] = bedPack.zoneAxes[1];
+  out[14] = bedPack.zoneAxes[2];
+  out[15] = bedPack.zoneAxes[3];
+
+  out[16] = bedPack.zoneHeights[0];
+  out[17] = bedPack.zoneHeights[1];
+  out[18] = bedPack.zoneHeights[2];
+  out[19] = bedPack.zoneHeights[3];
+
+  out[20] = referenceWaterYM;
+  out[21] = frame.smoothingHeightCutoffM ?? D.renderSmoothingHeightCutoffM;
+  out[22] = D.maxFluidDisplacementM;
+  out[23] = outputMode;
+
+  out[24] = D.sdfSoftCollisionFalloffM;
+  out[25] = D.colliderMinRelativeSpeedMps;
+  out[26] = D.impactSoftCollisionFalloffRatio;
+  out[27] = frame.maxVelocityMps ?? D.maxVelocityMps;
+
+  const colliders = frame.colliders ?? [];
+  const impacts = frame.impacts ?? [];
+  const colliderCount = Math.min(colliders.length, MAX_SHADER_COLLIDERS);
+  const impactCount = Math.min(impacts.length, MAX_SHADER_IMPACTS);
+
+  out[28] = colliderCount;
+  out[29] = impactCount;
+  out[30] = 0.0;
+  out[31] = D.borderWidthCells;
+
+  packCollidersAndImpactsUniforms(out, 32, 224, colliders, colliderCount, impacts, impactCount);
+}
+
+function isCubeFaceCaptureSubView(
+  frame: KernelStandardPipelineFrame | undefined,
+  cam:
+    | {
+        readonly tonemap?: string;
+        readonly fxaa?: boolean;
+        readonly viewHistoryKey?: string;
+      }
+    | undefined,
 ): boolean {
-  const prev = instance.bed;
-  const changed =
-    prev?.texture !== nextBed?.texture ||
-    prev?.levelY !== nextBed?.levelY ||
-    prev?.minX !== nextBed?.minX ||
-    prev?.minZ !== nextBed?.minZ;
-  instance.bed = nextBed;
-  return changed;
+  if ((frame?.outputColorLayer ?? 0) > 0) {
+    return true;
+  }
+  return (
+    frame?.outputTextureId !== undefined &&
+    cam?.tonemap === 'none' &&
+    cam?.fxaa === false &&
+    cam?.viewHistoryKey === undefined
+  );
+}
+
+function isReflectionCaptureSubView(frame: KernelStandardPipelineFrame | undefined): boolean {
+  const cam = frame?.camera as
+    | {
+        readonly fogStartsAtMirror?: boolean;
+        readonly planarPrefilter?: unknown;
+        readonly tonemap?: string;
+        readonly fxaa?: boolean;
+        readonly viewHistoryKey?: string;
+      }
+    | undefined;
+  if (cam?.fogStartsAtMirror === true || cam?.planarPrefilter !== undefined) {
+    return true;
+  }
+  return isCubeFaceCaptureSubView(frame, cam);
 }
 
 export function createWaterFluidKernelFeature(
   assets: KernelAssetApi,
   options: WaterFluidKernelFeatureOptions = {},
 ): Result<WaterFluidKernelFeatureHandle, KernelError> {
+  const featureName = options.name ?? WATER_FLUID_KERNEL_FEATURE;
+  const stage: KernelRenderFeatureStage = options.stage ?? 'before-shadow';
+  const afterPeers = options.after ?? [WATER_INFO_KERNEL_FEATURE];
   const mode = resolveWaterFluidExecutionMode(options);
-  if (mode === 'disabled') return ok(createDisabledFluidHandle());
+  const supported = mode !== 'disabled';
+  const isComputeMode = mode === 'compute';
+  const rgba32Renderable = options.rgba32floatRenderable === true;
+  const stateFormat: WaterFluidStateFormat =
+    isComputeMode || rgba32Renderable ? 'rgba32float' : 'rgba16float';
+  const supportsBake32 = isComputeMode || rgba32Renderable;
+  const targetUsage = isComputeMode ? COMPUTE_TARGET_USAGE : RASTER_TARGET_USAGE;
 
-  const isRasterMode = mode === 'raster';
-  const textureUsage = isRasterMode ? TEXTURE_USAGE_RASTER : TEXTURE_USAGE_COMPUTE;
-  const rasterStateFormat: FluidStateFormat =
-    options.rgba32floatRenderable === true ? 'rgba32float' : 'rgba16float';
-  const rasterFieldFormat: FluidStateFormat =
-    options.rgba16floatRenderable === false && options.rgba32floatRenderable === true
-      ? 'rgba32float'
-      : 'rgba16float';
-  const effectiveStateFormat = (requested: FluidStateFormat): FluidStateFormat =>
-    isRasterMode ? rasterStateFormat : requested;
-  const fieldTextureFormatCode: TextureFormatCode =
-    isRasterMode && rasterFieldFormat === 'rgba32float'
-      ? TEXTURE_FORMAT_RGBA32_FLOAT
-      : TEXTURE_FORMAT_RGBA16_FLOAT;
-
-  const registeredPrograms = registerFluidShaders(
-    assets,
-    isRasterMode,
-    rasterStateFormat,
-    rasterFieldFormat,
+  const maxInstances = Math.max(
+    1,
+    Math.min(8, Math.trunc(options.maxInstances ?? DEFAULT_MAX_FLUID_INSTANCES)),
   );
-  if (!registeredPrograms.ok) return registeredPrograms;
-  const programs = registeredPrograms.value;
-  const getShaderProgram = (key: string): ShaderProgramId => programs.get(key) as ShaderProgramId;
+  const maxSubsteps = Math.max(
+    1,
+    Math.min(8, Math.trunc(options.maxSubstepsPerFrame ?? DEFAULT_MAX_FLUID_SUBSTEPS_PER_FRAME)),
+  );
 
-  const instances = new Map<string, FluidInstanceState>();
-  const instancesBySlot: (FluidInstanceState | undefined)[] = [
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-  ];
-  const counters = { steps: 0, queued: 0, dropped: 0, restarts: 0 };
+  let boundNativeDevice: unknown = assets.nativeGpuDevice?.();
+  let compiledShaders: CompiledFluidShaders | undefined;
+  let idleBedTextureId: TextureId | undefined;
+  let scheduledSlotCount = 0;
+  let totalSubstepsDispatched = 0;
 
-  const releaseBakeTextures = (instance: FluidInstanceState): void => {
-    if (!instance.bakeTextures) return;
-    assets.destroyTexture(instance.bakeTextures.grid);
-    assets.destroyTexture(instance.bakeTextures.normal);
-    delete instance.bakeTextures;
-    instance.bakeRequested = false;
+  const instancesByKey = new Map<string, PersistentFluidInstanceState>();
+  const instancesByBodyGuid = new Map<string, PersistentFluidInstanceState>();
+  const executionSlots = Array.from({ length: maxInstances }, () =>
+    createExecutionSlot(maxSubsteps),
+  );
+
+  const clearSlotBindings = (): void => {
+    for (const slot of executionSlots) {
+      slot.boundInstance = undefined;
+      slot.bedTextureId = undefined;
+      slot.scheduledSubsteps = 0;
+      slot.needsSubsteps = false;
+      slot.needsNormalField = false;
+      slot.needsVelocityField = false;
+      slot.needsBakeFormat = undefined;
+    }
+    scheduledSlotCount = 0;
   };
 
-  const releaseInstance = (instance: FluidInstanceState): void => {
-    releaseBakeTextures(instance);
-    assets.destroyTexture(instance.states[0]);
-    assets.destroyTexture(instance.states[1]);
-    assets.destroyTexture(instance.field);
-    instancesBySlot[instance.slot] = undefined;
+  const destroyInstanceTextures = (
+    inst: PersistentFluidInstanceState,
+    onLiveDevice: boolean,
+  ): void => {
+    if (!onLiveDevice) return;
+    assets.destroyTexture(inst.stateATexture);
+    assets.destroyTexture(inst.stateBTexture);
+    assets.destroyTexture(inst.normalRtTexture);
+    if (inst.velocityRtTexture !== undefined) {
+      assets.destroyTexture(inst.velocityRtTexture);
+    }
+    if (inst.bakeGridTexture !== undefined) {
+      assets.destroyTexture(inst.bakeGridTexture);
+    }
+    if (inst.bakeNormalTexture !== undefined) {
+      assets.destroyTexture(inst.bakeNormalTexture);
+    }
   };
 
-  const allocateInstance = (
-    slot: number,
-    format: FluidStateFormat,
-    width: number,
-    height: number,
-  ): FluidInstanceState | undefined => {
-    const stateCode =
-      format === 'rgba32float' ? TEXTURE_FORMAT_RGBA32_FLOAT : TEXTURE_FORMAT_RGBA16_FLOAT;
-    const created = createFluidTextures(assets, width, height, textureUsage, [
-      [`${WATER_FLUID_KERNEL_FEATURE}.${slot}.state0`, stateCode],
-      [`${WATER_FLUID_KERNEL_FEATURE}.${slot}.state1`, stateCode],
-      [`${WATER_FLUID_KERNEL_FEATURE}.${slot}.field`, fieldTextureFormatCode],
-    ]);
-    if (!created) return undefined;
-    const fieldUniform = new Float32Array(16);
-    return {
-      slot,
-      format,
-      width,
-      height,
-      states: [created[0] as TextureId, created[1] as TextureId],
-      field: created[2] as TextureId,
-      isGridMode: false,
-      bakeRequested: false,
-      generation: -1,
-      bodyGuid: '',
-      stateWritten: [false, false],
-      latestStateIndex: 0,
-      centerXZ: [0, 0],
-      extentXZ: [1, 1],
-      plannedSteps: [],
+  const destroyDynamicInstancesAndIdleBed = (onLiveDevice: boolean): void => {
+    clearSlotBindings();
+    for (const inst of instancesByKey.values()) {
+      destroyInstanceTextures(inst, onLiveDevice);
+    }
+    instancesByKey.clear();
+    instancesByBodyGuid.clear();
+    if (idleBedTextureId !== undefined) {
+      if (onLiveDevice) {
+        assets.destroyTexture(idleBedTextureId);
+      }
+      idleBedTextureId = undefined;
+    }
+  };
+
+  const destroyCompiledShaders = (onLiveDevice: boolean): void => {
+    if (compiledShaders === undefined) return;
+    if (onLiveDevice) {
+      assets.destroyShaderProgram?.(compiledShaders.substepShader);
+      assets.destroyShaderProgram?.(compiledShaders.fieldShader);
+      assets.destroyShaderProgram?.(compiledShaders.bakeShader16);
+      if (compiledShaders.bakeShader32 !== compiledShaders.bakeShader16) {
+        assets.destroyShaderProgram?.(compiledShaders.bakeShader32);
+      }
+    }
+    compiledShaders = undefined;
+  };
+
+  const syncDeviceIdentity = (): void => {
+    const currentDevice = assets.nativeGpuDevice?.();
+    if (currentDevice === boundNativeDevice) return;
+    boundNativeDevice = currentDevice;
+    // Previous GPU handles belong to the lost device; drop references without double-destroying
+    destroyDynamicInstancesAndIdleBed(false);
+    destroyCompiledShaders(false);
+  };
+
+  const ensureCompiledShaders = (): Result<CompiledFluidShaders, KernelError> => {
+    if (compiledShaders !== undefined) return ok(compiledShaders);
+    const sources = buildFluidShaderSources(stateFormat);
+    const createdIds: ShaderProgramId[] = [];
+    const rollback = () => {
+      for (const id of createdIds) assets.destroyShaderProgram?.(id);
+    };
+
+    const substepRes = isComputeMode
+      ? assets.registerShaderProgram({
+          code: sources.computeSubstepWgsl,
+          computeEntryPoint: 'cs_main',
+          layoutFamilyId: 0,
+          label: `${featureName}.substep.compute.${stateFormat}`,
+        })
+      : assets.registerShaderProgram({
+          code: sources.rasterSubstepWgsl,
+          vertexEntryPoint: 'vs_fullscreen',
+          fragmentEntryPoint: 'fs_main',
+          layoutFamilyId: 0,
+          colorFormats: [stateFormat],
+          sampleCount: 1,
+          cullMode: 'none',
+          primitiveTopology: 'triangle-list',
+          label: `${featureName}.substep.raster.${stateFormat}`,
+        });
+    if (!substepRes.ok) return substepRes;
+    createdIds.push(substepRes.value);
+
+    const fieldRes = isComputeMode
+      ? assets.registerShaderProgram({
+          code: sources.computeFieldWgsl,
+          computeEntryPoint: 'cs_main',
+          layoutFamilyId: 0,
+          label: `${featureName}.field.compute.rgba16float`,
+        })
+      : assets.registerShaderProgram({
+          code: sources.rasterFieldWgsl,
+          vertexEntryPoint: 'vs_fullscreen',
+          fragmentEntryPoint: 'fs_main',
+          layoutFamilyId: 0,
+          colorFormats: ['rgba16float'],
+          sampleCount: 1,
+          cullMode: 'none',
+          primitiveTopology: 'triangle-list',
+          label: `${featureName}.field.raster.rgba16float`,
+        });
+    if (!fieldRes.ok) {
+      rollback();
+      return fieldRes;
+    }
+    createdIds.push(fieldRes.value);
+
+    const bake16Res = isComputeMode
+      ? assets.registerShaderProgram({
+          code: sources.computeBake16Wgsl,
+          computeEntryPoint: 'cs_main',
+          layoutFamilyId: 0,
+          label: `${featureName}.bake.compute.rgba16float`,
+        })
+      : assets.registerShaderProgram({
+          code: sources.rasterBakeWgsl,
+          vertexEntryPoint: 'vs_fullscreen',
+          fragmentEntryPoint: 'fs_main',
+          layoutFamilyId: 0,
+          colorFormats: ['rgba16float', 'rgba16float'],
+          sampleCount: 1,
+          cullMode: 'none',
+          primitiveTopology: 'triangle-list',
+          label: `${featureName}.bake.raster.rgba16float`,
+        });
+    if (!bake16Res.ok) {
+      rollback();
+      return bake16Res;
+    }
+    createdIds.push(bake16Res.value);
+
+    let bakeShader32 = bake16Res.value;
+    if (supportsBake32) {
+      const bake32Res = isComputeMode
+        ? assets.registerShaderProgram({
+            code: sources.computeBake32Wgsl,
+            computeEntryPoint: 'cs_main',
+            layoutFamilyId: 0,
+            label: `${featureName}.bake.compute.rgba32float`,
+          })
+        : assets.registerShaderProgram({
+            code: sources.rasterBakeWgsl,
+            vertexEntryPoint: 'vs_fullscreen',
+            fragmentEntryPoint: 'fs_main',
+            layoutFamilyId: 0,
+            colorFormats: ['rgba32float', 'rgba32float'],
+            sampleCount: 1,
+            cullMode: 'none',
+            primitiveTopology: 'triangle-list',
+            label: `${featureName}.bake.raster.rgba32float`,
+          });
+      if (!bake32Res.ok) {
+        rollback();
+        return bake32Res;
+      }
+      createdIds.push(bake32Res.value);
+      bakeShader32 = bake32Res.value;
+    }
+
+    compiledShaders = {
+      substepShader: substepRes.value,
+      fieldShader: fieldRes.value,
+      bakeShader16: bake16Res.value,
+      bakeShader32,
+    };
+    return ok(compiledShaders);
+  };
+
+  const ensureIdleBedTexture = (): Result<TextureId, KernelError> => {
+    if (idleBedTextureId !== undefined) return ok(idleBedTextureId);
+    const created = assets.createTexture({
+      width: 1,
+      height: 1,
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      usage: IDLE_BED_USAGE,
+      label: `${featureName}.idle-bed`,
+    });
+    if (!created.ok) return created;
+    idleBedTextureId = created.value;
+    return ok(idleBedTextureId);
+  };
+
+  const createBakeTexturePair = (
+    key: string,
+    widthPx: number,
+    heightPx: number,
+    bakeFormat: WaterFluidBakeFormat,
+  ): Result<
+    { readonly bakeGridTexture: TextureId; readonly bakeNormalTexture: TextureId },
+    KernelError
+  > => {
+    const fmtCode = toFormatCode(bakeFormat);
+    const gRes = assets.createTexture({
+      width: widthPx,
+      height: heightPx,
+      format: fmtCode,
+      usage: targetUsage,
+      label: `${featureName}.bake-grid.${key}`,
+    });
+    if (!gRes.ok) return gRes;
+    const nRes = assets.createTexture({
+      width: widthPx,
+      height: heightPx,
+      format: fmtCode,
+      usage: targetUsage,
+      label: `${featureName}.bake-normal.${key}`,
+    });
+    if (!nRes.ok) {
+      assets.destroyTexture(gRes.value);
+      return nRes;
+    }
+    return ok({ bakeGridTexture: gRes.value, bakeNormalTexture: nRes.value });
+  };
+
+  const syncExistingInstanceVelocityRt = (
+    existing: PersistentFluidInstanceState,
+    key: string,
+    widthPx: number,
+    heightPx: number,
+    wantVelocityRt: boolean,
+  ): Result<void, KernelError> => {
+    if (wantVelocityRt && existing.velocityRtTexture === undefined) {
+      const velRes = assets.createTexture({
+        width: widthPx,
+        height: heightPx,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage: targetUsage,
+        label: `${featureName}.velocity-rt.${key}`,
+      });
+      if (!velRes.ok) return velRes;
+      existing.velocityRtTexture = velRes.value;
+    } else if (!wantVelocityRt && existing.velocityRtTexture !== undefined) {
+      assets.destroyTexture(existing.velocityRtTexture);
+      existing.velocityRtTexture = undefined;
+    }
+    return ok(undefined);
+  };
+
+  const syncExistingInstanceBakeTextures = (
+    existing: PersistentFluidInstanceState,
+    key: string,
+    widthPx: number,
+    heightPx: number,
+    wantBakeFormat: WaterFluidBakeFormat | undefined,
+  ): Result<void, KernelError> => {
+    if (wantBakeFormat === undefined) return ok(undefined);
+    if (
+      existing.bakeGridTexture !== undefined &&
+      existing.bakeNormalTexture !== undefined &&
+      existing.bakeFormat === wantBakeFormat
+    ) {
+      return ok(undefined);
+    }
+    if (existing.bakeGridTexture !== undefined) assets.destroyTexture(existing.bakeGridTexture);
+    if (existing.bakeNormalTexture !== undefined) assets.destroyTexture(existing.bakeNormalTexture);
+    existing.bakeGridTexture = undefined;
+    existing.bakeNormalTexture = undefined;
+
+    const bakeRes = createBakeTexturePair(key, widthPx, heightPx, wantBakeFormat);
+    if (!bakeRes.ok) return bakeRes;
+    existing.bakeFormat = wantBakeFormat;
+    existing.bakeGridTexture = bakeRes.value.bakeGridTexture;
+    existing.bakeNormalTexture = bakeRes.value.bakeNormalTexture;
+    return ok(undefined);
+  };
+
+  const createFreshInstanceState = (
+    frame: WaterFluidFrameInput,
+    widthPx: number,
+    heightPx: number,
+    resetRev: number,
+    wantVelocityRt: boolean,
+    wantBakeFormat: WaterFluidBakeFormat | undefined,
+  ): Result<PersistentFluidInstanceState, KernelError> => {
+    const createdTextures: TextureId[] = [];
+    const rollback = (): void => {
+      for (const id of createdTextures) assets.destroyTexture(id);
+    };
+
+    const stateFmtCode = toFormatCode(stateFormat);
+    const stateARes = assets.createTexture({
+      width: widthPx,
+      height: heightPx,
+      format: stateFmtCode,
+      usage: targetUsage,
+      label: `${featureName}.state-a.${frame.key}`,
+    });
+    if (!stateARes.ok) return stateARes;
+    createdTextures.push(stateARes.value);
+
+    const stateBRes = assets.createTexture({
+      width: widthPx,
+      height: heightPx,
+      format: stateFmtCode,
+      usage: targetUsage,
+      label: `${featureName}.state-b.${frame.key}`,
+    });
+    if (!stateBRes.ok) {
+      rollback();
+      return stateBRes;
+    }
+    createdTextures.push(stateBRes.value);
+
+    const normalRtRes = assets.createTexture({
+      width: widthPx,
+      height: heightPx,
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      usage: targetUsage,
+      label: `${featureName}.normal-rt.${frame.key}`,
+    });
+    if (!normalRtRes.ok) {
+      rollback();
+      return normalRtRes;
+    }
+    createdTextures.push(normalRtRes.value);
+
+    let velocityRtTexture: TextureId | undefined;
+    if (wantVelocityRt) {
+      const velRes = assets.createTexture({
+        width: widthPx,
+        height: heightPx,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage: targetUsage,
+        label: `${featureName}.velocity-rt.${frame.key}`,
+      });
+      if (!velRes.ok) {
+        rollback();
+        return velRes;
+      }
+      velocityRtTexture = velRes.value;
+      createdTextures.push(velocityRtTexture);
+    }
+
+    let bakeGridTexture: TextureId | undefined;
+    let bakeNormalTexture: TextureId | undefined;
+    if (wantBakeFormat !== undefined) {
+      const bakeRes = createBakeTexturePair(frame.key, widthPx, heightPx, wantBakeFormat);
+      if (!bakeRes.ok) {
+        rollback();
+        return bakeRes;
+      }
+      bakeGridTexture = bakeRes.value.bakeGridTexture;
+      bakeNormalTexture = bakeRes.value.bakeNormalTexture;
+    }
+
+    const created: PersistentFluidInstanceState = {
+      key: frame.key,
+      bodyGuid: frame.bodyGuid,
+      widthPx,
+      heightPx,
+      stateFormat,
+      stateATexture: stateARes.value,
+      stateBTexture: stateBRes.value,
+      normalRtTexture: normalRtRes.value,
+      velocityRtTexture,
+      bakeFormat: wantBakeFormat,
+      bakeGridTexture,
+      bakeNormalTexture,
+      centerXZ: [frame.centerXZ[0], frame.centerXZ[1]],
+      extentXZ: [frame.extentXZ[0], frame.extentXZ[1]],
+      referenceWaterYM: frame.referenceWaterYM ?? 0.0,
+      resetRevision: resetRev,
+      hasCommittedState: false,
+      committedUseWaterInfo: false,
+      hasValidField: false,
+      hasValidBake: false,
       stepCount: 0,
-      queuedForces: new Float32Array(MAX_WATER_FLUID_IMPULSES * 8),
-      queuedForceCount: 0,
-      fieldSourceIndex: 0,
-      fieldUniform,
-      fieldUniformBytes: new Uint8Array(fieldUniform.buffer),
-      fieldDirty: true,
-      fieldValid: false,
-      disturbed: false,
-      idleSeconds: 0,
+    };
+    instancesByKey.set(frame.key, created);
+    return ok(created);
+  };
+
+  const ensureInstanceState = (
+    frame: WaterFluidFrameInput,
+    widthPx: number,
+    heightPx: number,
+    wantVelocityRt: boolean,
+    wantBakeFormat: WaterFluidBakeFormat | undefined,
+  ): Result<PersistentFluidInstanceState, KernelError> => {
+    const existing = instancesByKey.get(frame.key);
+    const resetRev = (frame.resetRevision ?? 0) >>> 0;
+
+    if (
+      existing !== undefined &&
+      existing.widthPx === widthPx &&
+      existing.heightPx === heightPx &&
+      existing.stateFormat === stateFormat
+    ) {
+      if (existing.resetRevision !== resetRev) {
+        existing.resetRevision = resetRev;
+        existing.hasCommittedState = false;
+      }
+      const velRes = syncExistingInstanceVelocityRt(
+        existing,
+        frame.key,
+        widthPx,
+        heightPx,
+        wantVelocityRt,
+      );
+      if (!velRes.ok) return velRes;
+      const bakeRes = syncExistingInstanceBakeTextures(
+        existing,
+        frame.key,
+        widthPx,
+        heightPx,
+        wantBakeFormat,
+      );
+      if (!bakeRes.ok) return bakeRes;
+      return ok(existing);
+    }
+
+    if (existing !== undefined) {
+      destroyInstanceTextures(existing, true);
+      instancesByKey.delete(frame.key);
+    }
+
+    return createFreshInstanceState(
+      frame,
+      widthPx,
+      heightPx,
+      resetRev,
+      wantVelocityRt,
+      wantBakeFormat,
+    );
+  };
+
+  const installSlotGraphPasses = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    slotIndex: number,
+  ): Result<void, KernelError> => {
+    const slot = executionSlots[slotIndex];
+    if (!slot) return ok(undefined);
+    const prefix = `${featureName}.slot${slotIndex}`;
+    const clearColor: readonly [number, number, number, number] = [0, 0, 0, 0];
+
+    const stateARes = builder.importTexture(
+      `${prefix}.state-a`,
+      { format: stateFormat },
+      () => slot.boundInstance?.stateATexture ?? (0 as TextureId),
+    );
+    if (!stateARes.ok) return stateARes;
+
+    const stateBRes = builder.importTexture(
+      `${prefix}.state-b`,
+      { format: stateFormat },
+      () => slot.boundInstance?.stateBTexture ?? (0 as TextureId),
+    );
+    if (!stateBRes.ok) return stateBRes;
+
+    const bedRes = builder.importTexture(
+      `${prefix}.bed`,
+      { format: 'rgba16float' },
+      () => slot.bedTextureId ?? idleBedTextureId ?? (0 as TextureId),
+    );
+    if (!bedRes.ok) return bedRes;
+
+    const normalRtRes = builder.importTexture(
+      `${prefix}.normal-rt`,
+      { format: 'rgba16float' },
+      () => slot.boundInstance?.normalRtTexture ?? (0 as TextureId),
+    );
+    if (!normalRtRes.ok) return normalRtRes;
+
+    const velocityRtRes = builder.importTexture(
+      `${prefix}.velocity-rt`,
+      { format: 'rgba16float' },
+      () =>
+        slot.boundInstance?.velocityRtTexture ??
+        slot.boundInstance?.normalRtTexture ??
+        (0 as TextureId),
+    );
+    if (!velocityRtRes.ok) return velocityRtRes;
+
+    const stateATex = stateARes.value;
+    const stateBTex = stateBRes.value;
+    const bedTex = bedRes.value;
+    const normalRtTex = normalRtRes.value;
+    const velocityRtTex = velocityRtRes.value;
+
+    const addSingleSubstepStagePass = (
+      passName: string,
+      readState: KernelGraphTextureHandle,
+      writeState: KernelGraphTextureHandle,
+      getUniformBytes: () => Uint8Array,
+      isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+      onComplete?: () => void,
+    ): Result<void, KernelError> => {
+      let bindingSet: BindingSetId = 0 as BindingSetId;
+      let slice = { offset: 0, length: 0 };
+
+      if (isComputeMode) {
+        return builder.addComputePass(passName, {
+          textureReads: [readState, bedTex],
+          textureWrites: [writeState],
+          when: isActive,
+          prepare: (frame, res: KernelGraphFrameResources) => {
+            bindingSet = 0 as BindingSetId;
+            if (!isActive(frame) || compiledShaders === undefined) return;
+            slice = res.writeUniform(getUniformBytes());
+            const sb = res.beginBindingSet().bindUniformSlice(0, slice.offset, slice.length);
+            res.bindTexture(sb, 1, readState);
+            res.bindTexture(sb, 2, writeState);
+            res.bindTexture(sb, 3, bedTex);
+            bindingSet = sb.finish();
+          },
+          encode: (pass, frame) => {
+            const inst = slot.boundInstance;
+            if (!isActive(frame) || !inst || !bindingSet || !compiledShaders) return;
+            const gx = Math.ceil(inst.widthPx / COMPUTE_WORKGROUP_SIZE);
+            const gy = Math.ceil(inst.heightPx / COMPUTE_WORKGROUP_SIZE);
+            pass.dispatch(
+              compiledShaders.substepShader,
+              bindingSet,
+              slice.offset,
+              slice.length,
+              gx,
+              gy,
+              1,
+            );
+            onComplete?.();
+          },
+        });
+      }
+
+      return builder.addRasterPass(passName, {
+        reads: [readState, bedTex],
+        colorAttachments: [{ target: writeState, loadOp: 'clear', storeOp: 'store', clearColor }],
+        when: isActive,
+        prepare: (frame, res: KernelGraphFrameResources) => {
+          bindingSet = 0 as BindingSetId;
+          if (!isActive(frame) || compiledShaders === undefined) return;
+          slice = res.writeUniform(getUniformBytes());
+          const sb = res.beginBindingSet().bindUniformSlice(0, slice.offset, slice.length);
+          res.bindTexture(sb, 1, readState);
+          res.bindTexture(sb, 2, bedTex);
+          bindingSet = sb.finish();
+        },
+        encode: (pass, frame) => {
+          const inst = slot.boundInstance;
+          if (!isActive(frame) || !inst || !bindingSet || !compiledShaders) return;
+          pass.setViewport(0, 0, inst.widthPx, inst.heightPx, 0, 1);
+          pass.setScissor(0, 0, inst.widthPx, inst.heightPx);
+          pass.drawFullscreen(
+            compiledShaders.substepShader,
+            bindingSet,
+            slice.offset,
+            slice.length,
+          );
+          onComplete?.();
+        },
+      });
+    };
+
+    for (let subIdx = 0; subIdx < maxSubsteps; subIdx++) {
+      const pair = slot.substepUniforms[subIdx];
+      if (!pair) continue;
+      const isSubstepActive = (frame?: KernelStandardPipelineFrame) =>
+        !isReflectionCaptureSubView(frame) &&
+        !handle.disposed &&
+        slot.boundInstance !== undefined &&
+        slot.needsSubsteps &&
+        subIdx < slot.scheduledSubsteps &&
+        compiledShaders !== undefined;
+
+      // Pass A: stateA -> stateB (SimStage[3..7] PreSim + OverlapDistribute + Bicubic Advect + FoamSpread)
+      const passARes = addSingleSubstepStagePass(
+        `${prefix}.sub${subIdx}.presim-advect`,
+        stateATex,
+        stateBTex,
+        () => pair.pass0Bytes,
+        isSubstepActive,
+      );
+      if (!passARes.ok) return passARes;
+
+      // Pass B: stateB -> stateA (SimStage[8..10] ExtrapolateHeight + MAC UpdateVelocity + UpdateDepth)
+      const passBRes = addSingleSubstepStagePass(
+        `${prefix}.sub${subIdx}.momentum-depth`,
+        stateBTex,
+        stateATex,
+        () => pair.pass1Bytes,
+        isSubstepActive,
+        () => {
+          if (slot.boundInstance) {
+            slot.boundInstance.hasCommittedState = true;
+            slot.boundInstance.stepCount += 1;
+          }
+          totalSubstepsDispatched += 1;
+          if (subIdx + 1 >= slot.scheduledSubsteps) {
+            slot.needsSubsteps = false;
+          }
+        },
+      );
+      if (!passBRes.ok) return passBRes;
+    }
+
+    const addFieldOutputPass = (
+      passName: string,
+      target: KernelGraphTextureHandle,
+      getUniformBytes: () => Uint8Array,
+      isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+      onComplete?: () => void,
+    ): Result<void, KernelError> => {
+      let bindingSet: BindingSetId = 0 as BindingSetId;
+      let slice = { offset: 0, length: 0 };
+
+      if (isComputeMode) {
+        return builder.addComputePass(passName, {
+          textureReads: [stateATex, bedTex],
+          textureWrites: [target],
+          when: isActive,
+          prepare: (frame, res: KernelGraphFrameResources) => {
+            bindingSet = 0 as BindingSetId;
+            if (!isActive(frame) || compiledShaders === undefined) return;
+            slice = res.writeUniform(getUniformBytes());
+            const sb = res.beginBindingSet().bindUniformSlice(0, slice.offset, slice.length);
+            res.bindTexture(sb, 1, stateATex);
+            res.bindTexture(sb, 2, target);
+            res.bindTexture(sb, 3, bedTex);
+            bindingSet = sb.finish();
+          },
+          encode: (pass, frame) => {
+            const inst = slot.boundInstance;
+            if (!isActive(frame) || !inst || !bindingSet || !compiledShaders) return;
+            const gx = Math.ceil(inst.widthPx / COMPUTE_WORKGROUP_SIZE);
+            const gy = Math.ceil(inst.heightPx / COMPUTE_WORKGROUP_SIZE);
+            pass.dispatch(
+              compiledShaders.fieldShader,
+              bindingSet,
+              slice.offset,
+              slice.length,
+              gx,
+              gy,
+              1,
+            );
+            onComplete?.();
+          },
+        });
+      }
+
+      return builder.addRasterPass(passName, {
+        reads: [stateATex, bedTex],
+        colorAttachments: [{ target, loadOp: 'clear', storeOp: 'store', clearColor }],
+        when: isActive,
+        prepare: (frame, res: KernelGraphFrameResources) => {
+          bindingSet = 0 as BindingSetId;
+          if (!isActive(frame) || compiledShaders === undefined) return;
+          slice = res.writeUniform(getUniformBytes());
+          const sb = res.beginBindingSet().bindUniformSlice(0, slice.offset, slice.length);
+          res.bindTexture(sb, 1, stateATex);
+          res.bindTexture(sb, 2, bedTex);
+          bindingSet = sb.finish();
+        },
+        encode: (pass, frame) => {
+          const inst = slot.boundInstance;
+          if (!isActive(frame) || !inst || !bindingSet || !compiledShaders) return;
+          pass.setViewport(0, 0, inst.widthPx, inst.heightPx, 0, 1);
+          pass.setScissor(0, 0, inst.widthPx, inst.heightPx);
+          pass.drawFullscreen(compiledShaders.fieldShader, bindingSet, slice.offset, slice.length);
+          onComplete?.();
+        },
+      });
+    };
+
+    const normalPassRes = addFieldOutputPass(
+      `${prefix}.normal-field`,
+      normalRtTex,
+      () => slot.normalFieldUniformBytes,
+      (frame) =>
+        !isReflectionCaptureSubView(frame) &&
+        !handle.disposed &&
+        slot.boundInstance !== undefined &&
+        slot.needsNormalField &&
+        compiledShaders !== undefined,
+      () => {
+        if (slot.boundInstance) {
+          slot.boundInstance.hasValidField = true;
+        }
+        slot.needsNormalField = false;
+      },
+    );
+    if (!normalPassRes.ok) return normalPassRes;
+
+    const velocityPassRes = addFieldOutputPass(
+      `${prefix}.velocity-field`,
+      velocityRtTex,
+      () => slot.velocityFieldUniformBytes,
+      (frame) =>
+        !isReflectionCaptureSubView(frame) &&
+        !handle.disposed &&
+        slot.boundInstance !== undefined &&
+        slot.boundInstance.velocityRtTexture !== undefined &&
+        slot.needsVelocityField &&
+        compiledShaders !== undefined,
+      () => {
+        slot.needsVelocityField = false;
+      },
+    );
+    if (!velocityPassRes.ok) return velocityPassRes;
+
+    const installBakeForFormat = (bakeFmt: WaterFluidBakeFormat): Result<void, KernelError> => {
+      const suffix = bakeFmt === 'rgba32float' ? 'f32' : 'f16';
+      const bakeGridRes = builder.importTexture(
+        `${prefix}.bake-grid.${suffix}`,
+        { format: bakeFmt },
+        () =>
+          slot.boundInstance?.bakeFormat === bakeFmt &&
+          slot.boundInstance.bakeGridTexture !== undefined
+            ? slot.boundInstance.bakeGridTexture
+            : (0 as TextureId),
+      );
+      if (!bakeGridRes.ok) return bakeGridRes;
+
+      const bakeNormalRes = builder.importTexture(
+        `${prefix}.bake-normal.${suffix}`,
+        { format: bakeFmt },
+        () =>
+          slot.boundInstance?.bakeFormat === bakeFmt &&
+          slot.boundInstance.bakeNormalTexture !== undefined
+            ? slot.boundInstance.bakeNormalTexture
+            : (0 as TextureId),
+      );
+      if (!bakeNormalRes.ok) return bakeNormalRes;
+
+      const isBakeActive = (frame?: KernelStandardPipelineFrame) =>
+        !isReflectionCaptureSubView(frame) &&
+        !handle.disposed &&
+        slot.boundInstance !== undefined &&
+        slot.needsBakeFormat === bakeFmt &&
+        slot.boundInstance.bakeFormat === bakeFmt &&
+        slot.boundInstance.bakeGridTexture !== undefined &&
+        slot.boundInstance.bakeNormalTexture !== undefined &&
+        compiledShaders !== undefined;
+
+      let bindingSet: BindingSetId = 0 as BindingSetId;
+      let slice = { offset: 0, length: 0 };
+
+      if (isComputeMode) {
+        return builder.addComputePass(`${prefix}.river-bake.${suffix}`, {
+          textureReads: [stateATex, bedTex],
+          textureWrites: [bakeGridRes.value, bakeNormalRes.value],
+          when: isBakeActive,
+          prepare: (frame, res: KernelGraphFrameResources) => {
+            bindingSet = 0 as BindingSetId;
+            if (!isBakeActive(frame) || compiledShaders === undefined) return;
+            slice = res.writeUniform(slot.bakeUniformBytes);
+            const sb = res.beginBindingSet().bindUniformSlice(0, slice.offset, slice.length);
+            res.bindTexture(sb, 1, stateATex);
+            res.bindTexture(sb, 2, bakeGridRes.value);
+            res.bindTexture(sb, 3, bedTex);
+            res.bindTexture(sb, 4, bakeNormalRes.value);
+            bindingSet = sb.finish();
+          },
+          encode: (pass, frame) => {
+            const inst = slot.boundInstance;
+            if (!isBakeActive(frame) || !inst || !bindingSet || !compiledShaders) return;
+            const shader =
+              bakeFmt === 'rgba32float'
+                ? compiledShaders.bakeShader32
+                : compiledShaders.bakeShader16;
+            const gx = Math.ceil(inst.widthPx / COMPUTE_WORKGROUP_SIZE);
+            const gy = Math.ceil(inst.heightPx / COMPUTE_WORKGROUP_SIZE);
+            pass.dispatch(shader, bindingSet, slice.offset, slice.length, gx, gy, 1);
+            inst.hasValidBake = true;
+            slot.needsBakeFormat = undefined;
+          },
+        });
+      }
+
+      return builder.addRasterPass(`${prefix}.river-bake.${suffix}`, {
+        reads: [stateATex, bedTex],
+        colorAttachments: [
+          { target: bakeGridRes.value, loadOp: 'clear', storeOp: 'store', clearColor },
+          { target: bakeNormalRes.value, loadOp: 'clear', storeOp: 'store', clearColor },
+        ],
+        when: isBakeActive,
+        prepare: (frame, res: KernelGraphFrameResources) => {
+          bindingSet = 0 as BindingSetId;
+          if (!isBakeActive(frame) || compiledShaders === undefined) return;
+          slice = res.writeUniform(slot.bakeUniformBytes);
+          const sb = res.beginBindingSet().bindUniformSlice(0, slice.offset, slice.length);
+          res.bindTexture(sb, 1, stateATex);
+          res.bindTexture(sb, 2, bedTex);
+          bindingSet = sb.finish();
+        },
+        encode: (pass, frame) => {
+          const inst = slot.boundInstance;
+          if (!isBakeActive(frame) || !inst || !bindingSet || !compiledShaders) return;
+          const shader =
+            bakeFmt === 'rgba32float' ? compiledShaders.bakeShader32 : compiledShaders.bakeShader16;
+          pass.setViewport(0, 0, inst.widthPx, inst.heightPx, 0, 1);
+          pass.setScissor(0, 0, inst.widthPx, inst.heightPx);
+          pass.drawFullscreen(shader, bindingSet, slice.offset, slice.length);
+          inst.hasValidBake = true;
+          slot.needsBakeFormat = undefined;
+        },
+      });
+    };
+
+    const bake16PassRes = installBakeForFormat('rgba16float');
+    if (!bake16PassRes.ok) return bake16PassRes;
+    if (supportsBake32) {
+      const bake32PassRes = installBakeForFormat('rgba32float');
+      if (!bake32PassRes.ok) return bake32PassRes;
+    }
+    return ok(undefined);
+  };
+
+  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name: featureName,
+    stage,
+    enabled: false,
+    ...(options.before !== undefined ? { before: options.before } : {}),
+    after: afterPeers,
+    install(
+      builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    ): Result<void, KernelError> {
+      if (!supported) return ok(undefined);
+      for (let slotIndex = 0; slotIndex < maxInstances; slotIndex++) {
+        const res = installSlotGraphPasses(builder, slotIndex);
+        if (!res.ok) return res;
+      }
+      return ok(undefined);
+    },
+  };
+
+  const scheduleFluidSlotSubsteps = (
+    slot: FluidExecutionSlot,
+    inst: PersistentFluidInstanceState,
+    frame: WaterFluidFrameInput,
+    widthPx: number,
+    heightPx: number,
+    prevCenterXZ: readonly [number, number],
+    unitShiftXZ: readonly [number, number],
+    referenceWaterYM: number,
+    bedPack: ReturnType<typeof packZoneBedFields>,
+  ): number => {
+    const D = SHALLOW_WATER_BODY_SIM_DEFAULTS;
+    const rawDt =
+      Number.isFinite(frame.deltaSeconds) && frame.deltaSeconds > 0
+        ? frame.deltaSeconds
+        : D.defaultFrameDeltaSeconds;
+    const maxFrameDt = frame.maxFrameDeltaSeconds ?? D.maxFrameDeltaSeconds;
+    const clampedFrameDt = Math.min(rawDt, Math.max(1e-4, maxFrameDt));
+    const requestedSubsteps = Math.max(
+      1,
+      Math.min(maxSubsteps, Math.trunc(frame.numSubsteps ?? D.numSubsteps)),
+    );
+    const activeSubsteps = frame.paused === true && inst.hasCommittedState ? 0 : requestedSubsteps;
+    const simDt = clampedFrameDt / Math.max(1, activeSubsteps);
+    const dxM = Math.max(
+      frame.extentXZ[0] / Math.max(1, widthPx),
+      frame.extentXZ[1] / Math.max(1, heightPx),
+    );
+
+    for (let subIdx = 0; subIdx < activeSubsteps; subIdx++) {
+      const pair = slot.substepUniforms[subIdx];
+      if (!pair) continue;
+      const isFirstSubstep = subIdx === 0;
+      const stateValidBeforeSubstep = inst.hasCommittedState || subIdx > 0;
+      const subPrevCenter = isFirstSubstep ? prevCenterXZ : frame.centerXZ;
+      const subShift = isFirstSubstep ? unitShiftXZ : ([0.0, 0.0] as const);
+
+      writeSubstepUniformBuffer(
+        pair.pass0F32,
+        frame,
+        subPrevCenter,
+        subShift,
+        simDt,
+        dxM,
+        0,
+        stateValidBeforeSubstep,
+        referenceWaterYM,
+        bedPack,
+      );
+      writeSubstepUniformBuffer(
+        pair.pass1F32,
+        frame,
+        frame.centerXZ,
+        [0.0, 0.0],
+        simDt,
+        dxM,
+        1,
+        true,
+        referenceWaterYM,
+        bedPack,
+      );
+    }
+
+    return activeSubsteps;
+  };
+
+  const scheduleFluidSlotOutputs = (
+    slot: FluidExecutionSlot,
+    inst: PersistentFluidInstanceState,
+    frame: WaterFluidFrameInput,
+    widthPx: number,
+    heightPx: number,
+    activeSubsteps: number,
+    wantVelocityRt: boolean,
+    requestedBakeFmt: WaterFluidBakeFormat | undefined,
+    referenceWaterYM: number,
+    bedPack: ReturnType<typeof packZoneBedFields>,
+  ): void => {
+    const willHaveValidState = inst.hasCommittedState || activeSubsteps > 0;
+    slot.scheduledSubsteps = activeSubsteps;
+    slot.needsSubsteps = activeSubsteps > 0;
+    slot.needsNormalField = activeSubsteps > 0 || !inst.hasValidField;
+    slot.needsVelocityField =
+      wantVelocityRt && inst.velocityRtTexture !== undefined && slot.needsNormalField;
+    slot.needsBakeFormat = requestedBakeFmt;
+
+    if (slot.needsNormalField) {
+      writeFieldUniformBuffer(
+        slot.normalFieldUniformF32,
+        frame,
+        widthPx,
+        heightPx,
+        willHaveValidState,
+        referenceWaterYM,
+        bedPack,
+        0,
+      );
+    }
+    if (slot.needsVelocityField) {
+      writeFieldUniformBuffer(
+        slot.velocityFieldUniformF32,
+        frame,
+        widthPx,
+        heightPx,
+        willHaveValidState,
+        referenceWaterYM,
+        bedPack,
+        1,
+      );
+    }
+    if (slot.needsBakeFormat !== undefined) {
+      writeFieldUniformBuffer(
+        slot.bakeUniformF32,
+        frame,
+        widthPx,
+        heightPx,
+        willHaveValidState,
+        referenceWaterYM,
+        bedPack,
+        0,
+      );
+      inst.hasValidBake = true;
+    }
+
+    // Expose same-frame NormalRT immediately so SLW draws bind @group(1) @binding(13) without 1-frame lag
+    inst.hasValidField = true;
+  };
+
+  const configureFluidFrameSlot = (
+    slot: FluidExecutionSlot,
+    frame: WaterFluidFrameInput,
+    resolveWaterInfo: WaterFluidResolveWaterInfo,
+    idleBedTexId: TextureId,
+    liveKeys: Set<string>,
+  ): Result<void, KernelError> => {
+    const widthPx = clampFluidResolutionAxis(frame.resolution[0]);
+    const heightPx = clampFluidResolutionAxis(frame.resolution[1]);
+    const wantVelocityRt = frame.outputVelocity === true;
+    const requestedBakeFmt: WaterFluidBakeFormat | undefined =
+      frame.bakeRiver === true
+        ? frame.bakeFormat === 'rgba32float' && supportsBake32
+          ? 'rgba32float'
+          : 'rgba16float'
+        : undefined;
+
+    const instRes = ensureInstanceState(frame, widthPx, heightPx, wantVelocityRt, requestedBakeFmt);
+    if (!instRes.ok) return instRes;
+    const inst = instRes.value;
+    liveKeys.add(inst.key);
+    inst.bodyGuid = frame.bodyGuid;
+    instancesByBodyGuid.set(frame.bodyGuid, inst);
+
+    const waterInfo =
+      frame.useWaterInfoTexture !== false ? resolveWaterInfo(frame.bodyGuid) : undefined;
+    const referenceWaterYM =
+      frame.referenceWaterYM ??
+      (waterInfo !== undefined
+        ? 0.5 * (waterInfo.context.waterYMinM + waterInfo.context.waterYMaxM)
+        : 0.0);
+    const flatRestDepthM =
+      frame.flatRestDepthM ?? SHALLOW_WATER_BODY_SIM_DEFAULTS.defaultFlatRestDepthM;
+    const bedPack = packZoneBedFields(
+      waterInfo,
+      frame.useWaterInfoTexture !== false,
+      flatRestDepthM,
+    );
+    const useWaterInfoNow = bedPack.useWaterInfoFlag > 0.5;
+    if (inst.hasCommittedState && inst.committedUseWaterInfo !== useWaterInfoNow) {
+      inst.hasCommittedState = false;
+    }
+    inst.committedUseWaterInfo = useWaterInfoNow;
+
+    const prevCenterXZ: readonly [number, number] = inst.hasCommittedState
+      ? inst.centerXZ
+      : [frame.centerXZ[0], frame.centerXZ[1]];
+    const unitShiftXZ: readonly [number, number] = inst.hasCommittedState
+      ? [
+          (frame.centerXZ[0] - prevCenterXZ[0]) / Math.max(frame.extentXZ[0], 1e-5),
+          (frame.centerXZ[1] - prevCenterXZ[1]) / Math.max(frame.extentXZ[1], 1e-5),
+        ]
+      : [0.0, 0.0];
+
+    inst.centerXZ = [frame.centerXZ[0], frame.centerXZ[1]];
+    inst.extentXZ = [frame.extentXZ[0], frame.extentXZ[1]];
+    inst.referenceWaterYM = referenceWaterYM;
+
+    slot.boundInstance = inst;
+    slot.bedTextureId = waterInfo?.texture ?? idleBedTexId;
+
+    const activeSubsteps = scheduleFluidSlotSubsteps(
+      slot,
+      inst,
+      frame,
+      widthPx,
+      heightPx,
+      prevCenterXZ,
+      unitShiftXZ,
+      referenceWaterYM,
+      bedPack,
+    );
+    scheduleFluidSlotOutputs(
+      slot,
+      inst,
+      frame,
+      widthPx,
+      heightPx,
+      activeSubsteps,
+      wantVelocityRt,
+      requestedBakeFmt,
+      referenceWaterYM,
+      bedPack,
+    );
+    return ok(undefined);
+  };
+
+  const setFrames = (
+    frames: readonly WaterFluidFrameInput[],
+    resolveWaterInfo: WaterFluidResolveWaterInfo,
+  ): Result<number, KernelError> => {
+    if (handle.disposed || !supported) return ok(0);
+    syncDeviceIdentity();
+    clearSlotBindings();
+
+    if (frames.length === 0) {
+      // V8-202: Release 100% of dynamic solver RTs & idle bed texture when 0 fluid instances remain active
+      destroyDynamicInstancesAndIdleBed(true);
+      return ok(0);
+    }
+
+    const shadersRes = ensureCompiledShaders();
+    if (!shadersRes.ok) return shadersRes;
+    const idleBedRes = ensureIdleBedTexture();
+    if (!idleBedRes.ok) return idleBedRes;
+
+    const liveKeys = new Set<string>();
+    instancesByBodyGuid.clear();
+
+    let scheduled = 0;
+    for (const frame of frames) {
+      if (scheduled >= maxInstances) break;
+      if (!(frame.extentXZ[0] > 0 && frame.extentXZ[1] > 0)) continue;
+      const slot = executionSlots[scheduled];
+      if (!slot) break;
+      const slotRes = configureFluidFrameSlot(
+        slot,
+        frame,
+        resolveWaterInfo,
+        idleBedRes.value,
+        liveKeys,
+      );
+      if (!slotRes.ok) return slotRes;
+      scheduled += 1;
+    }
+
+    for (const [key, stale] of instancesByKey) {
+      if (!liveKeys.has(key)) {
+        destroyInstanceTextures(stale, true);
+        instancesByKey.delete(key);
+      }
+    }
+
+    scheduledSlotCount = scheduled;
+    return ok(scheduled);
+  };
+
+  const field = (bodyGuid: string): WaterFluidField | undefined => {
+    if (handle.disposed || !supported) return undefined;
+    const inst = instancesByBodyGuid.get(bodyGuid);
+    if (!inst?.hasValidField) return undefined;
+    return {
+      bodyGuid: inst.bodyGuid,
+      texture: inst.normalRtTexture,
+      ...(inst.velocityRtTexture !== undefined ? { velocityTexture: inst.velocityRtTexture } : {}),
+      centerXZ: inst.centerXZ,
+      extentXZ: inst.extentXZ,
+      resolution: [inst.widthPx, inst.heightPx],
+      referenceWaterYM: inst.referenceWaterYM,
     };
   };
 
-  const ensureBakeTextures = (instance: FluidInstanceState, requested: boolean): void => {
-    if (requested && !instance.bakeTextures) {
-      const created = createFluidTextures(assets, instance.width, instance.height, textureUsage, [
-        [`${WATER_FLUID_KERNEL_FEATURE}.${instance.slot}.bake.grid`, fieldTextureFormatCode],
-        [`${WATER_FLUID_KERNEL_FEATURE}.${instance.slot}.bake.normal`, fieldTextureFormatCode],
-      ]);
-      if (created) {
-        instance.bakeTextures = {
-          grid: created[0] as TextureId,
-          normal: created[1] as TextureId,
-        };
-      }
-    }
-    instance.bakeRequested = requested && instance.bakeTextures !== undefined;
-  };
-
-  const evaluateInstanceSleep = (
-    instance: FluidInstanceState,
-    recipe: WaterFluidRecipe,
-    referenceStepDt: number,
-    hasActiveDisturbance: boolean,
-  ): boolean => {
-    if (hasActiveDisturbance) {
-      instance.disturbed = true;
-      instance.idleSeconds = 0;
-    }
-    const params = recipe.parameters;
-    const foamDecayRate =
-      recipe.solverMode === 'ripple'
-        ? -Math.log(Math.min(Math.max(params.rippleFoamDamping, 1e-4), 1)) / referenceStepDt
-        : params.shallowFoamFadePerSecond;
-    const slowestDecayRate = Math.min(
-      Math.max(params.fluidDampingPerSecond, params.shallowFadingBackPerSecond),
-      Math.max(foamDecayRate, 1e-4),
-    );
-    const isSleeping =
-      instance.stateWritten[instance.latestStateIndex] === true &&
-      (!instance.disturbed || instance.idleSeconds * slowestDecayRate >= IDLE_DECAY_NEPERS);
-    if (isSleeping) instance.disturbed = false;
-    return isSleeping;
-  };
-
-  const planFluidFrame = (
-    instance: FluidInstanceState,
-    frame: WaterFluidFrame,
-    bed: WaterInfoBed | undefined,
-    colliders: readonly WaterFluidGridCollider[],
-  ): void => {
-    const recipe = frame.instance.recipe;
-    const params = recipe.parameters;
-    resetInstanceHistoryIfChanged(instance, frame.simulationGeneration, frame.initialize, counters);
-    instance.isGridMode = false;
-    instance.bakeRequested = false;
-    instance.bodyGuid = frame.instance.bodyGuid;
-
-    const activeBed = recipe.terrainMode === 'water-info' ? bed : undefined;
-    const bedChanged = updateInstanceBedBinding(instance, activeBed);
-    instance.extentXZ = [recipe.gridExtentM[0], recipe.gridExtentM[1]];
-    const cellSizeX = instance.extentXZ[0] / instance.width;
-    const cellSizeZ = instance.extentXZ[1] / instance.height;
-
-    for (const impulse of frame.impulses) {
-      if (instance.queuedForceCount === MAX_WATER_FLUID_IMPULSES) {
-        counters.dropped++;
-        continue;
-      }
-      counters.queued++;
-      instance.queuedForces.set(
-        [
-          impulse.positionM[0],
-          impulse.positionM[2],
-          impulse.radiusM,
-          impulse.heightDeltaM,
-          impulse.foamStrength,
-        ],
-        instance.queuedForceCount++ * 8,
-      );
-    }
-
-    const bedLevelOffsetY = activeBed ? frame.instance.centerM[1] - activeBed.levelY : 0;
-    const gridMoved = frame.steps.some(
-      (step) =>
-        Math.round(step.centerM[0] / cellSizeX) !==
-          Math.round(step.previousCenterM[0] / cellSizeX) ||
-        Math.round(step.centerM[2] / cellSizeZ) !== Math.round(step.previousCenterM[2] / cellSizeZ),
-    );
-    const referenceStepDt = frame.steps[0]?.dt ?? 1 / recipe.virtualFps;
-    const hasActiveDisturbance =
-      instance.queuedForceCount > 0 || colliders.length > 0 || gridMoved || bedChanged;
-    instance.stepCount = evaluateInstanceSleep(
-      instance,
-      recipe,
-      referenceStepDt,
-      hasActiveDisturbance,
-    )
-      ? 0
-      : frame.steps.length;
-
-    if (instance.stepCount === 0 && !instance.stateWritten[instance.latestStateIndex]) {
-      instance.centerXZ = [
-        Math.round(frame.previousCenterM[0] / cellSizeX) * cellSizeX,
-        Math.round(frame.previousCenterM[2] / cellSizeZ) * cellSizeZ,
-      ];
-    }
-
-    for (let index = 0; index < instance.stepCount; index++) {
-      const step = frame.steps[index] as (typeof frame.steps)[number];
-      const cellX = Math.round(step.centerM[0] / cellSizeX);
-      const cellZ = Math.round(step.centerM[2] / cellSizeZ);
-      const stepPlan = planSingleSubstep(
-        instance,
-        index,
-        {
-          cellX,
-          cellZ,
-          shiftCellsX: cellX - Math.round(step.previousCenterM[0] / cellSizeX),
-          shiftCellsZ: cellZ - Math.round(step.previousCenterM[2] / cellSizeZ),
-          impulseCount: index === 0 ? instance.queuedForceCount : 0,
-        },
-        buildFrameSolverProfile(
-          recipe,
-          step.dt,
-          cellSizeX,
-          cellSizeZ,
-          bedLevelOffsetY,
-          frame.instance.centerM[1],
-        ),
-        colliders,
-        [],
-      );
-      if (index === 0 && instance.queuedForceCount > 0) {
-        stepPlan.uniform.set(
-          instance.queuedForces.subarray(0, instance.queuedForceCount * 8),
-          STEP_HEADER_FLOATS,
-        );
-      }
-    }
-
-    if (instance.stepCount > 0) {
-      if (!hasActiveDisturbance) instance.idleSeconds += instance.stepCount * referenceStepDt;
-      instance.queuedForceCount = 0;
-    }
-
-    const normalHeightScale =
-      recipe.solverMode === 'ripple'
-        ? Math.max(params.normalHeightScale, params.shallowNormalHeightScale)
-        : params.shallowNormalHeightScale;
-    updateFieldUniformAndDirtyFlag(
-      instance,
-      bedChanged,
-      normalHeightScale,
-      params.shallowEdgeLengthM,
-      params.constantWaterDepthM,
-      cellSizeX,
-      cellSizeZ,
-      bedLevelOffsetY,
-    );
-  };
-
-  const planFluidGrid = (
-    instance: FluidInstanceState,
-    grid: WaterFluidGrid,
-    bed: WaterInfoBed | undefined,
-  ): void => {
-    resetInstanceHistoryIfChanged(instance, grid.generation, grid.reset, counters);
-    instance.isGridMode = true;
-    ensureBakeTextures(instance, grid.bake);
-    instance.bodyGuid = grid.bodyGuid;
-
-    const activeBed = grid.useBed ? bed : undefined;
-    const bedChanged = updateInstanceBedBinding(instance, activeBed);
-    instance.extentXZ = [grid.extentXZ[0], grid.extentXZ[1]];
-    const cellSizeX = instance.extentXZ[0] / instance.width;
-    const cellSizeZ = instance.extentXZ[1] / instance.height;
-    const cellX = Math.round(grid.centerXZ[0] / cellSizeX);
-    const cellZ = Math.round(grid.centerXZ[1] / cellSizeZ);
-    const previousCellX = Math.round(instance.centerXZ[0] / cellSizeX);
-    const previousCellZ = Math.round(instance.centerXZ[1] / cellSizeZ);
-    const bedLevelOffsetY = activeBed ? grid.levelY - activeBed.levelY : 0;
-
-    const impulseCount = Math.min(grid.impulses.length, MAX_WATER_FLUID_IMPULSES);
-    counters.dropped += grid.impulses.length - impulseCount;
-    const movedCell = cellX !== previousCellX || cellZ !== previousCellZ;
+  const bakedRiver = (bodyGuid: string): WaterFluidBakedRiverOutput | undefined => {
+    if (handle.disposed || !supported) return undefined;
+    const inst = instancesByBodyGuid.get(bodyGuid);
     if (
-      impulseCount > 0 ||
-      movedCell ||
-      grid.bake ||
-      bedChanged ||
-      grid.sources.length > 0 ||
-      grid.colliders.length > 0
+      !inst?.hasValidBake ||
+      inst.bakeFormat === undefined ||
+      inst.bakeGridTexture === undefined ||
+      inst.bakeNormalTexture === undefined
     ) {
-      instance.disturbed = true;
-      instance.idleSeconds = 0;
+      return undefined;
     }
-    instance.stepCount =
-      instance.stateWritten[instance.latestStateIndex] === true && !instance.disturbed
-        ? 0
-        : grid.steps;
-
-    const profile = buildGridSolverProfile(grid, cellSizeX, cellSizeZ, bedLevelOffsetY);
-    for (let index = 0; index < instance.stepCount; index++) {
-      const isFirst = index === 0;
-      const stepPlan = planSingleSubstep(
-        instance,
-        index,
-        {
-          cellX,
-          cellZ,
-          shiftCellsX: isFirst ? cellX - previousCellX : 0,
-          shiftCellsZ: isFirst ? cellZ - previousCellZ : 0,
-          impulseCount: isFirst ? impulseCount : 0,
-        },
-        profile,
-        grid.colliders,
-        grid.sources,
-      );
-      if (isFirst) {
-        for (let impIndex = 0; impIndex < impulseCount; impIndex++) {
-          stepPlan.uniform.set(
-            grid.impulses[impIndex] as readonly number[],
-            STEP_HEADER_FLOATS + impIndex * 8,
-          );
-        }
-      }
-    }
-    if (!instance.stateWritten[instance.latestStateIndex]) {
-      instance.centerXZ = [cellX * cellSizeX, cellZ * cellSizeZ];
-    }
-    updateFieldUniformAndDirtyFlag(
-      instance,
-      bedChanged,
-      1,
-      grid.dryDepthM,
-      grid.restDepthM,
-      cellSizeX,
-      cellSizeZ,
-      bedLevelOffsetY,
-    );
+    return {
+      bodyGuid: inst.bodyGuid,
+      gridTexture: inst.bakeGridTexture,
+      normalTexture: inst.bakeNormalTexture,
+      format: inst.bakeFormat,
+      centerXZ: inst.centerXZ,
+      extentXZ: inst.extentXZ,
+      resolution: [inst.widthPx, inst.heightPx],
+      referenceWaterYM: inst.referenceWaterYM,
+    };
   };
 
-  type GraphBuilder = KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
-  type PassPrepareResources = Parameters<
-    NonNullable<Parameters<GraphBuilder['addComputePass']>[1]['prepare']>
-  >[1];
-
-  interface FluidPassDescriptor {
-    readonly rasterName: string;
-    readonly computeName: string;
-    readonly reads: readonly KernelGraphTextureHandle[];
-    readonly writes: readonly [
-      KernelGraphTextureHandle,
-      readonly [number, number, number, number],
-    ][];
-    readonly rasterBindings: readonly [number, KernelGraphTextureHandle][];
-    readonly computeBindings: readonly [number, KernelGraphTextureHandle][];
-    readonly rasterShaderKey: string;
-    readonly computeShaderKey: (instance: FluidInstanceState) => string;
-    readonly when: () => boolean;
-    readonly selectUniformBytes: (instance: FluidInstanceState) => Uint8Array | undefined;
-    readonly onEncoded?: (instance: FluidInstanceState) => void;
-  }
-
-  const registerFluidPass = (
-    builder: GraphBuilder,
-    slot: number,
-    descriptor: FluidPassDescriptor,
-  ): Result<unknown, KernelError> => {
-    let bindingSet: BindingSetId | 0 = 0;
-    const prepareForBindings =
-      (bindings: readonly [number, KernelGraphTextureHandle][]) =>
-      (_frame: KernelStandardPipelineFrame, resources: PassPrepareResources) => {
-        const instance = instancesBySlot[slot];
-        const uniformBytes = instance ? descriptor.selectUniformBytes(instance) : undefined;
-        if (!uniformBytes) return;
-        const slice = resources.writeUniform(uniformBytes);
-        const setBuilder = resources.beginBindingSet();
-        setBuilder.bindUniformSlice(0, slice.offset, slice.length);
-        for (const [slotIndex, textureHandle] of bindings) {
-          resources.bindTexture(setBuilder, slotIndex, textureHandle);
-        }
-        bindingSet = setBuilder.finish();
-      };
-
-    if (isRasterMode) {
-      return builder.addRasterPass(descriptor.rasterName, {
-        reads: [...descriptor.reads],
-        colorAttachments: descriptor.writes.map(([target, clearColor]) => ({
-          target,
-          loadOp: 'clear' as const,
-          storeOp: 'store' as const,
-          clearColor: [...clearColor] as [number, number, number, number],
-        })),
-        when: descriptor.when,
-        prepare: prepareForBindings(descriptor.rasterBindings),
-        encode: (pass) => {
-          const instance = instancesBySlot[slot];
-          if (instance && bindingSet) {
-            pass.drawFullscreen(getShaderProgram(descriptor.rasterShaderKey), bindingSet);
-            descriptor.onEncoded?.(instance);
-          }
-        },
-      });
-    }
-    return builder.addComputePass(descriptor.computeName, {
-      textureReads: [...descriptor.reads],
-      textureWrites: descriptor.writes.map(([target]) => target),
-      when: descriptor.when,
-      prepare: prepareForBindings(descriptor.computeBindings),
-      encode: (pass) => {
-        const instance = instancesBySlot[slot];
-        if (instance && bindingSet) {
-          pass.dispatch(
-            getShaderProgram(descriptor.computeShaderKey(instance)),
-            bindingSet,
-            0,
-            0,
-            Math.ceil(instance.width / 8),
-            Math.ceil(instance.height / 8),
-            1,
-          );
-          descriptor.onEncoded?.(instance);
-        }
-      },
-    });
-  };
-
-  const installSlotPasses = (builder: GraphBuilder, slot: number): Result<void, KernelError> => {
-    const importedStateFormat: FluidStateFormat = isRasterMode ? rasterStateFormat : 'rgba16float';
-    const importedFieldFormat: FluidStateFormat = isRasterMode ? rasterFieldFormat : 'rgba16float';
-    const importSlotTexture = (
-      suffix: string,
-      pickTexture: (instance: FluidInstanceState) => TextureId | undefined,
-      format: FluidStateFormat | 'rgba8unorm' = importedStateFormat,
-    ) =>
-      builder.importTexture(
-        `${WATER_FLUID_KERNEL_FEATURE}.${slot}.${suffix}`,
-        { format },
-        (frame) =>
-          (instancesBySlot[slot] && pickTexture(instancesBySlot[slot])) ??
-          frame.defaultWhiteTexture,
-      );
-
-    const bedRes = importSlotTexture('bed', (inst) => inst.bed?.texture, 'rgba8unorm');
-    if (!bedRes.ok) return bedRes;
-    const bedHandle = bedRes.value;
-
-    for (let stepIndex = 0; stepIndex < MAX_WATER_FLUID_STEPS; stepIndex++) {
-      const readRes = importSlotTexture(`step${stepIndex}.read`, (inst) =>
-        stepIndex < inst.stepCount
-          ? inst.states[inst.plannedSteps[stepIndex]?.readIndex ?? 0]
-          : undefined,
-      );
-      if (!readRes.ok) return readRes;
-      const writeRes = importSlotTexture(`step${stepIndex}.write`, (inst) =>
-        stepIndex < inst.stepCount
-          ? inst.states[inst.plannedSteps[stepIndex]?.writeIndex ?? 1]
-          : undefined,
-      );
-      if (!writeRes.ok) return writeRes;
-      const stepPass = registerFluidPass(builder, slot, {
-        rasterName: `${WATER_FLUID_SHALLOW_RASTER_PASS}.${slot}.${stepIndex}`,
-        computeName: `${WATER_FLUID_KERNEL_FEATURE}.${slot}.step${stepIndex}`,
-        reads: [readRes.value, bedHandle],
-        writes: [[writeRes.value, [0, 0, 0, 0]]],
-        rasterBindings: [
-          [1, readRes.value],
-          [2, bedHandle],
-        ],
-        computeBindings: [
-          [1, readRes.value],
-          [3, writeRes.value],
-          [4, bedHandle],
-        ],
-        rasterShaderKey: 'shallow',
-        computeShaderKey: (inst) => `shallow.${inst.format}`,
-        when: () => stepIndex < (instancesBySlot[slot]?.stepCount ?? 0),
-        selectUniformBytes: (inst) => inst.plannedSteps[stepIndex]?.uniformBytes,
-        onEncoded: () => {
-          counters.steps++;
-        },
-      });
-      if (!stepPass.ok) return stepPass;
-    }
-
-    const tailHandles: KernelGraphTextureHandle[] = [];
-    const tailSpecs = [
-      [
-        'field.source',
-        importedStateFormat,
-        (i: FluidInstanceState) => i.states[i.fieldSourceIndex],
-      ],
-      ['field.target', importedFieldFormat, (i: FluidInstanceState) => i.field],
-      ['bake.grid', importedFieldFormat, (i: FluidInstanceState) => i.bakeTextures?.grid],
-      ['bake.normal', importedFieldFormat, (i: FluidInstanceState) => i.bakeTextures?.normal],
-    ] as const;
-    for (const [suffix, fmt, pick] of tailSpecs) {
-      const res = importSlotTexture(suffix, pick, fmt);
-      if (!res.ok) return res;
-      tailHandles.push(res.value);
-    }
-    const [sourceHandle, fieldHandle, bakeGridHandle, bakeNormalHandle] = tailHandles as [
-      KernelGraphTextureHandle,
-      KernelGraphTextureHandle,
-      KernelGraphTextureHandle,
-      KernelGraphTextureHandle,
-    ];
-
-    const fieldPass = registerFluidPass(builder, slot, {
-      rasterName: `${WATER_FLUID_PACK_RASTER_PASS}.${slot}`,
-      computeName: `${WATER_FLUID_KERNEL_FEATURE}.${slot}.field`,
-      reads: [sourceHandle, bedHandle],
-      writes: [[fieldHandle, [0, 0, 0, 0]]],
-      rasterBindings: [
-        [1, sourceHandle],
-        [2, bedHandle],
-      ],
-      computeBindings: [
-        [1, sourceHandle],
-        [2, fieldHandle],
-        [3, bedHandle],
-      ],
-      rasterShaderKey: 'field',
-      computeShaderKey: () => 'field',
-      when: () => instancesBySlot[slot]?.fieldDirty === true,
-      selectUniformBytes: (inst) => inst.fieldUniformBytes,
-      onEncoded: (inst) => {
-        inst.fieldDirty = false;
-        inst.fieldValid = true;
-      },
-    });
-    if (!fieldPass.ok) return fieldPass;
-
-    const bakePass = registerFluidPass(builder, slot, {
-      rasterName: `${WATER_FLUID_BAKE_RASTER_PASS}.${slot}`,
-      computeName: `${WATER_FLUID_KERNEL_FEATURE}.${slot}.bake`,
-      reads: [sourceHandle, bedHandle],
-      writes: [
-        [bakeGridHandle, [0, 0, 0, 0]],
-        [bakeNormalHandle, [0, 0, 1, 1]],
-      ],
-      rasterBindings: [
-        [1, sourceHandle],
-        [2, bedHandle],
-      ],
-      computeBindings: [
-        [1, sourceHandle],
-        [2, bakeGridHandle],
-        [3, bedHandle],
-        [4, bakeNormalHandle],
-      ],
-      rasterShaderKey: 'bake',
-      computeShaderKey: () => 'bake',
-      when: () => instancesBySlot[slot]?.bakeRequested === true,
-      selectUniformBytes: (inst) => inst.fieldUniformBytes,
-    });
-    return bakePass.ok ? ok(undefined) : bakePass;
-  };
-
-  const refuseGrid = (grid: WaterFluidGrid): WaterFluidRefusal | undefined => {
-    if (grid.steps > MAX_WATER_FLUID_STEPS) return 'step-capacity';
-    return grid.sources.length > MAX_WATER_FLUID_SOURCES ? 'source-capacity' : undefined;
-  };
-
-  const refuseFrame = (frame: WaterFluidFrame): WaterFluidRefusal | undefined => {
-    if (
-      frame.instance.recipe.solverMode === 'shallow' &&
-      frame.instance.recipe.configurationVersion !== 2
-    ) {
-      return 'solver-unsupported';
-    }
-    return frame.steps.length > MAX_WATER_FLUID_STEPS ? 'step-capacity' : undefined;
-  };
-
-  const frameStateFormat = (frame: WaterFluidFrame): FluidStateFormat =>
-    effectiveStateFormat(
-      frame.instance.recipe.targets.height.format === 'rgba32float' ? 'rgba32float' : 'rgba16float',
-    );
-
-  const pruneStaleInstances = (
-    frames: readonly WaterFluidFrame[],
-    grids: readonly WaterFluidGrid[],
-  ): void => {
-    for (const [instanceId, instance] of instances) {
-      const grid = grids.find((candidate) => candidate.id === instanceId);
-      const frame = frames.find((candidate) => candidate.instance.instanceId === instanceId);
-      const matchesGrid = Boolean(
-        grid &&
-          !refuseGrid(grid) &&
-          instance.format === effectiveStateFormat('rgba32float') &&
-          instance.width === grid.resolution[0] &&
-          instance.height === grid.resolution[1],
-      );
-      const matchesFrame = Boolean(
-        frame &&
-          !refuseFrame(frame) &&
-          instance.format === frameStateFormat(frame) &&
-          instance.width === frame.instance.recipe.resolution[0] &&
-          instance.height === frame.instance.recipe.resolution[1],
-      );
-      if (!matchesGrid && !matchesFrame) {
-        releaseInstance(instance);
-        instances.delete(instanceId);
-      }
-    }
-  };
-
-  const obtainInstance = (
-    instanceId: string,
-    format: FluidStateFormat,
-    width: number,
-    height: number,
-  ): FluidInstanceState | WaterFluidRefusal => {
-    const existing = instances.get(instanceId);
-    if (existing) return existing;
-    const freeSlot = instancesBySlot.indexOf(undefined);
-    if (freeSlot < 0) return 'instance-capacity';
-    const created = allocateInstance(freeSlot, format, width, height);
-    if (!created) return 'texture-failed';
-    instancesBySlot[freeSlot] = created;
-    instances.set(instanceId, created);
-    return created;
-  };
-
-  return ok({
+  const inspect = (): WaterFluidKernelFeatureInspection => ({
     mode,
-    feature: {
-      name: WATER_FLUID_KERNEL_FEATURE,
-      stage: 'before-shadow',
-      enabled: false,
-      install(builder) {
-        for (let slot = 0; slot < MAX_WATER_FLUID_INSTANCES; slot++) {
-          const installed = installSlotPasses(builder, slot);
-          if (!installed.ok) return installed;
-        }
-        return ok(undefined);
-      },
-    },
-    setFrames(frames, bed, grids = [], colliders = []) {
-      pruneStaleInstances(frames, grids);
-      const accepted: WaterFluidFrame[] = [];
-      const acceptedGrids: string[] = [];
-      const refused: { instanceId: string; reason: WaterFluidRefusal }[] = [];
-
-      for (const frame of frames) {
-        const instanceOrRefusal =
-          refuseFrame(frame) ??
-          obtainInstance(
-            frame.instance.instanceId,
-            frameStateFormat(frame),
-            frame.instance.recipe.resolution[0],
-            frame.instance.recipe.resolution[1],
-          );
-        if (typeof instanceOrRefusal === 'string') {
-          refused.push({ instanceId: frame.instance.instanceId, reason: instanceOrRefusal });
-        } else {
-          planFluidFrame(instanceOrRefusal, frame, bed?.(frame.instance.bodyGuid), colliders);
-          accepted.push(frame);
-        }
-      }
-      for (const grid of grids) {
-        const instanceOrRefusal =
-          refuseGrid(grid) ??
-          obtainInstance(
-            grid.id,
-            effectiveStateFormat('rgba32float'),
-            grid.resolution[0],
-            grid.resolution[1],
-          );
-        if (typeof instanceOrRefusal === 'string') {
-          refused.push({ instanceId: grid.id, reason: instanceOrRefusal });
-        } else {
-          planFluidGrid(instanceOrRefusal, grid, bed?.(grid.bodyGuid));
-          acceptedGrids.push(grid.id);
-        }
-      }
-      return { accepted, acceptedGrids, refused };
-    },
-    bake(instanceId) {
-      const instance = instances.get(instanceId);
-      if (!instance?.bakeTextures || !instance.bakeRequested) return undefined;
-      return { ...instance.bakeTextures, width: instance.width, height: instance.height };
-    },
-    releaseBake(instanceId) {
-      const instance = instances.get(instanceId);
-      if (instance) releaseBakeTextures(instance);
-    },
-    field(bodyGuid) {
-      let matched: FluidInstanceState | undefined;
-      for (const instance of instances.values()) {
-        if (instance.bodyGuid === bodyGuid && (!matched || instance.isGridMode)) {
-          matched = instance;
-        }
-      }
-      return matched
-        ? { texture: matched.field, centerXZ: matched.centerXZ, extentXZ: matched.extentXZ }
-        : undefined;
-    },
-    inspect() {
-      let bytes = 0;
-      const fieldBytesPerPixel = isRasterMode && rasterFieldFormat === 'rgba32float' ? 16 : 8;
-      for (const instance of instances.values()) {
-        const stateBytesPerPixel = instance.format === 'rgba32float' ? 16 : 8;
-        const bakeBytesPerPixel = instance.bakeTextures ? fieldBytesPerPixel * 2 : 0;
-        bytes +=
-          instance.width *
-          instance.height *
-          (fieldBytesPerPixel + bakeBytesPerPixel + 2 * stateBytesPerPixel);
-      }
+    supported,
+    stateFormat,
+    activeInstances: instancesByKey.size,
+    scheduledInstances: scheduledSlotCount,
+    totalSubstepsDispatched,
+    instances: Array.from(instancesByKey.values(), (inst) => {
+      const boundSlot = executionSlots.find((s) => s.boundInstance === inst);
       return {
-        mode,
-        stateFormat: isRasterMode ? rasterStateFormat : 'rgba32float',
-        instances: instances.size,
-        bytes,
-        stepsExecuted: counters.steps,
-        impulsesQueued: counters.queued,
-        impulsesDropped: counters.dropped,
-        restarts: counters.restarts,
+        key: inst.key,
+        bodyGuid: inst.bodyGuid,
+        widthPx: inst.widthPx,
+        heightPx: inst.heightPx,
+        centerXZ: inst.centerXZ,
+        extentXZ: inst.extentXZ,
+        stateFormat: inst.stateFormat,
+        hasVelocityRt: inst.velocityRtTexture !== undefined,
+        hasRiverBake: inst.bakeGridTexture !== undefined && inst.bakeNormalTexture !== undefined,
+        scheduledSubsteps: boundSlot?.scheduledSubsteps ?? 0,
+        stepCount: inst.stepCount,
+        resetRevision: inst.resetRevision,
       };
-    },
-    dispose() {
-      for (const instance of instances.values()) releaseInstance(instance);
-      instances.clear();
-      for (const programId of programs.values()) assets.destroyShaderProgram(programId);
-    },
+    }),
   });
+
+  const clear = (): void => {
+    if (handle.disposed) return;
+    syncDeviceIdentity();
+    destroyDynamicInstancesAndIdleBed(true);
+  };
+
+  const resetForDeviceLoss = (): void => {
+    if (handle.disposed) return;
+    boundNativeDevice = assets.nativeGpuDevice?.();
+    destroyDynamicInstancesAndIdleBed(false);
+    destroyCompiledShaders(false);
+  };
+
+  const dispose = (): void => {
+    if (handle.disposed) return;
+    handle.disposed = true;
+    const currentDevice = assets.nativeGpuDevice?.();
+    const onLiveDevice = currentDevice === boundNativeDevice;
+    destroyDynamicInstancesAndIdleBed(onLiveDevice);
+    destroyCompiledShaders(onLiveDevice);
+  };
+
+  const handle: {
+    feature: KernelRenderFeature<KernelStandardPipelineFrame>;
+    mode: WaterFluidExecutionMode;
+    supported: boolean;
+    disposed: boolean;
+    setFrames: typeof setFrames;
+    field: typeof field;
+    bakedRiver: typeof bakedRiver;
+    hasScheduledSteps: () => boolean;
+    inspect: typeof inspect;
+    clear: typeof clear;
+    resetForDeviceLoss: typeof resetForDeviceLoss;
+    dispose: typeof dispose;
+  } = {
+    feature,
+    mode,
+    supported,
+    disposed: false,
+    setFrames,
+    field,
+    bakedRiver,
+    hasScheduledSteps: () =>
+      !handle.disposed &&
+      executionSlots.some(
+        (slot) =>
+          slot.boundInstance !== undefined &&
+          ((slot.needsSubsteps && slot.scheduledSubsteps > 0) ||
+            slot.needsNormalField ||
+            slot.needsVelocityField ||
+            slot.needsBakeFormat !== undefined),
+      ),
+    inspect,
+    clear,
+    resetForDeviceLoss,
+    dispose,
+  };
+
+  return ok(handle);
 }

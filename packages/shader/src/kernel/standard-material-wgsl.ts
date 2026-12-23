@@ -24,12 +24,15 @@ import {
   KERNEL_REFLECTION_PROBE_ARRAY_WGSL,
   KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
   KERNEL_SCENE_OBJECT,
+  KERNEL_SHADOW_CASTER_PROJECT,
   KERNEL_SKIN_INPUTS,
   KERNEL_SKIN_MATRIX,
   KERNEL_STANDARD_TRANSMISSION_WGSL,
   KERNEL_STANDARD_VIEW_UNIFORM,
   KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
+  KERNEL_VOLUMETRIC_FOG_3D_WGSL,
   KERNEL_WGSL_DIRECT_OUTPUT_ENCODE,
   KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES,
   KERNEL_WGSL_HDR_GUARD,
@@ -72,8 +75,6 @@ const CLEAN_STANDARD_GBUFFER_WGSL = STANDARD_GBUFFER_WGSL.replace(
 );
 
 const LOD_COVERAGE_WGSL = PIPELINE_WGSL_ASSETS['core/passes/lod-coverage'];
-
-const SHADOW_CASTER_PROJECT_WGSL = PIPELINE_WGSL_ASSETS['material/standard/shadow-caster-project'];
 
 export function resolveStandardMaterialPassEntryPoints(
   pass: StandardMaterialShaderPass,
@@ -462,11 +463,10 @@ function buildForwardPbrShadeBodyWgsl(
         ? 'base * (1.0 - transmission_factor)'
         : 'base * (1.0 - transmission_factor) * (1.0 - diff_trans_factor)',
     )
-    .replaceAll('__FX_TPL_0__', String(m === 'single-layer-water' ? 'true' : 'false'))
-    .replaceAll('__FX_TPL_1__', directEnergyExpr)
-    .replaceAll('__FX_TPL_2__', String(preLoopHooks.join('\n')))
-    .replaceAll('__FX_TPL_3__', String(lightLoopWgsl))
-    .replaceAll('__FX_TPL_4__', String(indirectWgsl));
+    .replaceAll('__FX_TPL_0__', directEnergyExpr)
+    .replaceAll('__FX_TPL_1__', String(preLoopHooks.join('\n')))
+    .replaceAll('__FX_TPL_2__', String(lightLoopWgsl))
+    .replaceAll('__FX_TPL_3__', String(indirectWgsl));
 }
 
 function buildScene4BglLightLoopWgsl(
@@ -684,7 +684,7 @@ function buildForwardIndirectAndFinishWgsl(
       String(
         noEnvSpec
           ? 'vec3<f32>(0.0)'
-          : 'select(env_rad * _single * _spec_ao + env_irr * _multi * ao, vec3<f32>(0.0), (u_view.view_flags.x & 256u) != 0u && u_view.env_meta.x <= 0.0)',
+          : 'select(env_rad * _single * _spec_ao + _spec_irr * _multi * ao, vec3<f32>(0.0), (u_view.view_flags.x & 256u) != 0u && u_view.env_meta.x <= 0.0)',
       ),
     )
     .replaceAll('__FX_TPL_5__', buildForwardFoliageIndirectWgsl(hasFoliage, screenShadowPass))
@@ -705,10 +705,10 @@ function buildForwardIndirectAndFinishWgsl(
     .replaceAll(
       '__FX_TPL_8__',
       String(
-        !screenShadowPass && (hasTransmission || m === 'single-layer-water')
+        !screenShadowPass && hasTransmission
           ? PIPELINE_WGSL_ASSETS['material/standard/transmission'].replaceAll(
-              '__FX_TPL_0__',
-              String(m === 'single-layer-water' ? 'true' : 'false'),
+              '__FX_CC_ATTEN__',
+              hasClearcoat ? ' * _cc_base_atten' : '',
             )
           : '',
       ),
@@ -769,8 +769,8 @@ function buildForwardPassWgsl(
     ? KERNEL_REFLECTION_PROBE_ARRAY_WGSL
     : KERNEL_REFLECTION_PROBE_ARRAY_DISABLED_WGSL;
   const ssrHelper = forwardExtras
-    ? `${kernelWgslInlineSsrHelper('s_env_cube')}\n${KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL}`
-    : KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL;
+    ? `${kernelWgslInlineSsrHelper('s_env_cube')}\n${KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_WGSL}`
+    : `${KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL}`;
 
   const body = PIPELINE_WGSL_ASSETS['material/standard/ssr-helper']
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
@@ -848,7 +848,7 @@ function buildForwardScreenShadowPassWgsl(
     .replaceAll('__FX_TPL_7__', String(kernelWgslApplyFog('u_view', 'apply_view_fog', true)))
     .replaceAll(
       '__FX_TPL_8__',
-      String(kernelWgslApplyTransparentAerial('u_view', 'apply_transparent_aerial')),
+      `${kernelWgslApplyTransparentAerial('u_view', 'apply_transparent_aerial')}\n${KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL}`,
     )
     .replaceAll('__FX_TPL_9__', String(KERNEL_WGSL_DIRECT_OUTPUT_ENCODE))
     .replaceAll('__FX_TPL_10__', String(KERNEL_WGSL_HDR_GUARD))
@@ -1019,7 +1019,7 @@ function buildShadowCasterPassWgsl(
     .replaceAll('__FX_TPL_1__', String(buildGroup1DeclarationsWgsl(plan)))
     .replaceAll('__FX_TPL_2__', String(skinBinding))
     .replaceAll('__FX_TPL_3__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
-    .replaceAll('__FX_TPL_4__', String(SHADOW_CASTER_PROJECT_WGSL))
+    .replaceAll('__FX_TPL_4__', String(KERNEL_SHADOW_CASTER_PROJECT))
     .replaceAll('__FX_TPL_5__', String(ALPHA_HASH_WGSL))
     .replaceAll('__FX_TPL_6__', String(CLEAN_SPECULAR_AA_WGSL))
     .replaceAll('__FX_TPL_7__', String(composeAuthoritativeChunkLibraryWgsl(key, surface, 'depth')))

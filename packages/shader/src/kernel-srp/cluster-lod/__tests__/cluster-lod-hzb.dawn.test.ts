@@ -112,3 +112,140 @@ it.each([
     device.destroy();
   }
 });
+
+it('copies compact main ranges through dense, hidden, mixed and partial rounds without touching fallback', async () => {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('Cluster depth needs a GPU adapter');
+  const device = await adapter.requestDevice();
+  try {
+    const pipeline = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: {
+        module: device.createShaderModule({ code: CLUSTER_DEPTH_PARTITION }),
+        entryPoint: 'partitionCut',
+      },
+    });
+    const n = 257;
+    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const params = new Float32Array(64);
+    params.set(identity);
+    params.set(identity, 32);
+    const bounds = new Float32Array(n * 8);
+    const clusters = new Uint32Array(bounds.buffer);
+    const records = new Uint32Array(n * 2);
+    const source: number[] = [];
+    const visible: number[] = [];
+    const recovered: number[] = [];
+    const first = 19;
+    for (let i = 0; i < n; i++) {
+      const hidden = (i >= 64 && i < 128) || (i >= 128 && i < 192 && i % 3 === 1);
+      const length = 3 * (1 + ((i * 37 + 127) % 128));
+      clusters.set([source.length, length], i * 8 + 2);
+      bounds.set([0, 0, hidden ? 0.25 : 0.75, 0.01], i * 8 + 4);
+      records[i] = i;
+      (hidden ? recovered : visible).push(i);
+      for (let j = 0; j < length; j++) source.push((i + 1) * 512 + j);
+    }
+    const counts = new Uint32Array([source.length, 0, n, source.length / 3, 0, 2, n, 0]);
+    const draws = new Uint32Array([
+      source.length,
+      1,
+      first,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      246,
+      1,
+      0,
+      0,
+      0,
+    ]);
+    const dst = new Uint32Array(first + source.length + 7).fill(0xdeadbeef);
+    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
+    function upload(data: Uint32Array | Float32Array, usage = storage) {
+      const b = device.createBuffer({ size: data.byteLength, usage, mappedAtCreation: true });
+      new Uint8Array(b.getMappedRange()).set(new Uint8Array(data.buffer));
+      b.unmap();
+      return b;
+    }
+    const pair = upload(draws);
+    const output = upload(dst);
+    const shared = [
+      upload(params),
+      upload(bounds),
+      upload(records),
+      upload(counts),
+      pair,
+      upload(new Uint32Array(source)),
+      output,
+    ];
+    const size = draws.byteLength + dst.byteLength;
+    const read = device.createBuffer({
+      size: 2 * size,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const encoder = device.createCommandEncoder();
+    for (const post of [0, 1]) {
+      const cfg = new Uint32Array(276);
+      new Float32Array(cfg.buffer).set(identity);
+      cfg.set([16, 16, n, 2 + post, 3], 16);
+      const buffers = [
+        upload(cfg, GPUBufferUsage.UNIFORM),
+        upload(new Float32Array(85).fill(post ? 0 : 0.5)),
+        ...shared,
+      ];
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+        }),
+      );
+      pass.dispatchWorkgroups(2);
+      pass.end();
+      encoder.copyBufferToBuffer(pair, 0, read, post * size, draws.byteLength);
+      encoder.copyBufferToBuffer(output, 0, read, post * size + draws.byteLength, dst.byteLength);
+    }
+    device.queue.submit([encoder.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const data = new Uint32Array(read.getMappedRange().slice(0));
+    read.unmap();
+    let start = first;
+    for (const [post, ids] of [visible, recovered].entries()) {
+      const base = (post * size) / 4;
+      const out = data.subarray(base + draws.length, base + size / 4);
+      const length = ids.reduce((sum, id) => sum + (clusters[id * 8 + 3] ?? 0), 0);
+      expect([...data.slice(base, base + 5)]).toEqual([length, 1, start, 0, 0]);
+      expect([...data.slice(base + 10, base + 20)]).toEqual([...draws.slice(10)]);
+      expect(out.subarray(0, first).every((x) => x === 0xdeadbeef)).toBe(true);
+      expect(out.subarray(start + length).every((x) => x === 0xdeadbeef)).toBe(true);
+      if (post) expect(out.slice(0, start)).toEqual(data.slice(draws.length, draws.length + start));
+      const actual: number[] = [];
+      for (let p = start; p < start + length; ) {
+        const id = ((out[p] ?? 0) >>> 9) - 1;
+        const count = clusters[id * 8 + 3] ?? 0;
+        expect(count).toBeGreaterThan(0);
+        for (let j = 0; j < count; j++)
+          if (out[p + j] !== (id + 1) * 512 + j) throw new Error('Broken cluster range');
+        actual.push(id);
+        p += count;
+      }
+      expect(actual.sort((a, b) => a - b)).toEqual(ids);
+      start += length;
+    }
+    expect(start).toBe(first + source.length);
+  } finally {
+    device.destroy();
+  }
+});

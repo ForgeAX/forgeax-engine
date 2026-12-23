@@ -95,7 +95,7 @@ The four passes use two additional R32Float textures at the resolved extent, eig
 | `Fog.mode` | `FogModeValue.exp` | `linear`, `exp`, `exp2` |
 | `Fog.color` | `[0, 0, 0]` | Scene-linear HDR inscattering color |
 | `Fog.density` / `heightFalloff` | `0.002 * Math.LN2 ** 2` / `0.02 * Math.LN2` | Natural extinction and vertical exponential falloff per meter |
-| `Fog.maxOpacity` / `skyOpacity` | `1` / `1` | Caps geometry fog opacity and background sky fog blending |
+| `Fog.maxOpacity` / `skyOpacity` | `1` / `1` | Caps geometry fog opacity and background sky fog blending. Setting `Fog.skyOpacity < 1.0` scales fog on sky pixels only and creates a horizon opacity step against distant ocean/terrain (default `1.0` keeps the horizon continuous). |
 | `VolumetricFog.boundsMin` / `boundsMax` | `[0,0,0]` / `[0,0,0]` | World-space AABB in meters; when `boundsMax <= boundsMin`, treated as unbounded camera-centered fog up to `maxDistance` |
 | `VolumetricFog.sampling` | `0` | Use `VolumetricFogSamplingValue.uniform` without bounds for an exponential height volume. |
 | `VolumetricFog.extinction` | `[0, 0, 0]` | RGB extinction in inverse meters. Set explicitly for a participating medium. |
@@ -109,7 +109,7 @@ The four passes use two additional R32Float textures at the resolved extent, eig
 ## Limits & Diagnostics
 
 - **Local light scattering budget**: Scene-wide `VolumetricFog` (no explicit `light`/`spotLight`) packs up to 32 active `PointLight` and `SpotLight` entities sorted by intensity and evaluates per-light Henyey-Greenstein phase with a `0.16 m²` near-light soft floor to prevent froxel-center singularities. Light `useTemperature` / `temperature` blackbody tints are applied to directional, point, and spot lights feeding volumetric scattering.
-- **Froxel depth distribution & ambient scattering**: Depth slices use a near-weighted nonlinear distribution (`pow(slice, 1.5)`) with per-pixel spatial interleaved gradient noise jitter during integration and smooth CSM cascade blending. When a scene `Skylight` is present, its isotropic hemisphere average `(skyColor + groundColor) * 0.5 * intensity / (4 * PI)` contributes ambient in-scattering in shadowed volumes.
+- **Froxel depth distribution & ambient scattering**: Depth slices use a near-weighted nonlinear distribution (`pow(slice, 1.5)`) with per-pixel spatial interleaved gradient noise jitter during integration and smooth CSM cascade blending. When a scene `Skylight` is active (`intensity > 0`), volumetric fog receives isotropic ambient in-scattering: non-`Atmosphere` hemisphere `Skylight` contributes `(skyColor + groundColor) * 0.5 * intensity / (4 * PI)`, while physical `Atmosphere` or specified-equirect `Skylight` contributes the active `SkyShPolynomial` L0 DC term (`GetSkySHDiffuseSimple(0) * intensity`), falling back to analytic distant atmosphere mean sky radiance tinted by `Skylight.color * intensity` before async GPU SH readback completes. When `Skylight` is absent or `intensity === 0`, ambient sky in-scattering is `0`.
 - **Planar reflection views**: Froxel `VolumetricFog` is automatically skipped on oblique-clipped planar reflection capture views (`fogStartsAtMirror`) so mirror captures do not corrupt main-view temporal froxel history.
 - Use a shared entity for a continuous exponential profile on opaque Deferred surfaces. Use separate entities for independent media.
 - **Compute requirement**: Froxel `VolumetricFog` requires WebGPU compute (`supportsCompute`); analytical `Fog` works on both WebGPU and WebGL2.

@@ -4,24 +4,29 @@ import { defineSystem } from '@forgeax/engine/ecs';
 import { InputFrameStartScan } from '@forgeax/engine/input';
 import { PhysicsSimulation, PhysicsSync, PhysicsWorldResource } from '@forgeax/engine/physics';
 import {
+  appendImpulseRows,
   cookWaterAsset,
   rotateWaterVector,
+  SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
+  SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
   WATER_BUOYANCY_RESOURCE,
   WATER_SYSTEM_RESOURCE,
-  WATER_VISUAL_CONTACTS_RESOURCE,
+  WaterBodyInstance,
   type WaterBuoyancyState,
+  WaterFluidImpulseStream,
+  WaterFluidSimulation,
+  WaterPontoonSet,
   WaterQueryFlags,
   type WaterSystem,
-  type WaterVisualContactState,
+  WaterZoneInstance,
 } from '@forgeax/engine/water';
 import {
   WaterBuoyancy,
   WaterBuoyancyCompletion,
-  WaterContactProbes,
   WaterSceneReconcile,
-  waterSceneSnapshot,
-  waterSceneZoneSnapshot,
 } from '@forgeax/engine/water/scene';
+import { sampleDemoVisualContacts, type WaterContactProbeInput, WaterContactProbeSet } from './contact-probes';
+import type { DemoFluidInstanceInspection } from './configuration-evidence';
 import { inspectWaterRenderCapabilities } from '@forgeax/engine/water/render';
 import type {
   MaterialValue,
@@ -100,11 +105,6 @@ import {
   readPresentationWorldMatrix,
   sceneEntity,
   Transform,
-  WaterBodyInstance,
-  WaterContactProbeSet,
-  WaterFluidSimulation,
-  WaterPontoonSet,
-  WaterZoneInstance,
   worldResolveSceneEntity,
 } from '@forgeax/engine/scene';
 import { ParticleEffectPlayer } from '@forgeax/engine/vfx';
@@ -277,6 +277,7 @@ async function main() {
   ).unwrap();
   const { world, assets } = app;
   if (!assets) throw new Error('Asset registry unavailable');
+  world.components.register(WaterContactProbeSet).unwrap();
   configureRuntimeAssetCatalog(assets, runtimeBinding);
   const guid = (key: string) => AssetGuid.format(AssetGuid.derive(WATER_R8_PACKAGE, key));
   element('state').textContent = '正在载入海岸场景';
@@ -319,14 +320,14 @@ async function main() {
     .waves.length;
   let pendingWindStrength: number | undefined;
   const applyWindStrength = (strength: number) => {
-    const prepared = windSources.map(({ handle, source }) => {
+    const prepared = windSources.map(({ handle }) => {
       const cooked = cookWaterAsset({
         kind: 'water-wave-set',
         waveSource: {
           kind: 'generated',
           seed: 1337,
-          generatorId: 'forgeax.gerstner.simple',
-          generatorVersion: '1',
+          generatorId: SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
+          generatorVersion: SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
           generatorConfig: {
             count: authoredWaveCount,
             randomness: spectrumRandomness,
@@ -347,8 +348,6 @@ async function main() {
             steepnessFalloff: 1,
           },
         },
-        depthMaskM: source.depthMaskM,
-        maxWaveHeightM: source.maxWaveHeightM,
         timeSource: assets.read(handle).unwrap().timeSource,
       }).unwrap();
       if (cooked.kind !== 'water-wave-set') throw new Error('Wind source did not cook a WaveSet');
@@ -373,7 +372,7 @@ async function main() {
     });
   };
   const materials = await Promise.all(
-    ['ocean', 'ocean-lod', 'far'].map((type) =>
+    ['ocean', 'far'].map((type) =>
       assets.load(guid(`material/water/${type}`), 'material').then((result) => result.unwrap()),
     ),
   );
@@ -383,16 +382,14 @@ async function main() {
       bodies: {
         ocean: {
           surface: WaterContent.materials.ocean,
-          lod: WaterContent.materials['ocean-lod'],
         },
       },
-      far: WaterContent.materials.far,
+      far: WaterContent.materials['far-mesh'],
     },
     Q4: {
       bodies: {
         ocean: {
           surface: guid('material/water/ocean-q4-flat'),
-          lod: guid('material/water/ocean-q4-flat'),
         },
       },
       far: guid('material/water/far-q4-flat'),
@@ -529,7 +526,23 @@ async function main() {
   const water = () => world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
   const buoyancy = () => world.getResource<WaterBuoyancyState>(WATER_BUOYANCY_RESOURCE);
   const physics = () => world.getResource<PhysicsWorld>(PhysicsWorldResource);
-  const contacts = () => world.getResource<WaterVisualContactState>(WATER_VISUAL_CONTACTS_RESOURCE);
+  const contacts = () => sampleDemoVisualContacts(world, ship);
+  const inspectFluidEntities = (): Record<string, DemoFluidInstanceInspection> => {
+    const out: Record<string, DemoFluidInstanceInspection> = {};
+    for (const entity of [oceanFoam]) {
+      if (!world.hasComponent(entity, WaterFluidSimulation)) continue;
+      const sim = world.get(entity, WaterFluidSimulation).unwrap();
+      const stream = world.hasComponent(entity, WaterFluidImpulseStream)
+        ? world.get(entity, WaterFluidImpulseStream).unwrap()
+        : undefined;
+      out[`scene-entity:${entity}`] = {
+        kind: sim.enabled ? 'active' : 'disabled',
+        enabled: sim.enabled,
+        queuedImpulses: stream ? Math.floor(stream.rows.length / 10) : 0,
+      };
+    }
+    return out;
+  };
   const shipRoute = COAST_SHIP_ROUTE;
   const shipNavigation = {
     running: false,
@@ -775,7 +788,6 @@ async function main() {
     materials: materials.map((handle) => assets.read(handle).unwrap()),
     fluid: world.get(oceanFoam, WaterFluidSimulation).unwrap(),
     ssr: world.get(camera, ScreenSpaceReflection),
-    useAsyncPath: world.get(ship, WaterPontoonSet).unwrap().useAsyncPath,
   });
   let transaction:
     | {
@@ -803,7 +815,8 @@ async function main() {
     oceanChanged = false,
     smallResolution = false;
   const physicsFacts = () => inspectPhysicsCapabilities(physics());
-  const bodySnapshot = (body: (typeof bodies)[number]) => waterSceneSnapshot(world, body.entity);
+  const coastZoneSnapshot = () => (world.hasResource(WATER_SYSTEM_RESOURCE) ? water().zoneSnapshots().find((z) => z.guid === guid('zone/coast')) : undefined);
+  const bodySnapshot = (body: (typeof bodies)[number]) => (world.hasResource(WATER_SYSTEM_RESOURCE) ? water().snapshot(`scene-entity:${body.entity}`) : undefined);
   const transactionEvidence = (candidate: NonNullable<typeof transaction>) => {
     const { before: _before, ...evidence } = candidate;
     return evidence;
@@ -897,9 +910,6 @@ async function main() {
             .unwrap();
       } else if (ssr.ok) world.removeComponent(camera, ScreenSpaceReflection).unwrap();
     });
-    restore(() => {
-      world.set(ship, WaterPontoonSet, { useAsyncPath: failed.before.useAsyncPath }).unwrap();
-    });
     requestedMode = failed.previous;
     meshProfile = failed.before.meshProfile;
     element<HTMLSelectElement>('quality').value = failed.previous;
@@ -923,23 +933,23 @@ async function main() {
     completedCpuWaterMesh(
       inspection,
       completedReceipt,
-      waterSceneZoneSnapshot(world, guid('zone/coast')),
+      coastZoneSnapshot(),
       bodies.map(bodySnapshot),
-      (zone, view) => water().zoneMeshView(zone, view),
+      (zone, view) => water().buildZoneMeshView(zone, view, eye),
     );
   const completedConfigurationEvidence = (
     candidate: NonNullable<typeof transaction>,
     receipt: FrameReceipt,
     inspection: RenderInspection,
   ) => {
-    const zone = waterSceneZoneSnapshot(world, guid('zone/coast')),
+    const zone = coastZoneSnapshot(),
       snapshots = bodies.map(bodySnapshot);
     return configurationEvidence(candidate, receipt, inspection, {
       zone,
       bodies: snapshots,
-      readMesh: (zoneGuid, viewIdentity) => water().zoneMeshView(zoneGuid, viewIdentity),
+      readMesh: (zoneGuid, viewIdentity) => water().buildZoneMeshView(zoneGuid, viewIdentity, eye),
       get legacy() {
-        return water().fluid.inspect()[`scene-entity:${oceanFoam}`];
+        return inspectFluidEntities()[`scene-entity:${oceanFoam}`];
       },
       appearanceProducts: qualityMaterialGuids,
       appearanceSourceVersion: () => qualitySourceVersion('Q4'),
@@ -1057,7 +1067,7 @@ async function main() {
     localDisturbance: {
       enabled: element<HTMLInputElement>('local-water-enabled').checked,
       config: assets.read(localRecipe).unwrap(),
-      fluid: water().fluid.inspect(),
+      fluid: inspectFluidEntities(),
     },
     ironBalls: balls.map((ball) => ({
       ...ball,
@@ -1095,7 +1105,7 @@ async function main() {
       activeMode,
       materials.map((handle) => assets.read(handle).unwrap()),
       world.get(oceanFoam, WaterFluidSimulation).unwrap().enabled,
-      water().fluid.inspect()[`scene-entity:${oceanFoam}`] ?? null,
+      inspectFluidEntities()[`scene-entity:${oceanFoam}`] ?? null,
       world.get(ship, WaterContactProbeSet).unwrap().enabled,
     ),
     timelines: { fixed: fixedTrace, cpu: cpuTrace, render: renderTrace, gpu: gpuTimings },
@@ -1117,8 +1127,8 @@ async function main() {
         .update(handle, {
           values: {
             ...material.values,
-            surfaceCrestFoamAmount:
-              enabled && mode !== 'R6' && material.values?.surfaceCrestFoamAmount !== undefined
+            enableOceanFoam:
+              enabled && mode !== 'R6' && material.values?.enableOceanFoam !== undefined
                 ? 1
                 : 0,
           },
@@ -1239,7 +1249,7 @@ async function main() {
     };
     if (!admitConfigurationMode()) return;
     const before = configurationSnapshot(),
-      zoneGenerationBefore = waterSceneZoneSnapshot(world, guid('zone/coast'))?.generation ?? 0;
+      zoneGenerationBefore = coastZoneSnapshot()?.generation ?? 0;
     const qualityProduct = mode === 'Q3' || mode === 'Q4' ? qualityMaterialGuids[mode] : undefined;
     const settings = configurationZoneSettings(
       originalZone,
@@ -1334,15 +1344,11 @@ async function main() {
               'accepted authored scene member',
             ),
             productBody = qualityProduct?.bodies.ocean,
-            surfaceMaterialGuid = productBody?.surface ?? original.surfaceMaterialGuid,
-            lodMaterialGuid =
-              productBody?.lod ??
-              requireDemoValue(original.lodMaterialGuid, 'accepted authored scene member');
+            surfaceMaterialGuid = productBody?.surface ?? original.surfaceMaterialGuid;
           assets
             .update(body.handle, {
               waveSetGuid: candidate.waveSetGuid,
               surfaceMaterialGuid,
-              lodMaterialGuid,
             })
             .unwrap();
         }
@@ -1359,7 +1365,6 @@ async function main() {
             data: { maxDistance: 180, thickness: 0.3, maxRoughness: 0.65 },
           })
           .unwrap();
-      world.set(ship, WaterPontoonSet, { useAsyncPath: mode === 'R5' }).unwrap();
       transaction.legacyFluidEnabled = applyCrestComposition(mode);
       transaction.materialRevisions = transaction.materialHandles.map((handle) =>
         assets.revision(handle).unwrap(),
@@ -1553,7 +1558,7 @@ async function main() {
       Update,
       defineSystem({
         name: 'waterR8CameraAndTrace',
-        after: [WaterSceneReconcile, WaterContactProbes, InputFrameStartScan],
+        after: [WaterSceneReconcile, InputFrameStartScan],
 
         queries: [],
         fn: () => {
@@ -1618,7 +1623,7 @@ async function main() {
                 if (!step.result.ok) continue;
                 for (const pontoon of step.result.value.pontoons)
                   app.debugDraw?.sphere(
-                    vec3.create(...pontoon.centerM),
+                    vec3.create(...pontoon.centerLocationM),
                     pontoon.radiusM,
                     [1, 0.75, 0.1, 1],
                     12,
@@ -1649,10 +1654,10 @@ async function main() {
                 const length = Math.hypot(...event.forceN);
                 const scale = length === 0 ? 0 : Math.min(length / 12000, 8) / length;
                 app.debugDraw?.arrow(
-                  vec3.create(...event.positionM),
+                  vec3.create(...event.pointM),
                   vec3.create(
-                    ...(event.positionM.map(
-                      (value, axis) =>
+                    ...(event.pointM.map(
+                      (value: number, axis: number) =>
                         value +
                         requireDemoValue(event.forceN[axis], 'accepted authored scene member') *
                           scale,
@@ -1997,11 +2002,15 @@ async function main() {
           };
           const { courseX, courseZ, courseLength, speed } = navigationCourse();
           const buoyancyStep = buoyancy().steps.find((step) => step.entity === ship)?.result;
-          const dragSource =
-            buoyancyStep?.ok && buoyancyStep.value.rootGeneration === dynamics.generation
-              ? buoyancyStep.value
-              : undefined;
-          const waterDrag = dragSource?.dragAccelerationMps2 ?? [0, 0, 0];
+          const dragSource = buoyancyStep?.ok ? buoyancyStep.value : undefined;
+          const invMass = 1 / Math.max(1e-3, dynamics.massKg);
+          const waterDrag: readonly [number, number, number] = dragSource
+            ? [
+                dragSource.linearDragForceN[0] * invMass,
+                dragSource.linearDragForceN[1] * invMass,
+                dragSource.linearDragForceN[2] * invMass,
+              ]
+            : [0, 0, 0];
           const damping = world.get(ship, RigidBody).unwrap().linearDamping;
           const accelerationX =
             ((courseX / courseLength) * speed - dynamics.linearVelocityMps[0]) / 1.5 -
@@ -2081,7 +2090,7 @@ async function main() {
                 ? null
                 : {
                     entity: dragSource.rootEntity,
-                    generation: dragSource.rootGeneration,
+                    generation: dynamics.generation,
                     physicsStep: dragSource.physicsStep,
                     accelerationMps2: [...waterDrag],
                   },
@@ -2202,7 +2211,7 @@ async function main() {
                 );
                 const emitEntryFluidWave = () => {
                   const fluidInstanceId = `scene-entity:${oceanFoam}`;
-                  const fluidState = water().fluid.inspect()[fluidInstanceId];
+                  const fluidState = inspectFluidEntities()[fluidInstanceId];
                   if (!fluidState || fluidState.kind === 'disabled' || !ball.entry) return;
                   const wave = waterEntryWaveImpulse({
                     entryPosition: ball.entry.positionM,
@@ -2210,22 +2219,40 @@ async function main() {
                     surfaceNormal: ball.entry.normalYUp,
                     entryRadiusM: ball.radiusM,
                   });
-                  const impulse = water().fluid.enqueueImpulse(fluidInstanceId, {
-                    kind: 'splash',
-                    positionM: [
-                      wave.positionXZ[0],
-                      ball.entry.positionM[1] ?? 0,
-                      wave.positionXZ[1],
-                    ],
-                    radiusM: wave.radiusM,
-                    heightDeltaM: -Math.min(wave.velocityImpulseMps * 0.12, ball.radiusM),
-                    foamStrength: Math.min(1, wave.velocityImpulseMps * 0.25),
-                    lifetimeSeconds: entryParameters.lifetime,
-                    startOffsetSeconds: 0,
-                    strengthOverLifePower: 1.5,
-                  });
-                  record('iron-ball-entry-wave', { entity: ball.entity, result: impulse });
-                  if (!impulse.ok) report(impulse.error);
+                  if (!world.hasComponent(oceanFoam, WaterFluidImpulseStream)) {
+                    world
+                      .addComponent(oceanFoam, {
+                        component: WaterFluidImpulseStream,
+                        data: {},
+                      })
+                      .unwrap();
+                  }
+                  const currentStream = world.get(oceanFoam, WaterFluidImpulseStream).unwrap();
+                  const nextSequence = currentStream.sequence + 1;
+                  const nextRows = appendImpulseRows(currentStream.rows, [
+                    {
+                      kind: 'direct',
+                      positionM: {
+                        x: wave.positionXZ[0],
+                        y: ball.entry.positionM[1] ?? 0,
+                        z: wave.positionXZ[1],
+                      },
+                      velocityMps: {
+                        x: 0,
+                        y: -Math.min(wave.velocityImpulseMps, 8),
+                        z: 0,
+                      },
+                      radiusM: wave.radiusM,
+                      lifetimeSeconds: 0.25,
+                    },
+                  ]);
+                  world
+                    .set(oceanFoam, WaterFluidImpulseStream, {
+                      sequence: nextSequence,
+                      rows: Array.from(nextRows),
+                    })
+                    .unwrap();
+                  record('entry-fluid-impulse', { sequence: nextSequence });
                 };
                 emitEntryFluidWave();
                 const startEntryPresentation = () => {
@@ -2556,12 +2583,10 @@ async function main() {
     const rgb = [1, 3, 5].map((start) => Number.parseInt(color.slice(start, start + 2), 16) / 255);
     try {
       updateVisibleWater((values) => {
-        const scattering = rgbValue(values.scatteringPerM);
-        const strength = Math.max(...scattering);
         const peak = Math.max(...rgb);
         if (peak === 0)
           throw new Error('Choose a non-black scattering tint; use clarity to control extinction');
-        return { ...values, scatteringPerM: rgb.map((channel) => (channel / peak) * strength) };
+        return { ...values, scatteringColor: rgb.map((channel) => channel / peak) };
       });
       markCustom();
     } catch (error) {
@@ -2569,7 +2594,7 @@ async function main() {
     } finally {
       const value = observeWaterMaterial(
         requireDemoValue(modeMaterialHandles(activeMode)[0], 'active scattering material'),
-      ).values.scatteringPerM;
+      ).values.scatteringColor;
       if (value !== undefined) {
         const scattering = rgbValue(value);
         const peak = Math.max(...scattering, 0.000001);
@@ -2671,12 +2696,12 @@ async function main() {
       const source = observeWaterMaterial(
         requireDemoValue(modeMaterialHandles(activeMode)[0], 'active waterline material'),
       );
-      if (source.values.sceneDepthFoamAmount === undefined)
+      if (source.values.foamOpacity === undefined)
         throw new Error('The active rendering branch disables waterline foam');
       updateVisibleWater((values) =>
-        values.sceneDepthFoamAmount === undefined
+        values.foamOpacity === undefined
           ? values
-          : { ...values, sceneDepthFoamAmount: enabled ? 1.2 : 0 },
+          : { ...values, foamOpacity: enabled ? 1.2 : 0 },
       );
       record('depth-foam-enabled', { enabled });
     } catch (error) {
@@ -2692,7 +2717,7 @@ async function main() {
       const source = observeWaterMaterial(
         requireDemoValue(modeMaterialHandles(activeMode)[0], 'active crest material'),
       );
-      if (source.values.surfaceCrestFoamAmount === undefined)
+      if (source.values.enableOceanFoam === undefined)
         throw new Error('The active rendering branch disables crest foam');
       applyCrestComposition(activeMode);
       record('crests-enabled', { enabled });
@@ -2925,7 +2950,7 @@ async function main() {
         () => ({ ...world.get(ship, WaterContactProbeSet).unwrap() }),
         (value) => {
           if (transaction) throw new Error('Wait for configuration completion');
-          world.set(ship, WaterContactProbeSet, contactProbeInput(value)).unwrap();
+          world.set(ship, WaterContactProbeSet, contactProbeInput(value) as WaterContactProbeInput).unwrap();
           markCustom();
         },
       ),
@@ -3375,8 +3400,8 @@ async function main() {
     const handle = requireDemoValue(modeMaterialHandles(activeMode)[0], 'active surface material');
     const source = observeWaterMaterial(handle);
     if (name === 'clarityPercent')
-      return source.values.absorptionPerM === undefined ||
-        source.values.scatteringPerM === undefined
+      return source.values.absorptionDistanceM === undefined ||
+        source.values.scatteringColor === undefined
         ? '当前分支未发布消光参数'
         : Math.exp(-5 * extinction(source.values)) * 100;
     return source.values[name];
@@ -3385,12 +3410,9 @@ async function main() {
     const handle = requireDemoValue(modeMaterialHandles(activeMode)[0], 'active surface material');
     const source = observeWaterMaterial(handle);
     const hasExtinction =
-      source.values.absorptionPerM !== undefined && source.values.scatteringPerM !== undefined;
+      source.values.absorptionDistanceM !== undefined && source.values.scatteringColor !== undefined;
     const controls = materialControlNames.map((name) => {
-      const normal = name.startsWith('normal');
-      const disabled =
-        source.values[name] === undefined ||
-        (normal && source.switches.waterNormalTexture === false);
+      const disabled = source.values[name] === undefined;
       const value = source.values[name] ?? '当前分支未发布此参数';
       return observedField(
         name,
@@ -3400,23 +3422,17 @@ async function main() {
           const accepted = observeWaterMaterial(
             requireDemoValue(modeMaterialHandles(activeMode)[0], 'active surface material'),
           );
-          if (
-            accepted.values[name] === undefined ||
-            (normal && accepted.switches.waterNormalTexture === false)
-          )
+          if (accepted.values[name] === undefined)
             throw new Error('The active rendering branch does not admit this effect');
           const number = finiteNumber(
             next,
             0,
-            ['roughness', 'specular', 'fresnelRoughness', 'foamRoughness'].includes(name)
+            ['waterRoughness', 'waterSpecular', 'waterFresnelRoughness', 'foamRoughness'].includes(name)
               ? 1
               : Infinity,
           );
           updateVisibleWater((values, accepted) => {
-            if (
-              accepted.values[name] === undefined ||
-              (normal && accepted.switches.waterNormalTexture === false)
-            )
+            if (accepted.values[name] === undefined)
               return values;
             return { ...values, [name]: number };
           });
@@ -3436,13 +3452,18 @@ async function main() {
           const targetExtinction = -Math.log(transmission) / 5;
           updateVisibleWater((values, accepted) => {
             const inherited = accepted.values;
-            if (inherited.absorptionPerM === undefined || inherited.scatteringPerM === undefined)
+            if (
+              inherited.absorptionDistanceM === undefined ||
+              inherited.scatteringScalePerM === undefined
+            )
               return values;
             const factor = targetExtinction / Math.max(0.000001, extinction(inherited));
             return {
               ...values,
-              absorptionPerM: rgbValue(inherited.absorptionPerM).map((value) => value * factor),
-              scatteringPerM: rgbValue(inherited.scatteringPerM).map((value) => value * factor),
+              absorptionDistanceM: rgbValue(inherited.absorptionDistanceM).map(
+                (dist) => dist / Math.max(0.01, factor),
+              ),
+              scatteringScalePerM: Number(inherited.scatteringScalePerM) * factor,
             };
           });
           markCustom();
@@ -3491,7 +3512,7 @@ async function main() {
             .set(
               ship,
               WaterContactProbeSet,
-              contactProbeInput({ ...owner, radiiM: Array.from(owner.radiiM, () => radius) }),
+              contactProbeInput({ ...owner, radiiM: Array.from(owner.radiiM, () => radius) }) as WaterContactProbeInput,
             )
             .unwrap();
           markCustom();
@@ -3699,9 +3720,9 @@ async function main() {
           requireDemoValue(modeMaterialHandles(activeMode)[0], 'active scattering material'),
         ).values;
         const picker = element<HTMLInputElement>('water-color');
-        picker.disabled = Boolean(transaction) || values.scatteringPerM === undefined;
-        if (values.scatteringPerM !== undefined) {
-          const scattering = rgbValue(values.scatteringPerM);
+        picker.disabled = Boolean(transaction) || values.scatteringColor === undefined;
+        if (values.scatteringColor !== undefined) {
+          const scattering = rgbValue(values.scatteringColor);
           const peak = Math.max(...scattering, 0.000001);
           picker.value =
             '#' +
@@ -3723,16 +3744,16 @@ async function main() {
         );
         const enabled = material.values.waterFoamTexture !== undefined;
         element<HTMLInputElement>('crests-enabled').disabled =
-          Boolean(transaction) || !enabled || material.values.surfaceCrestFoamAmount === undefined;
+          Boolean(transaction) || !enabled || material.values.enableOceanFoam === undefined;
         element<HTMLInputElement>('depth-foam-enabled').disabled =
-          Boolean(transaction) || !enabled || material.values.sceneDepthFoamAmount === undefined;
+          Boolean(transaction) || !enabled || material.values.foamOpacity === undefined;
         syncCheck('contacts-enabled', world.get(ship, WaterContactProbeSet).unwrap().enabled);
-        syncCheck('depth-foam-enabled', Number(material.values.sceneDepthFoamAmount) > 0);
+        syncCheck('depth-foam-enabled', Number(material.values.foamOpacity) > 0);
         syncCheck(
           'crests-enabled',
           activeMode === 'R6'
             ? world.get(oceanFoam, WaterFluidSimulation).unwrap().enabled
-            : Number(material.values.surfaceCrestFoamAmount) > 0,
+            : Number(material.values.enableOceanFoam) > 0,
         );
       }
     };
@@ -3827,7 +3848,7 @@ async function main() {
         if (!(profile in COAST_MESH_PROFILES)) throw new Error('Unknown coast mesh profile');
         setMode(activeMode, profile);
       },
-      fluid: () => water().fluid.inspect(),
+      fluid: () => inspectFluidEntities(),
       setCameraPose: (pose: { eye: Vector; target: Vector }) => {
         eye = [...pose.eye];
         target = [...pose.target];

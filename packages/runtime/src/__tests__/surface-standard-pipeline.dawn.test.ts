@@ -7,6 +7,10 @@ import { World } from '@forgeax/engine-ecs';
 import { halfFloat } from '@forgeax/engine-math';
 import { decodeMaterialProgramWire } from '@forgeax/engine-pack/runtime';
 import {
+  ANTIALIAS_FXAA,
+  ANTIALIAS_MSAA,
+  ANTIALIAS_NONE,
+  ANTIALIAS_TAA,
   Camera,
   DynamicResolution,
   type FrameReceipt,
@@ -1272,21 +1276,21 @@ async function collectSurfacePublicationRecords(
 }
 
 const SURFACE_PROFILE_CASES = [
-  { renderPath: 'forward', ssao: false, antialias: 0, bloom: 0 },
-  { renderPath: 'deferred', ssao: false, antialias: 0, bloom: 0 },
-  { renderPath: 'deferred', ssao: true, antialias: 0, bloom: 0 },
+  { renderPath: 'forward', ssao: false, antialias: ANTIALIAS_NONE, bloom: 0 },
+  { renderPath: 'deferred', ssao: false, antialias: ANTIALIAS_NONE, bloom: 0 },
+  { renderPath: 'deferred', ssao: true, antialias: ANTIALIAS_NONE, bloom: 0 },
   {
     renderPath: 'forward',
     ssao: false,
-    antialias: 0,
+    antialias: ANTIALIAS_NONE,
     bloom: 0,
     geometryLane: 'direct',
   },
-  { renderPath: 'deferred', ssao: false, antialias: 0, bloom: 0 },
-  { renderPath: 'forward', ssao: false, antialias: 2, bloom: 0 },
-  { renderPath: 'deferred', ssao: true, antialias: 1, bloom: 1 },
-  { renderPath: 'deferred', ssao: true, antialias: 3, bloom: 1 },
-  { renderPath: 'deferred', ssao: true, antialias: 3, bloom: 1, scale: 0.67 },
+  { renderPath: 'deferred', ssao: false, antialias: ANTIALIAS_NONE, bloom: 0 },
+  { renderPath: 'forward', ssao: false, antialias: ANTIALIAS_MSAA, bloom: 0 },
+  { renderPath: 'deferred', ssao: true, antialias: ANTIALIAS_FXAA, bloom: 1 },
+  { renderPath: 'deferred', ssao: true, antialias: ANTIALIAS_TAA, bloom: 1 },
+  { renderPath: 'deferred', ssao: true, antialias: ANTIALIAS_TAA, bloom: 1, scale: 0.67 },
 ] as const;
 
 type SurfaceProfileCase = (typeof SURFACE_PROFILE_CASES)[number];
@@ -1317,7 +1321,7 @@ class SurfaceProfileMatrix {
       expect(current.renderScene.gpuDriven.cpuFallbackDrawItems).toBe(0);
     }
     expect(current.perFramePassNames.includes('ssao-calc')).toBe(combination.ssao);
-    if (combination.antialias === 3) await this.expectStationaryTemporalCoverage();
+    if (combination.antialias === ANTIALIAS_TAA) await this.expectStationaryTemporalCoverage();
     const lit = await readSurfaceTarget(this.run, 'surface-standard: Dawn target unavailable');
     expect(lit.some((value, index) => index % 4 !== 3 && value > 0)).toBe(true);
     if (!combination.ssao && combination.antialias === 0 && combination.bloom === 0)

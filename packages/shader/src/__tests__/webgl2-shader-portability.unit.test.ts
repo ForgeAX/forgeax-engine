@@ -7,7 +7,14 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { AUTO_EXPOSURE_FRAGMENT_WGSL, AUTO_EXPOSURE_METER_WGSL } from '../embedded-wgsl.js';
+import {
+  AUTO_EXPOSURE_FRAGMENT_WGSL,
+  AUTO_EXPOSURE_METER_WGSL,
+  buildVolumeComposite3dWgsl,
+  buildVolumeScatterTemporal3dWgsl,
+  VOLUME_INJECT_3D_WGSL,
+  VOLUME_INTEGRATE_3D_WGSL,
+} from '../embedded-wgsl.js';
 import { buildScaledForwardSsaoResolveWgsl } from '../kernel/ao-ssr-wgsl.js';
 import {
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
@@ -205,6 +212,10 @@ const composedStages: Readonly<Record<string, readonly string[]>> = {
   'kernel/pipeline-assets/ao/hdrp/fs-ssao-upsample.wgsl': [buildScaledForwardSsaoResolveWgsl()],
   'auto-exposure-fragment.wgsl': [AUTO_EXPOSURE_FRAGMENT_WGSL],
   'auto-exposure-meter.wgsl': [AUTO_EXPOSURE_METER_WGSL],
+  'volume/volume-inject-3d.wgsl': [VOLUME_INJECT_3D_WGSL],
+  'volume/volume-scatter-temporal-3d.wgsl': [buildVolumeScatterTemporal3dWgsl()],
+  'volume/volume-integrate-3d.wgsl': [VOLUME_INTEGRATE_3D_WGSL],
+  'volume/volume-composite-3d.wgsl': [buildVolumeComposite3dWgsl(false)],
   'tsr-clear-prev.wgsl': [TSR_CLEAR_PREV_WGSL],
   'tsr-compose-translucency.wgsl': [
     TSR_COMPOSE_TRANSLUCENCY_WGSL,
@@ -258,7 +269,7 @@ const composedStages: Readonly<Record<string, readonly string[]>> = {
 
 const KERNEL_PIPELINE_UNIFORM_HEADERS = [
   'planar-reflection.wgsl',
-  'water-waves.wgsl',
+  '../../water/src/shaders/water-waves.wgsl',
   'kernel/pipeline-assets/core/passes/temporal-group3-structs.wgsl',
   'kernel/pipeline-assets/core/passes/ext-opaque-fog-expr.wgsl',
   'kernel/pipeline-assets/lighting/baked-field/baked-view-struct.wgsl',

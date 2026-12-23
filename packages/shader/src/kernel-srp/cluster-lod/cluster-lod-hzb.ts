@@ -13,11 +13,17 @@ import type {
   ClusterLodPreparedViewPlan,
 } from './cluster-lod-controller.js';
 import { CLUSTER_DEPTH_PARTITION, CLUSTER_DEPTH_REDUCE } from './cluster-lod-hzb-wgsl.js';
+import { CLUSTER_LOD_FRUSTUM_UNIFORM_BYTES } from './cluster-lod-traversal-wgsl.js';
 import { CLUSTER_LOD_DRAW_PAIR_BYTES } from './cluster-lod-types.js';
+import {
+  eligibleDepthStream,
+  type StaticDepthEntry,
+  StaticInstanceDepth,
+} from './static-instance-depth.js';
 
 const GPU_USAGE_STORAGE_COPY_DST_SRC = 0x0080 | 0x0008 | 0x0004;
 const GPU_STAGE_COMPUTE = 0x4;
-const MAX_ROWS = 8192;
+export const CLUSTER_LOD_HZB_MAX_ROWS = 8192;
 export function canOcclude(plan: ClusterLodPreparedViewPlan): boolean {
   return (
     plan.active &&
@@ -27,7 +33,7 @@ export function canOcclude(plan: ClusterLodPreparedViewPlan): boolean {
         b.hierarchyTraverse !== undefined &&
         !b.emitDebugMeta &&
         b.asset.sectionCount === 1 &&
-        b.batchSize <= MAX_ROWS &&
+        b.batchSize <= CLUSTER_LOD_HZB_MAX_ROWS &&
         !b.reuseSelection,
     )
   );
@@ -98,33 +104,55 @@ export class ClusterLodHzb {
   private levels: DepthLevel[] = [];
   private width = 0;
   private height = 0;
+  private instances?: StaticInstanceDepth | undefined;
   private valid = false;
   private submitted = false;
   private viewKey = 'default';
   private historyVersion = 0;
   private written = false;
-  private prepared = false;
+  private preparation: 'idle' | 'bypassed' | 'ready' = 'idle';
   private readonly prev = new Float32Array(16);
   private readonly curr = new Float32Array(16);
   private readonly initial: Dispatch[] = [];
   private readonly retest: Dispatch[] = [];
   private readonly finish: Dispatch[] = [];
   private readonly build: Dispatch[] = [];
-  private readonly bytes = new Uint32Array(20 + MAX_ROWS / 32);
+  private readonly bytes = new Uint32Array(20 + CLUSTER_LOD_HZB_MAX_ROWS / 32);
   private readonly floats = new Float32Array(this.bytes.buffer);
+  private readonly deferred = new Set<ClusterLodBatchDispatchPlan>();
+  private readonly selectionBytes = new Uint8Array(CLUSTER_LOD_FRUSTUM_UNIFORM_BYTES);
+  private readonly selectionWords = new Uint32Array(this.selectionBytes.buffer);
+
   private readonly staticIds = new Set<number>();
-  bufferBytes = 0;
+  private pyramidBytes = 0;
+  get bufferBytes() {
+    return this.pyramidBytes + (this.instances?.allocatedBytes ?? 0);
+  }
   constructor(
     private readonly assets: KernelAssetApi,
     private readonly limit: number,
   ) {}
 
+  defers(batch: ClusterLodBatchDispatchPlan): boolean {
+    return this.deferred.has(batch);
+  }
+
+  // writeUniform snapshots the bytes. Leave the retained frustum untouched
+  // for cold frames. A non-zero source length enables fused validation.
+  referenceFrustum(batch: ClusterLodBatchDispatchPlan, frustum: Uint8Array): Uint8Array {
+    this.selectionBytes.set(frustum);
+    this.selectionWords[27] = batch.asset.tables.indices.length;
+    return this.selectionBytes;
+  }
+
   beginFrame() {
-    if (!this.prepared && this.buffer) this.release();
+    if (!this.ready && this.buffer) this.release();
+    this.instances?.beginFrame();
     this.valid = this.submitted;
     this.submitted = false;
     this.written = false;
-    this.prepared = false;
+    this.preparation = 'idle';
+    this.deferred.clear();
     this.initial.length = this.retest.length = this.finish.length = this.build.length = 0;
   }
   commit() {
@@ -134,9 +162,11 @@ export class ClusterLodHzb {
     this.written = false;
   }
   private release() {
+    this.instances?.dispose();
+    this.instances = undefined;
     if (this.buffer) this.assets.destroyBuffer(this.buffer);
     this.buffer = undefined;
-    this.bufferBytes = 0;
+    this.pyramidBytes = 0;
     this.valid = false;
   }
   dispose() {
@@ -169,7 +199,7 @@ export class ClusterLodHzb {
     });
     if (!result.ok) return false;
     this.buffer = result.value;
-    this.bufferBytes = plan.bytes;
+    this.pyramidBytes = plan.bytes;
     this.width = width;
     this.height = height;
     this.levels = plan.levels;
@@ -206,7 +236,9 @@ export class ClusterLodHzb {
   ) {
     const plan = frame.clusterLodMainPlan;
     const camera = frame.camera;
-    if (!plan || camera.viewport || camera.scissor || camera.skipTemporal || this.prepared) return;
+    if (!plan || this.preparationAttempted) return;
+    this.preparation = 'bypassed';
+    if (camera.viewport || camera.scissor || camera.skipTemporal) return;
     const { width, height } = resolveRenderScaledExtent(
       frame.width,
       frame.height,
@@ -214,7 +246,7 @@ export class ClusterLodHzb {
       frame.fixedSceneScale,
     );
     if (!this.ensure(width, height) || !this.buffer || !this.reduce) return;
-    this.prepared = true;
+    this.preparation = 'ready';
     // The controller owns one pyramid across graph variants. A warm velocity
     // history in another graph does not identify the owner of this depth.
     const key = camera.viewHistoryKey ?? 'default';
@@ -228,6 +260,25 @@ export class ClusterLodHzb {
     this.prepareStaticBatches(res, plan, rows);
   }
 
+  prepareInstanceDepth(res: KernelGraphFrameResources, entries: readonly StaticDepthEntry[]) {
+    if (!this.testing || !this.buffer) return;
+    for (const entry of entries) {
+      if (!entry.item.instanceDepthBounds || !eligibleDepthStream(entry.item)) continue;
+      this.instances ??= new StaticInstanceDepth(this.assets, this.limit);
+      this.instances.prepare(
+        res,
+        entry,
+        this.buffer,
+        this.width,
+        this.height,
+        this.prev,
+        this.curr,
+        this.initial,
+        this.retest,
+      );
+    }
+  }
+
   private prepareStaticBatches(
     res: KernelGraphFrameResources,
     plan: ClusterLodPreparedViewPlan,
@@ -238,7 +289,7 @@ export class ClusterLodHzb {
       if (row.item.objectId !== undefined) this.staticIds.add(row.item.objectId);
     let start = 0;
     for (const b of plan.dispatches) {
-      let hasStatic = false;
+      let staticCount = 0;
       this.bytes.fill(0);
       for (let i = 0; i < b.batchSize; i++) {
         const d = plan.draws[start + i];
@@ -247,17 +298,25 @@ export class ClusterLodHzb {
           d.drawPairBuffer !== b.drawPairsBuffer ||
           d.selectedDrawByteOffset !== CLUSTER_LOD_DRAW_PAIR_BYTES * i
         ) {
+          this.deferred.clear();
           this.initial.length = this.retest.length = this.finish.length = 0;
           return;
         }
         if (this.staticIds.has(d.objectId)) {
-          hasStatic = true;
+          staticCount++;
           const word = 20 + (i >>> 5);
           this.bytes[word] = (this.bytes[word] ?? 0) | (1 << (i & 31));
         }
       }
       start += b.batchSize;
-      if (hasStatic) this.prepareBatch(res, plan, b);
+      if (staticCount > 0) {
+        if (
+          this.prepareBatch(res, plan, b) &&
+          b.hierarchyTraverse?.compactReferences &&
+          staticCount === b.batchSize
+        )
+          this.deferred.add(b);
+      }
     }
   }
   private prepareBatch(
@@ -266,7 +325,7 @@ export class ClusterLodHzb {
     b: ClusterLodBatchDispatchPlan,
   ) {
     const h = b.hierarchyTraverse;
-    if (!h || !this.partition || !this.buffer) return;
+    if (!h || !this.partition || !this.buffer) return false;
     const buffers = [
       this.buffer,
       b.selectParamsBuffer,
@@ -279,7 +338,15 @@ export class ClusterLodHzb {
     ];
     for (const post of [false, true]) {
       this.floats.set(post ? this.curr : this.prev);
-      this.bytes.set([this.width, this.height, h.visibleRecordStride, Number(post)], 16);
+      this.bytes.set(
+        [
+          this.width,
+          this.height,
+          h.visibleRecordStride,
+          Number(post) | (h.compactReferences ? 2 : 0),
+        ],
+        16,
+      );
       const u = res.writeUniform(this.bytes);
       const set = res.beginBindingSet();
       set.bindUniformSlice(0, u.offset, u.length);
@@ -299,9 +366,13 @@ export class ClusterLodHzb {
       x: Math.ceil(b.batchSize / 64),
       y: 1,
     });
+    return true;
+  }
+  get preparationAttempted() {
+    return this.preparation !== 'idle';
   }
   get ready() {
-    return this.prepared;
+    return this.preparation === 'ready';
   }
   get testing() {
     return this.initial.length > 0;

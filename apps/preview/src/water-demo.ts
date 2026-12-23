@@ -29,15 +29,12 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
-import { Transform, WaterBodyInstance, WaterZoneInstance } from '@forgeax/engine-scene';
+import { Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, WaterBodyAsset } from '@forgeax/engine-types';
-import { WATER_SYSTEM_RESOURCE } from '@forgeax/engine-water';
+import { WATER_SYSTEM_RESOURCE, WaterBodyInstance, WaterZoneInstance } from '@forgeax/engine-water';
 import { appWater } from '@forgeax/engine-water/app';
 import { requireWaterValue } from '@forgeax/engine-water/internal';
-import {
-  registryWaterMaterialReference,
-  WATER_SCENE_STATUS_RESOURCE,
-} from '@forgeax/engine-water/scene';
+import { WATER_SCENE_STATUS_RESOURCE } from '@forgeax/engine-water/scene';
 import { surfaceEvidenceGuid } from './surface-standard-evidence-identity';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#water');
@@ -264,19 +261,7 @@ try {
           queryFootprint: readonly (readonly [number, number])[];
         };
       }[];
-      materialStatuses(
-        guid: string,
-        resolve: (guid: string) =>
-          | { kind: 'unavailable' | 'invalid-kind' }
-          | {
-              kind: 'valid';
-              asset: {
-                parent?: unknown;
-                surface?: { model: string };
-                passes?: readonly { name: string }[];
-              };
-            },
-      ): readonly {
+      materialSlotStatuses(guid: string): readonly {
         slot: string;
         reference: string;
         material?: { form: string };
@@ -299,11 +284,7 @@ try {
             ? 'Waiting for Zone'
             : 'Unmounted';
       const position = snapshot?.worldMatrixM[12] ?? bodyPositions[kind][0];
-      const slots = snapshot
-        ? water.materialStatuses(snapshot.guid, (guid) =>
-            registryWaterMaterialReference(assets, guid),
-          )
-        : [];
+      const slots = snapshot ? water.materialSlotStatuses(snapshot.guid) : [];
       const slotNames: Readonly<Record<string, string>> = {
         surface: 'Surface',
         'river-to-lake-transition': 'River-to-lake transition',

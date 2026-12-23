@@ -96,6 +96,10 @@ export const SOURCE_ASSET_PRODUCERS = new Map([
     'packages/shader/src/render-wgsl-assets.ts',
     'Shader tsup text loader owns render package WGSL asset inlining',
   ],
+  [
+    'packages/water/src/shaders/embedded.ts',
+    'Water tsup text loader embeds Water plugin runtime WGSL',
+  ],
 ]);
 
 export const TOOL_SOURCE_SCOPES = new Map([

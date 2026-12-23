@@ -1,20 +1,25 @@
-import { WATER_CONTENT_PACKAGE_IDS } from '@forgeax/engine/water/content';
+import { createWaterContentMaterialsPack, WATER_CONTENT_PACKAGE_IDS } from '@forgeax/engine/water/content';
 import { AssetGuid, type PackBuildReadContext } from '@forgeax/engine/pack/source';
 import { err, type MaterialRootAsset, ok } from '@forgeax/engine/types';
-import { buildWaterMaterialFamily } from '@forgeax/engine/water';
 import { expect, it } from 'vitest';
 import r3 from '../r3-slw-reflection-underwater/assets/water-r3.pack';
 import r6 from '../r6-legacy-rt-fluid/assets/basins.pack';
 import r7 from '../r7-advanced-shallow-bake-fft/assets/reach.pack';
 
-const water = buildWaterMaterialFamily(WATER_CONTENT_PACKAGE_IDS.water);
-const dependencies = Object.fromEntries(
-  Object.entries(water.outputs).map(([key, asset]) => [
-    AssetGuid.format(AssetGuid.derive(WATER_CONTENT_PACKAGE_IDS.water, key)),
-    asset,
-  ]),
-);
+const contentPack = createWaterContentMaterialsPack();
 const readByGuid: PackBuildReadContext['readByGuid'] = async <TAsset>(guid: AssetGuid) => {
+  const outputs = (
+    await contentPack.build({
+      packageId: WATER_CONTENT_PACKAGE_IDS.water,
+      readByGuid: async () => err(new Error('unexpected content readByGuid')),
+    })
+  ).unwrap();
+  const dependencies = Object.fromEntries(
+    Object.entries(outputs).map(([key, asset]) => [
+      AssetGuid.format(AssetGuid.derive(WATER_CONTENT_PACKAGE_IDS.water, key)),
+      asset,
+    ]),
+  );
   const asset = dependencies[AssetGuid.format(guid)];
   return asset === undefined
     ? err(new Error('Expected Engine Water material'))

@@ -21,6 +21,7 @@ __FX_TPL_1__
 @group(0) @binding(16) var out_refl_ray: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(17) var<storage, read_write> refl_ctrl: array<atomic<u32>>;
 @group(0) @binding(18) var<storage, read_write> refl_hwrt_rays: array<SpHwrtRay>;
+@group(0) @binding(19) var t_shading_aux: texture_2d<f32>;
 // Declared for LUMEN_RC_SAMPLING_WGSL parser visibility; pruned by wgpu auto-BGL when unused.
 @group(0) @binding(20) var t_rc_final_rad: texture_2d<f32>;
 
@@ -59,19 +60,41 @@ fn cs_main(
       let depth = textureLoad(t_depth, dp, 0);
       let depth_uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
       let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
+      let has_mr = mr_dims.x > 1 || mr_dims.y > 1;
       let mrp = clamp(vec2<i32>(depth_uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
-      let roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
       let max_rough = max(u_lumen.refl_params.y, 0.08);
       let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
       let np = clamp(vec2<i32>(depth_uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-      let raw_n = textureLoad(t_normal, np, 0).xyz;
+      let raw_n4 = textureLoad(t_normal, np, 0);
+      let raw_n = raw_n4.xyz;
+      var roughness = select(
+        clamp(raw_n4.w, 0.04, 1.0),
+        clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0),
+        has_mr,
+      );
+      // UE 5.9.0 ClearCoatCommon.ush:17-20 GetClearCoatRoughness: trace top ClearCoat layer roughness.
+      let shading_model = u32(max(raw_n4.w, 0.0) + 0.5);
+      if (has_mr && shading_model == 4u) {
+        let aux_dims = vec2<i32>(textureDimensions(t_shading_aux, 0));
+        if (aux_dims.x > 1 || aux_dims.y > 1) {
+          let aux_p = clamp(vec2<i32>(depth_uv * vec2<f32>(aux_dims)), vec2<i32>(0), aux_dims - vec2<i32>(1));
+          let aux = textureLoad(t_shading_aux, aux_p, 0);
+          if (aux.x > 0.001) {
+            roughness = clamp(aux.y, 0.04, 1.0);
+          }
+        }
+      }
 
       // UE 5.8.1 LumenReflections: trace dedicated rays strictly for roughness < maxReflectionRoughness.
       if (depth <= 0.0 || roughness >= max_rough || dot(raw_n, raw_n) < 1e-4) {
         textureStore(out_refl_ray, tp, vec4<f32>(0.0, 0.0, 0.0, -1.0));
         textureStore(out_refl_raw, tp, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
       } else {
-        let wn = lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
+        let wn = select(
+          normalize(raw_n),
+          lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view),
+          has_mr,
+        );
         let wp = lumen_reconstruct_world(depth_uv, depth, u_lumen.inv_view_proj);
         let view_dir = normalize(u_lumen.cam_pos_maxdist.xyz - wp);
         let u_rnd = lumen_refl_sample_3d(tp, frame_u);
@@ -97,64 +120,68 @@ fn cs_main(
         let origin = wp + wn * 0.012;
         let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
         let ss_dist = min(max_dist, 16.0);
-        let ss = trace_screen_space_hzb(origin, rd, ss_dist, u_rnd.z, 24, u_lumen, t_depth, t_hzb);
         var used_ss = false;
         var traced_rad = vec3<f32>(0.0);
         var hit_dist = max_dist;
-        if (ss.hit) {
-          let snp_ss = clamp(vec2<i32>(ss.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-          let raw_sn_ss = textureLoad(t_normal, snp_ss, 0).xyz;
-          let ss_hit_n = lumen_decode_normal(raw_sn_ss, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
-          if (dot(raw_sn_ss, raw_sn_ss) > 1e-4 && dot(ss_hit_n, -rd) > -0.10) {
-            let sc = textureSampleLevel(t_scene_color, s_lin, ss.uv, 0.0).rgb;
-            let ss_hit_pos = ss.hit_pos;
-            var hit_gi = vec3<f32>(0.0);
-            var used_prev_gi = false;
-            let hit_in_local_dirty =
-              u_lumen.local_dirty_sphere.w > 0.0 &&
-              length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
-            if (u_lumen.refl_params.w > 0.5 && u_lumen.pre_exposure.w < 0.5 && !hit_in_local_dirty) {
-              let prev_hclip = u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0);
-              if (prev_hclip.w > 1e-4) {
-                let prev_hndc = prev_hclip.xyz / prev_hclip.w;
-                let prev_huv = vec2<f32>(prev_hndc.x * 0.5 + 0.5, 0.5 - prev_hndc.y * 0.5);
-                if (prev_huv.x > 0.005 && prev_huv.x < 0.995 && prev_huv.y > 0.005 && prev_huv.y < 0.995) {
-                  let g_dims_ss = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
-                  let ghp_ss = clamp(vec2<i32>(prev_huv * vec2<f32>(g_dims_ss)), vec2<i32>(0), g_dims_ss - vec2<i32>(1));
-                  let pg_ss = textureLoad(t_gi_geom_hist, ghp_ss, 0);
-                  let exp_d_ss = max(length(ss_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
-                  if (
-                    pg_ss.z > 1e-3 &&
-                    abs(pg_ss.z - exp_d_ss) < exp_d_ss * 0.04 &&
-                    dot(ss_hit_n, oct_decode(pg_ss.xy)) >= 0.5 &&
-                    lumen_unpack_gi_frames(pg_ss.w) >= 1.0
-                  ) {
-                    hit_gi = textureSampleLevel(t_gi_prev, s_lin, prev_huv, 0.0).rgb * prev_pre_exp_corr;
-                    used_prev_gi = true;
+        var cleared_dist = 0.015;
+        if (has_mr) {
+          let ss = trace_screen_space_hzb(origin, rd, ss_dist, u_rnd.z, 24, u_lumen, t_depth, t_hzb);
+          cleared_dist = ss.cleared_dist;
+          if (ss.hit) {
+            let snp_ss = clamp(vec2<i32>(ss.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
+            let raw_sn_ss = textureLoad(t_normal, snp_ss, 0).xyz;
+            let ss_hit_n = lumen_decode_normal(raw_sn_ss, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
+            if (dot(raw_sn_ss, raw_sn_ss) > 1e-4 && dot(ss_hit_n, -rd) > -0.10) {
+              let sc = textureSampleLevel(t_scene_color, s_lin, ss.uv, 0.0).rgb;
+              let ss_hit_pos = ss.hit_pos;
+              var hit_gi = vec3<f32>(0.0);
+              var used_prev_gi = false;
+              let hit_in_local_dirty =
+                u_lumen.local_dirty_sphere.w > 0.0 &&
+                length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
+              if (u_lumen.refl_params.w > 0.5 && u_lumen.pre_exposure.w < 0.5 && !hit_in_local_dirty) {
+                let prev_hclip = u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0);
+                if (prev_hclip.w > 1e-4) {
+                  let prev_hndc = prev_hclip.xyz / prev_hclip.w;
+                  let prev_huv = vec2<f32>(prev_hndc.x * 0.5 + 0.5, 0.5 - prev_hndc.y * 0.5);
+                  if (prev_huv.x > 0.005 && prev_huv.x < 0.995 && prev_huv.y > 0.005 && prev_huv.y < 0.995) {
+                    let g_dims_ss = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
+                    let ghp_ss = clamp(vec2<i32>(prev_huv * vec2<f32>(g_dims_ss)), vec2<i32>(0), g_dims_ss - vec2<i32>(1));
+                    let pg_ss = textureLoad(t_gi_geom_hist, ghp_ss, 0);
+                    let exp_d_ss = max(length(ss_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
+                    if (
+                      pg_ss.z > 1e-3 &&
+                      abs(pg_ss.z - exp_d_ss) < exp_d_ss * 0.04 &&
+                      dot(ss_hit_n, oct_decode(pg_ss.xy)) >= 0.5 &&
+                      lumen_unpack_gi_frames(pg_ss.w) >= 1.0
+                    ) {
+                      hit_gi = textureSampleLevel(t_gi_prev, s_lin, prev_huv, 0.0).rgb * prev_pre_exp_corr;
+                      used_prev_gi = true;
+                    }
                   }
                 }
               }
+              if (!used_prev_gi) {
+                hit_gi = sample_rc_sh_stoch_fast(
+                  ss_hit_pos,
+                  ss_hit_n,
+                  -rd,
+                  min(ss.hit_dist * 0.45, 0.75),
+                  u_rnd,
+                ).rgb * pre_exp;
+              }
+              let hit_albedo = textureSampleLevel(t_diffuse, s_lin, ss.uv, 0.0).rgb;
+              traced_rad = sc + hit_albedo * hit_gi;
+              hit_dist = ss.hit_dist;
+              used_ss = true;
             }
-            if (!used_prev_gi) {
-              hit_gi = sample_rc_sh_stoch_fast(
-                ss_hit_pos,
-                ss_hit_n,
-                -rd,
-                min(ss.hit_dist * 0.45, 0.75),
-                u_rnd,
-              ).rgb * pre_exp;
-            }
-            let hit_albedo = textureSampleLevel(t_diffuse, s_lin, ss.uv, 0.0).rgb;
-            traced_rad = sc + hit_albedo * hit_gi;
-            hit_dist = ss.hit_dist;
-            used_ss = true;
           }
         }
 
         if (used_ss) {
           textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(traced_rad, 40.0), hit_dist));
         } else {
-          let tmin = clamp(ss.cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010));
+          let tmin = select(0.015, clamp(cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010)), has_mr);
           let local_idx = atomicAdd(&wg_refl_local_cnt, 1u);
           wg_pending_ray[local_idx] = SpHwrtRay(
             vec4<f32>(origin, tmin),

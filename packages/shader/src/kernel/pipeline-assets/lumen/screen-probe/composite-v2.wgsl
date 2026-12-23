@@ -21,6 +21,7 @@ __FX_TPL_1__
 
 const LUMEN_SHADING_SUBSURFACE: u32 = 2u;
 const LUMEN_SHADING_PREINTEGRATED_SKIN: u32 = 3u;
+const LUMEN_SHADING_CLEAR_COAT: u32 = 4u;
 const LUMEN_SHADING_SUBSURFACE_PROFILE: u32 = 5u;
 const LUMEN_SHADING_TWO_SIDED_FOLIAGE: u32 = 6u;
 // UE 5.9.0 `LumenScreenSpaceBentNormal.cpp:51-53`: `LumenFoliageOcclusionStrength = 0.7`.
@@ -95,8 +96,12 @@ fn lumen_eval_composite(in: VsOut, separate_sss: bool) -> CompositeEval {
   let gi_p = clamp(vec2<i32>(in.uv * vec2<f32>(gi_dims)), vec2<i32>(0), gi_dims - vec2<i32>(1));
   let gi_val = textureLoad(t_gi, gi_p, 0);
 
+  let is_clearcoat = shading_model == LUMEN_SHADING_CLEAR_COAT && aux.x > 0.001;
+  let cc_factor = select(0.0, saturate(aux.x), is_clearcoat);
+  let cc_rough = clamp(aux.y, 0.04, 1.0);
   let max_rough = max(u_lumen.refl_params.y, 0.08);
-  let refl_alpha = saturate((max_rough - roughness) / 0.12);
+  let trace_rough = select(roughness, cc_rough, is_clearcoat);
+  let refl_alpha = saturate((max_rough - trace_rough) / 0.12);
 
   var out_rgb = base_col.rgb;
   var out_sss_diff = vec3<f32>(0.0);
@@ -117,10 +122,13 @@ fn lumen_eval_composite(in: VsOut, separate_sss: bool) -> CompositeEval {
   let ems = saturate(1.0 - dfg.x - dfg.y);
   let f_avg = f0 + (vec3<f32>(1.0) - f0) * (1.0 / 21.0);
   let brdf_multi = brdf_spec * f_avg * ems / max(vec3<f32>(1.0) - ems * f_avg, vec3<f32>(1e-5));
+  let cc_dfg = select(vec2<f32>(0.0), lumen_env_dfg(cc_rough, ndv), is_clearcoat);
+  let cc_f_env = select(0.0, (0.04 * cc_dfg.x + cc_dfg.y) * cc_factor, is_clearcoat);
+  let cc_base_atten = 1.0 - cc_f_env;
 
   if (mode_code > 0u) {
     let kd = max(vec3<f32>(1.0) - brdf_spec - brdf_multi, vec3<f32>(0.0)) * (1.0 - metallic);
-    let gi_irr = gi_val.rgb * kd * u_lumen.gi_params.x * diff_ao_mb;
+    let gi_irr = gi_val.rgb * kd * u_lumen.gi_params.x * diff_ao_mb * cc_base_atten;
     let route_to_sss = separate_sss && shading_model == LUMEN_SHADING_SUBSURFACE_PROFILE;
     if (route_to_sss) {
       // Deferred Burley SSS: store albedo-free indirect diffuse irradiance into deferredSubsurfaceDiffuse
@@ -157,8 +165,19 @@ fn lumen_eval_composite(in: VsOut, separate_sss: bool) -> CompositeEval {
     // UE 5.9 DiffuseIndirectComposite: rough specular stays decoupled from giIntensity and is
     // scaled only by reflectionsIntensity (u_lumen.refl_params.x) across the full roughness range.
     let rough_spec_rad = mix(rough_spec_val, gi_val.rgb, smoothstep(0.75, 0.90, roughness));
-    let spec_rad = mix(rough_spec_rad, refl_rgb, refl_alpha);
-    out_rgb += (spec_rad * brdf_spec * spec_ao + gi_rad * brdf_multi * combined_ao) * u_lumen.refl_params.x;
+    if (is_clearcoat) {
+      // UE 5.9.0 ClearCoatCommon.ush:60-75 ClearCoatLayerCombine + DiffuseIndirectComposite.usf:261-264:
+      // Bottom layer consumes rough specular attenuated by (1 - F_cc); top layer consumes traced reflections weighted by F_cc.
+      let cc_spec_ao = saturate(pow(max(ndv + combined_ao, 0.0), cc_rough * cc_rough) - 1.0 + combined_ao);
+      let top_rad = mix(rough_spec_val, refl_rgb, refl_alpha);
+      let bottom_spec = f0 * dfg.x + vec3<f32>(dfg.y * saturate(50.0 * f0.g) * (1.0 - cc_factor));
+      let bottom_lobe = rough_spec_rad * bottom_spec * spec_ao + gi_rad * brdf_multi * combined_ao;
+      let top_lobe = top_rad * (cc_f_env * cc_spec_ao);
+      out_rgb += (bottom_lobe * cc_base_atten + top_lobe) * u_lumen.refl_params.x;
+    } else {
+      let spec_rad = mix(rough_spec_rad, refl_rgb, refl_alpha);
+      out_rgb += (spec_rad * brdf_spec * spec_ao + gi_rad * brdf_multi * combined_ao) * u_lumen.refl_params.x;
+    }
   }
   return CompositeEval(vec4<f32>(out_rgb, base_col.a), vec4<f32>(out_sss_diff, 0.0));
 }

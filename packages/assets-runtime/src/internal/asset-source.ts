@@ -22,7 +22,7 @@ import type {
 } from '@forgeax/engine-types';
 import { err, isValidAssetGuidString, ok } from '@forgeax/engine-types';
 import type { CatalogSource } from '../catalog-source.js';
-import { validateAssetReferences } from '../prepare-payload.js';
+import { hasAssetReferenceCollector, validateAssetReferences } from '../prepare-payload.js';
 import {
   type ArtifactReadRequest,
   artifactUrl,
@@ -589,7 +589,7 @@ export function createAssetSource(options: AssetSourceOptions): AssetSource {
     const decoded = await decoders.loadByKind(envelope.kind, input);
     if (!decoded.ok) return decoded;
     if (
-      envelope.kind.startsWith('water-') &&
+      hasAssetReferenceCollector(envelope.kind) &&
       decoded.value &&
       typeof decoded.value === 'object' &&
       'kind' in decoded.value

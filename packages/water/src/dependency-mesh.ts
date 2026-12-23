@@ -1,9 +1,11 @@
 // Zero-copy attribute/index view over MeshAsset payloads with WeakMap memoization per MeshAsset.
 import {
   deriveVertexLayoutProjection,
+  meshAttributeWindow,
   type ReadonlyMeshAttributeWindow,
   type VertexLayoutProjection,
 } from '@forgeax/engine-geometry';
+import type { MeshAsset } from '@forgeax/engine-types';
 import { asRecord, gpuFinite, safeInt } from './validation-schema.js';
 
 export interface WaterDependencyMeshView {
@@ -24,9 +26,10 @@ export interface WaterMeshArrayKinds {
 }
 
 type ArrayScalarKind = 'float32' | 'uint16' | 'uint32';
+type MeshAttributeStorageMode = 'interleaved' | 'static-streams';
 
 interface CandidateMeshRecord {
-  readonly attributeStorage?: 'interleaved';
+  readonly attributeStorage?: MeshAttributeStorageMode;
   readonly vertices?: unknown;
   readonly attributes: Record<string, unknown>;
   readonly indices?: unknown;
@@ -56,14 +59,18 @@ const asFloat32Backing = (
       ? value
       : undefined;
 
-function hasValidInterleavedStorage(
+function hasValidPackedVertexStorage(
   mesh: CandidateMeshRecord,
   layout: VertexLayoutProjection,
   kinds?: WaterMeshArrayKinds,
 ): boolean {
-  if (mesh.attributeStorage !== 'interleaved') return true;
+  if (mesh.attributeStorage === undefined) return true;
   const vertices = asFloat32Backing(mesh.vertices, kinds?.vertices);
   if (!vertices || layout.arrayStride === 0 || (vertices.length * 4) % layout.arrayStride !== 0) {
+    return false;
+  }
+  const vertexCount = (vertices.length * 4) / layout.arrayStride;
+  if (!Number.isSafeInteger(vertexCount) || vertexCount <= 0) {
     return false;
   }
   return layout.attributes.every((entry) => {
@@ -77,18 +84,54 @@ function hasValidInterleavedStorage(
   });
 }
 
+function validateFiniteWindow(
+  win: ReadonlyMeshAttributeWindow,
+): ReadonlyMeshAttributeWindow | undefined {
+  if (!Number.isSafeInteger(win.count) || win.count <= 0) return undefined;
+  if (
+    win.offset < 0 ||
+    win.offset + (win.count - 1) * win.stride + win.components > win.data.length
+  ) {
+    return undefined;
+  }
+  for (let vertex = 0; vertex < win.count; vertex++) {
+    const base = win.offset + vertex * win.stride;
+    for (let channel = 0; channel < win.components; channel++) {
+      if (!gpuFinite(win.data[base + channel])) return undefined;
+    }
+  }
+  return Object.freeze({
+    data: win.data,
+    offset: win.offset,
+    stride: win.stride,
+    components: win.components,
+    count: win.count,
+  });
+}
+
 function extractFloatAttributeWindow(
   mesh: CandidateMeshRecord,
   layout: VertexLayoutProjection,
   attributeKey: 'position' | 'color',
   kinds?: WaterMeshArrayKinds,
 ): ReadonlyMeshAttributeWindow | undefined {
-  const interleaved = mesh.attributeStorage === 'interleaved';
   const layoutEntry = layout.attributes.find((attr) => attr.key === attributeKey);
   const attrKind = kinds?.attributes?.[attributeKey];
   if (!layoutEntry || resolveArrayKind(mesh.attributes[attributeKey], attrKind) !== 'float32') {
     return undefined;
   }
+
+  if (mesh.attributeStorage === 'static-streams') {
+    if (!(mesh.vertices instanceof Float32Array)) return undefined;
+    const win = meshAttributeWindow(
+      mesh as unknown as Pick<MeshAsset, 'vertices' | 'attributes' | 'attributeStorage'>,
+      attributeKey,
+    );
+    if (!win || !(win.data instanceof Float32Array)) return undefined;
+    return validateFiniteWindow(win);
+  }
+
+  const interleaved = mesh.attributeStorage === 'interleaved';
   const backing = interleaved
     ? asFloat32Backing(mesh.vertices, kinds?.vertices)
     : asFloat32Backing(mesh.attributes[attributeKey], attrKind);
@@ -97,14 +140,7 @@ function extractFloatAttributeWindow(
   const stride = interleaved ? layout.arrayStride / 4 : components;
   const count = backing.length / stride;
   const offset = interleaved ? layoutEntry.offset / 4 : 0;
-  if (!Number.isSafeInteger(count) || count === 0) return undefined;
-  for (let vertex = 0; vertex < count; vertex++) {
-    const base = offset + vertex * stride;
-    for (let channel = 0; channel < components; channel++) {
-      if (!gpuFinite(backing[base + channel])) return undefined;
-    }
-  }
-  return Object.freeze({ data: backing, offset, stride, components, count });
+  return validateFiniteWindow({ data: backing, offset, stride, components, count });
 }
 
 function validateMeshIndices(
@@ -158,7 +194,9 @@ function buildUnmemoizedMeshView(
     record?.kind !== 'mesh' ||
     !asRecord(record.attributes) ||
     !Array.isArray(record.submeshes) ||
-    (record.attributeStorage !== undefined && record.attributeStorage !== 'interleaved')
+    (record.attributeStorage !== undefined &&
+      record.attributeStorage !== 'interleaved' &&
+      record.attributeStorage !== 'static-streams')
   ) {
     return undefined;
   }
@@ -166,7 +204,7 @@ function buildUnmemoizedMeshView(
   const layout = deriveVertexLayoutProjection(
     mesh.attributes as Parameters<typeof deriveVertexLayoutProjection>[0],
   );
-  if (!hasValidInterleavedStorage(mesh, layout, kinds)) return undefined;
+  if (!hasValidPackedVertexStorage(mesh, layout, kinds)) return undefined;
   const position = extractFloatAttributeWindow(mesh, layout, 'position', kinds);
   const color = extractFloatAttributeWindow(mesh, layout, 'color', kinds);
   if (

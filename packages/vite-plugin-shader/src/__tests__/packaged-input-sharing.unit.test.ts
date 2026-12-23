@@ -1,11 +1,14 @@
 import { gzipSync } from 'node:zlib';
 import {
-  createMaterialProgramArtifactReceipt,
   expandShaderManifestPublication,
   LIGHT_TEXTURE_RESAMPLE_COMPUTE_IDENTIFIER,
   LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
 } from '@forgeax/engine-shader';
-import { compileShader, MATERIAL_WGSL_PROFILE } from '@forgeax/engine-shader-compiler';
+import {
+  compileShader,
+  MATERIAL_WGSL_PROFILE,
+  reachableShaderImportIds,
+} from '@forgeax/engine-shader-compiler';
 import { assert, beforeEach, expect, it, vi } from 'vitest';
 import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-entries.js';
 import { encodePackagedProfiles } from '../engine-inputs/packaged-profiles.js';
@@ -51,43 +54,20 @@ const resampling = [
 
 function createManifest(
   options: {
+    readonly includeStandardPbr?: boolean;
+    readonly includeUnlit?: boolean;
     readonly includeResampling?: boolean;
-    readonly includeWaterInfo?: boolean;
-    readonly waterInfoReceipt?: boolean;
     readonly incompleteVariant?: boolean;
   } = {},
 ) {
   const source = 'fn main() {}';
-  const waterInfoReceipt = {
-    ...createMaterialProgramArtifactReceipt({
-      schema: [],
-      directEntry: 'vs_main',
-      vertexInputs: [],
-    }),
-    bindings: 'group-0' as const,
-  };
   const materials = [
-    { identifier: 'forgeax::default-standard-pbr', entryPoints: [] },
-    { identifier: 'forgeax::default-unlit', entryPoints: [] },
-    ...(options.includeWaterInfo === false
+    ...(options.includeStandardPbr === false
       ? []
-      : [
-          'forgeax::water-info-raster-water',
-          'forgeax::water-info-raster-ground',
-          'forgeax::water-info-raster-dilation',
-          'forgeax::water-mesh-raster',
-        ].map((identifier) => ({
-          identifier,
-          entryPoints: [],
-          ...(options.waterInfoReceipt === false ? {} : { receipt: waterInfoReceipt }),
-        }))),
-    ...['forgeax::water-mesh-precise', 'forgeax::water-mesh-precise-msaa'].map((identifier) => ({
-      identifier,
-      entryPoints: [
-        { name: 'vs_main', stage: 'vertex' as const, bindings: [] },
-        { name: 'fs_shadow', stage: 'fragment' as const, bindings: [] },
-      ],
-    })),
+      : [{ identifier: 'forgeax::default-standard-pbr', entryPoints: [] }]),
+    ...(options.includeUnlit === false
+      ? []
+      : [{ identifier: 'forgeax::default-unlit', entryPoints: [] }]),
     ...(options.includeResampling === false ? [] : resampling),
   ];
   const entries = materials.map((material, index) => ({
@@ -112,7 +92,6 @@ function createManifest(
       entryPoints: material.entryPoints,
       composedWgsl: source,
       paramSchema: '[]',
-      ...('receipt' in material ? { receipt: material.receipt } : {}),
       variants:
         options.incompleteVariant === true && index === 0
           ? [
@@ -180,12 +159,12 @@ it('replaces changed publication and import bytes instead of trusting the path',
   expect(first?.entries[0]?.hash).toBe('00000001');
 });
 
-it('rejects packaged engine profiles missing required rows, WaterInfo receipts, or a variant reflection', async () => {
+it('rejects packaged engine profiles missing required rows or a variant reflection', async () => {
   const { loadPackagedEngineShaderInputs } = await import('../shared-engine-inputs.js');
   for (const manifest of [
+    createManifest({ includeStandardPbr: false }),
+    createManifest({ includeUnlit: false }),
     createManifest({ includeResampling: false }),
-    createManifest({ includeWaterInfo: false }),
-    createManifest({ waterInfoReceipt: false }),
     createManifest({ incompleteVariant: true }),
   ]) {
     files.manifest = JSON.stringify(manifest);
@@ -194,36 +173,34 @@ it('rejects packaged engine profiles missing required rows, WaterInfo receipts, 
   }
 });
 
-it('admits actual resource-bound precise WaterMesh programs and rejects incomplete artifacts', async () => {
+it('admits actual resource-bound resampling programs and rejects incomplete artifacts', async () => {
   const engine = await loadEngineShaderEntries();
-  const precise = [];
-  for (const entry of [engine.waterMeshPrecise, engine.waterMeshPreciseMsaa]) {
+  const programs = [];
+  for (const entry of [engine.lightTextureResampleCompute, engine.lightTextureResampleFragment]) {
     const identifier = entry.reservedIdentifier;
     assert(identifier !== undefined);
+    const reachable = reachableShaderImportIds(entry.source, engine.imports);
     const compiled = (
       await compileShader(entry.source, {
         id: entry.id,
-        defines: { WATER_PRECISE_MSAA: false, ...entry.defines },
+        imports: Object.fromEntries(
+          Object.entries(engine.imports).filter(([id]) => reachable.has(id)),
+        ),
       })
     ).unwrap();
-    expect(compiled.bindings[0]?.entries.map((binding) => binding.binding)).toEqual([
-      0, 1, 2, 3, 4, 5, 6,
-    ]);
-    expect(compiled.bindings[0]?.entries[6]?.texture?.multisampled).toBe(
-      entry.defines?.WATER_PRECISE_MSAA === true,
-    );
-    precise.push({ entry, identifier, compiled });
+    programs.push({ entry, identifier, compiled });
   }
   type Profile = Parameters<typeof hasCompleteEngineShaderProfile>[0];
   const base = expandShaderManifestPublication(createManifest()).manifest as Profile;
   const actual = expandShaderManifestPublication(
     publishShaderManifest(
-      precise.map(({ identifier, compiled }) => ({
+      programs.map(({ entry, identifier, compiled }) => ({
         ...compiled.manifestEntry,
         identifier,
         compilerProfile: MATERIAL_WGSL_PROFILE,
+        ...(entry.programContract === undefined ? {} : { programContract: entry.programContract }),
       })),
-      precise.map(({ entry, identifier, compiled }) => ({
+      programs.map(({ entry, identifier, compiled }) => ({
         identifier,
         sourcePath: entry.id,
         hash: compiled.manifestEntry.hash,
@@ -236,7 +213,7 @@ it('admits actual resource-bound precise WaterMesh programs and rejects incomple
       })),
     ),
   ).manifest as Profile;
-  const identifiers = new Set(precise.map(({ identifier }) => identifier));
+  const identifiers = new Set(programs.map(({ identifier }) => identifier));
   const profile = {
     entries: [
       ...base.entries.filter(
@@ -288,8 +265,8 @@ it('admits actual resource-bound precise WaterMesh programs and rejects incomple
     Reflect.set(material, 'variants', [
       {
         ...material,
-        definesKey: 'WATER_PRECISE_MSAA=true',
-        defines: { WATER_PRECISE_MSAA: true },
+        definesKey: 'STORAGE_BUFFER_AVAILABLE=false',
+        defines: { STORAGE_BUFFER_AVAILABLE: false },
         reflection: {},
       },
     ]);

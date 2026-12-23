@@ -272,6 +272,14 @@ export function createDynamicGeometryLifecycle(
     seenEnts: Set<number | undefined>,
     ord: DynamicGeometryOrdering,
   ): Result<void, DynamicGeometryError> => {
+    // A complete prepared group owns one retained slot. The record check below
+    // still rejects mixed, duplicate and incomplete groups before any transition.
+    if (res.length > maxCandidates && batchCounts.size === 0)
+      return dgFail('dynamic-geometry-budget-exceeded', {
+        reason: 'batch-count',
+        requested: res.length,
+        limit: maxCandidates,
+      });
     if (
       res.some((r) => r.batch !== undefined) &&
       (res.some((r) => !r.batch) || [...batchCounts].some(([b, n]) => b.size !== n))
@@ -297,12 +305,7 @@ export function createDynamicGeometryLifecycle(
     ord: DynamicGeometryOrdering,
   ): Result<void, DynamicGeometryError> => {
     if (disposed) return dgFail('dynamic-geometry-disposed');
-    if (
-      !Array.isArray(cands) ||
-      cands.length === 0 ||
-      cands.length > maxCandidates ||
-      retCount > maxRet
-    )
+    if (!Array.isArray(cands) || cands.length === 0 || cands.length > 4096 || retCount > maxRet)
       return dgFail('dynamic-geometry-budget-exceeded', {
         reason: 'batch-count',
         limit: maxCandidates,
@@ -381,6 +384,7 @@ export function createDynamicGeometryLifecycle(
         reason: 'retained-count',
         requested: 1,
         used: retCount,
+        actual: retCount,
         limit: maxRet,
         pendingFenceCandidates: counts.cancelled + counts.retired,
       });
@@ -396,6 +400,7 @@ export function createDynamicGeometryLifecycle(
         reason: 'mesh-bytes',
         requested: bytes,
         used: meshBytes,
+        actual: { meshBytes, candidateBytes: bytes, maxMeshBytes },
         limit: maxMeshBytes,
         pendingFenceCandidates: counts.cancelled + counts.retired,
       });

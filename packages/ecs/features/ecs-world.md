@@ -7,13 +7,20 @@
 ## Minimal Usage
 
 ```ts
-import { defineComponent, defineSystem, FixedTime, FixedUpdate, World } from '@forgeax/engine/ecs';
+import {
+  defineComponent,
+  defineSystem,
+  type EntityHandle,
+  FixedTime,
+  FixedUpdate,
+  World,
+} from '@forgeax/engine/ecs';
 
 const Velocity = defineComponent('Velocity', { x: 'f32', y: 'f32', z: 'f32' });
 const Position = defineComponent('Position', { x: 'f32', y: 'f32', z: 'f32' });
 
 const world = new World({ time: { fixedDeltaSeconds: 1 / 60 } });
-world
+const entity: EntityHandle = world
   .spawn(
     { component: Position, data: { x: 0, y: 0, z: 0 } },
     { component: Velocity, data: { x: 1, y: 0, z: 0 } },

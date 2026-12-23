@@ -1,823 +1,1016 @@
-// Single-track GPU WaterInfo capture feature on the kernel render graph (UE 5.8 WaterInfoRendering.cpp).
+// SI-metric & ForgeaX RH Y-up RenderGraph implementation of WaterInfo rendering:
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterInfoRendering.h:22-48
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterInfoRendering.cpp:41-648
+// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp:830-859
+
+import type * as RK from '@forgeax/engine-render-kernel';
 import {
-  type BindingSetId,
-  type BufferId,
-  type KernelAssetApi,
-  type KernelError,
-  type KernelGraphTextureHandle,
-  type KernelRenderFeature,
-  type KernelRenderGraphBuilderLike,
-  type KernelStandardPipelineFrame,
+  KERNEL_VERTEX_LAYOUT_STANDARD,
   ok,
-  type Result,
-  type ShaderProgramId,
   TEXTURE_FORMAT_DEPTH32_FLOAT,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   TEXTURE_FORMAT_RGBA32_FLOAT,
-  type TextureFormatCode,
-  type TextureId,
+  VERTEX_LAYOUT_ID_LEGACY_STATIC_48,
 } from '@forgeax/engine-render-kernel';
-import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
-import type { WaterInfoFormat } from '../water-info.js';
 
-export const WATER_INFO_FEATURE_IDENTITY = 'water-info-producer';
-export const WATER_INFO_KERNEL_FEATURE = 'kernel.water-info';
-export const WATER_INFO_RASTER_SHADER_AUTHORITY = 'forgeax::water-info-raster' as const;
+type BindingSetId = RK.BindingSetId;
+type KernelAssetApi = RK.KernelAssetApi;
+type KernelError = RK.KernelError;
+type KernelGraphFrameResources = RK.KernelGraphFrameResources;
+type KernelGraphRasterEncoder = RK.KernelGraphRasterEncoder;
+type KernelGraphTextureHandle = RK.KernelGraphTextureHandle;
+type KernelRenderFeature<F> = RK.KernelRenderFeature<F>;
+type KernelRenderGraphBuilderLike<F> = RK.KernelRenderGraphBuilderLike<F>;
+type KernelStandardPipelineFrame = RK.KernelStandardPipelineFrame;
+type MeshId = RK.MeshId;
+type Result<T, E> = RK.Result<T, E>;
+type ShaderProgramId = RK.ShaderProgramId;
+type TextureFormatCode = RK.TextureFormatCode;
+type TextureId = RK.TextureId;
+
+import {
+  expandWaterWgslTemplate,
+  preprocessWaterWgslModule,
+  WATER_RENDER_WGSL_ASSETS,
+} from '../shaders/embedded.js';
+
+export const WATER_INFO_KERNEL_FEATURE = 'kernel.water-info' as const;
+export const WATER_INFO_FEATURE_IDENTITY = 'water-info-texture' as const;
+export const WATER_INFO_DEPTH_PASS = 'water-info-depth' as const;
+export const WATER_INFO_COLOR_PASS = 'water-info-color' as const;
+export const WATER_INFO_DILATION_PASS = 'water-info-dilation' as const;
+export const WATER_INFO_MERGE_COMPUTE_PASS = 'water-info-merge-compute' as const;
+export const WATER_INFO_FINALIZE_COMPUTE_PASS = 'water-info-finalize-compute' as const;
 export const WATER_INFO_MERGE_RASTER_PASS = 'water-info-merge-raster' as const;
-export const MAX_WATER_INFO_CAPTURES = 8;
-export const MAX_WATER_INFO_VERTEX_BYTES = 64 * 1024 * 1024;
-export const WATER_INFO_DILATION_OFFSET_M = 0.64;
-export const WATER_INFO_MAX_VELOCITY_M_PER_SEC = 10.24;
+export const WATER_INFO_FINALIZE_RASTER_PASS = 'water-info-finalize-raster' as const;
 
+/**  WaterZone::CaptureZOffset = 64.0f cm -> 0.64 m (WaterZoneActor.h:186). */
+export const DEFAULT_WATER_INFO_CAPTURE_Z_OFFSET_M = 0.64;
+/**  r.Water.WaterInfo.UndergroundDilationDepthOffset = 64.0f cm -> 0.64 m (WaterInfoRendering.cpp:137, 153). */
+export const DEFAULT_WATER_INFO_UNDERGROUND_DILATION_DEPTH_OFFSET_M = 0.64;
+/**  r.Water.WaterInfo.DilationOverwriteMinimumDistance = 128.0f cm -> 1.28 m (WaterInfoRendering.cpp:136, 152). */
+export const DEFAULT_WATER_INFO_DILATION_OVERWRITE_MIN_DISTANCE_M = 1.28;
+/**  r.Water.FallbackDepth = 3000.0f cm -> 30.0 m (WaterZoneActor.cpp:38-42). */
+export const DEFAULT_WATER_INFO_FALLBACK_DEPTH_M = 30.0;
+export const MIN_WATER_INFO_RESOLUTION_PX = 1;
+export const MAX_WATER_INFO_RESOLUTION_PX = 4096;
+export const MAX_WATER_INFO_VELOCITY_BLUR_RADIUS = 16;
+
+const DEFAULT_MAX_CONCURRENT_SLOTS = 8;
+const CAPTURE_DEPTH_USAGE = 0x10;
+const CAPTURE_COLOR_USAGE = 0x14;
+const COMPUTE_OUTPUT_USAGE = 0x0d;
+const RASTER_OUTPUT_USAGE = 0x15;
+const GPU_TEX_COPY_DST = 0x02;
+const F16_NORM_HEIGHT_COMPARE_EPS = 1.0e-3;
+const F32_NORM_HEIGHT_COMPARE_EPS = 1.0e-6;
+const MIN_CAPTURE_SPAN_M = 1.0e-3;
+const MIN_ORTHO_FAR_PLANE_M = 4096.0;
+const ORTHO_FAR_MARGIN_M = 1024.0;
+const COMPUTE_WORKGROUP_SIZE = 8;
+
+export type WaterInfoFormat = 'rgba16f' | 'rgba32f';
+export type WaterInfoGpuFormat = 'rgba16float' | 'rgba32float';
 export type WaterInfoExecutionMode = 'compute' | 'raster';
 
-export interface WaterInfoKernelFeatureOptions {
-  readonly supportsCompute?: boolean | undefined;
-  readonly rgba32floatRenderable?: boolean | undefined;
-}
+export type WaterInfoContext = Readonly<{
+  widthPx: number;
+  heightPx: number;
+  format: WaterInfoFormat;
+  centerXZ: readonly [number, number];
+  extentXZ: readonly [number, number];
+  waterYMinM: number;
+  waterYMaxM: number;
+  groundYMinM: number;
+  captureYM: number;
+  velocityBlurRadius: number;
+  undergroundDilationDepthOffsetM: number;
+  dilationOverwriteMinimumDistanceM: number;
+}>;
 
-export interface WaterInfoCaptureContext {
-  readonly centerXZ: readonly [number, number];
-  readonly extentXZ: readonly [number, number];
-  readonly widthPx: number;
-  readonly heightPx: number;
-  readonly format: WaterInfoFormat;
-  readonly waterYMinM: number;
-  readonly waterYMaxM: number;
-  readonly groundYMinM: number;
-  readonly blurRadius: number;
-  readonly sourceDigest: string;
-}
+export type WaterInfoGpuMeshRef = Readonly<{
+  meshId: MeshId;
+  indexCount: number;
+  isUint32Index: boolean;
+}>;
+export type WaterInfoPackedMeshPayload = Readonly<{ vertices: Float32Array; indices: Uint32Array }>;
 
-export interface WaterInfoCapture {
-  readonly key: string;
-  readonly group: string;
-  readonly waterDraws?: readonly { readonly firstVertex: number; readonly vertexCount: number }[];
-  readonly context: WaterInfoCaptureContext;
-  readonly captureZM: number;
-  readonly waterVertices: Float32Array;
-  readonly groundVertices: Float32Array;
-  readonly dilationVertices: Float32Array;
-}
+export type WaterInfoMeshDraw = Readonly<{
+  meshKey: string;
+  worldMatrixM: readonly number[];
+  gpuMesh?: WaterInfoGpuMeshRef;
+  packMesh?: () => WaterInfoPackedMeshPayload | undefined;
+}>;
 
-export type WaterInfoRefusal =
-  | 'capture-capacity'
-  | 'size-unsupported'
-  | 'vertex-capacity'
-  | 'group-mismatch'
-  | 'texture-failed';
+export type WaterInfoCapture = Readonly<{
+  key: string;
+  digest: string;
+  context: WaterInfoContext;
+  groundDraws: readonly WaterInfoMeshDraw[];
+  waterDraws: readonly WaterInfoMeshDraw[];
+  dilationDraws: readonly WaterInfoMeshDraw[];
+}>;
 
-export interface WaterInfoBed {
-  readonly texture: TextureId;
-  readonly minX: number;
-  readonly minZ: number;
-  readonly invSpanX: number;
-  readonly invSpanZ: number;
-  readonly levelY: number;
-}
+export type WaterInfoPublished = Readonly<{
+  texture: TextureId;
+  gpuFormat: WaterInfoGpuFormat;
+  context: WaterInfoContext;
+}>;
 
-export interface WaterInfoPublished {
-  readonly texture: TextureId;
-  readonly context: WaterInfoCaptureContext;
-  readonly bed: WaterInfoBed;
-}
+export type WaterInfoZoneInspection = Readonly<{
+  key: string;
+  widthPx: number;
+  heightPx: number;
+  gpuFormat: WaterInfoGpuFormat;
+  scheduled: boolean;
+  renderCount: number;
+}>;
 
-export interface WaterInfoKernelInspection {
+export type WaterInfoKernelFeatureInspection = Readonly<{
+  mode: WaterInfoExecutionMode;
+  captureWorkFormat: WaterInfoGpuFormat;
+  activeZones: number;
+  scheduledZones: number;
+  retainedMeshes: number;
+  totalRenders: number;
+  zones: readonly WaterInfoZoneInspection[];
+}>;
+
+export type WaterInfoKernelFeatureOptions = Readonly<{
+  name?: string | undefined;
+  maxSlots?: number | undefined;
+  supportsCompute?: boolean | undefined;
+  supportsStorageTexture?: boolean | undefined;
+  rgba32floatRenderable?: boolean | undefined;
+  rgba16floatRenderable?: boolean | undefined;
+}>;
+
+export type WaterInfoKernelFeatureHandle = {
   readonly mode: WaterInfoExecutionMode;
-  readonly captures: number;
-  readonly pending: number;
-  readonly bytes: number;
-  readonly rasterised: number;
-}
-
-export interface WaterInfoFrameWork {
-  readonly groups: readonly string[];
-  readonly captures: readonly {
-    readonly key: string;
-    readonly group: string;
-    readonly groundDraws: number;
-    readonly waterDraws: number;
-    readonly dilationDraws: number;
-  }[];
-}
-
-export interface WaterInfoKernelFeatureHandle {
-  readonly mode: WaterInfoExecutionMode;
+  readonly disposed: boolean;
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
-  set(captures: readonly WaterInfoCapture[]): {
-    readonly accepted: readonly string[];
-    readonly refused: readonly { readonly key: string; readonly reason: WaterInfoRefusal }[];
-  };
+  setCaptures(captures: readonly WaterInfoCapture[]): Result<number, KernelError>;
+  hasScheduledCaptures(): boolean;
   published(key: string): WaterInfoPublished | undefined;
-  frameWork(): WaterInfoFrameWork | undefined;
-  submitted(): void;
-  inspect(): WaterInfoKernelInspection;
+  inspect(): WaterInfoKernelFeatureInspection;
+  clear(): void;
   dispose(): void;
+};
+
+type ZoneTextureState = {
+  readonly key: string;
+  widthPx: number;
+  heightPx: number;
+  outputGpuFormat: WaterInfoGpuFormat;
+  outputTexture: TextureId;
+  activeContext: WaterInfoContext;
+  hasValidOutput: boolean;
+  committedDigest: string;
+  pendingCapture: WaterInfoCapture | undefined;
+  needsRender: boolean;
+  renderCount: number;
+};
+
+type ResolvedPassDraw = Readonly<{ mesh: WaterInfoGpuMeshRef; worldMatrixM: readonly number[] }>;
+
+type GraphExecutionSlot = {
+  widthPx: number;
+  heightPx: number;
+  mergedGpuFormat: WaterInfoGpuFormat | undefined;
+  readonly workTextures: (TextureId | undefined)[];
+  boundZone: ZoneTextureState | undefined;
+  drawsByPass: [ResolvedPassDraw[], ResolvedPassDraw[], ResolvedPassDraw[]];
+  readonly orthoViewProj: Float32Array;
+  baseYM: number;
+  invCaptureSpanPerM: number;
+  readonly passUniformF32: Float32Array;
+  readonly passUniformBytes: Uint8Array;
+};
+
+type MergeInputs = readonly [
+  KernelGraphTextureHandle,
+  KernelGraphTextureHandle,
+  KernelGraphTextureHandle,
+];
+interface MergeFinalizeInstallConfig {
+  readonly isComputeMode: boolean;
+  readonly slot: GraphExecutionSlot;
+  readonly namePrefix: string;
+  readonly inputs: MergeInputs;
+  readonly mergedTex: KernelGraphTextureHandle;
+  readonly outputTex: KernelGraphTextureHandle;
+  readonly shaders: readonly [ShaderProgramId, ShaderProgramId];
+  readonly isActive: () => boolean;
+  readonly onCompleted: () => void;
 }
 
-const FLOATS_PER_VERTEX = 6;
-const BYTES_PER_VERTEX = 24;
-const VB_SLOT_BUFFER_FLAG = 0x8000_0000;
-const WORK_TEXTURE_USAGE = 0x01 | 0x04 | 0x10;
-const COMPUTE_PUBLISHED_USAGE = 0x01 | 0x04 | 0x08;
-const PASS_ATTACHMENT_ID = 0x5749;
-const WATER_INFO_FORMATS: readonly WaterInfoFormat[] = ['rgba16f', 'rgba32f'];
+const toFormatCode = (format: WaterInfoGpuFormat): TextureFormatCode =>
+  format === 'rgba32float' ? TEXTURE_FORMAT_RGBA32_FLOAT : TEXTURE_FORMAT_RGBA16_FLOAT;
 
-const WGSL_STREAM_RASTER = RENDER_WGSL_ASSETS['water/water-info/stream-raster'];
-const WGSL_MERGE_COMMON = RENDER_WGSL_ASSETS['water/water-info/merge-common'].replaceAll(
-  '__FX_RTPL_0__',
-  (WATER_INFO_MAX_VELOCITY_M_PER_SEC * 2).toFixed(2),
-);
-const WGSL_MERGE_RASTER = RENDER_WGSL_ASSETS['water/water-info/merge-raster'].replaceAll(
-  '__FX_RTPL_0__',
-  WGSL_MERGE_COMMON,
-);
-
-function buildComputeMergeWgsl(gpuFormat: 'rgba16float' | 'rgba32float'): string {
-  return RENDER_WGSL_ASSETS['water/water-info/compute']
-    .replaceAll('__FX_RTPL_0__', WGSL_MERGE_COMMON)
-    .replaceAll('__FX_RTPL_1__', gpuFormat);
+/**
+ *  WaterInfoRendering.cpp:287-304 (BuildOrthoMatrix) & 324-334, 557-574 (FLookAtMatrix):
+ * ForgeaX RH Y-up top-down ortho locks Forward=(0,-1,0), Up=(0,0,-1), Right=(1,0,0) so
+ * worldZ=minZM -> ndcY=+1 -> texelY=0 -> uv.y=0, matching uv=(worldXZ-centerXZ)/extentXZ+0.5 (V2-02).
+ */
+export function writeWaterInfoOrthoViewProj(
+  out: Float32Array,
+  context: WaterInfoContext,
+  baseYM: number,
+): void {
+  const scaleX = 2.0 / Math.max(context.extentXZ[0], MIN_CAPTURE_SPAN_M);
+  const scaleZ = -2.0 / Math.max(context.extentXZ[1], MIN_CAPTURE_SPAN_M);
+  const verticalSpanM = Math.max(context.captureYM - baseYM, MIN_CAPTURE_SPAN_M);
+  const scaleY = 1.0 / Math.max(verticalSpanM * 2.0 + ORTHO_FAR_MARGIN_M, MIN_ORTHO_FAR_PLANE_M);
+  out.fill(0.0);
+  out[0] = scaleX;
+  out[6] = scaleY;
+  out[9] = scaleZ;
+  out[12] = -context.centerXZ[0] * scaleX;
+  out[13] = -context.centerXZ[1] * scaleZ;
+  out[14] = 1.0 - context.captureYM * scaleY;
+  out[15] = 1.0;
 }
 
-interface CaptureSlot {
-  capture: WaterInfoCapture;
-  readonly texture: TextureId;
-  readonly bed: TextureId;
-  readonly width: number;
-  readonly height: number;
-  readonly format: WaterInfoFormat;
-  renderedDigest: string;
-  renderedContext: WaterInfoCaptureContext | undefined;
+function createGraphSlot(): GraphExecutionSlot {
+  const passUniformF32 = new Float32Array(12);
+  return {
+    widthPx: 0,
+    heightPx: 0,
+    mergedGpuFormat: undefined,
+    workTextures: [undefined, undefined, undefined, undefined, undefined],
+    boundZone: undefined,
+    drawsByPass: [[], [], []],
+    orthoViewProj: new Float32Array(16),
+    baseYM: 0,
+    invCaptureSpanPerM: 1,
+    passUniformF32,
+    passUniformBytes: new Uint8Array(passUniformF32.buffer, 0, passUniformF32.byteLength),
+  };
 }
 
-interface WorkRenderTargets {
-  readonly width: number;
-  readonly height: number;
-  readonly textures: readonly [TextureId, TextureId, TextureId, TextureId];
-}
+export const resolveWaterInfoExecutionMode = (
+  options: Pick<WaterInfoKernelFeatureOptions, 'supportsCompute' | 'supportsStorageTexture'>,
+): WaterInfoExecutionMode =>
+  options.supportsCompute === true && options.supportsStorageTexture !== false
+    ? 'compute'
+    : 'raster';
 
-interface ScheduledCaptureEntry {
-  readonly slot: CaptureSlot;
-  readonly firstGround: number;
-  readonly firstWater: number;
-  readonly firstDilation: number;
-}
+export const resolveWaterInfoOutputGpuFormat = (
+  requestedFormat: WaterInfoFormat,
+  mode: WaterInfoExecutionMode,
+  rgba32floatRenderable: boolean,
+): WaterInfoGpuFormat =>
+  //  WaterZoneActor.cpp:830 & V8-401: raster color output requires float32-renderable.
+  requestedFormat === 'rgba32f' && (mode === 'compute' || rgba32floatRenderable)
+    ? 'rgba32float'
+    : 'rgba16float';
 
-type GraphBuilder = KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
-
-function vertexCountOf(stream: Float32Array): number {
-  return Math.floor(stream.length / FLOATS_PER_VERTEX);
-}
-
-function isValidTextureDimension(sizePx: number): boolean {
-  return Number.isInteger(sizePx) && sizePx >= 1 && sizePx <= 4096;
-}
-
-function createTextureBatch(
+function registerMergeFinalizeShaderPair(
   assets: KernelAssetApi,
-  width: number,
-  height: number,
-  specs: readonly (readonly [label: string, format: TextureFormatCode, usage: number])[],
-): TextureId[] | undefined {
-  const created: TextureId[] = [];
-  for (const [label, format, usage] of specs) {
-    const res = assets.createTexture({ width, height, format, usage, label });
-    if (!res.ok) {
-      for (const id of created) assets.destroyTexture(id);
-      return undefined;
+  featureName: string,
+  isComputeMode: boolean,
+  commonPair: readonly [string, string],
+  targetFormat: WaterInfoGpuFormat,
+  ownedShaders: ShaderProgramId[],
+): Result<readonly [ShaderProgramId, ShaderProgramId], KernelError> {
+  const registerStage = (isFinalize: boolean): Result<ShaderProgramId, KernelError> => {
+    const common = isFinalize ? commonPair[1] : commonPair[0];
+    const defines = isFinalize ? new Set(['WATER_INFO_FINALIZE']) : new Set<string>();
+    const tag = isFinalize ? 'finalize' : 'merge';
+    if (isComputeMode) {
+      const tpl = WATER_RENDER_WGSL_ASSETS['water-info/compute'];
+      const code = preprocessWaterWgslModule(
+        expandWaterWgslTemplate(tpl, [common, targetFormat]),
+        defines,
+      );
+      return assets.registerShaderProgram({
+        code,
+        computeEntryPoint: 'cs_main',
+        layoutFamilyId: 0,
+        label: `${featureName}.${tag}.compute.${targetFormat}`,
+      });
     }
-    created.push(res.value);
-  }
-  return created;
+    const tpl = WATER_RENDER_WGSL_ASSETS['water-info/merge-raster'];
+    return assets.registerShaderProgram({
+      code: preprocessWaterWgslModule(expandWaterWgslTemplate(tpl, [common]), defines),
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: 0,
+      colorFormats: [targetFormat],
+      sampleCount: 1,
+      cullMode: 'none',
+      primitiveTopology: 'triangle-list',
+      label: `${featureName}.${tag}.raster.${targetFormat}`,
+    });
+  };
+  const mergeRes = registerStage(false);
+  if (!mergeRes.ok) return mergeRes;
+  ownedShaders.push(mergeRes.value);
+  const finalizeRes = registerStage(true);
+  if (!finalizeRes.ok) return finalizeRes;
+  ownedShaders.push(finalizeRes.value);
+  return ok([mergeRes.value, finalizeRes.value] as const);
 }
 
-function validateCaptureInput(
-  capture: WaterInfoCapture,
-  allCaptures: readonly WaterInfoCapture[],
-): WaterInfoRefusal | undefined {
-  const { widthPx, heightPx, format } = capture.context;
-  if (!isValidTextureDimension(widthPx) || !isValidTextureDimension(heightPx)) {
-    return 'size-unsupported';
-  }
-  const totalVertices =
-    vertexCountOf(capture.groundVertices) +
-    vertexCountOf(capture.waterVertices) +
-    vertexCountOf(capture.dilationVertices);
-  if (totalVertices * BYTES_PER_VERTEX > MAX_WATER_INFO_VERTEX_BYTES) {
-    return 'vertex-capacity';
-  }
-  const leader = allCaptures.find((other) => other.group === capture.group);
-  if (
-    leader &&
-    (leader.context.widthPx !== widthPx ||
-      leader.context.heightPx !== heightPx ||
-      leader.context.format !== format)
-  ) {
-    return 'group-mismatch';
-  }
-  return undefined;
+function addSlotCaptureRasterPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  passName: string,
+  slot: GraphExecutionSlot,
+  passIndex: 0 | 1 | 2,
+  captureShader: ShaderProgramId,
+  drawUniformF32: Float32Array,
+  drawUniformBytes: Uint8Array,
+  colorTarget: KernelGraphTextureHandle,
+  depthTarget: KernelGraphTextureHandle,
+): Result<void, KernelError> {
+  const preparedBindings: BindingSetId[] = [];
+  const preparedMeshes: WaterInfoGpuMeshRef[] = [];
+  const clearColor: readonly [number, number, number, number] = [0, 0, 0, 0];
+  return builder.addRasterPass(passName, {
+    colorAttachments: [{ target: colorTarget, loadOp: 'clear', storeOp: 'store', clearColor }],
+    depthAttachment: { target: depthTarget, loadOp: 'clear', storeOp: 'discard', clearDepth: 0.0 },
+    when: () => slot.boundZone?.needsRender === true,
+    prepare: (_frame, res: KernelGraphFrameResources) => {
+      preparedBindings.length = 0;
+      preparedMeshes.length = 0;
+      const draws = slot.boundZone?.needsRender === true ? slot.drawsByPass[passIndex] : [];
+      if (draws.length === 0) return;
+      drawUniformF32.set(slot.orthoViewProj, 0);
+      drawUniformF32[32] = slot.baseYM;
+      drawUniformF32[33] = slot.invCaptureSpanPerM;
+      drawUniformF32[34] = passIndex === 1 ? 1.0 : 0.0;
+      drawUniformF32[35] = 0.0;
+      for (const item of draws) {
+        for (let idx = 0; idx < 16; idx++) {
+          drawUniformF32[16 + idx] = Number(item.worldMatrixM[idx] ?? (idx % 5 === 0 ? 1 : 0));
+        }
+        const slice = res.writeUniform(drawUniformBytes);
+        const setBuilder = res.beginBindingSet().bindUniformSlice(0, slice.offset, slice.length);
+        preparedBindings.push(setBuilder.finish());
+        preparedMeshes.push(item.mesh);
+      }
+    },
+    encode: (pass: KernelGraphRasterEncoder) => {
+      if (slot.boundZone?.needsRender !== true || preparedMeshes.length === 0) return;
+      pass.setViewport(0, 0, slot.widthPx, slot.heightPx, 0, 1);
+      pass.setScissor(0, 0, slot.widthPx, slot.heightPx);
+      pass.setShaderPipeline(captureShader, 0, 0, 0);
+      for (let idx = 0; idx < preparedMeshes.length; idx++) {
+        const mesh = preparedMeshes[idx];
+        const bindingSet = preparedBindings[idx];
+        if (!mesh || bindingSet === undefined) continue;
+        pass.setBindGroup(0, bindingSet);
+        pass.setVertexBuffer(0, mesh.meshId);
+        pass.setIndexBuffer(mesh.meshId, mesh.isUint32Index);
+        pass.drawIndexed(mesh.indexCount, 1, 0, 0, 0);
+      }
+    },
+  });
 }
 
-function registerMergeShaders(
-  assets: KernelAssetApi,
-  supportsCompute: boolean,
-  allowFloat32Target: boolean,
-  registeredPrograms: ShaderProgramId[],
-): Result<Map<WaterInfoFormat, ShaderProgramId>, KernelError> {
-  const programsByFormat = new Map<WaterInfoFormat, ShaderProgramId>();
-  for (const format of WATER_INFO_FORMATS) {
-    const gpuFormat = format === 'rgba32f' && allowFloat32Target ? 'rgba32float' : 'rgba16float';
-    const label = `${WATER_INFO_KERNEL_FEATURE}.${supportsCompute ? 'merge' : 'merge-raster'}.${format}`;
-    const res = supportsCompute
-      ? assets.registerShaderProgram({
-          code: buildComputeMergeWgsl(gpuFormat),
-          computeEntryPoint: 'cs_main',
-          layoutFamilyId: 0,
-          label,
-        })
-      : assets.registerShaderProgram({
-          code: WGSL_MERGE_RASTER,
-          vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_main',
-          layoutFamilyId: 0,
-          colorFormats: [gpuFormat, 'rgba16float'],
-          primitiveTopology: 'triangle-list',
-          label,
-        });
-    if (!res.ok) return res;
-    registeredPrograms.push(res.value);
-    programsByFormat.set(format, res.value);
-  }
-  return ok(programsByFormat);
+function addSlotMergeFinalizePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  cfg: MergeFinalizeInstallConfig,
+): Result<void, KernelError> {
+  const clearColor: readonly [number, number, number, number] = [0, 0, 0, 0];
+  const addStage = (
+    baseName: string,
+    reads: readonly KernelGraphTextureHandle[],
+    target: KernelGraphTextureHandle,
+    shader: ShaderProgramId,
+    complete: boolean,
+  ): Result<void, KernelError> => {
+    let bindingSet: BindingSetId = 0 as BindingSetId;
+    let slice = { offset: 0, length: 0 };
+    const passName = cfg.namePrefix.replace('__PASS__', baseName);
+    const bindAll = (res: KernelGraphFrameResources, withTarget: boolean): void => {
+      slice = res.writeUniform(cfg.slot.passUniformBytes);
+      const setBuilder = res.beginBindingSet().bindUniformSlice(0, slice.offset, slice.length);
+      for (let idx = 0; idx < reads.length; idx++) {
+        const handle = reads[idx];
+        if (handle) res.bindTexture(setBuilder, idx + 1, handle);
+      }
+      if (withTarget) res.bindTexture(setBuilder, reads.length + 1, target);
+      bindingSet = setBuilder.finish();
+    };
+    if (cfg.isComputeMode) {
+      return builder.addComputePass(passName, {
+        textureReads: reads,
+        textureWrites: [target],
+        when: cfg.isActive,
+        prepare: (_frame, res) => bindAll(res, true),
+        encode: (pass) => {
+          if (!cfg.isActive() || !bindingSet) return;
+          const gx = Math.ceil(cfg.slot.widthPx / COMPUTE_WORKGROUP_SIZE);
+          const gy = Math.ceil(cfg.slot.heightPx / COMPUTE_WORKGROUP_SIZE);
+          pass.dispatch(shader, bindingSet, slice.offset, slice.length, gx, gy, 1);
+          if (complete) cfg.onCompleted();
+        },
+      });
+    }
+    return builder.addRasterPass(passName, {
+      reads,
+      colorAttachments: [{ target, loadOp: 'clear', storeOp: 'store', clearColor }],
+      when: cfg.isActive,
+      prepare: (_frame, res) => bindAll(res, false),
+      encode: (pass) => {
+        if (!cfg.isActive() || !bindingSet) return;
+        pass.setViewport(0, 0, cfg.slot.widthPx, cfg.slot.heightPx, 0, 1);
+        pass.setScissor(0, 0, cfg.slot.widthPx, cfg.slot.heightPx);
+        pass.drawFullscreen(shader, bindingSet);
+        if (complete) cfg.onCompleted();
+      },
+    });
+  };
+  const mergeBase = cfg.isComputeMode
+    ? WATER_INFO_MERGE_COMPUTE_PASS
+    : WATER_INFO_MERGE_RASTER_PASS;
+  const finalBase = cfg.isComputeMode
+    ? WATER_INFO_FINALIZE_COMPUTE_PASS
+    : WATER_INFO_FINALIZE_RASTER_PASS;
+  const mergeRes = addStage(mergeBase, cfg.inputs, cfg.mergedTex, cfg.shaders[0], false);
+  return !mergeRes.ok
+    ? mergeRes
+    : addStage(finalBase, [cfg.mergedTex], cfg.outputTex, cfg.shaders[1], true);
 }
 
 export function createWaterInfoKernelFeature(
   assets: KernelAssetApi,
   options: WaterInfoKernelFeatureOptions = {},
 ): Result<WaterInfoKernelFeatureHandle, KernelError> {
-  const supportsCompute = options.supportsCompute !== false;
-  const mode: WaterInfoExecutionMode = supportsCompute ? 'compute' : 'raster';
-  const allowFloat32Target = supportsCompute || options.rgba32floatRenderable !== false;
-  const workTextureFormat: 'rgba32float' | 'rgba16float' = allowFloat32Target
-    ? 'rgba32float'
-    : 'rgba16float';
-  const workFormatCode = allowFloat32Target
-    ? TEXTURE_FORMAT_RGBA32_FLOAT
-    : TEXTURE_FORMAT_RGBA16_FLOAT;
-  const publishedUsage = supportsCompute ? COMPUTE_PUBLISHED_USAGE : WORK_TEXTURE_USAGE;
+  const featureName = options.name ?? WATER_INFO_KERNEL_FEATURE;
+  const maxSlots = Math.max(
+    1,
+    Math.min(16, Math.floor(options.maxSlots ?? DEFAULT_MAX_CONCURRENT_SLOTS)),
+  );
+  const mode = resolveWaterInfoExecutionMode(options);
+  const isComputeMode = mode === 'compute';
+  const rgba32Renderable = options.rgba32floatRenderable === true;
+  const captureWorkFormat: WaterInfoGpuFormat = rgba32Renderable ? 'rgba32float' : 'rgba16float';
+  const captureWorkFormatCode = toFormatCode(captureWorkFormat);
+  const normHeightCompareEps =
+    captureWorkFormat === 'rgba16float' ? F16_NORM_HEIGHT_COMPARE_EPS : F32_NORM_HEIGHT_COMPARE_EPS;
+  const supportsFloat32Output = isComputeMode || rgba32Renderable;
+  const outputUsage = isComputeMode ? COMPUTE_OUTPUT_USAGE : RASTER_OUTPUT_USAGE;
 
-  const registeredPrograms: ShaderProgramId[] = [];
-  const destroyRegisteredPrograms = () => {
-    for (const id of registeredPrograms) assets.destroyShaderProgram(id);
+  const ownedShaders: ShaderProgramId[] = [];
+  const ownedFallbackTextures: TextureId[] = [];
+  const cleanupInit = (): void => {
+    for (const texId of ownedFallbackTextures) assets.destroyTexture(texId);
+    for (const progId of ownedShaders) assets.destroyShaderProgram(progId);
   };
 
-  const rasterProgramRes = assets.registerShaderProgram({
-    code: WGSL_STREAM_RASTER,
+  const mergeCommonRaw = WATER_RENDER_WGSL_ASSETS['water-info/merge-common'];
+  const commonPair = [
+    preprocessWaterWgslModule(mergeCommonRaw, new Set()),
+    preprocessWaterWgslModule(mergeCommonRaw, new Set(['WATER_INFO_FINALIZE'])),
+  ] as const;
+
+  const captureShaderRes = assets.registerShaderProgram({
+    code: preprocessWaterWgslModule(mergeCommonRaw, new Set(['WATER_INFO_CAPTURE'])),
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
-    vertexBufferLayouts: [
-      {
-        arrayStride: BYTES_PER_VERTEX,
-        attributes: [
-          { shaderLocation: 0, offset: 0, format: 'float32x4' },
-          { shaderLocation: 1, offset: 16, format: 'float32x2' },
-        ],
-      },
-    ],
-    colorFormats: [workTextureFormat],
+    vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
+    colorFormats: [captureWorkFormat],
+    depthStencil: {
+      format: 'depth32float',
+      depthWriteEnabled: true,
+      depthCompare: 'greater-equal',
+    },
+    sampleCount: 1,
     cullMode: 'none',
     primitiveTopology: 'triangle-list',
-    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal' },
-    label: `${WATER_INFO_KERNEL_FEATURE}.raster`,
+    label: `${featureName}.capture.${captureWorkFormat}`,
   });
-  if (!rasterProgramRes.ok) return rasterProgramRes;
-  const rasterProgram = rasterProgramRes.value;
-  registeredPrograms.push(rasterProgram);
+  if (!captureShaderRes.ok) return captureShaderRes;
+  ownedShaders.push(captureShaderRes.value);
 
-  const mergeProgramsRes = registerMergeShaders(
-    assets,
-    supportsCompute,
-    allowFloat32Target,
-    registeredPrograms,
-  );
-  if (!mergeProgramsRes.ok) {
-    destroyRegisteredPrograms();
-    return mergeProgramsRes;
+  const regPair = (fmt: WaterInfoGpuFormat) =>
+    registerMergeFinalizeShaderPair(
+      assets,
+      featureName,
+      isComputeMode,
+      commonPair,
+      fmt,
+      ownedShaders,
+    );
+  const pair16Res = regPair('rgba16float');
+  if (!pair16Res.ok) {
+    cleanupInit();
+    return pair16Res;
   }
-  const mergePrograms = mergeProgramsRes.value;
-
-  const idleDepthRes = assets.createTexture({
-    width: 1,
-    height: 1,
-    format: TEXTURE_FORMAT_DEPTH32_FLOAT,
-    usage: 0x10,
-    label: `${WATER_INFO_KERNEL_FEATURE}.idle-depth`,
-  });
-  if (!idleDepthRes.ok) {
-    destroyRegisteredPrograms();
-    return idleDepthRes;
+  const pair32Res = supportsFloat32Output ? regPair('rgba32float') : pair16Res;
+  if (!pair32Res.ok) {
+    cleanupInit();
+    return pair32Res;
   }
-  const idleDepthTexture = idleDepthRes.value;
+  const pair32Shaders = pair32Res.value;
 
-  const slots = new Map<string, CaptureSlot>();
-  const workTargets: (WorkRenderTargets | undefined)[] = [];
-  let vertexBuffer: BufferId | undefined;
-  let vertexBufferBytes = 0;
-  let scheduled: ScheduledCaptureEntry[] = [];
-  let scheduledGroups: string[] = [];
-  let verticesUploaded = false;
-  let rasterisedCount = 0;
+  const createTex = (
+    width: number,
+    height: number,
+    format: TextureFormatCode,
+    usage: number,
+    tag: string,
+  ) => assets.createTexture({ width, height, format, usage, label: `${featureName}.${tag}` });
 
-  const rasterUniform = new Float32Array(4);
-  const rasterUniformBytes = new Uint8Array(rasterUniform.buffer);
-  const mergeUniform = new Float32Array(8);
-  const mergeUniformBytes = new Uint8Array(mergeUniform.buffer);
-
-  const releaseSlot = (slot: CaptureSlot) => {
-    assets.destroyTexture(slot.texture);
-    assets.destroyTexture(slot.bed);
-  };
-
-  const releaseWorkTarget = (slotIndex: number) => {
-    const existing = workTargets[slotIndex];
-    if (existing) {
-      for (const id of existing.textures) assets.destroyTexture(id);
+  const idleSpecs: readonly [TextureFormatCode, number, string][] = [
+    [TEXTURE_FORMAT_DEPTH32_FLOAT, CAPTURE_DEPTH_USAGE, 'idle-d'],
+    [captureWorkFormatCode, CAPTURE_COLOR_USAGE | GPU_TEX_COPY_DST, 'idle-cap'],
+    [TEXTURE_FORMAT_RGBA16_FLOAT, outputUsage | GPU_TEX_COPY_DST, 'idle-out16'],
+    ...(supportsFloat32Output
+      ? ([[TEXTURE_FORMAT_RGBA32_FLOAT, outputUsage | GPU_TEX_COPY_DST, 'idle-out32']] as [
+          TextureFormatCode,
+          number,
+          string,
+        ][])
+      : []),
+  ];
+  for (const [format, usage, tag] of idleSpecs) {
+    const created = createTex(1, 1, format, usage, tag);
+    if (!created.ok) {
+      cleanupInit();
+      return created;
     }
-    workTargets[slotIndex] = undefined;
+    ownedFallbackTextures.push(created.value);
+  }
+  const idleDepthTex = ownedFallbackTextures[0] as TextureId;
+  const idleCapTex = ownedFallbackTextures[1] as TextureId;
+  const idleOut16Tex = ownedFallbackTextures[2] as TextureId;
+  const idleOut32Tex = (ownedFallbackTextures[3] ?? idleOut16Tex) as TextureId;
+
+  let disposed = false;
+  let totalRenders = 0;
+  let scheduledSlotCount = 0;
+  const zoneStates = new Map<string, ZoneTextureState>();
+  const retainedMeshes = new Map<string, WaterInfoGpuMeshRef>();
+  const graphSlots = Array.from({ length: maxSlots }, () => createGraphSlot());
+  const drawUniformF32 = new Float32Array(36);
+  const drawUniformBytes = new Uint8Array(drawUniformF32.buffer, 0, drawUniformF32.byteLength);
+
+  const destroySlotWorkTextures = (slot: GraphExecutionSlot): void => {
+    for (const tex of slot.workTextures) if (tex !== undefined) assets.destroyTexture(tex);
+    slot.workTextures.fill(undefined);
+    slot.widthPx = 0;
+    slot.heightPx = 0;
+    slot.mergedGpuFormat = undefined;
+    slot.boundZone = undefined;
+    slot.drawsByPass = [[], [], []];
   };
 
-  const releaseAllScratch = () => {
-    for (let i = 0; i < workTargets.length; i++) releaseWorkTarget(i);
-    if (vertexBuffer !== undefined) {
-      assets.destroyBuffer(vertexBuffer);
-      vertexBuffer = undefined;
-      vertexBufferBytes = 0;
-    }
-  };
-
-  const ensureWorkTarget = (slotIndex: number, width: number, height: number): boolean => {
-    const current = workTargets[slotIndex];
-    if (current?.width === width && current.height === height) return true;
-    releaseWorkTarget(slotIndex);
-    const created = createTextureBatch(assets, width, height, [
-      [`${WATER_INFO_KERNEL_FEATURE}.ground.${slotIndex}`, workFormatCode, WORK_TEXTURE_USAGE],
-      [`${WATER_INFO_KERNEL_FEATURE}.water.${slotIndex}`, workFormatCode, WORK_TEXTURE_USAGE],
-      [`${WATER_INFO_KERNEL_FEATURE}.dilation.${slotIndex}`, workFormatCode, WORK_TEXTURE_USAGE],
-      [`${WATER_INFO_KERNEL_FEATURE}.depth.${slotIndex}`, TEXTURE_FORMAT_DEPTH32_FLOAT, 0x10],
-    ]);
-    if (!created) return false;
-    workTargets[slotIndex] = {
-      width,
-      height,
-      textures: created as unknown as WorkRenderTargets['textures'],
-    };
-    return true;
-  };
-
-  const ensureVertexBuffer = (requiredBytes: number): boolean => {
-    if (vertexBuffer !== undefined && vertexBufferBytes >= requiredBytes) return true;
-    if (vertexBuffer !== undefined) assets.destroyBuffer(vertexBuffer);
-    const size = Math.max(64 * 1024, 2 ** Math.ceil(Math.log2(requiredBytes)));
-    const created = assets.createBuffer({
-      size,
-      usage: 0x20 | 0x08,
-      label: `${WATER_INFO_KERNEL_FEATURE}.vertices`,
-    });
-    vertexBuffer = created.ok ? created.value : undefined;
-    vertexBufferBytes = created.ok ? size : 0;
-    return created.ok;
-  };
-
-  const obtainCaptureSlot = (
-    capture: WaterInfoCapture,
-    liveCount: number,
-  ): CaptureSlot | WaterInfoRefusal => {
-    const { widthPx: width, heightPx: height, format } = capture.context;
-    const existing = slots.get(capture.key);
-    if (existing?.width === width && existing.height === height && existing.format === format) {
-      return existing;
-    }
-    if (existing) {
-      releaseSlot(existing);
-      slots.delete(capture.key);
-    }
-    if (liveCount >= MAX_WATER_INFO_CAPTURES) return 'capture-capacity';
-
-    const publishedCode =
-      format === 'rgba32f' && allowFloat32Target
-        ? TEXTURE_FORMAT_RGBA32_FLOAT
-        : TEXTURE_FORMAT_RGBA16_FLOAT;
-    const created = createTextureBatch(assets, width, height, [
-      [`${WATER_INFO_KERNEL_FEATURE}.published`, publishedCode, publishedUsage],
-      [`${WATER_INFO_KERNEL_FEATURE}.bed`, TEXTURE_FORMAT_RGBA16_FLOAT, publishedUsage],
-    ]);
-    if (!created) return 'texture-failed';
-    const slot: CaptureSlot = {
-      capture,
-      texture: created[0] as TextureId,
-      bed: created[1] as TextureId,
-      width,
-      height,
-      format,
-      renderedDigest: '',
-      renderedContext: undefined,
-    };
-    slots.set(capture.key, slot);
-    return slot;
-  };
-
-  const uploadScheduledVertices = () => {
-    if (verticesUploaded || vertexBuffer === undefined) return;
-    for (const entry of scheduled) {
-      const streams = [
-        [entry.firstGround, entry.slot.capture.groundVertices],
-        [entry.firstWater, entry.slot.capture.waterVertices],
-        [entry.firstDilation, entry.slot.capture.dilationVertices],
-      ] as const;
-      for (const [firstVertex, vertices] of streams) {
-        const alignedFloats = vertexCountOf(vertices) * FLOATS_PER_VERTEX;
-        if (alignedFloats > 0) {
-          assets.writeBuffer(
-            vertexBuffer,
-            firstVertex * BYTES_PER_VERTEX,
-            new Uint8Array(vertices.buffer, vertices.byteOffset, alignedFloats * 4),
-          );
-        }
-      }
-    }
-    verticesUploaded = true;
-  };
-
-  const addStreamRasterPass = (
-    builder: GraphBuilder,
+  const ensureSlotWorkTextures = (
+    slot: GraphExecutionSlot,
+    widthPx: number,
+    heightPx: number,
+    mergedFormat: WaterInfoGpuFormat,
     slotIndex: number,
-    streamName: string,
-    colorTarget: KernelGraphTextureHandle,
-    depthTarget: KernelGraphTextureHandle,
-    rangesForEntry: (
-      entry: ScheduledCaptureEntry,
-    ) => readonly { firstVertex: number; vertexCount: number }[],
-  ) => {
-    let passBindings: BindingSetId | 0 = 0;
-    return builder.addRasterPass(`${WATER_INFO_KERNEL_FEATURE}.${streamName}.${slotIndex}`, {
-      colorAttachments: [
-        { target: colorTarget, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-      ],
-      depthAttachment: { target: depthTarget, loadOp: 'clear', storeOp: 'store', clearDepth: 1 },
-      when: () => scheduled[slotIndex] !== undefined && workTargets[slotIndex] !== undefined,
-      prepare(_frame, resources) {
-        const entry = scheduled[slotIndex];
-        if (!entry) return;
-        uploadScheduledVertices();
-        rasterUniform[0] = entry.slot.capture.captureZM;
-        const slice = resources.writeUniform(rasterUniformBytes);
-        passBindings = resources
-          .beginBindingSet()
-          .bindUniformSlice(0, slice.offset, slice.length)
-          .finish();
-      },
-      encode(pass) {
-        const entry = scheduled[slotIndex];
-        if (!entry || vertexBuffer === undefined || passBindings === 0) return;
-        let bound = false;
-        for (const range of rangesForEntry(entry)) {
-          if (range.vertexCount <= 0) continue;
-          if (!bound) {
-            pass.setShaderPipeline(rasterProgram, 0, PASS_ATTACHMENT_ID, 1);
-            pass.setBindGroup(0, passBindings);
-            pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, vertexBuffer);
-            bound = true;
-          }
-          pass.draw(range.vertexCount, 1, range.firstVertex, 0);
-        }
-      },
-    });
-  };
-
-  const addSlotMergePass = (
-    builder: GraphBuilder,
-    slotIndex: number,
-    format: WaterInfoFormat,
-    inputs: readonly [KernelGraphTextureHandle, KernelGraphTextureHandle, KernelGraphTextureHandle],
-    outputs: readonly [KernelGraphTextureHandle, KernelGraphTextureHandle],
-  ) => {
-    const mergeProgram = mergePrograms.get(format) as ShaderProgramId;
-    let passBindings: BindingSetId | 0 = 0;
-    const when = () =>
-      workTargets[slotIndex] !== undefined && scheduled[slotIndex]?.slot.format === format;
-
-    const prepareBindings = (
-      resources: Parameters<
-        NonNullable<Parameters<GraphBuilder['addComputePass']>[1]['prepare']>
-      >[1],
-      bindOutputs: boolean,
-    ) => {
-      const slot = scheduled[slotIndex]?.slot;
-      if (!slot) return;
-      const ctx = slot.capture.context;
-      mergeUniform.set([
-        slot.width,
-        slot.height,
-        Math.max(0, Math.min(8, Math.trunc(ctx.blurRadius))),
-        0,
-        ctx.waterYMinM,
-        ctx.waterYMaxM,
-        ctx.groundYMinM,
-        WATER_INFO_DILATION_OFFSET_M,
-      ]);
-      const slice = resources.writeUniform(mergeUniformBytes);
-      const b = resources.beginBindingSet();
-      b.bindUniformSlice(0, slice.offset, slice.length);
-      for (let i = 0; i < inputs.length; i++) {
-        resources.bindTexture(b, i + 1, inputs[i] as KernelGraphTextureHandle);
-      }
-      if (bindOutputs) {
-        resources.bindTexture(b, 4, outputs[0]);
-        resources.bindTexture(b, 5, outputs[1]);
-      }
-      passBindings = b.finish();
-    };
-
-    const markRendered = (slot: CaptureSlot) => {
-      slot.renderedDigest = slot.capture.context.sourceDigest;
-      slot.renderedContext = slot.capture.context;
-      rasterisedCount++;
-    };
-
-    if (!supportsCompute) {
-      return builder.addRasterPass(`${WATER_INFO_MERGE_RASTER_PASS}.${slotIndex}.${format}`, {
-        reads: [...inputs],
-        colorAttachments: [
-          {
-            target: outputs[0],
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearColor: [0.5, 0.5, 0, 0],
-          },
-          { target: outputs[1], loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
-        when,
-        prepare: (_frame, res) => prepareBindings(res, false),
-        encode(pass) {
-          const slot = scheduled[slotIndex]?.slot;
-          if (slot && passBindings !== 0) {
-            pass.drawFullscreen(mergeProgram, passBindings);
-            markRendered(slot);
-          }
-        },
-      });
+  ): Result<void, KernelError> => {
+    if (
+      slot.workTextures[0] !== undefined &&
+      slot.workTextures[4] !== undefined &&
+      slot.widthPx === widthPx &&
+      slot.heightPx === heightPx &&
+      slot.mergedGpuFormat === mergedFormat
+    ) {
+      return ok(undefined);
     }
-
-    return builder.addComputePass(`${WATER_INFO_KERNEL_FEATURE}.merge.${slotIndex}.${format}`, {
-      textureReads: [...inputs],
-      textureWrites: [...outputs],
-      when,
-      prepare: (_frame, res) => prepareBindings(res, true),
-      encode(pass) {
-        const slot = scheduled[slotIndex]?.slot;
-        if (slot && passBindings !== 0) {
-          pass.dispatch(
-            mergeProgram,
-            passBindings,
-            0,
-            0,
-            Math.ceil(slot.width / 8),
-            Math.ceil(slot.height / 8),
-            1,
-          );
-          markRendered(slot);
-        }
-      },
-    });
-  };
-
-  const installSlot = (builder: GraphBuilder, slotIndex: number): Result<void, KernelError> => {
-    const importTex = (
-      label: string,
-      format: 'rgba32float' | 'rgba16float' | 'depth32float',
-      pick: () => TextureId | undefined,
-    ) =>
-      builder.importTexture(
-        `${WATER_INFO_KERNEL_FEATURE}.${label}`,
-        { format },
-        (frame) =>
-          pick() ?? (format === 'depth32float' ? idleDepthTexture : frame.defaultWhiteTexture),
-      );
-
-    const workHandles: KernelGraphTextureHandle[] = [];
-    const workSpecs = [
-      ['ground', workTextureFormat, 0],
-      ['water', workTextureFormat, 1],
-      ['dilation', workTextureFormat, 2],
-      ['depth', 'depth32float', 3],
-    ] as const;
-    for (const [name, fmt, idx] of workSpecs) {
-      const res = importTex(
-        `${name}.${slotIndex}`,
-        fmt,
-        () => workTargets[slotIndex]?.textures[idx],
-      );
-      if (!res.ok) return res;
-      workHandles.push(res.value);
-    }
-    const [ground, water, dilation, depth] = workHandles as [
-      KernelGraphTextureHandle,
-      KernelGraphTextureHandle,
-      KernelGraphTextureHandle,
-      KernelGraphTextureHandle,
+    destroySlotWorkTextures(slot);
+    const specs: readonly [TextureFormatCode, number, string][] = [
+      [TEXTURE_FORMAT_DEPTH32_FLOAT, CAPTURE_DEPTH_USAGE, 'depth'],
+      [captureWorkFormatCode, CAPTURE_COLOR_USAGE, 'ground'],
+      [captureWorkFormatCode, CAPTURE_COLOR_USAGE, 'water'],
+      [captureWorkFormatCode, CAPTURE_COLOR_USAGE, 'dilation'],
+      [toFormatCode(mergedFormat), outputUsage, 'merged'],
     ];
-
-    const streamPasses = [
-      [
-        'ground',
-        ground,
-        (e: ScheduledCaptureEntry) => [
-          { firstVertex: e.firstGround, vertexCount: vertexCountOf(e.slot.capture.groundVertices) },
-        ],
-      ],
-      [
-        'water',
-        water,
-        (e: ScheduledCaptureEntry) =>
-          (
-            e.slot.capture.waterDraws ?? [
-              { firstVertex: 0, vertexCount: vertexCountOf(e.slot.capture.waterVertices) },
-            ]
-          ).map((r) => ({ firstVertex: e.firstWater + r.firstVertex, vertexCount: r.vertexCount })),
-      ],
-      [
-        'dilation',
-        dilation,
-        (e: ScheduledCaptureEntry) => [
-          {
-            firstVertex: e.firstDilation,
-            vertexCount: vertexCountOf(e.slot.capture.dilationVertices),
-          },
-        ],
-      ],
-    ] as const;
-
-    for (const [name, target, ranges] of streamPasses) {
-      const res = addStreamRasterPass(builder, slotIndex, name, target, depth, ranges);
-      if (!res.ok) return res;
+    for (let idx = 0; idx < specs.length; idx++) {
+      const spec = specs[idx];
+      if (!spec) continue;
+      const created = createTex(widthPx, heightPx, spec[0], spec[1], `slot${slotIndex}.${spec[2]}`);
+      if (!created.ok) {
+        destroySlotWorkTextures(slot);
+        return created;
+      }
+      slot.workTextures[idx] = created.value;
     }
-
-    for (const format of WATER_INFO_FORMATS) {
-      const gpuFormat = format === 'rgba32f' && allowFloat32Target ? 'rgba32float' : 'rgba16float';
-      const published = importTex(`published.${slotIndex}.${format}`, gpuFormat, () =>
-        scheduled[slotIndex]?.slot.format === format
-          ? scheduled[slotIndex]?.slot.texture
-          : undefined,
-      );
-      if (!published.ok) return published;
-      const bed = importTex(`bed.${slotIndex}.${format}`, 'rgba16float', () =>
-        scheduled[slotIndex]?.slot.format === format ? scheduled[slotIndex]?.slot.bed : undefined,
-      );
-      if (!bed.ok) return bed;
-      const mergeRes = addSlotMergePass(
-        builder,
-        slotIndex,
-        format,
-        [ground, water, dilation],
-        [published.value, bed.value],
-      );
-      if (!mergeRes.ok) return mergeRes;
-    }
+    slot.widthPx = widthPx;
+    slot.heightPx = heightPx;
+    slot.mergedGpuFormat = mergedFormat;
     return ok(undefined);
+  };
+
+  const resolveDrawList = (
+    draws: readonly WaterInfoMeshDraw[],
+    usedMeshKeys: Set<string>,
+  ): Result<ResolvedPassDraw[], KernelError> => {
+    const resolved: ResolvedPassDraw[] = [];
+    for (const draw of draws) {
+      if (draw.gpuMesh !== undefined) {
+        if (draw.gpuMesh.indexCount >= 3)
+          resolved.push({ mesh: draw.gpuMesh, worldMatrixM: draw.worldMatrixM });
+        continue;
+      }
+      usedMeshKeys.add(draw.meshKey);
+      const cached = retainedMeshes.get(draw.meshKey);
+      if (cached !== undefined) {
+        resolved.push({ mesh: cached, worldMatrixM: draw.worldMatrixM });
+        continue;
+      }
+      const packed = draw.packMesh?.();
+      if (packed === undefined || packed.indices.length < 3 || packed.vertices.length < 36)
+        continue;
+      const vBytes = new Uint8Array(
+        packed.vertices.buffer,
+        packed.vertices.byteOffset,
+        packed.vertices.byteLength,
+      );
+      const iBytes = new Uint8Array(
+        packed.indices.buffer,
+        packed.indices.byteOffset,
+        packed.indices.byteLength,
+      );
+      const desc = {
+        vertexLayoutId: VERTEX_LAYOUT_ID_LEGACY_STATIC_48,
+        vertexCount: packed.vertices.length / 12,
+        indexCount: packed.indices.length,
+        isUint32Index: true,
+        label: `${featureName}.mesh.${draw.meshKey}`,
+      };
+      const created = assets.createMesh(desc, vBytes, iBytes);
+      if (!created.ok) return created;
+      const record: WaterInfoGpuMeshRef = {
+        meshId: created.value,
+        indexCount: packed.indices.length,
+        isUint32Index: true,
+      };
+      retainedMeshes.set(draw.meshKey, record);
+      resolved.push({ mesh: record, worldMatrixM: draw.worldMatrixM });
+    }
+    return ok(resolved);
+  };
+
+  const clearDynamicResources = (): void => {
+    scheduledSlotCount = 0;
+    for (const slot of graphSlots) destroySlotWorkTextures(slot);
+    for (const zone of zoneStates.values()) assets.destroyTexture(zone.outputTexture);
+    zoneStates.clear();
+    for (const record of retainedMeshes.values()) assets.destroyMesh(record.meshId);
+    retainedMeshes.clear();
+  };
+
+  const packSlotPassUniforms = (slot: GraphExecutionSlot, ctx: WaterInfoContext): void => {
+    const baseYM = Math.min(ctx.groundYMinM, ctx.waterYMinM);
+    const spanM = Math.max(ctx.captureYM - baseYM, MIN_CAPTURE_SPAN_M);
+    slot.baseYM = baseYM;
+    slot.invCaptureSpanPerM = 1.0 / spanM;
+    writeWaterInfoOrthoViewProj(slot.orthoViewProj, ctx, baseYM);
+    const blur = Math.max(
+      0,
+      Math.min(MAX_WATER_INFO_VELOCITY_BLUR_RADIUS, Math.round(ctx.velocityBlurRadius)),
+    );
+    slot.passUniformF32.set([
+      ctx.widthPx,
+      ctx.heightPx,
+      ctx.captureYM,
+      normHeightCompareEps,
+      ctx.waterYMinM,
+      ctx.waterYMaxM,
+      ctx.groundYMinM,
+      ctx.undergroundDilationDepthOffsetM,
+      blur,
+      ctx.dilationOverwriteMinimumDistanceM,
+      baseYM,
+      spanM,
+    ]);
+  };
+
+  const ensureZoneState = (
+    capture: WaterInfoCapture,
+    widthPx: number,
+    heightPx: number,
+    desiredFormat: WaterInfoGpuFormat,
+  ): Result<ZoneTextureState, KernelError> => {
+    const cur = zoneStates.get(capture.key);
+    if (
+      cur &&
+      cur.widthPx === widthPx &&
+      cur.heightPx === heightPx &&
+      cur.outputGpuFormat === desiredFormat
+    ) {
+      return ok(cur);
+    }
+    // ABI-2: Independent 2D TextureId per WaterZone (viewDimension: '2d').
+    const createdOut = createTex(
+      widthPx,
+      heightPx,
+      toFormatCode(desiredFormat),
+      outputUsage,
+      `zone.${capture.key}`,
+    );
+    if (!createdOut.ok) return createdOut;
+    if (cur !== undefined) {
+      assets.destroyTexture(cur.outputTexture);
+      Object.assign(cur, {
+        widthPx,
+        heightPx,
+        outputGpuFormat: desiredFormat,
+        outputTexture: createdOut.value,
+        hasValidOutput: false,
+        committedDigest: '',
+        renderCount: 0,
+      });
+      return ok(cur);
+    }
+    const nextState: ZoneTextureState = {
+      key: capture.key,
+      widthPx,
+      heightPx,
+      outputGpuFormat: desiredFormat,
+      outputTexture: createdOut.value,
+      activeContext: capture.context,
+      hasValidOutput: false,
+      committedDigest: '',
+      pendingCapture: undefined,
+      needsRender: false,
+      renderCount: 0,
+    };
+    zoneStates.set(capture.key, nextState);
+    return ok(nextState);
+  };
+
+  const installSlotPasses = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    slotIndex: number,
+  ): Result<void, KernelError> => {
+    const slot = graphSlots[slotIndex];
+    if (!slot) return ok(undefined);
+    const prefix = `${featureName}.slot${slotIndex}`;
+    const imp = (tag: string, format: 'depth32float' | WaterInfoGpuFormat, pick: () => TextureId) =>
+      builder.importTexture(`${prefix}.${tag}`, { format }, pick);
+
+    const depthRes = imp('depth', 'depth32float', () => slot.workTextures[0] ?? idleDepthTex);
+    const groundRes = imp('ground', captureWorkFormat, () => slot.workTextures[1] ?? idleCapTex);
+    const waterRes = imp('water', captureWorkFormat, () => slot.workTextures[2] ?? idleCapTex);
+    const dilationRes = imp(
+      'dilation',
+      captureWorkFormat,
+      () => slot.workTextures[3] ?? idleCapTex,
+    );
+    if (!depthRes.ok) return depthRes;
+    if (!groundRes.ok) return groundRes;
+    if (!waterRes.ok) return waterRes;
+    if (!dilationRes.ok) return dilationRes;
+
+    const passSpecs = [
+      [WATER_INFO_DEPTH_PASS, 0, groundRes.value],
+      [WATER_INFO_COLOR_PASS, 1, waterRes.value],
+      [WATER_INFO_DILATION_PASS, 2, dilationRes.value],
+    ] as const;
+    for (const [tag, passIdx, target] of passSpecs) {
+      const passRes = addSlotCaptureRasterPass(
+        builder,
+        `${prefix}.${tag}`,
+        slot,
+        passIdx,
+        captureShaderRes.value,
+        drawUniformF32,
+        drawUniformBytes,
+        target,
+        depthRes.value,
+      );
+      if (!passRes.ok) return passRes;
+    }
+
+    const inputs = [groundRes.value, waterRes.value, dilationRes.value] as const;
+    const installFormat = (
+      targetFormat: WaterInfoGpuFormat,
+      suffix: string,
+      idleOut: TextureId,
+      shaders: readonly [ShaderProgramId, ShaderProgramId],
+    ): Result<void, KernelError> => {
+      const mergedRes = imp(`merged${suffix}`, targetFormat, () =>
+        slot.mergedGpuFormat === targetFormat && slot.workTextures[4] !== undefined
+          ? slot.workTextures[4]
+          : idleOut,
+      );
+      const outRes = imp(`output${suffix}`, targetFormat, () =>
+        slot.boundZone?.outputGpuFormat === targetFormat ? slot.boundZone.outputTexture : idleOut,
+      );
+      if (!mergedRes.ok) return mergedRes;
+      if (!outRes.ok) return outRes;
+      const onCompleted = () => {
+        const zone = slot.boundZone;
+        if (!zone) return;
+        if (zone.pendingCapture !== undefined) {
+          zone.committedDigest = zone.pendingCapture.digest;
+          zone.pendingCapture = undefined;
+        }
+        zone.needsRender = false;
+        zone.renderCount += 1;
+        zone.hasValidOutput = true;
+        totalRenders += 1;
+        scheduledSlotCount = Math.max(0, scheduledSlotCount - 1);
+      };
+      const isActive = () =>
+        slot.boundZone?.needsRender === true && slot.boundZone.outputGpuFormat === targetFormat;
+      const namePrefix = `${prefix}.__PASS__${suffix}`;
+      return addSlotMergeFinalizePasses(builder, {
+        isComputeMode,
+        slot,
+        namePrefix,
+        inputs,
+        mergedTex: mergedRes.value,
+        outputTex: outRes.value,
+        shaders,
+        isActive,
+        onCompleted,
+      });
+    };
+
+    const f16Res = installFormat(
+      'rgba16float',
+      supportsFloat32Output ? '.f16' : '',
+      idleOut16Tex,
+      pair16Res.value,
+    );
+    if (!f16Res.ok) return f16Res;
+    return supportsFloat32Output
+      ? installFormat('rgba32float', '.f32', idleOut32Tex, pair32Shaders)
+      : ok(undefined);
+  };
+
+  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name: featureName,
+    stage: 'before-shadow',
+    enabled: false,
+    install(builder) {
+      for (let slotIndex = 0; slotIndex < maxSlots; slotIndex++) {
+        const res = installSlotPasses(builder, slotIndex);
+        if (!res.ok) return res;
+      }
+      return ok(undefined);
+    },
+  };
+
+  const clampRes = (px: number) =>
+    Math.max(MIN_WATER_INFO_RESOLUTION_PX, Math.min(MAX_WATER_INFO_RESOLUTION_PX, Math.floor(px)));
+
+  const collectCaptureActiveMeshKeys = (
+    capture: WaterInfoCapture,
+    activeMeshKeys: Set<string>,
+  ): void => {
+    for (const list of [capture.groundDraws, capture.waterDraws, capture.dilationDraws]) {
+      for (const draw of list) {
+        if (draw.gpuMesh === undefined) activeMeshKeys.add(draw.meshKey);
+      }
+    }
+  };
+
+  const scheduleDirtyZoneIntoSlot = (
+    slot: GraphExecutionSlot,
+    slotIndex: number,
+    entry: { readonly zone: ZoneTextureState; readonly capture: WaterInfoCapture },
+    activeMeshKeys: Set<string>,
+  ): Result<void, KernelError> => {
+    const { widthPx: zW, heightPx: zH, outputGpuFormat: zFmt } = entry.zone;
+    const workRes = ensureSlotWorkTextures(slot, zW, zH, zFmt, slotIndex);
+    if (!workRes.ok) return workRes;
+    const groundRes = resolveDrawList(entry.capture.groundDraws, activeMeshKeys);
+    if (!groundRes.ok) return groundRes;
+    const waterRes = resolveDrawList(entry.capture.waterDraws, activeMeshKeys);
+    if (!waterRes.ok) return waterRes;
+    const dilationRes = resolveDrawList(entry.capture.dilationDraws, activeMeshKeys);
+    if (!dilationRes.ok) return dilationRes;
+    slot.drawsByPass = [groundRes.value, waterRes.value, dilationRes.value];
+    packSlotPassUniforms(slot, entry.capture.context);
+    // V2-04 & V6-NEW-01: Expose same-frame texture & latest context immediately.
+    entry.zone.activeContext = entry.capture.context;
+    entry.zone.hasValidOutput = entry.zone.renderCount > 0;
+    entry.zone.pendingCapture = entry.capture;
+    entry.zone.needsRender = true;
+    slot.boundZone = entry.zone;
+    return ok(undefined);
+  };
+
+  const pruneIdleSlotsAndRetainedMeshes = (
+    scheduled: number,
+    activeMeshKeys: ReadonlySet<string>,
+  ): void => {
+    const retainSlotCount = Math.min(maxSlots, Math.max(scheduled, zoneStates.size));
+    for (let slotIndex = retainSlotCount; slotIndex < maxSlots; slotIndex++) {
+      const idleSlot = graphSlots[slotIndex];
+      if (idleSlot) destroySlotWorkTextures(idleSlot);
+    }
+    for (const [key, rec] of retainedMeshes) {
+      if (!activeMeshKeys.has(key)) {
+        assets.destroyMesh(rec.meshId);
+        retainedMeshes.delete(key);
+      }
+    }
+  };
+
+  const setCaptures = (captures: readonly WaterInfoCapture[]): Result<number, KernelError> => {
+    if (disposed) return ok(0);
+    for (const slot of graphSlots) {
+      slot.boundZone = undefined;
+      slot.drawsByPass = [[], [], []];
+    }
+    const liveZoneKeys = new Set<string>();
+    const activeMeshKeys = new Set<string>();
+    const dirtyZones: { readonly zone: ZoneTextureState; readonly capture: WaterInfoCapture }[] =
+      [];
+
+    for (const capture of captures) {
+      const desiredFormat = resolveWaterInfoOutputGpuFormat(
+        capture.context.format,
+        mode,
+        rgba32Renderable,
+      );
+      liveZoneKeys.add(capture.key);
+      collectCaptureActiveMeshKeys(capture, activeMeshKeys);
+      const [wPx, hPx] = [clampRes(capture.context.widthPx), clampRes(capture.context.heightPx)];
+      const zoneRes = ensureZoneState(capture, wPx, hPx, desiredFormat);
+      if (!zoneRes.ok) return zoneRes;
+      const zoneState = zoneRes.value;
+      if (zoneState.committedDigest !== capture.digest) {
+        dirtyZones.push({ zone: zoneState, capture });
+      } else {
+        zoneState.activeContext = capture.context;
+        zoneState.hasValidOutput = zoneState.renderCount > 0;
+        zoneState.pendingCapture = undefined;
+        zoneState.needsRender = false;
+      }
+    }
+
+    for (const [key, stale] of zoneStates) {
+      if (!liveZoneKeys.has(key)) {
+        assets.destroyTexture(stale.outputTexture);
+        zoneStates.delete(key);
+      }
+    }
+
+    let scheduled = 0;
+    for (const entry of dirtyZones) {
+      if (scheduled >= maxSlots) {
+        entry.zone.pendingCapture = undefined;
+        entry.zone.needsRender = false;
+        continue;
+      }
+      const slot = graphSlots[scheduled];
+      if (!slot) break;
+      const scheduleRes = scheduleDirtyZoneIntoSlot(slot, scheduled, entry, activeMeshKeys);
+      if (!scheduleRes.ok) return scheduleRes;
+      scheduled += 1;
+    }
+
+    pruneIdleSlotsAndRetainedMeshes(scheduled, activeMeshKeys);
+    scheduledSlotCount = scheduled;
+    return ok(scheduled);
   };
 
   return ok({
     mode,
-    feature: {
-      name: WATER_INFO_KERNEL_FEATURE,
-      stage: 'before-shadow',
-      enabled: false,
-      install(builder) {
-        for (let slotIndex = 0; slotIndex < MAX_WATER_INFO_CAPTURES; slotIndex++) {
-          const res = installSlot(builder, slotIndex);
-          if (!res.ok) return res;
-        }
-        return ok(undefined);
-      },
+    get disposed(): boolean {
+      return disposed;
     },
-    set(captures) {
-      const accepted: string[] = [];
-      const refused: { key: string; reason: WaterInfoRefusal }[] = [];
-      const liveKeys = new Set<string>();
-
-      for (const capture of captures) {
-        const slotOrRefusal =
-          validateCaptureInput(capture, captures) ?? obtainCaptureSlot(capture, liveKeys.size);
-        if (typeof slotOrRefusal === 'string') {
-          refused.push({ key: capture.key, reason: slotOrRefusal });
-        } else {
-          slotOrRefusal.capture = capture;
-          liveKeys.add(capture.key);
-          accepted.push(capture.key);
-        }
-      }
-      for (const [key, slot] of slots) {
-        if (!liveKeys.has(key)) {
-          releaseSlot(slot);
-          slots.delete(key);
-        }
-      }
-
-      scheduled = [];
-      scheduledGroups = [];
-      verticesUploaded = false;
-
-      const slotsByGroup = new Map<string, CaptureSlot[]>();
-      for (const slot of slots.values()) {
-        const list = slotsByGroup.get(slot.capture.group);
-        if (list) list.push(slot);
-        else slotsByGroup.set(slot.capture.group, [slot]);
-      }
-
-      let totalVertices = 0;
-      for (const [groupKey, groupSlots] of slotsByGroup) {
-        if (!groupSlots.some((s) => s.renderedDigest !== s.capture.context.sourceDigest)) continue;
-        scheduledGroups.push(groupKey);
-        for (const slot of groupSlots) {
-          const firstGround = totalVertices;
-          const firstWater = firstGround + vertexCountOf(slot.capture.groundVertices);
-          const firstDilation = firstWater + vertexCountOf(slot.capture.waterVertices);
-          totalVertices = firstDilation + vertexCountOf(slot.capture.dilationVertices);
-          scheduled.push({ slot, firstGround, firstWater, firstDilation });
-        }
-      }
-
-      const exceedsVertexBudget = totalVertices * BYTES_PER_VERTEX > MAX_WATER_INFO_VERTEX_BYTES;
-      if (
-        scheduled.length > 0 &&
-        (exceedsVertexBudget ||
-          !scheduled.every(({ slot }, idx) => ensureWorkTarget(idx, slot.width, slot.height)) ||
-          !ensureVertexBuffer(Math.max(1, totalVertices) * BYTES_PER_VERTEX))
-      ) {
-        const reason: WaterInfoRefusal = exceedsVertexBudget ? 'vertex-capacity' : 'texture-failed';
-        for (const { slot } of scheduled) refused.push({ key: slot.capture.key, reason });
-        scheduled = [];
-        scheduledGroups = [];
-      }
-      if (slots.size === 0) releaseAllScratch();
-      return { accepted, refused };
+    feature,
+    setCaptures,
+    hasScheduledCaptures: (): boolean => !disposed && scheduledSlotCount > 0,
+    published(key: string): WaterInfoPublished | undefined {
+      if (disposed) return undefined;
+      const zone = zoneStates.get(key);
+      return zone?.hasValidOutput
+        ? {
+            texture: zone.outputTexture,
+            gpuFormat: zone.outputGpuFormat,
+            context: zone.activeContext,
+          }
+        : undefined;
     },
-    published(key) {
-      const slot = slots.get(key);
-      const context = slot?.renderedContext;
-      if (!slot || !context) return undefined;
-      return {
-        texture: slot.texture,
-        context,
-        bed: {
-          texture: slot.bed,
-          minX: context.centerXZ[0] - context.extentXZ[0] * 0.5,
-          minZ: context.centerXZ[1] - context.extentXZ[1] * 0.5,
-          invSpanX: 1 / context.extentXZ[0],
-          invSpanZ: 1 / context.extentXZ[1],
-          levelY: context.waterYMaxM,
-        },
-      };
+    inspect: (): WaterInfoKernelFeatureInspection => ({
+      mode,
+      captureWorkFormat,
+      activeZones: zoneStates.size,
+      scheduledZones: scheduledSlotCount,
+      retainedMeshes: retainedMeshes.size,
+      totalRenders,
+      zones: Array.from(zoneStates.values(), (zone) => ({
+        key: zone.key,
+        widthPx: zone.widthPx,
+        heightPx: zone.heightPx,
+        gpuFormat: zone.outputGpuFormat,
+        scheduled: zone.needsRender,
+        renderCount: zone.renderCount,
+      })),
+    }),
+    clear(): void {
+      if (!disposed) clearDynamicResources();
     },
-    frameWork() {
-      if (scheduled.length === 0) return undefined;
-      const nonEmptyDraws = (stream: Float32Array) => (vertexCountOf(stream) > 0 ? 1 : 0);
-      return {
-        groups: scheduledGroups,
-        captures: scheduled.map(({ slot: { capture } }) => ({
-          key: capture.key,
-          group: capture.group,
-          groundDraws: nonEmptyDraws(capture.groundVertices),
-          waterDraws:
-            capture.waterDraws?.filter((r) => r.vertexCount > 0).length ??
-            nonEmptyDraws(capture.waterVertices),
-          dilationDraws: nonEmptyDraws(capture.dilationVertices),
-        })),
-      };
-    },
-    submitted() {
-      scheduled = [];
-      scheduledGroups = [];
-    },
-    inspect() {
-      let bytes = vertexBufferBytes;
-      for (const target of workTargets) {
-        if (target) bytes += target.width * target.height * (3 * 16 + 4);
-      }
-      let pending = 0;
-      for (const slot of slots.values()) {
-        if (slot.renderedDigest !== slot.capture.context.sourceDigest) pending++;
-        bytes += slot.width * slot.height * ((slot.format === 'rgba32f' ? 16 : 8) + 8);
-      }
-      return { mode, captures: slots.size, pending, bytes, rasterised: rasterisedCount };
-    },
-    dispose() {
-      for (const slot of slots.values()) releaseSlot(slot);
-      slots.clear();
-      releaseAllScratch();
-      assets.destroyTexture(idleDepthTexture);
-      destroyRegisteredPrograms();
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      clearDynamicResources();
+      cleanupInit();
     },
   });
 }

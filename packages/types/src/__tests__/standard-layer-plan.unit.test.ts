@@ -13,9 +13,18 @@ describe('StandardLayerPlan root contract', () => {
     expect(plan).toMatchObject({
       mode: 'physical',
       layers: [{ name: 'clearcoat', parameters: ['clearcoat', 'clearcoatRoughness'] }],
-      passFamily: ['forward', 'shadow'],
+      passFamily: ['forward', 'deferred', 'shadow'],
     });
     expect(plan.identity).toContain('standard-layer-plan-v1:physical');
+  });
+
+  it('routes texture-backed clearcoat materials to Forward so clearcoat maps are preserved', () => {
+    const plan = deriveStandardLayerPlan([
+      ...clearcoatParameters,
+      { name: 'clearcoatNormalTexture', type: 'texture' },
+    ]);
+
+    expect(plan.passFamily).toEqual(['forward', 'shadow']);
   });
 
   it('keeps a complete layer when its factor default is zero', () => {

@@ -908,12 +908,9 @@ export function createCapsuleShadowKernelFeature(
       return enabled;
     },
     install(builder, targets) {
-      // Suppress legacy post-opaque Forward HDR multiplication when Route B consumes capsules pre-opaque.
-      if (
-        routeBConsumed ||
-        targets.extras?.forwardScreenData !== undefined ||
-        targets.extras?.forwardScreenSurface !== undefined
-      ) {
+      // Suppress legacy post-opaque Forward HDR multiplication only when Route B already
+      // consumed capsules pre-opaque (Route A also publishes `forwardScreenSurface` without capsules).
+      if (routeBConsumed || targets.extras?.forwardScreenData !== undefined) {
         return ok(undefined);
       }
       const prepassDepth = targets.extras?.['prepass-depth'] ?? targets.extras?.['opaque-depth'];

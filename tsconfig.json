@@ -144,9 +144,6 @@
       "path": "./packages/xr"
     },
     {
-      "path": "./packages/water/tsconfig.caustics.json"
-    },
-    {
       "path": "./packages/water/tsconfig.scene.json"
     },
     {

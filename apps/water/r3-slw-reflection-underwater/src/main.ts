@@ -30,23 +30,15 @@ import { WATER_SYSTEM_RESOURCE, type WaterSystem } from '@forgeax/engine/water';
 import {
   WATER_SCENE_STATUS_RESOURCE,
   type WaterSceneStatus,
-  waterSceneMeshView,
-  waterSceneSnapshot,
 } from '@forgeax/engine/water/scene';
+import { Transform } from '@forgeax/engine/scene';
 import {
-  Transform,
   WaterBodyInstance,
   WaterTerrainProvider,
   WaterZoneInstance,
-} from '@forgeax/engine/scene';
+} from '@forgeax/engine/water';
 import { Terrain } from '@forgeax/engine/terrain';
 import { type AssetHandle, err, ok } from '@forgeax/engine/types';
-import {
-  type WaterCausticsMode as CausticsMode,
-  createWaterCausticsReceiverFeature,
-  createWaterGerstnerCausticsFeature,
-} from '@forgeax/engine/water/caustics';
-import causticsCopyShader from '@forgeax/engine-water/caustics/shaders/copy.wgsl';
 import causticsReceiverShader from '../assets/shaders/caustics-receiver.wgsl';
 import { type CameraPose, createWaterCameraControls } from '../../camera-controls';
 import { dressWaterStage, stageRuntimePanel } from '../../presentation';
@@ -58,6 +50,9 @@ import {
   CAUSTICS_PLANE_Y,
   CAUSTICS_SUN_DIRECTION,
   CAUSTICS_SUN_INTENSITY,
+  createWaterCausticsReceiverFeature,
+  createWaterGerstnerCausticsFeature,
+  type WaterCausticsMode as CausticsMode,
 } from './caustics-policy';
 import { causticsTextureWaveSet, createCausticsTextureClock } from './caustics-texture-clock';
 import { WATER_R3_PACKAGE } from './identity';
@@ -146,7 +141,7 @@ async function main() {
   const causticsReceivers = createWaterCausticsReceiverFeature({
     producerIdentity: 'water-r3-caustics',
     field: CAUSTICS_FIELD.name,
-    shaders: { composite: causticsReceiverShader.wgsl, copy: causticsCopyShader.wgsl },
+    shaders: { composite: causticsReceiverShader.wgsl },
   });
   const createStageApp = () =>
     createApp(
@@ -357,7 +352,7 @@ async function main() {
     material: fieldMaterial,
     body: (context) =>
       scenario === 'caustics'
-        ? waterSceneSnapshot(context.world, Number(opticalLake.entity))
+        ? (context.world.hasResource(WATER_SYSTEM_RESOURCE) ? context.world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE).snapshot(`scene-entity:${Number(opticalLake.entity)}`) : undefined)
         : undefined,
     mode: () => causticsMode,
     sunActive: () => {
@@ -371,7 +366,7 @@ async function main() {
     const light = world.get(sunlight, DirectionalLight).unwrap();
     const timeSeconds = world.getResource(Time).elapsed;
     const phase = textureClock.sample(
-      causticsTextureWaveSet(waterSceneSnapshot(world, Number(opticalLake.entity))),
+      causticsTextureWaveSet((world.hasResource(WATER_SYSTEM_RESOURCE) ? world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE).snapshot(`scene-entity:${Number(opticalLake.entity)}`) : undefined)),
       timeSeconds,
     );
     return {
@@ -737,9 +732,9 @@ async function main() {
   const readState = () => {
     const water = world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
     const view = water.viewState(viewIdentity);
-    const mesh = waterSceneMeshView(world, zoneGuid, viewIdentity);
+    const mesh = water.buildZoneMeshView(zoneGuid, viewIdentity, pose.eye);
     const scene = [...bodies, peer, opticalLake].flatMap((body) => {
-      const snapshot = waterSceneSnapshot(world, Number(body.entity));
+      const snapshot = water.snapshot(`scene-entity:${Number(body.entity)}`);
       return snapshot === undefined
         ? []
         : [
@@ -751,9 +746,7 @@ async function main() {
               sceneGeneration: snapshot.sceneGeneration,
               type: snapshot.asset.type,
               waveSetGuid: snapshot.asset.waveSetGuid,
-              maxWaveHeightM: snapshot.asset.maxWaveHeightM,
               surfaceMaterialGuid: snapshot.asset.surfaceMaterialGuid,
-              lodMaterialGuid: snapshot.asset.lodMaterialGuid,
               underwaterPostProcessMaterialGuid: snapshot.asset.underwaterPostProcessMaterialGuid,
               overlapPriority: snapshot.asset.overlapPriority,
               dirty: snapshot.dirty,
@@ -806,21 +799,21 @@ async function main() {
               zoneGuid: mesh.zoneGuid,
               zoneGeneration: mesh.zoneGeneration,
               viewId: mesh.viewId,
-              publicationGeneration: mesh.publicationGeneration,
-              current: mesh.current,
+              publicationGeneration: mesh.meshGeneration,
+              current: true,
               receipt: {
-                selectedTileCount: mesh.receipt.selectedTileCount,
-                farInstanceCount: mesh.receipt.farInstanceCount,
-                visibleLeafCount: mesh.receipt.visibleLeafCount,
-                bucketCount: mesh.receipt.buckets.length,
-                instanceBytes: mesh.receipt.instanceBytes.byteLength,
-                coverageBytes: mesh.receipt.coverageBytes.byteLength,
-                buckets: mesh.receipt.buckets.map((bucket) => ({
+                selectedTileCount: mesh.traversal.instanceCount,
+                farInstanceCount: mesh.quadTree.getFarMeshInstances().length,
+                visibleLeafCount: mesh.traversal.instanceCount,
+                bucketCount: mesh.traversal.buckets.length,
+                instanceBytes: mesh.traversal.instanceBytes.byteLength,
+                coverageBytes: 0,
+                buckets: mesh.traversal.buckets.map((bucket) => ({
                   materialKey: bucket.materialKey,
-                  densityKey: bucket.densityKey,
-                  vertexCount: bucket.vertexCount,
-                  indexCount: bucket.indexCount,
-                  instanceCount: bucket.instances.length,
+                  densityKey: String(bucket.densityIndex),
+                  vertexCount: mesh.traversal.densityMeshes[bucket.densityIndex]?.vertexCount ?? 0,
+                  indexCount: mesh.traversal.densityMeshes[bucket.densityIndex]?.indexCount ?? 0,
+                  instanceCount: bucket.instanceCount,
                 })),
               },
             },
@@ -836,17 +829,16 @@ async function main() {
     element('#tile-count').textContent = String(state.mesh?.receipt.selectedTileCount ?? 0);
     materialPanel.refresh();
     sceneControls.refresh();
-    if (state.view?.ok) {
-      element('#immersion').textContent = `${state.view.value.immersionDepthM.toFixed(2)} m`;
+    if (state.view !== undefined) {
+      element('#immersion').textContent = `${state.view.depthUnderwaterM.toFixed(2)} m`;
       element('#view-medium').textContent =
-        state.view.value.immersionDepthM > 0 ? '水下' : '水面以上';
-      element('#post-process').textContent = state.view.value.visualPpActive ? '生效' : '未生效';
-      element('#audio-state').textContent = state.view.value.audioUnderwater ? '水下' : '水面以上';
+        state.view.depthUnderwaterM > 0 ? '水下' : '水面以上';
+      element('#post-process').textContent = state.view.visualPpActive ? '生效' : '未生效';
+      element('#audio-state').textContent = state.view.audioUnderwater ? '水下' : '水面以上';
     } else {
       element('#immersion').textContent = '—';
       element('#view-medium').textContent = '待选体';
-      element('#post-process').textContent =
-        state.view?.ok === false ? state.view.error.code : '待处理';
+      element('#post-process').textContent = '待处理';
       element('#audio-state').textContent = '待处理';
     }
     const lastError = errors.at(-1);

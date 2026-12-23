@@ -4,7 +4,20 @@
       if (!kernel_light_in_range(i, light, in.world_pos)) { continue; }
       let half_w = light.direction_intensity.xyz * light.position_range.w;
       let half_h = light.extra.xyz * light.extra.w;
-      let lcol = light.color_outer_cos.rgb * light.direction_intensity.w * kernel_light_modulation(i, light, in.world_pos);
+      let lcol_raw = light.color_outer_cos.rgb * light.direction_intensity.w * kernel_light_modulation(i, light, in.world_pos);
+      var rect_vis = 1.0;
+      if (recv_shadow && (light.flags_meta.y & 1u) != 0u) {
+        let r_slot = spot_shadow_for(i);
+        if (r_slot >= 0) {
+          let r_to = light.position_range.xyz - in.world_pos;
+          let r_dir = r_to * inverseSqrt(max(dot(r_to, r_to), 1e-8));
+          let rp = sample_spot_shadow_pcf(u32(r_slot), in.world_pos, geom_n, r_dir, u_view.ground_color_bias.w, 0.04, in.pos.xy);
+          if (rp.y > 0.5) {
+            rect_vis = rp.x;
+          }
+        }
+      }
+      let lcol = lcol_raw * rect_vis;
       let two_sided = (light.flags_meta.z & 1u) != 0u;
       let r_diff = eval_rect_area_ltc_diffuse(n, v, in.world_pos, base_diff, metallic, light.position_range.xyz, half_w, half_h, lcol, two_sided);
       direct_diffuse = direct_diffuse + r_diff;__FX_TPL_0__

@@ -221,6 +221,7 @@ function createWatchBatchApplier(input: WatchBatchInput) {
     const recovering = ['degraded', 'failed'].includes(input.activeDevSession.state().status);
 
     if (changedPaths.size > 0) {
+      input.productionBridge.invalidateScanPaths(changedPaths);
       const next = await input.activeDevSession.rebuild(async ({ previous }) => {
         const previousSnapshot = previous ?? degradedSnapshot(input.session);
         const previousCatalog = input.state.catalogProjection.entries;

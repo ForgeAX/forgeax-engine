@@ -75,6 +75,23 @@ describe('kernel compat surface helpers', () => {
       getAttachedWorld: () => world,
       getAssets: () => assets,
     });
+    const local = controller.prepareMeshResidency(world, meshA).unwrap();
+    expect(local.isCurrent()).toBe(true);
+    expect(local.commit(Number(entity))).toBe(true);
+    expect(local.commit(Number(entity))).toBe(false);
+    const mismatch = controller.prepareMeshResidency(world, meshB).unwrap();
+    expect(mismatch.commit(Number(entity))).toBe(false);
+    expect(mismatch.isCurrent()).toBe(false);
+    const cancelled = controller
+      .prepareDynamicGeometry({
+        world,
+        entity: Number(entity),
+        meshHandle: meshB,
+        revision: 1,
+      })
+      .unwrap();
+    controller.cancelDynamicGeometry(cancelled).unwrap();
+    expect(controller.isDynamicGeometryCurrent(cancelled)).toBe(false);
     const prepared = controller
       .prepareDynamicGeometry({
         world,
@@ -91,7 +108,12 @@ describe('kernel compat surface helpers', () => {
       frameId: 5,
       recordStageConsumed: true,
     });
+    controller.retireDynamicGeometry(accepted).unwrap();
+    expect(controller.isDynamicGeometryCurrent(accepted)).toBe(false);
+    const hold = controller.prepareMeshResidency(world, meshB).unwrap();
     controller.reset();
+    expect(hold.isCurrent()).toBe(false);
+    hold.cancel();
     assets.dispose();
   });
 

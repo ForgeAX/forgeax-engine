@@ -188,6 +188,8 @@ describeDualBackend('current-contact', () => {
       for (const point of manifold?.points ?? []) expect(point[1]).toBeCloseTo(0.2, 2);
       const other = physics.getCurrentContacts(1).unwrap().manifolds[0];
       expect(other?.normal[1]).toBeCloseTo(1, 6);
+      expect(physics.getDerivedBodyType(1)).toBe('static');
+      expect(physics.getDerivedBodyType(2)).toBe('dynamic');
       const beforeWake = physics.getBodyMotion(2).unwrap();
       physics.wakeBody(2).unwrap();
       expect(physics.getBodyMotion(2).unwrap()).toEqual({ ...beforeWake, sleeping: false });
@@ -195,6 +197,10 @@ describeDualBackend('current-contact', () => {
       physics.step(1 / 60);
       expect(physics.getCurrentContacts(2).unwrap().manifolds[0]?.normalImpulse).toBeGreaterThan(0);
       expect(resting.manifolds[0]?.normalImpulse).toBeNull();
+      physics.sleepBody(2).unwrap();
+      expect(physics.getBodyMotion(2).unwrap().sleeping).toBe(true);
+      expect(physics.getCurrentContacts(2)).toMatchObject({ ok: false });
+      physics.wakeBody(2).unwrap();
 
       physics
         .setBodyMotion(2, {
@@ -208,6 +214,11 @@ describeDualBackend('current-contact', () => {
       physics.step(1 / 60);
       expect(physics.getCurrentContacts(2).unwrap().manifolds).toEqual([]);
       physics.removeEntity(2);
+      expect(physics.getDerivedBodyType(2)).toBeUndefined();
+      expect(physics.sleepBody(2)).toMatchObject({
+        ok: false,
+        error: { code: 'managed-body-missing' },
+      });
       expect(physics.wakeBody(2)).toMatchObject({
         ok: false,
         error: { code: 'managed-body-missing' },
@@ -222,6 +233,7 @@ describeDualBackend('current-contact', () => {
     }
     expect(physics.getCurrentContacts(1)).toMatchObject({ ok: false });
     expect(physics.wakeBody(1)).toMatchObject({ ok: false });
+    expect(physics.sleepBody(1)).toMatchObject({ ok: false });
   });
 
   it('projects unique current neighbors in the requested normal direction without decoding points', async () => {

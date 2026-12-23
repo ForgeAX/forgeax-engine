@@ -1553,7 +1553,9 @@ export function createAtmosphereSkyKernelFeature(
       `${prefix}.sky`,
     ),
   );
-  const getSkyMsaaShader = lazyShader(
+  const getSkyMsaaShader = (sampleCount: 1 | 4 = 1) =>
+    sampleCount === 4 ? getSkyMsaa4Shader() : getSkyMsaa1Shader();
+  const getSkyMsaa1Shader = lazyShader(
     () =>
       regRaster(
         ATMOSPHERE_BACKGROUND_MSAA_WGSL,
@@ -1562,6 +1564,17 @@ export function createAtmosphereSkyKernelFeature(
         [{ format: hdrFormat }],
         `${prefix}.sky-msaa`,
       ) ?? getSkyShader(),
+  );
+  const getSkyMsaa4Shader = lazyShader(
+    () =>
+      regRaster(
+        ATMOSPHERE_BACKGROUND_MSAA_WGSL,
+        'atmosphere_background_vs',
+        'atmosphere_background_fs',
+        [{ format: hdrFormat }],
+        `${prefix}.sky-msaa4`,
+        4,
+      ) ?? getSkyMsaa1Shader(),
   );
   const skyCloudShadowCode = withAtmosphereCloudShadowVisibility(
     ATMOSPHERE_BACKGROUND_WGSL,
@@ -1584,7 +1597,7 @@ export function createAtmosphereSkyKernelFeature(
           `${prefix}.sky-cloud-shadow`,
         ),
   );
-  const getSkyMsaaCloudShadowShader = lazyShader(() =>
+  const getSkyMsaaCloudShadow1Shader = lazyShader(() =>
     skyMsaaCloudShadowCode === undefined
       ? getSkyCloudShadowShader()
       : (regRaster(
@@ -1595,6 +1608,20 @@ export function createAtmosphereSkyKernelFeature(
           `${prefix}.sky-msaa-cloud-shadow`,
         ) ?? getSkyCloudShadowShader()),
   );
+  const getSkyMsaaCloudShadow4Shader = lazyShader(() =>
+    skyMsaaCloudShadowCode === undefined
+      ? getSkyCloudShadowShader()
+      : (regRaster(
+          skyMsaaCloudShadowCode,
+          'atmosphere_background_vs',
+          'atmosphere_background_fs',
+          [{ format: hdrFormat }],
+          `${prefix}.sky-msaa4-cloud-shadow`,
+          4,
+        ) ?? getSkyMsaaCloudShadow1Shader()),
+  );
+  const getSkyMsaaCloudShadowShader = (sampleCount: 1 | 4 = 1) =>
+    sampleCount === 4 ? getSkyMsaaCloudShadow4Shader() : getSkyMsaaCloudShadow1Shader();
 
   const extinctionBlend = {
     color: {
@@ -1783,7 +1810,7 @@ export function createAtmosphereSkyKernelFeature(
       `${prefix}.compose-extinction`,
     ),
   );
-  const getComposeExtMsaaShader = lazyShader(
+  const getComposeExtMsaa1Shader = lazyShader(
     () =>
       regRaster(
         ATMOSPHERE_COMPOSE_MSAA_WGSL,
@@ -1793,7 +1820,25 @@ export function createAtmosphereSkyKernelFeature(
         `${prefix}.compose-extinction-msaa`,
       ) ?? getComposeExtShader(),
   );
-  const composeVariant = (fast: boolean, msaa: boolean, occlusion: boolean) =>
+  const getComposeExtMsaa4Shader = lazyShader(
+    () =>
+      regRaster(
+        ATMOSPHERE_COMPOSE_MSAA_WGSL,
+        'atmosphere_compose_vs',
+        composeExtEntry,
+        [{ format: hdrFormat, blendState: extinctionBlend }],
+        `${prefix}.compose-extinction-msaa4`,
+        4,
+      ) ?? getComposeExtMsaa1Shader(),
+  );
+  const getComposeExtMsaaShader = (sampleCount: 1 | 4 = 1) =>
+    sampleCount === 4 ? getComposeExtMsaa4Shader() : getComposeExtMsaa1Shader();
+  const composeVariant = (
+    fast: boolean,
+    msaa: boolean,
+    occlusion: boolean,
+    sampleCount: 1 | 4 = 1,
+  ) =>
     lazyShader(() =>
       regRaster(
         occlusion
@@ -1806,14 +1851,17 @@ export function createAtmosphereSkyKernelFeature(
         'atmosphere_compose_vs',
         fast ? composeFastEntry : composeInscEntry,
         [{ format: hdrFormat, blendState: fast ? fastBlend : inscatterBlend }],
-        `${prefix}.compose-${fast ? 'fast' : 'inscatter'}${msaa ? '-msaa' : ''}${occlusion ? '-occlusion' : ''}`,
+        `${prefix}.compose-${fast ? 'fast' : 'inscatter'}${msaa ? (sampleCount === 4 ? '-msaa4' : '-msaa') : ''}${occlusion ? '-occlusion' : ''}`,
+        sampleCount === 4 ? 4 : undefined,
       ),
     );
 
   const composeShaders = (fast: boolean, occlusion: boolean) => {
-    const single = composeVariant(fast, false, occlusion);
-    const multi = composeVariant(fast, true, occlusion);
-    return (msaa: boolean) => (msaa ? multi() : undefined) ?? single();
+    const single = composeVariant(fast, false, occlusion, 1);
+    const multi1 = composeVariant(fast, true, occlusion, 1);
+    const multi4 = composeVariant(fast, true, occlusion, 4);
+    return (msaa: boolean, sampleCount: 1 | 4 = 1) =>
+      (msaa ? (sampleCount === 4 ? multi4() : multi1()) : undefined) ?? single();
   };
   const composePrograms = (occlusion: boolean) => ({
     fast: composeShaders(true, occlusion),
@@ -3397,13 +3445,23 @@ export function createAtmosphereSkyKernelFeature(
   ): Result<void, KernelError> => {
     if (targets.sceneDepth === undefined) return ok(undefined);
     const dstColor = targets.currentColor ?? targets.sceneColor;
+    const msaaColor = targets.msaaColor;
+    const colorSamples: 1 | 4 = msaaColor !== undefined ? 4 : 1;
     const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
     let bgId = 0;
     let skyUseCloud = false;
     return builder.addRasterPass(lutPassName(ATMOSPHERE_BACKGROUND_STAGE_LABEL, 'sky'), {
       reads: [luts.svHandle, luts.transHandle, luts.msHandle, depthView, cloudMap],
       colorAttachments: [
-        { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+        msaaColor !== undefined
+          ? {
+              target: msaaColor,
+              resolveTarget: dstColor,
+              loadOp: 'load',
+              storeOp: 'auto',
+              clearColor: [0, 0, 0, 1],
+            }
+          : { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
       ],
       prepare: (frame, res) => {
         skyUseCloud = cloudShadow !== undefined && getSkyCloudShadowShader() !== undefined;
@@ -3433,8 +3491,8 @@ export function createAtmosphereSkyKernelFeature(
         const baseSky = getSkyShader() ?? preOpaqueSkyShader;
         const shader =
           frame.sampleCount === 4
-            ? ((skyUseCloud ? getSkyMsaaCloudShadowShader() : undefined) ??
-              getSkyMsaaShader() ??
+            ? ((skyUseCloud ? getSkyMsaaCloudShadowShader(colorSamples) : undefined) ??
+              getSkyMsaaShader(colorSamples) ??
               baseSky)
             : ((skyUseCloud ? getSkyCloudShadowShader() : undefined) ?? baseSky);
         pass.drawFullscreen(shader, bgId as BindingSetId);
@@ -3457,6 +3515,8 @@ export function createAtmosphereSkyKernelFeature(
     const occ = targets.extras?.[LIGHT_SHAFT_OCCLUSION_EXTRA_KEY];
     const programs = occ ? occludedCompose : plainCompose;
     const dstColor = targets.currentColor ?? targets.sceneColor;
+    const msaaColor = targets.msaaColor;
+    const colorSamples: 1 | 4 = msaaColor !== undefined ? 4 : 1;
     const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
     const bindings = createAtmosphereCompositionBindings(
       depthView,
@@ -3483,7 +3543,15 @@ export function createAtmosphereSkyKernelFeature(
         (frame.fog !== undefined && frame.fog.mode !== 'none'),
       reads: bindings.reads,
       colorAttachments: [
-        { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+        msaaColor !== undefined
+          ? {
+              target: msaaColor,
+              resolveTarget: dstColor,
+              loadOp: 'load',
+              storeOp: 'auto',
+              clearColor: [0, 0, 0, 1],
+            }
+          : { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
       ],
       prepare: (frame, res) => {
         packAtmosphereComposeViewUniform(
@@ -3498,14 +3566,14 @@ export function createAtmosphereSkyKernelFeature(
         if (bindings.scatterBg === 0) return;
         const msaa = frame.sampleCount === 4;
         if (state.aerialPerspectiveQuality === 'fast') {
-          const fastShader = programs.fast(msaa);
+          const fastShader = programs.fast(msaa, colorSamples);
           if (fastShader !== undefined) {
             pass.drawFullscreen(fastShader, bindings.scatterBg);
           }
           return;
         }
-        const ext = msaa ? getComposeExtMsaaShader() : getComposeExtShader();
-        const inscatter = programs.inscatter(msaa);
+        const ext = msaa ? getComposeExtMsaaShader(colorSamples) : getComposeExtShader();
+        const inscatter = programs.inscatter(msaa, colorSamples);
         if (ext && inscatter) {
           pass.drawFullscreen(ext, bindings.extBg);
           pass.drawFullscreen(inscatter, bindings.scatterBg);

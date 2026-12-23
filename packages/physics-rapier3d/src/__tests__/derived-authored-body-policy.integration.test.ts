@@ -74,6 +74,7 @@ describeDualBackend('derived-authored-body-policy', () => {
         return handle !== undefined && physics.raw.getRigidBody(handle)?.isDynamic() === true;
       };
       expect(isDynamic()).toBe(published === 'dynamic');
+      expect(physics.getDerivedBodyType(entity)).toBe(published);
       world
         .set(entity, RigidBody, {
           gravityScale: 0,
@@ -84,6 +85,7 @@ describeDualBackend('derived-authored-body-policy', () => {
         .unwrap();
       world.update(1 / 60).unwrap();
       expect(isDynamic()).toBe(published === 'dynamic');
+      expect(physics.getDerivedBodyType(entity)).toBe(published);
       expect(physics.getDerivedPublication(entity)?.candidateId).toBe(candidate.candidateId);
       world.set(entity, Transform, { pos: [5, 2, 3] }).unwrap();
       world.update(1 / 60).unwrap();

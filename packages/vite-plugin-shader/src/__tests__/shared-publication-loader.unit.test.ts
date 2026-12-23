@@ -2,7 +2,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import {
-  createMaterialProgramArtifactReceipt,
   expandShaderManifestPublication,
   LIGHT_TEXTURE_RESAMPLE_COMPUTE_IDENTIFIER,
   LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
@@ -74,27 +73,7 @@ const engineIdentifiers = [
   'forgeax::default-shadow-caster',
   'forgeax::default-unlit',
   ...resampling.map(({ identifier }) => identifier),
-  'forgeax::water-info-raster-water',
-  'forgeax::water-info-raster-ground',
-  'forgeax::water-info-raster-dilation',
-  'forgeax::water-mesh-raster',
-  'forgeax::water-mesh-precise',
-  'forgeax::water-mesh-precise-msaa',
 ];
-const waterInfoIdentifiers = new Set([
-  'forgeax::water-info-raster-water',
-  'forgeax::water-info-raster-ground',
-  'forgeax::water-info-raster-dilation',
-  'forgeax::water-mesh-raster',
-]);
-const waterInfoReceipt = {
-  ...createMaterialProgramArtifactReceipt({
-    schema: [],
-    directEntry: 'vs_main',
-    vertexInputs: [],
-  }),
-  bindings: 'group-0' as const,
-};
 const entries = engineIdentifiers.map((identifier, index) => {
   const helper = resampling.find((entry) => entry.identifier === identifier);
   return {
@@ -119,7 +98,6 @@ const materialShaders = entries.map((entry) => ({
   composedWgsl: wgsl,
   paramSchema: '[]',
   variants: [],
-  ...(waterInfoIdentifiers.has(entry.identifier) ? { receipt: waterInfoReceipt } : {}),
 }));
 
 function writePayload(value: unknown): void {

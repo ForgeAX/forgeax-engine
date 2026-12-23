@@ -81,6 +81,7 @@ it('bundles a native Runtime Pack and compiles shaders with the initialized WeCh
       resolve(root, 'probe.ts'),
       `
 import { loadPackProgram } from '@forgeax/engine/pack/runtime';
+export { createBlitzUi } from '@forgeax/engine/ui-blitz';
 import { prepareShaderCompiler } from '@forgeax/engine/shader-compiler/program';
 import { initializeNativeWgpu } from ${JSON.stringify(bindings)};
 import { authored, imports, programHost } from './wechat-programs.ts';
@@ -113,9 +114,29 @@ export async function compile(host) {
         },
       },
     });
+    const chunks = await readdir(resolve(root, 'dist'), { recursive: true });
+    for (const path of chunks.filter((file) => file.endsWith('.cjs'))) {
+      const code = await readFile(resolve(root, 'dist', path), 'utf8');
+      expect(code.includes('uidocument_paint_gpu'), path).toBe(false);
+    }
     const { compile, generate } = createRequire(import.meta.url)(resolve(root, 'dist/probe.cjs'));
     await expect(generate()).resolves.toEqual({ ok: true, value: { s: { kind: 'sampler' } } });
     const bytes = await readFile(resolve(root, 'dist/wasm/wgpu.wasm'));
+    const files = await readdir(resolve(root, 'dist/wasm'));
+    expect(files).toContain('ui.LICENSE');
+    expect(files).not.toContain('ui.wasm');
+    expect(files).not.toContain('ui.provenance.json');
+    const names = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map(
+      (entry) => entry.name,
+    );
+    expect(names).toEqual(
+      expect.arrayContaining([
+        'createWasmWgpuKernelForCanvas',
+        'uidocument_with_resources',
+        'blitzpainter_paint',
+      ]),
+    );
+    expect(names).not.toContain('uidocument_paint_gpu');
     const instantiate = vi.fn((imports: WebAssembly.Imports) =>
       WebAssembly.instantiate(bytes, imports),
     );
@@ -183,7 +204,7 @@ it.each([
           value: options,
         }),
         value: (result: { value: unknown }) => result.value,
-        canvas: {},
+        renderCanvas: {},
         rhi: {},
         gpuShaders: {},
         ui: {},

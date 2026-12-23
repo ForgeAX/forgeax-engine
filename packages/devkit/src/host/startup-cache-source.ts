@@ -30,7 +30,7 @@ export function startupCacheSource(
   if (identity === undefined) return 'undefined';
   const { version, ...facts } = identity;
   return `(() => {
-    if (host !== undefined || !gamePage || query.has('forgeaxWorkspace') || query.has('forgeaxBridgeOwner') || !/^https?:$/.test(globalThis.location?.protocol ?? '')) return undefined;
+    if (host !== undefined || !gamePage || query.has('forgeaxWorkspace') || query.has('forgeaxBridge') || query.has('forgeaxBridgeOwner') || !/^https?:$/.test(globalThis.location?.protocol ?? '')) return undefined;
     const identity = ${JSON.stringify(facts).replaceAll('<', '\\u003c')};
     const versionLabels = ${JSON.stringify({ game: labels.game, engine: labels.engine }).replaceAll('<', '\\u003c')};
     const version = ${JSON.stringify(version)}, protocol = 'forgeax-startup-cache/1', retryKey = 'forgeax-startup-retry';

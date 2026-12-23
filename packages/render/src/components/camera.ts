@@ -1,5 +1,6 @@
 import { defineComponent, type SchemaOf, type ShapeOf } from '@forgeax/engine-ecs';
 import {
+  ANTIALIAS_INHERIT,
   BLOOM_QUALITY_HIGH,
   buildCameraBasePod,
   CAMERA_EXPOSURE_MODE_MANUAL,
@@ -12,6 +13,7 @@ import {
 
 export {
   ANTIALIAS_FXAA,
+  ANTIALIAS_INHERIT,
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
   ANTIALIAS_NONE,
@@ -55,6 +57,7 @@ export {
   cameraExposureColumns,
   cameraExposureFromColumns,
   cameraProjectionFromF32,
+  resolveCameraAntialias,
   TONEMAP_ACES_FILMIC,
   TONEMAP_AGX,
   TONEMAP_CINEON,
@@ -105,7 +108,7 @@ export const Camera = defineComponent('Camera', {
   colorLut: { type: 'asset<texture>', default: 0 as never },
   generatedColorLut: { type: 'asset<gpu-texture>', default: 0 as never },
   colorLutStrength: cf32(1),
-  antialias: cf32(0),
+  antialias: cf32(ANTIALIAS_INHERIT),
   taaFlickering: cf32(1),
   transparency: cf32(TRANSPARENCY_SORTED),
   historyVersion: cu32(0),

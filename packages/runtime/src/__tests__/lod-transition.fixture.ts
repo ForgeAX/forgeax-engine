@@ -2,6 +2,8 @@ import { World } from '@forgeax/engine-ecs';
 import { createMeshBuilder, createPlaneGeometry } from '@forgeax/engine-geometry';
 import { halfFloat } from '@forgeax/engine-math';
 import {
+  ANTIALIAS_NONE,
+  ANTIALIAS_TAA,
   Camera,
   DirectionalLight,
   Materials,
@@ -111,7 +113,7 @@ export async function verifyLodTransition(
           near: 0.1,
           far: 20,
           aspect: 1,
-          antialias: options.taa ? 3 : 0,
+          antialias: options.taa ? ANTIALIAS_TAA : ANTIALIAS_NONE,
           tonemap: 1,
           bloom: 0,
           clearColor: [0, 0, 0, 1],

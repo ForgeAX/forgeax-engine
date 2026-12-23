@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, sep } from 'node:path';
 
@@ -40,7 +40,7 @@ function recipeDirectory(root: string): string {
 // not only on the bytes of individual WGSL files. Bump this revision whenever
 // source-entry selection/composition changes so an older publication cannot
 // pass provenance checks while omitting a newly admitted renderer entry.
-const ENGINE_SHADER_INPUTS_REVISION = 5;
+const ENGINE_SHADER_INPUTS_REVISION = 6;
 
 /**
  * SHA-256 over the entry recipe, Shader-owned WGSL/TypeScript inputs and
@@ -100,6 +100,55 @@ export function engineShaderSourceDigest(root: string): string | undefined {
     }
   } catch {
     // A shader-only consumer has no package-owned VFX entries.
+  }
+  // Include Water plugin shaders directory (UE AddShaderSourceDirectoryMapping "/Plugin/Water").
+  try {
+    let waterShadersRoot: string | undefined;
+    try {
+      const waterManifestPath = createRequire(join(root, 'package.json')).resolve(
+        '@forgeax/engine-water/package.json',
+      );
+      waterShadersRoot = join(dirname(waterManifestPath), 'src', 'shaders');
+    } catch {
+      try {
+        const waterManifestPath = createRequire(import.meta.url).resolve(
+          '@forgeax/engine-water/package.json',
+        );
+        waterShadersRoot = join(dirname(waterManifestPath), 'src', 'shaders');
+      } catch {
+        const sibling = join(root, '..', '..', 'water', 'src', 'shaders');
+        if (existsSync(sibling)) {
+          waterShadersRoot = sibling;
+        } else {
+          const containerDir = join(root, '..', '..');
+          for (const entry of readdirSync(containerDir, { withFileTypes: true })) {
+            if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+            const candidatePkg = join(containerDir, entry.name, 'package.json');
+            if (!existsSync(candidatePkg)) continue;
+            const parsed = JSON.parse(readFileSync(candidatePkg, 'utf8')) as {
+              readonly name?: unknown;
+            };
+            if (parsed.name === '@forgeax/engine-water') {
+              waterShadersRoot = join(containerDir, entry.name, 'src', 'shaders');
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (waterShadersRoot !== undefined && existsSync(waterShadersRoot)) {
+      const waterFiles: string[] = [];
+      collectProgramInputs(waterShadersRoot, waterFiles);
+      for (const path of waterFiles.sort()) {
+        hash
+          .update(`water-plugin/${relative(waterShadersRoot, path).split(sep).join('/')}`)
+          .update('\0')
+          .update(readFileSync(path))
+          .update('\0');
+      }
+    }
+  } catch {
+    // A shader-only consumer without the Water plugin package omits Water plugin shaders.
   }
   return hash.digest('hex');
 }

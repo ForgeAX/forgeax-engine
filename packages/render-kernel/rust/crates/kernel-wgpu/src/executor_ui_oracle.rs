@@ -250,36 +250,12 @@ impl WgpuKernelExecutor {
         Ok((width, height, out))
     }
 
-    /// Estimates the live GPU VRAM footprint (in bytes) owned by UI dynamic textures,
-    /// `ui_compositor` sparse tiles & promoted vector layers, `vello_gpu` host depth/backdrop/
-    /// external bitmap textures, and `ui_backdrop_blur` intermediate ping-pong targets/buffers.
+    /// Estimates retained UI GPU bytes, including dynamic textures and the same Vello,
+    /// compositor and backdrop allocations counted by the render thread.
     pub fn estimated_ui_vram_bytes(&self) -> u64 {
-        let mut total = 0u64;
-        for tex in self.dynamic_textures.values() {
-            total = total.saturating_add(
-                u64::from(tex.width)
-                    * u64::from(tex.height)
-                    * u64::from(bytes_per_pixel(tex.format)),
-            );
-        }
-        total = total
-            .saturating_add(self.ui_compositor.tile_vram_bytes())
-            .saturating_add(self.ui_compositor.layer_vram_bytes());
-        if let Some(ref host) = self.vello_gpu_host {
-            // 32-bit depth target (`Depth32Float` / 4 Bpp)
-            total = total.saturating_add(u64::from(host.width) * u64::from(host.height) * 4);
-            if let Some(ref bd) = host.backdrop {
-                total = total.saturating_add(
-                    u64::from(bd.width())
-                        * u64::from(bd.height())
-                        * u64::from(bytes_per_pixel(bd.format())),
-                );
-            }
-            for (_, _, ew, eh, _) in host.ext_textures.values() {
-                total = total.saturating_add(u64::from(*ew) * u64::from(*eh) * 4);
-            }
-        }
-        total = total.saturating_add(self.ui_backdrop_blur.estimated_vram_bytes());
-        total
+        self.dynamic_textures
+            .values()
+            .map(Self::tex_bytes)
+            .fold(self.vello_gpu_memory_bytes(), u64::saturating_add)
     }
 }

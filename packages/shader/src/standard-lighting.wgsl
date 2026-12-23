@@ -82,15 +82,32 @@ fn standardBeerAttenuation(color : vec3<f32>, distance : f32, worldThickness : f
 fn sampleStandardTransmissionBackdrop(backdrop : texture_2d<f32>, backdropSampler : sampler,
     screenUv : vec2<f32>, worldPosition : vec3<f32>, worldViewProj : mat4x4<f32>,
     ray : StandardRefraction, worldThickness : f32, roughness : f32, maxLod : f32) -> vec3<f32> {
-  let exitClip = worldViewProj * vec4<f32>(
+  let startClip = worldViewProj * vec4<f32>(worldPosition, 1.0);
+  let minW = max(startClip.w * 0.25, 1e-4);
+  let rawExitClip = worldViewProj * vec4<f32>(
     worldPosition + ray.direction * inverseSqrt(max(ray.lengthSquared, 1e-12)) * worldThickness, 1.0);
+  // Clip the refracted segment smoothly against the near plane in 4D clip space
+  // so exitClip.w never flips sign or snaps when a thick refractor approaches the camera.
+  let wFrac = select(
+    1.0,
+    saturate((startClip.w - minW) / max(startClip.w - rawExitClip.w, 1e-6)),
+    rawExitClip.w < minW,
+  );
+  let exitClip = mix(startClip, rawExitClip, wFrac);
   let exitUv = exitClip.xy / max(exitClip.w, 1e-6) * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-  let guardBand = 0.02;
-  let inside = exitClip.w > 1e-6 && all(exitUv >= vec2<f32>(guardBand)) &&
-    all(exitUv <= vec2<f32>(1.0 - guardBand));
-  let uv = select(screenUv, exitUv, ray.lengthSquared > 1e-6 && inside);
+  let rawDelta = select(vec2<f32>(0.0), exitUv - screenUv, ray.lengthSquared > 1e-6 && exitClip.w > 1e-6);
+  // Smoothly and strictly monotonically compress the refraction offset into the
+  // remaining viewport margin (d * room / sqrt(room^2 + d^2)). Unlike a binary
+  // guard-band snap back to screenUv (which tears refractive water/glass across
+  // a sharp horizontal/vertical seam) or hard UV clamping (which smears the
+  // border row), du/ds = 1 - (x^2 / (1 + x^2))^1.5 stays strictly positive on
+  // [0, 1) with zero division by zero at the viewport edge.
+  let safeScreenUv = saturate(screenUv);
+  let room = select(safeScreenUv, vec2<f32>(1.0) - safeScreenUv, rawDelta > vec2<f32>(0.0));
+  let smoothDelta = rawDelta * room * inverseSqrt(max(room * room + rawDelta * rawDelta, vec2<f32>(1e-12)));
+  let uv = saturate(safeScreenUv + smoothDelta);
   let lod = clamp(roughness * roughness * maxLod, 0.0, maxLod);
-  return textureSampleLevel(backdrop, backdropSampler, saturate(uv), lod).rgb;
+  return textureSampleLevel(backdrop, backdropSampler, uv, lod).rgb;
 }
 #endif
 

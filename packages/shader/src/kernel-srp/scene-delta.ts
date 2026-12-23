@@ -701,7 +701,7 @@ export class SceneDeltaWriter {
         nextNonPointSlots: nonPointSlots,
       };
     }
-    if (l.kind !== 'spot' && l.kind !== 'directional') {
+    if (l.kind !== 'spot' && l.kind !== 'rect' && l.kind !== 'directional') {
       return { slotMeta: base, nextNonPointSlots: nonPointSlots };
     }
     const explicit =

@@ -147,6 +147,7 @@ export const BINDING_KIND_SCENE_SC_FEEDBACK_RAW = 40;
 export const BINDING_KIND_SCENE_SC_FEEDBACK_COMPACTED = 41;
 export const BINDING_KIND_SCENE_FAR_FIELD_TLAS = 42;
 export const BINDING_KIND_SCENE_FAR_FIELD_RT_INSTANCES = 43;
+export const BINDING_KIND_SCENE_SKIN_JOINTS = 44;
 
 export const BINDING_TEX_ASPECT_ALL = 0;
 export const BINDING_TEX_ASPECT_DEPTH_ONLY = 1;
@@ -166,6 +167,7 @@ export const SCENE_EXTRA_SLOT_SSAO_MASK = 5;
 export const SCENE_EXTRA_SLOT_SHADOW_SPOT = 6;
 export const SCENE_EXTRA_SLOT_SHADOW_POINT = 7;
 export const SCENE_EXTRA_SLOT_PLANAR_REFLECTION = 8;
+export const SCENE_EXTRA_SLOT_VOLUMETRIC_FOG = 9;
 
 export interface KernelTextureViewSubresource {
   readonly baseMipLevel?: number;
@@ -334,6 +336,14 @@ export class BindingSetBuilder {
   bindScenePlanarReflection(reflectionTexId: TextureOrTempId | 0): this {
     if (reflectionTexId !== 0) {
       this.bindTexture(SCENE_EXTRA_SLOT_PLANAR_REFLECTION, reflectionTexId);
+    }
+    return this;
+  }
+
+  /** Binds a per-pass 3D integrated volumetric fog texture override onto `extraBindings` slot 9. */
+  bindSceneVolumetricFog(volFog3dTexId: TextureOrTempId | 0): this {
+    if (volFog3dTexId !== 0) {
+      this.bindTexture(SCENE_EXTRA_SLOT_VOLUMETRIC_FOG, volFog3dTexId);
     }
     return this;
   }
@@ -549,6 +559,10 @@ export class BindingSetBuilder {
 
   bindSceneObjects(slot: number): this {
     return this.push(slot, BINDING_KIND_SCENE_OBJECTS, 0, 0);
+  }
+
+  bindSceneSkinJoints(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_SKIN_JOINTS, 0, 0);
   }
 
   finish(): BindingSetId {

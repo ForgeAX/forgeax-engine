@@ -8,19 +8,7 @@ import {
 import { AssetGuid, definePack, type PackOutput } from '@forgeax/engine/pack/source';
 import { Collider, ColliderShapeValue, RigidBody } from '@forgeax/engine/physics';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';
-import {
-  ChildOf,
-  Name,
-  Transform,
-  WaterBodyInstance,
-  WaterContactProbeSet,
-  WaterDispersiveMotion,
-  WaterFluidSimulation,
-  WaterPontoonSet,
-  WaterShallowCollider,
-  WaterTerrainProvider,
-  WaterZoneInstance,
-} from '@forgeax/engine/scene';
+import { ChildOf, Name, Transform } from '@forgeax/engine/scene';
 import { Terrain } from '@forgeax/engine/terrain';
 import { buildTerrainAssets } from '@forgeax/engine/terrain/cook';
 import {
@@ -34,15 +22,25 @@ import {
 } from '@forgeax/engine/types';
 import { defineParticleEffectSourceV3 } from '@forgeax/engine/vfx';
 import {
-  buildWaterMaterialFamily,
   buildWaterPackOutputs,
   cookWaterAsset,
+  createWaterMaterialAsset,
   SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
   SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
-  type WaterMaterialFamilyKey,
-  waterMaterialFamilySlots,
+  WaterBodyInstance,
+  WaterFluidSimulation,
+  type WaterMaterialKind,
+  WaterPontoonSet,
+  WaterShallowCollider,
+  WaterTerrainProvider,
+  WaterZoneInstance,
 } from '@forgeax/engine/water';
-import { WATER_CONTENT_PACKAGE_IDS, WaterContent } from '@forgeax/engine/water/content';
+import {
+  WATER_CONTENT_TEXTURE_BINDINGS,
+  WaterContent,
+  waterContentMaterialSlots,
+} from '@forgeax/engine/water/content';
+import { WaterContactProbeSet } from '../src/contact-probes';
 import { requireDemoValue } from '../../runtime-input';
 import {
   COAST_FOAM_CAPTURE,
@@ -52,8 +50,13 @@ import {
 } from '../src/identity';
 import { waterEntryModules } from './entry-program';
 import { waterEntrySurface } from './entry-surfaces';
-import { COAST_FOAM_TILING_M, coastFoamTextures } from './foam-textures';
-import { coastLocalWaterEditedRecipe, coastLocalWaterRecipe } from './local-water';
+import { coastFoamTextures } from './foam-textures';
+import {
+  COAST_OCEAN_PHASE_TEXTURE_KEY,
+  coastLocalWaterEditedRecipe,
+  coastLocalWaterRecipe,
+  coastOceanPhaseTexture,
+} from './local-water';
 import { oceanFoamRecipe } from './ocean-foam';
 import {
   coastHeight,
@@ -178,8 +181,7 @@ export default definePack({
     WaterTerrainProvider,
   ],
   build: async ({ packageId, readByGuid }) => {
-    const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key)),
-      family = { guids: WaterContent.materials };
+    const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));
     const hullSource = hullMesh();
     const hullPositions = hullSource.attributes.position;
     if (!(hullPositions instanceof Float32Array) || hullSource.indices === undefined)
@@ -217,9 +219,7 @@ export default definePack({
             steepnessFalloff: 1,
           },
         },
-        depthMaskM: 0,
-        maxWaveHeightM: 2.2,
-        timeSource: 'scene-clock',
+          timeSource: 'scene-clock',
       }).unwrap();
     const waveSets = {
       'waves/calm': waves(16, 0.45),
@@ -233,7 +233,7 @@ export default definePack({
       waveSetGuid: guid('waves/breeze'),
       baseHeightM: 0,
       overlapPriority: 1,
-      maxWaveHeightM: 2.2,
+      maxWaveHeightOffsetM: 2.2,
       shapeDilationM: 1,
       queryFootprint: [
         [-8192, -8192],
@@ -253,9 +253,8 @@ export default definePack({
     const ocean: WaterBodySource = {
       ...common,
       type: 'ocean',
-      ...waterMaterialFamilySlots(family, 'ocean'),
+      ...waterContentMaterialSlots('ocean'),
       surfaceMaterialGuid: guid('material/water/ocean'),
-      lodMaterialGuid: guid('material/water/ocean-lod'),
       overlapPriority: 0,
       oceanExtentM: [16384, 16384],
       centerOnWaterZone: false,
@@ -268,7 +267,7 @@ export default definePack({
         }),
       },
       collision: {
-        type: 'polygon',
+        type: 'box',
         enabled: true,
         collisionHalfHeightM: 30,
         collisionHalfExtentsM: [8192, 8192],
@@ -290,7 +289,6 @@ export default definePack({
           tileSizeM: 8,
           tessellationFactor: COAST_MESH_PROFILES.coast64.tessellationFactor,
           lodScale: 1.7,
-          farMeshBoundary: 'view-window',
           farExtentM: { spanXM: 4096, spanZM: 4096 },
           farMaterialGuid: guid('material/water/far'),
           waterInfo: {
@@ -324,76 +322,37 @@ export default definePack({
       'texture/rock': surfaceTexture('rock'),
       'texture/foam-height': foamTextures.height,
       'texture/foam-normal': foamTextures.normal,
+      [COAST_OCEAN_PHASE_TEXTURE_KEY]: coastOceanPhaseTexture(),
     };
     const terrainMaterials = {
       'material/sand': textured([0.86, 0.81, 0.68, 1], 'sand', 0.95),
       'material/wet-sand': textured([0.48, 0.52, 0.46, 1], 'sand', 0.32),
       'material/grass': textured([0.18, 0.27, 0.075, 1], 'sand', 0.96),
     };
-    const stockWaterFamily = buildWaterMaterialFamily(
-      WATER_CONTENT_PACKAGE_IDS.water,
-      'material/water',
-      {
-        waterNormalTexture: {
-          texture: WaterContent.textures.normal,
-          sampler: WaterContent.sampler,
-        },
-        waterFlowTexture: {
-          texture: WaterContent.textures['river-diffuse'],
-          sampler: WaterContent.sampler,
-        },
-        waterFlowNormalTexture: {
-          texture: WaterContent.textures['river-normal'],
-          sampler: WaterContent.sampler,
-        },
-        waterFoamTexture: {
-          texture: WaterContent.textures.foam,
-          sampler: WaterContent.sampler,
-        },
-        waterFoamNormalTexture: {
-          texture: WaterContent.textures['foam-normal'],
-          sampler: WaterContent.sampler,
-        },
-        waterNoiseTexture: {
-          texture: WaterContent.textures.noise,
-          sampler: WaterContent.sampler,
-        },
-        waterVolumeNoiseTexture: {
-          texture: WaterContent.textures['volume-noise'],
-          sampler: WaterContent.sampler,
-        },
-      },
-    );
     const deriveStockWater = (
-      key: WaterMaterialFamilyKey,
+      key: WaterMaterialKind | 'far',
       values?: Readonly<Record<string, MaterialValue>>,
       staticSwitches?: MaterialStaticSwitches,
     ): MaterialAsset => {
-      const base = stockWaterFamily.outputs[`material/water/${key}`];
-      if (base === undefined) throw new Error(`Missing stock water material ${key}`);
-      return {
-        ...base,
-        ...(staticSwitches === undefined
-          ? {}
-          : { staticSwitches: { ...base.staticSwitches, ...staticSwitches } }),
-        ...(values === undefined ? {} : { values: { ...base.values, ...values } }),
-      };
+      const base = createWaterMaterialAsset({
+        kind: key === 'far' ? 'far-mesh' : key,
+        textures: WATER_CONTENT_TEXTURE_BINDINGS,
+        staticSwitches,
+      });
+      return values === undefined ? base : { ...base, values: { ...base.values, ...values } };
     };
-    const q4AppearanceMaterial = (baseKey: WaterMaterialFamilyKey, ocean: boolean): MaterialAsset =>
+    const q4AppearanceMaterial = (baseKey: WaterMaterialKind | 'far', ocean: boolean): MaterialAsset =>
       deriveStockWater(
         baseKey,
         {
           waterAlbedo: ocean ? [0.16, 0.34, 0.4] : [0.13, 0.29, 0.34],
-          absorptionPerM: [0.13, 0.055, 0.035],
-          scatteringPerM: [0.012, 0.028, 0.035],
-          roughness: 0.32,
-          specular: 0.18,
-          refractionPixelNormalStrength: 0,
+          absorptionDistanceM: [7.7, 18.2, 28.6],
+          scatteringColor: [0.34, 0.8, 1.0],
+          scatteringScalePerM: 0.035,
+          waterRoughness: 0.32,
+          waterSpecular: 0.18,
         },
         {
-          waterWaves: false,
-          waterFlowmap: false,
-          waterNormalTexture: false,
           waterBakedSimulation: false,
         },
       );
@@ -501,11 +460,10 @@ export default definePack({
     };
     entities['ocean-foam'] = {
       components: {
-        Transform: {},
+        Transform: { pos: [...COAST_FOAM_CAPTURE.centerM] },
         WaterFluidSimulation: {
           recipe: guid('fluid/ocean-foam'),
           body: 'ocean',
-          waveFoamCenterM: COAST_FOAM_CAPTURE.centerM,
           enabled: false,
         },
       },
@@ -568,7 +526,6 @@ export default definePack({
         },
         WaterShallowCollider: {
           enabled: true,
-          dispersiveMotion: WaterDispersiveMotion.surfaceTransport,
         },
       },
     };
@@ -830,49 +787,24 @@ export default definePack({
     };
     assembleCoastSceneMeshDetails();
     const waterMaterials = Object.fromEntries(
-      (['ocean', 'ocean-lod', 'far'] as const).map((type) => [
+      (['ocean', 'far'] as const).map((type) => [
         `material/water/${type}`,
         deriveStockWater(
           type,
           {
-            waterNormalTexture: WaterContent.textures.normal,
-            waterFoamTexture: guid('texture/foam-height'),
-            waterFoamNormalTexture: guid('texture/foam-normal'),
-            normalTilingM: 3.3,
-            normalStrength: 0.22,
-            distantNormalStrength: 0.25,
-            normalFarStartM: 180,
-            normalFarRangeM: 300,
-            absorptionPerM: [0.26, 0.085, 0.045],
-            scatteringPerM: [0.005, 0.016, 0.028],
-            waterAlbedo: [0.85, 0.9, 0.93],
-            roughness: 0.12,
-            fresnelRoughness: 0.2,
-            specular: 0.23,
-            refractionPixelNormalStrength: 1.04,
-            simulationLocationM: COAST_FOAM_CAPTURE.centerM,
-            waveCaptureSizeM: COAST_FOAM_CAPTURE.extentM,
-            foamAmount: 1.1,
-            foamRoughness: 0.72,
-            foamEmissiveColor: [0.16, 0.17, 0.18],
-            foamScatteringPerM: [0.32, 0.35, 0.38],
-            foamPower: 0.45,
-            foamBoost: 0.6,
-            foamHeightBias: -0.18,
-            foamContrast: 0.5,
-            foamTilingM: COAST_FOAM_TILING_M,
-            foamDepthMinimumM: 0.08,
-            foamScatterBias: -0.2,
-            surfaceCrestFoamAmount: type.startsWith('ocean') ? 1 : 0,
-            surfaceCrestFoamCompressionMinimum: 0.04,
-            surfaceCrestFoamCompressionRange: 0.1,
-            sceneDepthFoamAmount: type.startsWith('ocean') ? 1.2 : 0,
-            sceneDepthFoamWidthM: 2.2,
-          },
-          {
-            waterWaves: type !== 'far',
-            waterFlowmap: false,
-            waterNormalTexture: true,
+            waterNormalTexture: {
+              texture: WaterContent.textures['tiling-normal-height'],
+              sampler: WaterContent.sampler,
+            },
+            waterFoamTexture: {
+              texture: guid('texture/foam-height'),
+              sampler: WaterContent.sampler,
+            },
+            absorptionDistanceM: [3.85, 11.76, 22.22],
+            scatteringColor: [0.18, 0.57, 1.0],
+            scatteringScalePerM: 0.028,
+            waterRoughness: 0.12,
+            waterSpecular: 0.23,
           },
         ),
       ]),
@@ -930,33 +862,12 @@ export default definePack({
         roughness: 0.72,
       }),
       'material/dark': Materials.standard({ baseColor: [0.017, 0.022, 0.019, 1], roughness: 0.6 }),
-      'material/r8-visual-water': deriveStockWater(
-        'ocean',
-        {
-          roughness: 0.08,
-          absorptionPerM: [0.22, 0.075, 0.045],
-          scatteringPerM: [0.025, 0.055, 0.065],
-          BakedWaterSimSize: 64,
-          WPOWaveScale: 1,
-          simulationWaterDepthM: 5,
-          simulationLocationM: [0, 0, 0],
-          waveCaptureSizeM: 64,
-          foamAmount: 1,
-          contactFoamAmount: 0,
-          surfaceCrestFoamAmount: 0,
-          sceneDepthFoamAmount: 0,
-        },
-        {
-          waterVisualNormalDetail: true,
-          waterInfo: false,
-          waterFixedHeight: true,
-          waterFixedDepth: true,
-          waterFixedVelocity: true,
-          waterDynamicBoundsClip: false,
-          waterNormalTexture: false,
-          waterFlowmap: false,
-        },
-      ),
+      'material/r8-visual-water': deriveStockWater('ocean', {
+        waterRoughness: 0.08,
+        absorptionDistanceM: [4.55, 13.33, 22.22],
+        scatteringColor: [0.38, 0.85, 1.0],
+        scatteringScalePerM: 0.065,
+      }),
       'material/iron-ball': Materials.standard({
         baseColor: [0.065, 0.075, 0.08, 1],
         roughness: 0.38,

@@ -96,7 +96,7 @@ it('keeps the ordinary guide inert while keyboard users enter slow Reload and fa
     await open('Game startup');
     await page.keyboard.press('Tab');
     expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('BODY');
-    await page.clock.runFor(15000);
+    await page.clock.fastForward(60000);
     await page.keyboard.press('Tab');
     expect(await page.evaluate(() => document.activeElement?.id)).toBe('forgeax-loading-reload');
     const evidence = fileURLToPath(

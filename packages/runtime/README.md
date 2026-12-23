@@ -29,3 +29,5 @@ Worker-capable runtime host bridging ECS Worlds, `AssetRegistry` publication, `R
 
 - `pnpm --filter @forgeax/engine-runtime test`
 - `pnpm check:runtime-boundaries` and `pnpm check:runtime-boundaries:dist`
+
+Camera `Outline` selection is part of the standard render publication. Entity references are translated to replica handles during scene application. Removing the component clears the receiver's selection on the next accepted update.

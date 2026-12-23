@@ -11,6 +11,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises';
+import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -340,24 +341,32 @@ it('actual metadata to lazy fresh realm preserves POD/import identity and transp
     if (entries === undefined) throw new Error('missing derived-text wire');
     expect(entries.map((entry) => entry.filename)).not.toContain(join(f.root, 'type-only.ts'));
     expect(entries.some((entry) => entry.filename === f.source)).toBe(true);
+    const strip = (
+      nodeModule as typeof nodeModule & {
+        readonly stripTypeScriptTypes?: (
+          code: string,
+          options?: { readonly mode?: 'strip' },
+        ) => string;
+      }
+    ).stripTypeScriptTypes;
     for (const entry of entries) {
       const original = await snapshot.readText(entry.filename);
-      const native = ts.transpileModule(original, {
-        fileName: entry.filename,
-        compilerOptions: {
-          target: ts.ScriptTarget.ES2022,
-          module: ts.ModuleKind.ESNext,
-          moduleResolution: ts.ModuleResolutionKind.Bundler,
-          isolatedModules: true,
-          sourceMap: false,
-        },
-        reportDiagnostics: true,
-      });
-      expect(
-        native.diagnostics?.filter((item) => item.category === ts.DiagnosticCategory.Error),
-      ).toEqual([]);
-      expect(entry.outputText).toBe(native.outputText);
-      expect(entry.outputDigest).toBe(digest(native.outputText));
+      const expectedOutput =
+        typeof strip === 'function'
+          ? strip(original, { mode: 'strip' })
+          : ts.transpileModule(original, {
+              fileName: entry.filename,
+              compilerOptions: {
+                target: ts.ScriptTarget.ES2022,
+                module: ts.ModuleKind.ESNext,
+                moduleResolution: ts.ModuleResolutionKind.Bundler,
+                isolatedModules: true,
+                sourceMap: false,
+              },
+              reportDiagnostics: true,
+            }).outputText;
+      expect(entry.outputText).toBe(expectedOutput);
+      expect(entry.outputDigest).toBe(digest(expectedOutput));
       expect(entry.sourceDigest).toBe(digest(original));
       expect(entry.outputText).not.toContain('forgeax-scriptable-pack-');
       expect(entry.outputText).not.toContain('?load=');
@@ -398,7 +407,16 @@ it('retains captured generation after same-size mtime-preserved mutation and giv
     expectPod(output.value, [1, 5, 5, 4]);
     expect(f.posted).toHaveLength(3);
     expect(f.posted[0]?.transpiles).toEqual([]);
-    expect(f.posted[2]?.transpiles).toEqual([]);
+    // Mutated dependency receives no old transpiled text; unchanged siblings reuse SHA-256 entries.
+    expect(f.posted[2]?.transpiles?.map((entry) => entry.filename).sort()).toEqual(
+      [
+        join(f.root, 'cycle.ts'),
+        join(f.root, 'dynamic.ts'),
+        f.source,
+        join(f.root, 'reexport.ts'),
+      ].sort(),
+    );
+    expect(f.posted[2]?.transpiles?.some((entry) => entry.filename === f.dependency)).toBe(false);
     expect(await fresh.verify()).toEqual({ ok: true, value: undefined });
     await retired(f);
   });

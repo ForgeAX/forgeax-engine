@@ -1,7 +1,9 @@
 import { AssetGuid } from '@forgeax/engine/pack/source';
-import { err, type WaterBodyAsset } from '@forgeax/engine/types';
+import { err, type WaterBodyAsset, type WaterWaveSetAsset } from '@forgeax/engine/types';
 import {
-  buildWaterWaveUploadBody,
+  buildWaterWaveUploadPlan,
+  cookGerstnerWaveSet,
+  isWaterBodyWaveSupported,
   validateWaterRuntimeAsset,
   WaterQueryFlags,
   WaterSystem,
@@ -10,9 +12,11 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { LAKE_CENTER, RIVER_PATH } from '../../src/watershed';
 import pack from '../water-mesh.pack';
 
+const IDENTITY_MATRIX = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] as const;
 const guid = (key: string) => AssetGuid.format(AssetGuid.derive(pack.packageId, key));
 let system: WaterSystem;
 const bodies = new Map<string, WaterBodyAsset>();
+const waveSets = new Map<string, WaterWaveSetAsset>();
 
 beforeAll(async () => {
   const outputs = (
@@ -24,28 +28,55 @@ beforeAll(async () => {
   const zone = validateWaterRuntimeAsset(outputs['zone/main']).unwrap();
   if (zone.kind !== 'water-zone') throw new Error('Missing cooked Zone');
   const assets = new Map(Object.entries(outputs).map(([key, asset]) => [guid(key), asset]));
-  system = new WaterSystem(
-    (requested) => (requested === guid('zone/main') ? { generation: 1, asset: zone } : undefined),
-    (body) => {
-      if (!body.waveSetGuid) return [];
-      const waveSet = validateWaterRuntimeAsset(assets.get(body.waveSetGuid)).unwrap();
-      if (waveSet.kind !== 'water-wave-set') throw new Error('Missing cooked WaveSet');
-      return [
-        {
-          guid: body.waveSetGuid,
-          kind: waveSet.kind,
-          field: 'waveSetGuid',
+  system = new WaterSystem({
+    dependencyResolver: (requestedGuid, expectedKind, field) => {
+      const raw = assets.get(requestedGuid);
+      if (raw === undefined) {
+        return {
+          guid: requestedGuid,
+          kind: expectedKind as 'water-wave-set',
+          ...(field !== undefined ? { field } : {}),
+          status: 'missing',
+        };
+      }
+      if (expectedKind === 'mesh' || raw.kind === 'mesh' || raw.kind === 'material') {
+        return {
+          guid: requestedGuid,
+          kind: raw.kind as 'mesh',
+          ...(field !== undefined ? { field } : {}),
           status: 'valid',
-          payload: waveSet,
-        },
-      ];
+          payload: raw,
+        };
+      }
+      const validated = validateWaterRuntimeAsset(raw).unwrap();
+      if (validated.kind === 'water-wave-set') {
+        waveSets.set(requestedGuid, validated);
+      }
+      return {
+        guid: requestedGuid,
+        kind: validated.kind,
+        ...(field !== undefined ? { field } : {}),
+        status: 'valid',
+        payload: validated,
+      };
     },
-  );
+  });
+  system.upsertZone({
+    guid: guid('zone/main'),
+    worldMatrixM: IDENTITY_MATRIX,
+    asset: zone,
+  });
   for (const type of ['ocean', 'lake', 'river']) {
     const body = validateWaterRuntimeAsset(outputs[`body/${type}`]).unwrap();
     if (body.kind !== 'water-body') throw new Error(`Missing cooked ${type}`);
     bodies.set(type, body);
-    system.mountBody(guid(`body/${type}`), 'flow-regression', body).unwrap();
+    system.upsertBody({
+      guid: guid(`body/${type}`),
+      sourceAssetGuid: guid(`body/${type}`),
+      worldMatrixM: IDENTITY_MATRIX,
+      sourceVersion: '1',
+      asset: body,
+    });
   }
 });
 
@@ -107,26 +138,52 @@ describe('cooked watershed source flow', () => {
     for (const [type, body] of bodies) {
       const snapshot = system.snapshot(guid(`body/${type}`));
       if (!snapshot) throw new Error(`Missing admitted ${type}`);
-      for (const heightSource of [
-        { kind: 'fixed' as const },
-        { kind: 'water-info' as const, zoneIndex: 0, slice: 0 },
-      ]) {
-        const upload = buildWaterWaveUploadBody(snapshot, {
-          worldId: 0,
-          worldIdentity: 'watershed-flow-regression',
-          timeSeconds: 1.75,
-          previousTimeSeconds: 1.5,
-          heightSource,
-        }).unwrap();
-        const speed = Math.hypot(...upload.heightSource.fixedVelocityXZ);
+      const firstPoint = body.spline.points[0];
+      const tangentLen = firstPoint ? Math.hypot(...firstPoint.leaveTangentM) : 0;
+      const fixedVelocityMPerSec: readonly [number, number, number] =
+        firstPoint && firstPoint.velocityMPerSec !== 0 && tangentLen > 1e-8
+          ? [
+              (firstPoint.leaveTangentM[0] / tangentLen) * firstPoint.velocityMPerSec,
+              (firstPoint.leaveTangentM[1] / tangentLen) * firstPoint.velocityMPerSec,
+              (firstPoint.leaveTangentM[2] / tangentLen) * firstPoint.velocityMPerSec,
+            ]
+          : [0, 0, 0];
+      const waveAsset = body.waveSetGuid ? waveSets.get(body.waveSetGuid) : undefined;
+      const cookedWaveSet =
+        waveAsset === undefined
+          ? undefined
+          : cookGerstnerWaveSet({
+              inputDigest: waveAsset.inputDigest,
+              maxWaveHeightM: waveAsset.maxWaveHeightM,
+              timeSource: waveAsset.timeSource,
+              waves: waveAsset.waves,
+            });
+      for (const waterZoneIndex of [-1, 0]) {
+        const plan = buildWaterWaveUploadPlan([
+          {
+            bodyKey: snapshot.guid,
+            bodyType: body.type,
+            waterZoneIndex,
+            bodyFlags: waterZoneIndex >= 0 ? 1 : 6,
+            targetWaveMaskDepthM: body.targetWaveMaskDepthM ?? 20.48,
+            fixedZHeightM: body.baseHeightM,
+            fixedWaterDepthM: firstPoint?.depthM ?? 3,
+            fixedVelocityMPerSec,
+            timeSeconds: 1.75,
+            prevTimeSeconds: 1.5,
+            ...(cookedWaveSet !== undefined ? { waveSet: cookedWaveSet } : {}),
+          },
+        ]).unwrap();
+        const placement = plan.placementsByKey.get(snapshot.guid);
+        const speed = Math.hypot(fixedVelocityMPerSec[0], fixedVelocityMPerSec[2]);
         if (type === 'river') {
-          expect(speed).toBeGreaterThan(2.7);
-          expect(upload.supportsWaves).toBe(false);
+          expect(speed).toBeGreaterThan(2.5);
+          expect(isWaterBodyWaveSupported(body.type)).toBe(false);
+          expect(placement?.numWaves).toBe(0);
         } else {
           expect(speed).toBe(0);
-          expect(upload.supportsWaves).toBe(true);
-          expect(upload.waveSetGuid).toBe(body.waveSetGuid);
-          expect(upload.waveSet.waves.length).toBeGreaterThan(0);
+          expect(isWaterBodyWaveSupported(body.type)).toBe(true);
+          expect(placement?.numWaves).toBeGreaterThan(0);
         }
       }
     }

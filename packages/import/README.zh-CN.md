@@ -24,6 +24,11 @@
 三角形才会作为孤立面常驻根层。各层保留原绕序和顶点行，最粗层也承担这些面的内存与绘制成本。
 纯孤立面和含第二个多面连通体的输入仍会被拒绝。此选项不检测分离面之间的空间相交。
 
+在输入路径前加 `--raster-bounds` 可由 Pack 按最终索引与顶点生成[静态光栅包围表](../pack/README.md#static-raster-bounds)，
+每簇 28 字节。摘要增加 `rasterBoundsBytes`。也可在 `buildScanClusterLod` 第四参数、
+`buildClosedScanClusterLod` 第三参数或 `buildClusterLod` 选项中传入 `{ rasterBounds: true }`。
+启用时构建摘要改变，省略时保留原字节。该选项不改变选簇，也不启动软件光栅化。
+
 ### 扫描件的端点折叠
 
 离线建簇使用 meshoptimizer WASM 划分网格簇。简化器保留原顶点行，把保留端点投影到相邻三角形，

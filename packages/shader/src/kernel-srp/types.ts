@@ -394,6 +394,7 @@ export interface KernelSurfaceMaterialInput {
   /** Optional custom 4-BGL G-Buffer MRT shader key so TSL materials emit true albedo/normal/MR. */
   readonly customGBufferShaderKey?: KernelResourceKey | undefined;
   readonly customDeferredGbufferShaderKey?: KernelResourceKey | undefined;
+  readonly compactDeferredShaderKey?: KernelResourceKey | undefined;
   /** Optional custom 4-BGL Lumen Surface Cache Card Capture MRT shader key (`albedo`, `normal`, `emissive`). */
   readonly customCardCaptureShaderKey?: KernelResourceKey | undefined;
   /** Optional lazy `@compute` (`cs_eval_hit_surface`) shader key for Lumen HWRT Custom Surface Hit Lighting. */
@@ -464,6 +465,7 @@ export interface KernelStandardMaterialInput extends KernelSurfaceMaterialInput 
   /** Optional custom 4-BGL G-Buffer MRT shader key so TSL materials emit true albedo/normal/MR. */
   readonly customGBufferShaderKey?: KernelResourceKey | undefined;
   readonly customDeferredGbufferShaderKey?: KernelResourceKey | undefined;
+  readonly compactDeferredShaderKey?: KernelResourceKey | undefined;
   /** Optional custom 4-BGL Lumen Surface Cache Card Capture MRT shader key (`albedo`, `normal`, `emissive`). */
   readonly customCardCaptureShaderKey?: KernelResourceKey | undefined;
   /** Optional lazy `@compute` (`cs_eval_hit_surface`) shader key for Lumen HWRT Custom Surface Hit Lighting. */
@@ -737,6 +739,8 @@ export interface KernelStandardCameraInput {
   readonly skipAmbientOcclusion?: boolean | undefined;
   /** When true, skips temporal history accumulation/advancement (e.g. offscreen reflection captures). */
   readonly skipTemporal?: boolean | undefined;
+  /** Post-opaque interior surface reactivity in `[0.05, 0.85]` (UE 5.8 `TemporalAA.usf:2278` `BlendFinal = 0.25` -> `1 - 0.75/0.95` for animated waves, `0.05` for static 0-wave mirrors). */
+  readonly postOpaqueReactivity?: number | undefined;
   /** Optional barrel distortion warp strength (`0` = disabled). */
   readonly barrelDistortionStrength?: number | undefined;
   /** Optional full barrel distortion mapping (`strength`, `centerX`, `centerY`, `radiusSquared`). */
@@ -792,6 +796,8 @@ export interface KernelStandardLightInput {
   readonly direction?: readonly [number, number, number] | undefined;
   /** Optional world-space unit half-height axis `[hx, hy, hz, halfHeightLen]` for `kind: 'rect'`. */
   readonly rectHalfHeight?: readonly [number, number, number, number] | undefined;
+  /** Optional world-space attenuation range for bounded `kind === 'rect'` lights (since `range` carries `halfWidth`). */
+  readonly rectRange?: number | undefined;
   readonly color: readonly [number, number, number];
   readonly intensity: number;
   readonly range?: number | undefined;
@@ -858,6 +864,7 @@ export interface KernelStandardPointShadowState {
   readonly position: readonly [number, number, number];
   readonly near: number;
   readonly far: number;
+  readonly volumetricShadowEntity?: number | undefined;
 }
 
 export interface KernelStandardShadowAtlasState {
@@ -902,6 +909,10 @@ export interface KernelStandardRenderObjectInput extends KernelSceneObjectInput 
   readonly lightingChannels?: number | undefined;
   /** Signed screen-door LOD crossfade threshold in `[-1, 1]` (`0` = no crossfade; positive = outgoing, negative = incoming). */
   readonly lodFade?: number | undefined;
+  /** Optional GPU instanced draw count (`> 1` emits `OP_SET_INSTANCES` with local 0-based `params1.x` instance indices). */
+  readonly instanceCount?: number | undefined;
+  /** Optional generic per-batch scalar written to `OP_SET_INSTANCES` `paramY` (e.g. first tile index in a shared storage buffer). */
+  readonly instanceParamY?: number | undefined;
 }
 
 /** Custom non-4BGL mesh draw executed inside the opaque or transparent pass (e.g., Three.js ShaderMaterial). */
@@ -1261,6 +1272,8 @@ export interface KernelStandardFrameInput {
   readonly hasWaterSlw?: boolean | undefined;
   /** When true, the camera is submerged beneath a Single-Layer Water surface; transparents render before Water SLW. */
   readonly waterUnderwater?: boolean | undefined;
+  /** Active 3D froxel volumetric fog maximum distance (> 0 enables inline 3D sampling on SLW/transparents/OIT). */
+  readonly volumetricFogMaxDist?: number | undefined;
   /** Maximum local lights admitted into the clustered lighting grid (defaults to 1024). */
   readonly maxLocalLights?: number | undefined;
   /** Optional clustered lighting froxel grid dimensions (defaults to 16x9x24). */
@@ -1776,6 +1789,10 @@ export interface KernelStandardPipelineFrame {
     readonly deferredGbufferVisibleSurfaceUntextured?: ShaderProgramId | undefined;
     readonly deferredGbufferVisibleSurfaceSkinned?: ShaderProgramId | undefined;
     readonly deferredGbufferVisibleSurfaceUntexturedSkinned?: ShaderProgramId | undefined;
+    readonly deferredForwardOnlyGbufferCompact?: ShaderProgramId | undefined;
+    readonly deferredForwardOnlyGbufferCompactSkinned?: ShaderProgramId | undefined;
+    readonly deferredForwardOnlyGbufferFull?: ShaderProgramId | undefined;
+    readonly deferredForwardOnlyGbufferFullSkinned?: ShaderProgramId | undefined;
     readonly deferredLightingVsm: ShaderProgramId;
     readonly deferredLightingVsmReflections: ShaderProgramId;
     readonly deferredLightingVsmSubsurface: ShaderProgramId;
@@ -1818,6 +1835,12 @@ export interface KernelStandardPipelineFrame {
   readonly defaultFlatNormalTexture: TextureId;
   readonly defaultShadowTexture: TextureId;
   readonly defaultEnvCubeTexture: TextureId;
+  readonly sceneLightModifiers?:
+    | import('./kernel-interfaces.js').KernelSceneLightModifierIds
+    | undefined;
+  readonly sceneLightFunctionAtlas?:
+    | { readonly atlas: TextureId; readonly info: BufferId }
+    | undefined;
   readonly hasContactShadow: boolean;
   readonly hasShadowClipping: boolean;
   readonly hasMaterialClipping?: boolean | undefined;
@@ -1974,6 +1997,10 @@ export interface KernelStandardPipelineFrame {
       }[]
     | undefined;
   readonly customHitEvalMaterials?: readonly LumenCustomHitMaterialEntry[] | undefined;
+  readonly waterSlwLumenPrepassShaderId?: ShaderProgramId | undefined;
+  readonly lumenOpaqueIndirectActive?: boolean | undefined;
+  readonly waterUnderwater?: boolean | undefined;
+  readonly volumetricFogMaxDist?: number | undefined;
   readonly fallbackDraws: readonly KernelUniformFallbackDraw[];
   readonly fallbackLightDir: readonly [number, number, number];
   readonly fallbackLightColorIntensity: readonly [number, number, number, number];
@@ -2001,6 +2028,7 @@ export interface KernelStandardPipelineFrame {
         format: GPUTextureFormat,
       ) => ShaderProgramId)
     | undefined;
+  readonly getPresentBlitMsaaShader?: ((format: GPUTextureFormat) => ShaderProgramId) | undefined;
   /** True when at least one `kind === 'rect'` light is active on the frame (gates WebGL2 LTC LUT bindings 24..25). */
   readonly hasRectAreaLights?: boolean | undefined;
   /** The scene binding owner can prove that both local capture resources are empty. */

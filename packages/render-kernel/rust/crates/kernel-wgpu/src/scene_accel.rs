@@ -988,6 +988,8 @@ fn extract_material_rt_surface(
     let mut is_custom_surface = false;
     let mut sss_color = [0.0f32, 0.0, 0.0];
     let mut transmission_factor = 0.0f32;
+    let mut clearcoat_factor = 0.0f32;
+    let mut clearcoat_rough = 0.045f32;
 
     if let Ok(meta) = scene.materials.get(material_id) {
         // Real doubleSided lives in MaterialMeta.render_state_bits: cull mode bits 3..5 == 0 (CULL_NONE).
@@ -1032,6 +1034,10 @@ fn extract_material_rt_surface(
             flip_y_mask = read_f32_le(p, 88, 0.0) as u32;
             // `shadingModelMeta` is written into a Float32Array slot (`u_mat.uv_xform1.w`); decode as float -> u32.
             shading_model = (read_f32_le(p, 92, 0.0).max(0.0) + 0.5) as u32 & 0xFF;
+        }
+        if p.len() >= 112 {
+            clearcoat_factor = read_f32_le(p, 96, 0.0).clamp(0.0, 1.0);
+            clearcoat_rough = read_f32_le(p, 100, 0.045).clamp(0.04, 1.0);
         }
         if p.len() >= 176 {
             transmission_factor = read_f32_le(p, 172, 0.0).clamp(0.0, 1.0);
@@ -1130,6 +1136,13 @@ fn extract_material_rt_surface(
     rt_mat_flags |= (u32::from(addr_uv.0 & 3) << 16) | (u32::from(addr_uv.1 & 3) << 18);
 
     let normal_scale_y_f16 = u32::from(f32_to_signed_f16_bits(normal_scale_y));
+    let clearcoat_packed = if clearcoat_factor > 0.001 {
+        let cc_u8 = (clearcoat_factor * 255.0).round().clamp(1.0, 255.0) as u32;
+        let ccr_u8 = (clearcoat_rough * 255.0).round().clamp(10.0, 255.0) as u32;
+        (cc_u8 | (ccr_u8 << 8)) << 16
+    } else {
+        0u32
+    };
     ExtractedRtMaterial {
         albedo_roughness: [albedo[0], albedo[1], albedo[2], roughness],
         emissive_metallic: [emissive[0], emissive[1], emissive[2], metallic],
@@ -1140,7 +1153,7 @@ fn extract_material_rt_surface(
         tex_slots: [
             base_slot | (emissive_slot << 16),
             normal_slot | (mr_slot << 16),
-            alpha_slot | (SCENE_RT_TEX_SLOT_NONE << 16),
+            alpha_slot | clearcoat_packed,
             0,
         ],
         uv_xform0,
@@ -1414,6 +1427,7 @@ pub struct SceneAccelerationState {
     rt_tex_ids: Vec<u32>,
     prev_rt_tex_ids: Vec<u32>,
     rt_tex_dirty: bool,
+    rt_material_params_dirty: bool,
     last_cull_mask: u32,
     last_custom_card_queues_hash: u64,
     fallback_white_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -1493,6 +1507,7 @@ impl SceneAccelerationState {
             rt_tex_ids: Vec::new(),
             prev_rt_tex_ids: Vec::new(),
             rt_tex_dirty: false,
+            rt_material_params_dirty: false,
             last_cull_mask: 0xFFFF_FFFF,
             last_custom_card_queues_hash: 0,
             fallback_white_tex: None,
@@ -1525,6 +1540,10 @@ impl SceneAccelerationState {
 
     pub fn mark_textures_dirty(&mut self) {
         self.rt_tex_dirty = true;
+    }
+
+    pub fn mark_material_params_dirty(&mut self) {
+        self.rt_material_params_dirty = true;
     }
 
     pub(crate) fn rt_tex_ids(&self) -> &[u32] {
@@ -1599,6 +1618,7 @@ impl SceneAccelerationState {
         self.rt_tex_ids.clear();
         self.prev_rt_tex_ids.clear();
         self.rt_tex_dirty = false;
+        self.rt_material_params_dirty = false;
         self.last_cull_mask = 0xFFFF_FFFF;
         self.last_custom_card_queues_hash = 0;
         self.fallback_white_tex = None;
@@ -3170,6 +3190,7 @@ impl SceneAccelerationState {
         let need_instance_upload = need_tlas_rebuild
             || self.had_motion_last_frame
             || self.rt_tex_dirty
+            || self.rt_material_params_dirty
             || sc_mapping_gen != self.last_sc_mapping_gen
             || custom_queues_hash != self.last_custom_card_queues_hash
             || self.instance_buffer.is_none();
@@ -3766,6 +3787,7 @@ impl SceneAccelerationState {
             bindings_reallocated = true;
         }
         self.rt_tex_dirty = false;
+        self.rt_material_params_dirty = false;
 
         self.had_motion_last_frame = any_motion;
         self.has_staged_submit = true;
@@ -3799,6 +3821,7 @@ impl SceneAccelerationState {
     }
     pub fn set_cull_config(&mut self, _config: SceneRtCullConfig) {}
     pub fn mark_textures_dirty(&mut self) {}
+    pub fn mark_material_params_dirty(&mut self) {}
     pub fn clear(&mut self, _deferred_buffers: Option<&mut Vec<wgpu::Buffer>>) {}
     pub fn remove_mesh(
         &mut self,

@@ -1608,8 +1608,8 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
       ).toBe(true);
       expect(
         manifest.materialShaders.length,
-        'materialShaders[] must contain exactly 52 named engine shader entries',
-      ).toBe(52);
+        'materialShaders[] must contain exactly 46 named engine shader entries',
+      ).toBe(46);
 
       const diffusion = manifest.materialShaders.find(
         (entry) => entry.identifier === 'forgeax::engine-subsurface-diffusion',
@@ -1634,15 +1634,9 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
       const engineSources = await loadEngineShaderEntries();
       expect(engineSources.pointsLines.id).toMatch(/points-lines\.wgsl$/);
       expect(JSON.parse(pointsLines?.paramSchema ?? 'null')).toEqual(DEFAULT_UNLIT_PARAM_SCHEMA);
-      for (const [identifier, source, filename] of [
-        ['forgeax::water-info-raster-water', engineSources.waterInfoRasterWater, 'water-info-raster-water.wgsl'],
-        ['forgeax::water-info-raster-ground', engineSources.waterInfoRasterGround, 'water-info-raster-ground.wgsl'],
-        ['forgeax::water-info-raster-dilation', engineSources.waterInfoRasterDilation, 'water-info-raster-dilation.wgsl'],
-      ] as const) {
-        const shader = manifest.materialShaders.find((entry) => entry.identifier === identifier);
-        expect(shader?.sourcePath).toBe(identifier);
-        expect(source.id.endsWith(filename)).toBe(true);
-      }
+      expect(engineSources.imports['forgeax_material::water_info_raster_water']).toContain(
+        '#define_import_path forgeax_material::water_info_raster_water',
+      );
       const nonCluster = standardPbr && findVariantByKey(standardPbr, STANDARD_NON_CLUSTER_VARIANT_KEY);
       expect(nonCluster, 'the URP Standard PBR variant must be present').toBeDefined();
       const defaultPbrWgsl = nonCluster?.composedWgsl ?? '';
@@ -1744,12 +1738,6 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
         'forgeax::vfx-render.particles.ribbon-inputs',
         'forgeax::vfx-render.particles.trail',
         'forgeax::vfx-render.particles.trail-inputs',
-        'forgeax::water-info-raster-dilation',
-        'forgeax::water-info-raster-ground',
-        'forgeax::water-info-raster-water',
-        'forgeax::water-mesh-precise',
-        'forgeax::water-mesh-precise-msaa',
-        'forgeax::water-mesh-raster',
       ]);
 
       expectEngineMaterialParameterSchemas(manifest.materialShaders);
@@ -1858,12 +1846,6 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
           'forgeax::vfx-render.particles.ribbon-inputs',
           'forgeax::vfx-render.particles.trail',
           'forgeax::vfx-render.particles.trail-inputs',
-          'forgeax::water-info-raster-dilation',
-          'forgeax::water-info-raster-ground',
-          'forgeax::water-info-raster-water',
-          'forgeax::water-mesh-precise',
-          'forgeax::water-mesh-precise-msaa',
-          'forgeax::water-mesh-raster',
         ]);
       },
       SHADER_MANIFEST_TEST_TIMEOUT_MS,
@@ -2472,6 +2454,10 @@ ${MINIMAL_WGSL.trim()}
   ) => Promise<CompileResult>;
 
   let compileShader!: CompileFn;
+  let reachableShaderImportIds!: (
+    source: string,
+    imports: Readonly<Record<string, string>>,
+  ) => ReadonlySet<string>;
   let readSrc!: (file: string) => string;
   let IMPORTS!: Record<string, string>;
 
@@ -2496,8 +2482,10 @@ ${MINIMAL_WGSL.trim()}
     };
     const mod = (await import(/* @vite-ignore */ '@forgeax/engine-shader-compiler')) as {
       compileShader: CompileFn;
+      reachableShaderImportIds: typeof reachableShaderImportIds;
     };
     compileShader = mod.compileShader;
+    reachableShaderImportIds = mod.reachableShaderImportIds;
 
     const entries = await loadEngineShaderEntries();
     IMPORTS = {
@@ -2511,11 +2499,14 @@ ${MINIMAL_WGSL.trim()}
 
   function compileEntry(file: string, id: string, defines: Record<string, boolean>) {
     const entry = stripPragmas(readSrc(file));
+    const reachable = reachableShaderImportIds(entry, IMPORTS);
     // Keep this helper aligned with compileEngineEntry: naga_oil requires every
     // simple boolean `#if` used by the source to be explicitly defined.
     return compileShader(entry, {
       id,
-      imports: IMPORTS,
+      imports: file.includes('unlit')
+        ? Object.fromEntries(Object.entries(IMPORTS).filter(([mod]) => reachable.has(mod)))
+        : IMPORTS,
       generatedParameters: generateParameterModule(
         file.includes('unlit') ? DEFAULT_UNLIT_PARAM_SCHEMA : DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
         { includeResources: false },

@@ -74,15 +74,20 @@ export default definePack({
 operators still honor their existing backend selection.
 
 Node authoring and ScriptablePack Workers load the packaged WASM on the first
-operation that needs it. In browser authoring or a browser Worker, prepare the
-kernel before running synchronous modeling operations.
+operation that needs it (zero runtime WASM in shipped builds when cooked via `*.pack.ts`).
+In browser authoring or a browser Worker, prepare the lightweight polyhedral WASM kernel
+via `loadModelingKernelPoly()` before running synchronous modeling operations (or call
+`loadModelingKernel()` when browser code also needs full-tier NURBS, voxel, remesh, or
+bake kernels):
 
 ```ts
-import { loadModelingKernel, model } from '@forgeax/engine/modeling';
+import { loadModelingKernelPoly, model } from '@forgeax/engine/modeling';
 
-await loadModelingKernel();
+await loadModelingKernelPoly();
 const part = model();
 part.box({ size: [1, 0.25, 1] });
+part.uv.project({ mode: 'box', scale: 1 });
+const mesh = part.toMesh({ normals: { mode: 'weighted' } }).unwrap().mesh;
 ```
 
 ## Build-time texture baking

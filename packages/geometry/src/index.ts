@@ -26,7 +26,7 @@ export {
   clothAssetContribution,
   clothNodeFrame,
 } from './cloth';
-export type { PolygonShape } from './contour';
+export type { GeometryErrorContext, PolygonShape } from './contour';
 export {
   createCapsuleGeometry,
   createConeGeometry,
@@ -38,6 +38,7 @@ export {
   createDeformationEvaluator,
   type DeformationEvaluator,
 } from './deformation-evaluate';
+export { createCircleGeometry, createRingGeometry } from './disc';
 export type {
   DistanceFieldError,
   FieldVec3,
@@ -69,6 +70,19 @@ export { type MeshBinEncodeError, packMeshBin, prepareMeshData } from './mesh-da
 export * from './mesh-distance-field-product';
 export * from './mesh-draw-description';
 export * from './mesh-material-slots';
+export {
+  type BoxFaceKey,
+  type BoxFaceUvRect,
+  type BoxFaceUvRects,
+  type DisplaceGeometryOptions,
+  type DisplaceVertexFn,
+  displaceGeometry,
+  mergeGeometries,
+  type RecomputeNormalsOptions,
+  recomputeNormals,
+  remapBoxFaceUvs,
+  transformGeometry,
+} from './mesh-ops';
 export { validateMeshPayload } from './mesh-payload-validate';
 export type { ReadonlyMeshAttributeWindow } from './mesh-storage';
 export {
@@ -89,10 +103,19 @@ export { createPlaneGeometry } from './plane';
 export * from './polyhedron';
 export * from './procedural';
 export { createProfileSweepGeometry, type ProfileSweepOptions } from './profile-sweep';
+export { createRoundedBoxGeometry } from './rounded-box';
+export { createShapeGeometry, type ShapeGeometryOptions } from './shape-geometry';
+export { createShape2D, Shape2D } from './shape2d';
 export { createSphereGeometry } from './sphere';
 export { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 export { decodeTangentFrame32, encodeTangentFrame32 } from './tangent-frame32';
 export { createTerrainGrids } from './terrain-grid.js';
+export {
+  type BoxUvAlignAxis,
+  type BoxUvOrigin,
+  type ProjectBoxUvsOptions,
+  projectBoxUvs,
+} from './uv-project';
 export {
   buildMeshAttributeMapForUvSets,
   captureVertexLayoutProjection,

@@ -443,11 +443,19 @@
               "ownerPackage": "geometry",
               "audience": "consumer",
               "status": "stable",
-              "summary": "createBoxGeometry/createSphereGeometry factories, MeshBuilder sections, buildMeshCollision, and skinning helpers.",
+              "summary": "Sync zero-WASM primitives, Shape2D, createShapeGeometry, arc-safe beveled extrusion, elliptical/world-UV sweeps, displaceGeometry, recomputeNormals, remapBoxFaceUvs, and merge.",
               "doc": "packages/geometry/features/geometry-primitives.md",
               "exports": [
                 "@forgeax/engine/geometry#createBoxGeometry",
-                "@forgeax/engine/geometry#createSphereGeometry"
+                "@forgeax/engine/geometry#createRoundedBoxGeometry",
+                "@forgeax/engine/geometry#createSphereGeometry",
+                "@forgeax/engine/geometry#createShape2D",
+                "@forgeax/engine/geometry#createShapeGeometry",
+                "@forgeax/engine/geometry#displaceGeometry",
+                "@forgeax/engine/geometry#recomputeNormals",
+                "@forgeax/engine/geometry#remapBoxFaceUvs",
+                "@forgeax/engine/geometry#mergeGeometries",
+                "@forgeax/engine/geometry#transformGeometry"
               ]
             },
             {
@@ -480,9 +488,13 @@
               "ownerPackage": "modeling",
               "audience": "consumer",
               "status": "stable",
-              "summary": "Build editable meshes in *.pack.ts with model()/sel, assign material slots/UVs, and inspect via forgeax model render.",
+              "summary": "Arched/window boolean cutouts, recessed coffers/doorways (inset+extrude), multi-material beveled shells, NURBS/loft, and auto-UVs in *.pack.ts or runtime loadModelingKernelPoly.",
               "doc": "packages/modeling/features/procedural-modeling.md",
-              "exports": ["@forgeax/engine/modeling#model", "@forgeax/engine/modeling#sel"]
+              "exports": [
+                "@forgeax/engine/modeling#model",
+                "@forgeax/engine/modeling#sel",
+                "@forgeax/engine/modeling#loadModelingKernelPoly"
+              ]
             }
           ]
         },
@@ -681,7 +693,7 @@
               "ownerPackage": "render",
               "audience": "consumer",
               "status": "stable",
-              "summary": "Per-camera exposure, ACES/AgX tone mapping, bloom, GTAO ambient occlusion, TAA/FXAA/SMAA, DoF, and motion blur.",
+              "summary": "Per-camera exposure, ACES/AgX tone mapping, bloom, GTAO ambient occlusion, TSR/TAA/MSAA/SMAA/FXAA, DoF, and motion blur.",
               "doc": "packages/render/features/post-processing.md",
               "exports": [
                 "@forgeax/engine/render#Camera",
@@ -801,7 +813,13 @@
               "status": "stable",
               "summary": "WaterContent presets, devkitAppOptions { water: true }, buildWaterPackOutputs, SLW optics/foam, exclusion volumes, and buoyancy.",
               "doc": "packages/water/features/single-layer-water.md",
-              "exports": ["@forgeax/engine/water", "@forgeax/engine/water/content#WaterContent"]
+              "exports": [
+                "@forgeax/engine/water",
+                "@forgeax/engine/water/app#appWater",
+                "@forgeax/engine/water/content#WaterContent",
+                "@forgeax/engine/water/scene#inspectWaterScene",
+                "@forgeax/engine/water/render"
+              ]
             }
           ]
         },

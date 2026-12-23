@@ -16,6 +16,11 @@ export class UiResourceError extends Error {
   }
 }
 
+interface ResourceBatch {
+  requests: Uint32Array;
+  errors: string[];
+}
+
 export class BlitzResources {
   private readonly lifetime = new AbortController();
   private loading: Promise<void> | undefined;
@@ -26,7 +31,11 @@ export class BlitzResources {
 
   load(): Promise<void> {
     if (this.loading) return this.loading;
-    const loading = this.drain();
+    return this.begin();
+  }
+
+  private begin(initial?: ResourceBatch): Promise<void> {
+    const loading = this.drain(initial);
     this.loading = loading;
     const clear = () => {
       this.loading = undefined;
@@ -37,7 +46,17 @@ export class BlitzResources {
 
   start(onError: (error: unknown) => void): void {
     if (this.loading || this.lifetime.signal.aborted) return;
-    void this.load().catch((cause) => {
+    let batch: ResourceBatch;
+    try {
+      batch = this.nextBatch();
+    } catch (cause) {
+      void Promise.resolve().then(() => {
+        if (!this.lifetime.signal.aborted) onError(cause);
+      });
+      return;
+    }
+    if (batch.requests.length === 0 && batch.errors.length === 0) return;
+    void this.begin(batch).catch((cause) => {
       if (!this.lifetime.signal.aborted) onError(cause);
     });
   }
@@ -68,14 +87,18 @@ export class BlitzResources {
     }
   }
 
-  private async drain(): Promise<void> {
+  private nextBatch(): ResourceBatch {
+    return { requests: this.core.resource_requests(), errors: this.core.resource_errors() };
+  }
+
+  private async drain(initial?: ResourceBatch): Promise<void> {
     const { signal } = this.lifetime;
     const failures: UiResourceError[] = [];
     const causes = new Map<string, unknown>();
     for (;;) {
       signal.throwIfAborted();
-      const requests = this.core.resource_requests();
-      const errors = this.core.resource_errors();
+      const { requests, errors } = initial ?? this.nextBatch();
+      initial = undefined;
       for (let index = 0; index < errors.length; index += 2) {
         const url = errors[index] ?? '';
         failures.push(new UiResourceError(url, causes.get(url) ?? errors[index + 1]));

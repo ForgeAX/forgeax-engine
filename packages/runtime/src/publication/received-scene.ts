@@ -20,7 +20,7 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { getReceivedAssetTableForOwner } from './received-asset-table';
 import { applyReceivedActiveCamera } from './received-assets';
 import { type RenderPublication, RenderPublicationError } from './record';
-import { RENDER_WORLD_COMPONENTS } from './render-world-components';
+import { getRenderWorldComponents } from './render-world-components';
 
 export type { InstallReceivedWorldSystems, ReceivedWorldSystems };
 
@@ -74,7 +74,7 @@ export function createReceivedReplica(
   targets: ReceivedCameraTargets,
   localAsset: (sourceHandle: number) => number | undefined,
 ): WorldReplica {
-  const replica = createWorldReplica(world, RENDER_WORLD_COMPONENTS, {
+  const replica = createWorldReplica(world, getRenderWorldComponents(), {
     remapAsset: (handle) => localAsset(handle) ?? 0,
     bindLocal: (component, source) => {
       let target: RenderTarget | undefined;

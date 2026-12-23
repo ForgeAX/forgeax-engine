@@ -2,7 +2,7 @@
 
 ## Overview
 
-`@forgeax/engine/ui-blitz` is the internal headless Blitz (`Stylo` + `Taffy` + `Parley` + `Vello`) DOM facade and GPU UI rasterizer used on WeChat Mini Game (`sparse-strips` in RHI) and native desktop/mobile hosts (`vello_gpu` zero-copy into `RenderKernel`). Consumer games author against `@forgeax/engine/ui` without importing this package directly.
+`@forgeax/engine/ui-blitz` is the internal headless Blitz (`Stylo` + `Taffy` + `Parley` + `Vello`) DOM facade and GPU UI rasterizer used on WeChat Mini Game (linked Vello and wgpu) and native desktop/mobile hosts (`vello_gpu` zero-copy into `RenderKernel`). Consumer games author against `@forgeax/engine/ui` without importing this package directly.
 
 ## Minimal Usage
 
@@ -20,7 +20,7 @@ void (undefined as unknown as BlitzSurface);
 | Capability | Behavior | Notes |
 |:--|:--|:--|
 | Document-local standard DOM facade | Open ShadowRoot, Flex/Grid, form controls, pointer/keyboard defaults, companion CSS/images, WOFF2 fonts | Rejects closed roots, `<slot>`, delegated focus, and browser-only `browserExtensions` (`ui-browser-extension-unavailable`) |
-| WASM & Native carriers | `ui_blitz_bg.wasm` (WeChat/WASM) and `NativeUiDocument` + `NativeCanvas2D` (`FXU1`/`FXC2` batches) | Static frames cache raster output; inspect GPU passes via `ui-raster-*` and `screen-ui-composite` labels in `rhi-debug` |
+| WASM & Native carriers | `wgpu.wasm.br` (WeChat), `ui_blitz_bg.wasm` (standalone) and `NativeUiDocument` + `NativeCanvas2D` (`FXU1`/`FXC2` batches) | Static frames cache raster output; inspect GPU passes via `screen-native-ui` and `screen-ui-composite` on WeChat, or `ui-raster-*` for portable strips labels in `rhi-debug` |
 | Shared inspection | Compatible with `inspectUi(root, request, blitzReader)` | Produces identical node/rect/hit-test snapshots as browser DOM |
 
 ## Limits & Diagnostics

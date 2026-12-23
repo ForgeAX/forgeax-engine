@@ -1,4 +1,3 @@
-import { WATER_DEFORMATION_INPUTS } from '@forgeax/engine-types';
 import alphaHashSource from './alpha-hash.wgsl?raw';
 import atmosphereOpticsSource from './atmosphere-optics.wgsl?raw';
 import atmosphereTableAccessSource from './atmosphere-table-access.wgsl?raw';
@@ -31,6 +30,7 @@ import decalProject from './decal-project.wgsl?raw';
 import depthOfFieldSource from './depth-of-field.wgsl?raw';
 import tileHelpers from './depth-of-field-tiles.wgsl?raw';
 import tileCompute from './depth-of-field-tiles-compute.wgsl?raw';
+import depthPyramidSampleSource from './depth-pyramid-sample.wgsl?raw';
 import editorAssistanceCopy from './editor-assistance-copy.wgsl?raw';
 import editorAssistanceTri from './editor-assistance-tri.wgsl?raw';
 import gpuDrivenOcclusionCullSource from './gpu-driven-occlusion-cull.wgsl?raw';
@@ -75,6 +75,8 @@ import smaaBlendPass from './smaa-blend-pass.wgsl?raw';
 import smaaEdges from './smaa-edges.wgsl?raw';
 import smaaWeights from './smaa-weights.wgsl?raw';
 import specularAa from './specular-aa.wgsl?raw';
+import ssrRaySource from './ssr-ray.wgsl?raw';
+import ssrTraceSource from './ssr-trace.wgsl?raw';
 import standardDisplacement from './standard-displacement.wgsl?raw';
 import standardGBufferSource from './standard-gbuffer.wgsl?raw';
 import standardGbufferOutputSource from './standard-gbuffer-output.wgsl?raw';
@@ -87,11 +89,15 @@ import tbnSource from './tbn.wgsl?raw';
 import textureCoordinates from './texture-coordinates.wgsl?raw';
 import thinTranslucentSource from './thin-translucent.wgsl?raw';
 import volumeCompositeSource from './volume/volume-composite.wgsl?raw';
+import volumeComposite3dSource from './volume/volume-composite-3d.wgsl?raw';
 import volumeInjectSource from './volume/volume-inject.wgsl?raw';
+import volumeInject3dSource from './volume/volume-inject-3d.wgsl?raw';
 import volumeIntegrateSource from './volume/volume-integrate.wgsl?raw';
+import volumeIntegrate3dSource from './volume/volume-integrate-3d.wgsl?raw';
+import volumeScatterTemporal3dSource from './volume/volume-scatter-temporal-3d.wgsl?raw';
 import volumeTemporalSource from './volume/volume-temporal.wgsl?raw';
-import waterUnderwaterSource from './water-underwater.wgsl?raw';
-import waterWavesSource from './water-waves.wgsl?raw';
+import waterReflectionCompositeSource from './water-reflection-composite.wgsl?raw';
+import waterTileClassifySource from './water-tile-classify.wgsl?raw';
 
 /** Sources embedded by the Shader build and consumed directly by runtime pipelines. */
 export const BLOOM_PREFILTER_WGSL = bloomPrefilter;
@@ -484,7 +490,11 @@ export function stripShaderDirectives(source: string, defines: ReadonlySet<strin
       continue;
     }
     const [directive, name = ''] = text.split(/\s+/);
-    if (directive === '#ifdef') active.push(defines.has(name));
+    if (directive === '#if') {
+      const negated = name.startsWith('!');
+      const token = negated ? name.slice(1) : name;
+      active.push(negated ? !defines.has(token) : defines.has(token));
+    } else if (directive === '#ifdef') active.push(defines.has(name));
     else if (directive === '#ifndef') active.push(!defines.has(name));
     else if (directive === '#else') active.push(!active.pop());
     else if (directive === '#endif') active.pop();
@@ -605,6 +615,71 @@ export const VOLUME_COMPOSITE_KERNEL_2_OCCLUSION_WGSL = buildVolumeCompositeKern
   false,
   true,
 );
+
+const VOLUME_CLOUD_SHADOW_HELPERS_WGSL = [
+  (() => {
+    const start = cloudShadow.indexOf('const CLOUD_SHADOW_METERS_PER_KM');
+    if (start < 0) throw new Error('Missing CLOUD_SHADOW_METERS_PER_KM in cloud/shadow.wgsl');
+    return cloudShadow.slice(start);
+  })(),
+  `fn cloud_direct_solar_factor(
+  worldPosition: vec3<f32>,
+  shadowOrigin: vec4<f32>,
+  shadowRight: vec3<f32>,
+  shadowUp: vec3<f32>,
+  shadowProjection: vec4<f32>,
+) -> f32 {
+  let available = (shadowProjection.w > 0.5 || shadowProjection.y > 0.5) && shadowProjection.z < 0.5 && shadowProjection.x > 0.0;
+  if (!available) { return 1.0; }
+  let offset = worldPosition - shadowOrigin.xyz;
+  let uv = cloud_shadow_uv(offset, shadowRight, shadowUp, shadowProjection.x);
+  if (shadowProjection.w > 0.5) {
+    let depthMeters = dot(offset, -normalize(cross(shadowRight, shadowUp)));
+    let farMeters = select(0.0, shadowOrigin.w, shadowProjection.w > 1.5);
+    return cloud_shadow_receiver_beer_factor(cloudShadowMap, uv, depthMeters, farMeters, shadowProjection.y);
+  }
+  return 1.0;
+}`,
+].join('\n');
+
+/** UE 5.9 3D froxel Volumetric Fog shaders (MaterialSetup -> LightScattering+Temporal -> FinalIntegration -> Composite). */
+export const VOLUME_INJECT_3D_WGSL = [
+  VOLUME_VIEW_STRUCT_WGSL,
+  withoutImportPath(volumeInject3dSource),
+].join('\n');
+
+export function buildVolumeScatterTemporal3dWgsl(options?: {
+  readonly pointShadow?: boolean;
+  readonly virtualSampling?: string;
+}): string {
+  const defines = new Set<string>();
+  if (options?.pointShadow === true) defines.add('VOLUME_POINT_SHADOW');
+  if (options?.virtualSampling !== undefined) defines.add('VOLUME_VIRTUAL_SHADOW');
+  return [
+    VOLUME_VIEW_STRUCT_WGSL,
+    VOLUME_DIRECT_LIGHT_SLOT_WGSL,
+    VOLUME_VIEW_ATMOSPHERE_ENABLED_WGSL,
+    VOLUME_LIGHTING_ATTENUATION_WGSL,
+    VOLUME_ATMOSPHERE_TABLE_ACCESS_WGSL,
+    VOLUME_ATMOSPHERE_OPTICS_WGSL,
+    LIGHT_FUNCTION_PROJECTION_WGSL,
+    VOLUME_CLOUD_SHADOW_HELPERS_WGSL,
+    ...(options?.virtualSampling !== undefined ? [options.virtualSampling] : []),
+    preprocessWgslDefines(volumeScatterTemporal3dSource, defines),
+  ].join('\n');
+}
+
+export const VOLUME_INTEGRATE_3D_WGSL = [
+  VOLUME_VIEW_STRUCT_WGSL,
+  withoutImportPath(volumeIntegrate3dSource),
+].join('\n');
+
+export function buildVolumeComposite3dWgsl(msaaDepth: boolean, occlusion = false): string {
+  const defines = new Set<string>();
+  if (msaaDepth) defines.add('VOLUME_MSAA_DEPTH');
+  if (occlusion) defines.add('LIGHT_SHAFT_OCCLUSION');
+  return preprocessWgslDefines(volumeComposite3dSource, defines);
+}
 export const VOLUME_COMPOSITE_KERNEL_2_MSAA_OCCLUSION_WGSL = buildVolumeCompositeKernelWgsl(
   2,
   true,
@@ -789,17 +864,10 @@ export const PLANAR_REFLECTION_COMPOSITE_PACKED_WGSL = buildPlanarReflectionComp
   true,
 );
 
-/** Single-authority SMAA 1x Medium edge, weight, and neighborhood-blend WGSL passes. */
+/** Single-authority UE 5.9 SMAA edge, weight, and neighborhood-blend WGSL passes. */
 export const SMAA_EDGES_WGSL = smaaEdges;
 export const SMAA_WEIGHTS_WGSL = smaaWeights;
-export const SMAA_BLEND_PASS_WGSL = [
-  SMAA_BLEND_WGSL,
-  preprocessWgslDefines(smaaBlendPass, new Set()),
-].join('\n');
-export const SMAA_BLEND_ENCODE_WGSL = [
-  SMAA_BLEND_WGSL,
-  preprocessWgslDefines(smaaBlendPass, new Set(['SMAA_ENCODE_SRGB'])),
-].join('\n');
+export const SMAA_BLEND_PASS_WGSL = smaaBlendPass;
 
 /** Single-authority Stereo composite and eye-blit WGSL passes. */
 export const STEREO_EYE_BLIT_WGSL = stereoEyeBlit;
@@ -893,91 +961,6 @@ export const SINGLE_LAYER_WATER_WGSL = withoutImportPath(singleLayerWaterSource)
 export const SINGLE_LAYER_WATER_SURFACE_V1_WGSL = withoutImportPath(
   singleLayerWaterSurfaceV1Source,
 );
-
-/** Single-source authoritative Underwater Post-Process WGSL (1x `texture_depth_2d` + A12 Wave-Hessian caustics). */
-export const WATER_UNDERWATER_WGSL = preprocessWgslDefines(
-  waterUnderwaterSource,
-  new Set(['WATER_UNDERWATER_KERNEL_PASS']),
-);
-
-/** Single-source authoritative Underwater Post-Process WGSL (4x `texture_depth_multisampled_2d` + A12 Wave-Hessian caustics). */
-export const WATER_UNDERWATER_MSAA_WGSL = preprocessWgslDefines(
-  waterUnderwaterSource,
-  new Set(['WATER_UNDERWATER_KERNEL_PASS', 'WATER_UNDERWATER_MSAA_DEPTH']),
-);
-
-const WATER_DEFORMATION_V1_ABI_WGSL = `struct WaterDeformationInput {
-  ${WATER_DEFORMATION_INPUTS.map((f) => `${f.name}: ${f.type},`).join('\n  ')}
-};
-struct WaterDeformationOutput {
-  currentPositionM: vec3<f32>,
-  previousPositionM: vec3<f32>,
-  currentNormalYUp: vec3<f32>,
-  previousNormalYUp: vec3<f32>,
-  waterMask: f32,
-  bodyRenderIndex: u32,
-};`;
-
-export const SINGLE_LAYER_WATER_WAVES_KERNEL_WGSL = [
-  shaderSection(
-    waterWavesSource,
-    'struct WaterBodyData {',
-    '@group(2) @binding(16) var<storage, read> waterBodyData',
-  ),
-  WATER_DEFORMATION_V1_ABI_WGSL,
-  shaderSection(
-    waterWavesSource,
-    'const WATER_WAVE_GRAVITY_M_PER_SEC2',
-    'fn waterDynamicBoundsContains(',
-  ),
-  shaderSection(waterWavesSource, 'fn waterWaveDepthAttenuation(', 'fn waterInfoFilteredSampleAt('),
-  shaderSection(waterWavesSource, 'fn waterBakedSample(', 'fn waterBodyVelocity('),
-  shaderSection(waterWavesSource, 'fn waterWaveDepthAt(', 'struct WaterGerstnerSurfaceSample {'),
-].join('\n');
-
-export const SINGLE_LAYER_WATER_OPTICS_KERNEL_WGSL = [
-  SINGLE_LAYER_WATER_SURFACE_V1_WGSL,
-  shaderSection(
-    sceneTemporalSource,
-    'fn sceneTemporalUv(',
-    '@id(64009) override sceneVelocityWithDepthOutput',
-  ),
-  shaderSection(
-    sceneTemporalSource,
-    'fn encodeSceneVelocity(',
-    'const SCENE_VELOCITY_INVALID_DEPTH',
-  ),
-  shaderSection(singleLayerWaterSource, 'struct WaterSceneSample {', 'fn waterSceneSample('),
-  shaderSection(
-    singleLayerWaterSource,
-    'fn waterClampSubViewportPos(',
-    'fn waterRefractedSceneSample(',
-  ),
-  shaderSection(singleLayerWaterSource, 'struct WaterColorOutput {', 'fn waterAerialColor('),
-].join('\n');
-
-export const SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL = [
-  shaderSection(
-    standardGBufferSource,
-    'const STANDARD_GBUFFER_VALID_BIT',
-    'const STANDARD_GBUFFER_SCREEN_TRACE_CLASSIFIED_BIT',
-  ),
-  shaderSection(
-    standardGBufferSource,
-    'fn encodeStandardGBufferNormal(',
-    'fn decodeStandardGBufferNormal(',
-  ),
-  shaderSection(
-    standardGBufferSource,
-    'const COMPACT_SINGLE_LAYER_WATER',
-    'fn encodeCompactGBuffer(',
-  ),
-  shaderSection(
-    standardGBufferSource,
-    'fn encodeCompactWaterGBuffer(',
-    'fn encodeCompactBaseColor(',
-  ),
-].join('\n');
 
 // --- Wave E Authoritative Material & Surface WGSL ---
 
@@ -1171,3 +1154,183 @@ export const STANDARD_ENV_BRDF_LUT_WGSL = [
   ),
 ].join('\n');
 // --- End Wave E Authoritative Material & Surface WGSL ---
+
+// --- Single-Layer Water Deferred Tile Classify, HZB Water SSR & Reflection Composite (RT-U01-B3) ---
+const WATER_SLW_STANDARD_GBUFFER_BODY = preprocessWgslDefines(
+  withoutImportPath(standardGBufferSource),
+  new Set(),
+).replace(
+  /@id\(64003\)\s+override\s+standardSceneNormalLayout\s*:\s*u32\s*=\s*0u;/,
+  'const standardSceneNormalLayout : u32 = 1u;',
+);
+
+const WATER_SLW_DEPTH_PYRAMID_SAMPLE_BODY = preprocessWgslDefines(
+  withoutImportPath(depthPyramidSampleSource),
+  new Set(),
+);
+
+const WATER_SLW_SSR_RAY_BODY = preprocessWgslDefines(withoutImportPath(ssrRaySource), new Set());
+
+const WATER_SLW_COMMON_SSR_HELPERS_WGSL = shaderSection(
+  preprocessWgslDefines(withoutImportPath(commonSource), new Set()),
+  'fn screenSpaceReflectionRoughnessFade(',
+  'struct Mesh {',
+);
+
+const WATER_SLW_SSR_VIEW_STRUCT_WGSL = /* wgsl */ `
+struct View {
+  worldViewProj : mat4x4<f32>,
+  inverseViewProj : mat4x4<f32>,
+  temporalPreviousViewProj : mat4x4<f32>,
+  temporalCurrentViewProj : mat4x4<f32>,
+  temporalProjection : vec4<f32>,
+  cameraPos : vec3<f32>,
+  viewportWidth : f32,
+  temporalPreviousCameraPos : vec4<f32>,
+  ssrParams : vec4<f32>,
+  ssrQuality : vec4<f32>,
+  viewportHeight : f32,
+  _pad0 : f32,
+  _pad1 : f32,
+  _pad2 : f32,
+};
+struct WaterSsrParams {
+  historyUvScaleBias : vec4<f32>,
+  historyUvClamp : vec4<f32>,
+  hitColorUvScaleBias : vec4<f32>,
+  hitColorUvClamp : vec4<f32>,
+  hitColorParams : vec4<f32>,
+};
+`;
+
+const WATER_SLW_SSR_TRACE_CLEAN = preprocessWgslDefines(
+  withoutImportPath(ssrTraceSource),
+  new Set(),
+).replace(/^@group\(\d+\)\s+@binding\(\d+\)\s+var[^\n]*\n/gm, '');
+
+const WATER_SLW_SSR_TRACE_SHARED_BODY = [
+  shaderSection(WATER_SLW_SSR_TRACE_CLEAN, 'fn isFinite(', 'fn ssrSourceReactivity('),
+  shaderSection(WATER_SLW_SSR_TRACE_CLEAN, 'fn ssrPreviousHitUv(', 'fn waterSsrReceiver('),
+  shaderSection(
+    WATER_SLW_SSR_TRACE_CLEAN,
+    'fn waterHitHistoryColor(',
+    'fn ssrPreviousHitUvFromRawDepth(',
+  ),
+  shaderSection(
+    WATER_SLW_SSR_TRACE_CLEAN,
+    'fn waterGBufferReceiver(',
+    'fn traceWaterGBufferWorldRay(',
+  ),
+  shaderSection(WATER_SLW_SSR_TRACE_CLEAN, 'fn waterTiledPixel(', 'fn storeWaterReflection('),
+  /* wgsl */ `
+fn traceWaterGBufferDepthRay(receiver : WaterSsrReceiver, size : vec2<u32>) -> SsrRayHit {
+  let direction = reflect(-receiver.toCamera, receiver.normal);
+  if (dot(receiver.normal, direction) <= 0.0) { return SsrRayHit(vec2<f32>(0.0), 0.0, false); }
+  return traceSsrRayAtDepth(depthPyramid, sceneDepth, view, size, receiver.origin,
+    direction, 0.0, ssrStepCount(0.0), false);
+}
+
+fn storeWaterGBufferDepthReflection(
+  pixelCoord : vec2<u32>,
+  context : texture_2d<u32>,
+  compact : bool,
+) {
+  let size = textureDimensions(waterOriginDepth, 0);
+  if (any(pixelCoord >= size)) { return; }
+  let pixel = vec2<i32>(pixelCoord);
+  let receiver = waterGBufferReceiver(pixel, size, context, compact);
+  var reflection = vec4<f32>(0.0);
+  if (receiver.valid && screenSpaceReflectionRoughnessFade(receiver.roughness, view.ssrParams.z, false) > 0.0) {
+    let hit = traceWaterGBufferDepthRay(receiver, size);
+    if (hit.found) {
+      reflection = waterHistoryReflection(hit, receiver.roughness);
+    }
+  }
+  textureStore(traceOutput, pixel, reflection);
+}
+`,
+].join('\n');
+
+const WATER_SLW_SSR_TRACE_BASE_BINDINGS = [
+  '@group(0) @binding(0) var<uniform> view : View;',
+  '@group(0) @binding(1) var<uniform> waterParams : WaterSsrParams;',
+  '@group(0) @binding(2) var waterOriginDepth : texture_depth_2d;',
+  '@group(0) @binding(3) var sceneDepth : texture_depth_2d;',
+  '@group(0) @binding(4) var depthPyramid : texture_2d<f32>;',
+  '@group(0) @binding(5) var sceneNormal : texture_2d<u32>;',
+  '@group(0) @binding(6) var sceneColor : texture_2d<f32>;',
+  '@group(0) @binding(7) var sceneTemporal : texture_2d<f32>;',
+  '@group(0) @binding(8) var sceneColorHistory : texture_2d<f32>;',
+  '@group(0) @binding(9) var<storage, read> waterTileList : array<u32>;',
+  '@group(0) @binding(10) var traceOutput : texture_storage_2d<rgba16float, write>;',
+].join('\n');
+
+/**
+ * Authoritative 8x8 Single-Layer Water GBuffer tile reset + classification compute WGSL
+ * (`water_tile_reset`, `water_tile_classify_compact`, `water_tile_classify_full`),
+ * aligned with UE 5.8 `SingleLayerWaterComposite.usf:283-387`.
+ */
+export const WATER_TILE_CLASSIFY_WGSL = [
+  WATER_SLW_STANDARD_GBUFFER_BODY,
+  waterTileClassifySource,
+].join('\n');
+
+/**
+ * Authoritative tiled Single-Layer Water HZB SSR compute shader for Full Water GBuffer
+ * (`ssr_water_trace_gbuffer_full_tiled_history`), tracing from `waterOriginDepth` against
+ * pre-water opaque HZB `depthPyramid` and `sceneDepth`.
+ */
+export const WATER_SSR_TRACE_FULL_TILED_WGSL = [
+  WATER_SLW_DEPTH_PYRAMID_SAMPLE_BODY,
+  WATER_SLW_STANDARD_GBUFFER_BODY,
+  SCENE_TEMPORAL_WGSL,
+  WATER_SLW_SSR_VIEW_STRUCT_WGSL,
+  WATER_SLW_COMMON_SSR_HELPERS_WGSL,
+  WATER_SLW_SSR_RAY_BODY,
+  WATER_SLW_SSR_TRACE_BASE_BINDINGS,
+  WATER_SLW_SSR_TRACE_SHARED_BODY,
+  /* wgsl */ `
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_full_tiled_history(
+  @builtin(workgroup_id) groupId : vec3<u32>,
+  @builtin(local_invocation_id) localId : vec3<u32>,
+) {
+  storeWaterGBufferDepthReflection(waterTiledPixel(groupId, localId), sceneNormal, false);
+}
+`,
+].join('\n');
+
+/**
+ * Authoritative tiled Single-Layer Water HZB SSR compute shader for Compact Water GBuffer
+ * (`ssr_water_trace_gbuffer_compact_tiled_history`), adding `@binding(11) defaultGBufferB`.
+ */
+export const WATER_SSR_TRACE_COMPACT_TILED_WGSL = [
+  WATER_SLW_DEPTH_PYRAMID_SAMPLE_BODY,
+  WATER_SLW_STANDARD_GBUFFER_BODY,
+  SCENE_TEMPORAL_WGSL,
+  WATER_SLW_SSR_VIEW_STRUCT_WGSL,
+  WATER_SLW_COMMON_SSR_HELPERS_WGSL,
+  WATER_SLW_SSR_RAY_BODY,
+  WATER_SLW_SSR_TRACE_BASE_BINDINGS,
+  '@group(0) @binding(11) var defaultGBufferB : texture_2d<u32>;',
+  WATER_SLW_SSR_TRACE_SHARED_BODY,
+  /* wgsl */ `
+@compute @workgroup_size(8, 8, 1)
+fn ssr_water_trace_gbuffer_compact_tiled_history(
+  @builtin(workgroup_id) groupId : vec3<u32>,
+  @builtin(local_invocation_id) localId : vec3<u32>,
+) {
+  storeWaterGBufferDepthReflection(waterTiledPixel(groupId, localId), defaultGBufferB, true);
+}
+`,
+].join('\n');
+
+/**
+ * Authoritative Deferred Single-Layer Water Reflection Composite WGSL
+ * (`vs_water_reflection_composite`, `fs_water_reflection_composite_compact`, `fs_water_reflection_composite_full`),
+ * aligned with UE 5.8 `SingleLayerWaterComposite.usf:170-278` & `SingleLayerWaterRendering.cpp:1770-1849`.
+ */
+export const WATER_REFLECTION_COMPOSITE_WGSL = [
+  WATER_SLW_STANDARD_GBUFFER_BODY,
+  waterReflectionCompositeSource,
+].join('\n');

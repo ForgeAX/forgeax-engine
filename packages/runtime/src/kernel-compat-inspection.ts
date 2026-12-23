@@ -5,7 +5,10 @@ import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
+  ANTIALIAS_FXAA,
+  ANTIALIAS_INHERIT,
   ANTIALIAS_MSAA,
+  ANTIALIAS_MSAA_FXAA,
   Atmosphere,
   CAMERA_EXPOSURE_MODE_AUTO_UE,
   Camera,
@@ -24,11 +27,14 @@ import {
   type OutputColorSpaceReport,
   PointLight,
   PointLightShadow,
+  ProjectedDecal,
   type RenderInspection,
   type RenderProfile,
   renderAblation,
+  resolveCameraAntialias,
   ScreenSpaceReflection,
   type ShadowWorkloadObservation,
+  Skylight,
   SpotLight,
   type SsrAdmissionIdentity,
   type ViewportOutputInspection,
@@ -38,7 +44,10 @@ import {
   VolumetricFog,
 } from '@forgeax/engine-render';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
-import { resolveDirectionalShadowFilter } from '@forgeax/engine-render-kernel';
+import {
+  resolveDirectionalShadowFilter,
+  selectKernelSkylight,
+} from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
 import { materialShaderTemplateOffersPointShadows } from '@forgeax/engine-shader';
 import { type MaterialAsset, ok } from '@forgeax/engine-types';
@@ -71,9 +80,6 @@ import {
 import {
   buildCompatFeatureGraphInspection,
   buildCompatRenderGraphAllocation,
-  buildCompatWaterGraphInspection,
-  buildCompatWaterMeshMaterialBindings,
-  collectActiveWaterBodyEntities,
   type createKernelDynamicGeometryController,
   detectCompactReceiverChannels,
   type KernelFrameRetentionSnapshot,
@@ -1334,11 +1340,66 @@ function isGiOnlyInspectRequest(inspectOpts: CompatInspectOptions | undefined): 
   );
 }
 
+function worldHasActiveProjectedDecal(world: World): boolean {
+  let active = false;
+  const decalQ = world.query({ read: [ProjectedDecal] });
+  if (decalQ.ok) {
+    decalQ.value.forEach((row) => {
+      const decal = row.get(ProjectedDecal);
+      if (Number(decal.material) > 0 && decal.opacity > 0) {
+        active = true;
+      }
+    });
+  }
+  return active;
+}
+
+function worldHasPhysicalAtmosphereIbl(world: World): boolean {
+  const skylightSelection = selectKernelSkylight(world, { Skylight, Atmosphere });
+  return (
+    skylightSelection.diagnostics.source === 'physical-atmosphere' &&
+    !skylightSelection.diagnostics.conflict &&
+    skylightSelection.intensity > 0
+  );
+}
+
+function localShadowsFitWithAo(
+  localSpheres: readonly {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly r: number;
+  }[],
+  hasDirectionalShadow: boolean,
+  hasPointShadow: boolean,
+  pointShadowsPublished: boolean,
+): boolean {
+  if (hasPointShadow && !pointShadowsPublished) return false;
+  const aoChannels = 4 - (hasDirectionalShadow ? 1 : 0) - 1;
+  const buckets: {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly r: number;
+  }[][] = Array.from({ length: Math.max(0, aoChannels) }, () => []);
+  for (const s of localSpheres) {
+    const idx = buckets.findIndex((b) =>
+      b.every((o) => Math.hypot(s.x - o.x, s.y - o.y, s.z - o.z) > s.r + o.r),
+    );
+    if (idx < 0) return false;
+    buckets[idx]?.push(s);
+  }
+  return true;
+}
+
 function hasScreenShadowCoverage(world: World, profile: RenderProfile): boolean {
   // Both projection routes have paired rigid and skinned depth/receiver programs.
   // Keep automatic direct CSM for mixed views unless the project requested projection.
+  // Active projected decals rely on Forward Route B pre-opaque projection; yield automatic
+  // Route A so decals render pre-lighting unless the project explicitly pinned 'screen'.
   return (
-    (profile.forwardDirectionalShadowReceiver === 'screen' || !worldHasSkinnedMesh(world)) &&
+    (profile.forwardDirectionalShadowReceiver === 'screen' ||
+      (!worldHasSkinnedMesh(world) && !worldHasActiveProjectedDecal(world))) &&
     !worldHasSurfaceCloudShadow(world)
   );
 }
@@ -1384,11 +1445,13 @@ export function inspectForwardScreenShadowEligibility(
   const camQ = world.query({ read: [Camera], optional: [ClippingPlanes] });
   if (camQ.ok) {
     camQ.value.forEach((row) => {
-      if (
-        Math.round(world[worldRead].getFieldValue(row.entity, Camera, 'antialias') ?? 0) ===
-        ANTIALIAS_MSAA
-      )
-        cameraUsesMsaa = true;
+      const aa = resolveCameraAntialias(
+        Math.round(
+          world[worldRead].getFieldValue(row.entity, Camera, 'antialias') ?? ANTIALIAS_INHERIT,
+        ),
+        profile.defaultAntialias,
+      );
+      if (aa === ANTIALIAS_MSAA || aa === ANTIALIAS_MSAA_FXAA) cameraUsesMsaa = true;
       const clip = row.get(ClippingPlanes);
       if (clip !== undefined && Math.round(clip.count) > 0) cameraHasClippingPlanes = true;
     });
@@ -1448,26 +1511,30 @@ export function inspectForwardScreenShadowEligibility(
       localSpheres.push({ x: tr.pos[0] ?? 0, y: tr.pos[1] ?? 0, z: tr.pos[2] ?? 0, r });
     });
   }
-  // Check greedy channel packing with AO reserving channel A
-  const aoChannels = 4 - (hasDirectionalShadow ? 1 : 0) - 1;
-  const buckets: (typeof localSpheres)[] = Array.from(
-    { length: Math.max(0, aoChannels) },
-    () => [],
-  );
-  let fitsWithAo = !hasPointShadow || pointShadowsPublished;
-  if (fitsWithAo) {
-    for (const s of localSpheres) {
-      const idx = buckets.findIndex((b) =>
-        b.every((o) => Math.hypot(s.x - o.x, s.y - o.y, s.z - o.z) > s.r + o.r),
-      );
-      if (idx < 0) {
-        fitsWithAo = false;
-        break;
-      }
-      buckets[idx]?.push(s);
-    }
+  // Physical-atmosphere skylight publishes a 6-layer cubemap without a 2D PMREM atlas.
+  // The dedicated rgba8unorm forward-screen-shadow receiver only binds a 2D prefilterMap,
+  // so cubemap-only IBL is only compatible with the r8unorm sceneReceiver (no inline AO or
+  // packed local shadow channels).
+  const hasCubemapOnlyIbl = worldHasPhysicalAtmosphereIbl(world);
+  if (hasCubemapOnlyIbl && localSpheres.length > 0) {
+    return {
+      eligible: false,
+      reason: 'coverage',
+      hasDirectionalShadow: false,
+      hasPointShadow: false,
+      localShadowCount: 0,
+      inlineAoPossible: false,
+    };
   }
-  const inlineAoPossible = fitsWithAo && (hasDirectionalShadow || localSpheres.length > 0);
+  // Check greedy channel packing with AO reserving channel A
+  const fitsWithAo = localShadowsFitWithAo(
+    localSpheres,
+    hasDirectionalShadow,
+    hasPointShadow,
+    pointShadowsPublished,
+  );
+  const inlineAoPossible =
+    !hasCubemapOnlyIbl && fitsWithAo && (hasDirectionalShadow || localSpheres.length > 0);
   return {
     eligible: true,
     reason: undefined,
@@ -1764,7 +1831,8 @@ function buildDirectionalShadowInspection(
     if (camQ.ok) {
       camQ.value.forEach((row) => {
         const cam = row.get(Camera);
-        if (Math.round(cam.antialias) === ANTIALIAS_MSAA) cameraUsesMsaa = true;
+        const aa = resolveCameraAntialias(Math.round(cam.antialias), profile.defaultAntialias);
+        if (aa === ANTIALIAS_MSAA || aa === ANTIALIAS_MSAA_FXAA) cameraUsesMsaa = true;
         const clip = row.get(ClippingPlanes);
         if (clip !== undefined && Math.round(clip.count) > 0) cameraHasClippingPlanes = true;
       });
@@ -1864,10 +1932,10 @@ function buildDirectionalShadowInspection(
 const CAMERA_ANTIALIAS_LABELS = [
   'none',
   'fxaa',
-  'msaa',
   'taa',
-  'smaa',
+  'msaa',
   'tsr',
+  'smaa',
   'msaa-fxaa',
 ] as const;
 
@@ -1878,6 +1946,7 @@ function usesMsaa(antialias: string): boolean {
 export function resolveCameraAntialiasLabel(
   world: World | undefined,
   cameraEntityKey?: number | undefined,
+  defaultAntialias?: number | undefined,
 ): string {
   if (world === undefined) return 'none';
   const qRes = world.query({ read: [Camera] });
@@ -1893,8 +1962,11 @@ export function resolveCameraAntialiasLabel(
     )
       return;
     found = true;
-    const raw = Math.round(world[worldRead].getFieldValue(row.entity, Camera, 'antialias') ?? 0);
-    result = CAMERA_ANTIALIAS_LABELS[raw] ?? 'none';
+    const raw = Math.round(
+      world[worldRead].getFieldValue(row.entity, Camera, 'antialias') ?? ANTIALIAS_INHERIT,
+    );
+    const resolved = resolveCameraAntialias(raw, defaultAntialias);
+    result = CAMERA_ANTIALIAS_LABELS[resolved] ?? 'none';
   });
   return result;
 }
@@ -1958,7 +2030,10 @@ function buildAutoExposureInspection(
   return result;
 }
 
-function inspectWorldLutAndPostFlags(world: World | undefined): {
+function inspectWorldLutAndPostFlags(
+  world: World | undefined,
+  defaultAntialias?: number | undefined,
+): {
   readonly lutHandle: number;
   readonly hasFxaa: boolean;
   readonly hasDof: boolean;
@@ -1980,7 +2055,9 @@ function inspectWorldLutAndPostFlags(world: World | undefined): {
       const rawLut = typeof cam.colorLut === 'number' ? cam.colorLut : 0;
       const rawStr = Number.isFinite(cam.colorLutStrength) ? cam.colorLutStrength : 1;
       if (rawLut > 0 && rawStr > 0) lutHandle = rawLut;
-      hasFxaa = cam.postProcessing !== false && (cam.antialias === 1 || cam.antialias === 3);
+      const aa = resolveCameraAntialias(cam.antialias, defaultAntialias);
+      hasFxaa =
+        cam.postProcessing !== false && (aa === ANTIALIAS_FXAA || aa === ANTIALIAS_MSAA_FXAA);
       hasDof = row.get(DepthOfField) !== undefined;
     });
   }
@@ -2012,10 +2089,11 @@ function buildOutputInspection(params: {
   readonly outputColorSpaceReport: OutputColorSpaceReport;
   readonly passNames: readonly string[];
   readonly world: World | undefined;
+  readonly defaultAntialias?: number | undefined;
   readonly lastObservationDomains: readonly CompatObservationDomain[];
 }) {
   const autoExposure = buildAutoExposureInspection(params.world, params.frameId, params.passNames);
-  const postFlags = inspectWorldLutAndPostFlags(params.world);
+  const postFlags = inspectWorldLutAndPostFlags(params.world, params.defaultAntialias);
   const graphPassNames = mapCompatOutputGraphPassNames(
     params.passNames,
     params.lastObservationDomains,
@@ -2198,6 +2276,24 @@ function resolveInspectedPasses(
   return executed.length > 0 ? executed : (graph?.passes.map((p) => p.name) ?? []);
 }
 
+function resolveCompatEffectiveAntialias(
+  host: KernelRenderHost,
+  profile: RenderProfile,
+  world: World | undefined,
+  temporalSnapshot: CompatTemporalSubmittedSnapshot | undefined,
+): {
+  readonly effectiveDefaultAa: number | undefined;
+  readonly antialias: ReturnType<typeof resolveCameraAntialiasLabel>;
+} {
+  const effectiveDefaultAa = host.getDefaultAntialias() ?? profile.defaultAntialias;
+  return {
+    effectiveDefaultAa,
+    antialias:
+      temporalSnapshot?.antialias ??
+      resolveCameraAntialiasLabel(world, undefined, effectiveDefaultAa),
+  };
+}
+
 export function createCompatInspection(params: {
   readonly state: 'alive' | 'device-lost' | 'recovering' | 'disposed';
   readonly surfaceAvailable: boolean;
@@ -2263,7 +2359,12 @@ export function createCompatInspection(params: {
   );
   const graph = params.host.inspectGraph();
   const rawPasses = resolveInspectedPasses(params.host, graph);
-  const antialias = params.temporalSnapshot?.antialias ?? resolveCameraAntialiasLabel(params.world);
+  const { effectiveDefaultAa, antialias } = resolveCompatEffectiveAntialias(
+    params.host,
+    params.profile,
+    params.world,
+    params.temporalSnapshot,
+  );
   const temporalState = inspectWorldTemporalState(params.world, antialias);
   const hostStats = params.host.stats();
   const bloomInfo = buildBloomInspection(
@@ -2309,24 +2410,6 @@ export function createCompatInspection(params: {
     params.backendKind,
     params.deviceCaps,
   );
-  const hasWaterBodies = collectActiveWaterBodyEntities(params.world).length > 0;
-  const waterDisplay = hasWaterBodies
-    ? {
-        immersion: subsystems.waterUnderwaterActive ? ('underwater' as const) : ('above' as const),
-      }
-    : undefined;
-  const waterGraph = hasWaterBodies
-    ? buildCompatWaterGraphInspection({
-        world: params.world,
-        frameId: params.frameId,
-        deviceGeneration: params.deviceGeneration,
-        graphGeneration: params.graphGeneration,
-        renderPath: params.profile.renderPath,
-        ssrAdmitted,
-        msaa: antialias === 'msaa' || antialias === 'msaa-fxaa',
-        motionBlurActive: temporalState.motionBlur !== undefined,
-      })
-    : undefined;
   const output = buildOutputInspection({
     grade: graph?.resources?.find((resource) => resource.name === 'standard-grade-output'),
     surfaceProfile: params.surfaceProfile,
@@ -2338,6 +2421,7 @@ export function createCompatInspection(params: {
     outputColorSpaceReport: params.outputColorSpaceReport,
     passNames: perFramePassNames,
     world: params.world,
+    defaultAntialias: effectiveDefaultAa,
     lastObservationDomains: params.lastObservationDomains,
   });
   return {
@@ -2345,7 +2429,6 @@ export function createCompatInspection(params: {
     surface: params.state === 'alive' && params.surfaceAvailable ? 'available' : 'released',
     renderArchitecture: 'kernel',
     features: params.features,
-    ...(waterGraph === undefined ? {} : { waterGraph }),
     ...(includesInspection(params.inspectOpts, 'featureGraph')
       ? {
           featureGraph: buildCompatFeatureGraphInspection(
@@ -2357,7 +2440,6 @@ export function createCompatInspection(params: {
                   compactReceiver: detectCompactReceiverChannels(params.world),
                 }
               : undefined,
-            waterDisplay,
             Math.max(1, params.graphGeneration),
           ),
         }
@@ -2456,7 +2538,7 @@ export function createCompatInspection(params: {
     profile: params.profile,
     lightShafts: params.host.inspectLightShafts(params.graphGeneration, params.deviceGeneration),
     viewConfiguration: (() => {
-      const requestedAa = resolveCameraAntialiasLabel(params.world);
+      const requestedAa = resolveCameraAntialiasLabel(params.world, undefined, effectiveDefaultAa);
       const isDirectOut =
         params.profile.renderPath !== 'deferred' && params.profile.directOutput === true;
       const effectiveAa = isDirectOut ? (usesMsaa(requestedAa) ? 'msaa' : 'none') : antialias;
@@ -2634,7 +2716,7 @@ export function createCompatInspection(params: {
       passNames: perFramePassNames,
       graph,
     }),
-    meshMaterialBindings: buildCompatWaterMeshMaterialBindings(params.world, params.frameId),
+    meshMaterialBindings: Object.freeze([]),
     recoveryEvidence: buildRecoveryEvidenceCompatInspection({
       state: params.state,
       frameId: params.frameId,

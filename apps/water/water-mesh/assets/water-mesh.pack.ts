@@ -10,13 +10,14 @@ import {
   type TerrainSource,
 } from '@forgeax/engine/types';
 import {
-  buildWaterMaterialFamily,
   buildWaterPackOutputs,
   cookWaterAsset,
-  type WaterMaterialFamilyKey,
-  waterMaterialFamilySlots,
+  createWaterMaterialFamilyClosure,
+  WATER_MATERIAL_SOURCE_KEYS,
+  type WaterMaterialKind,
+  type WaterPackSourceEntry,
 } from '@forgeax/engine/water';
-import { WaterContent } from '@forgeax/engine/water/content';
+import { waterContentMaterialSlots } from '@forgeax/engine/water/content';
 import { demoWaveSetSource } from '../../demo-wave-set';
 import { environment, surfaceTexture } from '../../r8-integration-acceptance/assets/procedural';
 import { WATER_MESH_DEMO_PACKAGE } from '../src/identity';
@@ -181,45 +182,12 @@ export default definePack({
           { directionXZ: [0.3, 0.95], wavelengthM: 7, amplitudeM: 0.05, steepness: 0.02 },
         ],
       },
-      depthMaskM: 3,
       maxWaveHeightM: 0.3,
       timeSource: 'scene-clock',
     }).unwrap();
     // Smooth centreline derivatives and the broad estuary belong to the same authored geometry closure.
-    const waterTextures = Object.fromEntries(
-      [
-        ['waterNormalTexture', 'normal'],
-        ['waterFlowTexture', 'river-diffuse'],
-        ['waterFlowNormalTexture', 'river-normal'],
-        ['waterFoamTexture', 'foam'],
-        ['waterFoamNormalTexture', 'foam-normal'],
-        ['waterNoiseTexture', 'noise'],
-        ['waterVolumeNoiseTexture', 'volume-noise'],
-      ].map(([parameter, texture]) => [
-        parameter,
-        {
-          texture: WaterContent.textures[texture as keyof typeof WaterContent.textures],
-          sampler: WaterContent.sampler,
-        },
-      ]),
-    );
     // One scene optical and detail-normal authority; generic branch switches stay family-owned.
-    const family = buildWaterMaterialFamily(packageId, 'material/watershed', {
-      ...waterTextures,
-      absorptionPerM: [0.18, 0.04, 0.02],
-      scatteringPerM: [0.025, 0.045, 0.05],
-      roughness: 0.075,
-      fresnelRoughness: 0.11,
-      refractionPixelNormalStrength: 1.008,
-      distantRefractionPixelNormalStrength: 1.002,
-      normalStrength: 0.18,
-      distantNormalStrength: 0.18,
-      normalTilingM: 8,
-      distantNormalTilingM: 28,
-      normalFarStartM: 65,
-      normalFarRangeM: 180,
-      normalSpeed: 0.42,
-    });
+    const family = createWaterMaterialFamilyClosure(packageId);
     const lakeRing = lakeOutline().map(([x, z], i) => point(i, x, LAKE_CENTER[1], z, 0));
     const oceanRing = islandOutline().map(([x, z], i) => point(i, x, 0, z, 0));
     const base = (type: 'river' | 'lake' | 'ocean') => ({
@@ -227,34 +195,33 @@ export default definePack({
       type,
       zoneGuid: g('zone/main'),
       waveSetGuid: g(type === 'lake' ? 'waves/calm' : 'waves/seed-731-v1'),
-      ...waterMaterialFamilySlots(family, type),
-      maxWaveHeightM: type === 'lake' ? 0.4 : 3,
+      ...waterContentMaterialSlots(type),
       baseHeightM: type === 'lake' ? LAKE_CENTER[1] : 0,
       overlapPriority: type === 'river' ? 5 : type === 'lake' ? 4 : 1,
       queryFootprint:
         type === 'lake'
-          ? [
+          ? ([
               [-244, -117],
               [-136, -117],
               [-136, -33],
               [-244, -33],
-            ]
+            ] as const)
           : type === 'river'
-            ? [
+            ? ([
                 [-170, -213],
                 [171, -213],
                 [171, -67],
                 [-170, -67],
-              ]
-            : [
+              ] as const)
+            : ([
                 [-5000, -5000],
                 [5000, -5000],
                 [5000, 5000],
                 [-5000, 5000],
-              ],
+              ] as const),
       flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
       collision: {
-        type: type === 'river' ? ('river-prism' as const) : ('polygon' as const),
+        type: type === 'river' ? ('river-prism' as const) : type === 'ocean' ? ('box' as const) : ('polygon' as const),
         enabled: true,
         ...(type === 'ocean'
           ? { collisionHalfHeightM: 50, collisionHalfExtentsM: [5000, 5000] as const }
@@ -263,7 +230,6 @@ export default definePack({
             : {}),
       },
       surfaceMaterialGuid: g(`material/${type}`),
-      lodMaterialGuid: g(`material/${type}-lod`),
     });
     const custom = createMeshBuilder({
       attributes: {
@@ -274,7 +240,7 @@ export default definePack({
     })
       .build()
       .unwrap();
-    const sources = {
+    const sources: Record<string, WaterPackSourceEntry> = {
       'zone/main': {
         kind: 'water-zone' as const,
         extentM: { spanXM: 1024, spanZM: 1024 },
@@ -337,7 +303,6 @@ export default definePack({
           [-5, 5],
         ],
         baseHeightM: 0,
-        maxWaveHeightM: 0,
         overlapPriority: 0,
         surfaceMaterialGuid: g('material/custom'),
         customMeshOverrideGuid: g('mesh/custom'),
@@ -356,12 +321,21 @@ export default definePack({
       },
     });
     if (!built.ok) return built;
+    const familySourceKeyMap: Record<WaterMaterialKind, string> = {
+      ocean: WATER_MATERIAL_SOURCE_KEYS.ocean,
+      lake: WATER_MATERIAL_SOURCE_KEYS.lake,
+      river: WATER_MATERIAL_SOURCE_KEYS.river,
+      custom: WATER_MATERIAL_SOURCE_KEYS.custom,
+      'river-to-lake-transition': WATER_MATERIAL_SOURCE_KEYS.riverToLakeTransition,
+      'river-to-ocean-transition': WATER_MATERIAL_SOURCE_KEYS.riverToOceanTransition,
+      'far-mesh': WATER_MATERIAL_SOURCE_KEYS.farMesh,
+    };
     const deriveWatershedWater = (
-      key: WaterMaterialFamilyKey,
+      key: WaterMaterialKind,
       values?: Readonly<Record<string, MaterialValue>>,
       staticSwitches?: MaterialStaticSwitches,
     ): MaterialAsset => {
-      const base = family.outputs[`material/watershed/${key}`];
+      const base = family.assetsBySourceKey[familySourceKeyMap[key]] as MaterialAsset | undefined;
       if (base === undefined) throw new Error(`Missing watershed water material ${key}`);
       return {
         ...base,
@@ -376,17 +350,15 @@ export default definePack({
         const optics: Readonly<Record<string, MaterialValue>> =
           type === 'lake'
             ? {
-                roughness: 0.065,
-                absorptionPerM: [0.07, 0.035, 0.015],
-                scatteringPerM: [0.025, 0.045, 0.05],
+                waterRoughness: 0.065,
+                absorptionDistanceM: [14.3, 28.6, 66.7],
+                scatteringColor: [0.5, 0.9, 1.0],
+                scatteringScalePerM: 0.05,
               }
             : type === 'river'
-              ? { roughness: 0.12 }
+              ? { waterRoughness: 0.12 }
               : {};
-        return [
-          [`material/${type}`, deriveWatershedWater(type, optics)],
-          [`material/${type}-lod`, deriveWatershedWater(`${type}-lod`, optics)],
-        ];
+        return [[`material/${type}`, deriveWatershedWater(type, optics)]];
       }),
     );
     return ok({
@@ -395,7 +367,7 @@ export default definePack({
       ...textures,
       ...terrainMaterials,
       ...waterMaterials,
-      ...family.outputs,
+      ...family.assetsBySourceKey,
       ...Object.fromEntries(
         [0, 1, 2].map((variant) => [`mesh/scenery-rock-${variant}`, weatheredRock(variant)]),
       ),
@@ -424,16 +396,12 @@ export default definePack({
           }),
         ]),
       ),
-      'material/far': deriveWatershedWater('far'),
-      'material/transition-lake': deriveWatershedWater('river-to-lake', { roughness: 0.12 }),
+      'material/far': deriveWatershedWater('far-mesh'),
+      'material/transition-lake': deriveWatershedWater('river-to-lake-transition', { waterRoughness: 0.12 }),
       // Explicit terminal continuity supplies waves across both River material regions.
       // Keep their base deformation equal; the stock velocity-masked transition is separate.
-      'material/transition-ocean': deriveWatershedWater(
-        'river-to-ocean',
-        { roughness: 0.075 },
-        { waterFlowmap: false, waterTransitionOcean: false },
-      ),
-      'material/custom': deriveWatershedWater('custom', { roughness: 0.12 }),
+      'material/transition-ocean': deriveWatershedWater('river-to-ocean-transition', { waterRoughness: 0.075 }),
+      'material/custom': deriveWatershedWater('custom', { waterRoughness: 0.12 }),
       'mesh/custom': custom,
       'waves/seed-731-v1': waves,
       'waves/calm': calm,

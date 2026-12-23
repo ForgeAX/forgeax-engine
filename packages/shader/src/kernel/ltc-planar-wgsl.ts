@@ -33,6 +33,51 @@ export const KERNEL_VIEW_LUMEN_OPAQUE_GI_BIT = 4;
 /** Bit 3 of `ViewUniform.subsurface_profile_meta.w`: Lumen HWRT owns opaque specular indirect (suppress unoccluded BasePass/Deferred specular sky IBL). */
 export const KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT = 8;
 
+/** Bit 4 of `ViewUniform.subsurface_profile_meta.w`: 3D integrated volumetric fog volume bound at `@group(2) @binding(30) t_volumetric_fog`. */
+export const KERNEL_VIEW_VOLUMETRIC_FOG_3D_BIT = 16;
+
+/** Bit 5 of `ViewUniform.subsurface_profile_meta.w`: current-frame inline SSR override (`screen-ao-stmt-subsurface.wgsl`). */
+export const KERNEL_VIEW_CURRENT_FRAME_SSR_BIT = 32;
+
+/** Samples the 3D UE 5.9 IntegratedLightScattering froxel volume bound at `@group(2) @binding(30) t_volumetric_fog`. */
+// Single-exit, single-branch structure avoids a macOS MTLCompilerService backend crash
+// (XPC_ERROR_CONNECTION_INTERRUPTED) on opaque discard-capable 4-BGL fragment shaders
+// when multiple early-return guards precede a late texture sample under DemoteToHelper.
+export const KERNEL_VOLUMETRIC_FOG_3D_WGSL = `
+fn apply_volumetric_fog_3d(hdr_in: vec3<f32>, frag_xy: vec2<f32>, world_pos: vec3<f32>, is_additive: bool) -> vec3<f32> {
+  var result = hdr_in;
+  let max_dist = bitcast<f32>(u_view.subsurface_profile_meta.x);
+  let enabled = select(false, max_dist > 1e-3, (u_view.subsurface_profile_meta.w & 16u) != 0u);
+  if (enabled) {
+    let vp_w = max(f32(u_view.view_flags.y & 0xffffu), 1.0);
+    let vp_h = max(f32((u_view.view_flags.y >> 16u) & 0xffffu), 1.0);
+    let uv = clamp((frag_xy - u_view.frame_time_viewport.zw) / vec2<f32>(vp_w, vp_h), vec2<f32>(0.0), vec2<f32>(1.0));
+    let clip_v = u_view.view_proj * vec4<f32>(world_pos, 1.0);
+    let view_z = select(max(clip_v.w, 0.0), distance(world_pos, u_view.camera_pos_exposure.xyz), u_view.ssr_proj_meta.z >= 0.5);
+    let near_z = max(u_view.ssr_proj_meta.x, 0.05);
+    let span = max(max_dist - near_z, 1e-3);
+    let norm_z = clamp((view_z - near_z) / span, 0.0, 1.0);
+    // Inverse of near-weighted froxel Z distribution pow(u, 1.5) -> pow(norm_z, 2/3).
+    let slice_u = pow(norm_z, 0.666666667);
+    let slice_coord = slice_u * 64.0;
+    let tex_z = clamp((slice_coord - 0.5) / 64.0, 0.5 / 64.0, 63.5 / 64.0);
+    var sample = textureSampleLevel(t_volumetric_fog, s_env_cube, vec3<f32>(uv, tex_z), 0.0);
+    sample = mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), sample, saturate(slice_coord));
+    let trans = saturate(sample.a);
+    let inscatter = select(sample.rgb * u_view.camera_pos_exposure.w, vec3<f32>(0.0), is_additive);
+    result = hdr_in * trans + inscatter;
+  }
+  return result;
+}
+`;
+
+/** No-op stub when `forwardExtras` (`t_volumetric_fog`) is unavailable. */
+export const KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL = `
+fn apply_volumetric_fog_3d(hdr_in: vec3<f32>, _frag_xy: vec2<f32>, _world_pos: vec3<f32>, _is_additive: bool) -> vec3<f32> {
+  return hdr_in;
+}
+`;
+
 /** Float index of `ViewUniform.view_flags.z` carrying optional `surfaceMipBias` (0.0 when unset). */
 export const KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET = 182;
 

@@ -152,6 +152,35 @@ describeDualBackend('active-body-writeback', () => {
       }
     });
 
+    it('invalidates observed body motion on consecutive packed physics writebacks', async () => {
+      const RAPIER = await loadOrSkip();
+      if (!RAPIER) throw new Error('Real Rapier is required for the writeback regression');
+      const world = prepareWorld();
+      const physics = createRapier3DPhysicsWorld(RAPIER);
+      world.insertResource(PhysicsWorldResource, physics);
+      registerPhysicsSystems(world);
+      const body = spawnDynamic(world, [0, 50, 0], 1);
+      const changed = new Set<number>();
+      const unsubscribe = physics.onBodyMotionChange((entity) => changed.add(entity));
+      try {
+        tick(world, 2);
+        for (let step = 0; step < 3; step++) {
+          const previous = transformPos(world, body)[1];
+          changed.clear();
+          tick(world);
+          expect(transformPos(world, body)[1]).toBeLessThan(previous);
+          expect(changed.has(Number(body))).toBe(true);
+        }
+        unsubscribe();
+        changed.clear();
+        tick(world);
+        expect(changed.size).toBe(0);
+      } finally {
+        unsubscribe();
+        physics.dispose();
+      }
+    });
+
     it('publishes moving poses through one ECS numeric write without per-body set calls', async () => {
       const RAPIER = await loadOrSkip();
       if (!RAPIER) throw new Error('Real Rapier is required for the writeback regression');

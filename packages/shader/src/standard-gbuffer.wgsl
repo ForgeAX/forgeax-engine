@@ -182,6 +182,7 @@ const COMPACT_SUBSURFACE : u32 = 2u;
 const STANDARD_GBUFFER_SUBSURFACE_BIT : u32 = 1u << 18u;
 const COMPACT_PREINTEGRATED_SKIN : u32 = 3u;
 const STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT : u32 = 1u << 19u;
+const COMPACT_CLEAR_COAT : u32 = 4u;
 const COMPACT_SUBSURFACE_PROFILE : u32 = 5u;
 const COMPACT_TWO_SIDED_FOLIAGE : u32 = 6u;
 const COMPACT_SINGLE_LAYER_WATER : u32 = 10u;
@@ -189,6 +190,8 @@ const COMPACT_WATER_FLAG_REFLECTIONS : u32 = 1u;
 const COMPACT_WATER_FLAG_SSR : u32 = 2u;
 const STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT : u32 = 1u << 20u;
 const STANDARD_GBUFFER_WATER_REFLECTIONS_BIT : u32 = 1u << 21u;
+// Reuses bit 21 when STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT is 0 (mutually exclusive shading models).
+const STANDARD_GBUFFER_CLEAR_COAT_BIT : u32 = 1u << 21u;
 const STANDARD_GBUFFER_WATER_SSR_BIT : u32 = 1u << 22u;
 // Bit 23 distinguishes UE 5.9 Two-Sided Foliage (full front DiffuseColor + TwoSidedBxDF wrap/scatter)
 // from glTF KHR_materials_diffuse_transmission (energy-conserving (1 - dt) front diffuse + Lambert BTDF).
@@ -249,7 +252,7 @@ fn encodeCompactBaseColor(baseColor : vec3<f32>, ao : f32) -> u32 {
 
 fn compactGBufferLit(word : u32) -> bool {
   let model = (word >> 24u) & 15u;
-  return model == COMPACT_DEFAULT_LIT || model == COMPACT_SUBSURFACE || model == COMPACT_PREINTEGRATED_SKIN || model == COMPACT_SUBSURFACE_PROFILE || model == COMPACT_TWO_SIDED_FOLIAGE;
+  return model == COMPACT_DEFAULT_LIT || model == COMPACT_SUBSURFACE || model == COMPACT_PREINTEGRATED_SKIN || model == COMPACT_CLEAR_COAT || model == COMPACT_SUBSURFACE_PROFILE || model == COMPACT_TWO_SIDED_FOLIAGE;
 }
 
 fn compactGBufferTwoSidedFoliage(word : u32) -> bool {

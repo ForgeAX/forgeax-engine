@@ -45,6 +45,7 @@ function makeFakeKernelRenderer(backend: 'webgpu' | 'wgpu-webgl2', assets: Asset
     installRenderFeature: vi.fn(() => ok(undefined)),
     uninstallFeature: vi.fn(),
     inspectGraph: vi.fn(() => undefined),
+    getDefaultAntialias: vi.fn(() => undefined),
     getExecutedPassNames: vi.fn(() => []),
     getFeatureDiagnostics: vi.fn(() => []),
     extendedLightingResourceCount: vi.fn(() => 0),

@@ -474,6 +474,8 @@ export type KernelRenderFeatureStage =
 /** Named logical pipeline targets exposed to `KernelRenderFeature` authors. */
 export interface KernelPipelineTargets {
   readonly sceneColor: KernelGraphTextureHandle;
+  /** Multisampled HDR scene color target (`4x MSAA`) when Forward MSAA is active (UE 5.9 `SceneTextures.Color.Target`). */
+  readonly msaaColor?: KernelGraphTextureHandle;
   readonly sceneDepth?: KernelGraphTextureHandle;
   /** Single-sample resolved depth (`depth32float`) when `sceneDepth` is multisampled (4x MSAA). */
   readonly resolvedDepth?: KernelGraphTextureHandle;
@@ -511,6 +513,7 @@ export interface KernelPipelineTargets {
 /** Mutable pipeline target carrier constructed by pipeline builders for ping-pong handoff. */
 export interface MutableKernelPipelineTargets extends KernelPipelineTargets {
   sceneColor: KernelGraphTextureHandle;
+  msaaColor?: KernelGraphTextureHandle;
   sceneDepth?: KernelGraphTextureHandle;
   resolvedDepth?: KernelGraphTextureHandle;
   shadowMap?: KernelGraphTextureHandle;
@@ -653,4 +656,5 @@ export interface KernelRenderGraphBuilderLike<Frame> {
     features: readonly KernelRenderFeature<Frame>[],
     targets: KernelPipelineTargets,
   ): Result<void, KernelError>;
+  textureWriteRevision?(texture: KernelGraphTextureHandle): number;
 }

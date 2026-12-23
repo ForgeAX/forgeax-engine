@@ -104,6 +104,13 @@ pub struct WasmWgpuRenderKernel {
     owns_device: bool,
 }
 
+// Rust-only access for the linked Blitz painter. No device handle is exported to JS.
+impl WasmWgpuRenderKernel {
+    pub fn ui_executor(&mut self) -> &mut WgpuKernelExecutor {
+        &mut self.executor
+    }
+}
+
 impl Drop for WasmWgpuRenderKernel {
     fn drop(&mut self) {
         // A browser device is otherwise reclaimed only by collection, with everything on it.

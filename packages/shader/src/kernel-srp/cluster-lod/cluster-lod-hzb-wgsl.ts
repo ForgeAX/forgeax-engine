@@ -39,7 +39,7 @@ struct Config {
 @group(0) @binding(1) var<storage,read> levels:array<f32>;
 @group(0) @binding(2) var<storage,read> params:array<ClusterLodSelectUniform>;
 @group(0) @binding(3) var<storage,read> clusters:array<ClusterLodCluster>;
-@group(0) @binding(4) var<storage,read_write> records:array<vec4u>;
+@group(0) @binding(4) var<storage,read_write> records:array<u32>;
 @group(0) @binding(5) var<storage,read_write> counts:array<ClusterLodCountersRead>;
 @group(0) @binding(6) var<storage,read_write> draws:array<ClusterLodIndirectDraw>;
 @group(0) @binding(7) var<storage,read> src:array<u32>;
@@ -72,7 +72,7 @@ fn hidden(s:ClusterLodSelectUniform, sphere:vec4f) -> bool {
   var a: vec2u;
   var b: vec2u;
   if (any(lo>=vec2f(1)) || any(hi<=vec2f(-1))) {
-    if (cfg.post != 0u) { return false; }
+    if ((cfg.post & 1u) != 0u) { return false; }
     // Predict even outside the previous frustum. Collapse an empty pixel-center
     // interval onto one valid edge texel of our unpadded half-resolution HZB.
     let first = min(vec2u(saturate(uvMin)*size+0.5),cfg.size-1u);
@@ -103,11 +103,45 @@ var<workgroup> indices:atomic<u32>;
 var<workgroup> kept:atomic<u32>;
 var<workgroup> snapshot:vec4u;
 
+// At most 64 survivors are reserved per round. Use the existing kept counter
+// as a ticket ring, without changing the destination returned by indices.
+var<workgroup> copies:array<vec3u,64>;
+
+fn emitRecord(i:u32,k:u32,info:vec4u,post:bool,compact:bool) {
+  let j=i*cfg.stride+k;
+  // Compact batches reserve bit 31 for the post-pass queue. Mesh-local
+  // cluster IDs fit in the storage binding (32 bytes per cluster).
+  let base=select(j*4u,j,compact);
+  let clusterRef=records[base];
+  if(post){
+    if(compact && (clusterRef&0x80000000u)==0u){return;}
+    if(!compact && records[base+1u]!=0xffffffffu){return;}
+  }
+  let c=clusters[clusterRef&0x7fffffffu];
+  if(hidden(params[i],c.bounds)){
+    if(!post){
+      if(compact){records[base]=clusterRef|0x80000000u;}
+      else{records[base+1u]=0xffffffffu;}
+    }
+    return;
+  }
+  var range=vec2u(c.firstIndex,c.indexCount);
+  if(!compact){range=vec2u(records[base+2u],records[base+3u]);}
+  let offset=info.y+info.z+atomicAdd(&indices,range.y);
+  let ticket=atomicAdd(&kept,1u);
+  if(compact && !post){
+    copies[ticket&63u]=vec3u(range,offset);
+  }else{
+    for(var t=0u;t<range.y;t++){ dst[offset+t]=src[range.x+t]; }
+  }
+}
+
 @compute @workgroup_size(64)
 fn partitionCut(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index) lane:u32) {
   let i=wg.x;
   if((cfg.eligible[i/128u][(i/32u)%4u] & (1u<<(i%32u)))==0u){return;}
-  let post=cfg.post!=0u;
+  let post=(cfg.post&1u)!=0u;
+  let compact=(cfg.post&2u)!=0u;
   if(lane==0u){
     let c=counts[i];
     // During the private depth interval emittedTris holds the original
@@ -119,19 +153,24 @@ fn partitionCut(@builtin(workgroup_id) wg:vec3u,@builtin(local_invocation_index)
   }
   let info=workgroupUniformLoad(&snapshot);
   if(info.w!=0u || info.x==0u){return;}
-  for(var k=lane;k<info.x;k+=64u){
-    let j=i*cfg.stride+k;
-    let rec=records[j];
-    if(post && rec.y!=0xffffffffu){continue;}
-    if(hidden(params[i],clusters[rec.x].bounds)){
-      if(!post){records[j].y=0xffffffffu;}
-      continue;
+  if(compact && !post){
+    var first=0u;
+    for(var base=0u;base<info.x;base+=64u){
+      if(base+lane<info.x){emitRecord(i,base+lane,info,post,compact);}
+      workgroupBarrier();
+      let end=atomicLoad(&kept);
+      for(var ticket=first;ticket<end;ticket++){
+        let span=copies[ticket&63u];
+        for(var t=lane;t<span.y;t+=64u){dst[span.z+t]=src[span.x+t];}
+      }
+      // All lanes must consume this round before any ticket can be reused.
+      workgroupBarrier();
+      first=end;
     }
-    let offset=info.y+info.z+atomicAdd(&indices,rec.w);
-    atomicAdd(&kept,1u);
-    for(var t=0u;t<rec.w;t++){ dst[offset+t]=src[rec.z+t]; }
+  }else{
+    for(var k=lane;k<info.x;k+=64u){emitRecord(i,k,info,post,compact);}
+    workgroupBarrier();
   }
-  workgroupBarrier();
   if(lane==0u){
     let added=atomicLoad(&indices);
     let total=info.z+added;

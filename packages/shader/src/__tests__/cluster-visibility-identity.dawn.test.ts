@@ -1,7 +1,12 @@
 import { expect, it } from 'vitest';
+import { buildClusterLodEmitVisibleWgsl } from '../kernel-srp/cluster-lod/cluster-lod-traversal-wgsl.js';
+import { CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES } from '../kernel-srp/cluster-lod/cluster-lod-types.js';
 import {
   buildClusterLodDebugRasterWgsl,
+  buildClusterLodEmitWgsl,
   buildClusterVisibilityViewportWgsl,
+  packClusterLodBatchUniform,
+  packClusterLodSelectUniform,
 } from '../kernel-srp/cluster-lod/cluster-lod-wgsl.js';
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -92,20 +97,23 @@ function fixture(device: GPUDevice) {
     };
     // Four 2x2 patches. A frame can change the draw row, compact its triangle
     // stream, and move a patch without changing the originating triangle.
-    const meta = new Uint32Array(4 * 4);
+    const meta = new Uint32Array(4 * 3);
+    const clusters = new Uint32Array((cluster + 3) * 8);
     const hits = new Uint32Array(32);
     const draw = start(ids, raster);
     for (let i = 0; i < 4; i++) {
       const slot = (i + offset) % 4;
-      meta.set([cluster + i, 7 + i, ((11 + i) << 16) | i, 0], slot * 4);
+      meta.set([cluster + i, ((11 + i) << 16) | i, 0], slot * 3);
+      clusters[(cluster + i - 1) * 8] = 7 + i;
       const x = ((i + shift) % 2) * 2;
       const y = (i >> 1) * 2;
       for (const pixel of [0, 1, 4, 5]) hits.set([row + 1, slot], (4 * y + x + pixel) * 2);
     }
     const records = buffer(meta);
+    const source = buffer(clusters);
     for (let i = 0; i < 4; i++) {
       const args = buffer(new Uint32Array([row, 3, 0, 4, 0, (i + offset) % 4, 0, 0]), true);
-      const pass = draw([camera, args, world, vertices, indices, records]);
+      const pass = draw([camera, args, world, vertices, indices, records, source]);
       pass.setViewport(((i + shift) % 2) * 2, (i >> 1) * 2, 2, 2, 0, 1);
       pass.draw(3);
       if (i === 3) pass.end();
@@ -165,6 +173,119 @@ it('keeps source IDs stable across row and emission changes, while a new cluster
     }
     expect(await render(4, 0, 1, 0, (1 << 20) + 4)).not.toEqual(await render(4, 0));
     expect(await render(4, 0, 1, 0, 5)).not.toEqual(await render(4, 0));
+  } finally {
+    device.destroy();
+  }
+});
+
+it('writes the last admitted material triangle in both emission paths beyond the old debug limit', async () => {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('Dawn adapter required');
+  const device = await adapter.requestDevice();
+  try {
+    const create = (size: number, usage: number, data?: Uint8Array | Uint32Array) => {
+      const result = device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
+      if (data) device.queue.writeBuffer(result, 0, data);
+      return result;
+    };
+    const storage = (...words: number[]) =>
+      create(words.length * 4, GPUBufferUsage.STORAGE, new Uint32Array(words));
+    const max = Math.ceil(4_410_022 / 64) * 64;
+    const dstUsage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
+    const ib = create(max * 12, dstUsage);
+    const meta = create(max * CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES, dstUsage);
+    const counters = create(16, dstUsage);
+    const result = create(40, GPUBufferUsage.MAP_READ);
+    const group = storage(0, 0, 0, 0, 0x3f800000, 0, 0, 7);
+    // Only material 1 of cluster 1 contributes. It begins at local triangle 1.
+    const indices = storage(0, 1, 2, 3, 4, 5, 0, 0, 4, 1, 1, 0x10001, 6);
+    const clusters = storage(0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 6, 0, 0, 0, 0);
+    const decisions = storage(1, 1, 0);
+    const visible = storage(1, 1, 0, 6);
+    const traversal = storage(1, 1, 0, 1);
+    for (const hierarchy of [false, true]) {
+      const module = device.createShaderModule({
+        code: hierarchy ? buildClusterLodEmitVisibleWgsl() : buildClusterLodEmitWgsl(),
+      });
+      const pipeline = device.createComputePipeline({
+        layout: 'auto',
+        compute: {
+          module,
+          entryPoint: hierarchy ? 'cs_cluster_lod_emit_visible' : 'cs_cluster_lod_emit',
+        },
+      });
+      for (const triangles of [4_194_304, 4_194_305, 4_410_022]) {
+        const stride = Math.ceil(triangles / 64) * 64;
+        const batch = create(
+          32,
+          GPUBufferUsage.UNIFORM,
+          packClusterLodBatchUniform({
+            batchSize: 1,
+            groupCount: 1,
+            clusterCount: 2,
+            decisionStrideU32: 3,
+            outputStrideU32: stride * 3,
+            debugTriStride: stride,
+            emitDebugMeta: true,
+            visibleRecordStride: 1,
+          }),
+        );
+        const sel = create(
+          128,
+          GPUBufferUsage.STORAGE,
+          packClusterLodSelectUniform({
+            worldMatrix: Float32Array.from(identity),
+            camWorldOrigin: [0, 0, 5],
+            camWorldForward: [0, 0, -1],
+            near: 0.1,
+            uniformScale: 1,
+            viewLodScale: 1,
+            isOrthographic: true,
+            groupCount: 1,
+            clusterCount: 2,
+            outputCapacity: triangles * 3,
+            fallbackIndexCount: 6,
+            emitDebugMeta: true,
+            hasMaterialFilter: true,
+            materialSectionIndex: 1,
+            materialSectionCount: 2,
+          }),
+        );
+        // Seed only the reservation cursor. The production kernels issue the final reservation and writes.
+        device.queue.writeBuffer(counters, 0, new Uint32Array([triangles * 3 - 3, 0, 0, 0]));
+        const offset = (triangles - 1) * 12;
+        const encoder = device.createCommandEncoder();
+        encoder.clearBuffer(meta, offset, 12);
+        encoder.clearBuffer(ib, offset, 12);
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        const inputs = hierarchy ? [indices, visible, traversal] : [clusters, indices, decisions];
+        const buffers = [batch, sel, group, ...inputs, counters, ib, meta];
+        pass.setBindGroup(
+          0,
+          device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: buffers.map((buffer, binding) => ({
+              binding,
+              resource: {
+                buffer,
+                size: buffer === ib || buffer === meta ? stride * 12 : buffer.size,
+              },
+            })),
+          }),
+        );
+        pass.dispatchWorkgroups(1);
+        pass.end();
+        encoder.copyBufferToBuffer(counters, 0, result, 0, 16);
+        encoder.copyBufferToBuffer(ib, offset, result, 16, 12);
+        encoder.copyBufferToBuffer(meta, offset, result, 28, 12);
+        device.queue.submit([encoder.finish()]);
+        await result.mapAsync(GPUMapMode.READ);
+        const words = Array.from(new Uint32Array(result.getMappedRange()));
+        result.unmap();
+        expect(words).toEqual([triangles * 3, 0, 1, 1, 3, 4, 5, 2, 0x10007, 0x3f800000]);
+      }
+    }
   } finally {
     device.destroy();
   }

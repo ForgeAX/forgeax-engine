@@ -1,29 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import type { WaterFluidImpulse } from '../../index.js';
 import {
   appendImpulseRows,
   freshImpulses,
+  markWorldPublishesBuoyancyImpulses,
+  type ShallowWaterStreamImpact,
   STREAM_CAPACITY,
   STREAM_ROW,
+  worldPublishesBuoyancyImpulses,
 } from '../water-fluid-impulse-stream';
 
-const direct = (x: number): WaterFluidImpulse => ({
+const direct = (x: number): ShallowWaterStreamImpact => ({
   kind: 'direct',
-  positionM: [x, 0, 1],
+  positionM: { x, y: 0, z: 1 },
+  velocityMps: { x: 0, y: -2, z: 0 },
   radiusM: 0.5,
-  heightDeltaM: 0.25,
-  foamStrength: 0,
-  lifetimeSeconds: 0,
+  lifetimeSeconds: 1.5,
 });
-const splash: WaterFluidImpulse = {
+const splash: ShallowWaterStreamImpact = {
   kind: 'splash',
-  positionM: [2, 0, 3],
+  positionM: { x: 2, y: 0, z: 3 },
+  velocityMps: { x: 1, y: -4, z: 0.5 },
   radiusM: 1,
-  heightDeltaM: -0.5,
-  foamStrength: 0.5,
   lifetimeSeconds: 2,
   startOffsetSeconds: 0.25,
-  strengthOverLifePower: 2,
 };
 
 describe('water fluid impulse stream', () => {
@@ -68,5 +67,15 @@ describe('water fluid impulse stream', () => {
   it('counts across the u32 wrap of the sequence', () => {
     const rows = appendImpulseRows([], [direct(1), direct(2)]);
     expect(freshImpulses(1, rows, 0xffff_ffff)).toEqual([direct(1), direct(2)]);
+  });
+
+  it('tracks plugin-managed buoyancy impulse publication per world', () => {
+    const localWorld = {};
+    const splitWorld = {};
+    expect(worldPublishesBuoyancyImpulses(localWorld)).toBe(false);
+    expect(worldPublishesBuoyancyImpulses(splitWorld)).toBe(false);
+    markWorldPublishesBuoyancyImpulses(splitWorld);
+    expect(worldPublishesBuoyancyImpulses(localWorld)).toBe(false);
+    expect(worldPublishesBuoyancyImpulses(splitWorld)).toBe(true);
   });
 });

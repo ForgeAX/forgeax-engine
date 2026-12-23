@@ -470,7 +470,11 @@ export function buildForwardZPlanarReflectionView(
   };
 }
 
-/** Strips aerial-perspective distance scaling for reflection probe atmosphere overrides. */
+/**
+ * Strips aerial-perspective distance scaling and the analytic solar disk for reflection probe
+ * atmosphere overrides (UE 5.9 `bRenderSunDisk = false` during reflection capture, matching
+ * Skylight IBL capture in `atmosphere-sky-feature.ts` so PMREM mips never double-count the sun).
+ */
 export function withoutProbeAerialPerspective(snapshot: unknown): unknown {
   if (snapshot === null || typeof snapshot !== 'object') return snapshot;
   const record = snapshot as {
@@ -481,8 +485,8 @@ export function withoutProbeAerialPerspective(snapshot: unknown): unknown {
     ...record,
     params:
       record.params === undefined
-        ? { aerialPerspectiveDistanceScale: 0 }
-        : { ...record.params, aerialPerspectiveDistanceScale: 0 },
+        ? { aerialPerspectiveDistanceScale: 0, sunAngularRadius: 0 }
+        : { ...record.params, aerialPerspectiveDistanceScale: 0, sunAngularRadius: 0 },
     aerial: undefined,
   };
 }
@@ -1796,6 +1800,16 @@ export class EcsReflectionSync {
       // HDR linear cubemap capture: `tonemap: 'none'` preserves radiance > 1.0, zero CPU readback.
       const faceCam = buildCubeFaceCaptureCamera(faceView, cubePos, pvt, ctx.camera.clearColor);
       let capRes: Result<unknown, KernelError>;
+      // Unbind scene reflection probes during reflection-probe capture so re-capturing probes
+      // never self-sample stale PMREM layers, while preserving Skylight IBL/SH via `ctx.envBinding`
+      // (matching UE 5.9 reflection capture views and PlanarReflection captures).
+      const setReflectionProbes =
+        entry.kind === 'reflection-probe'
+          ? (assets.setReflectionProbes ?? assets.sceneLighting?.setReflectionProbes)
+          : undefined;
+      if (setReflectionProbes !== undefined) {
+        setReflectionProbes(undefined);
+      }
       if (pinned?.atmosphereSnapshot !== undefined) {
         host.pushAtmosphereOverride?.(
           entry.kind === 'reflection-probe'
@@ -1812,7 +1826,7 @@ export class EcsReflectionSync {
           skylight: captureSkylight,
           fog: captureFog,
           skybox: captureSkybox,
-          envBinding: {},
+          envBinding: ctx.envBinding,
           outputTextureId: captureTarget.textureId,
           outputColorLayer: faceIdx,
           outputTextureFormats: [captureTarget.format],

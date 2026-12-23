@@ -62,6 +62,9 @@ export function snapshotClusterLodConsumers(
       fallbackRangeIndexCount: d.fallbackIndexCount,
       hzbEligible: occlusion?.isCandidate(d.objectId) ?? false,
       outputCapacity: d.outputCapacity,
+      ...(d.pooledIndexCapacity !== undefined
+        ? { pooledIndexCapacity: d.pooledIndexCapacity }
+        : {}),
       selectedPasses: names.filter((name) => (mask & consumers[name]) !== 0),
       fallbackPasses: names.filter((name) => (mask & (consumers[name] << 8)) !== 0),
     };

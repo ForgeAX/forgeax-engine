@@ -1029,6 +1029,50 @@ function appendSpotLightInputs(
   }
 }
 
+function appendRectLightInputs(
+  rects: readonly GenericRectLightLike[],
+  out: KernelStandardLightInput[],
+  state: { id: number; slot: number },
+  cameraMask: number | undefined,
+): void {
+  for (let i = 0; i < rects.length && out.length < 48; i++) {
+    const r = rects[i];
+    if (
+      !r ||
+      !isLightInCameraLayer(r as { layers?: { mask: number } }, cameraMask) ||
+      r.intensity <= 0 ||
+      r.width <= 0 ||
+      r.height <= 0
+    ) {
+      continue;
+    }
+    const re = r.matrixWorld.elements;
+    const rx = Number(re[0]);
+    const ry = Number(re[1]);
+    const rz = Number(re[2]);
+    const rLen = Math.hypot(rx, ry, rz) || 1;
+    const ux = Number(re[4]);
+    const uy = Number(re[5]);
+    const uz = Number(re[6]);
+    const uLen = Math.hypot(ux, uy, uz) || 1;
+    const rawRange = (r as { readonly range?: unknown }).range;
+    out.push({
+      id: state.id++,
+      kind: 'rect',
+      position: [Number(re[12]), Number(re[13]), Number(re[14])],
+      direction: [rx / rLen, ry / rLen, rz / rLen],
+      range: r.width * 0.5,
+      ...(typeof rawRange === 'number' && Number.isFinite(rawRange) && rawRange > 0
+        ? { rectRange: rawRange }
+        : {}),
+      rectHalfHeight: [ux / uLen, uy / uLen, uz / uLen, r.height * 0.5],
+      color: [r.color.r, r.color.g, r.color.b],
+      intensity: r.intensity,
+      castShadow: false,
+    });
+  }
+}
+
 export function appendPunctualAndRectLightInputs(
   points: readonly GenericPointLightLike[],
   spots: readonly GenericSpotLightLike[],
@@ -1061,38 +1105,7 @@ export function appendPunctualAndRectLightInputs(
     );
   }
   appendSpotLightInputs(spots, shadowsEnabled, out, state, cameraMask, onInvalidSpotMap);
-  for (let i = 0; i < rects.length && out.length < 48; i++) {
-    const r = rects[i];
-    if (
-      !r ||
-      !isLightInCameraLayer(r as { layers?: { mask: number } }, cameraMask) ||
-      r.intensity <= 0 ||
-      r.width <= 0 ||
-      r.height <= 0
-    ) {
-      continue;
-    }
-    const re = r.matrixWorld.elements;
-    const rx = Number(re[0]);
-    const ry = Number(re[1]);
-    const rz = Number(re[2]);
-    const rLen = Math.hypot(rx, ry, rz) || 1;
-    const ux = Number(re[4]);
-    const uy = Number(re[5]);
-    const uz = Number(re[6]);
-    const uLen = Math.hypot(ux, uy, uz) || 1;
-    out.push({
-      id: state.id++,
-      kind: 'rect',
-      position: [Number(re[12]), Number(re[13]), Number(re[14])],
-      direction: [rx / rLen, ry / rLen, rz / rLen],
-      range: r.width * 0.5,
-      rectHalfHeight: [ux / uLen, uy / uLen, uz / uLen, r.height * 0.5],
-      color: [r.color.r, r.color.g, r.color.b],
-      intensity: r.intensity,
-      castShadow: false,
-    });
-  }
+  appendRectLightInputs(rects, out, state, cameraMask);
 }
 
 export function buildStandardSkylightInput(

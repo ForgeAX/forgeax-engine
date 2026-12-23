@@ -61,12 +61,18 @@ const waterVisibilityPackRoot = resolve(
   rootDir,
   'packages/water/src/scene/__tests__/fixtures/water-mesh-visibility.pack.ts',
 );
-// The tiers fixture and the engine impulse-noise texture its fluid recipe names.
+const waterStockContentPackRoots = [
+  resolve(rootDir, 'packages/engine/content/assets/water/materials.pack.ts'),
+  resolve(rootDir, 'packages/engine/content/assets/water/surface-textures.pack.ts'),
+];
+// The tiers fixture and the engine stock water textures/materials its body & fluid recipe name.
 const waterTiersPackRoots = [
+  ...waterStockContentPackRoots,
   resolve(rootDir, 'packages/engine/src/__tests__/fixtures/water-tiers.pack.ts'),
   resolve(rootDir, 'packages/engine/content/assets/water/impulse-noise.pack.ts'),
 ];
 const surfaceEvidencePackRoots = [
+  ...waterStockContentPackRoots,
   resolve(rootDir, 'templates/game-3d/assets/materials.pack.ts'),
   resolve(rootDir, 'apps/preview/assets/surface-standard-evidence.pack.ts'),
   resolve(rootDir, 'apps/preview/assets/surface-water-splash-material.pack.json'),
@@ -196,6 +202,7 @@ export function createBrowserProject() {
     ['packages/three/src/__tests__/opaque-order.browser.test.ts', []],
     ['packages/three/src/__tests__/targets-environment.browser.test.ts', []],
     ['packages/runtime/src/__tests__/optional-pipeline-library.browser.test.ts', []],
+    ['packages/engine/src/__tests__/water-tiers.browser.test.ts', waterTiersPackRoots],
     [
       'packages/runtime/src/__tests__/surface-standard-lifecycle.browser.test.ts',
       surfaceEvidencePackRoots,
@@ -227,16 +234,18 @@ export function createBrowserProject() {
         browserFixtureInputs(
           rootDir,
           [
-            ...browserVendorMetaRoots,
-            resolve(
-              rootDir,
-              'forgeax-engine-assets/khronos-gltf-samples/Sponza/Sponza.gltf.meta.json',
-            ),
-            ...templatePackRoots,
-            waterVisibilityPackRoot,
-            ...waterTiersPackRoots,
-            ...surfaceEvidencePackRoots,
-            ...previewExternalRoots,
+            ...new Set([
+              ...browserVendorMetaRoots,
+              resolve(
+                rootDir,
+                'forgeax-engine-assets/khronos-gltf-samples/Sponza/Sponza.gltf.meta.json',
+              ),
+              ...templatePackRoots,
+              waterVisibilityPackRoot,
+              ...waterTiersPackRoots,
+              ...surfaceEvidencePackRoots,
+              ...previewExternalRoots,
+            ]),
           ],
           fixtureSources,
         ));

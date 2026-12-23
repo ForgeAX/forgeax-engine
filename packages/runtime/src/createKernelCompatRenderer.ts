@@ -8,6 +8,8 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, Time, type World } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import {
+  ANTIALIAS_NONE,
+  ANTIALIAS_TSR,
   appliedOutputColorSpace,
   Camera,
   DEFAULT_STANDARD_PROFILE,
@@ -607,6 +609,13 @@ export async function createKernelCompatRenderer(
       ),
     );
   const installedFeatures: RenderFeature<unknown>[] = [];
+  // On CPU software/fallback WebGPU adapters (SwiftShader, llvmpipe), full multi-pass
+  // TSR compute shaders take seconds per frame; degrade inherited TSR to NONE while
+  // still honoring explicit Camera.antialias choices and full hardware GPU tier defaults.
+  const effectiveDefaultAntialias = (): number | undefined =>
+    kernelRenderer.isSoftwareAdapter === true && currentProfile.defaultAntialias === ANTIALIAS_TSR
+      ? ANTIALIAS_NONE
+      : currentProfile.defaultAntialias;
   // Device recovery and live profile changes must publish the same inputs as startup.
   const applyRenderingProfile = (explicit: boolean) => {
     if (explicit) {
@@ -614,6 +623,7 @@ export async function createKernelCompatRenderer(
       applyStandardProfileGtao(host, currentProfile, gtaoState);
     }
     host.setQualityBudgets?.(currentProfile.quality);
+    host.setDefaultAntialias?.(effectiveDefaultAntialias());
     if (explicit) host.setGiConfig(currentProfile.gi);
     host.setLightShaftsProfile(currentProfile.lightShafts);
     host.setRoughRefractionEnabled(currentProfile.roughRefraction === true);
@@ -1242,6 +1252,8 @@ export async function createKernelCompatRenderer(
   const dynamicGeometry = createKernelDynamicGeometryController({
     getGeneration: () => deviceGeneration,
     getAttachedWorld: () => attachedWorld,
+    prepareBinding: (world, entity) =>
+      state === 'alive' && host.prepareEntityResources(world, entity),
     getAssets: () => assets,
     getNativeDevice: () => {
       if (state !== 'alive') return undefined;
@@ -1636,7 +1648,11 @@ export async function createKernelCompatRenderer(
       committedExecuted.length > 0
         ? committedExecuted
         : (host.inspectGraph()?.passes.map((p) => p.name) ?? []);
-    const committedAntialias = resolveCameraAntialiasLabel(world, cameraEntityKey);
+    const committedAntialias = resolveCameraAntialiasLabel(
+      world,
+      cameraEntityKey,
+      effectiveDefaultAntialias(),
+    );
     temporalTracker.afterDraw(world, committedAntialias, width, height, cameraEntityKey);
     const committedGpuDriven = isCompatGpuDrivenLane(
       lastRequestedLane,
@@ -2435,7 +2451,7 @@ export async function createKernelCompatRenderer(
     const { renderTargetWorld, isDeferred, forwardState } = opts;
     const activeDrsScale = temporalTracker.resolveDrsScale(
       renderTargetWorld,
-      resolveCameraAntialiasLabel(renderTargetWorld),
+      resolveCameraAntialiasLabel(renderTargetWorld, undefined, effectiveDefaultAntialias()),
     );
     const deferredAo = buildDeferredAoSubmitOption(renderTargetWorld, isDeferred);
     const deferredSsr = isDeferred ? readActiveDeferredSsr(renderTargetWorld) : undefined;
@@ -2743,7 +2759,11 @@ export async function createKernelCompatRenderer(
     cameraEntityKey: number | undefined,
   ): RenderError | undefined => {
     if (world === undefined || currentProfile.renderPath !== 'deferred') return undefined;
-    const antialiasLabel = resolveCameraAntialiasLabel(world, cameraEntityKey);
+    const antialiasLabel = resolveCameraAntialiasLabel(
+      world,
+      cameraEntityKey,
+      effectiveDefaultAntialias(),
+    );
     if (antialiasLabel !== 'msaa' && antialiasLabel !== 'msaa-fxaa') return undefined;
     const error = makeKernelCompatError(
       `Deferred rendering does not support camera.antialias='${antialiasLabel}'`,

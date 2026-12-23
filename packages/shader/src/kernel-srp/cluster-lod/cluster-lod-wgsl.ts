@@ -48,6 +48,7 @@ export interface ClusterLodBatchUniformInput {
   readonly outputStrideU32: number;
   readonly debugTriStride: number;
   readonly emitDebugMeta: boolean;
+  readonly pooledIndices?: boolean | undefined;
   readonly visibleRecordStride?: number | undefined;
 }
 
@@ -115,7 +116,8 @@ export function packClusterLodBatchUniform(
   u32[4] = Math.max(4, input.outputStrideU32 | 0) >>> 0;
   u32[5] = Math.max(0, input.debugTriStride | 0) >>> 0;
   u32[6] = input.emitDebugMeta ? 1 : 0;
-  u32[7] = Math.max(0, (input.visibleRecordStride ?? 0) | 0) >>> 0;
+  // Bit 31 is free: the binding must fit at least four bytes per visible record.
+  u32[7] = (input.visibleRecordStride ?? 0) | (input.pooledIndices ? 0x80000000 : 0);
   return bytes;
 }
 
@@ -217,6 +219,41 @@ export function projectClusterLodSphereCpu(
   return [sMin, sMax];
 }
 
+const WGSL_CLUSTER_RECORD = /* wgsl */ `
+struct ClusterLodCluster {
+  producer: u32,
+  consumer: u32,
+  firstIndex: u32,
+  indexCount: u32,
+  bounds: vec4<f32>,
+}
+`;
+
+// Scalar fields give array elements a 12-byte stride. A vec3 would still stride by 16.
+const WGSL_DEBUG_TRIANGLE = /* wgsl */ `
+struct DebugTriangle {
+  clusterPlusOne: u32,
+  localAndLevel: u32,
+  errorBits: u32,
+}
+`;
+
+export const WGSL_DEBUG_TRIANGLE_WRITER = /* wgsl */ `
+${WGSL_DEBUG_TRIANGLE}
+@group(0) @binding(8) var<storage, read_write> s_debug_tris: array<DebugTriangle>;
+
+fn writeDebugSpan(inst: u32, tri_base: u32, count: u32, first_tri: u32, cid: u32, level: u32, ratio: f32) {
+  let base = inst * u_batch.debugTriStride;
+  for (var t = 0u; t < count; t++) {
+    let local = tri_base + t;
+    if (local < u_batch.debugTriStride && base + local < arrayLength(&s_debug_tris)) {
+      let packed = ((first_tri + t) << 16u) | (level & 0xFFFFu);
+      s_debug_tris[base + local] = DebugTriangle(cid + 1u, packed, bitcast<u32>(ratio));
+    }
+  }
+}
+`;
+
 export const CLUSTER_LOD_WGSL_COMMON_HELPERS = /* wgsl */ `
 struct ClusterLodSelectUniform {
   worldMatrix: mat4x4<f32>,
@@ -252,13 +289,7 @@ struct ClusterLodGroup {
   flags: u32,
 }
 
-struct ClusterLodCluster {
-  producer: u32,
-  consumer: u32,
-  firstIndex: u32,
-  indexCount: u32,
-  bounds: vec4<f32>,
-}
+${WGSL_CLUSTER_RECORD}
 
 struct ClusterLodCountersAtomic {
   used: atomic<u32>,
@@ -544,7 +575,7 @@ export function buildClusterLodEmitWgsl(): string {
 @group(0) @binding(5) var<storage, read> s_accept: array<u32>;
 @group(0) @binding(6) var<storage, read_write> s_counters: array<ClusterLodCountersAtomic>;
 @group(0) @binding(7) var<storage, read_write> s_dst_indices: array<u32>;
-@group(0) @binding(8) var<storage, read_write> s_debug_tris: array<vec4<u32>>;
+${WGSL_DEBUG_TRIANGLE_WRITER}
 ${WGSL_CLUSTER_MATERIAL_SPAN_HELPER}
 
 // Each of the four leaders owns one reservation and its optional debug metadata.
@@ -616,7 +647,6 @@ fn reserveClusterSpan(inst: u32, cid: u32) -> vec3<u32> {
 
     var lod_level = 0u;
     var err_ratio = 0.0;
-    var group_vis_id = c.producer;
     if (c.producer > 0u && c.producer - 1u < arrayLength(&s_groups)) {
       let gp = s_groups[c.producer - 1u];
       let raw_lvl = gp.flags & 0xFFFFu;
@@ -639,7 +669,6 @@ fn reserveClusterSpan(inst: u32, cid: u32) -> vec3<u32> {
       );
       err_ratio = 0.22 + 0.78 * raw_ratio;
     } else {
-      group_vis_id = (c.consumer & 0x7FFFFu) | 0x80000u;
       if (c.consumer > 0u && c.consumer - 1u < arrayLength(&s_groups)) {
         let gc = s_groups[c.consumer - 1u];
         let sc_c = projectClusterLodSphere(
@@ -658,20 +687,7 @@ fn reserveClusterSpan(inst: u32, cid: u32) -> vec3<u32> {
         }
       }
     }
-    let dbg_base = inst * u_batch.debugTriStride;
-    let tri_base = local_first / 3u;
-    let tri_count = count / 3u;
-    let first_tri = (src_first - c.firstIndex) / 3u;
-    let tri_meta = vec4<u32>(cid + 1u, group_vis_id, lod_level, bitcast<u32>(err_ratio));
-    for (var t = 0u; t < tri_count; t = t + 1u) {
-      let local_tri = tri_base + t;
-      let dst_tri = dbg_base + local_tri;
-      if (local_tri < u_batch.debugTriStride && dst_tri < arrayLength(&s_debug_tris)) {
-        // Keep the cluster-local index across material slices and atomic output reservations.
-        let level_and_tri = (tri_meta.z & 0xFFFFu) | ((first_tri + t) << 16u);
-        s_debug_tris[dst_tri] = vec4<u32>(tri_meta.xy, level_and_tri, tri_meta.w);
-      }
-    }
+    writeDebugSpan(inst, local_first / 3u, count / 3u, (src_first - c.firstIndex) / 3u, cid, lod_level, err_ratio);
   }
   return vec3<u32>(src_first, out_base + local_first, count);
 }
@@ -753,7 +769,10 @@ fn cs_cluster_lod_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sel_count = select(0u, cnt.used, ok);
   let fb_count = select(sel.drawParamsU.y, 0u, ok);
   let fb_first = sel.drawParamsU.z >> 1u;
-  let first_idx = inst * u_batch.outputStrideU32;
+  var first_idx = inst * u_batch.outputStrideU32;
+  if ((u_batch.pad0 & 0x80000000u) != 0u) {
+    first_idx = s_counters[u_batch.batchSize + inst].used;
+  }
   s_draws[inst * 2u] = ClusterLodIndirectDraw(sel_count, 1u, first_idx, 0, 0u);
   s_draws[inst * 2u + 1u] = ClusterLodIndirectDraw(fb_count, 1u, fb_first, 0, 0u);
 }
@@ -774,12 +793,18 @@ export const CLUSTER_LOD_DEBUG_RASTER_BGL: readonly KernelBindGroupLayoutEntry[]
   { binding: 4, visibility: GPU_STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
   {
     binding: 5,
-    visibility: GPU_STAGE_VERTEX | GPU_STAGE_FRAGMENT,
+    visibility: GPU_STAGE_VERTEX,
     buffer: { type: 'read-only-storage' },
   },
+  { binding: 6, visibility: GPU_STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
 ];
 
-export function buildClusterLodDebugRasterWgsl(): string {
+export const CLUSTER_LOD_DEBUG_HIT_BGL: readonly KernelBindGroupLayoutEntry[] = [
+  ...CLUSTER_LOD_DEBUG_RASTER_BGL,
+  { binding: 7, visibility: GPU_STAGE_FRAGMENT, texture: { sampleType: 'uint' } },
+];
+
+export function buildClusterLodDebugRasterWgsl(checkHit = false): string {
   return /* wgsl */ `${KERNEL_STANDARD_VIEW_UNIFORM}
 ${KERNEL_SCENE_OBJECT}
 
@@ -790,8 +815,8 @@ struct ClusterLodDebugRasterUniform {
   maxLodLevel: u32,
   firstIndex: u32,
   firstDebugTri: u32,
-  pad0: u32,
-  pad1: u32,
+  hitRow: u32,
+  hierarchy: u32,
 }
 
 @group(0) @binding(0) var<uniform> u_view: ViewUniform;
@@ -799,9 +824,15 @@ struct ClusterLodDebugRasterUniform {
 @group(0) @binding(2) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(0) @binding(3) var<storage, read> s_vertex_words: array<u32>;
 @group(0) @binding(4) var<storage, read> s_index_words: array<u32>;
-@group(0) @binding(5) var<storage, read> s_debug_tris: array<vec4<u32>>;
+${WGSL_DEBUG_TRIANGLE}
+${WGSL_CLUSTER_RECORD}
+@group(0) @binding(5) var<storage, read> s_debug_tris: array<DebugTriangle>;
+@group(0) @binding(6) var<storage, read> s_source_clusters: array<ClusterLodCluster>;
+
+${checkHit ? '@group(0) @binding(7) var t_hit: texture_2d<u32>;' : ''}
 
 struct VsOut {
+  ${checkHit ? '@location(1) @interpolate(flat) hit: vec2<u32>,' : ''}
   @builtin(position) clipPos: vec4<f32>,
   @location(0) @interpolate(flat) tri_meta: vec4<u32>,
 }
@@ -835,19 +866,24 @@ fn vs_cluster_lod_debug(@builtin(vertex_index) vid: u32) -> VsOut {
   out.clipPos = u_view.view_proj * (world * vec4<f32>(pos, 1.0));
 
   let local_tri = (vid - u_draw.firstIndex) / 3u;
+  ${checkHit ? 'out.hit = vec2<u32>(u_draw.hitRow, local_tri);' : ''}
   let dbg_idx = u_draw.firstDebugTri + local_tri;
   if (u_draw.isFallbackDraw != 0u) {
     out.tri_meta = vec4<u32>(0xFFFF0000u | (local_tri & 0xFFFFu), 0u, 0u, bitcast<u32>(1.25));
   } else if (dbg_idx < arrayLength(&s_debug_tris)) {
     let m = s_debug_tris[dbg_idx];
+    let source = s_source_clusters[m.clusterPlusOne - 1u];
+    // Flat selection tags leaf clusters by consumer. Hierarchy records carry producer zero.
+    let group_id = select(source.producer, (source.consumer & 0x7FFFFu) | 0x80000u,
+      source.producer == 0u && u_draw.hierarchy == 0u);
     let row_tag = (u_draw.sceneRow & 0xFFFu) << 20u;
     out.tri_meta = vec4<u32>(
       // Keep the full asset-local cluster ordinal. The group word carries
       // the scene tag for instance contours only.
-      m.x,
-      row_tag | (m.y & 0xFFFFFu),
-      (m.z & 0xFFFFu) | ((u_draw.maxLodLevel & 0xFFFFu) << 16u),
-      m.w,
+      m.clusterPlusOne,
+      row_tag | (group_id & 0xFFFFFu),
+      (m.localAndLevel & 0xFFFFu) | ((u_draw.maxLodLevel & 0xFFFFu) << 16u),
+      m.errorBits,
     );
   } else {
     out.tri_meta = vec4<u32>(1u, 0u, 0u, 0u);
@@ -857,6 +893,14 @@ fn vs_cluster_lod_debug(@builtin(vertex_index) vid: u32) -> VsOut {
 
 @fragment
 fn fs_cluster_lod_debug(in: VsOut) -> @location(0) vec4<u32> {
+  ${
+    checkHit
+      ? `
+  // Depth bias may admit another surface. Only the actual raster winner owns this ID.
+  let hit = textureLoad(t_hit, vec2<i32>(in.clipPos.xy), 0).xy;
+  if (hit.x == 0u || any(hit != in.hit)) { discard; }`
+      : ''
+  }
   return in.tri_meta;
 }
 `;
@@ -891,7 +935,7 @@ struct ClusterVisUniform {
 @group(0) @binding(4) var t_vis_mask: texture_2d<u32>;
 @group(0) @binding(5) var t_cluster_vis: texture_2d<u32>;
 @group(0) @binding(6) var t_routing_id: texture_2d<u32>;
-${clusterTriangles ? '@group(0) @binding(7) var<storage, read> s_triangles: array<vec4<u32>>;' : ''}
+${clusterTriangles ? `${WGSL_DEBUG_TRIANGLE}@group(0) @binding(7) var<storage, read> s_triangles: array<DebugTriangle>;` : ''}
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -1121,7 +1165,7 @@ fn eval_single_mode(sub_mode: u32, px: vec2<i32>, step_px: i32) -> vec3<f32> {
       if (row < u_cv.rowCount && hit.y < u_cv.stride) {
         let idx = u_cv.firstMeta + row * u_cv.stride + hit.y;
         if (idx < arrayLength(&s_triangles)) {
-          tri_index = s_triangles[idx].z >> 16u;
+          tri_index = s_triangles[idx].localAndLevel >> 16u;
         }
       }`
           : ''

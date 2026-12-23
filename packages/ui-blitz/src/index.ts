@@ -59,7 +59,7 @@ export interface NativeUiDocumentBinding {
 
 export interface BlitzUiOptions {
   readonly wasm?: UiWasmHost;
-  /** Optional native N-API `NativeUiDocument` class (Zero-WASM across all 4 native platforms). */
+  /** Document class supplied by the native host or the already initialized, linked WASM module. */
   readonly native?: NativeUiDocumentBinding;
   /** Optional native N-API `NativeCanvas2D` constructor for first-class `<canvas>` elements inside Blitz. */
   readonly nativeCanvas?: NativeCanvas2DConstructor;
@@ -788,6 +788,8 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
     ) as unknown as BlitzCoreDoc;
   }
   const clockGate = createFrameClockGate(core);
+  let lastPaintKernel: unknown;
+  let lastPaintTexture: number | undefined;
   const resources = new BlitzResources(core, options.resources);
   let dom: BlitzDocument;
   try {
@@ -809,6 +811,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    lastPaintKernel = undefined;
     resizeObservers.dispose();
     for (const st of promotedState.values()) {
       try {
@@ -912,6 +915,13 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       revision: number,
       backdrop = false,
     ): boolean {
+      const linked = targetKernel as
+        | { paintBlitzUi?: (doc: unknown, id: number, reset: boolean) => boolean }
+        | undefined;
+      const reset =
+        linked?.paintBlitzUi !== undefined &&
+        (targetKernel !== lastPaintKernel || texId !== lastPaintTexture);
+      if (reset) clockGate.markDirty();
       clockGate.recordFrameClock(dom, 'paintIntoKernel', timeMs);
       dom.syncCanvases();
       resizeObservers.flush();
@@ -931,6 +941,14 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
         };
         if (typeof k.paint_into_kernel === 'function') {
           return k.paint_into_kernel(targetKernel, texId, revision, backdrop);
+        }
+        if (linked?.paintBlitzUi) {
+          const queued = linked.paintBlitzUi(kernel, texId, reset);
+          if (queued) {
+            lastPaintKernel = targetKernel;
+            lastPaintTexture = texId;
+          }
+          return queued;
         }
         return false;
       });

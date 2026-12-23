@@ -20,6 +20,7 @@ import { cloudMaterialDecoder, cloudMaterialKind } from '../authoring/assets';
 import type { CloudMaterialAsset } from '../contracts';
 import type { ExtractedCloudLayer } from '../extract';
 import { type CloudKernelFeatureHandle, createCloudKernelFeature } from '../kernel-feature';
+import { extractSkyShDcLuminance } from '../lighting/environment';
 import {
   type CloudSyncStatus,
   createCloudFeatureSyncer,
@@ -27,14 +28,18 @@ import {
   type SurfaceDynamicInputStats,
 } from './index';
 /**
- * Matches UE 5.9 `VolumetricCloud.usf` (`GetSkySHDiffuseSimple(float3(0, 0, 0))`):
- * when SkyAtmosphere is absent, clouds sample the isotropic SH diffuse DC term from
- * the bound Skylight cubemap, falling back to hemisphere Skylight radiance.
+ * Matches UE 5.9 `VolumetricCloud.usf:738` (`GetSkySHDiffuseSimple(float3(0, 0, 0))`) and
+ * `ReflectionEnvironment.cpp:740-768`: when `SkyAtmosphere` is absent, clouds sample the
+ * rotation-invariant isotropic SH L0 DC luminance (`sh[c*4+3] + sh[(3+c)*4+2] / 3`) from
+ * the bound Skylight equirect/cubemap (plus any additive `ambientIrradiance / PI` decoded
+ * onto `skylight` for a specified-equirect Skylight), falling back to hemisphere Skylight
+ * average radiance when no cubemap SH is bound.
  */
 export function resolveCloudSkyRadiance(
   envBinding:
     | {
         readonly envSkySh?: Float32Array | undefined;
+        readonly envCubeSource?: 'physical-atmosphere' | 'specified-equirect' | undefined;
         readonly envCubeIntensity?: number | undefined;
         readonly envCubeTint?: readonly [number, number, number] | undefined;
       }
@@ -47,14 +52,21 @@ export function resolveCloudSkyRadiance(
       }
     | undefined,
 ): readonly [number, number, number] | undefined {
-  const sh = envBinding?.envSkySh;
+  const shDc = extractSkyShDcLuminance(envBinding?.envSkySh);
   const cubeIntensity = envBinding?.envCubeIntensity ?? 0;
-  if (sh !== undefined && sh.length >= 12 && cubeIntensity > 0) {
+  if (shDc !== undefined && cubeIntensity > 0) {
     const tint = envBinding?.envCubeTint ?? [1, 1, 1];
+    const addAmb =
+      envBinding?.envCubeSource === 'specified-equirect' &&
+      skylight !== undefined &&
+      (skylight.intensity ?? 0) > 0 &&
+      skylight.skyColor !== undefined;
+    const ambScale = addAmb ? (skylight.intensity ?? 0) : 0;
+    const ambColor = addAmb ? skylight.skyColor : undefined;
     return [
-      Math.max(0, sh[3] ?? 0) * tint[0] * cubeIntensity,
-      Math.max(0, sh[7] ?? 0) * tint[1] * cubeIntensity,
-      Math.max(0, sh[11] ?? 0) * tint[2] * cubeIntensity,
+      shDc[0] * tint[0] * cubeIntensity + (ambColor?.[0] ?? 0) * ambScale,
+      shDc[1] * tint[1] * cubeIntensity + (ambColor?.[1] ?? 0) * ambScale,
+      shDc[2] * tint[2] * cubeIntensity + (ambColor?.[2] ?? 0) * ambScale,
     ];
   }
   const intensity = skylight?.intensity ?? 0;
@@ -77,6 +89,7 @@ export interface CloudHostHooks {
   readonly hdrFormat: GPUTextureFormat;
   ensureHistoryPool(): TemporalHistoryPool;
   getAtmosphere(): AtmosphereSkyKernelFeatureHandle | undefined;
+  getVolumetricFog?(): { setCloudShadowSource?(src: unknown): void } | undefined;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
   onOwnedDisposer(name: string, dispose: () => void): void;
 }
@@ -246,10 +259,12 @@ export class CloudHostDriver {
     this.layer = handle;
     this.hooks.getAtmosphere()?.setCloudShadowSource(handle.atmosphereShadow);
     this.hooks.getAtmosphere()?.setCloudSkyCaptureSource?.(handle.skyCapture);
+    this.hooks.getVolumetricFog?.()?.setCloudShadowSource?.(handle.atmosphereShadow);
     this.hooks.onOwnedDisposer(handle.feature.name, () => {
       this.hooks.renderer.setCloudShadowSource(undefined);
       this.hooks.getAtmosphere()?.setCloudShadowSource(undefined);
       this.hooks.getAtmosphere()?.setCloudSkyCaptureSource?.(undefined);
+      this.hooks.getVolumetricFog?.()?.setCloudShadowSource?.(undefined);
       this.layer = undefined;
       handle.dispose();
     });

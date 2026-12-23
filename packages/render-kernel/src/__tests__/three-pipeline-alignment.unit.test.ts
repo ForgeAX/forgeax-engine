@@ -568,22 +568,25 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     }
   });
 
-  it('rejects retired kernel.smaa explicitly, runs custom post/after-tonemap hooks, and places debug lines before barrel distortion', () => {
-    const retiredSmaa: KernelRenderFeature<KernelStandardPipelineFrame> = {
-      name: 'kernel.smaa',
-      stage: 'after-tonemap',
-      install() {
-        return ok(undefined);
-      },
-    };
-    const rejectedSmaa = compileKernelRenderPipeline(
+  it('runs kernel.smaa and custom post/after-tonemap hooks, and places debug lines before barrel distortion', () => {
+    const smaaStub = makeColorReplaceFeature(
+      'kernel.smaa',
+      'after-tonemap',
+      'kernel.smaa.blend-pass',
+    );
+    const compiledSmaa = compileKernelRenderPipeline(
       createKernelStandardPipeline(baseTopology({ hasDebugLines: true })),
-      [retiredSmaa],
+      [smaaStub],
       { surfaceSize: { width: 128, height: 128 } },
     );
-    expect(rejectedSmaa.ok).toBe(false);
-    if (!rejectedSmaa.ok) {
-      expect(rejectedSmaa.error.code).toBe('kernel-capability-unsupported');
+    expect(compiledSmaa.ok).toBe(true);
+    if (compiledSmaa.ok) {
+      const smaaPasses = compiledSmaa.value.inspect().passes.map((p) => p.name);
+      expect(smaaPasses).toContain('standard-grade');
+      expect(smaaPasses).toContain('kernel.smaa.blend-pass');
+      expect(smaaPasses.indexOf('standard-grade')).toBeLessThan(
+        smaaPasses.indexOf('kernel.smaa.blend-pass'),
+      );
     }
 
     const customOverlayStub = makeColorReplaceFeature(

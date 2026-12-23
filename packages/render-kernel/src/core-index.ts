@@ -477,20 +477,23 @@ export * from './pipeline/features/lumen-hwrt-feature.js';
 export * from './pipeline/features/morph-geometry-feature.js';
 export * from './pipeline/features/occlusion-cull-feature.js';
 export * from './pipeline/features/oit-composite-feature.js';
+export * from './pipeline/features/outline-feature.js';
 export * from './pipeline/features/planar-reflection-feature.js';
 export * from './pipeline/features/points-lines-feature.js';
 export * from './pipeline/features/projected-decal-feature.js';
 export * from './pipeline/features/scene-velocity-feature.js';
+export * from './pipeline/features/smaa-feature.js';
+export * from './pipeline/features/smaa-lut.js';
 export * from './pipeline/features/ssgi-feature.js';
 export * from './pipeline/features/stereo-composite-feature.js';
 export * from './pipeline/features/subsurface-scatter-feature.js';
 export * from './pipeline/features/taa-feature.js';
 export * from './pipeline/features/tsr-feature.js';
 export * from './pipeline/features/vfx-feature.js';
-export * from './pipeline/features/water-advanced-feature.js';
 export {
   buildKernel4BglCustomCardCaptureWgsl,
   buildKernel4BglCustomDeferredGbufferWgsl,
+  buildKernel4BglCustomFrontLayerPrepassWgsl,
   buildKernel4BglCustomGBufferWgsl,
   buildKernel4BglCustomShadowCasterWgsl,
   buildKernel4BglCustomShadowWgsl,

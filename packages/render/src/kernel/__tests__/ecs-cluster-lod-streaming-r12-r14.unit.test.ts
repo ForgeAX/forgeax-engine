@@ -1,6 +1,7 @@
 import {
   deriveVertexLayoutProjectionFromMask,
   meshAttributeLayout,
+  withVertexColors,
 } from '@forgeax/engine-geometry';
 import { buildClusterLod, createTwoToneGabledHouseMesh } from '@forgeax/engine-import';
 import {
@@ -435,4 +436,72 @@ describe('VG07 R12–R14 unit regressions (dynamic multi-material ranges, tight-
     expect(p0Rejected?.gpuUploadCompleted).toBe(false);
     expect(p0Rejected?.uploadFailureCount).toBe(1);
   });
+
+  it('admits and streams 64-byte vertex-colored multi-material FXCR root packs without stride corruption', async () => {
+    const baseHouse = createTwoToneGabledHouseMesh({
+      gridSegments: 10,
+      halfWidth: 1.5,
+      halfLength: 1.4,
+      eaveHeight: 1.8,
+      ridgeHeight: 3.1,
+    });
+    const baseVertCount = baseHouse.vertices.byteLength / 48;
+    const rgba = new Float32Array(baseVertCount * 4);
+    for (let i = 0; i < baseVertCount; i++) {
+      rgba[i * 4] = 0.8;
+      rgba[i * 4 + 1] = 0.55;
+      rgba[i * 4 + 2] = 0.35;
+      rgba[i * 4 + 3] = 1;
+    }
+    const coloredHouse = withVertexColors(baseHouse, rgba).unwrap();
+    const built = buildClusterLod(coloredHouse, {
+      sourceKey: 'colored-house',
+      allowMultiMaterial: true,
+    }).unwrap();
+    const pkg = buildClusterLodStreamingPackage(built.asset, { targetDetailPages: 2 });
+    expect(pkg.rootPack.vertexStrideBytes).toBe(64);
+    expect(pkg.detailPageBlobs.length).toBeGreaterThanOrEqual(1);
+
+    const root = decodeClusterLodRootPack(pkg.rootPackBytes).unwrap();
+    const layout64 = deriveVertexLayoutProjectionFromMask(15 | (1 << 13)).unwrap();
+    const template: MeshAsset = {
+      kind: 'mesh',
+      materialSlots: [...coloredHouse.materialSlots],
+      attributes: meshAttributeLayout(layout64),
+      attributeStorage: 'interleaved',
+      vertices: new Float32Array(root.rootVertexBytes.slice().buffer),
+      indices: (root.rootFallbackIndices ?? root.rootIndices).slice(),
+      clusterLodRootPack: pkg.rootPackBytes,
+      aabb: Float32Array.of(...root.boundsMin, ...root.boundsMax),
+      submeshes: (
+        root.rootFallbackSubmeshes ?? [
+          { firstIndex: 0, indexCount: root.rootIndexCount, materialSlot: 0 },
+        ]
+      ).map((s) => ({
+        indexOffset: s.firstIndex,
+        indexCount: s.indexCount,
+        materialSlot: s.materialSlot,
+        topology: 'triangle-list' as const,
+        vertexCount: root.rootVertexCount,
+      })),
+    };
+
+    const env = createMockStreamingEnv();
+    const admitted = env.controller.admitMeshRootPack(42, pkg.rootPackBytes, template, true);
+    expect(admitted).toBeDefined();
+    expect(admitted?.syntheticRootAsset.attributes.color).toBeDefined();
+    expect(env.controller.getAssetDiagnostics(42)?.publishedGeneration).toBeGreaterThanOrEqual(1);
+
+    env.controller.registerPageFetcher(42, async ({ pageId }) => {
+      const blob = pkg.detailPageBlobs[pageId];
+      if (!blob) throw new Error(`missing page ${pageId}`);
+      return blob.slice();
+    });
+    const reqs = pkg.detailPageBlobs.map((_, pageId) => env.controller.requestPage(42, pageId));
+    expect(await Promise.all(reqs.map((r) => r.confirmed))).toEqual(reqs.map(() => true));
+    env.controller.prepareBeforeWorldSync();
+    expect(await Promise.all(reqs.map((r) => r.uploaded))).toEqual(reqs.map(() => true));
+    expect(env.controller.getAssetDiagnostics(42)?.residentPageIds).toContain(0);
+    expect(env.controller.getAssetDiagnostics(42)?.expandedGroupCount).toBeGreaterThan(0);
+  }, 30_000);
 });

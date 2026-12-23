@@ -205,6 +205,8 @@ fn evalPunctualBodyLobes(
   colorTimesIntensity : vec3<f32>,
   attenuation         : f32,
   surface             : DirectSurface,
+  toLight             : vec3<f32>,
+  lightSource         : vec4<f32>,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -260,7 +262,12 @@ fn evalPunctualBodyLobes(
 #endif
 #ifdef CLEARCOAT_AVAILABLE
   if (surface.ms.clearcoat.factor > 0.0) {
-    let cc = evaluateClearcoatDirect(surface.ms.clearcoat, surface.viewDir, source.l, source.energy);
+    // UE 5.9 ClearCoatBxDF (ShadingModels.ush:394-424): evaluate the area-light
+    // representative point and energy normalization for clearcoat's own normal & alpha.
+    let ccSource = punctualSpecularSource(
+      l, toLight, lightSource, surface.ms.clearcoat.normal, surface.viewDir, surface.ms.clearcoat.alpha,
+    );
+    let cc = evaluateClearcoatDirect(surface.ms.clearcoat, surface.viewDir, ccSource.l, ccSource.energy);
     scatter = scatter * cc.baseScale;
     diffuseLit = diffuseLit * cc.baseScale;
     specularLit = specularLit * cc.baseScale + colorTimesIntensity * (attenuation * cc.coatSpecular);
@@ -331,6 +338,7 @@ fn evalDirectionalSlotLobes(
 ) -> DirectLobes {
   let l = normalize(-lightDir);
   return evalPunctualBodyLobes(l, PunctualSpecularSource(l, 1.0), colorTimesIntensity, 1.0, surface,
+    vec3<f32>(0.0), vec4<f32>(0.0),
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -356,7 +364,7 @@ fn evalPointLobes(
   let attenuation = evalDistanceAttenuation(dSquared, invRangeSquared, decay, 1e-4);
   return evalPunctualBodyLobes(
     l, punctualSpecularSource(l, toLight, source, surface.normal, surface.viewDir, surface.alphaSq),
-    colorTimesIntensity, attenuation, surface,
+    colorTimesIntensity, attenuation, surface, toLight, source,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -529,7 +537,7 @@ fn evalSpotLobes(
   let attenuation = evalDistanceAttenuation(dSquared, invRangeSquared, decay, 1e-4);
   let body = evalPunctualBodyLobes(
     l, punctualSpecularSource(l, toLight, source, surface.normal, surface.viewDir, surface.alphaSq),
-    colorTimesIntensity, attenuation, surface,
+    colorTimesIntensity, attenuation, surface, toLight, source,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif

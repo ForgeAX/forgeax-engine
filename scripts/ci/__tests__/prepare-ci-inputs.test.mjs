@@ -17,6 +17,7 @@ import { resolveAsset } from '../../../packages/render-wasm/scripts/content-key.
 import { verifyProvenance } from '../../../packages/render-wasm/scripts/provenance.mjs';
 import { runnerResources, shaderProducerHeapSize } from '../../lib/runner-resources.mjs';
 import { main, prepareInputs, sourceAppBuilds } from '../prepare-ci-inputs.mjs';
+import { linkedCompilerFixture } from './fixtures/native-compiler.mjs';
 
 for (const coreState of ['absent', 'timeout', 'wrong-shared-fingerprint']) {
   for (const mode of ['auto', 'split']) {
@@ -478,6 +479,7 @@ for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {
       put(join(destination, 'render_wasm_bg.wasm'), wasm);
       put(join(destination, 'render_wasm.js'), coreGlue);
       put(join(destination, 'provenance.json'), JSON.stringify(coreProvenance));
+      linkedCompilerFixture(put, destination, coreProvenance, wasm, coreGlue);
       put(rawGlue, coreGlue);
       await verifyProvenance({ pkgDirectory: destination });
       assert.equal(coreProvenance.sourceContentKey, provenance.sourceContentKey);
@@ -491,6 +493,7 @@ for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {
         provenance.compilerFingerprint = fingerprint(provenance);
       }
       put(join(compiler, 'provenance.json'), JSON.stringify(provenance));
+      linkedCompilerFixture(put, compiler, provenance, wasm, glue);
       let stage;
       let recovered = false;
       const preparation = main(

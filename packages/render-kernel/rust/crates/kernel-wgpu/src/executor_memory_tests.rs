@@ -753,6 +753,50 @@ fn fs_main() -> @location(0) vec4<f32> {
     );
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn pure_pool_retirement_runs_at_dispatch_but_new_allocations_still_pre_reclaim() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    if exec.backend_name.eq_ignore_ascii_case("gl") {
+        return;
+    }
+    let ensure = |slot| {
+        [
+            (7 << 16) | u32::from(PHYS_ENSURE_POOL_TEX),
+            slot,
+            1 | (1 << 8), // RGBA8, single sample
+            512,
+            512,
+            4 | (1 << 16), // four layers, one mip
+            0x14,
+        ]
+    };
+    let retire = |slot| [(2 << 16) | u32::from(PHYS_RETIRE_POOL_TEX), slot];
+    let bytes = 512 * 512 * 4 * 4;
+    let initial = [ensure(1), ensure(2)].concat();
+    exec.execute_physical_stream(&initial, &[]).unwrap();
+    assert_eq!(exec.pool_memory_bytes(), 2 * bytes);
+
+    // ENSURE for a compatible live slot does not require any new allocation.
+    let idle = [&ensure(1)[..], &retire(2)[..]].concat();
+    assert_eq!(exec.pre_reclaim_resizing_pool_textures(&idle), (0, 0));
+    assert_eq!(exec.pool_memory_bytes(), 2 * bytes);
+    exec.execute_physical_stream(&idle, &[]).unwrap();
+    assert_eq!(exec.pool_memory_bytes(), bytes);
+    assert!(exec.pool_textures.contains_key(&1));
+    assert!(!exec.pool_textures.contains_key(&2));
+
+    // A fresh slot can overlap the old allocation even without an in-place resize.
+    let mixed = [&ensure(3)[..], &retire(1)[..]].concat();
+    assert_eq!(exec.pre_reclaim_resizing_pool_textures(&mixed), (1, bytes));
+    assert_eq!(exec.pool_memory_bytes(), 0);
+    exec.execute_physical_stream(&mixed, &[]).unwrap();
+    assert_eq!(exec.pool_memory_bytes(), bytes);
+    assert!(exec.pool_textures.contains_key(&3));
+}
+
 #[test]
 fn pre_reclaim_resizing_pool_textures_frees_old_slots_before_realloc_and_skips_steady_frames() {
     let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {

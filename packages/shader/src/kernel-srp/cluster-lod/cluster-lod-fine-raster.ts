@@ -1,5 +1,8 @@
 import { CLUSTER_LOD_VISIBLE_RECORD_BYTES } from './cluster-lod-hierarchy.js';
-import { CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES } from './cluster-lod-types.js';
+import {
+  CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES,
+  type ClusterLodAssetTables,
+} from './cluster-lod-types.js';
 
 /** One fixed, opaque, rigid bin. Reuse the selected hierarchy table before any HZB partition. */
 export interface ClusterRasterInput {
@@ -37,6 +40,30 @@ const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 const MIN_PIXELS_PER_EDGE_HW = 32;
 const RASTER_BOUNDS_BYTES = 28;
 
+/**
+ * Check decoded static tables before allocating raster resources. Keep the
+ * original paired hardware draws on rejection. Only the decoder verifies the
+ * contents against the final geometry. Availability does not authorize compute.
+ */
+export function classifyClusterRasterBounds(
+  tables: Pick<ClusterLodAssetTables, 'clusterCount' | 'rasterBoundsBytes'>,
+):
+  | 'available'
+  | 'hardware-missing-bounds'
+  | 'hardware-invalid-bounds-size'
+  | 'hardware-bounds-over-budget' {
+  const { clusterCount, rasterBoundsBytes } = tables;
+  if (!rasterBoundsBytes) return 'hardware-missing-bounds';
+  if (
+    !positive(clusterCount) ||
+    rasterBoundsBytes.byteLength !== clusterCount * RASTER_BOUNDS_BYTES
+  )
+    return 'hardware-invalid-bounds-size';
+  return rasterBoundsBytes.byteLength > CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES
+    ? 'hardware-bounds-over-budget'
+    : 'available';
+}
+
 function validView(input: ClusterRasterInput): boolean {
   return (
     positive(input.width) &&
@@ -65,10 +92,8 @@ function validTables(input: ClusterRasterInput, slots: number): boolean {
     input.batchSize <= 65535 &&
     positive(input.visibleRecordStride) &&
     Math.ceil(input.visibleRecordStride / 64) <= 65535 &&
-    positive(input.clusterCount) &&
     input.visibleRecordStride <= input.clusterCount &&
-    input.rasterBoundsBytes?.byteLength === input.clusterCount * RASTER_BOUNDS_BYTES &&
-    input.rasterBoundsBytes.byteLength <= CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES &&
+    classifyClusterRasterBounds(input) === 'available' &&
     slots * CLUSTER_LOD_VISIBLE_RECORD_BYTES <= CLUSTER_LOD_MAX_BATCH_BUFFER_BYTES &&
     Number.isSafeInteger(input.firstVisible) &&
     input.firstVisible >= 0 &&

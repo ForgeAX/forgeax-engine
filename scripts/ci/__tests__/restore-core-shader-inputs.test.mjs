@@ -22,7 +22,11 @@ import {
 } from '../../lib/shared-build-cache.mjs';
 import * as coreInputs from '../restore-core-shader-inputs.mjs';
 import { coreBaseShaderDirectory, restoreCoreBaseShader } from '../restore-core-shader-inputs.mjs';
-import { nativeBundle, nativeFingerprint } from './fixtures/native-compiler.mjs';
+import {
+  linkedCompilerFixture,
+  nativeBundle,
+  nativeFingerprint,
+} from './fixtures/native-compiler.mjs';
 
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'forgeax-core-base-admission-'));
@@ -318,6 +322,7 @@ for (const mutation of ['none', 'revision', 'source', 'wasm', 'glue', 'fingerpri
       const { artifactBytes, glueBytes, ...identity } = facts;
       facts.compilerFingerprint = `sha256-${hash(JSON.stringify(identity))}`;
       if (mutation === 'fingerprint') facts.compilerFingerprint = 'invalid';
+      linkedCompilerFixture(f.write, pkg, facts, wasm, glue);
       f.write(join(pkg, 'provenance.json'), JSON.stringify(facts));
       f.write(join(pkg, 'render_wasm_bg.wasm'), mutation === 'wasm' ? 'tampered' : wasm);
       f.write(join(pkg, 'render_wasm.js'), mutation === 'glue' ? 'tampered' : glue);

@@ -682,7 +682,11 @@ export class KernelBridgeRowState {
   private readonly pendingCpuPayloads = new Set<number>();
   private readonly gpuVertexOverrides = new Map<number, KernelResourceKey>();
   private readonly mirroredEntities = new Set<number>();
-  private readonly velocityPrev = new Map<number, Float32Array>();
+  // Read only the last submitted pose while building every view or retry.
+  // The other bank owns the current draw matrices until the receipt is settled.
+  private velocityPrev = new Map<number, Float32Array>();
+  private velocityPrepared = new Map<number, Float32Array>();
+  private velocityPending = false;
   getEffectiveMeshKey(eNum: number, meshKey: number): KernelResourceKey {
     return this.gpuVertexOverrides.get(eNum) ?? meshKey;
   }
@@ -719,8 +723,19 @@ export class KernelBridgeRowState {
     }
     return flipped;
   }
+  finishVelocity(submitted: boolean): void {
+    if (!this.velocityPending) return;
+    this.velocityPending = false;
+    if (submitted) {
+      const previous = this.velocityPrev;
+      this.velocityPrev = this.velocityPrepared;
+      this.velocityPrepared = previous;
+    }
+  }
   resetVelocityHistory(): void {
+    this.velocityPending = false;
     this.velocityPrev.clear();
+    this.velocityPrepared.clear();
   }
   isTracked(eNum: number): boolean {
     return this.trackedSubmeshes.has(eNum);
@@ -976,6 +991,7 @@ export class KernelBridgeRowState {
     this.partitioner.releaseRows(eNum, subs, chunks, 0, 0, removed, onReleaseRow);
     this.lodTracker.removeEntity(eNum, removed, onReleaseRow);
     this.velocityPrev.delete(eNum);
+    this.velocityPrepared.delete(eNum);
     this.trackedSubmeshes.delete(eNum);
     this.trackedChunks.delete(eNum);
     this.trackedLayerMasks.delete(eNum);
@@ -1004,7 +1020,8 @@ export class KernelBridgeRowState {
       base: SceneVelocityDrawItem,
     ) => VelocityInstances | undefined,
   ): SceneVelocityDrawItem[] {
-    return buildVelocityDrawsFromGlobalSlabs(
+    this.velocityPending = false;
+    const draws = buildVelocityDrawsFromGlobalSlabs(
       entities,
       (eNum) => (this.trackedSubmeshes.get(eNum) ?? 0) > 0,
       getSlotMatrix,
@@ -1021,11 +1038,14 @@ export class KernelBridgeRowState {
         ? (entity, base) =>
             this.trackedChunks.has(entity) ? resolveInstances(entity, base) : undefined
         : undefined,
+      this.velocityPrepared,
     );
+    this.velocityPending = true;
+    return draws;
   }
 
   clear(): void {
-    this.velocityPrev.clear();
+    this.resetVelocityHistory();
     this.rowIds.clear();
     this.trackedSubmeshes.clear();
     this.trackedChunks.clear();

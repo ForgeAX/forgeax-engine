@@ -10,7 +10,7 @@ import {
   type ToolTerminal,
 } from '@forgeax/engine-tool-runtime';
 import { compactCliResult } from './cli-presentation.js';
-import { discoverRhiDebugOperations } from './rhi-debug/operations.js';
+import { discoverRhiDebugOperations } from './rhi-debug/manifest.js';
 import { createToolClient, type ToolClient } from './tools/client.js';
 
 export const PROJECT_STATE_GITIGNORE =
@@ -72,6 +72,10 @@ function isOwnerControl({ path, args, helpRequested }: ParsedCli): boolean {
     ((path[0] === 'backend' && ['start', 'status', 'stop'].includes(path[1] ?? '')) ||
       (path[0] === 'dev' && ['start', 'status', 'stop', 'reload'].includes(path[1] ?? '')))
   );
+}
+
+function needsModelingCommands({ path, helpRequested }: ParsedCli): boolean {
+  return helpRequested || path.length === 0 || path[0] === 'model';
 }
 
 function flagKey(value: string): string {
@@ -288,14 +292,16 @@ export async function runUnifiedCli(
     // Project commands cost a scan of every project source. Owner controls do their own
     // scan and must also work on broken projects; a complete built-in command path
     // cannot name a project command. Only help and other paths pay for discovery.
+    const includeModeling = needsModelingCommands(parsed);
     client = await createToolClient({
       projectRoot,
       context: startup.context,
+      includeModeling,
       projectDiscovery: async () => [],
     });
     if (!isOwnerControl(parsed) && !namesBuiltinCommand(client, parsed)) {
       await client.dispose?.().catch(() => {});
-      client = await createToolClient({ projectRoot, context: startup.context });
+      client = await createToolClient({ projectRoot, context: startup.context, includeModeling });
     }
     if (parsed.helpRequested)
       return present({

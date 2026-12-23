@@ -1,9 +1,9 @@
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { definePackageId } from '@forgeax/engine-pack';
 import { AssetGuid } from '@forgeax/engine-pack/source';
-import { ok } from '@forgeax/engine-types';
+import { ok, type WaterBodySource } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import type { WaterBodySourceAsset } from '../contracts.js';
+import type { WaterZoneAsset } from '../contracts.js';
 import { buildWaterPackOutputs } from '../pack-cook.js';
 import { buildWaterPhysicsCandidateInput } from '../physics-candidate.js';
 import { WaterSystem } from '../system.js';
@@ -12,7 +12,21 @@ import { cookWaterAsset, validateWaterAsset, validateWaterRuntimeAsset } from '.
 const guid = (n: string) => `00000000-0000-7000-8000-00000000000${n}`;
 const packageId = definePackageId('019a0000-0000-7000-8000-000000000496');
 
-function riverBody(zoneGuid?: string): WaterBodySourceAsset {
+const zoneAsset: WaterZoneAsset = {
+  kind: 'water-zone',
+  extentM: { spanXM: 128, spanZM: 128 },
+  tileSizeM: 16,
+  tessellationFactor: 4,
+  lodScale: 1,
+  waterInfo: {
+    resolution: { widthPx: 128, heightPx: 128 },
+    format: 'rgba16f',
+    blurRadius: 0,
+    localTessellation: false,
+  },
+};
+
+function riverBody(zoneGuid?: string): WaterBodySource {
   return {
     kind: 'water-body',
     type: 'river',
@@ -36,7 +50,6 @@ function riverBody(zoneGuid?: string): WaterBodySourceAsset {
     },
     baseHeightM: 0,
     overlapPriority: 0,
-    maxWaveHeightM: 0,
     flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
     collision: { type: 'river-prism', enabled: true },
     queryFootprint: [
@@ -48,7 +61,7 @@ function riverBody(zoneGuid?: string): WaterBodySourceAsset {
   };
 }
 
-async function cookBody(source: WaterBodySourceAsset) {
+async function cookBody(source: WaterBodySource) {
   const override =
     source.type === 'custom' && source.customMeshOverrideGuid
       ? createBoxGeometry(4, 2, 4).unwrap()
@@ -73,7 +86,7 @@ async function cookBody(source: WaterBodySourceAsset) {
 }
 
 describe('water R0 meters, Pack cooking, and zero-ceremony WaterSystem', () => {
-  it('cooks native m/XZ/+Y WaterBody outputs deterministically without clipper2 boolean projection', async () => {
+  it('cooks native m/XZ/+Y WaterBody outputs deterministically and enforces Custom WaterMesh/WaterInfo rules', async () => {
     const cooked = await cookBody(riverBody(guid('2')));
     expect(cooked?.kind).toBe('water-body');
     if (cooked?.kind !== 'water-body') return;
@@ -81,9 +94,10 @@ describe('water R0 meters, Pack cooking, and zero-ceremony WaterSystem', () => {
     expect(cooked.riverSegmentMeshGuids).toHaveLength(1);
     expect(cooked.waterInfoMeshGuid).toBeDefined();
     expect(cooked.dilatedWaterInfoMeshGuid).toBeDefined();
-    expect(cooked.geometrySnapshot?.collisionDescriptor?.version).toBe(2);
+    expect(cooked.geometrySnapshot?.collisionDescriptor?.version).toBe(1);
     expect(validateWaterRuntimeAsset(cooked).ok).toBe(true);
 
+    //  WaterBodyCustomComponent.h:24-25: Custom (Transition) bodies never affect WaterMesh or WaterInfo.
     const customMeshOverrideGuid = guid('8');
     const customCooked = await cookBody({
       ...riverBody(),
@@ -93,33 +107,28 @@ describe('water R0 meters, Pack cooking, and zero-ceremony WaterSystem', () => {
     });
     expect(customCooked?.kind).toBe('water-body');
     if (customCooked?.kind === 'water-body') {
-      expect(customCooked.geometrySnapshot?.waterMeshFootprint?.rings).toHaveLength(1);
+      expect(customCooked.flags.affectsWaterMesh).toBe(false);
+      expect(customCooked.flags.affectsWaterInfo).toBe(false);
     }
   });
 
-  it('validates schemas strictly and rejects retired gpuMesh, transitionContinuity, and dispersive slabs', () => {
-    expect(validateWaterAsset(riverBody()).ok).toBe(true);
-    expect(validateWaterAsset({ ...riverBody(), baseHeightM: Number.NaN }).ok).toBe(false);
+  it('validates schemas strictly and rejects retired gpuMesh, transitionContinuity, and dispersive slabs', async () => {
+    const cooked = await cookBody(riverBody());
+    expect(cooked?.kind).toBe('water-body');
+    if (cooked?.kind !== 'water-body') return;
+
+    expect(validateWaterAsset(cooked).ok).toBe(true);
+    expect(validateWaterAsset({ ...cooked, baseHeightM: Number.NaN }).ok).toBe(false);
     expect(
       validateWaterAsset({
-        ...riverBody(),
+        ...cooked,
         transitionContinuity: { target: 'ocean', endpoint: 'end', reachM: 10, blendWidthM: 2 },
       }).ok,
     ).toBe(false);
     expect(
       validateWaterAsset({
-        kind: 'water-zone',
-        extentM: { spanXM: 128, spanZM: 128 },
-        tileSizeM: 16,
-        tessellationFactor: 4,
-        lodScale: 1,
+        ...zoneAsset,
         gpuMesh: { supersampling: 1, msaaSamples: 1, occlusion: 'disabled' },
-        waterInfo: {
-          resolution: { widthPx: 128, heightPx: 128 },
-          format: 'rgba16f',
-          blurRadius: 0,
-          localTessellation: false,
-        },
       }).ok,
     ).toBe(false);
     const waveCooked = cookWaterAsset({
@@ -128,48 +137,63 @@ describe('water R0 meters, Pack cooking, and zero-ceremony WaterSystem', () => {
         kind: 'predefined',
         waves: [{ directionXZ: [1, 0], wavelengthM: 12, amplitudeM: 0.25, steepness: 0.2 }],
       },
-      depthMaskM: 2,
       maxWaveHeightM: 0.5,
       timeSource: 'scene-clock',
     });
     expect(waveCooked.ok).toBe(true);
+    expect(validateWaterAsset({ ...cooked, maxWaveHeightM: 0 }).ok).toBe(false);
+    expect(
+      cookWaterAsset({
+        kind: 'water-wave-set',
+        waveSource: {
+          kind: 'predefined',
+          waves: [{ directionXZ: [1, 0], wavelengthM: 12, amplitudeM: 0.25, steepness: 0.2 }],
+        },
+        depthMaskM: 2,
+        maxWaveHeightM: 0.5,
+        timeSource: 'scene-clock',
+      }).ok,
+    ).toBe(false);
   });
 
   it('mounts, hot-reloads, updates transforms, and preserves native Float32Array dependency payloads without boxing', async () => {
     const cooked = await cookBody(riverBody(guid('2')));
     if (cooked?.kind !== 'water-body') throw new Error('Expected cooked water-body');
-    let zoneGen = 1;
     const rawPositions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 0, 1]);
-    const water = new WaterSystem(
-      (z) => (z === guid('2') ? { generation: zoneGen } : undefined),
-      () => [
+    const water = new WaterSystem();
+    water.upsertZone({ guid: guid('2'), asset: zoneAsset, sourceVersion: 1 });
+
+    const mounted = water.upsertBody({
+      guid: 'river-0',
+      sourceVersion: '1',
+      asset: cooked,
+      dependencies: [
         {
           guid: guid('9'),
           kind: 'mesh',
           status: 'valid',
-          payload: { kind: 'mesh', attributes: { position: rawPositions } },
+          payload: { kind: 'mesh', attributes: { position: rawPositions } } as never,
         },
       ],
-    );
-
-    const mounted = water.mountBody('river-0', '1', cooked).unwrap();
-    expect(mounted.sceneGeneration).toBe(1);
+    });
     expect(mounted.binding).toMatchObject({
       kind: 'bound',
       zoneGuid: guid('2'),
       zoneGeneration: 1,
     });
+    expect(water.waterZoneIndex(guid('2'))).toBe(0);
     const meshDep = mounted.dependencies[0]?.payload as { attributes: { position: unknown } };
     expect(meshDep.attributes.position).toBe(rawPositions);
     expect(meshDep.attributes.position).toBeInstanceOf(Float32Array);
 
-    water.bindZoneIndex('river-0', guid('2'), 1, 0).unwrap();
-    expect(water.zoneIndex('river-0', guid('2'), 1)).toBe(0);
-    zoneGen = 2;
-    expect(water.zoneIndex('river-0', guid('2'), 1)).toBeUndefined();
-
     const moved = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 4, 0, -2, 1];
-    water.updateInstanceTransform('river-0', moved).unwrap();
+    water.upsertBody({
+      guid: 'river-0',
+      sourceVersion: '1',
+      asset: cooked,
+      worldMatrixM: moved,
+      dependencies: mounted.dependencies,
+    });
     expect(water.snapshot('river-0')?.worldMatrixM).toEqual(moved);
 
     const candidate = buildWaterPhysicsCandidateInput({
@@ -178,9 +202,10 @@ describe('water R0 meters, Pack cooking, and zero-ceremony WaterSystem', () => {
       revision: 2,
       body: cooked,
       bodyWorldMatrixM: moved,
+      exclusionVolumes: [],
     });
     expect(candidate.ok).toBe(true);
-    water.unmountBody('river-0').unwrap();
+    expect(water.unmountBody('river-0')).toBe(true);
     expect(water.snapshot('river-0')).toBeUndefined();
   });
 
@@ -189,30 +214,42 @@ describe('water R0 meters, Pack cooking, and zero-ceremony WaterSystem', () => {
       ...riverBody(),
       underwaterPostProcessMaterialGuid: guid('5'),
     });
-    const water = new WaterSystem(() => undefined);
-    water.mountBody('river-mat', '1', cooked).unwrap();
-    const statuses = water.materialStatuses('river-mat', (id) =>
-      id === guid('1')
-        ? {
-            kind: 'valid',
-            asset: { surface: { model: 'single-layer-water' }, passes: [{ name: 'forward' }] },
-            publishedPasses: [],
-          }
-        : { kind: 'unavailable' },
+    if (cooked?.kind !== 'water-body') throw new Error('Expected cooked water-body');
+    const water = new WaterSystem({
+      materialReferenceResolver: (slot, materialGuid) =>
+        materialGuid === guid('1')
+          ? {
+              slot,
+              guid: materialGuid,
+              reference: 'valid',
+              waterAbi: 'unsupported',
+              missingAbi: 'single-layer-water forward+opaque passes',
+            }
+          : {
+              slot,
+              guid: materialGuid,
+              reference: 'unavailable',
+              waterAbi: 'unsupported',
+              missingAbi: 'underwater post-process material',
+            },
+    });
+    water.upsertBody({ guid: 'river-mat', sourceVersion: '1', asset: cooked });
+    const statuses = water.materialSlotStatuses('river-mat');
+    expect(statuses).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          slot: 'surface',
+          guid: guid('1'),
+          reference: 'valid',
+          waterAbi: 'unsupported',
+        }),
+        expect.objectContaining({
+          slot: 'underwater-post-process',
+          guid: guid('5'),
+          reference: 'unavailable',
+          waterAbi: 'unsupported',
+        }),
+      ]),
     );
-    expect(statuses).toEqual([
-      expect.objectContaining({
-        slot: 'surface',
-        guid: guid('1'),
-        reference: 'valid',
-        waterAbi: 'unsupported',
-      }),
-      expect.objectContaining({
-        slot: 'underwater-post-process',
-        guid: guid('5'),
-        reference: 'unavailable',
-        waterAbi: 'unsupported',
-      }),
-    ]);
   });
 });

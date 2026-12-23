@@ -11,6 +11,7 @@ import {
   createUiCompositor as createKernelUiCompositor,
   type UiCompositorHandle,
 } from '../ui-raster.js';
+import { ANTIALIAS_MSAA_FXAA, ANTIALIAS_NONE } from './camera-and-components.js';
 import type {
   KernelVertexStreamRange as MeshVertexStreamRange,
   RenderProfile,
@@ -41,7 +42,7 @@ export const createRenderUiCompositor = (
     createContractError: (d: string) => new RendererContractFailureError('draw', `UI raster: ${d}`),
   });
 const RENDER_PROFILE_KEYS = new Set(
-  'quality,configurationRevision,atmosphereLutModel,cloudMode0Model,realtimeSkyCapture,outputContract,forwardPrepass,directOutput,featureReadOnlyDepthBatching,roughRefraction,featureReadOnlyDepthBatchDiagnostic,pipelineId,lightCount,renderPath,gbufferFormat,atmosphere,deferredDirectionalShadowReceiver,forwardDirectionalShadowReceiver,forwardShadowViewFade,forwardShadowSpotFilter,subsurfaceQuality,visibleSurface,visibilityBuffer,clusterLod,virtualShadowMap,gi,pbr,contactShadows,ibl,ambientOcclusion,volumetricFog,lightShafts,gpuOcclusion,gbufferBatchOrderDiagnostic,postStages'.split(
+  'quality,configurationRevision,atmosphereLutModel,cloudMode0Model,realtimeSkyCapture,outputContract,forwardPrepass,directOutput,featureReadOnlyDepthBatching,roughRefraction,featureReadOnlyDepthBatchDiagnostic,pipelineId,lightCount,renderPath,gbufferFormat,atmosphere,deferredDirectionalShadowReceiver,forwardDirectionalShadowReceiver,forwardShadowViewFade,forwardShadowSpotFilter,subsurfaceQuality,defaultAntialias,visibleSurface,visibilityBuffer,clusterLod,virtualShadowMap,gi,pbr,contactShadows,ibl,ambientOcclusion,volumetricFog,lightShafts,gpuOcclusion,gbufferBatchOrderDiagnostic,postStages'.split(
     ',',
   ),
 );
@@ -55,6 +56,13 @@ function validateConfigurationProfile(profile: RenderProfile): string | undefine
     return 'configurationRevision must be a positive safe integer';
   if (profile.contactShadows !== undefined && typeof profile.contactShadows !== 'boolean')
     return 'RenderProfile.contactShadows must be boolean';
+  if (
+    profile.defaultAntialias !== undefined &&
+    (!Number.isInteger(profile.defaultAntialias) ||
+      profile.defaultAntialias < ANTIALIAS_NONE ||
+      profile.defaultAntialias > ANTIALIAS_MSAA_FXAA)
+  )
+    return `RenderProfile.defaultAntialias must be an integer in [${ANTIALIAS_NONE}, ${ANTIALIAS_MSAA_FXAA}]`;
   const qualityFailure = validateRenderQualityBudgets(profile.quality);
   return qualityFailure !== undefined ? qualityFailure : undefined;
 }
@@ -230,6 +238,11 @@ const CLUSTER_LOD_PROFILE_KEYS = new Set([
   'shadowTargetPixelsPerEdge',
   'maxShadowInstances',
   'reuseShadowCuts',
+  'splitSelectionCut',
+  'profileSelection',
+  'pooledIndexBytesPerRow',
+  'shareTierIndexHeadroom',
+  'compactVisibleReferences',
   'twoPassOcclusion',
   'gpuTraversalMode',
   'motionHistoryMode',
@@ -240,6 +253,13 @@ function validateClusterLodModes(
   clusterLod: Exclude<RenderProfile['clusterLod'], boolean | undefined>,
 ): string | undefined {
   const { gpuTraversalMode, motionHistoryMode, cpuSelectionMode, twoPassOcclusion } = clusterLod;
+  if (
+    clusterLod.compactVisibleReferences !== undefined &&
+    typeof clusterLod.compactVisibleReferences !== 'boolean'
+  )
+    return 'RenderProfile.clusterLod.compactVisibleReferences must be boolean';
+  if (clusterLod.compactVisibleReferences && !twoPassOcclusion)
+    return 'RenderProfile.clusterLod.compactVisibleReferences requires twoPassOcclusion';
   if (twoPassOcclusion !== undefined && typeof twoPassOcclusion !== 'boolean')
     return 'RenderProfile.clusterLod.twoPassOcclusion must be boolean';
   if (twoPassOcclusion && gpuTraversalMode !== 'hierarchy-frustum')
@@ -266,6 +286,32 @@ function validateClusterLodModes(
     return 'RenderProfile.clusterLod.cpuSelectionMode tier-proxy requires rigid-transform motion history';
   return undefined;
 }
+function validateClusterLodFlags(
+  clusterLod: Exclude<RenderProfile['clusterLod'], boolean | undefined>,
+): string | undefined {
+  for (const key of [
+    'shareTierIndexHeadroom',
+    'splitSelectionCut',
+    'profileSelection',
+    'reuseShadowCuts',
+    'enabled',
+  ] as const) {
+    if (clusterLod[key] !== undefined && typeof clusterLod[key] !== 'boolean')
+      return `RenderProfile.clusterLod.${key} must be boolean`;
+  }
+  const budget = clusterLod.pooledIndexBytesPerRow;
+  if (clusterLod.shareTierIndexHeadroom && budget === undefined)
+    return 'RenderProfile.clusterLod.shareTierIndexHeadroom requires pooledIndexBytesPerRow';
+  if (budget !== undefined) {
+    if (!Number.isInteger(budget) || budget < 4 || budget > 64 * 1024 * 1024 || budget % 4 !== 0)
+      return 'RenderProfile.clusterLod.pooledIndexBytesPerRow must be a multiple of four in [4, 67108864]';
+    if (!clusterLod.compactVisibleReferences)
+      return 'RenderProfile.clusterLod.pooledIndexBytesPerRow requires compactVisibleReferences';
+  }
+  if (clusterLod.splitSelectionCut && clusterLod.profileSelection)
+    return 'RenderProfile.clusterLod.splitSelectionCut conflicts with profileSelection';
+  return undefined;
+}
 function validateClusterLodProfile(clusterLod: RenderProfile['clusterLod']): string | undefined {
   if (clusterLod === undefined || typeof clusterLod === 'boolean') return undefined;
   if (
@@ -275,10 +321,8 @@ function validateClusterLodProfile(clusterLod: RenderProfile['clusterLod']): str
     return 'RenderProfile.clusterLod must be a boolean or valid ClusterLod options object';
   const modeError = validateClusterLodModes(clusterLod);
   if (modeError !== undefined) return modeError;
-  if (clusterLod.reuseShadowCuts !== undefined && typeof clusterLod.reuseShadowCuts !== 'boolean')
-    return 'RenderProfile.clusterLod.reuseShadowCuts must be boolean';
-  if (clusterLod.enabled !== undefined && typeof clusterLod.enabled !== 'boolean')
-    return 'RenderProfile.clusterLod.enabled must be boolean';
+  const flagError = validateClusterLodFlags(clusterLod);
+  if (flagError !== undefined) return flagError;
   if (
     clusterLod.targetPixelsPerEdge !== undefined &&
     !validAtmosphereNumber(clusterLod.targetPixelsPerEdge, 0.05, 256)

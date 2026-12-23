@@ -23,6 +23,7 @@ import type {
   ShaderProgramId,
   TextureId,
 } from '../kernel-primitives.js';
+import { kernelErr } from '../kernel-primitives.js';
 import { OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_MASKED, OBJ_FLAG_VISIBLE } from '../scene-delta.js';
 import { KernelSceneObjects } from '../scene-objects.js';
 import { resolveStandardShadowBiases } from '../standard-renderer-helpers.js';
@@ -49,6 +50,7 @@ import {
   decodeVirtualShadowMapProjectedPixel,
   didMaterialShadowStateChange,
   encodeVirtualShadowMapProjectedAlphaByte,
+  normalizeVirtualShadowMapOptions,
   normalizeVsmLightDirection,
   resolveEffectiveVsmActiveLevelMasks,
   resolveEffectiveVsmShadowLayerMask,
@@ -60,9 +62,11 @@ import {
   VSM_ALLOCATE_PAGES_BGL,
   VSM_CLEAR_DIRTY_SLOTS_BGL,
   VSM_COUNTER_ALLOCATED_PAGES,
+  VSM_COUNTER_CLUSTER_MIDDLE_COPIED_INDICES,
   VSM_COUNTER_HIT_PAGES,
   VSM_COUNTER_INDEX_OVERFLOW_ROLLBACK_PAGES,
   VSM_COUNTER_INVALIDATED_REDRAW_PAGES,
+  VSM_COUNTER_MIDDLE_ACTIVE_WINDOWS,
   VSM_COUNTER_MISSING_PAGES,
   VSM_COUNTER_OUTER_ALLOCATED_PAGES,
   VSM_COUNTER_OUTER_INDEX_ROLLBACK_PAGES,
@@ -86,7 +90,6 @@ import {
   VSM_MARK_PAGES_BGL,
   VSM_PAGE_FLAG_CACHE_HIT,
   VSM_PAGE_FLAG_WRITABLE,
-  VSM_PAGE_TABLE_BYTES,
   VSM_PREPARE_INVALIDATE_BGL,
   VSM_RASTER_CLUSTER_GROUP1_BGL,
   VSM_RASTER_MASKED_GROUP1_BGL,
@@ -95,9 +98,13 @@ import {
   VSM_SLOT_FLAG_OCCUPIED,
   VsmCpuPageCacheSimulator,
   VsmDynamicBudgetFeedbackController,
+  validateVirtualShadowMapProfile,
 } from '../virtual-shadow-map/index.js';
 
-function createMockVsmAssetEnv(maxStorageBindingBytes = 134_217_728) {
+function createMockVsmAssetEnv(
+  maxStorageBindingBytes = 134_217_728,
+  maxBufferBytes = maxStorageBindingBytes * 2,
+) {
   let nextBuf = 1;
   let nextProg = 1;
   const liveBuffers = new Map<number, { readonly size: number; readonly label: string }>();
@@ -110,7 +117,7 @@ function createMockVsmAssetEnv(maxStorageBindingBytes = 134_217_728) {
     deviceLimits: () => ({
       maxStorageBuffersPerShaderStage: 8,
       maxStorageBufferBindingSize: maxStorageBindingBytes,
-      maxBufferSize: maxStorageBindingBytes * 2,
+      maxBufferSize: maxBufferBytes,
     }),
   } as unknown as RenderKernelExecutionTarget;
   const assets: KernelAssetApi = {
@@ -480,6 +487,7 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
       buildVsmFinishClustersWindowWgsl(),
       buildVsmRasterOpaqueWgsl(),
       buildVsmRasterOpaqueWgsl(true),
+      buildVsmRasterOpaqueWgsl('references'),
       buildVsmRasterMaskedWgsl(),
       buildVsmDirectionalProjectionWgsl(),
       buildVsmDebugViewportWgsl(),
@@ -493,7 +501,7 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     const allocWgsl = buildVsmAllocatePagesWgsl();
     expect(finishWgsl).toContain('atomicAnd(&s_page_flags[p], ~');
     expect(allocWgsl).toContain('@workgroup_size(256, 1, 1)');
-    expect(allocWgsl).toContain('workgroupUniformLoad(&wg_scan_sum)');
+    expect(allocWgsl).toContain('workgroupUniformLoad(&wg_scan_sort[255])');
     expect(allocWgsl).not.toContain('@workgroup_size(1');
 
     for (const rasterWgsl of [buildVsmRasterOpaqueWgsl(), buildVsmRasterMaskedWgsl()]) {
@@ -593,7 +601,7 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
       camera: { ...makeMockCamera(), position: [12, 4, -8] as const },
       options: { enabled: true, firstLevelExtent: 32, maxPhysicalPages: 256, maxRasterWindows: 32 },
     });
-    expect(aborted?.diagnostics.invalidRectCount).toBe(2);
+    expect(aborted?.diagnostics.invalidRectCount).toBe(3);
     expect(aborted?.diagnostics.invalidationReasons).not.toContain('bounds-history-overflow');
     vsm.discardPreparedFrame();
 
@@ -602,7 +610,7 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
       options: { enabled: true, firstLevelExtent: 32, maxPhysicalPages: 256, maxRasterWindows: 32 },
     });
     expect(retried?.diagnostics.invalidationReasons).toEqual(['bounds-update']);
-    expect(retried?.diagnostics.invalidRectCount).toBe(2);
+    expect(retried?.diagnostics.invalidRectCount).toBe(3);
     vsm.commitPreparedFrame();
     vsm.dispose();
     clusterController.dispose();
@@ -658,9 +666,40 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     }
   });
 
-  function makeClusterWindowFixture(count: number) {
-    const maxStorage = 134_217_728; // 128 MiB WebGPU baseline limit
-    const env = createMockVsmAssetEnv(maxStorage);
+  it('admits 4096 physical pages within device and explicit byte ceilings', () => {
+    expect(
+      validateVirtualShadowMapProfile({ enabled: true, maxPhysicalPages: 4096 }),
+    ).toBeUndefined();
+    expect(validateVirtualShadowMapProfile({ enabled: true, maxPhysicalPages: 4097 })).toContain(
+      'maxPhysicalPages',
+    );
+    const page = 65536;
+    const full = 4096 * page;
+    for (const [storage, buffer, requested, budget, expected] of [
+      [full, full, undefined, undefined, 1024],
+      [full, full, 2048, undefined, 2048],
+      [full, full, 4096, undefined, 4096],
+      [2048 * page, full, 4096, full, 2048],
+      [full, full - 1, 4096, full, 4095],
+      [full, full, 4096, 3117 * page - 1, 3116],
+    ] as const) {
+      const { env, input, vsm, clusterController } = makeClusterWindowFixture(2, storage, buffer);
+      const plan = vsm.prepareFrame({
+        ...input,
+        options: { enabled: true, maxPhysicalPages: requested, maxPoolBytes: budget },
+      });
+      if (!plan) throw new Error('Expected a virtual shadow plan');
+      expect(plan.maxPhysicalPages).toBe(expected);
+      expect(plan.diagnostics.poolBytes).toBe(expected * page);
+      expect(env.liveBuffers.get(plan.depthPoolBuffer)?.size).toBe(expected * page);
+      vsm.discardPreparedFrame();
+      vsm.dispose();
+      clusterController.dispose();
+    }
+  });
+
+  function makeClusterWindowFixture(count: number, maxStorage = 134_217_728, maxBuffer?: number) {
+    const env = createMockVsmAssetEnv(maxStorage, maxBuffer);
     const clusterController = new ClusterLodController(env.kernel, env.assets, () => true);
     const vsm = new VirtualShadowMapController(env.kernel, env.assets);
     const fix = makeMockCasterFixtures(count);
@@ -706,6 +745,31 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     };
     return { env, maxStorage, fix, clusterController, vsm, input };
   }
+
+  it('keeps dense references opt-in on every level, with explicit index limits taking precedence', () => {
+    const fine = { enabled: true, fineClusterReferences: true };
+    expect(validateVirtualShadowMapProfile(fine)).toBeUndefined();
+    expect(validateVirtualShadowMapProfile({ ...fine, fineClusterReferences: 1 })).toContain(
+      'fineClusterReferences',
+    );
+    expect(normalizeVirtualShadowMapOptions(true).fineClusterReferences).toBe(false);
+    expect(
+      normalizeVirtualShadowMapOptions({ ...fine, fineClusterReferences: false })
+        .fineClusterReferences,
+    ).toBe(false);
+    expect(normalizeVirtualShadowMapOptions(fine)).toMatchObject({
+      fineClusterReferences: true,
+      maxWindowClusterIndices: 65536,
+      maxRasterWindows: 64,
+      clipmapLevels: 3,
+      firstLevelExtent: 64,
+      maxPhysicalPages: 1024,
+    });
+    expect(
+      normalizeVirtualShadowMapOptions({ ...fine, maxWindowClusterIndices: 65536 })
+        .fineClusterReferences,
+    ).toBe(false);
+  });
 
   it('reads a committed native VSM frame using polling tickets without a promise reader', async () => {
     const { env, input, vsm, clusterController } = makeClusterWindowFixture(2);
@@ -799,6 +863,77 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     }
   });
 
+  it('invalidates both sides of mixed cluster admission without losing unrelated pages', () => {
+    const { input, fix, vsm, clusterController } = makeClusterWindowFixture(5);
+    const prepare = (ids: number[], target = 3) => {
+      clusterController.beginFrame(true);
+      const plan = vsm.prepareFrame({
+        ...input,
+        rowToObjectId: ids,
+        options: { enabled: true, clipmapLevels: 3, firstLevelExtent: 48 },
+        clusterConfig: resolveClusterLodConfig({
+          maxShadowInstances: 2,
+          shadowTargetPixelsPerEdge: target,
+        }),
+      });
+      clusterController.endFrame();
+      if (!plan) throw new Error('Expected a mixed VSM plan');
+      return plan.diagnostics;
+    };
+    const first = prepare([1, 2, 3, 4]);
+    vsm.commitPreparedFrame();
+    expect(prepare([2, 1, 3, 4]).invalidRectCount).toBe(0);
+    vsm.commitPreparedFrame();
+    const swapped = [1, 3, 2, 4];
+    const next = prepare(swapped);
+    expect(next.cacheMode).toBe('cached');
+    expect(next.projectionGeneration).toBe(first.projectionGeneration);
+    expect(next.invalidationReasons).toEqual(['bounds-update']);
+    expect(next.invalidRectCount).toBe(6);
+    vsm.discardPreparedFrame();
+    vsm.beginFrameBatch();
+    expect(prepare(swapped).invalidRectCount).toBe(6);
+    vsm.commitPreparedFrame();
+    expect(prepare(swapped).invalidRectCount).toBe(0);
+    vsm.commitPreparedFrame();
+    vsm.abortFrameBatch();
+    expect(prepare(swapped).invalidRectCount).toBe(6);
+    vsm.commitPreparedFrame();
+    expect(prepare(swapped).invalidRectCount).toBe(0);
+    vsm.commitPreparedFrame();
+
+    // A missing outgoing row has no safe footprint. A changed projection
+    // policy also requires a full rebuild, even when admission is unchanged.
+    fix.objects.delete(3);
+    expect(prepare([1, 2, 4]).resetReason).toBe('config-changed');
+    vsm.commitPreparedFrame();
+    expect(prepare([1, 2, 4], 4).resetReason).toBe('config-changed');
+    vsm.commitPreparedFrame();
+    expect(prepare([1, 2], 4).resetReason).toBe('config-changed');
+  });
+
+  it('never truncates mixed admission bounds when scene invalidations consume the budget', () => {
+    const { input, vsm, clusterController } = makeClusterWindowFixture(4);
+    const prepare = (ids: number[]) => {
+      clusterController.beginFrame(true);
+      const plan = vsm.prepareFrame({
+        ...input,
+        rowToObjectId: ids,
+        clusterConfig: resolveClusterLodConfig({ maxShadowInstances: 1 }),
+      });
+      clusterController.endFrame();
+      return plan?.diagnostics;
+    };
+    prepare([1, 2, 3]);
+    vsm.commitPreparedFrame();
+    for (let i = 0; i < 127; i++) vsm.recordInvalidatedWorldBounds(-1, 0, -1, 1, 1, 1);
+    const overflow = prepare([2, 1, 3]);
+    expect(overflow?.fullLayerInvalidated).toBe(true);
+    expect(overflow?.invalidRectCount).toBe(0);
+    vsm.discardPreparedFrame();
+    expect(prepare([1, 2, 3])?.invalidRectCount).toBe(381);
+  });
+
   it('sizes packed VSM indirect draws by admitted caster across all three levels', () => {
     const { env, vsm, input, clusterController } = makeClusterWindowFixture(2200);
     const prepare = (maxShadowInstances: number, maxRasterWindows: number) => {
@@ -843,17 +978,21 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     clusterController.dispose();
   });
 
-  it('bounds 24 Cluster LOD instances strictly under 128 MiB deviceLimits and shares one immutable orthographic cut across both levels', () => {
+  it('bounds 24 Cluster LOD instances strictly under 128 MiB deviceLimits and shares one immutable orthographic cut across all default levels', () => {
     const { env, maxStorage, fix, clusterController, vsm, input } = makeClusterWindowFixture(24);
     const plan = vsm.prepareFrame(input);
 
     expect(plan?.active).toBe(true);
     expect(plan?.diagnostics.clusterInstanceCandidateCount).toBe(24);
     expect(clusterController.activePlans).toHaveLength(0);
-    expect(plan?.clusterViews.map((v) => v.viewKey)).toEqual(['vsm-outer-1', 'vsm-near-0']);
-    expect(plan?.totalRasterDrawCount).toBe(2 * 24);
-    expect(plan?.totalClusterWindowPairs).toBe(2 * 24 * 32);
-    expect(env.lastWriteBytes.get(plan?.rasterDrawsBuffer ?? 0)).toBe(2 * 24 * 256);
+    expect(plan?.clusterViews.map((v) => v.viewKey)).toEqual([
+      'vsm-outer-2',
+      'vsm-middle-1',
+      'vsm-near-0',
+    ]);
+    expect(plan?.totalRasterDrawCount).toBe(3 * 24);
+    expect(plan?.totalClusterWindowPairs).toBe(3 * 24 * 32);
+    expect(env.lastWriteBytes.get(plan?.rasterDrawsBuffer ?? 0)).toBe(3 * 24 * 256);
     for (const buf of env.liveBuffers.values()) {
       expect(buf.size).toBeLessThanOrEqual(maxStorage);
     }
@@ -902,6 +1041,89 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     expect(env.liveBuffers.has(second)).toBe(false);
     vsm.dispose();
     clusterController.dispose();
+  });
+
+  it('updates only changed VSM input records and replays abandoned uploads', () => {
+    const { env, input, fix, vsm } = makeClusterWindowFixture(3);
+    const regular = { ...input, clusterConfig: resolveClusterLodConfig(undefined) };
+    const row = fix.objects.get(2);
+    const material = fix.materialsByKey.get('m0');
+    if (!row || !material) throw new Error('Missing caster');
+    const world = new Float32Array(row.world);
+    const materialId = 21 as MaterialId;
+    const params = new Float32Array(material.params);
+    fix.objects.set(2, { ...row, world, materialId });
+    fix.materialsById.set(materialId, { ...material, materialId, params, masked: true });
+    fix.materialMetaById.set(materialId, { renderStateBits: 0 } as DirectRowIndirectMaterialMeta);
+    const writes = vi.spyOn(env.assets, 'writeBuffer');
+    const prepare = (count = 3) => {
+      writes.mockClear();
+      const plan = vsm.prepareFrame({
+        ...regular,
+        rowToObjectId: fix.rowToObjectId.subarray(0, count),
+      });
+      if (!plan) throw new Error('Missing VSM plan');
+      const ranges = (buffer: BufferId) =>
+        writes.mock.calls
+          .filter(([id]) => id === buffer)
+          .map(([, offset, bytes]) => [offset, bytes.length]);
+      expect(ranges(plan.frameUniformBuffer)).toHaveLength(1);
+      return [ranges(plan.regularCastersBuffer), ranges(plan.rasterDrawsBuffer)];
+    };
+    const full = [[[0, 144]], [[0, 768]]];
+    expect(prepare()).toEqual(full);
+    vsm.commitPreparedFrame();
+    expect(prepare()).toEqual([[], []]);
+    vsm.commitPreparedFrame();
+
+    world[12] = 1;
+    expect(prepare()).toEqual([[[48, 48]], []]);
+    vsm.commitPreparedFrame();
+    params[6] = 0.375;
+    expect(prepare()).toEqual([[], [[256, 256]]]);
+    vsm.discardPreparedFrame();
+    expect(prepare()).toEqual(full);
+    vsm.commitPreparedFrame();
+    vsm.beginFrameBatch();
+    world[12] = 2;
+    expect(prepare()).toEqual([[[48, 48]], []]);
+    vsm.commitPreparedFrame();
+    vsm.abortFrameBatch();
+    expect(prepare()).toEqual(full);
+    vsm.commitPreparedFrame();
+
+    // Removing the tail also moves the window list inside the indirect buffer.
+    expect(prepare(2)).toEqual([[], [[0, 512]]]);
+    vsm.commitPreparedFrame();
+    expect(prepare()).toEqual([[[96, 48]], [[0, 768]]]);
+    vsm.commitPreparedFrame();
+    vsm.recover();
+    expect(prepare()).toEqual(full);
+  });
+
+  it('retries a failed caster upload even if the caller commits the frame', () => {
+    const { env, input, fix, vsm } = makeClusterWindowFixture(1);
+    const regular = { ...input, clusterConfig: resolveClusterLodConfig(undefined) };
+    const first = vsm.prepareFrame(regular);
+    const caster = fix.objects.get(1);
+    if (!first || !caster) throw new Error('Missing caster');
+    vsm.commitPreparedFrame();
+    const world = new Float32Array(caster.world);
+    world[12] = 1;
+    fix.objects.set(1, { ...caster, world });
+    const write = env.assets.writeBuffer;
+    let attempts = 0;
+    env.assets.writeBuffer = (id, offset, data) => {
+      if (id === first.regularCastersBuffer && ++attempts === 1) {
+        return kernelErr('kernel-backend-runtime-error', 'VSM test', 'upload', 'injected failure');
+      }
+      return write(id, offset, data);
+    };
+    for (let i = 0; i < 3; i++) {
+      expect(vsm.prepareFrame(regular)?.active).toBe(true);
+      vsm.commitPreparedFrame();
+    }
+    expect(attempts).toBe(2);
   });
 
   it('filters non-shadow material edits, isolates CSM shadow trackers, and hooks clear + masked objAlphaMul', () => {
@@ -1199,7 +1421,7 @@ describe('VSM directional cache key and transactional submission (P0 / R0-02 / R
 
     const aResume = vsm.prepareFrame(mkInput(dirA));
     expect(aResume?.diagnostics.invalidationReasons).toEqual(['bounds-update']);
-    expect(aResume?.diagnostics.invalidRectCount).toBe(4);
+    expect(aResume?.diagnostics.invalidRectCount).toBe(6);
     expect(aResume?.diagnostics.projectionGeneration).toBe(1);
     vsm.commitPreparedFrame();
     expect(vsm.diagnostics?.committedSubmissionSerial).toBe(3);
@@ -1374,22 +1596,17 @@ describe('VSM directional cache key and transactional submission (P0 / R0-02 / R
     // Commit frame A (serial=1, frame=1, generation=1) and populate GPU buffer for A
     const planA = vsm.prepareFrame(mkInput(dirA));
     if (planA === undefined) throw new Error('expected planA');
-    const ptWords = new Uint32Array(32768);
-    const pfWords = new Uint32Array(32768);
+    const tableEntries = computeVsmTableEntries(planA.clipmapLevels);
+    const ptWords = new Uint32Array(tableEntries);
+    const pfWords = new Uint32Array(tableEntries);
     const smWords = new Uint32Array(64 * 4);
     ptWords[0] = 1;
     pfWords[0] = VSM_PAGE_FLAG_CACHE_HIT;
     smWords[0] = VSM_SLOT_FLAG_OCCUPIED;
     smWords[1] = 0;
     smWords[3] = 1;
-    backing.set(
-      planA.pageTableBuffer,
-      new Uint8Array(ptWords.buffer).slice(0, VSM_PAGE_TABLE_BYTES),
-    );
-    backing.set(
-      planA.pageFlagsBuffer,
-      new Uint8Array(pfWords.buffer).slice(0, VSM_PAGE_TABLE_BYTES),
-    );
+    backing.set(planA.pageTableBuffer, new Uint8Array(ptWords.buffer));
+    backing.set(planA.pageFlagsBuffer, new Uint8Array(pfWords.buffer));
     backing.set(planA.slotMetaBuffer, new Uint8Array(smWords.buffer));
     vsm.commitPreparedFrame();
 
@@ -1600,6 +1817,50 @@ describe('VSM directional cache key and transactional submission (P0 / R0-02 / R
     clusterController.dispose();
   });
 
+  it('attributes mixed references and copied indices to the actual near, middle and outer windows', () => {
+    const counters = new Uint32Array(VSM_COUNTERS_WORDS);
+    counters[36] = 1;
+    counters[37] = 1;
+    counters[VSM_COUNTER_MIDDLE_ACTIVE_WINDOWS] = 1;
+    counters[VSM_COUNTER_CLUSTER_MIDDLE_COPIED_INDICES] = 6;
+    const windows = new Uint32Array(6 * 8);
+    // Window order is outer, near, middle. Do not assume level order.
+    for (const [w, y] of [256, 0, 128].entries()) windows.set([0, y, 0, y, 0, y, 1, 0], w * 8);
+    const words = new Uint32Array(40 + 4 * 3 * 3);
+    words.set([384, 387, 768], 5);
+    for (const [i, n] of [2, 4, 6].entries()) words.set([n, i * 8, n << 8], 40 + 12 * i);
+    words.set([6, 24, 0], 40 + 3 * 11);
+    const snap = decodeVirtualShadowMapAttribution({
+      frameIndex: 1,
+      projectionGeneration: 1,
+      clipmapLevels: 3,
+      cacheMode: 'uncached',
+      boundsConvergenceEnabled: true,
+      maxRasterWindows: 3,
+      regularCasterCount: 0,
+      nearClusterInstanceCount: 1,
+      middleClusterInstanceCount: 2,
+      outerClusterInstanceCount: 1,
+      clusterBatchSlices: ([2, 0, 1, 1] as const).map((levelIndex, i) => ({
+        baseDrawOffsetU32: i * 3,
+        batchSize: 1,
+        references: i < 3,
+        levelIndex,
+        coarse: levelIndex === 2,
+      })),
+      countersWords: counters,
+      windowsWords: windows,
+      pageFlagsWords: new Uint32Array(272 * 128),
+      clusterWinCountersWords: words,
+      clusterWinCountersHeaderWords: 40,
+    });
+    expect(snap.levels.map((l) => l.cluster.referenceBytes)).toEqual([16, 24, 8]);
+    expect(snap.levels.map((l) => l.cluster.duplicatedTriangles)).toEqual([129, 258, 128]);
+    expect(snap.totalCopiedIndexBytes).toBe(24);
+    expect(snap.submitTradeoff.distinctVertexIndicesLowerBound).toBeNull();
+    expect(snap.windows.map((w) => w.clusterReferences)).toEqual([1, 2, 3]);
+  });
+
   it('decodes P2 per-level and per-window attribution, writablePageBounds, uniqueClustersEmitted vs copiedIndexBytes, and WebGPU submit tradeoff', () => {
     const counters = new Uint32Array(76);
     counters[13] = 4; // regular candidates
@@ -1671,7 +1932,7 @@ describe('VSM directional cache key and transactional submission (P0 / R0-02 / R
       clWinIndices[540 + i] = (2 << 24) | (i % 140);
     }
 
-    const snap = decodeVirtualShadowMapAttribution({
+    const capture = {
       frameIndex: 3,
       projectionGeneration: 2,
       cacheMode: 'uncached',
@@ -1692,7 +1953,8 @@ describe('VSM directional cache key and transactional submission (P0 / R0-02 / R
       clusterWinCountersWords: clWinCounters,
       clusterWindowIndicesWords: clWinIndices,
       clusterWinCountersHeaderWords: 32,
-    });
+    } as const;
+    const snap = decodeVirtualShadowMapAttribution(capture);
 
     expect(snap.near.requestedPages).toBe(18);
     expect(snap.outer.requestedPages).toBe(2);
@@ -1729,6 +1991,34 @@ describe('VSM directional cache key and transactional submission (P0 / R0-02 / R
     expect(snap.submitTradeoff.distinctVertexIndicesLowerBound).toBe(320);
     expect(snap.submitTradeoff.hypotheticalNonIndexedVertexInvocations).toBe(960);
     expect(snap.submitTradeoff.actualDepthWriteCount).toBeNull();
+
+    // The same shared pool can hold two outer references alongside near indices.
+    const outerBase = 32 + 2 * maxWindows * 3;
+    clWinCounters.set([4, 960, 4 << 8], outerBase);
+    clWinCounters[5] = 387;
+    const pulled = decodeVirtualShadowMapAttribution({
+      ...capture,
+      clusterBatchSlices: capture.clusterBatchSlices.map((slice) => ({
+        ...slice,
+        references: slice.coarse,
+      })),
+    });
+    expect(pulled.windows[0]?.clusterReferences).toBe(2);
+    expect(pulled.windows[0]?.clusterPairFailures).toBeUndefined();
+    expect(pulled.outer.cluster.referenceBytes).toBe(16);
+    expect(pulled.outer.cluster.duplicatedTriangles).toBe(129);
+    expect(pulled.totalCopiedIndexBytes).toBe(3840);
+    expect(pulled.submitTradeoff.distinctVertexIndicesLowerBound).toBeNull();
+    clWinCounters[outerBase] = 2; // Incomplete scatter must never be reported as a valid draw.
+    const incomplete = decodeVirtualShadowMapAttribution({
+      ...capture,
+      clusterBatchSlices: capture.clusterBatchSlices.map((slice) => ({
+        ...slice,
+        references: slice.coarse,
+      })),
+    });
+    expect(incomplete.windows[0]?.clusterPairFailures?.scatter).toBe(1);
+    expect(incomplete.windows[0]?.clusterReferences).toBe(0);
   });
 
   it('tracks effective shadowLayerMask and shadowCascadeLayerMasks in committed cache validity while preserving intensity/color/scale stability and 3-state costAccounting', () => {
@@ -3007,45 +3297,47 @@ describe('VSM directional cache key and transactional submission (P0 / R0-02 / R
       };
     };
 
-    // 1. 3-level & 2-level partial inclusion of unsupported skinned / custom-shadow casters -> explicitly rejected
-    expect(
-      vsm.prepareFrame(
-        buildInput({
-          clipmapLevels: 3,
-          baseMask: 1,
-          cascadeMasks: [1, 5, 1],
-          objLayerMask: 4,
-          skinned: true,
-        }),
-      ),
-    ).toBeUndefined();
-    expect(vsm.diagnostics?.fallbackReason).toBe('unsupported-caster-skinning');
+    // 1. 3-level & 2-level partial inclusion of skinned / custom-shadow casters -> natively admitted by VSM!
+    const skin3 = vsm.prepareFrame(
+      buildInput({
+        clipmapLevels: 3,
+        baseMask: 1,
+        cascadeMasks: [1, 5, 1],
+        objLayerMask: 4,
+        skinned: true,
+      }),
+    );
+    expect(skin3?.diagnostics.active).toBe(true);
+    expect(skin3?.regularCasterCount).toBe(1);
+    expect(skin3?.regularDraws[0]?.skinned).toBe(true);
+    vsm.commitPreparedFrame();
 
-    expect(
-      vsm.prepareFrame(
-        buildInput({
-          clipmapLevels: 3,
-          baseMask: 1,
-          cascadeMasks: [1, 1, 5],
-          objLayerMask: 4,
-          customShadow: true,
-        }),
-      ),
-    ).toBeUndefined();
-    expect(vsm.diagnostics?.fallbackReason).toBe('unsupported-caster-custom-shadow');
+    const cust3 = vsm.prepareFrame(
+      buildInput({
+        clipmapLevels: 3,
+        baseMask: 1,
+        cascadeMasks: [1, 1, 5],
+        objLayerMask: 4,
+        customShadow: true,
+      }),
+    );
+    expect(cust3?.diagnostics.active).toBe(true);
+    expect(cust3?.regularCasterCount).toBe(1);
+    vsm.commitPreparedFrame();
 
-    expect(
-      vsm.prepareFrame(
-        buildInput({
-          clipmapLevels: 2,
-          baseMask: 1,
-          cascadeMasks: [1, 5],
-          objLayerMask: 4,
-          skinned: true,
-        }),
-      ),
-    ).toBeUndefined();
-    expect(vsm.diagnostics?.fallbackReason).toBe('unsupported-caster-skinning');
+    const skin2 = vsm.prepareFrame(
+      buildInput({
+        clipmapLevels: 2,
+        baseMask: 1,
+        cascadeMasks: [1, 5],
+        objLayerMask: 4,
+        skinned: true,
+      }),
+    );
+    expect(skin2?.diagnostics.active).toBe(true);
+    expect(skin2?.regularCasterCount).toBe(1);
+    expect(skin2?.regularDraws[0]?.skinned).toBe(true);
+    vsm.commitPreparedFrame();
 
     // 2. Reverse full exclusion: baseMask=5 includes bit 4, but all active levels [1,1,1] / [1,1] exclude bit 4
     const excl3 = vsm.prepareFrame(

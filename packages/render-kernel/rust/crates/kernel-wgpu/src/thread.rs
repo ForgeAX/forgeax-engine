@@ -235,7 +235,45 @@ enum ThreadCmd {
         prev_objects_bytes: Vec<u8>,
         temporal_view_bytes: Vec<u8>,
     },
+    SetSceneLightModifiers {
+        ies: Option<u32>,
+        cookie: Option<u32>,
+        sampler: Option<u32>,
+        info: Option<u32>,
+    },
+    SetSceneLightFunctionAtlas {
+        atlas: Option<u32>,
+        info: Option<u32>,
+    },
+    SetSceneCloudShadow {
+        map: Option<u32>,
+    },
+    WriteTextureLayer {
+        id: u32,
+        mip_level: u32,
+        layer: u32,
+        bytes: Vec<u8>,
+        reply: mpsc::Sender<Result<(), NativeKernelError>>,
+    },
+    SupportsOcclusionDraws {
+        reply: mpsc::Sender<Result<bool, NativeKernelError>>,
+    },
+    SetSceneBoundsEnabled {
+        enabled: bool,
+    },
+    SceneBoundsBytes {
+        reply: mpsc::Sender<Result<u64, NativeKernelError>>,
+    },
+    SetSceneOcclusionDrawsEnabled {
+        enabled: bool,
+    },
+    SceneOcclusionDrawsBytes {
+        reply: mpsc::Sender<Result<u64, NativeKernelError>>,
+    },
     SupportsScene4Bgl {
+        reply: mpsc::Sender<Result<bool, NativeKernelError>>,
+    },
+    SupportsExtendedLighting {
         reply: mpsc::Sender<Result<bool, NativeKernelError>>,
     },
     SupportsPrimitiveIndex {
@@ -1290,8 +1328,50 @@ impl DedicatedNativeRenderThread {
                                 &temporal_view_bytes,
                             );
                         }
+                        ThreadCmd::SetSceneLightModifiers {
+                            ies,
+                            cookie,
+                            sampler,
+                            info,
+                        } => {
+                            executor.set_scene_light_modifiers(ies, cookie, sampler, info);
+                        }
+                        ThreadCmd::SetSceneLightFunctionAtlas { atlas, info } => {
+                            executor.set_scene_light_function_atlas(atlas, info);
+                        }
+                        ThreadCmd::SetSceneCloudShadow { map } => {
+                            executor.set_scene_cloud_shadow(map);
+                        }
+                        ThreadCmd::WriteTextureLayer {
+                            id,
+                            mip_level,
+                            layer,
+                            bytes,
+                            reply,
+                        } => {
+                            let res = executor.write_texture_layer(id, mip_level, layer, &bytes);
+                            let _ = reply.send(res);
+                        }
+                        ThreadCmd::SupportsOcclusionDraws { reply } => {
+                            let _ = reply.send(Ok(executor.supports_occlusion_draws()));
+                        }
+                        ThreadCmd::SetSceneBoundsEnabled { enabled } => {
+                            executor.set_scene_bounds_enabled(enabled);
+                        }
+                        ThreadCmd::SceneBoundsBytes { reply } => {
+                            let _ = reply.send(Ok(executor.scene_bounds_bytes()));
+                        }
+                        ThreadCmd::SetSceneOcclusionDrawsEnabled { enabled } => {
+                            executor.set_scene_occlusion_draws_enabled(enabled);
+                        }
+                        ThreadCmd::SceneOcclusionDrawsBytes { reply } => {
+                            let _ = reply.send(Ok(executor.scene_occlusion_draws_bytes()));
+                        }
                         ThreadCmd::SupportsScene4Bgl { reply } => {
                             let _ = reply.send(Ok(executor.supports_scene_4bgl()));
+                        }
+                        ThreadCmd::SupportsExtendedLighting { reply } => {
+                            let _ = reply.send(Ok(executor.supports_extended_lighting()));
                         }
                         ThreadCmd::SupportsPrimitiveIndex { reply } => {
                             let _ = reply.send(Ok(executor.supports_primitive_index()));
@@ -2305,8 +2385,80 @@ impl DedicatedNativeRenderThread {
         .map_err(|_| NativeKernelError::ChannelClosed)
     }
 
+    pub fn set_scene_light_modifiers(
+        &self,
+        ies: Option<u32>,
+        cookie: Option<u32>,
+        sampler: Option<u32>,
+        info: Option<u32>,
+    ) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::SetSceneLightModifiers {
+            ies,
+            cookie,
+            sampler,
+            info,
+        })
+        .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    pub fn set_scene_light_function_atlas(
+        &self,
+        atlas: Option<u32>,
+        info: Option<u32>,
+    ) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::SetSceneLightFunctionAtlas { atlas, info })
+            .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    pub fn set_scene_cloud_shadow(&self, map: Option<u32>) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::SetSceneCloudShadow { map })
+            .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    pub fn write_texture_layer(
+        &self,
+        id: u32,
+        mip_level: u32,
+        layer: u32,
+        bytes: Vec<u8>,
+    ) -> Result<(), NativeKernelError> {
+        self.call(|reply| ThreadCmd::WriteTextureLayer {
+            id,
+            mip_level,
+            layer,
+            bytes,
+            reply,
+        })
+    }
+
+    pub fn supports_occlusion_draws(&self) -> Result<bool, NativeKernelError> {
+        self.call(|reply| ThreadCmd::SupportsOcclusionDraws { reply })
+    }
+
+    pub fn set_scene_bounds_enabled(&self, enabled: bool) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::SetSceneBoundsEnabled { enabled })
+            .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    pub fn scene_bounds_bytes(&self) -> Result<u64, NativeKernelError> {
+        self.call(|reply| ThreadCmd::SceneBoundsBytes { reply })
+    }
+
+    pub fn set_scene_occlusion_draws_enabled(&self, enabled: bool) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::SetSceneOcclusionDrawsEnabled { enabled })
+            .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    pub fn scene_occlusion_draws_bytes(&self) -> Result<u64, NativeKernelError> {
+        self.call(|reply| ThreadCmd::SceneOcclusionDrawsBytes { reply })
+    }
+
     pub fn supports_scene_4bgl(&self) -> Result<bool, NativeKernelError> {
         self.call(|reply| ThreadCmd::SupportsScene4Bgl { reply })
+    }
+
+    pub fn supports_extended_lighting(&self) -> Result<bool, NativeKernelError> {
+        self.call(|reply| ThreadCmd::SupportsExtendedLighting { reply })
     }
 
     pub fn supports_primitive_index(&self) -> Result<bool, NativeKernelError> {

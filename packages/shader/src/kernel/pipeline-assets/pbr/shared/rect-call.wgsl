@@ -10,5 +10,5 @@
       rect_color = __FX_TPL_0__;
       if (!any(rect_color > vec3<f32>(0.0))) {
         continue;
-      }
+      }__FX_TPL_1__
     } else {

@@ -279,7 +279,7 @@ export const PlanarReflection = defineComponent('PlanarReflection', {
   angleFadeStartDegrees: cf32(20),
   angleFadeEndDegrees: cf32(30),
   captureCullMask: cu32(0xffffffff),
-  captureExtraFovDegrees: cf32(0),
+  captureExtraFovDegrees: cf32(6),
   resolutionScale: cf32(1),
   generateMipmaps: cbool(true),
   updateIntervalFrames: cu32(1),
@@ -345,6 +345,7 @@ export const RectAreaLight = defineComponent('RectAreaLight', {
   width: cf32(10),
   height: cf32(10),
   range: cf32(Number.POSITIVE_INFINITY),
+  castShadow: cbool(false),
   sourceTexture: { type: 'asset<texture>' },
   iesProfile: { type: 'asset<ies-profile>' },
 });

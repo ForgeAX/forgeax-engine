@@ -1,4 +1,8 @@
 import type { WaterWaveSetSource } from '@forgeax/engine/types';
+import {
+  SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
+  SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
+} from '@forgeax/engine/water';
 
 export function demoWaveSetSource(seed = 731): WaterWaveSetSource {
   return {
@@ -6,8 +10,8 @@ export function demoWaveSetSource(seed = 731): WaterWaveSetSource {
     waveSource: {
       kind: 'generated',
       seed,
-      generatorId: 'forgeax.gerstner.simple',
-      generatorVersion: '1',
+      generatorId: SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
+      generatorVersion: SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
       generatorConfig: {
         count: 5,
         randomness: 0.45,
@@ -24,7 +28,6 @@ export function demoWaveSetSource(seed = 731): WaterWaveSetSource {
         steepnessFalloff: 1,
       },
     },
-    depthMaskM: 8,
     maxWaveHeightM: 3,
     timeSource: 'scene-clock',
   };

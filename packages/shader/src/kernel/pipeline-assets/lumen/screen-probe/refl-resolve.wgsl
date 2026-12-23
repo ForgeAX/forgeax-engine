@@ -8,6 +8,7 @@ __FX_TPL_0__
 @group(0) @binding(4) var t_normal: texture_2d<f32>;
 @group(0) @binding(5) var t_metal_rough: texture_2d<f32>;
 @group(0) @binding(6) var out_refl_resolved: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var t_shading_aux: texture_2d<f32>;
 
 // UE 5.8.1 LumenReflectionResolve.usf: full-res 2x2 tent upsample + 5-tap D_GGX / RayPDF spatial reuse.
 fn refl_concentric_disk(u: vec2<f32>) -> vec2<f32> {
@@ -49,22 +50,41 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
+  let has_mr = mr_dims.x > 1 || mr_dims.y > 1;
   let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
-  let roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
+  let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
+  let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
+  let raw_n4 = textureLoad(t_normal, np, 0);
+  let raw_n = raw_n4.xyz;
+  var roughness = select(
+    clamp(raw_n4.w, 0.04, 1.0),
+    clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0),
+    has_mr,
+  );
+  if (has_mr && u32(max(raw_n4.w, 0.0) + 0.5) == 4u) {
+    let aux_dims = vec2<i32>(textureDimensions(t_shading_aux, 0));
+    if (aux_dims.x > 1 || aux_dims.y > 1) {
+      let aux_p = clamp(vec2<i32>(uv * vec2<f32>(aux_dims)), vec2<i32>(0), aux_dims - vec2<i32>(1));
+      let aux = textureLoad(t_shading_aux, aux_p, 0);
+      if (aux.x > 0.001) {
+        roughness = clamp(aux.y, 0.04, 1.0);
+      }
+    }
+  }
   let max_rough = max(u_lumen.refl_params.y, 0.08);
   if (roughness >= max_rough) {
     textureStore(out_refl_resolved, p, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
     return;
   }
-
-  let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
-  let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-  let raw_n = textureLoad(t_normal, np, 0).xyz;
   if (dot(raw_n, raw_n) < 1e-4) {
     textureStore(out_refl_resolved, p, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
     return;
   }
-  let wn = lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
+  let wn = select(
+    normalize(raw_n),
+    lumen_decode_normal(raw_n, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view),
+    has_mr,
+  );
   let depth_uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
   let wp = lumen_reconstruct_world(depth_uv, depth, u_lumen.inv_view_proj);
   let cam_dist = max(length(wp - u_lumen.cam_pos_maxdist.xyz), 0.1);

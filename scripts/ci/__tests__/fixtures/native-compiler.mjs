@@ -25,8 +25,16 @@ export async function nativeBundle(f, directory, label) {
   };
   manifest.compilerFingerprint = nativeFingerprint(manifest);
   rmSync(directory, { recursive: true, force: true });
+  linkedCompilerFixture(f.write, directory, manifest, wasm, glue);
   f.write(join(directory, 'render_wasm_bg.wasm'), wasm);
   f.write(join(directory, 'render_wasm.js'), glue);
   f.write(join(directory, 'package.json'), '{"type":"module"}');
   f.write(join(directory, 'provenance.json'), JSON.stringify(manifest));
+}
+
+export function linkedCompilerFixture(write, root, manifest, wasm, glue) {
+  const linked = join(root, 'wechat');
+  write(join(linked, 'render_wasm_bg.wasm'), wasm);
+  write(join(linked, 'render_wasm.js'), glue);
+  write(join(linked, 'provenance.json'), JSON.stringify(manifest));
 }

@@ -712,3 +712,30 @@ it('coalesces touching strided mesh ranges, keeps disjoint regions separate, and
     assets.dispose();
   }
 });
+
+it('invalidates clusterLodRootPack on mesh geometry patch and range writes', () => {
+  const assets = new AssetRegistry();
+  try {
+    const rootPack = new Uint8Array([0x46, 0x58, 0x43, 0x52, 1, 0, 0, 0]);
+    const box = createBoxGeometry(1, 1, 1).unwrap();
+    const handle = assets.create({ ...box, clusterLodRootPack: rootPack }).unwrap();
+    expect(assets.read(handle).unwrap().clusterLodRootPack).toEqual(rootPack);
+
+    const taller = createBoxGeometry(1, 2, 1).unwrap();
+    assets.update(handle, { vertices: taller.vertices, attributes: taller.attributes }).unwrap();
+    expect(assets.read(handle).unwrap().clusterLodRootPack).toBeUndefined();
+
+    const rangeHandle = assets.createOwned({ ...box, clusterLodRootPack: rootPack }).unwrap();
+    expect(assets.read(rangeHandle).unwrap().clusterLodRootPack).toEqual(rootPack);
+    assets
+      .writeRange(rangeHandle, {
+        attribute: 'position',
+        first: 0,
+        values: Float32Array.of(2, 0, 0),
+      })
+      .unwrap();
+    expect(assets.read(rangeHandle).unwrap().clusterLodRootPack).toBeUndefined();
+  } finally {
+    assets.dispose();
+  }
+});

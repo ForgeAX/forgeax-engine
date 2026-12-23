@@ -1,7 +1,7 @@
 import { Materials } from '@forgeax/engine/render';
 import type { TextureAsset } from '@forgeax/engine/types';
 import { AssetGuid } from '@forgeax/engine/pack/source';
-import { STUDIO_PACKAGE_ID, studioMaterialGuid } from '../src/surface-standard-evidence-identity';
+import { STUDIO_PACKAGE_ID } from '../src/surface-standard-evidence-identity';
 
 const textureKey = 'texture/ponytail-fibers';
 const tint = {
@@ -49,21 +49,23 @@ export function hairStudioMaterials() {
       anisotropyStrength: 0.9,
       renderState: { cullMode: 'none' },
     }),
-    'material/studio-hair-blond': {
-      kind: 'material' as const,
-      parent: studioMaterialGuid('hair'),
-      values: { baseColor: [0.49, 0.28, 0.095, 1] },
-    },
-    'material/studio-hair-blond-base': {
-      kind: 'material' as const,
-      parent: studioMaterialGuid('hair-base'),
-      values: { baseColor: [0.49, 0.28, 0.095, 1] },
-    },
-    'material/studio-hair-no-backlit': {
-      kind: 'material' as const,
-      parent: studioMaterialGuid('hair'),
-      values: { backlit: 0 },
-    },
+    'material/studio-hair-blond': Materials.surface({
+      shadingModel: 'hair',
+      ...tint,
+      baseColor: [0.49, 0.28, 0.095, 1],
+    }),
+    'material/studio-hair-blond-base': Materials.surface({
+      shadingModel: 'default-lit',
+      ...tint,
+      baseColor: [0.49, 0.28, 0.095, 1],
+      anisotropyStrength: 0.9,
+      renderState: { cullMode: 'none' },
+    }),
+    'material/studio-hair-no-backlit': Materials.surface({
+      shadingModel: 'hair',
+      ...tint,
+      backlit: 0,
+    }),
     'material/studio-hair-bust': Materials.standard({ baseColor: '#95897e', roughness: 0.83 }),
     'material/studio-hair-tie': Materials.standard({ baseColor: '#252226', roughness: 0.64 }),
   };

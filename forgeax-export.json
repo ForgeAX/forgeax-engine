@@ -3,14 +3,14 @@
   "policy": "engine-public-source/1",
   "producerSha256": "4b237880e0f2a3878a4ad36a0fd79878d4654e15525c7ac3df82cf510819c2e6",
   "release": {
-    "version": "0.8.0-dev.15.60bddd05d647",
+    "version": "0.8.0-dev.16.7b6d7ad90c37",
     "channel": "next",
-    "candidateSha256": "d5ec5052b4e0b6f56071f1931c8a8344d095fdb000d8b817a94241b79ef3c542"
+    "candidateSha256": "37f0c92e83de7079347b317a91b831556ba696bd675b89953992a7ff30b22920"
   },
   "sources": [
     {
       "root": ".",
-      "commit": "60bddd05d6473d8570a45c5e18482e2fb29d3b11"
+      "commit": "7b6d7ad90c37b68438ad0d829508663fa208cb3b"
     },
     {
       "root": "forgeax-engine-assets",
@@ -25241,9 +25241,9 @@
     },
     {
       "path": "packages/audio/src/webaudio/__tests__/audio-webaudio.unit.test.ts",
-      "bytes": 78358,
+      "bytes": 80304,
       "executable": false,
-      "sha256": "c5b95b9928b3cc5230205bc92a61c08b8f8b13a608c370e7a470a58aad96cbab"
+      "sha256": "6b034a05b135914b6dc6cb58f8c9da201c5769509bbb1ded026b5436dbd8cead"
     },
     {
       "path": "packages/audio/src/webaudio/__tests__/clip-preparation-owner.browser.test.ts",
@@ -25427,9 +25427,9 @@
     },
     {
       "path": "packages/audio/src/webaudio/web-audio-engine.ts",
-      "bytes": 34854,
+      "bytes": 35948,
       "executable": false,
-      "sha256": "7e0e06b56a681015f0c9f91b046d0114e64bb7fb8e0733476405a40a95b0f175"
+      "sha256": "a37d7a66c47d51e40414ea68c9857b32e2b27dd9f4bc05f2ceffb5492af89621"
     },
     {
       "path": "packages/audio/tsconfig.json",

@@ -8,6 +8,7 @@ import {
   packDeclarationWhitespace,
   stripComponentFieldDocs,
   stripJsDocComments,
+  stripNonPublicClassMembers,
 } from './compact.js';
 import { formatApiInspectOutput } from './format.js';
 import { facadeRank } from './index-cache.js';
@@ -101,7 +102,10 @@ function unpackSymbol(exportName: string, packed: CompactFacadeSymbol): Unpacked
 export class TextCache {
   private readonly cache = new Map<string, string | null>();
 
-  constructor(private readonly includeDocs = false) {}
+  constructor(
+    private readonly includeDocs = false,
+    private readonly includeNonPublic = false,
+  ) {}
 
   read(filePath: string): string | undefined {
     const existing = this.cache.get(filePath);
@@ -115,14 +119,37 @@ export class TextCache {
     return text;
   }
 
-  slice(filePath: string, start: number, end: number): string | undefined {
-    const text = this.read(filePath);
-    if (text === undefined) return undefined;
-    const rawText = text.slice(start, end).trim();
-    const raw = this.includeDocs ? rawText : stripJsDocComments(rawText);
+  private formatText(rawText: string): string {
+    let raw = this.includeDocs ? rawText : stripJsDocComments(rawText);
+    if (!this.includeNonPublic) raw = stripNonPublicClassMembers(raw);
     return raw.length > MAX_DECL_CHARS
       ? `${raw.slice(0, MAX_DECL_CHARS)}\n// ... (truncated)`
       : raw;
+  }
+
+  slice(filePath: string, start: number, end: number): string | undefined {
+    const text = this.read(filePath);
+    if (text === undefined) return undefined;
+    return this.formatText(text.slice(start, end).trim());
+  }
+
+  sliceSpans(
+    filePath: string,
+    start: number,
+    end: number,
+    extraSpans?: readonly (readonly [number, number])[],
+  ): string | undefined {
+    const text = this.read(filePath);
+    if (text === undefined) return undefined;
+    if (!extraSpans || extraSpans.length === 0) {
+      return this.formatText(text.slice(start, end).trim());
+    }
+    const parts = [text.slice(start, end).trim()];
+    for (const [s, e] of extraSpans) {
+      const part = text.slice(s, e).trim();
+      if (part.length > 0) parts.push(part);
+    }
+    return this.formatText(parts.join('\n'));
   }
 }
 
@@ -260,7 +287,7 @@ function sliceLocal(
   const local = store.files[fileId]?.locals?.[localName];
   const filePath = store.fileTable[fileId];
   if (!local || !filePath) return undefined;
-  const text = textCache.slice(filePath, local.start, local.end);
+  const text = textCache.sliceSpans(filePath, local.start, local.end, local.extraSpans);
   return text !== undefined ? { fileId, text } : undefined;
 }
 
@@ -650,7 +677,8 @@ function addSymbolSearchHits(
     }
     const members = store.files[sym.fileId]?.locals?.[sym.localName]?.members;
     if (!members) continue;
-    for (const member of Object.keys(members)) {
+    for (const [member, span] of Object.entries(members)) {
+      if (span.nonPublic) continue;
       const mLower = member.toLowerCase();
       const fullLower = `${lower}.${mLower}`;
       if (!mLower.includes(needle) && !fullLower.includes(needle)) continue;
@@ -739,69 +767,207 @@ export function searchIndex(
   });
 }
 
+type MemberResolveOutcome =
+  | { readonly kind: 'found'; readonly decl: string; readonly declFileId: number }
+  | {
+      readonly kind: 'missing';
+      readonly ownerPrefix: string;
+      readonly missingSegment: string;
+      readonly availableMembers: readonly string[];
+    };
+
+function publicMemberNames(
+  members: Readonly<Record<string, IndexedMemberSpan>> | undefined,
+): readonly string[] {
+  if (!members) return [];
+  const names: string[] = [];
+  for (const [name, span] of Object.entries(members)) {
+    if (!span.nonPublic) names.push(name);
+  }
+  return names;
+}
+
+function commonPrefixLength(a: string, b: string): number {
+  const len = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < len && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return i;
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = Array.from({ length: n + 1 }, (_, i) => i);
+  let curr = new Array<number>(n + 1).fill(0);
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ac = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ac === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(
+        (prev[j] as number) + 1,
+        (curr[j - 1] as number) + 1,
+        (prev[j - 1] as number) + cost,
+      );
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n] as number;
+}
+
+function rankMemberSuggestions(
+  missing: string,
+  members: readonly string[],
+  ownerPrefix: string,
+  limit = 8,
+): readonly string[] {
+  if (members.length === 0) return [];
+  const needle = missing.toLowerCase();
+  const scored = members.map((name) => {
+    const cand = name.toLowerCase();
+    const prefixLen = commonPrefixLength(needle, cand);
+    const tier = cand.startsWith(needle)
+      ? 0
+      : cand.length >= 2 && needle.startsWith(cand)
+        ? 1
+        : cand.includes(needle) || (cand.length >= 3 && needle.includes(cand))
+          ? 2
+          : prefixLen >= 2
+            ? 3
+            : 4;
+    return {
+      name,
+      tier,
+      dist: levenshteinDistance(needle, cand),
+      prefixLen,
+      lenDiff: Math.abs(cand.length - needle.length),
+    };
+  });
+  scored.sort(
+    (a, b) =>
+      a.tier - b.tier ||
+      a.dist - b.dist ||
+      b.prefixLen - a.prefixLen ||
+      a.lenDiff - b.lenDiff ||
+      a.name.localeCompare(b.name),
+  );
+  return scored.slice(0, limit).map((s) => `${ownerPrefix}.${s.name}`);
+}
+
 function resolveMemberFromStore(
   sym: UnpackedSymbol,
   rawQuery: string,
+  ownerRoot: string,
   memberPath: readonly string[],
   store: IndexStore,
   textCache: TextCache,
-): { readonly decl: string; readonly declFileId: number } | undefined {
+  includeNonPublic = false,
+): MemberResolveOutcome | undefined {
   const local = store.files[sym.fileId]?.locals?.[sym.localName];
   const filePath = store.fileTable[sym.fileId];
   if (!local || !filePath) return undefined;
   let currentMembers = local.members;
+  let ownerPrefix = ownerRoot;
   let matched: IndexedMemberSpan | undefined;
   for (const seg of memberPath) {
-    matched = currentMembers?.[seg];
-    if (!matched) break;
-    currentMembers = matched.members;
+    const candidate = currentMembers?.[seg];
+    if (!candidate || (candidate.nonPublic && !includeNonPublic)) {
+      return {
+        kind: 'missing',
+        ownerPrefix,
+        missingSegment: seg,
+        availableMembers: publicMemberNames(currentMembers),
+      };
+    }
+    matched = candidate;
+    ownerPrefix = `${ownerPrefix}.${seg}`;
+    currentMembers = candidate.members;
   }
-  if (!matched) {
-    const fallback = textCache.slice(filePath, local.start, local.end);
-    return fallback !== undefined ? { decl: fallback, declFileId: sym.fileId } : undefined;
-  }
+  if (!matched) return undefined;
   if (matched.typeofTarget) {
     const expanded = resolveIdentifierInStore(matched.typeofTarget, sym.fileId, store, textCache);
-    if (expanded) return { decl: `${rawQuery}: ${expanded.text}`, declFileId: expanded.fileId };
+    if (expanded) {
+      return {
+        kind: 'found',
+        decl: `${rawQuery}: ${expanded.text}`,
+        declFileId: expanded.fileId,
+      };
+    }
   }
-  const memberText = textCache.slice(filePath, matched.start, matched.end);
-  return memberText !== undefined
-    ? { decl: `${rawQuery}: ${memberText}`, declFileId: sym.fileId }
-    : undefined;
+  const memberText = textCache.sliceSpans(filePath, matched.start, matched.end, matched.extraSpans);
+  if (memberText === undefined) return undefined;
+  const formatted =
+    matched.extraSpans && matched.extraSpans.length > 0
+      ? `${rawQuery}:\n${memberText}`
+      : `${rawQuery}: ${memberText}`;
+  return { kind: 'found', decl: formatted, declFileId: sym.fileId };
 }
 
 function resolveNamespaceFromStore(
   sym: UnpackedSymbol,
   rawQuery: string,
+  ownerRoot: string,
   memberPath: readonly string[],
   store: IndexStore,
   textCache: TextCache,
-): { readonly decl: string; readonly declFileId: number } | undefined {
+  includeNonPublic = false,
+): MemberResolveOutcome | undefined {
   const targetFileId = sym.nsTargetFileId;
   if (targetFileId === undefined) return undefined;
   if (memberPath.length > 0) {
     const memberName = memberPath[0] as string;
     const memberExp = resolveExportInFile(targetFileId, memberName, store);
-    if (memberExp) {
-      const memberSym: UnpackedSymbol = {
-        fileId: memberExp.fileId,
-        kind: memberExp.kind,
-        localName: memberExp.localName,
-        ...(memberExp.nsTargetFileId !== undefined
-          ? { nsTargetFileId: memberExp.nsTargetFileId }
-          : {}),
+    if (!memberExp) {
+      const allExports = collectAllExportsInFile(targetFileId, store);
+      return {
+        kind: 'missing',
+        ownerPrefix: ownerRoot,
+        missingSegment: memberName,
+        availableMembers: [...allExports.keys()],
       };
-      if (memberPath.length > 1) {
-        return resolveMemberFromStore(memberSym, rawQuery, memberPath.slice(1), store, textCache);
-      }
-      if (memberExp.nsTargetFileId !== undefined) {
-        return resolveNamespaceFromStore(memberSym, rawQuery, [], store, textCache);
-      }
-      const sliced = sliceLocal(memberExp.fileId, memberExp.localName, store, textCache);
-      if (sliced) {
-        return { decl: `${rawQuery}: ${sliced.text}`, declFileId: sliced.fileId };
-      }
     }
+    const memberSym: UnpackedSymbol = {
+      fileId: memberExp.fileId,
+      kind: memberExp.kind,
+      localName: memberExp.localName,
+      ...(memberExp.nsTargetFileId !== undefined
+        ? { nsTargetFileId: memberExp.nsTargetFileId }
+        : {}),
+    };
+    if (memberPath.length > 1) {
+      return resolveMemberFromStore(
+        memberSym,
+        rawQuery,
+        `${ownerRoot}.${memberName}`,
+        memberPath.slice(1),
+        store,
+        textCache,
+        includeNonPublic,
+      );
+    }
+    if (memberExp.nsTargetFileId !== undefined) {
+      return resolveNamespaceFromStore(
+        memberSym,
+        rawQuery,
+        `${ownerRoot}.${memberName}`,
+        [],
+        store,
+        textCache,
+        includeNonPublic,
+      );
+    }
+    const sliced = sliceLocal(memberExp.fileId, memberExp.localName, store, textCache);
+    if (sliced) {
+      const decl = sliced.text.includes('\n')
+        ? `${rawQuery}:\n${sliced.text}`
+        : `${rawQuery}: ${sliced.text}`;
+      return { kind: 'found', decl, declFileId: sliced.fileId };
+    }
+    return undefined;
   }
   const allExports = collectAllExportsInFile(targetFileId, store);
   const lines: string[] = [`export namespace ${sym.localName} {`];
@@ -817,7 +983,7 @@ function resolveNamespaceFromStore(
     }
   }
   lines.push('}');
-  return { decl: lines.join('\n'), declFileId: targetFileId };
+  return { kind: 'found', decl: lines.join('\n'), declFileId: targetFileId };
 }
 
 function resolveAugmentationFallback(
@@ -890,6 +1056,43 @@ function suggestSimilarFromIndex(
   return suggestions;
 }
 
+interface RecordedMemberMiss {
+  readonly ownerPrefix: string;
+  readonly missingSegment: string;
+  readonly availableMembers: readonly string[];
+  readonly facade: string;
+  readonly importPath: string;
+}
+
+function buildMemberNotFoundError(
+  rawQuery: string,
+  miss: RecordedMemberMiss,
+): CommandResult<unknown> {
+  const suggestions = rankMemberSuggestions(
+    miss.missingSegment,
+    miss.availableMembers,
+    miss.ownerPrefix,
+    8,
+  );
+  const hint =
+    suggestions.length > 0
+      ? `Member "${miss.missingSegment}" not found on ${miss.ownerPrefix} (${miss.importPath}). Closest public members: ${suggestions.join(', ')}`
+      : `Member "${miss.missingSegment}" not found on ${miss.ownerPrefix} (${miss.importPath}). Query \`forgeax api ${miss.ownerPrefix}\` to inspect ${miss.ownerPrefix}.`;
+  return failCommand(
+    'api-member-not-found',
+    `public member "${miss.missingSegment}" on ${miss.ownerPrefix} (${miss.importPath})`,
+    hint,
+    {
+      query: rawQuery,
+      owner: miss.ownerPrefix,
+      missingMember: miss.missingSegment,
+      facade: miss.facade,
+      importPath: miss.importPath,
+      suggestions,
+    },
+  );
+}
+
 async function queryExactFromIndex(
   rawQuery: string,
   facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
@@ -902,6 +1105,7 @@ async function queryExactFromIndex(
   relatedOptions: RelatedTypeOptions = DEFAULT_RELATED_OPTIONS,
   includeDocs = false,
   defaultsCtx?: ComponentDefaultsContext,
+  includeNonPublic = false,
 ): Promise<CommandResult<unknown>> {
   const segments = rawQuery.split('.').filter(Boolean);
   const rootSymbol = segments[0];
@@ -918,6 +1122,7 @@ async function queryExactFromIndex(
     string,
     { symbol: ResolvedSymbol; extra: string[]; runtimePath?: string }
   >();
+  let memberMiss: RecordedMemberMiss | undefined;
   const scanEntries = (list: readonly (readonly [string, IndexedFacadeRecord])[]): void => {
     for (const [facadeName, record] of list) {
       const packed = record.symbols[rootSymbol];
@@ -929,20 +1134,53 @@ async function queryExactFromIndex(
         if (!existing.extra.includes(record.importPath)) existing.extra.push(record.importPath);
         continue;
       }
-      const resolved =
+      const outcome: MemberResolveOutcome | undefined =
         sym.nsTargetFileId !== undefined
-          ? resolveNamespaceFromStore(sym, rawQuery, memberPath, store, textCache)
+          ? resolveNamespaceFromStore(
+              sym,
+              rawQuery,
+              rootSymbol,
+              memberPath,
+              store,
+              textCache,
+              includeNonPublic,
+            )
           : memberPath.length > 0
-            ? resolveMemberFromStore(sym, rawQuery, memberPath, store, textCache)
+            ? resolveMemberFromStore(
+                sym,
+                rawQuery,
+                rootSymbol,
+                memberPath,
+                store,
+                textCache,
+                includeNonPublic,
+              )
             : (() => {
                 const sliced = sliceLocal(sym.fileId, sym.localName, store, textCache);
-                return sliced ? { decl: sliced.text, declFileId: sliced.fileId } : undefined;
+                return sliced
+                  ? { kind: 'found' as const, decl: sliced.text, declFileId: sliced.fileId }
+                  : undefined;
               })();
-      if (!resolved) continue;
-      sharedEmitted?.add(`${resolved.declFileId}\0${sym.localName}`);
+      if (!outcome) continue;
+      if (outcome.kind === 'missing') {
+        if (
+          memberMiss === undefined ||
+          (memberMiss.availableMembers.length === 0 && outcome.availableMembers.length > 0)
+        ) {
+          memberMiss = {
+            ownerPrefix: outcome.ownerPrefix,
+            missingSegment: outcome.missingSegment,
+            availableMembers: outcome.availableMembers,
+            facade: facadeName,
+            importPath: record.importPath,
+          };
+        }
+        continue;
+      }
+      sharedEmitted?.add(`${outcome.declFileId}\0${sym.localName}`);
       const relatedTypes = resolveRelatedTypes(
-        resolved.decl,
-        resolved.declFileId,
+        outcome.decl,
+        outcome.declFileId,
         rootSymbol,
         store,
         textCache,
@@ -956,7 +1194,7 @@ async function queryExactFromIndex(
           kind: sym.kind,
           facade: facadeName,
           importPath: record.importPath,
-          declaration: resolved.decl,
+          declaration: outcome.decl,
           ...(memberPath.length > 0 ? { member: memberPath.join('.') } : {}),
           ...(relatedTypes.length > 0 ? { relatedTypes } : {}),
         },
@@ -1014,6 +1252,9 @@ async function queryExactFromIndex(
         matchCount: augMatches.length,
         matches: augMatches,
       });
+    }
+    if (memberMiss !== undefined) {
+      return buildMemberNotFoundError(rawQuery, memberMiss);
     }
   }
 
@@ -1281,7 +1522,7 @@ export async function querySymbolsFromIndex(
   includeDocs = false,
   expand = false,
 ): Promise<CommandResult<unknown>> {
-  const textCache = new TextCache(includeDocs);
+  const textCache = new TextCache(includeDocs, expand);
   const defaultsCtx = createComponentDefaultsContext(store);
   let cachedWgsl: readonly WgslContractEntry[] | undefined;
   const getWgslContracts = (): readonly WgslContractEntry[] => {
@@ -1310,6 +1551,7 @@ export async function querySymbolsFromIndex(
       DEFAULT_RELATED_OPTIONS,
       includeDocs,
       defaultsCtx,
+      expand,
     );
     flushDefaults();
     return res;
@@ -1331,6 +1573,7 @@ export async function querySymbolsFromIndex(
       relatedOptions,
       includeDocs,
       defaultsCtx,
+      expand,
     );
     batchResults.push(res.ok ? res.value : { query: q, error: res.error });
   }

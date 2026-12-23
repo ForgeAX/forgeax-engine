@@ -37,7 +37,7 @@ const thinGlass = assets.create(
     coatingOpacity: 0.0,
     roughness: 0.04,
     ior: 1.52,
-    doubleSided: true,
+    renderState: { cullMode: 'none' },
   }),
 ).unwrap();
 
@@ -93,17 +93,18 @@ const tex = assets.create(texAsset).unwrap();
 | `emissive` / `emissiveIntensity` / `emissiveTexture` | `[0, 0, 0]` / `1` | Unclamped scene-linear HDR emission (`2.0–8.0` drives clear HDR Bloom) |
 | `transmission` / `ior` / `thickness` / `attenuationColor` / `attenuationDistance` | `0` / `1.5` / `0` / `[1, 1, 1]` / `Infinity` | Refractive volume transmission through the opaque scene backdrop (`t_scene_backdrop`); `transmission > 0` routes to post-backdrop queue `3002` with `depthWrite: false`. Per `KHR_materials_transmission`, `(1 - transmission)` remains opaque diffuse `baseColor`, so clear glass/water requires `transmission` near `1.0` with neutral `baseColor` and volume tinting via `attenuationColor` / `attenuationDistance` |
 | `planarReflection` | `false` | Opts into inline planar reflection compositing (works directly at runtime on built-in `Materials.standard` and inline `surfaceWgsl` materials) |
-| `surfaceWgsl` | unset | Runtime inline WGSL implementing `evaluate_surface(input: SurfaceInput) -> SurfaceData` (with built-in `default_surface_data(input)` helper and optional `parameters`/`values`), compiled directly at runtime on `Materials.standard` and `Materials.surface` without `.pack.ts` cooking |
+| `surfaceWgsl` | unset | Runtime inline WGSL implementing `evaluate_surface(input: SurfaceInput) -> SurfaceData` (with `default_surface_data(input)` and optional `parameters`/`values`), compiled at runtime without `.pack.ts` cooking. On `Materials.standard({ surfaceWgsl, ... })`, custom surfaces are mutually exclusive with built-in convenience fields (`baseColor`, `metallic`, `roughness`, `normalTexture`, etc.); use `Materials.surface({ shadingModel, surfaceWgsl, ... })` to pair inline WGSL with a shading model (`'default-lit'`, `'clear-coat'`, `'two-sided-foliage'`, `'cloth'`, `'subsurface'`, `'thin-translucent'`, etc.) |
 | `staticSwitches` | unset | All Standard static switches (`textures`, `normalMapping`, `clearcoat`, `sheen`, `anisotropy`, `iridescence`, `transmission`, `alphaClipping`, `alphaHash`, `triplanarProjection`, `objectSpaceNormal`, `directMultiscattering`, `environmentBrdfApprox`, etc.) work directly at runtime on built-in `Materials.standard`; pre-cooked `surfaceModule` materials require `.pack.ts` cooking |
 | `triplanar` | unset (`{ space: 'world', scale: 1, sharpness: 4 }` when set) | World- or object-space triplanar sampling (`triplanar: { space: 'world' \| 'object', scale?, sharpness? }`, automatically sets `staticSwitches.triplanarProjection`); supported on core and extended PBR slots including `clearcoatNormalTexture` (only `bumpTexture` and `displacementTexture` are rejected with `TRIPLANAR_UNSUPPORTED`) |
-| `alphaMode` / `alphaCutoff` | `'opaque'` / `0.5` | `'opaque'`, `'mask'`, `'blend'` |
-| `doubleSided` | `false` | Disables back-face culling for thin sheets or banners |
+| `alphaMode` / `alphaCutoff` / `alphaHash` | `'preserve'` / unset / `false` | `alphaMode` is `'preserve' \| 'opaque' \| 'premultiplied'` (output fragment alpha independent of depth/shadow coverage). Use `alphaCutoff` (`[0, 1]`) for cutout masking, `alphaHash: true` for stochastic coverage, or `renderState: { blend, depthWriteEnabled: false }` + transparent `queue` for alpha blending (setting `renderState.blend` routes to Forward) |
+| `renderState` | `{ cullMode: 'back' }` | Raster state overrides: use `renderState: { cullMode: 'none' }` for two-sided sheets/banners (there is no `doubleSided` field), plus `blend`, `depthWriteEnabled`, `depthCompare`, and `alphaToCoverageEnabled` |
 | `Materials.surface({ shadingModel, ... })` | `'default-lit'` | Supports `'unlit'`, `'clear-coat'`, `'two-sided-foliage'` (`diffuseTransmission`), `'cloth'` (`clothWeight` material shading blend where `0` passes through to standard PBR, plus `sheenColor`), `'subsurface'` (`subsurfaceColor`/`subsurfaceOpacity`/`subsurfaceRadius` with CSM Beer-Lambert thickness transmission, ambient sky subsurface wrap, and optional `clearcoat` coat), `'thin-translucent'` (`transmittanceColor`, geometric mask `surfaceCoverage` default `1.0`, top-coat `coatingOpacity` default `0.0`), `'hair'`, and `'eye'` |
 | Domain factories | `Materials.decal`, `Materials.postProcess`, `Materials.lightFunction`, `Materials.unlit`, `Materials.lambert`, `Materials.matcap`, `Materials.normal` | Specialized material families for `ProjectedDecal`, `Camera.postEffects`, light cookies/functions, and stylized surfaces |
 
 ## Limits & Diagnostics
 
-- **Color-space rule**: All numeric RGB/RGBA material parameters (`baseColor`, `emissive`) are **scene-linear RGB**, not sRGB — convert hex/sRGB values explicitly via `srgbToLinear('#ff9238')` (from `@forgeax/engine/types`). Albedo and emissive texture maps must use `rgba8unorm-srgb`; normal, metallicRoughness, and occlusion maps must use linear `rgba8unorm`. Mixing them washes out or crushes contrast.
+- **Color-space rule**: `Materials.standard` accepts `#rrggbb` / `#rrggbbaa` sRGB hex strings directly on `baseColor` / `emissive` (auto-converted to linear). Numeric RGB/RGBA tuples are **scene-linear RGB**, not sRGB — convert hex strings or sRGB tuples explicitly with `srgbToLinear('#ff9238')` (from `@forgeax/engine/types`, returning `[number, number, number]` for 3/6-digit hex literals and `[number, number, number, number]` for 8-digit hex literals). Albedo and emissive texture maps must use `rgba8unorm-srgb`; normal, metallicRoughness, and occlusion maps must use linear `rgba8unorm`. Mixing them washes out or crushes contrast.
+- **Typed asset handles**: Import `type AssetHandle` from `@forgeax/engine/types` and parameterize it with string kind literals (`AssetHandle<'mesh' | 'texture' | 'material'>`), not asset payload types like `MeshAsset`.
 - **Avoid stretched UVs on non-uniformly scaled primitives**: `createBoxGeometry` and `createRoundedBoxGeometry` default to `[0, 1]` UVs per face regardless of physical dimensions, and `transformGeometry` preserves existing UVs. For isotropic surfaces (stone, concrete, rock), use `triplanar: { space: 'world', scale: 1, sharpness: 4 }`; for directional materials (wood grain, planks, masonry on rotated or merged parts), run `projectBoxUvs(mesh, { scale, alignAxis: 'longest' })` (from `@forgeax/engine/geometry`) in local space before world rotation/merging.
 - **Uniform clearcoat behavior**: `clearcoat` adds a second dielectric specular lobe over the base surface; modulate it with `clearcoatTexture` / `clearcoatRoughnessTexture` when only parts of a surface should carry a coat.
 - **Thin-translucent `surfaceCoverage` semantics**: `surfaceCoverage` (default `1.0`) is the geometric surface mask (matching UE `ThinTranslucent` material coverage), not optical opacity. Keep `surfaceCoverage: 1.0` for continuous panes and control transmission via `transmittanceColor` and opaque surface deposit via `coatingOpacity`.
@@ -111,20 +112,3 @@ const tex = assets.create(texAsset).unwrap();
 - **Release handles**: Release runtime `assets.create(...)` textures and materials in `ctx.effect()` cleanup.
 - There is no built-in Phong or Toon model; use `standard`/`unlit`/`lambert` or attach a custom `surfaceModule`.
 - Tone mapping is configured per `Camera`, not per material (no `toneMapped: false`).
-
-### Shared Standard definitions
-
-Each built-in `Materials.standard()` call validates the input and creates a flat
-material asset with its own values. Within the same module, live instances with
-the same declarations and static switches share a read-only parameter schema
-and layer plan. The definition supplies default passes for rigid and skinned
-geometry, with separate variants when transmission reads scene color. A queue
-or raster override keeps the program declarations and applies state only to
-that instance. Custom Surface inputs retain their own declaration path.
-
-Two Base Color instances may bind different textures and roughness values.
-Replacing a texture in the same slot keeps the definition. Adding a normal map
-requests a different declaration. Treat shared arrays as immutable and use
-the authoring options to change state. A serialized asset remains self-contained.
-The [renderer](../../shader/features/custom-surface-shaders.md#opaque-shader-selection-and-pass-ownership)
-selects device programs in its own lifetime.

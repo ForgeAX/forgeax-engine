@@ -3057,6 +3057,7 @@
       "type StandardGiLumenMode",
       "type StandardGiProfile",
       "type StandardLightShaftsProfile",
+      "type StandardOpts",
       "type SubmittedEditorAssistanceFrame",
       "type SubmittedTerrainHeightRequest",
       "type SurfaceDynamicInputFrame",

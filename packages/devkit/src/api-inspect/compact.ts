@@ -10,6 +10,115 @@ export function stripJsDocComments(decl: string): string {
     .trim();
 }
 
+const CLASS_DECL_START_RE =
+  /^(?:(?:\/\*\*[\s\S]*?\*\/\s*)|(?:\/\*[\s\S]*?\*\/\s*)|(?:\/\/[^\n]*\n\s*))*(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?class\s+[A-Za-z_$][A-Za-z0-9_$]*/;
+
+const NON_PUBLIC_MEMBER_RE =
+  /^(?:(?:static|readonly|abstract|override|declare|async)\s+)*(?:private|protected)\b|^#[A-Za-z_$]/;
+
+function findClassBodyOpenBrace(text: string, fromIndex: number): number {
+  const depth: DelimiterDepth = { brace: 0, paren: 0, bracket: 0, angle: 0 };
+  let quote: '"' | "'" | '`' | undefined;
+  for (let i = fromIndex; i < text.length; i++) {
+    const ch = text[i];
+    if (quote !== undefined) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = undefined;
+      continue;
+    }
+    const commentEnd = skipCommentAt(text, i);
+    if (commentEnd !== undefined) {
+      if (commentEnd < 0) return -1;
+      i = commentEnd;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{' && isTopLevelDepth(depth)) return i;
+    updateDelimiterDepth(depth, text, i);
+  }
+  return -1;
+}
+
+function splitClassBodyMembers(body: string): readonly string[] {
+  const entries: string[] = [];
+  let start = 0;
+  const depth: DelimiterDepth = { brace: 0, paren: 0, bracket: 0, angle: 0 };
+  let quote: '"' | "'" | '`' | undefined;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (quote !== undefined) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = undefined;
+      continue;
+    }
+    const commentEnd = skipCommentAt(body, i);
+    if (commentEnd !== undefined) {
+      if (commentEnd < 0) break;
+      i = commentEnd;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ';' && isTopLevelDepth(depth)) {
+      const chunk = body.slice(start, i + 1);
+      if (chunk.trim().length > 0) entries.push(chunk);
+      start = i + 1;
+      continue;
+    }
+    updateDelimiterDepth(depth, body, i);
+  }
+  const tail = body.slice(start);
+  if (tail.trim().length > 0) entries.push(tail);
+  return entries;
+}
+
+function isNonPublicClassMemberChunk(chunk: string): boolean {
+  const withoutLeadingComments = chunk
+    .replace(/^(?:\s+|\/\*[\s\S]*?\*\/|\/\/[^\n]*(?:\n|$))+/, '')
+    .trimStart();
+  return NON_PUBLIC_MEMBER_RE.test(withoutLeadingComments);
+}
+
+/**
+ * Strips `private`, `protected`, and `#private` member declarations from a
+ * TypeScript `class` declaration so default `forgeax api` queries expose only
+ * the public API surface (use `--expand` to retain non-public members).
+ */
+export function stripNonPublicClassMembers(decl: string): string {
+  const trimmed = decl.trim();
+  const headerMatch = trimmed.match(CLASS_DECL_START_RE);
+  if (!headerMatch) return decl;
+  const openBrace = findClassBodyOpenBrace(trimmed, headerMatch[0].length);
+  if (openBrace < 0) return decl;
+  const closeBrace = findMatchingBrace(trimmed, openBrace);
+  if (closeBrace < 0) return decl;
+
+  const header = trimmed.slice(0, openBrace + 1);
+  const body = trimmed.slice(openBrace + 1, closeBrace);
+  const suffix = trimmed.slice(closeBrace);
+  const members = splitClassBodyMembers(body);
+  const kept: string[] = [];
+  let strippedAny = false;
+  for (const member of members) {
+    if (isNonPublicClassMemberChunk(member)) {
+      strippedAny = true;
+      continue;
+    }
+    kept.push(member.replace(/^\r?\n/, ''));
+  }
+  if (!strippedAny) return decl;
+  const joined = kept
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trimEnd();
+  return joined.length === 0 ? `${header}${suffix}` : `${header}\n${joined}\n${suffix}`;
+}
+
 export function extractJsDocSummary(jsDoc: string, maxChars = 140): string | undefined {
   const inner = jsDoc.replace(/^\/\*\*/, '').replace(/\*\/$/, '');
   const lines = inner.split(/\r?\n/).map((line) => line.replace(/^\s*\*\s?/, '').trim());

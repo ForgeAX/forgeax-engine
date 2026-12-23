@@ -193,10 +193,34 @@ inputs to default quality selection.
 - `pnpm --filter @forgeax/engine-render test`
 - `pnpm check:package-readmes && pnpm check:feature-tree`
 
-See [shared Standard material definitions](features/pbr-materials.md#shared-standard-definitions),
-[directional filter selection](features/cascaded-shadows.md#directional-filter-selection)
+See [shared Standard material definitions](#shared-standard-definitions),
+[directional filter selection](#directional-filter-selection)
 and [ambient occlusion](features/post-processing.md#ambient-occlusion)
 for the Forward path and mobile defaults.
+
+### Shared Standard definitions
+
+Each built-in `Materials.standard()` call validates the input and creates a flat material asset with its own values. Within the same module, live instances with the same declarations and static switches share a read-only parameter schema and layer plan. The definition supplies default passes for rigid and skinned geometry, with separate variants when transmission reads scene color. A queue or raster override keeps the program declarations and applies state only to that instance. Custom Surface inputs retain their own declaration path.
+
+Two Base Color instances may bind different textures and roughness values. Replacing a texture in the same slot keeps the definition. Adding a normal map requests a different declaration. Treat shared arrays as immutable and use the authoring options to change state. A serialized asset remains self-contained. The [renderer](../shader/README.md#opaque-shader-selection-and-pass-ownership) selects device programs in its own lifetime.
+
+### Virtual shadow map implementation and telemetry
+
+- Desktop Forward needs compute, four bind groups and an internal depth prepass (`forwardPrepass` automatic or enabled), with contact shadows and HWRT directional shadows disabled; external depth, direct output, Forward screen-shadow projection and VSM debug viewports are outside this path. Forward reconstructs normals from neighboring depths before opaque shading; standard opaque PBR applies projected visibility only to the primary sun (including screen-atlas decals), while transparent surfaces do not consume this mask.
+- With `clusterLod.enabled`, each shadow level retains admitted cluster draws up to `clusterLod.maxShadowInstances` (default 256 per level); inspect `getVirtualShadowMapDiagnostics()?.clusterAdmission` for admitted/fallback/rejected rows before GPU culling. All levels use indexed draws by default; set `virtualShadowMap.fineClusterReferences: true` (with `maxWindowClusterIndices` unset) for dense caster references. Source index tables above 65,536 entries use two words per visible cluster span (up to 384 vertices), sharing the window index pool (capped at 32 MiB) and rolling back affected writable pages on overflow (`levels[].cluster.referenceBytes`, `windows[].clusterReferences`, `totalIndexOverflowRollbackPages`).
+- Linked volumetric fog requests the outer virtual level alongside screen-visible pages (budget up to 256 outer pages within the physical limit; unmapped froxels remain lit). While VSM is active, the ECS bridge publishes one retained scene row per casting `Instances` member so dirty windows track instance indices, and packs one indirect record per admitted row per level (`readVirtualShadowMapTelemetry()`). Depth pool sizing auto-clamps to `maxPoolBytes`, `maxStorageBufferBindingSize`, and `maxBufferSize` (64 KiB/page, up to 4096 pages; check `poolPages`, `poolBytes`, `replacementPeakBytes`).
+
+## Directional filter selection
+
+Omitting `shadowFilter` stores `DirectionalShadowFilterChoice.auto` until extraction; Android and iOS browser/native Forward views resolve it to `pcfMobile3`, while other views retain `pcfVogel`. Explicit numeric `DirectionalShadowFilterValue` entries retain their meaning across views (legacy scenes storing `6` stay on Vogel); clear overrides with `DirectionalShadowFilterChoice.auto`.
+
+`pcfMobile3` evaluates a 3×3 kernel across 16 depth texels with fractional outer weights and a soft reverse-Z test using the first cascade's transition width. With receiver-plane correction enabled, each sample uses its own receiver-plane depth offset to preserve lit slopes without shifting shadows off casters; projection, blend, shadow strength, caster/receiver offsets, and point/spot shadows remain unchanged. `pcf3` keeps its nine taps, `pcfSoft` keeps its existing comparisons, and only `pcssMedium`/`pcssHigh` consume `shadowAngularRadius` and `maxPenumbraTexels`.
+
+### Height fog range check, direct-light units, and temporal visibility
+
+- **Range check (`height-fog-range.dawn.test.ts`)**: When unbounded uniform `VolumetricFog` and exponential `Fog` share an entity, the Deferred screen fog pass starts its integral at `maxDistance` (including off-axis rays) while the volume pass composites near scattering using opaque depth; removing the volume restores the full analytic interval (bounded media, density textures, separate entities, inline Forward, translucent materials, and reflection captures do not reserve a depth interval). For UE 5.9 defaults with extinction scale 1, analytic reference density is `0.002 * Math.LN2 ** 2` m⁻¹ and volumetric extinction is `0.001` m⁻¹. Run `packages/render/src/kernel/__tests__/height-fog-range.dawn.test.ts` in the Dawn project to verify 30/60/120/60/30 m transitions and pure-absorption Beer transmittance.
+- **Direct-light units**: ECS fog uses normalized Henyey–Greenstein scattering (`irradiance * scattering / 4π` at zero anisotropy) across all sampling modes. Direct kernel callers can set `FroxelVolumetricMediumInput.primaryLightUnits = 'photometric'` for matching behavior; omitting it preserves the earlier direct kernel and Three conventions.
+- **Temporal visibility**: Each resolved fog sample stores the endpoint distance from the camera (clipped by scene depth, medium bounds, and `maxDistance`), accounting for camera motion and translated world origin. Temporal reprojection rejects prior endpoints outside the cell's projected world-space half-diagonal and invalidates history on `Camera.historyVersion` changes. The four passes allocate two extra R32Float textures (8 bytes per resolved pixel combined), managed by the history pool and omitted when fog is unused.
 
 ## Camera selection outlines
 

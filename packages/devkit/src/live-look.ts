@@ -88,6 +88,12 @@ export interface LookDriver {
   readonly outputDir: string;
   /** Resolves after the realm submits a frame newer than the current one; rejects after timeoutMs. */
   nextFrame(timeoutMs: number): Promise<void>;
+  /**
+   * Optional batched frame wait: resolves after `count` newer submitted frames
+   * in one browser roundtrip, rejecting with a TimeoutError if no frame advances
+   * within `perFrameTimeoutMs`. Falls back to sequential `nextFrame` calls.
+   */
+  waitForFrames?(count: number, perFrameTimeoutMs: number): Promise<void>;
   cameraControl(): Promise<'game' | 'observer'>;
   setCamera(camera: LookCamera): Promise<void>;
   releaseCamera(): Promise<void>;
@@ -309,7 +315,11 @@ async function awaitStartupOverlayGone(driver: LookDriver, waitMs: number): Prom
 async function awaitFreshFrames(driver: LookDriver, extraFrames = 0): Promise<void> {
   const total = 2 + Math.max(0, Math.trunc(extraFrames));
   try {
-    for (let i = 0; i < total; i++) await driver.nextFrame(FRAME_WAIT_MS);
+    if (driver.waitForFrames !== undefined) {
+      await driver.waitForFrames(total, FRAME_WAIT_MS);
+    } else {
+      for (let i = 0; i < total; i++) await driver.nextFrame(FRAME_WAIT_MS);
+    }
   } catch (error) {
     // A closed page or a lost bridge must surface as itself.
     if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
@@ -486,6 +496,10 @@ async function assertLookAdmissible(driver: LookDriver, request: LookRequest): P
     );
 }
 
+function sameViewport(a: LookViewport, b: LookViewport): boolean {
+  return a.width === b.width && a.height === b.height;
+}
+
 const LOOK_PER_VIEW_TIMEOUT_MS = 30_000;
 
 /**
@@ -511,13 +525,17 @@ export async function lookAtLive(
   const page = driver.execution.ownerPage;
   // Headed native windows (viewport null) are only captured at their own size.
   const original = page.viewportSize() ?? (await currentViewport(page));
+  let activeViewport = original;
   const settleFrames =
     driver.temporalSettleFrames === undefined ? 0 : await driver.temporalSettleFrames();
   const views: LookView[] = [];
   try {
     await withUiHidden(driver.execution.realm, request.hideUi === true, async () => {
       for (const viewport of viewports) {
-        if (viewport !== undefined) await page.setViewportSize(viewport);
+        if (viewport !== undefined && !sameViewport(viewport, activeViewport)) {
+          await page.setViewportSize(viewport);
+          activeViewport = viewport;
+        }
         for (const [cameraIndex, camera] of cameras.entries()) {
           if (camera !== undefined) await driver.setCamera(camera);
           const name = viewName(views.length + 1, viewport, camera, cameraIndex);
@@ -538,7 +556,7 @@ export async function lookAtLive(
     });
   } finally {
     if (request.cameras !== undefined) await driver.releaseCamera().catch(() => undefined);
-    if (request.viewports !== undefined)
+    if (request.viewports !== undefined && !sameViewport(activeViewport, original))
       await page.setViewportSize(original).catch(() => undefined);
   }
   return { views, ...(pendingReflectionProbes === 0 ? {} : { pendingReflectionProbes }) };

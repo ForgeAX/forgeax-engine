@@ -147,7 +147,7 @@ export function displayP3(input: readonly number[]): readonly number[] {
 export type StandardTriplanarOptions = { readonly [K in 'scale' | 'sharpness']?: number } & {
   readonly space: 'world' | 'object';
 };
-interface StandardOpts {
+export interface StandardOpts {
   /** Shade with each triangle's geometric normal; defaults to smooth vertex normals. */
   readonly flatShading?: boolean;
   readonly staticSwitches?: T.MaterialStaticSwitches;

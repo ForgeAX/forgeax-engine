@@ -56,6 +56,27 @@ describeDualBackend('derived-cuboid', () => {
     expect(desc.translation).toEqual({ x: 0, y: 0, z: 0 });
   });
 
+  it('retains the same outward faces for permuted corners that need an indexed hull', () => {
+    const points = boxPoints([0.1, 1.2, 3.4], [1.8, 2.5, 4.7]);
+    function surface(vertices: Float32Array) {
+      const hull = createDerivedColliderDesc(rapier, shape([vertices])).shape;
+      expect(hull).toBeInstanceOf(rapier.ConvexPolyhedron);
+      const indices = (hull as InstanceType<typeof rapier.ConvexPolyhedron>).indices;
+      expect(indices).toHaveLength(36);
+      if (!indices) throw new Error('Expected a complete indexed hull');
+      return Array.from(indices, (i) => Array.from(vertices.slice(3 * i, 3 * i + 3)));
+    }
+    const expected = surface(points);
+    for (let shift = 0; shift < 8; shift++) {
+      const vertices = new Float32Array(points.length);
+      for (let i = 0; i < 8; i++) {
+        const j = (i * 5 + shift) % 8;
+        vertices.set(points.subarray(3 * j, 3 * j + 3), 3 * i);
+      }
+      expect(surface(vertices)).toEqual(expected);
+    }
+  });
+
   it('preserves translated, rotated, nonuniform box geometry and its automatic mass', () => {
     const world = new rapier.World({ x: 0, y: 0, z: 0 });
     try {

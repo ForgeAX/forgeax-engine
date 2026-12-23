@@ -902,19 +902,6 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       (this.hasClusterLodMesh(meshKey) || this.kernelSource?.hasMeshClusterLod?.(meshKey) === true)
     );
   }
-  private shouldExcludeStandardEntity(
-    world: World,
-    entity: EntityHandle,
-    vis: ReturnType<typeof resolveVisibility>,
-    excl: ReadonlySet<EntityHandle> | undefined,
-  ): boolean {
-    return (
-      Boolean(excl?.has(entity)) ||
-      vis.effective(entity) === 'hidden' ||
-      world.hasComponent(entity, Points) ||
-      world.hasComponent(entity, Lines)
-    );
-  }
   private extractInstanceEmitFields(
     ir:
       | {
@@ -957,6 +944,27 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     };
   }
 
+  private shouldEmitStandardMesh(
+    world: World,
+    entity: EntityHandle,
+    vis: ReturnType<typeof resolveVisibility>,
+    excl: ReadonlySet<EntityHandle> | undefined,
+  ): boolean {
+    if (
+      excl?.has(entity) ||
+      world.hasComponent(entity, Points) ||
+      world.hasComponent(entity, Lines)
+    ) {
+      return false;
+    }
+    if (vis.effective(entity) !== 'hidden') return true;
+    // A loading-only mesh requests material selection without a scene row.
+    // Read the flag directly so ordinary hidden entities allocate no material array.
+    if (world[worldRead].getFieldValue(entity, MeshRenderer, 'preparePipelines') === 1) {
+      this.prepareEntityResources(world, entity);
+    }
+    return false;
+  }
   private emitUpserts(
     world: World,
     slabs: ext.EcsNativeSlabSet,
@@ -967,7 +975,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     removed: number[],
   ): void {
     const eNum = Number(entity);
-    if (this.shouldExcludeStandardEntity(world, entity, vis, excl)) {
+    if (!this.shouldEmitStandardMesh(world, entity, vis, excl)) {
       this.clearTrackedEntity(world, eNum, slabs, removed);
       return;
     }

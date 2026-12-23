@@ -1575,6 +1575,14 @@ impl WgpuKernelExecutor {
                         let mut current_view_offset = 0u32;
                         let mut current_material_id = 0u32;
                         let mut active_rows_source = 0u32;
+                        // Only HZB passes emit indirect draws. WebGPU enumerates the
+                        // enabled device features through JS on each features() call.
+                        let indirect_first_instance = (active_pass_is_hzb_early
+                            || active_pass_is_hzb_late)
+                            && self
+                                .device
+                                .features()
+                                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
                         while cursor < phys_cmds.len() {
                             let chdr = phys_cmds[cursor];
                             let cop = (chdr & 0xFFFF) as u16;
@@ -2106,11 +2114,7 @@ impl WgpuKernelExecutor {
                                         } else {
                                             raw_finst
                                         };
-                                        let can_indirect = finst == 0
-                                            || self
-                                                .device
-                                                .features()
-                                                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+                                        let can_indirect = finst == 0 || indirect_first_instance;
                                         let mut handled_by_hzb = false;
                                         if active_pass_is_hzb_early
                                             && self

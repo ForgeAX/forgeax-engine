@@ -46,14 +46,42 @@ export function kelvinToLinearRgb(kelvin: number): [number, number, number] {
   return [Math.max(0, r), Math.max(0, g), Math.max(0, b)];
 }
 
+type TrimHexWhitespace<S extends string> = S extends
+  | ` ${infer R}`
+  | `\t${infer R}`
+  | `\n${infer R}`
+  | `\r${infer R}`
+  ? TrimHexWhitespace<R>
+  : S extends `${infer R} ` | `${infer R}\t` | `${infer R}\n` | `${infer R}\r`
+    ? TrimHexWhitespace<R>
+    : S;
+
+type StripHexHash<S extends string> =
+  TrimHexWhitespace<S> extends `#${infer Hex}` ? Hex : TrimHexWhitespace<S>;
+
+type HexCharLength<S extends string, Acc extends readonly unknown[] = []> = string extends S
+  ? number
+  : Acc['length'] extends 9
+    ? number
+    : S extends `${string}${infer Rest}`
+      ? HexCharLength<Rest, [...Acc, unknown]>
+      : Acc['length'];
+
+/** Return tuple type for `srgbToLinear(hex)` inferred from literal hex length (`#rgb` / `#rrggbb` -> RGB, `#rrggbbaa` -> RGBA). */
+export type SrgbHexLinearReturn<S extends string> = string extends S
+  ? [number, number, number] | [number, number, number, number]
+  : HexCharLength<StripHexHash<S>> extends 3 | 6
+    ? [number, number, number]
+    : HexCharLength<StripHexHash<S>> extends 8
+      ? [number, number, number, number]
+      : [number, number, number] | [number, number, number, number];
+
 /** Parse a `#rgb`, `#rrggbb`, or `#rrggbbaa` sRGB hex string or sRGB `[0..1]` tuple into linear RGB/RGBA. */
 export function srgbToLinear(input: readonly [number, number, number]): [number, number, number];
 export function srgbToLinear(
   input: readonly [number, number, number, number],
 ): [number, number, number, number];
-export function srgbToLinear(
-  input: string,
-): [number, number, number] | [number, number, number, number];
+export function srgbToLinear<S extends string>(input: S): SrgbHexLinearReturn<S>;
 export function srgbToLinear(
   input: string | readonly [number, number, number] | readonly [number, number, number, number],
 ): [number, number, number] | [number, number, number, number] {

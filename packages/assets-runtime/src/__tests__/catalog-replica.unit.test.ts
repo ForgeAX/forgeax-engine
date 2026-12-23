@@ -348,3 +348,51 @@ it.each([
   expect(replica.snapshot().entries[0]?.packageUrl).toBe(base.packageUrl);
   replica.dispose();
 });
+
+it('resolves a shared package once per baseline and never reuses a prior base URL', async () => {
+  const fixture = source();
+  let index = 'https://example.org/a/pack-index.json';
+  const path = 'packs/a.json';
+  const rows = [
+    { ...base, packageUrl: path },
+    { ...other, packageUrl: path },
+  ];
+  const replica = new CatalogReplica({
+    ...fixture.source,
+    get url() {
+      return index;
+    },
+    async enumerate() {
+      return { ok: true as const, value: rows };
+    },
+  } as never);
+  const OriginalURL = globalThis.URL;
+  const parsed: string[] = [];
+  class ObservedURL extends OriginalURL {
+    constructor(input: string | URL, base?: string | URL) {
+      if (input === path) parsed.push(String(base));
+      super(input, base);
+    }
+  }
+  vi.stubGlobal('URL', ObservedURL);
+  try {
+    expect((await replica.start()).ok).toBe(true);
+    const first = replica.snapshot();
+    expect(parsed).toEqual([index]);
+    index = 'https://example.org/b/pack-index.json';
+    expect((await replica.reconcile()).ok).toBe(true);
+    expect(parsed).toEqual(['https://example.org/a/pack-index.json', index]);
+    expect(first.entries.map((x) => x.packageUrl)).toEqual(
+      Array(2).fill('https://example.org/a/packs/a.json'),
+    );
+    expect(replica.snapshot().entries.map((x) => x.packageUrl)).toEqual(
+      Array(2).fill('https://example.org/b/packs/a.json'),
+    );
+    expect(replica.get(base.guid)?.guid).toBe(base.guid);
+    expect(replica.get(other.guid)?.guid).toBe(other.guid);
+    expect(rows.map((x) => x.packageUrl)).toEqual([path, path]);
+  } finally {
+    vi.unstubAllGlobals();
+    replica.dispose();
+  }
+});

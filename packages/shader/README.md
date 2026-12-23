@@ -78,7 +78,161 @@ The packed path places the volume at the end of its integer table. The producer 
 
 - `pnpm --filter @forgeax/engine-shader test`
 
-See [Standard material inputs](features/custom-surface-shaders.md#standard-material-inputs),
-[Forward lighting and shadow selection](features/custom-surface-shaders.md#forward-lighting-and-shadow-selection)
-and [opaque shader selection](features/custom-surface-shaders.md#opaque-shader-selection-and-pass-ownership)
+See [Standard material inputs](#standard-material-inputs),
+[Forward lighting and shadow selection](#forward-lighting-and-shadow-selection)
+and [opaque shader selection](#opaque-shader-selection-and-pass-ownership)
 for material instance reuse, pipeline specialization and the packed surface layout.
+
+### Standard material inputs
+
+The shared material and view writers own bounds on stored values, including
+fog, aerial units, mip bias, occlusion weight, specular color and IOR.
+Keep bounds on sampled products, normalized vectors and computed denominators
+at the consumer. A nonnegative HDR component can exceed one.
+
+The Standard parent selects one common opaque recipe when the texture layout,
+coverage and output flags prove it safe. Other flag combinations share the
+general program. The common path keeps scene and compact alpha semantics
+separate. Direct-light work depends on a nonempty light list and a nonzero
+object channel mask. Sky lighting and emission remain independent. See the
+[forward input checks](src/__tests__/forward-surface-inputs.unit.test.ts).
+
+## Forward lighting and shadow selection
+
+A material describes its surface. The Forward pass owns light selection,
+directional filtering and inline SSR. Standard, layered materials and authored
+surfaces using engine lighting carry the same typed Forward body to registration.
+The linker emits the WGSL declaration and the draw's specialization flag
+together. A change of lights can reuse the same material and shader source.
+Reload and recovery link the original body against the current device.
+Self-contained WGSL, unlit programs and separate screen passes keep their
+own interfaces. Transparent draws never supply the opaque pass constant.
+
+The standard Forward pass selects a light family and a directional receiver
+together at pipeline creation. The six-bit key reserves 48, 49, 50 and 52
+for the mobile 3×3 receiver with inline screen-space reflections available.
+When no history slot exists and deferred SSR is not enabled, keys 56, 57,
+58 and 60 preserve the same light families and omit the inline trace.
+A camera cut only invalidates history. It does not select a new key.
+If the binding owner also confirms both local captures are absent and both
+view planar IDs are zero, keys 63, 62, 61 and 59 omit the planar and probe
+lookups respectively for those four families. Environment lighting stays
+active. Publishing either resource restores the full capture path. Unknown
+bindings and older keys retain their meanings. The raw and uniform paths use four rows of four explicit
+depth loads. Screen projection already provides a non-filtering sampler for
+four gathers. All three use fractional border weights and a soft depth test.
+The seam policy can still request a second cascade. For raw receivers the
+view uploader derives the inverse transition from the active first cascade
+and the width of a single layer. The filter selects the meaning of
+`shadow_pcss_params.x` (inverse transition for mobile 3×3, angular tangent
+for PCSS). Cached shadow projections follow the same packing path.
+
+The built-in scene-indexed Standard opaque layout uses the inactive volume
+parameters at floats 68–71 for dielectric F0 (RGB) and F90. Metallic and
+base color still mix per pixel. The ordinary 1.5 IOR and unit specular
+weight give F0 of 0.04. Raw IOR and tint remain available to the GBuffer
+and layered layouts. The uniform fallback keeps its specular weight quantization and stores
+the corresponding dielectric reflectance in physical3.w. Direct lights share
+one energy term outside the loops and skip the Fresnel bias fit unless a
+custom lookup is selected. Indirect paths share the base lobe fit
+after shadow and light traversal to avoid carrying both components across it.
+Clearcoat retains its own fit. The probe replaces sky irradiance once, including with an environment
+cube and an explicit additive hemisphere.
+
+An opaque surface omits translucency GI and its SSR overrides. Ordinary SSR,
+AO, geometric normal spread, custom F0 overrides and iridescence remain part
+of their owning material paths.
+
+Forward Standard evaluates the dielectric response once per active environment
+path. The environment supplies reflection and multiple scattering. The combined
+environment and hemisphere irradiance supplies the diffuse term. A custom
+indirect-lighting hook receives both components after this evaluation. A
+diffuse-only sky without a reflection source needs just the diffuse response.
+
+## Opaque shader selection and pass ownership
+
+The shading model, active layers and static features determine the shader
+variant. Depth bias changes raster state and reuses the same shader selection.
+A declared layer stays active when its animated weight reaches zero. The
+built-in standard-only opaque variant is available on opted-in backends.
+
+The built-in opaque Uniform path uses the same material eligibility check.
+A plain Standard draw omits the extra physical terms from direct and indirect
+lighting. Declaring an extra layer retains the physical shader even at zero
+weight. The primary directional light's shadow filter belongs to the view.
+Opted-in scene draws specialize it at pipeline creation. Uniform draws select
+a program on the same parent for one comparison, five taps or either PCSS
+budget. Bias, cascade selection and shadow visibility remain dynamic.
+
+Standard Forward evaluates the primary directional light first, then any
+additional directionals. Only local lights (point, spot and area) use the
+per-cell grid or the flat local span. Each path calls the material's direct
+lighting evaluation with the prepared light direction and radiance. The
+five-slot and extended shading models share the scene traversal. Uniform
+opaque and weighted transparency share the uniform traversal.
+
+The first positive-intensity directional that casts shadows leads the
+directional list. Otherwise the first directional leads. The shadow atlas,
+channel masks and light modifiers retain their source indices. The direct
+uniform table reserves rows for directionals within its 32-light capacity,
+then admits locals with their channel and shadow metadata. Local light
+limits apply even if the camera has no culling grid.
+
+Scene draws emit the directional evaluation once, with the primary at the
+front of the span. Opted-in opaque pipelines specialize from the view's
+admitted spans. They omit the local path when empty, or stop after the first
+directional if no additional directionals exist. Only a sole directional in
+the original list allows direct row-zero access. Uniform opaque programs omit
+the local loop if the view has no local lights. An unknown light list retains local support. No variant per
+light count, intensity or texture identity is needed. The separate screen
+shadow receiver layout only binds the light tree and keeps its tree walk.
+
+On the built-in five-slot Standard Forward path, each renderer resolves a
+shared runtime parent from the declared texture roles before selecting a
+program. The parent owns the binding layout and creates variants on demand.
+Two Base Color instances can use different images and roughness values while
+sharing the same parent and program for the same draw context. Skinning,
+pass features and raster state can select different variants of that parent.
+Each instance retains its own parameter buffer, resource keys and bindings.
+A missing image uses the slot fallback until the binding is ready. The
+authored `Materials.standard()` asset stays flat. It carries no parent ID.
+
+The resolved normal source selects a lazy variant on this parent. Three.js
+requests face normals for an explicit `flatShading` material or a triangle
+mesh without a normal attribute. The four-group and uniform paths use the
+same basis. Smooth programs normalize the interpolated normal and honor
+mirrored winding. Flat programs reconstruct the raster-facing normal from
+position derivatives and omit specular normal broadening. Both modes retain
+authored normal and bump maps. Extended Standard programs carry this choice
+in the material program key across their raster passes.
+
+MeshBuilder repairs unusable normals on surfaced vertices at build time.
+If a smooth normal still collapses after deformation or interpolation, its
+guard uses world +Y before the face sign. It cannot recover the triangle's
+orientation. Use explicit flat shading when face normals are intended.
+Programs shared across normal modes retain the material flag and the
+geometric fallback, including visibility compute and mixed pass overrides.
+
+For built-in Standard Forward draws, the renderer derives texture reads from
+the material's resolved slots. Adding or removing a map, or changing its use
+from a tangent normal to a height field or from occlusion to alpha, selects a
+matching program on demand. Replacing an image in the same slot reuses the
+program. No author switch is needed. The shader omits unused samples and
+their dependent work, including height differences and normal decoding.
+Other consumers such as anisotropy can still require UV derivatives.
+
+The uniform path also omits unused core texture bindings. The shared
+four-group scene layout keeps its binding contract. A pass that overrides
+the program for a mixed queue, such as order-independent transparency, can
+still use a general shader. Custom Surface programs retain their own contracts.
+
+In a Deferred frame, each opaque surface has one color shading path. A
+compatible writer stores the surface in the GBuffer for deferred lighting.
+The current ForgeAX Standard GBuffer lacks an encoding for clear coat
+weight and roughness. The Deferred renderer therefore shades those surfaces
+directly into the existing color and depth attachments after lighting.
+`needsForwardInDeferred` describes this pass assignment for the current
+encoding. The Forward renderer shades those surfaces in its opaque pass.
+Auxiliary passes such as shadow casting and depth prepasses can share a queue. The
+GBuffer exclusions and forward draws use the same queue partition, so each
+surface contributes once. Transparent surfaces have separate pass rules.

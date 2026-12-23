@@ -47,6 +47,7 @@ import {
   vec,
 } from './validation-schema.js';
 import {
+  diagnoseSimpleGerstnerConfig,
   generateSimpleGerstnerWaves,
   SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS,
   SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
@@ -501,42 +502,128 @@ const waveSchema = closedRecord(
   (wave) => Math.hypot(wave.directionXZ[0], wave.directionXZ[1]) > 0,
 );
 
-const generatedWaveSourceSchema = closedRecord(
-  {
-    ...fieldsOf(opt(hasText), 'generatorId generatorVersion'),
-    kind: opt(lit('generated')),
-    seed: opt(safeInt(Number.MIN_SAFE_INTEGER)),
-    generatorConfig: opt(isRecord),
-  },
-  (waveSource) => {
-    const genId = waveSource.generatorId;
-    const cfg = waveSource.generatorConfig;
-    if (genId === undefined || genId === SIMPLE_GERSTNER_WAVE_GENERATOR_ID) {
-      return cfg === undefined || validSimpleGerstnerConfig(cfg);
-    }
-    return (
-      hasText(genId) &&
-      hasText(waveSource.generatorVersion) &&
-      waveSource.kind === 'generated' &&
-      safeInt(Number.MIN_SAFE_INTEGER)(waveSource.seed) &&
-      isRecord(cfg) &&
-      Object.values(cfg).every((val) => bool(val) || finite(val))
-    );
-  },
-);
-
 const waveSetCommonFields = {
   kind: lit('water-wave-set'),
   maxWaveHeightM: nonnegative,
   timeSource: enumOf('fixed-step', 'scene-clock'),
 };
 
-const waveSetSchema = closedRecord({
-  ...waveSetCommonFields,
-  waveSource: (waveSource) =>
-    generatedWaveSourceSchema(waveSource) ||
-    closedRecord({ kind: lit('predefined'), waves: arr(waveSchema) })(waveSource),
-});
+const WAVE_SET_ALLOWED_KEYS = new Set(['kind', 'maxWaveHeightM', 'timeSource', 'waveSource']);
+const PREDEFINED_WAVE_SOURCE_KEYS = new Set(['kind', 'waves']);
+const GENERATED_WAVE_SOURCE_KEYS = new Set([
+  'kind',
+  'seed',
+  'generatorId',
+  'generatorVersion',
+  'generatorConfig',
+]);
+const WAVE_ENTRY_KEYS = new Set(['directionXZ', 'wavelengthM', 'amplitudeM', 'steepness']);
+
+function firstUnknownKey(
+  record: ValidationRecord,
+  allowed: ReadonlySet<string>,
+): string | undefined {
+  for (const key in record) {
+    if (Object.hasOwn(record, key) && !allowed.has(key)) return key;
+  }
+  return undefined;
+}
+
+function validatePredefinedWaveEntry(entry: unknown, index: number): string | undefined {
+  const wave = asRecord(entry);
+  const prefix = `waveSource.waves[${index}]`;
+  if (!wave) return `${prefix} must be an object`;
+  const unknown = firstUnknownKey(wave, WAVE_ENTRY_KEYS);
+  if (unknown !== undefined) return `${prefix}.${unknown} is not a supported wave key`;
+  const dir = wave.directionXZ;
+  if (!finiteVec(dir, 2) || Math.hypot(dir[0] ?? 0, dir[1] ?? 0) <= 0) {
+    return `${prefix}.directionXZ must be a non-zero finite [x, z] vector`;
+  }
+  if (!positive(wave.wavelengthM)) {
+    return `${prefix}.wavelengthM must be a finite number > 0 (got ${String(wave.wavelengthM)})`;
+  }
+  if (!nonnegative(wave.amplitudeM)) {
+    return `${prefix}.amplitudeM must be a finite number >= 0 (got ${String(wave.amplitudeM)})`;
+  }
+  if (!finite(wave.steepness)) {
+    return `${prefix}.steepness must be a finite number (got ${String(wave.steepness)})`;
+  }
+  return undefined;
+}
+
+function validatePredefinedWaveSource(ws: ValidationRecord): string | undefined {
+  const unknown = firstUnknownKey(ws, PREDEFINED_WAVE_SOURCE_KEYS);
+  if (unknown !== undefined)
+    return `waveSource.${unknown} is not allowed for predefined waveSource`;
+  if (!Array.isArray(ws.waves)) return 'waveSource.waves must be an array';
+  for (let i = 0; i < ws.waves.length; i++) {
+    const issue = validatePredefinedWaveEntry(ws.waves[i], i);
+    if (issue !== undefined) return issue;
+  }
+  return undefined;
+}
+
+function validateCustomGeneratedWaveSource(ws: ValidationRecord): string | undefined {
+  if (!hasText(ws.generatorVersion)) {
+    return 'waveSource.generatorVersion must be a non-empty string for custom wave generators';
+  }
+  if (ws.kind !== 'generated') {
+    return "waveSource.kind must be 'generated' for custom wave generators";
+  }
+  if (!safeInt(Number.MIN_SAFE_INTEGER)(ws.seed)) {
+    return `waveSource.seed must be a safe integer for custom wave generators (got ${String(ws.seed)})`;
+  }
+  if (!isRecord(ws.generatorConfig)) {
+    return 'waveSource.generatorConfig must be an object for custom wave generators';
+  }
+  for (const [key, val] of Object.entries(ws.generatorConfig)) {
+    if (!bool(val) && !finite(val)) {
+      return `waveSource.generatorConfig.${key} must be a finite number or boolean`;
+    }
+  }
+  return undefined;
+}
+
+function validateGeneratedWaveSource(ws: ValidationRecord): string | undefined {
+  const unknown = firstUnknownKey(ws, GENERATED_WAVE_SOURCE_KEYS);
+  if (unknown !== undefined)
+    return `waveSource.${unknown} is not a supported generated waveSource key`;
+  if (ws.kind !== undefined && ws.kind !== 'generated') {
+    return `waveSource.kind must be 'generated' or 'predefined' (got ${String(ws.kind)})`;
+  }
+  if (ws.seed !== undefined && !safeInt(Number.MIN_SAFE_INTEGER)(ws.seed)) {
+    return `waveSource.seed must be a safe integer (got ${String(ws.seed)})`;
+  }
+  if (ws.generatorId !== undefined && !hasText(ws.generatorId)) {
+    return 'waveSource.generatorId must be a non-empty string';
+  }
+  if (ws.generatorVersion !== undefined && !hasText(ws.generatorVersion)) {
+    return 'waveSource.generatorVersion must be a non-empty string';
+  }
+  const genId = ws.generatorId;
+  if (genId === undefined || genId === SIMPLE_GERSTNER_WAVE_GENERATOR_ID) {
+    return ws.generatorConfig === undefined
+      ? undefined
+      : diagnoseSimpleGerstnerConfig(ws.generatorConfig);
+  }
+  return validateCustomGeneratedWaveSource(ws);
+}
+
+function validateWaveSetPayload(asset: ValidationRecord): string | undefined {
+  const unknown = firstUnknownKey(asset, WAVE_SET_ALLOWED_KEYS);
+  if (unknown !== undefined) return `WaveSet.${unknown} is not a supported WaveSet key`;
+  if (!nonnegative(asset.maxWaveHeightM)) {
+    return `WaveSet.maxWaveHeightM must be a non-negative finite number (got ${String(asset.maxWaveHeightM)})`;
+  }
+  if (asset.timeSource !== 'fixed-step' && asset.timeSource !== 'scene-clock') {
+    return `WaveSet.timeSource must be 'fixed-step' or 'scene-clock' (got ${String(asset.timeSource)})`;
+  }
+  const ws = asRecord(asset.waveSource);
+  if (!ws) return 'WaveSet.waveSource must be an object';
+  return ws.kind === 'predefined'
+    ? validatePredefinedWaveSource(ws)
+    : validateGeneratedWaveSource(ws);
+}
 
 const cookedWaveSetSchema = closedRecord(
   {
@@ -672,7 +759,7 @@ export function validateWaterAsset(value: unknown): Result<WaterAsset, WaterErro
   } else if (asset.kind === 'water-zone') {
     issue = validateWaterZonePayload(asset);
   } else if (asset.kind === 'water-wave-set') {
-    issue = waveSetSchema(asset) ? undefined : 'valid WaveSet schema';
+    issue = validateWaveSetPayload(asset);
   } else if (asset.kind === 'water-simulation-recipe') {
     issue = advancedRecipeSchema(asset) ? undefined : 'valid water-advanced recipe';
   } else {

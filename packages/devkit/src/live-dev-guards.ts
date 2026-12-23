@@ -543,6 +543,7 @@ export const LIVE_INPUT_WATCH_DEBOUNCE_MS = 150;
 
 export interface DebouncedProjectWatcher {
   readonly active: boolean;
+  cancelPending(): void;
   close(): void;
 }
 
@@ -607,11 +608,17 @@ export function createDebouncedProjectWatcher(
       // Transient watcher errors fall back to the periodic reconciliation safety net.
     });
   } catch {
-    return { active: false, close() {} };
+    return { active: false, cancelPending() {}, close() {} };
   }
 
   return {
     active: true,
+    cancelPending() {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    },
     close() {
       if (closed) return;
       closed = true;

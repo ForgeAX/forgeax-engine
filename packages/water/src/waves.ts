@@ -269,37 +269,96 @@ const SIMPLE_CONFIG_KEYS: ReadonlySet<string> = new Set([
   'steepnessFalloff',
 ]);
 
+const SIMPLE_NONNEGATIVE_KEYS = [
+  'randomness',
+  'wavelengthFalloff',
+  'amplitudeFalloff',
+  'directionAngularSpreadDegrees',
+  'smallWaveSteepness',
+  'largeWaveSteepness',
+  'steepnessFalloff',
+] as const;
+
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
+}
+
+function formatConfigBound(
+  record: Readonly<Record<string, unknown>>,
+  key: keyof SimpleGerstnerWaveGeneratorConfig,
+  resolved: number,
+  fallback: number,
+): string {
+  return record[key] === undefined || record[key] === fallback
+    ? `default ${fallback}`
+    : String(resolved);
+}
+
+function diagnoseSimpleConfigBounds(
+  record: Readonly<Record<string, unknown>>,
+  resolved: SimpleGerstnerWaveGeneratorConfig,
+): string | undefined {
+  const d = SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS;
+  if (
+    !Number.isInteger(resolved.count) ||
+    resolved.count < 1 ||
+    resolved.count > WATER_WAVE_UPLOAD_CAPACITY
+  ) {
+    return `waveSource.generatorConfig.count (${resolved.count}) must be an integer in [1, ${WATER_WAVE_UPLOAD_CAPACITY}]`;
+  }
+  if (resolved.wavelengthMinM <= 0) {
+    return `waveSource.generatorConfig.wavelengthMinM (${resolved.wavelengthMinM}) must be > 0`;
+  }
+  if (resolved.wavelengthMaxM < resolved.wavelengthMinM) {
+    const minDesc = formatConfigBound(
+      record,
+      'wavelengthMinM',
+      resolved.wavelengthMinM,
+      d.wavelengthMinM,
+    );
+    return `waveSource.generatorConfig.wavelengthMinM (${minDesc}) must be <= wavelengthMaxM (${resolved.wavelengthMaxM})`;
+  }
+  if (resolved.amplitudeMinM < 0) {
+    return `waveSource.generatorConfig.amplitudeMinM (${resolved.amplitudeMinM}) must be >= 0`;
+  }
+  if (resolved.amplitudeMaxM < resolved.amplitudeMinM) {
+    const minDesc = formatConfigBound(
+      record,
+      'amplitudeMinM',
+      resolved.amplitudeMinM,
+      d.amplitudeMinM,
+    );
+    return `waveSource.generatorConfig.amplitudeMinM (${minDesc}) must be <= amplitudeMaxM (${resolved.amplitudeMaxM})`;
+  }
+  for (const key of SIMPLE_NONNEGATIVE_KEYS) {
+    if (resolved[key] < 0) {
+      return `waveSource.generatorConfig.${key} (${resolved[key]}) must be >= 0`;
+    }
+  }
+  return undefined;
+}
+
+/** Return the first failing SimpleGerstnerWaveGeneratorConfig constraint, or `undefined` when valid. */
+export function diagnoseSimpleGerstnerConfig(rawConfig: unknown): string | undefined {
+  if (typeof rawConfig !== 'object' || rawConfig === null || Array.isArray(rawConfig)) {
+    return 'waveSource.generatorConfig must be an object';
+  }
+  const record = rawConfig as Record<string, unknown>;
+  for (const [key, val] of Object.entries(record)) {
+    if (!SIMPLE_CONFIG_KEYS.has(key)) {
+      return `waveSource.generatorConfig.${key} is not a supported SimpleGerstnerWaveGeneratorConfig key`;
+    }
+    if (!isFiniteNumber(val)) {
+      return `waveSource.generatorConfig.${key} must be a finite number (got ${String(val)})`;
+    }
+  }
+  return diagnoseSimpleConfigBounds(record, resolveSimpleGerstnerConfig(record));
 }
 
 export function validSimpleGerstnerConfig(
   rawConfig: unknown,
 ): rawConfig is Partial<SimpleGerstnerWaveGeneratorConfig> {
-  if (typeof rawConfig !== 'object' || rawConfig === null || Array.isArray(rawConfig)) {
-    return false;
-  }
-  const record = rawConfig as Record<string, unknown>;
-  for (const [key, val] of Object.entries(record)) {
-    if (!SIMPLE_CONFIG_KEYS.has(key) || !isFiniteNumber(val)) return false;
-  }
-  const resolved = resolveSimpleGerstnerConfig(record);
-  return (
-    Number.isInteger(resolved.count) &&
-    resolved.count >= 1 &&
-    resolved.count <= WATER_WAVE_UPLOAD_CAPACITY &&
-    resolved.randomness >= 0 &&
-    resolved.wavelengthMinM > 0 &&
-    resolved.wavelengthMaxM >= resolved.wavelengthMinM &&
-    resolved.wavelengthFalloff >= 0 &&
-    resolved.amplitudeMinM >= 0 &&
-    resolved.amplitudeMaxM >= resolved.amplitudeMinM &&
-    resolved.amplitudeFalloff >= 0 &&
-    resolved.directionAngularSpreadDegrees >= 0 &&
-    resolved.smallWaveSteepness >= 0 &&
-    resolved.largeWaveSteepness >= 0 &&
-    resolved.steepnessFalloff >= 0
-  );
+  return diagnoseSimpleGerstnerConfig(rawConfig) === undefined;
 }
 
 function resolveSimpleGerstnerConfig(
@@ -338,14 +397,15 @@ export function generateSimpleGerstnerWaves(
     { readonly kind: 'predefined' }
   >,
 ): Result<readonly WaterWaveSource[], WaterError> {
-  if (
-    waveSource.generatorConfig !== undefined &&
-    !validSimpleGerstnerConfig(waveSource.generatorConfig)
-  ) {
+  const configIssue =
+    waveSource.generatorConfig === undefined
+      ? undefined
+      : diagnoseSimpleGerstnerConfig(waveSource.generatorConfig);
+  if (configIssue !== undefined) {
     return err({
       code: 'invalid-source',
-      expected: 'valid SimpleGerstnerWaveGeneratorConfig parameters',
-      hint: 'ensure count in [1..4096], positive wavelengths, and non-negative amplitudes/falloffs',
+      expected: configIssue,
+      hint: 'ensure count in [1..4096], wavelengthMinM <= wavelengthMaxM, amplitudeMinM <= amplitudeMaxM, and non-negative falloffs/steepness',
     });
   }
   const config = resolveSimpleGerstnerConfig(waveSource.generatorConfig);

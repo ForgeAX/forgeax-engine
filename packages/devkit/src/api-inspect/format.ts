@@ -292,6 +292,17 @@ function appendRelatedWithinBudget(
     : clipToUtf8Bytes(joined, HARD_TEXT_BUDGET_BYTES);
 }
 
+function formatBatchItemError(label: string, error: unknown): string {
+  if (error !== null && typeof error === 'object') {
+    const code = Reflect.get(error, 'code');
+    const hint = Reflect.get(error, 'hint');
+    if (typeof code === 'string' && typeof hint === 'string') {
+      return `// [${label}] ${code}: ${hint}`;
+    }
+  }
+  return `// [${label}] ${JSON.stringify(error)}`;
+}
+
 function formatBatchOutput(v: Record<string, unknown>): string {
   const results = v.results as readonly Record<string, unknown>[];
   const expanded = v.expanded === true;
@@ -307,9 +318,7 @@ function formatBatchOutput(v: Record<string, unknown>): string {
     const item = results[i] as Record<string, unknown>;
     labels.push(batchItemLabel(item, i));
     if (item.error !== undefined) {
-      primarySections.push(
-        `// [${String(item.query ?? item.wgsl ?? '')}] ${JSON.stringify(item.error)}`,
-      );
+      primarySections.push(formatBatchItemError(String(item.query ?? item.wgsl ?? ''), item.error));
       continue;
     }
     if (typeof item.wgsl === 'string' && Array.isArray(item.matches)) {

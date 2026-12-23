@@ -44,4 +44,4 @@ App 和 Runtime 通过内部入口 `render/internal/host-data` 共用[硬件选�
 
 ## Standard 材质共享
 
-内置 `Materials.standard()` 每次校验输入并生成一份独立的扁平材质资产。在同一模块内，声明和静态开关相同的实例共享只读参数表和材质层配置。两个只用 Base Color 的实例可以分别绑定不同的贴图和粗糙度。换图沿用原定义，增加法线贴图会选择另一份定义。蒙皮和透射按需选择绘制工序。显式队列和光栅化设置只影响当前实例，仍复用程序声明。自定义 Surface 保持自己的声明方式。详见[共享 Standard 材质定义](features/pbr-materials.md#shared-standard-definitions)。
+内置 `Materials.standard()` 每次校验输入并生成一份独立的扁平材质资产。在同一模块内，声明和静态开关相同的实例共享只读参数表和材质层配置。两个只用 Base Color 的实例可以分别绑定不同的贴图和粗糙度。换图沿用原定义，增加法线贴图会选择另一份定义。蒙皮和透射按需选择绘制工序。显式队列和光栅化设置只影响当前实例，仍复用程序声明。自定义 Surface 保持自己的声明方式。详见[共享 Standard 材质定义](README.md#shared-standard-definitions)。

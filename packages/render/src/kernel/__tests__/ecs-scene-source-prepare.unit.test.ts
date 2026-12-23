@@ -12,7 +12,7 @@ import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { MeshFilter, MeshRenderer } from '../../components/index';
-import { Materials } from '../../index';
+import { Materials, Visibility, VisibilityStateValue } from '../../index';
 import { EcsSceneSource } from '../index';
 
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -58,10 +58,10 @@ function createHarness() {
       .unwrap() as EntityHandle;
   };
   /** Kernel resources created and rows emitted by one ordinary sync. */
-  const sync = () => {
+  const sync = (excludedEntities?: ReadonlySet<EntityHandle>) => {
     created = [];
     upserts = 0;
-    scene.sync(world).unwrap();
+    scene.sync(world, { excludedEntities }).unwrap();
     return { created, upserts };
   };
   const prepare = (entity: EntityHandle) => {
@@ -69,7 +69,7 @@ function createHarness() {
     const prepared = scene.prepareEntityResources(world, entity);
     return { prepared, created };
   };
-  return { world, scene, spawnDisabled, sync, prepare };
+  return { world, scene, spawnDisabled, sync, prepare, assets };
 }
 
 it('uploads a prepared Disabled entity before its first row and nothing after', () => {
@@ -119,4 +119,64 @@ it('declines an entity without a mesh binding', () => {
   const empty = world.spawn({ component: Transform, data: {} }).unwrap() as EntityHandle;
   expect(prepare(empty)).toEqual({ prepared: false, created: [] });
   scene.dispose();
+});
+
+it.each([
+  'initial',
+  'changed',
+])('prepares a hidden mesh on an explicit %s request without drawing it', (when) => {
+  const { world, scene, spawnDisabled, sync } = createHarness();
+  try {
+    const member = spawnDisabled();
+    world.removeComponent(member, Disabled).unwrap();
+    world
+      .addComponent(member, {
+        component: Visibility,
+        data: { state: VisibilityStateValue.hidden },
+      })
+      .unwrap();
+    if (when === 'changed') expect(sync()).toEqual({ created: [], upserts: 0 });
+    world.set(member, MeshRenderer, { preparePipelines: true }).unwrap();
+    const loading = sync();
+    expect(loading.upserts).toBe(0);
+    expect(loading.created.length).toBeGreaterThanOrEqual(2);
+    expect(sync()).toEqual({ created: [], upserts: 0 });
+    world.set(member, MeshRenderer, { preparePipelines: false }).unwrap();
+    expect(sync()).toEqual({ created: [], upserts: 0 });
+    world.removeComponent(member, Visibility).unwrap();
+    expect(sync()).toEqual({ created: [], upserts: 1 });
+  } finally {
+    scene.dispose();
+  }
+});
+
+it('honors explicit exclusion and refreshes changed material bindings only while requested', () => {
+  const { world, scene, spawnDisabled, sync, assets } = createHarness();
+  try {
+    const member = spawnDisabled();
+    world.removeComponent(member, Disabled).unwrap();
+    world
+      .addComponent(member, { component: Visibility, data: { state: VisibilityStateValue.hidden } })
+      .unwrap();
+    world.set(member, MeshRenderer, { preparePipelines: true }).unwrap();
+    expect(sync(new Set([member]))).toEqual({ created: [], upserts: 0 });
+    const replace = (preparePipelines: boolean) => {
+      const material = assets
+        .create(Materials.standard({ baseColor: [0.4, 0.3, 0.6, 1] }))
+        .unwrap();
+      world.set(member, MeshRenderer, { materials: [material], preparePipelines }).unwrap();
+      return sync();
+    };
+    expect(replace(true).created.length).toBeGreaterThanOrEqual(2);
+    const refreshed = replace(true);
+    expect(refreshed.created).toHaveLength(1);
+    expect(refreshed.upserts).toBe(0);
+    expect(replace(false)).toEqual({ created: [], upserts: 0 });
+    world.removeComponent(member, Visibility).unwrap();
+    const visible = sync();
+    expect(visible.upserts).toBe(1);
+    expect(visible.created).toHaveLength(1);
+  } finally {
+    scene.dispose();
+  }
 });

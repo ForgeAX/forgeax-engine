@@ -67,7 +67,7 @@ describe('forgeax api inspector', () => {
     };
     expect(searchVal.totalMatches).toBeGreaterThanOrEqual(1);
     expect(searchVal.matches.some((m) => m.name === 'PlanarReflection')).toBe(true);
-  });
+  }, 30_000);
 
   it('resolves dotted typeof members (Materials.standard & Materials.volume.cloud) with multi-hop options', async () => {
     const std = await apiInspectCommand({ root: REPO_ROOT, query: 'Materials.standard' });
@@ -739,4 +739,159 @@ describe('forgeax api inspector', () => {
       else process.env.FORGEAX_API_CACHE_DIR = prevEnv;
     }
   });
+
+  it('returns api-member-not-found with public suggestions (no class dump) on dotted-member miss and preserves batch queries', async () => {
+    const miss = await apiInspectCommand({ root: REPO_ROOT, query: 'World.getMut' });
+    expect(miss.ok).toBe(false);
+    if (!miss.ok) {
+      expect(miss.error.code).toBe('api-member-not-found');
+      expect(miss.error.hint).toContain('World.get');
+      expect(miss.error.hint).not.toContain('export declare class World');
+      const detail = miss.error.detail as {
+        readonly owner?: string;
+        readonly missingMember?: string;
+        readonly suggestions?: readonly string[];
+      };
+      expect(detail.owner).toBe('World');
+      expect(detail.missingMember).toBe('getMut');
+      expect(detail.suggestions?.length).toBeGreaterThan(0);
+      expect(detail.suggestions?.length).toBeLessThanOrEqual(8);
+      expect(detail.suggestions).toContain('World.get');
+      // Private members of World must never leak into suggestions.
+      expect(detail.suggestions?.some((s) => s.includes('internalget'))).toBe(false);
+      expect(detail.suggestions?.some((s) => s.includes('executionState'))).toBe(false);
+    }
+
+    // Batch query with a valid member + a missing member succeeds cleanly and keeps the valid member.
+    const batch = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'World.set,World.getMut',
+    });
+    expect(batch.ok).toBe(true);
+    if (batch.ok) {
+      const text = formatApiInspectOutput(batch.value);
+      expect(text).toContain('World.set');
+      expect(text).toContain('api-member-not-found');
+      expect(text).toContain('World.get');
+      expect(text).not.toContain('export declare class World');
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(4_000);
+    }
+  }, 30_000);
+
+  it('strips private and protected class members by default while preserving public constructors and --expand opt-in', async () => {
+    const worldCompact = await apiInspectCommand({ root: REPO_ROOT, query: 'World' });
+    expect(worldCompact.ok).toBe(true);
+    if (!worldCompact.ok) return;
+    const compactText = formatApiInspectOutput(worldCompact.value);
+    expect(compactText).toContain('export declare class World');
+    expect(compactText).toContain('constructor(options?: WorldOptions);');
+    expect(compactText).not.toMatch(/^\s*private\b/m);
+    expect(compactText).not.toMatch(/^\s*protected\b/m);
+    expect(compactText).not.toContain('private executionState');
+    expect(compactText).not.toContain('private readonly graph');
+
+    const worldExpanded = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'World',
+      expand: true,
+    });
+    expect(worldExpanded.ok).toBe(true);
+    if (worldExpanded.ok) {
+      const expandedText = formatApiInspectOutput(worldExpanded.value);
+      expect(expandedText).toContain('private executionState');
+      expect(expandedText).toContain('private readonly graph');
+    }
+
+    const { stripNonPublicClassMembers } = await import('../api-inspect/compact.js');
+    const syntheticClass = [
+      'export declare class SampleService {',
+      '  private readonly secret: number;',
+      '  protected helper(x: number): {',
+      '    readonly ok: boolean;',
+      '  };',
+      '  #hiddenField: string;',
+      '  private constructor();',
+      '  readonly publicProp: string;',
+      '  run(input: string): void;',
+      '}',
+    ].join('\n');
+    const stripped = stripNonPublicClassMembers(syntheticClass);
+    expect(stripped).toContain('readonly publicProp: string;');
+    expect(stripped).toContain('run(input: string): void;');
+    expect(stripped).not.toContain('secret');
+    expect(stripped).not.toContain('helper');
+    expect(stripped).not.toContain('#hiddenField');
+    expect(stripped).not.toContain('private constructor');
+  }, 30_000);
+
+  it('emits all overloads for overloaded functions and methods', async () => {
+    const srgb = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'srgbToLinear',
+      facade: 'types',
+    });
+    expect(srgb.ok).toBe(true);
+    if (!srgb.ok) return;
+    const text = formatApiInspectOutput(srgb.value);
+    expect(text).toContain('readonly [number, number, number]): [number, number, number]');
+    expect(text).toContain(
+      'readonly [number, number, number, number]): [number, number, number, number]',
+    );
+    expect(text).toMatch(/export declare function srgbToLinear[^\n]*\bstring\b/);
+    expect(text.match(/export declare function srgbToLinear\b/g)?.length).toBe(3);
+
+    // Also verify overloaded class methods in a synthetic facade.
+    const projRoot = mkdtempSync(join(tmpdir(), 'forgeax-api-overloads-'));
+    tempDirs.push(projRoot);
+    const engineDir = join(projRoot, 'node_modules/@forgeax/engine');
+    mkdirSync(join(engineDir, 'dist/facades'), { recursive: true });
+    writeFileSync(
+      join(engineDir, 'package.json'),
+      JSON.stringify({
+        name: '@forgeax/engine',
+        version: '2.0.0-overloads',
+        exports: {
+          './*': { types: './dist/facades/*.d.ts' },
+        },
+      }),
+    );
+    writeFileSync(
+      join(engineDir, 'dist/facades/overloads.d.ts'),
+      [
+        'export declare function convert(x: number): number;',
+        'export declare function convert(x: string): string;',
+        'export declare class Converter {',
+        '  private secret: number;',
+        '  parse(x: number): number;',
+        '  parse(x: string): string;',
+        '}',
+      ].join('\n'),
+    );
+
+    const fnRes = await apiInspectCommand({ root: projRoot, query: 'convert' });
+    expect(fnRes.ok).toBe(true);
+    if (fnRes.ok) {
+      const fnText = formatApiInspectOutput(fnRes.value);
+      expect(fnText).toContain('convert(x: number): number');
+      expect(fnText).toContain('convert(x: string): string');
+    }
+
+    const methodRes = await apiInspectCommand({ root: projRoot, query: 'Converter.parse' });
+    expect(methodRes.ok).toBe(true);
+    if (methodRes.ok) {
+      const methodText = formatApiInspectOutput(methodRes.value);
+      expect(methodText).toContain('parse(x: number): number');
+      expect(methodText).toContain('parse(x: string): string');
+    }
+
+    const privMiss = await apiInspectCommand({ root: projRoot, query: 'Converter.secret' });
+    expect(privMiss.ok).toBe(false);
+    if (!privMiss.ok) {
+      expect(privMiss.error.code).toBe('api-member-not-found');
+      expect(privMiss.error.hint).toContain('Converter.parse');
+      const detail = privMiss.error.detail as { readonly suggestions?: readonly string[] };
+      expect(detail.suggestions).toEqual(['Converter.parse']);
+      expect(detail.suggestions).not.toContain('Converter.secret');
+    }
+  }, 30_000);
 });

@@ -57,7 +57,7 @@ precedence individually. A later `setQuality` call supplies a new explicit selec
 The Android and iOS browser and native Forward profiles supply
 `pcfMobile3` for directional shadows when the light uses automatic filtering.
 Switching quality adjusts the shadow budget independently. See the
-[directional light settings](../../render/features/cascaded-shadows.md#directional-filter-selection).
+[directional light settings](../../render/README.md#directional-filter-selection).
 On Android and iOS the built-in recommendation starts at medium. It proposes low
 for up to 3 GiB of observed memory, entry GPU families (Adreno 61x, Mali G31,
 G51 and G52), or at most four logical cores combined with up to 4 GiB or a

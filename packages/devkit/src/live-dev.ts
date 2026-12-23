@@ -257,6 +257,7 @@ interface LiveDevDaemonState {
   readonly root: string;
   readonly sessionPath: string;
   browser: BrowserCapture | undefined;
+  pendingBrowserClose?: Promise<void> | undefined;
   readonly carrier: BrowserCarrierAdapter | undefined;
   readonly carrierRun: BrowserCarrierRunIdentity | undefined;
   readonly requestedWorkers: ExecutionWorkersOptions | undefined;
@@ -493,6 +494,61 @@ async function waitForFrameAfter(
     previous ?? 0,
     { timeout: timeoutMs },
   );
+}
+
+async function waitForFramesAfter(
+  session: BrowserCaptureSession,
+  count: number,
+  perFrameTimeoutMs = 10_000,
+): Promise<void> {
+  const needed = Math.max(1, Math.trunc(count));
+  const timedOut = await sessionRealm(session).evaluate(
+    ({ needed: framesNeeded, perFrameTimeoutMs: stallMs }) =>
+      new Promise<boolean>((resolveWait) => {
+        const readId = () =>
+          document.querySelector('canvas')?.forgeaxFrameProgress?.submitted?.frameId ?? 0;
+        const startId = readId();
+        const targetId = startId + framesNeeded;
+        let lastId = startId;
+        let done = false;
+        let rafId = 0;
+        let stallTimer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (stalled: boolean) => {
+          if (done) return;
+          done = true;
+          if (stallTimer !== undefined) clearTimeout(stallTimer);
+          if (rafId !== 0) cancelAnimationFrame(rafId);
+          resolveWait(stalled);
+        };
+        const resetStallTimer = () => {
+          if (stallTimer !== undefined) clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => finish(true), stallMs);
+        };
+        resetStallTimer();
+        const tick = () => {
+          if (done) return;
+          const current = readId();
+          if (current >= targetId) {
+            finish(false);
+            return;
+          }
+          if (current > lastId) {
+            lastId = current;
+            resetStallTimer();
+          }
+          rafId = requestAnimationFrame(tick);
+        };
+        rafId = requestAnimationFrame(tick);
+      }),
+    { needed, perFrameTimeoutMs },
+  );
+  if (timedOut) {
+    const error = new Error(
+      `Timeout ${perFrameTimeoutMs}ms exceeded waiting for ${needed} submitted frame(s).`,
+    );
+    error.name = 'TimeoutError';
+    throw error;
+  }
 }
 
 async function waitForProfilerCompletion(
@@ -990,6 +1046,18 @@ export function retryable(
   );
 }
 
+async function waitForPollTickOrReload(state: LiveDevDaemonState): Promise<void> {
+  const delay = new Promise<void>((resolveDelay) =>
+    setTimeout(resolveDelay, LIVE_DEV_POLL_INTERVAL_MS),
+  );
+  const inFlight = state.reloadInFlight;
+  if (inFlight !== undefined) {
+    await Promise.race([delay, inFlight.catch(() => undefined)]);
+    return;
+  }
+  await delay;
+}
+
 /** Wait until the owner can admit a request, a pinned revision is gone, or waiting cannot help. */
 async function awaitAdmissibleRuntime(
   state: LiveDevDaemonState,
@@ -1000,7 +1068,7 @@ async function awaitAdmissibleRuntime(
   // One reopen per request: a page that cannot keep a bridge ends at the deadline.
   let reopened = false;
   for (;;) {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, LIVE_DEV_POLL_INTERVAL_MS));
+    await waitForPollTickOrReload(state);
     if (signal.aborted || isStopped(state)) return 'settled';
     if (pinned !== undefined && state.status.revision !== pinned) return 'stale';
     // An evaluation past its caller wait ends only when its realm returns.
@@ -1332,6 +1400,20 @@ function formatLiveFailureSummary(error: unknown): string {
   return failureSummary(error);
 }
 
+function releaseUnusedBrowserInBackground(state: LiveDevDaemonState): void {
+  const unused = state.browser;
+  if (unused === undefined || state.session !== undefined) return;
+  state.browser = undefined;
+  const closing = unused.close().catch(() => undefined);
+  const previous = state.pendingBrowserClose;
+  const combined =
+    previous === undefined ? closing : Promise.allSettled([previous, closing]).then(() => {});
+  state.pendingBrowserClose = combined;
+  void combined.finally(() => {
+    if (state.pendingBrowserClose === combined) state.pendingBrowserClose = undefined;
+  });
+}
+
 async function handleOpenSessionError(
   state: LiveDevDaemonState,
   error: unknown,
@@ -1381,6 +1463,7 @@ async function handleOpenSessionError(
     errorDetail: structuredError,
   };
   await writeSessionFile(state);
+  if (!keepWarmHost) releaseUnusedBrowserInBackground(state);
 }
 
 function isWarmSessionOpen(session: BrowserCaptureSession | undefined): boolean {
@@ -1531,10 +1614,16 @@ async function openSession(
   };
   await writeSessionFile(state);
   try {
+    let projectFailed = false;
+    const aborted = () => stopped() || projectFailed;
+    const projectPromise = ensureProjectProcess(state, options.projectMode).catch((error) => {
+      projectFailed = true;
+      throw error;
+    });
     const prepareBrowser = async () => {
-      if (state.browser !== undefined) return;
-      await ensureSessionBrowserCapture(state, stopped);
-      if (stopped()) return;
+      if (state.browser !== undefined || aborted()) return;
+      await ensureSessionBrowserCapture(state, aborted);
+      if (aborted()) return;
       if (state.carrier === undefined && state.status.headless) {
         await traceDevStartup(
           'browser-warmup',
@@ -1546,12 +1635,12 @@ async function openSession(
               ...ciCaptureViewport(),
             }) ?? Promise.resolve(),
         );
+        if (projectFailed && state.session === undefined && state.status.phase === 'failed') {
+          releaseUnusedBrowserInBackground(state);
+        }
       }
     };
-    const [projectOutcome] = await Promise.all([
-      ensureProjectProcess(state, options.projectMode),
-      prepareBrowser(),
-    ]);
+    const [projectOutcome] = await Promise.all([projectPromise, prepareBrowser()]);
     if (stopped()) return;
     await ensureSessionBrowserCapture(state, stopped);
     if (stopped()) return;
@@ -1628,6 +1717,7 @@ async function reloadSession(
   options: {
     readonly pageOnly?: boolean;
     readonly reason?: 'startup' | 'inputs' | 'explicit';
+    readonly observedInputs?: string;
   } = {},
 ): Promise<void> {
   const incoming = options.reason ?? 'explicit';
@@ -1651,11 +1741,13 @@ async function reloadSession(
   const operation = (async () => {
     let pageOnly = options.pageOnly === true;
     let reason: 'startup' | 'inputs' | 'explicit' = incoming;
+    let observedInputs = options.observedInputs;
     do {
       state.activeReloadReason = reason;
       state.reloadRequested = false;
-      await reloadSessionOwned(state, pageOnly);
+      await reloadSessionOwned(state, pageOnly, observedInputs);
       pageOnly = false;
+      observedInputs = undefined;
       reason = nextReloadReason(state);
     } while (state.reloadRequested && state.status.phase !== 'stopped');
   })();
@@ -1716,10 +1808,12 @@ async function inputsChangedDuringTeardown(
   state: LiveDevDaemonState,
   served: string | undefined,
   keepProject: boolean,
+  hadAsyncTeardown: boolean,
 ): Promise<boolean> {
-  // A second edit can arrive while the old project process is being torn
-  // down. On initial startup nothing was torn down, so skip the redundant scan.
-  if (served === undefined && state.activeReloadReason === 'startup') return false;
+  // A second edit can arrive while the old project process or browser page is
+  // being torn down. Skip the redundant scan when teardown did no async work.
+  if (!hadAsyncTeardown || (served === undefined && state.activeReloadReason === 'startup'))
+    return false;
   const latestInputs = await checkProjectInputs(state);
   if (latestInputs === state.inputs) return false;
   if (keepProject) await stopProjectProcess(state);
@@ -1762,17 +1856,41 @@ async function teardownPreviousReloadState(
   state.evaluation = undefined;
 }
 
-async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): Promise<void> {
-  if (state.status.phase === 'stopped') return;
-  const served = state.inputs;
+function hasAsyncReloadTeardown(
+  state: LiveDevDaemonState,
+  keepProject: boolean,
+  tryInPlace: boolean,
+  canReuseSession: boolean,
+): boolean {
+  return (
+    (!keepProject && !tryInPlace && projectHostAlive(state)) ||
+    (!canReuseSession && state.session !== undefined)
+  );
+}
+
+async function resolveReloadInputs(
+  state: LiveDevDaemonState,
+  observedInputs: string | undefined,
+): Promise<boolean> {
   try {
-    state.inputs = await traceDevStartup('input-scan-before-reload', () =>
-      checkProjectInputs(state),
-    );
+    state.inputs =
+      observedInputs ??
+      (await traceDevStartup('input-scan-before-reload', () => checkProjectInputs(state)));
+    return true;
   } catch (error) {
     failProjectInputs(state, error);
-    return;
+    return false;
   }
+}
+
+async function reloadSessionOwned(
+  state: LiveDevDaemonState,
+  pageOnly = false,
+  observedInputs?: string,
+): Promise<void> {
+  if (state.status.phase === 'stopped') return;
+  const served = state.inputs;
+  if (!(await resolveReloadInputs(state, observedInputs))) return;
   const keepProject = pageOnly && projectChildServes(state, served);
   if (served !== undefined && state.inputs !== served) state.revisionConflictRetries = 0;
   const tryInPlace = !keepProject && !state.snapshot && projectHostAlive(state);
@@ -1787,8 +1905,9 @@ async function reloadSessionOwned(state: LiveDevDaemonState, pageOnly = false): 
     loadId: randomUUID(),
   };
   await writeSessionFile(state);
+  const hadAsyncTeardown = hasAsyncReloadTeardown(state, keepProject, tryInPlace, canReuseSession);
   await teardownPreviousReloadState(state, keepProject, tryInPlace, canReuseSession);
-  if (await inputsChangedDuringTeardown(state, served, keepProject)) return;
+  if (await inputsChangedDuringTeardown(state, served, keepProject, hadAsyncTeardown)) return;
   // This replacement will compile the version confirmed by both input scans.
   if (!keepProject && state.reloadRequested === 'inputs') state.reloadRequested = false;
   state.reloadPageOpened = false;
@@ -1858,6 +1977,9 @@ async function reconcileProjectInputs(state: LiveDevDaemonState): Promise<boolea
     state.reloadInFlight === undefined
   )
     return false;
+  // An explicit reconcile already observes the latest disk state; cancel any
+  // armed watcher debounce timer so it does not trigger a redundant scan mid-reload.
+  state.inputWatcher?.cancelPending();
   try {
     const inputs = await checkProjectInputs(state);
     if (isStopped(state)) return false;
@@ -1885,7 +2007,7 @@ async function reconcileProjectInputs(state: LiveDevDaemonState): Promise<boolea
         });
       state.reloadRequested ||= 'inputs';
     } else
-      void reloadSession(state, { reason: 'inputs' }).catch((error) =>
+      void reloadSession(state, { reason: 'inputs', observedInputs: inputs }).catch((error) =>
         failProjectInputs(state, error),
       );
   } catch (error) {
@@ -2619,6 +2741,8 @@ function lookDriver(
     outputDir,
     nextFrame: async (timeoutMs) =>
       waitForFrameAfter(session, await submittedFrameId(session), timeoutMs),
+    waitForFrames: (count, perFrameTimeoutMs) =>
+      waitForFramesAfter(session, count, perFrameTimeoutMs),
     cameraControl: async () => {
       const value = (await camera('return simulation.observation?.camera.get();')) as {
         readonly control?: unknown;
@@ -3498,6 +3622,7 @@ function stopLiveDaemon(state: LiveDevDaemonState): Promise<void> {
     await release(() => stopProjectProcess(state));
     if (state.inputTimer !== undefined) clearTimeout(state.inputTimer);
     await release(() => state.browser?.close());
+    await release(() => state.pendingBrowserClose);
     await release(() => state.server?.close());
     await release(() => state.inputSnapshot?.dispose());
     if (state.ownerClaimed) {

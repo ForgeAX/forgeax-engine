@@ -161,6 +161,10 @@ export function createDerivedCollider(
   return collider;
 }
 
+// These intrinsics are shared by the whole batch, including sandboxed callers.
+const { min: lower, max: upper, fround, abs } = Math;
+const { isFinite: finiteCoordinate } = Number;
+
 /** Recognize complete boxes only, without snapping or expanding any input corner. */
 function cartesianBox(vertices: Float32Array): CartesianBox | undefined {
   if (vertices.length !== 24) return undefined;
@@ -168,12 +172,15 @@ function cartesianBox(vertices: Float32Array): CartesianBox | undefined {
   const max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < vertices.length; i++) {
     const value = vertices[i] as number;
-    if (!Number.isFinite(value)) return undefined;
+    if (!finiteCoordinate(value)) return undefined;
     const axis = i % 3;
-    min[axis] = Math.min(min[axis] as number, value);
-    max[axis] = Math.max(max[axis] as number, value);
+    min[axis] = lower(min[axis] as number, value);
+    max[axis] = upper(max[axis] as number, value);
   }
   let corners = 0;
+  // Eight three-bit vertex indices fit in a 24-bit table. Preserve the
+  // permutation during validation in case a polyhedron is needed.
+  let byCorner = 0;
   for (let i = 0; i < vertices.length; i += 3) {
     let corner = 0;
     for (let axis = 0; axis < 3; axis++) {
@@ -182,6 +189,7 @@ function cartesianBox(vertices: Float32Array): CartesianBox | undefined {
       else if (value !== min[axis]) return undefined;
     }
     corners |= 1 << corner;
+    byCorner |= (i / 3) << (corner * 3);
   }
   if (corners !== 255) return undefined;
   const center = min.map((value, axis) => value / 2 + (max[axis] as number) / 2);
@@ -193,37 +201,30 @@ function cartesianBox(vertices: Float32Array): CartesianBox | undefined {
       h = half[axis] as number;
     if (
       h <= 0 ||
-      Math.fround(c) !== c ||
-      Math.fround(h) !== h ||
+      fround(c) !== c ||
+      fround(h) !== h ||
       c - h !== min[axis] ||
       c + h !== max[axis]
     ) {
       // Keep the original hull's numerical treatment of ill-conditioned boxes.
       // This limits only the fast path; primitive eligibility is unchanged.
       const spans = half.map((value) => value * 2);
-      const smallest = Math.min(...spans),
-        largest = Math.max(...spans);
+      const smallest = lower(...spans),
+        largest = upper(...spans);
       if (
         smallest < largest * 1e-4 ||
-        Math.max(...min.map(Math.abs), ...max.map(Math.abs)) > smallest * 65536 ||
-        Math.fround(smallest ** 3) === 0 ||
-        !Number.isFinite(Math.fround(largest ** 3))
+        upper(...min.map(abs), ...max.map(abs)) > smallest * 65536 ||
+        fround(smallest ** 3) === 0 ||
+        !finiteCoordinate(fround(largest ** 3))
       )
         return undefined;
       // All eight distinct Cartesian corners already proved convexity above.
       // Keep their exact f32 coordinates when center/half cannot represent them:
       // the supplied outward surface avoids rebuilding the same convex hull.
-      const byCorner = new Uint8Array(8);
-      for (let vertex = 0; vertex < 8; vertex++) {
-        let corner = 0;
-        for (let component = 0; component < 3; component++)
-          if (vertices[vertex * 3 + component] === max[component]) corner |= 1 << component;
-        byCorner[corner] = vertex;
-      }
       const indices = new Uint32Array(boxTriangles.length);
-      boxTriangles.forEach((corner, triangle) => {
-        indices[triangle] = byCorner[corner] as number;
-      });
+      for (let t = 0; t < boxTriangles.length; t++) {
+        indices[t] = (byCorner >>> ((boxTriangles[t] as number) * 3)) & 7;
+      }
       return { indices };
     }
   }

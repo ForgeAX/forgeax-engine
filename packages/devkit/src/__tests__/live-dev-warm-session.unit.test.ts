@@ -327,4 +327,67 @@ describe('live-dev warm BrowserContext/Page reuse and structured error recovery'
       await daemon;
     }
   });
+
+  it('fails fast on initial produce-failed without waiting for slow browser warmup and releases unused browser', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-failfast-'));
+    tempDirs.push(root);
+    await mkdir(join(root, '.forgeax'), { recursive: true });
+    const port = await freePort();
+
+    let releaseWarmup: (() => void) | undefined;
+    fixtures.browser.warmup.mockImplementation(
+      () =>
+        new Promise<undefined>((resolveWarmup) => {
+          releaseWarmup = () => resolveWarmup(undefined);
+        }),
+    );
+    fixtures.spawn.mockImplementationOnce((_cmd: string, args: readonly string[]) => {
+      fixtures.child.exitCode = null;
+      fixtures.child.signalCode = null;
+      const generation = Number(args[3]);
+      queueMicrotask(() => {
+        fixtures.child.stdout.emit(
+          'data',
+          `${JSON.stringify({
+            error: 'produce-failed: WaveSet invalid-source',
+            errorDetail: { code: 'produce-failed', hint: 'WaveSet invalid-source' },
+            generation,
+          })}\n`,
+        );
+      });
+      return fixtures.child;
+    });
+
+    const controller = new AbortController();
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
+      headless: true,
+      signal: controller.signal,
+    });
+
+    try {
+      const startedAt = Date.now();
+      await vi.waitFor(
+        async () => {
+          expect(await httpJson(port, '/status', 'GET')).toMatchObject({
+            ok: true,
+            value: { phase: 'failed' },
+          });
+        },
+        { timeout: 3_000 },
+      );
+      // Settled into failed immediately without blocking on the pending browser warmup.
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(fixtures.browser.open).not.toHaveBeenCalled();
+
+      // When the in-flight warmup resolves later, the unused browser is released in the background.
+      releaseWarmup?.();
+      await vi.waitFor(() => {
+        expect(fixtures.browser.close).toHaveBeenCalled();
+      });
+    } finally {
+      releaseWarmup?.();
+      controller.abort();
+      await daemon;
+    }
+  });
 });

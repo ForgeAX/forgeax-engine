@@ -263,6 +263,8 @@ describe('createDebouncedProjectWatcher', () => {
     await new Promise((r) => setTimeout(r, 150));
 
     let callbacks = 0;
+    let cancelOnNextActivity = false;
+    let cancelledActivity = false;
     const watcher = createDebouncedProjectWatcher(
       root,
       () => {
@@ -271,6 +273,13 @@ describe('createDebouncedProjectWatcher', () => {
       {
         debounceMs: 120,
         ignoredPaths: new Set([join(root, 'custom-ignored')]),
+        onActivity: () => {
+          if (cancelOnNextActivity) {
+            cancelledActivity = true;
+            // Cancel right after schedule() arms the debounce timer.
+            queueMicrotask(() => watcher.cancelPending());
+          }
+        },
       },
     );
     expect(watcher.active).toBe(true);
@@ -290,6 +299,13 @@ describe('createDebouncedProjectWatcher', () => {
 
       // Wait for debounce window to settle.
       await new Promise((r) => setTimeout(r, 250));
+      expect(callbacks).toBe(1);
+
+      // cancelPending() clears an armed debounce timer without closing the watcher.
+      cancelOnNextActivity = true;
+      await writeFile(join(root, 'src', 'a.ts'), 'export const a = 2;\n');
+      await new Promise((r) => setTimeout(r, 250));
+      expect(cancelledActivity).toBe(true);
       expect(callbacks).toBe(1);
     } finally {
       watcher.close();

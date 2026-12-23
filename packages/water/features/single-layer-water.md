@@ -45,7 +45,12 @@ export default definePack({
       waveSource: {
         kind: 'generated',
         seed: 42,
-        generatorConfig: { count: 16, amplitudeMaxM: 0.45, smallWaveSteepness: 0.1 },
+        generatorConfig: {
+          count: 16,
+          amplitudeMinM: 0.02,
+          amplitudeMaxM: 0.45,
+          smallWaveSteepness: 0.1,
+        },
       },
     };
     const ocean: WaterBodySourceInput = {
@@ -98,7 +103,7 @@ world
 | `WaterContent.materials` (`@forgeax/engine/water/content`) | `ocean`, `lake`, `river`, `custom`, `river-to-lake-transition`, `river-to-ocean-transition`, `far-mesh`, `water-info`, `underwater` | Built-in stock water materials; omitting material slots auto-binds stock `WaterContent.materials` (and `materialOverrides` / `staticSwitches` emit derived variants automatically without needing `includeMaterialClosure: true` when `"@forgeax/engine/content"` is mounted) |
 | `absorptionDistanceM` / `absorptionScale` / `scatteringColor` / `scatteringScalePerM` / `waterAlbedo` | RGB meters & scale / linear RGB & $\text{m}^{-1}$ / foam RGB | Beer-Lambert absorption $\sigma_a = 1 / (\text{absorptionDistanceM} \cdot \text{absorptionScale})$ (`absorptionScale = 8.0` is in the denominator: higher = clearer, lower = darker) and single-scattering; `waterAlbedo` (`[0.85, 0.85, 0.85]`) is the foam diffuse albedo, not bulk water color |
 | `waterSpecular` / `fresnelSpecular` / `waterRoughness` / `nearNormalStrength` | `[0, 1]` | Dielectric specular $F_0 = 0.08 \cdot \text{Specular}$ (default `waterSpecular: 0.225`, `fresnelSpecular: 0.225` $\implies F_0 = 0.018$, `IOR = 1.333`), grazing Fresnel roughness (`0.02..0.1`) with LEADR/Toksvig sub-pixel ripple roughness conservation, and C1 overlapping near/rotated-far 3-tap detail normals (`0.25`) |
-| `WaterWaveSetSourceInput` (`generatorConfig`) | World meters (`amplitudeMaxM`, `wavelengthMaxM`, `smallWaveSteepness`) | Shared `'gerstner-simple'` waves across GPU WPO/normals/crest foam and CPU surface/buoyancy queries (ocean default `smallWaveSteepness: 0.1`, `largeWaveSteepness: 0.2`; default `directionAngularSpreadDegrees: 1325` is omnidirectional chop, narrow to `25..45` for directional swell) |
+| `WaterWaveSetSourceInput` (`generatorConfig`) | World meters (`amplitudeMinM`, `amplitudeMaxM`, `wavelengthMinM`, `wavelengthMaxM`, `smallWaveSteepness`) | Shared `'gerstner-simple'` waves across GPU WPO/normals/crest foam and CPU surface/buoyancy queries. Bounds require `amplitudeMinM` (default `0.04`) `<= amplitudeMaxM` and `wavelengthMinM` (default `5.21`) `<= wavelengthMaxM` (always lower `amplitudeMinM` / `wavelengthMinM` when shrinking max bounds below their defaults); ocean defaults use `smallWaveSteepness: 0.1`, `largeWaveSteepness: 0.2`; default `directionAngularSpreadDegrees: 1325` is omnidirectional chop, narrow to `25..45` for directional swell |
 | `enableOceanFoam` / `foamDistanceM` / `foamPower` / `foamBoost` | Numeric `f32` switch (`1.0` / `0.0`) & contact meters | `BeachFoam` shoreline + analytic Gerstner crest convergence foam (`enableOceanFoam` is an `f32` value `1.0` = enabled by default on `ocean`, `0.0` = disabled on `lake` / `river` / `custom` / `far-mesh`, rather than `boolean`) |
 | `WaterBodySourceInput.channelDepthM` / `overlapPriority` | Positive meters / integer (`-8192..8191`) | Default `channelDepthM` is `20.0 m` (`ocean`), `5.0 m` (`lake`), `2.56 m` (`river`); higher `overlapPriority` wins in multi-body zones (ties break `river > lake > custom > ocean`) |
 

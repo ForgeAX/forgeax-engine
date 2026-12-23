@@ -370,21 +370,20 @@ export function renderFeatureTreeMarkdown(tree, options = {}) {
   const consumerOnly = options.consumerOnly === true;
   const docHref = options.docHref ?? ((node) => node.doc);
   const filtered = filterFeatureTreeByAudience(tree.features, consumerOnly);
-  const lines = [
-    '# ForgeAX Engine Feature Tree',
-    '',
-    'Start here to build a mental map of Engine capabilities and exact public exports. Query signatures and defaults directly with `pnpm exec forgeax api "Sym1,Sym2,..."`; open only the 1–3 feature docs whose runtime contracts you need.',
-    '',
-  ];
+  const intro = consumerOnly
+    ? 'Query signatures/defaults with `pnpm exec forgeax api "Sym1,Sym2"`; open only the 1–3 feature docs needed.'
+    : 'Start here to build a mental map of Engine capabilities and exact public exports. Query signatures and defaults directly with `pnpm exec forgeax api "Sym1,Sym2,..."`; open only the 1–3 feature docs whose runtime contracts you need.';
+  const lines = ['# ForgeAX Engine Feature Tree', '', intro, ''];
   const walk = (nodes, depth) => {
     for (const node of nodes) {
       const indent = '  '.repeat(depth);
       const statusBadge = node.status === 'experimental' ? ' *(experimental)*' : '';
+      const summary = consumerOnly ? '' : ` — ${node.summary}`;
       const link = node.doc ? ` ([doc](${docHref(node)}))` : '';
       const exportsSuffix = formatFeatureExports(node.exports);
       const skill = node.skill ? ` · skill: \`${node.skill}\`` : '';
       lines.push(
-        `${indent}- **${node.title}** (\`${node.id}\`)${statusBadge} — ${node.summary}${exportsSuffix}${link}${skill}`,
+        `${indent}- **${node.title}** (\`${node.id}\`)${statusBadge}${summary}${exportsSuffix}${link}${skill}`,
       );
       if (Array.isArray(node.children) && node.children.length > 0) {
         walk(node.children, depth + 1);

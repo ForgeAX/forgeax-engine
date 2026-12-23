@@ -85,6 +85,7 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
     readonly shaderId: ShaderProgramId;
   }[];
   readonly customHitEvalMaterials: readonly LumenCustomHitMaterialEntry[];
+  readonly waterSlwLumenPrepassShaderId?: ShaderProgramId | undefined;
   readonly uiDynamicTexId: DynamicTextureId | undefined;
   readonly uiOverlayActive: boolean;
   readonly nativeUi?: 'compositor' | 'texture' | undefined;

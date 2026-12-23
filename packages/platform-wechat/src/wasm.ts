@@ -72,12 +72,16 @@ export interface WechatWasmSource {
   };
 }
 
+const glxImport = /^__wbg_([a-zA-Z0-9]+)_[a-f0-9]{16}$/;
+
 /** Bind the immutable packaged path to both integrity reads and native instantiation. */
 export function createWechatWgpuHost(
   source: WechatWasmSource,
   path: string,
   surfaces: readonly NativeWgpuCanvas[],
+  direct?: Readonly<Record<string, unknown>>,
 ): Result<NativeWgpuHost, PlatformError> {
+  const scalarBindings = surfaces.length === 1 ? direct : undefined;
   const binding = createWechatWasmHost(source, path);
   if (!binding.ok) return binding;
   return ok({
@@ -85,12 +89,31 @@ export function createWechatWgpuHost(
     surfaces: Object.freeze([...surfaces]),
     instantiate(imports) {
       const bindings = imports['./render_wasm_bg.js'];
-      if (!bindings) return binding.value.instantiate(imports);
+      if (!bindings) {
+        if (scalarBindings) throw new Error('GLX requires the render_wasm_bg.js import table');
+        return binding.value.instantiate(imports);
+      }
+      if (scalarBindings) {
+        const admitted = new Set(Object.keys(bindings).map((name) => glxImport.exec(name)?.[1]));
+        for (const operation of Object.keys(scalarBindings)) {
+          if (!admitted.has(operation) || typeof scalarBindings[operation] !== 'function')
+            throw new Error(`GLX binding mismatch for ${operation}`);
+        }
+      }
       return binding.value.instantiate({
         ...imports,
         './render_wasm_bg.js': Object.fromEntries(
           Object.entries(bindings).map(([name, original]) => {
             if (typeof original !== 'function') return [name, original];
+            if (scalarBindings) {
+              const operation = glxImport.exec(name)?.[1];
+              if (
+                operation &&
+                Object.hasOwn(scalarBindings, operation) &&
+                typeof scalarBindings[operation] === 'function'
+              )
+                return [name, scalarBindings[operation]];
+            }
             if (name.startsWith('__wbg_getProgramParameter_')) {
               return [
                 name,

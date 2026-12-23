@@ -275,6 +275,13 @@ fn viewPreviousFrameTime(v : View) -> f32 {
   return v.fogHeightOpacity.w - (v.temporalPreviousCameraPos.w - 1.0);
 }
 
+// Frame PreExposure carried in `ssrQuality.w` on non-SSR views (analytic-fog,
+// atmosphere-compose, feature-bridge VFX). Returns 1.0 when unset or when inline SSR
+// occupies `ssrQuality.w` (`ssrParams.w > 0.5`).
+fn viewPreExposure(v : View) -> f32 {
+  return select(1.0, v.ssrQuality.w, v.ssrParams.w <= 0.5 && v.ssrQuality.w > 0.0);
+}
+
 // The mirror-only route fades to the environment twice as early as GGX.
 fn screenSpaceReflectionRoughnessFade(roughness: f32, maxRoughness: f32, glossy: bool) -> f32 {
   if (!(maxRoughness > 0.0)) { return 0.0; }

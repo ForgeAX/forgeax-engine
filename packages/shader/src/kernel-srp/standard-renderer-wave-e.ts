@@ -274,7 +274,9 @@ function attachWaveEShaderBundle(
     ...(activeBundle.gbufSss !== undefined
       ? { __fullSssDeferredShaderKey: activeBundle.gbufSss }
       : {}),
-    ...(activeBundle.cgbuf !== undefined ? { __compactDeferredShaderKey: activeBundle.cgbuf } : {}),
+    ...(raw.forwardOnlyInDeferred !== true && activeBundle.cgbuf !== undefined
+      ? { compactDeferredShaderKey: activeBundle.cgbuf }
+      : {}),
     ...(activeBundle.fss !== undefined ? { customScreenShadowShaderKey: activeBundle.fss } : {}),
     ...(activeBundle.pre !== undefined ? { customDepthPrepassShaderKey: activeBundle.pre } : {}),
     ...(activeBundle.shd !== undefined ? { customShadowShaderKey: activeBundle.shd } : {}),
@@ -340,7 +342,11 @@ export function prepareWaveEMaterialInput(
   const plan = resolveMaterialGroup1Plan(buildIn, key);
   const needDepthPrepass = needsWaveECustomDepthOrShadow(raw, splitStreams);
   const needCustomShadow =
-    needDepthPrepass || raw.shadowCullMode !== undefined || raw.customShadowShaderKey !== undefined;
+    needDepthPrepass ||
+    raw.shadowCullMode !== undefined ||
+    raw.customShadowShaderKey !== undefined ||
+    raw.shadowAlphaMode === 'texture' ||
+    raw.shadowAlphaMode === 'opaque';
   const fwdExtraOpts = resolveWaveEFwdExtraOpts(raw);
   const sig = JSON.stringify([
     key,

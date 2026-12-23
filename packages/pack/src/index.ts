@@ -5,6 +5,7 @@
 export * from './animation-clip-samples.js';
 export type { ArtifactPathContext } from './artifact-path.js';
 export { validateArtifactPath } from './artifact-path.js';
+export * from './asset-extension-registry.js';
 export {
   type CompactCatalogWire,
   decodeCatalogWire,
@@ -66,6 +67,7 @@ export {
   writeMeshBinHeader,
 } from './mesh-bin-contract.js';
 export * from './pack-authoring.js';
+export * from './pack-generation-registry.js';
 export { validateProducerContract, validateProducerOutputs } from './producer-contract.js';
 export { parsePackV2, validateMeta, validatePackV2 } from './schema-compiled.js';
 export {

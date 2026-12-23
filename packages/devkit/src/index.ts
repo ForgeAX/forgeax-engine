@@ -31,6 +31,7 @@ export {
   engineUnlinkCommand,
   engineUseLocalCommand,
 } from './commands.js';
+export { type DistManifest, verifyDist } from './dist.js';
 export type {
   EngineBinding,
   EngineBindingCommandOptions,
@@ -76,6 +77,10 @@ export {
   scaffoldMobileCommercialHost,
   scanBundleForNodeImports,
 } from './native-host-scaffold.js';
+export {
+  nativeLauncherSource,
+  type WindowsNativeRuntimeTrack,
+} from './native-package.js';
 export * from './operation-history.js';
 export type {
   PlayAdvanceOptions,

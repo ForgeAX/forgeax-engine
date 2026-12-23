@@ -838,13 +838,9 @@ export function createProjectedDecalKernelFeature(
         deferredAlbedo !== undefined &&
         deferredSpecular !== undefined;
 
-      // Suppress legacy post-opaque Forward HDR decal apply when Route B already projected pre-opaque.
-      if (
-        !isDeferred &&
-        (routeBPreOpaque ||
-          targets.extras?.forwardScreenData !== undefined ||
-          targets.extras?.forwardScreenSurface !== undefined)
-      ) {
+      // Suppress legacy post-opaque Forward HDR decal apply only when Route B already
+      // projected decals pre-opaque (Route A also publishes `forwardScreenSurface` without decals).
+      if (!isDeferred && (routeBPreOpaque || targets.extras?.forwardScreenData !== undefined)) {
         return ok(undefined);
       }
 

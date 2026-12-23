@@ -1,6 +1,112 @@
 
 __FX_TPL_0__
 __FX_TPL_1__
+__FX_TPL_2__
+
+struct SceneLightModifier {
+  axis_x: vec4<f32>,
+  axis_y: vec4<f32>,
+  projection: vec4<f32>,
+  slices: vec4<u32>,
+};
+
+fn rt_eval_light_modulation(
+  light_index: u32,
+  light: SceneLightGpu,
+  tw_pos: vec3<f32>,
+  cam_pos_tw: vec3<f32>,
+) -> vec3<f32> {
+  var mod_color = vec3<f32>(1.0);
+  let lf_idx = light_index + 1u;
+  if (lf_idx < arrayLength(&s_light_function_info)) {
+    let lf_info = s_light_function_info[lf_idx];
+    if (lf_info.worldToLight[3].w != 0.0) {
+      let atlas = s_light_function_info[0].params;
+      mod_color = evaluateLightFunctionInfo(
+        lf_info,
+        tw_pos,
+        cam_pos_tw,
+        t_light_function_atlas,
+        s_light_modifier,
+        atlas.x,
+        u32(atlas.y),
+      );
+      if (max(mod_color.r, max(mod_color.g, mod_color.b)) <= 1e-6) {
+        return vec3<f32>(0.0);
+      }
+    }
+  }
+  let mod_idx = light_index + 1u;
+  if (mod_idx >= arrayLength(&s_light_modifiers)) {
+    return mod_color;
+  }
+  let modifier = s_light_modifiers[mod_idx];
+  let ies_slice = modifier.slices.x;
+  let cookie_slice = modifier.slices.y;
+  if (ies_slice == 0u && cookie_slice == 0u && modifier.projection.z == 0.0) {
+    return mod_color;
+  }
+  let outgoing = tw_pos - light.position_range.xyz;
+  if (dot(outgoing, outgoing) <= 1e-12) {
+    return mod_color;
+  }
+  let kind = light.flags_meta.x;
+  var ies = 1.0;
+  var cookie = vec3<f32>(1.0);
+  let direction = select(
+    lightModifierLocalDirection(outgoing, modifier.axis_x.xyz, modifier.axis_y.xyz),
+    spotModifierLocalDirection(outgoing, light.direction_intensity.xyz, modifier.projection.x),
+    kind == 2u,
+  );
+  if (ies_slice > 0u) {
+    ies = sampleIesTexture(t_light_ies, s_light_modifier, direction, ies_slice - 1u);
+  }
+  if (cookie_slice > 0u) {
+    if (kind == 2u) {
+      cookie = sampleSpotCookieTexture(
+        t_light_cookie,
+        s_light_modifier,
+        direction,
+        light.color_outer_cos.w,
+        modifier.projection.y,
+        cookie_slice - 1u,
+      );
+    } else if (kind == 3u) {
+      let front = cross(modifier.axis_x.xyz, modifier.axis_y.xyz);
+      let dist_to_plane = max(dot(front, outgoing), 1e-4);
+      let hw = max(modifier.axis_x.w, 1e-4);
+      let hh = max(modifier.axis_y.w, 1e-4);
+      let uv = vec2<f32>(
+        0.5 + 0.5 * dot(modifier.axis_x.xyz, outgoing) / hw,
+        0.5 - 0.5 * dot(modifier.axis_y.xyz, outgoing) / hh,
+      );
+      let footprint = dist_to_plane * inverseSqrt(max(hw * hh, 1e-8));
+      let level = clamp(log2(max(footprint, 1e-8)) + 6.0, 0.0, 8.0);
+      let fine = floor(level);
+      let coarse = min(fine + 1.0, 8.0);
+      let b0 = 0.5 / max(256.0 / exp2(fine), 1.0);
+      let b1 = 0.5 / max(256.0 / exp2(coarse), 1.0);
+      let s0 = textureSampleLevel(
+        t_light_cookie,
+        s_light_modifier,
+        clamp(uv, vec2<f32>(b0), vec2<f32>(1.0 - b0)),
+        cookie_slice - 1u,
+        fine,
+      ).rgb;
+      let s1 = textureSampleLevel(
+        t_light_cookie,
+        s_light_modifier,
+        clamp(uv, vec2<f32>(b1), vec2<f32>(1.0 - b1)),
+        cookie_slice - 1u,
+        coarse,
+      ).rgb;
+      cookie = max(mix(s0, s1, level - fine), vec3<f32>(0.0));
+    }
+  }
+  let range_term = dot(outgoing, outgoing) * modifier.projection.z;
+  let range_factor = saturate(1.0 - range_term * range_term);
+  return mod_color * ies * cookie * (range_factor * range_factor);
+}
 
 struct RtHitSurface {
   albedo: vec3<f32>,
@@ -11,6 +117,8 @@ struct RtHitSurface {
   invalid_backface: f32,
   subsurface: vec4<f32>,
   mat_flags: u32,
+  clearcoat: vec2<f32>,
+  mc_idx: u32,
 };
 
 fn rt_effective_albedo(raw_albedo: vec3<f32>) -> vec3<f32> {
@@ -241,6 +349,8 @@ fn rt_eval_hit_surface(
       1.0,
       vec4<f32>(0.0),
       mat_flags,
+      vec2<f32>(0.0),
+      SC_INVALID_MESH_CARDS,
     );
   }
   let eff_front = !is_backface;
@@ -323,6 +433,16 @@ fn rt_eval_hit_surface(
     }
   }
 
+  let cc_packed = inst.tex_slots.z >> 16u;
+  let cc_val = select(
+    vec2<f32>(0.0),
+    vec2<f32>(
+      f32(cc_packed & 0xffu) * (1.0 / 255.0),
+      clamp(f32((cc_packed >> 8u) & 0xffu) * (1.0 / 255.0), 0.04, 1.0),
+    ),
+    cc_packed != 0u && cc_packed != 0xffffu,
+  );
+
   return RtHitSurface(
     rt_effective_albedo(albedo_raw),
     roughness,
@@ -332,6 +452,8 @@ fn rt_eval_hit_surface(
     0.0,
     inst.subsurface,
     mat_flags,
+    cc_val,
+    inst.tex_slots.w,
   );
 }
 
@@ -699,6 +821,36 @@ fn rt_smooth_falloff_mask(x: f32, threshold: f32) -> f32 {
   return m * m;
 }
 
+fn rt_eval_clearcoat_layer(
+  n: vec3<f32>,
+  v: vec3<f32>,
+  l: vec3<f32>,
+  cc: vec2<f32>,
+  ndl: f32,
+  base_brdf: vec3<f32>,
+) -> vec3<f32> {
+  if (cc.x <= 0.001 || ndl <= 0.0) {
+    return base_brdf;
+  }
+  let h_raw = v + l;
+  let h_len2 = dot(h_raw, h_raw);
+  if (h_len2 < 1e-8) {
+    return base_brdf;
+  }
+  let h = h_raw * inverseSqrt(h_len2);
+  let ndh = max(dot(n, h), 0.0);
+  let vdh = max(dot(v, h), 0.0);
+  let a = max(cc.y * cc.y, 0.0016);
+  let a2 = a * a;
+  let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+  let d_term = a2 / max(PI * denom * denom, 1e-7);
+  let vis = 0.25 / max(vdh * vdh, 1e-4);
+  let om = 1.0 - vdh;
+  let f5 = om * om * om * om * om;
+  let cc_f = 0.04 + 0.96 * f5;
+  return base_brdf * (1.0 - cc.x * cc_f) + vec3<f32>(cc.x * cc_f * d_term * vis * ndl);
+}
+
 // UE 5.9.0 `RayTracingLightingCommon.ush:156-396` `ComputeDirectLighting`:
 // evaluates a single light deterministically (zero RIS multi-light variance), applying UE
 // `PassesLightGridEnergyCull` + `SmoothFalloffMask` on WorldLightGrid local lights.
@@ -713,6 +865,7 @@ fn rt_eval_single_hit_light(
   trans_albedo: vec3<f32>,
   f0: vec3<f32>,
   roughness: f32,
+  clearcoat: vec2<f32>,
   is_foliage: bool,
   trans_a: f32,
   max_dist: f32,
@@ -737,6 +890,11 @@ fn rt_eval_single_hit_light(
   ) {
     lcol *= u_lumen.solar_transmittance.rgb;
   }
+  let cam_pos_tw = u_lumen.cam_pos_maxdist.xyz + u_lumen.rc_origin1.xyz;
+  lcol *= rt_eval_light_modulation(li, light, tw_pos, cam_pos_tw);
+  if (max(lcol.r, max(lcol.g, lcol.b)) <= 1e-6) {
+    return vec3<f32>(0.0);
+  }
   let h_rnd = lumen_pcg3d(vec3<u32>(ray_seed, li, frame_u));
   let u_sh = vec2<f32>(h_rnd.xy & vec2<u32>(0xffffu)) * (1.0 / 65536.0);
 
@@ -756,6 +914,7 @@ fn rt_eval_single_hit_light(
       var brdf = (diffuse_albedo / PI) * signed_ndl;
       if (eval_specular) {
         brdf += rt_eval_ggx_spec(hit_n, view_dir, l, f0, roughness, signed_ndl);
+        brdf = rt_eval_clearcoat_layer(hit_n, view_dir, l, clearcoat, signed_ndl, brdf);
       }
       c_dir = brdf * lcol;
     } else if (is_foliage && trans_a > 1e-4 && signed_ndl < -0.002) {
@@ -884,6 +1043,7 @@ fn rt_eval_single_hit_light(
     var brdf = (diffuse_albedo / PI) * signed_ndl;
     if (eval_specular) {
       brdf += rt_eval_ggx_spec(hit_n, view_dir, l, f0, roughness, signed_ndl);
+      brdf = rt_eval_clearcoat_layer(hit_n, view_dir, l, clearcoat, signed_ndl, brdf);
     }
     c_loc = brdf * radiance;
   } else {
@@ -909,6 +1069,161 @@ fn rt_eval_single_hit_light(
   let sh_len = max(length(sh_vec), 1e-4);
   let vis_l = trace_hwrt_shadow(sh_o, sh_vec / sh_len, max(sh_len - 0.02, 0.006));
   return c_loc * vis_l;
+}
+
+// UE 5.9.0 LumenHardwareRayTracingCommon.ush:938-947:
+// Sample Surface Cache `IndirectLighting` atlas for off-screen Hit Lighting multi-bounce
+// when Sparse Radiance Cache has no marked/valid probes covering `world_pos`.
+// Returns `vec4(irradiance / PI, valid_flag)` in the same radiance-equivalent unit as `rc_mb`.
+fn sample_lumen_card_indirect_ex(
+  card: GpuCardData,
+  mc_pos: vec3<f32>,
+  mostly_two_sided: bool,
+) -> vec4<f32> {
+  let packed_meta = bitcast<u32>(card.mc_origin_axes.w);
+  let packed_axes = packed_meta & 0x1ffu;
+  let has_pages = ((packed_meta >> 24u) & 1u) != 0u;
+  let is_far_field_card = ((packed_meta >> 25u) & 1u) != 0u;
+  let pages_x = card.page_meta.x & 0xffffu;
+  let pages_y = (card.page_meta.x >> 16u) & 0xffffu;
+  if (!has_pages || pages_x == 0u || pages_y == 0u) {
+    return vec4<f32>(0.0);
+  }
+
+  let local_p = scf_shuffle_axes(mc_pos - card.mc_origin_axes.xyz, packed_axes);
+  let local_ext = max(scf_shuffle_axes_abs(card.mc_extent_texel.xyz, packed_axes), vec3<f32>(1e-4));
+  let card_uv = vec2<f32>(
+    (local_p.x / local_ext.x) * 0.5 + 0.5,
+    -(local_p.y / local_ext.y) * 0.5 + 0.5,
+  );
+  if (card_uv.x < -0.02 || card_uv.x > 1.02 || card_uv.y < -0.02 || card_uv.y > 1.02) {
+    return vec4<f32>(0.0);
+  }
+  let clamped_uv = clamp(card_uv, vec2<f32>(0.0), vec2<f32>(0.999999));
+  let v_coord = clamped_uv * vec2<f32>(f32(pages_x), f32(pages_y));
+  let v_page = min(vec2<u32>(floor(v_coord)), vec2<u32>(pages_x - 1u, pages_y - 1u));
+  let pt_idx = card.page_meta.y + v_page.x + v_page.y * pages_x;
+  if (pt_idx >= arrayLength(&s_page_table)) {
+    return vec4<f32>(0.0);
+  }
+  let pt = s_page_table[pt_idx];
+  let res_x = 1u << ((pt.x >> 24u) & 0xfu);
+  let res_y = 1u << ((pt.x >> 28u) & 0xfu);
+  if (res_x < 8u || res_y < 8u) {
+    return vec4<f32>(0.0);
+  }
+
+  let bias_px = vec2<f32>(f32((pt.x & 0xfffu) * 8u), f32(((pt.x >> 12u) & 0xfffu) * 8u));
+  let scale_px = vec2<f32>(f32(min(res_x, 128u)), f32(min(res_y, 128u)));
+  let page_uv = fract(v_coord);
+  let coord_in_page = clamp(
+    page_uv * scale_px,
+    vec2<f32>(0.5),
+    scale_px - vec2<f32>(0.5 + 1.0 / 512.0),
+  );
+  let atlas_px = bias_px + coord_in_page;
+
+  let raw_query_depth = 0.5 - 0.5 * (local_p.z / local_ext.z);
+  if (raw_query_depth < -0.1 || raw_query_depth > 1.1) {
+    return vec4<f32>(0.0);
+  }
+  let query_depth = saturate(raw_query_depth);
+  let card_depth_range = 2.0 * local_ext.z;
+  let base_depth_bias = select(0.10, 10.0, is_far_field_card);
+  let depth_bias = max(base_depth_bias, card.mc_extent_texel.w * 2.0) + select(0.0, 0.50, mostly_two_sided);
+
+  let min_i = vec2<i32>(bias_px);
+  let max_i = min_i + vec2<i32>(scale_px) - vec2<i32>(1, 1);
+  let f = atlas_px - vec2<f32>(0.5);
+  let base_i = vec2<i32>(floor(f));
+  let frac = saturate(fract(f));
+
+  var irr_acc = vec3<f32>(0.0);
+  var w_acc = 0.0;
+  for (var dy = 0; dy <= 1; dy = dy + 1) {
+    let wy = select(1.0 - frac.y, frac.y, dy == 1);
+    for (var dx = 0; dx <= 1; dx = dx + 1) {
+      let wx = select(1.0 - frac.x, frac.x, dx == 1);
+      let c = clamp(base_i + vec2<i32>(dx, dy), min_i, max_i);
+      let d = textureLoad(t_sc_depth, c, 0).r;
+      if (d >= SC_DEPTH_INVALID) {
+        continue;
+      }
+      let err_m = abs(d - query_depth) * card_depth_range;
+      if (err_m > depth_bias) {
+        continue;
+      }
+      let depth_w = clamp(1.0 - err_m / max(depth_bias, 1e-4), 0.05, 1.0);
+      let w = wx * wy * depth_w;
+      let raw_ind = textureLoad(t_sc_indirect, c, 0).rgb;
+      irr_acc += max(raw_ind, vec3<f32>(0.0)) * (1.0 / PI) * w;
+      w_acc += w;
+    }
+  }
+  if (w_acc > 1e-5) {
+    return vec4<f32>(irr_acc / w_acc, w_acc);
+  }
+  return vec4<f32>(0.0);
+}
+
+fn sample_lumen_mesh_cards_indirect(
+  mesh_cards_index: u32,
+  world_pos: vec3<f32>,
+  world_normal: vec3<f32>,
+) -> vec4<f32> {
+  let num_mc = arrayLength(&s_mesh_cards);
+  let num_cards = arrayLength(&s_cards);
+  if (mesh_cards_index == SC_INVALID_MESH_CARDS || mesh_cards_index >= num_mc) {
+    return vec4<f32>(0.0);
+  }
+  let mc = s_mesh_cards[mesh_cards_index];
+  let mc_origin = vec3<f32>(mc.rot0_origin_x.w, mc.rot1_origin_y.w, mc.rot2_origin_z.w);
+  let rel = world_pos - mc_origin;
+  let mc_pos = vec3<f32>(
+    dot(mc.rot0_origin_x.xyz, rel),
+    dot(mc.rot1_origin_y.xyz, rel),
+    dot(mc.rot2_origin_z.xyz, rel),
+  );
+  let mc_n_raw = vec3<f32>(
+    dot(mc.rot0_origin_x.xyz, world_normal),
+    dot(mc.rot1_origin_y.xyz, world_normal),
+    dot(mc.rot2_origin_z.xyz, world_normal),
+  );
+  let mc_n_len = length(mc_n_raw);
+  let mc_n = select(vec3<f32>(0.0, 1.0, 0.0), mc_n_raw / mc_n_len, mc_n_len > 1e-5);
+  let axis_w = mc_n * mc_n;
+  let card_offset = mc.meta_lookup01.x;
+  let mostly_two_sided = ((mc.meta_lookup01.y >> 17u) & 1u) != 0u;
+
+  var irr_sum = vec3<f32>(0.0);
+  var w_sum = 0.0;
+  for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+    let comp = select(select(mc_n.z, mc_n.y, axis == 1u), mc_n.x, axis == 0u);
+    let aw = select(select(axis_w.z, axis_w.y, axis == 1u), axis_w.x, axis == 0u);
+    if (aw < 1e-4) {
+      continue;
+    }
+    let dir_idx = axis * 2u + select(0u, 1u, comp >= 0.0);
+    var mask = scf_lookup_mask(mc, dir_idx);
+    while (mask != 0u) {
+      let bit = scf_ctz32(mask);
+      mask = mask & ~(1u << bit);
+      let card_idx = card_offset + bit;
+      if (card_idx >= num_cards) {
+        continue;
+      }
+      let s = sample_lumen_card_indirect_ex(s_cards[card_idx], mc_pos, mostly_two_sided);
+      if (s.w > 1e-5) {
+        let w = aw * s.w;
+        irr_sum += s.rgb * w;
+        w_sum += w;
+      }
+    }
+  }
+  if (w_sum > 1e-5) {
+    return vec4<f32>(irr_sum / w_sum, 1.0);
+  }
+  return vec4<f32>(0.0);
 }
 
 // Unified UE 5.9.0 Hit Lighting shared across Screen Probe HWRT, Reflections HWRT,
@@ -960,7 +1275,7 @@ fn lumen_eval_hit_lighting(
       if (li < light_len) {
         direct += rt_eval_single_hit_light(
           li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-          diffuse_albedo, trans_albedo, f0, surf.roughness, is_foliage, trans_a,
+          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, is_foliage, trans_a,
           max_dist, ray_seed, frame_u, eval_specular, false,
         );
       }
@@ -977,7 +1292,7 @@ fn lumen_eval_hit_lighting(
         if (li < light_len) {
           direct += rt_eval_single_hit_light(
             li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-            diffuse_albedo, trans_albedo, f0, surf.roughness, is_foliage, trans_a,
+            diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, is_foliage, trans_a,
             max_dist, ray_seed, frame_u, eval_specular, true,
           );
         }
@@ -1005,19 +1320,34 @@ fn lumen_eval_hit_lighting(
       if (li < light_len) {
         direct += rt_eval_single_hit_light(
           li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-          diffuse_albedo, trans_albedo, f0, surf.roughness, is_foliage, trans_a,
+          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, is_foliage, trans_a,
           max_dist, ray_seed, frame_u, eval_specular, false,
         );
       }
     }
   }
 
-  // Multi-bounce indirect lighting from Sparse Radiance Cache:
-  // UE 5.9.0: (DiffuseAndSubsurface + 0.45 * F0 * include_rc_spec) * RC.
+  // Multi-bounce indirect lighting (UE 5.9.0 LumenHardwareRayTracingCommon.ush:865-950):
+  //   1. Prefer Sparse Radiance Cache when covered (`rc_mb.a >= 0.5`).
+  //   2. Fall back to Surface Cache `IndirectLighting / PI` for off-screen cached geometry
+  //      where Sparse RC probes are unmarked (`CalculateSurfaceCacheLighting().IndirectLighting`).
+  //   3. Fall back to SkyLight irradiance (`GetHitIndirectIrradiance`) when both RC and Surface
+  //      Cache are uncovered (e.g. off-screen skinned characters or uncaptured far-field meshes).
   let rc_mb = sample_rc_sh_stoch_fast(hit_pos, hit_n, view_dir, min(hit_t * 0.45, 0.75), stoch);
+  var mb_irr = rc_mb.rgb;
+  if (rc_mb.a < 0.5) {
+    let sc_ind = sample_lumen_mesh_cards_indirect(surf.mc_idx, hit_pos, hit_n);
+    let fb_irr = select(
+      lumen_sample_sky(hit_n, 1.0, t_sky_env, s_lin, u_lumen),
+      sc_ind.rgb,
+      sc_ind.w > 0.5,
+    );
+    mb_irr = mix(fb_irr, rc_mb.rgb, saturate(rc_mb.a * 2.0));
+  }
   let diffuse_and_sss = diffuse_albedo + trans_albedo;
-  let spec_mb = select(vec3<f32>(0.0), f0 * 0.45, include_rc_spec);
-  return surf.emissive + direct + (diffuse_and_sss + spec_mb) * rc_mb.rgb;
+  let cc_f_mb = surf.clearcoat.x * 0.04;
+  let spec_mb = select(vec3<f32>(0.0), f0 * (0.45 * (1.0 - cc_f_mb)) + vec3<f32>(cc_f_mb * 0.45), include_rc_spec);
+  return surf.emissive + direct + (diffuse_and_sss * (1.0 - cc_f_mb) + spec_mb) * mb_irr;
 }
 
 // Fast UE 5.8.1 Surface Cache hit evaluation: reads only geometric face normal (1 triangle fetch,

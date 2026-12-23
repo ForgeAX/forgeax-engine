@@ -57,7 +57,7 @@ interface Request {
     readonly promise: Promise<void>;
     evict: boolean;
     resolve(): void;
-    reject(cause: unknown): void;
+    reject(cause: DynamicGeometryError): void;
   };
 }
 function creditFence(request: Request): Promise<unknown> | undefined {
@@ -474,21 +474,20 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
     result: MeshResidencyResponse['result'],
   ): void {
     if (request.release === undefined) return;
-    this.requests.delete(requestId);
-    this.credits.delete(request);
-    this.forgetConsumption(requestId, request);
     const failure = result.ok
       ? result.deviceGeneration === request.session.generation
         ? undefined
         : unavailable('stale release generation')
       : preparationError(result.error);
     if (failure === undefined) {
+      this.requests.delete(requestId);
+      this.credits.delete(request);
+      this.forgetConsumption(requestId, request);
       request.finish(
         err(request.failure ?? unavailable('mesh preparation was cancelled or released')),
       );
       request.release.resolve();
     } else {
-      request.fail(failure);
       request.release.reject(failure);
     }
   }
@@ -502,7 +501,7 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
     if (request === undefined) return Promise.resolve();
     if (request.receiverDisposed) return Promise.resolve();
     if (request.release !== undefined) {
-      if (evict && !request.release.evict) {
+      if (evict && !request.release.evict && request.ended === undefined) {
         request.release.evict = true;
         try {
           request.session.post({
@@ -518,6 +517,7 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
       return request.release.promise;
     }
     if (request.ended !== undefined) return Promise.reject(request.ended);
+    const stage = request.handoff === undefined ? request.readiness : 'reserving';
     request.handoff = undefined;
     if (evict) request.readiness = 'retired';
     this.currentnessRevision = Object.freeze({});
@@ -528,13 +528,30 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
       resolve = done;
       reject = fail;
     });
+    // A failed fence settles the caller but cannot attest physical release.
+    // Keep the credit and retirement obligation until a matching ACK or teardown.
+    const failRelease = (cause: DynamicGeometryError) => {
+      clearTimeout(timer);
+      if (request.ended === undefined) {
+        request.ended = cause;
+        this.currentnessRevision = Object.freeze({});
+        request.fail(cause);
+      }
+      reject(cause);
+    };
     const timer = setTimeout(() => {
-      this.requests.delete(requestId);
-      this.forgetConsumption(requestId, request);
-      this.credits.delete(request);
-      request.ended = unavailable('mesh release fence timed out');
-      request.fail(request.ended);
-      reject(request.ended);
+      failRelease(
+        new DynamicGeometryError(
+          'dynamic-geometry-gpu-not-ready',
+          `mesh release ACK for request ${requestId} (started ${stage})`,
+          'inspect the Render Worker preparation, release and return message before retrying',
+          {
+            actual: 'mesh release fence timed out',
+            revision: request.revision,
+            generation: request.session.generation,
+          },
+        ),
+      );
     }, 30_000);
     request.release = {
       promise,
@@ -543,10 +560,7 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
         clearTimeout(timer);
         resolve();
       },
-      reject: (cause) => {
-        clearTimeout(timer);
-        reject(cause);
-      },
+      reject: failRelease,
     };
     try {
       request.session.post({
@@ -556,9 +570,6 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
         identity: { source: request.session.source, epoch: request.session.epoch },
       });
     } catch (cause) {
-      this.requests.delete(requestId);
-      this.forgetConsumption(requestId, request);
-      this.credits.delete(request);
       request.release.reject(unavailable(cause));
     }
     return promise;

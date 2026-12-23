@@ -34,7 +34,9 @@ use crate::gpu::{
 pub const UI_TILE_SIZE: u32 = 512;
 const SCROLL_CONTENT_LAYER_TAG: u64 = 1u64 << 63;
 const SCROLLBAR_DAMAGE_TAG: u64 = 1u64 << 62;
-const MAX_ATLAS_DIM: u32 = 4096;
+#[path = "compositor_shelf.rs"]
+mod compositor_shelf;
+use compositor_shelf::{shelf_limit, Shelf, MAX_ATLAS_DIM};
 
 pub const DEFAULT_MAX_PROMOTED_LAYERS: usize = 16;
 pub const DEFAULT_DESKTOP_LAYER_VRAM_BUDGET: usize = 32 * 1024 * 1024;
@@ -2231,25 +2233,24 @@ impl<'a> LayeredCompositorRecorder<'a> {
 
         // Shelf-pack multiple dirty tiles/layers (or single tile with filter apron) into <= 4096x4096 batches.
         let mut batches = Vec::new();
-        let mut cur_x = 0u32;
-        let mut cur_y = 0u32;
-        let mut shelf_h = 0u32;
-        let mut max_w = 1u32;
+        let extent = |job: &DirtyJob| {
+            (
+                u32::from(job.alloc_w).clamp(1, MAX_ATLAS_DIM),
+                u32::from(job.alloc_h).clamp(1, MAX_ATLAS_DIM),
+            )
+        };
+        let limit = shelf_limit(dirty_jobs.iter().map(extent));
+        let mut page = Shelf::default();
         let mut cur_copies = Vec::new();
         let mut cur_patches = Vec::new();
         let mut first_batch = true;
 
         for job in dirty_jobs {
-            let jw = u32::from(job.alloc_w.max(1)).min(MAX_ATLAS_DIM);
-            let jh = u32::from(job.alloc_h.max(1)).min(MAX_ATLAS_DIM);
-            if cur_x + jw > MAX_ATLAS_DIM {
-                cur_x = 0;
-                cur_y += shelf_h;
-                shelf_h = 0;
-            }
-            if cur_y + jh > MAX_ATLAS_DIM && !cur_copies.is_empty() {
-                let bh = (cur_y + shelf_h).clamp(1, MAX_ATLAS_DIM) as u16;
-                let bw = max_w.clamp(1, MAX_ATLAS_DIM) as u16;
+            let (jw, jh) = extent(&job);
+            let (ax, ay) = if let Some(origin) = page.place(limit, jw, jh) {
+                origin
+            } else {
+                let (bw, bh) = page.size();
                 let mut plan_chunk = base_plan.clone();
                 if !first_batch {
                     plan_chunk.full_invalidate = false;
@@ -2281,17 +2282,9 @@ impl<'a> LayeredCompositorRecorder<'a> {
                     bitmaps: batch_bitmaps,
                     inline_canvas_textures: self.inline_canvas_textures.clone(),
                 });
-                cur_x = 0;
-                cur_y = 0;
-                shelf_h = 0;
-                max_w = 1;
-            }
-
-            let ax = cur_x;
-            let ay = cur_y;
-            cur_x += jw;
-            shelf_h = shelf_h.max(jh);
-            max_w = max_w.max(cur_x);
+                page = Shelf::default();
+                page.place(limit, jw, jh).expect("patch fits an empty page")
+            };
 
             let pad_u32 = u32::from(job.apron_pad);
             cur_copies.push(CompRasterAtlasCopy {
@@ -2319,8 +2312,7 @@ impl<'a> LayeredCompositorRecorder<'a> {
             });
         }
 
-        let bh = (cur_y + shelf_h).clamp(1, MAX_ATLAS_DIM) as u16;
-        let bw = max_w.clamp(1, MAX_ATLAS_DIM) as u16;
+        let (bw, bh) = page.size();
         let mut final_plan = base_plan;
         if !first_batch {
             final_plan.full_invalidate = false;

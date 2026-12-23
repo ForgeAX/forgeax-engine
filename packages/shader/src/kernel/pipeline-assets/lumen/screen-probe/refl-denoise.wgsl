@@ -12,6 +12,7 @@ __FX_TPL_0__
 @group(0) @binding(8) var out_refl_hist: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(9) var out_refl_meta: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(10) var t_scene_velocity: texture_2d<u32>;
+@group(0) @binding(11) var t_shading_aux: texture_2d<f32>;
 
 const REFL_NEIGHBORHOOD_CLAMP_SCALE: f32 = 1.0;
 
@@ -102,11 +103,30 @@ fn cs_main(
   }
 
   let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
-  let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
-  let roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
+  let has_mr = mr_dims.x > 1 || mr_dims.y > 1;
   let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
   let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-  let wn = lumen_decode_normal(textureLoad(t_normal, np, 0).xyz, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
+  let raw_n4 = textureLoad(t_normal, np, 0);
+  var roughness = clamp(raw_n4.w, 0.04, 1.0);
+  if (has_mr) {
+    let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
+    roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
+    if (u32(max(raw_n4.w, 0.0) + 0.5) == 4u) {
+      let aux_dims = vec2<i32>(textureDimensions(t_shading_aux, 0));
+      if (aux_dims.x > 1 || aux_dims.y > 1) {
+        let aux_p = clamp(vec2<i32>(uv * vec2<f32>(aux_dims)), vec2<i32>(0), aux_dims - vec2<i32>(1));
+        let aux = textureLoad(t_shading_aux, aux_p, 0);
+        if (aux.x > 0.001) {
+          roughness = clamp(aux.y, 0.04, 1.0);
+        }
+      }
+    }
+  }
+  let wn = select(
+    normalize(select(vec3<f32>(0.0, 1.0, 0.0), raw_n4.xyz, dot(raw_n4.xyz, raw_n4.xyz) > 1e-4)),
+    lumen_decode_normal(raw_n4.xyz, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view),
+    has_mr,
+  );
   let depth_uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
   let wp = lumen_reconstruct_world(depth_uv, depth, u_lumen.inv_view_proj);
   let view_vec = wp - u_lumen.cam_pos_maxdist.xyz;
@@ -152,7 +172,19 @@ fn cs_main(
   var surf_hist = vec4<f32>(0.0);
   var surf_frames = 0.0;
   var surf_hit_d = hit_dist;
-  let reproj = lumen_reproject_pixel(depth_uv, depth, t_scene_velocity, u_lumen);
+  var reproj = LumenReprojResult(vec2<f32>(-1.0), false, false);
+  if (has_mr) {
+    reproj = lumen_reproject_pixel(depth_uv, depth, t_scene_velocity, u_lumen);
+  } else {
+    let ndc_curr = vec4<f32>(depth_uv.x * 2.0 - 1.0, (1.0 - depth_uv.y) * 2.0 - 1.0, depth, 1.0);
+    let prev_clip = u_lumen.clip_to_prev_clip * ndc_curr;
+    if (prev_clip.w > 1e-4) {
+      let prev_ndc = prev_clip.xyz / prev_clip.w;
+      let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+      let in_b = prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0;
+      reproj = LumenReprojResult(prev_uv, in_b, false);
+    }
+  }
   if (reproj.valid) {
     let surf_depth_thresh = select(base_surf_thresh, base_surf_thresh * 3.0, reproj.has_obj_vel);
     let hf = reproj.prev_uv * vec2<f32>(dims) - vec2<f32>(0.5);
@@ -178,14 +210,19 @@ fn cs_main(
         let hp_uv = (vec2<f32>(hp) + vec2<f32>(0.5)) / max(vec2<f32>(dims), vec2<f32>(1.0));
         let g_hp = clamp(vec2<i32>(hp_uv * vec2<f32>(geom_dims)), vec2<i32>(0), geom_dims - vec2<i32>(1));
         let pg = textureLoad(t_gi_geom_hist, g_hp, 0);
-        if (pg.z <= 1e-3) {
-          continue;
-        }
-        let prev_n = oct_decode(pg.xy);
-        if (abs(pg.z - expected_prev_dist) >= surf_depth_thresh || dot(wn, prev_n) < 0.7071) {
-          continue;
-        }
         let meta_tap = textureLoad(t_meta_hist, hp, 0);
+        let prev_dist = select(meta_tap.z, pg.z, has_mr);
+        if (prev_dist <= 1e-3) {
+          continue;
+        }
+        let prev_n = select(
+          normalize(select(vec3<f32>(0.0, 1.0, 0.0), pg.xyz, dot(pg.xyz, pg.xyz) > 1e-4)),
+          oct_decode(pg.xy),
+          has_mr,
+        );
+        if (abs(prev_dist - expected_prev_dist) >= surf_depth_thresh || dot(wn, prev_n) < 0.7071) {
+          continue;
+        }
         let h_rgb_corr = min(max(h_tap.rgb, vec3<f32>(0.0)) * prev_pre_exp_corr, vec3<f32>(65000.0));
         let h_ds_corr = refl_rgb_to_ds(h_rgb_corr);
         var h_m2_corr = h_tap.a;
@@ -246,7 +283,13 @@ fn cs_main(
             let hp_uv = (vec2<f32>(hp) + vec2<f32>(0.5)) / max(vec2<f32>(dims), vec2<f32>(1.0));
             let g_hp = clamp(vec2<i32>(hp_uv * vec2<f32>(geom_dims)), vec2<i32>(0), geom_dims - vec2<i32>(1));
             let pg = textureLoad(t_gi_geom_hist, g_hp, 0);
-            if (pg.z <= 1e-3 || dot(wn, oct_decode(pg.xy)) < 0.7071) {
+            let h_prev_dist = select(textureLoad(t_meta_hist, hp, 0).z, pg.z, has_mr);
+            let h_prev_n = select(
+              normalize(select(vec3<f32>(0.0, 1.0, 0.0), pg.xyz, dot(pg.xyz, pg.xyz) > 1e-4)),
+              oct_decode(pg.xy),
+              has_mr,
+            );
+            if (h_prev_dist <= 1e-3 || dot(wn, h_prev_n) < 0.7071) {
               continue;
             }
             let h_rgb_corr = min(max(h_tap.rgb, vec3<f32>(0.0)) * prev_pre_exp_corr, vec3<f32>(65000.0));
@@ -274,7 +317,7 @@ fn cs_main(
 
   if (!surf_valid && !hit_valid) {
     textureStore(out_refl_hist, p, vec4<f32>(curr_rgb, curr_m2));
-    textureStore(out_refl_meta, p, vec4<f32>(0.0, hit_dist, 0.0, 1.0));
+    textureStore(out_refl_meta, p, vec4<f32>(0.0, hit_dist, cam_dist, 1.0));
     return;
   }
 
@@ -310,5 +353,5 @@ fn cs_main(
   let out_hit_d = select(hit_dist, mix(surf_hit_d, hit_dist, alpha), surf_valid);
 
   textureStore(out_refl_hist, p, vec4<f32>(out_rgb, out_m2));
-  textureStore(out_refl_meta, p, vec4<f32>(num_frames, out_hit_d, 0.0, 1.0));
+  textureStore(out_refl_meta, p, vec4<f32>(num_frames, out_hit_d, cam_dist, 1.0));
 }

@@ -869,20 +869,41 @@ const MESH_CLUSTER_LOD_CODEC = {
   version: '1',
 } as const;
 
-function attachClusterLodArtifact(
+const MESH_CLUSTER_LOD_ROOT_CODEC = {
+  name: 'forgeax-cluster-lod-root',
+  version: '1',
+} as const;
+
+function attachClusterLodArtifacts(
   product: Exclude<AssetOutputProduct, Promise<unknown>>,
   clusterLod: Uint8Array | undefined,
+  clusterLodRootPack: Uint8Array | undefined,
 ): Exclude<AssetOutputProduct, Promise<unknown>> {
-  if (!(clusterLod instanceof Uint8Array)) return product;
+  const hasClusterLod = clusterLod instanceof Uint8Array;
+  const hasClusterLodRoot = clusterLodRootPack instanceof Uint8Array;
+  if (!hasClusterLod && !hasClusterLodRoot) return product;
   return {
     ...product,
     artifacts: {
       ...product.artifacts,
-      'cluster-lod.bin': {
-        mediaType: 'application/octet-stream',
-        assetCodec: MESH_CLUSTER_LOD_CODEC,
-        bytes: clusterLod,
-      },
+      ...(hasClusterLod
+        ? {
+            'cluster-lod.bin': {
+              mediaType: 'application/octet-stream',
+              assetCodec: MESH_CLUSTER_LOD_CODEC,
+              bytes: clusterLod,
+            },
+          }
+        : {}),
+      ...(hasClusterLodRoot
+        ? {
+            'cluster-lod-root.bin': {
+              mediaType: 'application/octet-stream',
+              assetCodec: MESH_CLUSTER_LOD_ROOT_CODEC,
+              bytes: clusterLodRootPack,
+            },
+          }
+        : {}),
     },
   };
 }
@@ -893,18 +914,31 @@ function meshProducer(
 ): AssetOutputProducer {
   return createSafeProducer('mesh', version, (input) => {
     if (input.asset.kind !== 'mesh') return produceGeometry(input);
-    const { clusterLod, distanceField } = input.asset;
-    if (distanceField === undefined && clusterLod === undefined) return produceGeometry(input);
-    const { clusterLod: _cl, distanceField: _df, ...baseMesh } = input.asset;
+    const { clusterLod, clusterLodRootPack, distanceField } = input.asset;
+    if (
+      distanceField === undefined &&
+      clusterLod === undefined &&
+      clusterLodRootPack === undefined
+    ) {
+      return produceGeometry(input);
+    }
+    const {
+      clusterLod: _cl,
+      clusterLodRootPack: _clr,
+      distanceField: _df,
+      ...baseMesh
+    } = input.asset;
     if (distanceField === undefined) {
       const baseProduct = produceGeometry({ ...input, asset: baseMesh });
       return baseProduct instanceof Promise
-        ? baseProduct.then((resolved) => attachClusterLodArtifact(resolved, clusterLod))
-        : attachClusterLodArtifact(baseProduct, clusterLod);
+        ? baseProduct.then((resolved) =>
+            attachClusterLodArtifacts(resolved, clusterLod, clusterLodRootPack),
+          )
+        : attachClusterLodArtifacts(baseProduct, clusterLod, clusterLodRootPack);
     }
     return encodeMeshDistanceFieldProduct(input.asset).then(async (attached) => {
       const product = await produceGeometry({ ...input, asset: baseMesh });
-      return attachClusterLodArtifact(
+      return attachClusterLodArtifacts(
         {
           ...product,
           payload: {
@@ -914,6 +948,7 @@ function meshProducer(
           artifacts: { ...product.artifacts, ...attached?.artifacts },
         },
         clusterLod,
+        clusterLodRootPack,
       );
     });
   });

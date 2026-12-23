@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { PIPELINE_WGSL_ASSETS } from '../../kernel/pipeline-wgsl-assets.js';
-import { computeAtmosphereHeightFogContribution } from '../atmosphere-height-fog.js';
+import {
+  computeAtmosphereHeightFogContribution,
+  computeAtmosphereSkyMeanRadiance,
+} from '../atmosphere-height-fog.js';
+import { resolveFroxelAmbientSkyInscatter } from '../features/froxel-volumetric-fog-feature.js';
 import { writeFogUniform } from '../shared-shaders.js';
 import type { KernelStandardAtmosphereAerialInput } from '../types.js';
 
@@ -106,5 +110,81 @@ describe('UE 5.8.1 atmospheric height-fog parity & PCSS sub-texel filtering', ()
       expect(wgsl).toContain('let phase_p = fract(tap_pos)');
       expect(wgsl).toContain('pixel_xy: vec2<f32>');
     }
+  });
+
+  it('resolves UE 5.9 VolumetricFog ambient sky inscatter for physical Atmosphere + Skylight and zeros when Skylight is absent', () => {
+    const middayAerial: KernelStandardAtmosphereAerialInput = {
+      ...EARTH_AERIAL_BASE,
+      sunDirection: [0.0, Math.SQRT1_2, -Math.SQRT1_2],
+      aerialPerspectiveDistanceScale: 0,
+      skyAtmosphereAffectsHeightFog: false,
+    };
+    const skyMean = computeAtmosphereSkyMeanRadiance(middayAerial);
+    expect(skyMean[0]).toBeGreaterThan(0);
+    expect(skyMean[2]).toBeGreaterThan(skyMean[0]);
+    expect(computeAtmosphereSkyMeanRadiance(undefined)).toEqual([0, 0, 0]);
+    expect(computeAtmosphereSkyMeanRadiance({ ...middayAerial, sunIntensity: 0 })).toEqual([
+      0, 0, 0,
+    ]);
+
+    // 1. Non-Atmosphere legacy hemisphere Skylight keeps exact existing scaling.
+    const legacy = resolveFroxelAmbientSkyInscatter({
+      skylight: { skyColor: [0.4, 0.6, 0.8], groundColor: [0.2, 0.2, 0.2], intensity: 2.0 },
+    });
+    expect(legacy[0]).toBeCloseTo((0.3 * 2.0) / (4 * Math.PI), 6);
+    expect(legacy[1]).toBeCloseTo((0.4 * 2.0) / (4 * Math.PI), 6);
+    expect(legacy[2]).toBeCloseTo((0.5 * 2.0) / (4 * Math.PI), 6);
+
+    // 2. Physical Atmosphere + active Skylight (skylight zeroed as DARK, pre-SH cold frame):
+    // falls back to analytic distant sky radiance tinted by Skylight color * intensity.
+    const dark = { skyColor: [0, 0, 0] as const, groundColor: [0, 0, 0] as const, intensity: 0 };
+    const atmoAnalytic = resolveFroxelAmbientSkyInscatter({
+      skylight: dark,
+      envCubeSource: 'physical-atmosphere',
+      envCubeIntensity: 1.5,
+      envCubeTint: [0.5, 0.75, 1.0],
+      atmosphereAerial: middayAerial,
+    });
+    expect(atmoAnalytic[0]).toBeCloseTo(skyMean[0] * 0.5 * 1.5, 6);
+    expect(atmoAnalytic[1]).toBeCloseTo(skyMean[1] * 0.75 * 1.5, 6);
+    expect(atmoAnalytic[2]).toBeCloseTo(skyMean[2] * 1.0 * 1.5, 6);
+    expect(atmoAnalytic[2]).toBeGreaterThan(atmoAnalytic[0]);
+
+    // 3. Physical Atmosphere / equirect with live SkyShPolynomial: restores exact L0 DC (w + z2/3).
+    const sh = new Float32Array(28);
+    sh[3] = 0.2;
+    sh[7] = 0.35;
+    sh[11] = 0.6;
+    sh[14] = 0.06; // 3 * L20_r -> +0.02
+    sh[18] = 0.09; // 3 * L20_g -> +0.03
+    sh[22] = 0.12; // 3 * L20_b -> +0.04
+    const atmoSh = resolveFroxelAmbientSkyInscatter({
+      skylight: dark,
+      envCubeSource: 'physical-atmosphere',
+      envCubeIntensity: 2.0,
+      envCubeTint: [0.5, 0.5, 0.5], // already baked into envSkySh capture
+      envSkySh: sh,
+      atmosphereAerial: middayAerial,
+    });
+    expect(atmoSh[0]).toBeCloseTo(0.22 * 2.0, 6);
+    expect(atmoSh[1]).toBeCloseTo(0.38 * 2.0, 6);
+    expect(atmoSh[2]).toBeCloseTo(0.64 * 2.0, 6);
+
+    // 4. Atmosphere present, Skylight absent or intensity === 0 -> strictly zero.
+    expect(
+      resolveFroxelAmbientSkyInscatter({
+        skylight: dark,
+        envCubeSource: 'physical-atmosphere',
+        envCubeIntensity: 0,
+        envSkySh: sh,
+        atmosphereAerial: middayAerial,
+      }),
+    ).toEqual([0, 0, 0]);
+    expect(
+      resolveFroxelAmbientSkyInscatter({
+        skylight: dark,
+        atmosphereAerial: middayAerial,
+      }),
+    ).toEqual([0, 0, 0]);
   });
 });

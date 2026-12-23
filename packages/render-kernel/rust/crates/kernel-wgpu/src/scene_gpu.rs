@@ -36,7 +36,8 @@ pub use scene_gpu_layouts::{
     MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING, MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
     MESH_SCENE_PROBE_PMREM_ARRAY_BINDING, MESH_SCENE_PROBE_TABLE_BINDING,
     MESH_SCENE_SHADOW_POINT_BINDING, MESH_SCENE_SHADOW_SPOT_BINDING, MESH_SCENE_SSAO_MASK_BINDING,
-    MESH_SCENE_SSR_HISTORY_BINDING, PLANAR_REFLECTION_UNIFORM_BYTES,
+    MESH_SCENE_SSR_HISTORY_BINDING, MESH_SCENE_VOLUMETRIC_FOG_BINDING,
+    PLANAR_REFLECTION_UNIFORM_BYTES,
     REFLECTION_PROBE_TABLE_UNIFORM_BYTES, SCENE_4BGL_MIN_FRAGMENT_SSBOS,
     SCENE_4BGL_MIN_VERTEX_SSBOS, SCENE_LIGHT_STRIDE_BYTES, SCENE_OBJECT_STRIDE_BYTES,
     SKYLIGHT_UNIFORM_BYTES, SKY_SH_UNIFORM_BYTES, VIEW_UNIFORM_ENV_SKY_SH_OFFSET,
@@ -457,7 +458,7 @@ pub struct Scene4BglState {
     /// Present when the mesh-scene layout carries the extended-lighting bindings.
     extended: Option<SceneExtendedLighting>,
     shadow_mesh_scene_bgs: Vec<wgpu::BindGroup>,
-    shadow_bg_by_handle: HashMap<[u32; 9], usize>,
+    shadow_bg_by_handle: HashMap<[u32; 10], usize>,
     default_storage_buf: wgpu::Buffer,
     custom_mat_layouts: Vec<(wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     custom_mat_layout_by_key: HashMap<String, usize>,
@@ -1231,6 +1232,7 @@ impl Scene4BglState {
             &default_planar_reflection_view,
             &default_planar_reflection_buf,
             &instance_payload_buf,
+            &default_white_3d_view,
         );
 
         let instance_rows_cap = 1024usize;
@@ -1441,6 +1443,7 @@ impl Scene4BglState {
         planar_reflection_view: &wgpu::TextureView,
         planar_reflection_buf: &wgpu::Buffer,
         instance_payload_buf: &wgpu::Buffer,
+        volumetric_fog_3d_view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let mut entries = vec![
             wgpu::BindGroupEntry {
@@ -1551,6 +1554,12 @@ impl Scene4BglState {
                 resource: instance_payload_buf.as_entire_binding(),
             },
         ]);
+        if forward_extras {
+            entries.push(wgpu::BindGroupEntry {
+                binding: MESH_SCENE_VOLUMETRIC_FOG_BINDING,
+                resource: wgpu::BindingResource::TextureView(volumetric_fog_3d_view),
+            });
+        }
         if let Some(raw) = raw_shadow_sampler {
             entries.push(wgpu::BindGroupEntry {
                 binding: scene_gpu_layouts::MESH_SCENE_RAW_SHADOW_BINDING,
@@ -1909,6 +1918,7 @@ impl Scene4BglState {
             planar_tex,
             planar_ubo,
             &self.instance_payload_buf,
+            &self.default_white_3d_view,
         );
         self.invalidate_shadow_bgs();
     }
@@ -1926,6 +1936,7 @@ impl Scene4BglState {
         shadow_spot_view: Option<&wgpu::TextureView>,
         shadow_point_view: Option<&wgpu::TextureView>,
         planar_reflection_view: Option<&wgpu::TextureView>,
+        volumetric_fog_3d_view: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         let probe_pmrem = self
             .reflection_probe_pmrem_view
@@ -1985,6 +1996,7 @@ impl Scene4BglState {
             planar_tex,
             planar_ubo,
             &self.instance_payload_buf,
+            volumetric_fog_3d_view.unwrap_or(&self.default_white_3d_view),
         )
     }
 
@@ -2029,6 +2041,8 @@ impl Scene4BglState {
             None,
             0,
             None,
+            0,
+            None,
         )
     }
 
@@ -2054,6 +2068,8 @@ impl Scene4BglState {
         shadow_point_view: Option<&wgpu::TextureView>,
         planar_refl_handle: u32,
         planar_refl_view: Option<&wgpu::TextureView>,
+        volumetric_fog_handle: u32,
+        volumetric_fog_view: Option<&wgpu::TextureView>,
     ) -> usize {
         let key = [
             shadow_handle,
@@ -2065,6 +2081,7 @@ impl Scene4BglState {
             shadow_spot_handle,
             shadow_point_handle,
             planar_refl_handle,
+            volumetric_fog_handle,
         ];
         if let Some(&idx) = self.shadow_bg_by_handle.get(&key) {
             return idx;
@@ -2083,6 +2100,7 @@ impl Scene4BglState {
             shadow_spot_view,
             shadow_point_view,
             planar_refl_view,
+            volumetric_fog_view,
         );
         let idx = self.shadow_mesh_scene_bgs.len();
         self.shadow_mesh_scene_bgs.push(bg);

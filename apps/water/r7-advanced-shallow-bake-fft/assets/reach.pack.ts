@@ -21,12 +21,15 @@ import {
   type WaterBodySource,
 } from '@forgeax/engine/types';
 import {
-  buildWaterMaterialFamily,
   buildWaterPackOutputs,
-  type WaterMaterialFamilyKey,
-  waterMaterialFamilySlots,
+  createWaterMaterialAsset,
+  type WaterMaterialKind,
+  type WaterSurfaceNumericParameters,
 } from '@forgeax/engine/water';
-import { WATER_CONTENT_PACKAGE_IDS, WaterContent } from '@forgeax/engine/water/content';
+import {
+  WATER_CONTENT_TEXTURE_BINDINGS,
+  waterContentMaterialSlots,
+} from '@forgeax/engine/water/content';
 import { presentationGuid } from '../../presentation-identity';
 import { terrainPresentation } from '../../terrain-presentation';
 import { WATER_R7_PACKAGE } from '../src/identity';
@@ -74,8 +77,7 @@ export default definePack({
   name: 'Water R7 Reach',
   build: async ({ packageId, readByGuid }) => {
     const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));
-    const zoneGuid = guid('zone/reach'),
-      family = { guids: WaterContent.materials };
+    const zoneGuid = guid('zone/reach');
     const square = [point(0, -13, -15), point(1, 13, -15), point(2, 13, 15), point(3, -13, 15)];
     const body = (type: 'lake' | 'river' | 'ocean', name: string): WaterBodySource => ({
       kind: 'water-body',
@@ -83,11 +85,9 @@ export default definePack({
       zoneGuid,
       baseHeightM: 0,
       overlapPriority: 1,
-      maxWaveHeightM: 1.5,
       shapeDilationM: 0.5,
-      ...waterMaterialFamilySlots(family, type),
+      ...waterContentMaterialSlots(type),
       surfaceMaterialGuid: guid(`material/water/${name}`),
-      lodMaterialGuid: guid(`material/water/${name}`),
       flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
       spline: {
         closed: type !== 'river',
@@ -103,7 +103,9 @@ export default definePack({
       collision:
         type === 'river'
           ? { type: 'river-prism', enabled: false }
-          : { type: 'polygon', enabled: false },
+          : type === 'ocean'
+            ? { type: 'box', enabled: false }
+            : { type: 'polygon', enabled: false },
       queryFootprint: [
         [-13, -15],
         [13, -15],
@@ -178,54 +180,17 @@ export default definePack({
       normalRtFormat: 'rgba16float',
       gridMesh: null,
     };
-    const stockWaterFamily = buildWaterMaterialFamily(
-      WATER_CONTENT_PACKAGE_IDS.water,
-      'material/water',
-      {
-        waterNormalTexture: {
-          texture: WaterContent.textures.normal,
-          sampler: WaterContent.sampler,
-        },
-        waterFlowTexture: {
-          texture: WaterContent.textures['river-diffuse'],
-          sampler: WaterContent.sampler,
-        },
-        waterFlowNormalTexture: {
-          texture: WaterContent.textures['river-normal'],
-          sampler: WaterContent.sampler,
-        },
-        waterFoamTexture: {
-          texture: WaterContent.textures.foam,
-          sampler: WaterContent.sampler,
-        },
-        waterFoamNormalTexture: {
-          texture: WaterContent.textures['foam-normal'],
-          sampler: WaterContent.sampler,
-        },
-        waterNoiseTexture: {
-          texture: WaterContent.textures.noise,
-          sampler: WaterContent.sampler,
-        },
-        waterVolumeNoiseTexture: {
-          texture: WaterContent.textures['volume-noise'],
-          sampler: WaterContent.sampler,
-        },
-      },
-    );
     const deriveStockWater = (
-      key: WaterMaterialFamilyKey,
+      key: WaterMaterialKind,
       values?: Readonly<Record<string, MaterialValue>>,
       staticSwitches?: MaterialStaticSwitches,
     ): MaterialAsset => {
-      const base = stockWaterFamily.outputs[`material/water/${key}`];
-      if (base === undefined) throw new Error(`Missing stock water material ${key}`);
-      return {
-        ...base,
-        ...(staticSwitches === undefined
-          ? {}
-          : { staticSwitches: { ...base.staticSwitches, ...staticSwitches } }),
-        ...(values === undefined ? {} : { values: { ...base.values, ...values } }),
-      };
+      const base = createWaterMaterialAsset({
+        kind: key,
+        textures: WATER_CONTENT_TEXTURE_BINDINGS,
+        staticSwitches,
+      });
+      return values === undefined ? base : { ...base, values: { ...base.values, ...values } };
     };
     const materials: Record<string, MaterialAsset> = Object.fromEntries(
       (
@@ -243,25 +208,13 @@ export default definePack({
         deriveStockWater(
           name.startsWith('river') ? 'river' : name.startsWith('ocean') ? 'ocean' : 'lake',
           {
-            absorptionPerM: [0.22, 0.075, 0.045],
-            scatteringPerM: [0.025, 0.055, 0.065],
-            roughness: 0.065,
-            fresnelRoughness: 0.12,
-            waterAlbedo: [0.55, 0.85, 0.82],
-            specular: 0.35,
-            refractionPixelNormalStrength: 1.005,
-            distantRefractionPixelNormalStrength: 1.001,
-            foamRoughness: 0.45,
-            oceanPatchDomainM: 16,
-            oceanPatchNormalStrength: 1,
-          },
+            waterRoughness: 0.065,
+            waterSpecular: 0.35,
+          } satisfies Partial<WaterSurfaceNumericParameters> as Readonly<Record<string, MaterialValue>>,
           {
-            waterWaves: false,
-            waterFlowmap: false,
-            waterNormalTexture: false,
+            waterBakedSimulation: name === 'river' || name === 'river-fft',
+            waterFluidSimulation: name === 'shallow',
             waterOceanPatch: name === 'ocean-active' || name === 'river-fft',
-            waterOceanDisplacement: name === 'ocean-active',
-            waterDynamicBoundsClip: false,
           },
         ),
       ]),

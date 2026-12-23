@@ -5,13 +5,16 @@
 import { quat } from '@forgeax/engine-math';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { Camera, DirectionalLight, perspective } from '@forgeax/engine-render';
+import { Transform } from '@forgeax/engine-scene';
 import {
-  Transform,
+  appendImpulseRows,
+  ShallowWaterSettings,
+  WATER_SHALLOW_WATER_SETTINGS_RESOURCE,
   WaterBodyInstance,
+  WaterFluidImpulseStream,
   WaterFluidSimulation,
   WaterZoneInstance,
-} from '@forgeax/engine-scene';
-import { WATER_SYSTEM_RESOURCE, type WaterSystem } from '@forgeax/engine-water';
+} from '@forgeax/engine-water';
 import { waterTiersGuid } from './water-tiers.identity';
 
 export const waterTiersPlugin: Plugin = {
@@ -21,6 +24,12 @@ export const waterTiersPlugin: Plugin = {
     const world = ctx.world;
     const assets = ctx.assets;
     if (assets === undefined) throw Error('Missing runtime asset owner');
+    world.insertResource(
+      WATER_SHALLOW_WATER_SETTINGS_RESOURCE,
+      new ShallowWaterSettings({
+        shallowWaterSimParameters: { worldGridSizeM: 20, resolutionMaxAxis: 64 },
+      }),
+    );
     world
       .spawn({
         component: DirectionalLight,
@@ -57,6 +66,7 @@ export const waterTiersPlugin: Plugin = {
       assets.load(waterTiersGuid('body'), 'water-body'),
       assets.load(waterTiersGuid('fluid/ripple'), 'water-simulation-recipe'),
     ]).then(([zone, bodyAsset, recipe]) => {
+      const recipeHandle = recipe.unwrap();
       const origin = () => ({ component: Transform, data: { pos: new Float32Array([0, 0, 0]) } });
       world
         .spawn(origin(), { component: WaterZoneInstance, data: { zone: zone.unwrap() } })
@@ -65,14 +75,25 @@ export const waterTiersPlugin: Plugin = {
         .spawn(origin(), { component: WaterBodyInstance, data: { body: bodyAsset.unwrap() } })
         .unwrap();
       const simulation = world
-        .spawn(origin(), {
-          component: WaterFluidSimulation,
-          data: {
-            recipe: recipe.unwrap(),
-            body,
-            waveFoamCenterM: new Float32Array([0, 0, 0]),
+        .spawn(
+          origin(),
+          {
+            component: WaterFluidSimulation,
+            data: {
+              recipe: recipeHandle,
+              body,
+              enabled: true,
+              resetRevision: 0,
+            },
           },
-        })
+          {
+            component: WaterFluidImpulseStream,
+            data: {
+              sequence: 0,
+              rows: [],
+            },
+          },
+        )
         .unwrap();
       // Gameplay asks for a restart every two seconds; the timer ends with the World.
       let resetRevision = 0;
@@ -80,6 +101,9 @@ export const waterTiersPlugin: Plugin = {
         let written = false;
         try {
           written = world.set(simulation, WaterFluidSimulation, {
+            recipe: recipeHandle,
+            body,
+            enabled: true,
             resetRevision: ++resetRevision,
           }).ok;
         } catch {
@@ -90,17 +114,27 @@ export const waterTiersPlugin: Plugin = {
       // Gameplay drops something into the water twice a second, on its own World.
       const drops = setInterval(() => {
         try {
-          if (!world.hasResource(WATER_SYSTEM_RESOURCE)) return;
-          world
-            .getResource<WaterSystem>(WATER_SYSTEM_RESOURCE)
-            .fluid.enqueueImpulse(`scene-entity:${simulation}`, {
+          if (!world.hasComponent(simulation, WaterFluidImpulseStream)) {
+            clearInterval(drops);
+            return;
+          }
+          const existing = world.get(simulation, WaterFluidImpulseStream);
+          if (!existing.ok) return;
+          const currentSeq = Number(existing.value.sequence) >>> 0;
+          const nextRows = appendImpulseRows(existing.value.rows, [
+            {
               kind: 'direct',
-              positionM: [0, 0, 0],
+              positionM: { x: 0, y: 0, z: 0 },
+              velocityMps: { x: 0, y: -2, z: 0 },
               radiusM: 0.5,
-              heightDeltaM: 0.05,
-              lifetimeSeconds: 0,
-              foamStrength: 0,
-            });
+              lifetimeSeconds: 0.35,
+              startOffsetSeconds: 0,
+            },
+          ]);
+          world.set(simulation, WaterFluidImpulseStream, {
+            sequence: (currentSeq + 1) >>> 0,
+            rows: Array.from(nextRows),
+          });
         } catch {
           clearInterval(drops);
         }

@@ -1,0 +1,30 @@
+[package]
+name = "forgeax-wechat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+render-wasm = { path = ".." }
+forgeax-ui-blitz = { path = "../../ui-blitz", features = ["gpu-wgpu"] }
+forgeax-render-kernel-wgpu = { path = "../../render-kernel/rust/crates/kernel-wgpu", features = ["vello-gpu"] }
+wasm-bindgen = "=0.2.129"
+
+[patch.crates-io]
+naga = { path = "../../../third_party/wgpu/naga" }
+wgpu = { path = "../../../third_party/wgpu/wgpu" }
+vello_common = { path = "../../ui-blitz/vendor/vello_common" }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = "debuginfo"
+
+[profile.release.package.vello_common]
+opt-level = 3

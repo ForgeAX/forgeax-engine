@@ -1,7 +1,11 @@
 import { defineSystem } from '@forgeax/engine/ecs';
 import {
+  appendImpulseRows,
+  SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M,
+  type ShallowWaterStreamImpactInput,
   WATER_SYSTEM_RESOURCE,
-  type WaterFluidImpulse,
+  WaterFluidImpulseStream,
+  WaterFluidSimulation,
   WaterQueryFlags,
   type WaterSystem,
 } from '@forgeax/engine/water';
@@ -26,11 +30,9 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine/render';
-import { waterSceneSnapshot } from '@forgeax/engine/water/scene';
 import {
   sceneEntity,
   Transform,
-  WaterFluidSimulation,
   worldResolveSceneEntity,
 } from '@forgeax/engine/scene';
 import { err, ok } from '@forgeax/engine/types';
@@ -42,6 +44,8 @@ import { arrangeWaterSettings, waterQualityControl } from '../../settings-panel'
 import { waterStageNavigation } from '../../stage-catalog';
 import { BASIN_CENTERS, BASINS, type Basin, fluidRecipe, WATER_R6_PACKAGE } from './identity';
 import { appWater } from '@forgeax/engine/water/app';
+
+const STREAM_ROW = 10;
 import './style.css';
 import '../../settings-panel.css';
 
@@ -251,8 +255,8 @@ async function main() {
   const updateWaveCenters = () => {
     for (const basin of chosen())
       report(
-        world.set(basin.simulation, WaterFluidSimulation, {
-          waveFoamCenterM: waveCenter(basin.key),
+        world.set(basin.simulation, Transform, {
+          pos: waveCenter(basin.key),
         }),
       );
   };
@@ -262,20 +266,29 @@ async function main() {
       const x = atPhase === undefined ? Number(input('force-x').value) : Math.cos(atPhase) * 6;
       const z =
         offsetZ + (atPhase === undefined ? Number(input('force-z').value) : Math.sin(atPhase) * 4);
-      const force: WaterFluidImpulse = {
+      const posX = BASIN_CENTERS[basin.key] + x;
+      const impact: ShallowWaterStreamImpactInput = {
         kind: 'direct',
-        positionM: [BASIN_CENTERS[basin.key] + x, 0, z],
+        positionM: { x: posX, y: 0, z },
+        velocityMps: { x: 0, y: -(strength ?? Number(input('height').value)) * 4, z: 0 },
         radiusM: Number(input('radius').value),
-        heightDeltaM: strength ?? Number(input('height').value),
-        lifetimeSeconds: 0,
-        foamStrength: Number(input('foam-force').value),
+        lifetimeSeconds: 0.25,
       };
-      const result = water().fluid.enqueueImpulse(instanceId(basin.simulation), force);
-      report(result, `冲击 ${result.ok ? result.value : '--'}`);
-      results.push(result);
-      world
-        .set(basin.injector, Transform, { pos: [force.positionM[0], 0.65, force.positionM[2]] })
-        .unwrap();
+      const current = world.hasComponent(basin.simulation, WaterFluidImpulseStream)
+        ? world.get(basin.simulation, WaterFluidImpulseStream).unwrap()
+        : { sequence: 0, rows: new Float32Array(0) };
+      const nextSeq = (current.sequence + 1) >>> 0;
+      const nextRows = Array.from(appendImpulseRows(current.rows, [impact]));
+      const result = world.hasComponent(basin.simulation, WaterFluidImpulseStream)
+        ? world.set(basin.simulation, WaterFluidImpulseStream, { sequence: nextSeq, rows: nextRows })
+        : world.addComponent(basin.simulation, {
+            component: WaterFluidImpulseStream,
+            data: { sequence: nextSeq, rows: nextRows },
+          });
+      const out = result.ok ? ok(nextSeq) : result;
+      report(out, `冲击 ${out.ok ? out.value : '--'}`);
+      results.push(out);
+      world.set(basin.injector, Transform, { pos: [posX, 0.65, z] }).unwrap();
     }
     return results;
   };
@@ -300,36 +313,46 @@ async function main() {
     phase,
     selectedView,
     cameraPose: { eye, target },
-    instances: world.hasResource(WATER_SYSTEM_RESOURCE) ? water().fluid.inspect() : {},
+    instances: Object.fromEntries(basins.map((b) => [instanceId(b.simulation), world.get(b.simulation, WaterFluidSimulation).unwrap()])),
     basins: basins.map((basin) => ({
       ...basin,
       component: world.get(basin.simulation, WaterFluidSimulation).unwrap(),
       recipeSource: assets.read(basin.recipe),
-      bodySnapshot: waterSceneSnapshot(world, basin.body),
+      bodySnapshot: (world.hasResource(WATER_SYSTEM_RESOURCE) ? water().snapshot(`scene-entity:${basin.body}`) : undefined),
     })),
     renderer: app.renderer.inspect(),
     trace,
   });
   const refresh = () => {
     if (!world.hasResource(WATER_SYSTEM_RESOURCE)) return;
-    const states = water().fluid.inspect(),
-      values = basins.map((basin) => states[instanceId(basin.simulation)]);
+    const values = basins.map((basin) => {
+      const sim = world.get(basin.simulation, WaterFluidSimulation).unwrap();
+      const stream = world.hasComponent(basin.simulation, WaterFluidImpulseStream)
+        ? world.get(basin.simulation, WaterFluidImpulseStream).unwrap()
+        : undefined;
+      return {
+        enabled: sim.enabled,
+        resetRevision: sim.resetRevision,
+        sequence: stream?.sequence ?? 0,
+        queuedImpulses: stream ? Math.floor(stream.rows.length / STREAM_ROW) : 0,
+      };
+    });
     node('completed').textContent = String(completedFrames);
     node('steps').textContent = values
-      .map((value) => (value?.kind === 'active' ? value.fixedStep : '--'))
+      .map((value) => (value.enabled ? completedFrames : '--'))
       .join(' / ');
     node('generation').textContent = values
-      .map((value) => value?.simulationGeneration ?? '--')
+      .map((value) => value.resetRevision)
       .join(' / ');
-    node('queue').textContent = values.map((value) => value?.queuedImpulses ?? '--').join(' / ');
+    node('queue').textContent = values.map((value) => value.queuedImpulses).join(' / ');
     node('roles').textContent = values
       .map(
         (value, index) =>
-          `${index === 0 ? 'L' : 'R'} ${value?.kind ?? '--'}${value?.kind === 'active' ? ` · step ${value.fixedStep} · gen ${value.simulationGeneration}` : ''}`,
+          `${index === 0 ? 'L' : 'R'} ${value.enabled ? `active · seq ${value.sequence} · rev ${value.resetRevision}` : 'disabled'}`,
       )
       .join('\n');
     const cpu = basins.map((basin) => {
-      const snapshot = waterSceneSnapshot(world, basin.body);
+      const snapshot = (world.hasResource(WATER_SYSTEM_RESOURCE) ? water().snapshot(`scene-entity:${basin.body}`) : undefined);
       if (!snapshot) return '--';
       const result = water().queryBody(snapshot.guid, {
         positionM: [BASIN_CENTERS[basin.key] - 5, 0, 0],
@@ -506,8 +529,8 @@ async function main() {
           if (waveFollow)
             for (const basin of chosen())
               world
-                .set(basin.simulation, WaterFluidSimulation, {
-                  waveFoamCenterM: waveCenter(
+                .set(basin.simulation, Transform, {
+                  pos: waveCenter(
                     basin.key,
                     Number(input('wave-x').value) + Math.cos(phase * 0.35) * 4,
                     Number(input('wave-z').value) + Math.sin(phase * 0.35) * 3,
@@ -520,10 +543,9 @@ async function main() {
                 x = requireDemoValue(center[0], 'accepted authored scene member'),
                 z = requireDemoValue(center[2], 'accepted authored scene member');
               const source = assets.read(basin.recipe);
-              if (!source.ok || source.value.system !== 'fluid-simulation') continue;
-              const extent = source.value.gridExtentM,
-                halfX = extent[0] / 2,
-                halfZ = extent[1] / 2;
+              if (!source.ok || source.value.system !== 'water-advanced') continue;
+              const halfX = SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M / 2,
+                halfZ = SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M / 2;
               const corners = [
                 vec3.create(x - halfX, 0.04, z - halfZ),
                 vec3.create(x + halfX, 0.04, z - halfZ),
@@ -537,41 +559,6 @@ async function main() {
                   basin.key === 'ripple' ? [0.25, 0.8, 0.85, 1] : [1, 0.8, 0.2, 1],
                 );
               });
-              if (source.value.foamEnabled) {
-                const wave = world
-                    .get(basin.simulation, WaterFluidSimulation)
-                    .unwrap().waveFoamCenterM,
-                  half = source.value.waveFoam.gridExtentM / 2;
-                const bounds = [
-                  vec3.create(
-                    requireDemoValue(wave[0], 'accepted authored scene member') - half,
-                    0.08,
-                    requireDemoValue(wave[2], 'accepted authored scene member') - half,
-                  ),
-                  vec3.create(
-                    requireDemoValue(wave[0], 'accepted authored scene member') + half,
-                    0.08,
-                    requireDemoValue(wave[2], 'accepted authored scene member') - half,
-                  ),
-                  vec3.create(
-                    requireDemoValue(wave[0], 'accepted authored scene member') + half,
-                    0.08,
-                    requireDemoValue(wave[2], 'accepted authored scene member') + half,
-                  ),
-                  vec3.create(
-                    requireDemoValue(wave[0], 'accepted authored scene member') - half,
-                    0.08,
-                    requireDemoValue(wave[2], 'accepted authored scene member') + half,
-                  ),
-                ];
-                bounds.forEach((value, index) => {
-                  requireDemoValue(app.debugDraw, 'accepted authored scene member').line(
-                    value,
-                    requireDemoValue(bounds[(index + 1) % 4], 'accepted authored scene member'),
-                    [0.9, 0.35, 0.6, 1],
-                  );
-                });
-              }
             }
         },
       }),
@@ -607,7 +594,7 @@ async function main() {
           node('live-dot').classList.add('active');
           refresh();
           lastRefresh = now;
-          trace.push({ receipt, states: water().fluid.inspect() });
+          trace.push({ receipt, states: Object.fromEntries(basins.map((b) => [instanceId(b.simulation), world.get(b.simulation, WaterFluidSimulation).unwrap()])) });
           if (trace.length > 120) trace.shift();
         }
       })

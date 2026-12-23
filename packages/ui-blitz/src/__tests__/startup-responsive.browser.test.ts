@@ -283,7 +283,7 @@ it.each([
           ui.input.pointer({ phase, pointerId: 1, pointerType: 'mouse', ...point });
     }
   };
-  now = 15000;
+  now = 60000;
   for (const { startup, gameRoot, control } of instances) {
     startup.visibilityChanged();
     expect(gameRoot.inert).toBe(true);

@@ -92,6 +92,7 @@ import {
   extractDefineImportPath,
   loadEngineShaderEntries,
   loadPackageMaterialShaderEntries,
+  waterShaderSrcDir,
 } from './engine-inputs/load-engine-shader-entries.js';
 import { throwAuthoredMaterialError } from './engine-inputs/prepare-engine-shader-source.js';
 
@@ -2380,10 +2381,15 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
   try {
     engineShaderRoots = options.engineShaderRoots ?? [
       resolveEngineShaderSrcDir(),
+      waterShaderSrcDir(),
       resolve(process.cwd(), 'packages/shader/src'),
+      resolve(process.cwd(), 'packages/water/src/shaders'),
     ];
   } catch {
-    engineShaderRoots = [resolve(process.cwd(), 'packages/shader/src')];
+    engineShaderRoots = [
+      resolve(process.cwd(), 'packages/shader/src'),
+      resolve(process.cwd(), 'packages/water/src/shaders'),
+    ];
   }
   const getEngineImports = (): Record<string, string> =>
     (wantEngineEntries === false || loadedSharedEngineManifestPath !== null
@@ -3170,7 +3176,9 @@ function isEngineShaderPath(id: string, roots: readonly string[]): boolean {
   return (
     roots.some((root) => id === root || id.startsWith(`${root}/`)) ||
     id.includes('/packages/shader/src/') ||
-    id.includes('/node_modules/@forgeax/engine-shader/src/')
+    id.includes('/node_modules/@forgeax/engine-shader/src/') ||
+    id.includes('/packages/water/src/shaders/') ||
+    id.includes('/node_modules/@forgeax/engine-water/src/shaders/')
   );
 }
 

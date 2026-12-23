@@ -27,35 +27,17 @@ export const STANDARD_MATERIAL_STATIC_SWITCH_NAMES = [
   // Explicit false compiles the preintegrated LUT fetch.
   // Selects code only, never the ABI.
   'environmentBrdfApprox',
-] as const;
-
-/** Water-domain material static switches. */
-export const WATER_MATERIAL_STATIC_SWITCH_NAMES = [
-  'waterWaves',
-  'waterVertexMapping',
-  'waterDynamicBoundsClip',
-  'waterInfo',
-  'waterBakedSimulation',
-  'waterFluidSimulation',
-  'waterOceanPatch',
-  'waterVisualNormalDetail',
-  'waterOceanAdvectionThreePhase',
-  'waterOceanDisplacement',
-  'waterFixedVelocity',
-  'waterFixedHeight',
-  'waterFixedDepth',
-  'waterFlowmap',
-  'waterNormalTexture',
-  'waterRefraction',
-  'waterReflections',
-  'waterSsr',
-  'waterRiver',
-  'waterTransitionLake',
-  'waterTransitionOcean',
   /** Curvature roughening for smooth normals. Disable only on known flat surfaces. */
   'specularAa',
   /** Opt into the cheaper joint visibility and single-scatter fit for Forward. */
   'mobileBrdf',
+] as const;
+
+/** Opt-in UE 5.8 WaterAdvanced runtime extensions (WaterAdvanced.uplugin:18-38, EnabledByDefault: false). */
+export const WATER_MATERIAL_STATIC_SWITCH_NAMES = [
+  'waterBakedSimulation',
+  'waterFluidSimulation',
+  'waterOceanPatch',
 ] as const;
 
 /** Author choices select compiled material features; they never enter uniform values. */
@@ -198,13 +180,10 @@ const DISABLE_BY_NAMES: readonly (readonly [MaterialStaticSwitchName, readonly s
   ['alphaHash', ['alphaHash']],
   ['objectSpaceNormal', ['normalMapSpace']],
   ['directMultiscattering', ['directMultiscatteringLut']],
-  ['waterNormalTexture', ['waterNormalTexture']],
-  ['waterFlowmap', ['waterFlowTexture', 'waterFlowNormalTexture', 'waterNoiseTexture']],
 ];
 
 const REQUIRE_TRUE_NAMES: readonly (readonly [MaterialStaticSwitchName, readonly string[]])[] = [
   ['waterOceanPatch', ['waterOceanPatchTexture']],
-  ['waterVisualNormalDetail', ['NormalDetailTex']],
 ];
 
 /** Authored declarations survive; the selected graph derives the compiled ABI. */

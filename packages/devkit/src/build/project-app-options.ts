@@ -76,14 +76,17 @@ function validateWechatOptions(wechat: DevKitAppOptions['wechat']): void {
       typeof wechat !== 'object' ||
       wechat === null ||
       Array.isArray(wechat) ||
-      Object.keys(wechat).some((key) => key !== 'maxRenderShortSide') ||
+      Object.keys(wechat).some((key) => key !== 'maxRenderShortSide' && key !== 'fontCoverage') ||
+      (wechat.fontCoverage !== undefined &&
+        wechat.fontCoverage !== 'project' &&
+        wechat.fontCoverage !== 'all') ||
       (wechat.maxRenderShortSide !== undefined &&
         (!Number.isInteger(wechat.maxRenderShortSide) ||
           wechat.maxRenderShortSide < 0 ||
           wechat.maxRenderShortSide > 0xffff_ffff))
     )
       throw new TypeError(
-        'devkitAppOptions.wechat must contain only an unsigned maxRenderShortSide pixel budget',
+        'devkitAppOptions.wechat expects an unsigned maxRenderShortSide pixel budget and project or all fontCoverage',
       );
   }
 }

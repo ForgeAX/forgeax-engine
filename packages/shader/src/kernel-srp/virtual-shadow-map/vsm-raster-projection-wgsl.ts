@@ -16,11 +16,14 @@ import {
   KERNEL_SCENE_OBJECT,
   KERNEL_STANDARD_VIEW_UNIFORM,
 } from '../shared-shaders.js';
+import { writeVsmRasterDrawUniform } from './vsm-caster-upload.js';
 import {
   buildVsmReceiverWgsl,
+  VSM_REFERENCE_VERTICES,
   WGSL_VSM_COMMON_STRUCTS,
   WGSL_VSM_LEVEL_HELPERS,
 } from './vsm-page-wgsl.js';
+import { VSM_SMRT_WGSL } from './vsm-smrt-wgsl.js';
 import {
   VSM_COUNTER_REASON_CENTER_MISSING_PIXELS,
   VSM_COUNTER_REASON_EXACT_WANTED_PIXELS,
@@ -38,10 +41,12 @@ import {
   VSM_COUNTER_WANTED_NEAR_PIXELS,
   VSM_COUNTER_WANTED_OUTER_PIXELS,
   VSM_FRAME_FLAG_ATTRIBUTION_STATS,
+  VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE,
   VSM_PAGE_FLAG_CACHE_HIT,
   VSM_PAGE_FLAG_INVALIDATED,
   VSM_PAGE_FLAG_OVERFLOW_MISSING,
   VSM_PAGE_FLAG_REQ_ANY,
+  VSM_PAGE_FLAG_STATIC_WRITABLE,
   VSM_PAGE_FLAG_WRITABLE,
   VSM_PAGE_REASON_SHIFT,
   VSM_PAGE_SIZE,
@@ -77,6 +82,7 @@ export interface VsmRasterDrawUniformInput {
   readonly albedoAlpha: number;
   readonly flipY: boolean;
   readonly masked: boolean;
+  readonly isStatic?: boolean | undefined;
   /** 2D affine UV matrix `[m00, m10, m01, m11, m20, m21]`. */
   readonly uvTransform?: readonly [number, number, number, number, number, number] | undefined;
 }
@@ -91,26 +97,7 @@ export function packVsmRasterDrawUniform(
       : new Uint8Array(VSM_RASTER_DRAW_UNIFORM_BYTES);
   const u32 = new Uint32Array(bytes.buffer, bytes.byteOffset, 16);
   const f32 = new Float32Array(bytes.buffer, bytes.byteOffset, 16);
-  const uv = input.uvTransform;
-  u32[0] = (input.sceneRow | 0) >>> 0;
-  u32[1] = input.positionStrideWords ?? 0;
-  u32[2] = ((input.masked ? 1 : 0) | (input.flipY ? 2 : 0)) >>> 0;
-  u32[3] = input.windowListOffset ?? input.positionOffsetWords ?? 0;
-
-  f32[4] = input.alphaCutoff;
-  f32[5] = input.albedoAlpha;
-  f32[6] = uv?.[4] ?? 0;
-  f32[7] = uv?.[5] ?? 0;
-
-  f32[8] = uv?.[0] ?? 1;
-  f32[9] = uv?.[1] ?? 0;
-  f32[10] = uv?.[2] ?? 0;
-  f32[11] = uv?.[3] ?? 1;
-
-  u32[12] = 0;
-  u32[13] = 0;
-  u32[14] = 0;
-  u32[15] = 0;
+  writeVsmRasterDrawUniform(input, u32, f32);
   return bytes;
 }
 
@@ -189,6 +176,69 @@ fn vsmApplyGeometricCasterBias(
 }
 `;
 
+export const WGSL_VSM_RASTER_HEADER = `${WGSL_VSM_RASTER_COMMON}\n${WGSL_VSM_RASTER_FUNCTIONS}`;
+
+export const WGSL_VSM_RASTER_EPILOGUE = /* wgsl */ `
+  if (in.winIdx >= arrayLength(&s_windows)) {
+    return vec4<f32>(0.0);
+  }
+  let win = s_windows[in.winIdx];
+  if (win.isActive == 0u || !(biased_z > 0.0 && biased_z <= 1.0)) {
+    return vec4<f32>(0.0);
+  }
+  let clean_z = biased_z;
+  let vtex = vec2<u32>(win.originPageX * ${VSM_PAGE_SIZE}u, win.originPageY * ${VSM_PAGE_SIZE}u) + vec2<u32>(in.pos.xy);
+  let max_vtex_y = (vsmOuterPageRow() + 16u) * ${VSM_PAGE_SIZE}u;
+  if (vtex.x >= ${VSM_VIRTUAL_RESOLUTION}u || vtex.y >= max_vtex_y) {
+    return vec4<f32>(0.0);
+  }
+  let page = vtex >> vec2<u32>(7u);
+  let p_idx = page.y * ${VSM_PAGE_TABLE_DIM}u + page.x;
+  if (p_idx >= arrayLength(&s_page_table) || p_idx >= arrayLength(&s_page_flags_ro)) {
+    return vec4<f32>(0.0);
+  }
+  let entry = s_page_table[p_idx];
+  let pf = s_page_flags_ro[p_idx];
+  let sep_st = (u32(max(u_vsm.coarse_meta.w, 0)) & ${VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE}u) != 0u;
+  let need_w = select(${VSM_PAGE_FLAG_WRITABLE}u, ${VSM_PAGE_FLAG_STATIC_WRITABLE}u, sep_st && (u_draw.metaU.z & 4u) != 0u);
+  if (entry == 0u || (pf & need_w) == 0u) {
+    return vec4<f32>(0.0);
+  }
+  let local = vtex & vec2<u32>(127u);
+  let phys_idx = (entry - 1u) * ${VSM_PAGE_WORDS}u + local.y * ${VSM_PAGE_SIZE}u + local.x;
+  if (phys_idx < arrayLength(&s_depth_pool)) {
+    atomicMax(&s_depth_pool[phys_idx], bitcast<u32>(clean_z));
+  }
+  return vec4<f32>(0.0);
+`;
+
+const WGSL_VSM_SKIN_WORLD_POS = /* wgsl */ `
+  let slot_raw = u32(max(obj.params1.w, 0.0) + 0.5);
+  var skin_mat = obj.world;
+  if (slot_raw > 0u) {
+    let base_j = slot_raw - 1u;
+    let blended =
+      s_skin_joints[base_j + u32(joints.x + 0.5)] * weights.x +
+      s_skin_joints[base_j + u32(joints.y + 0.5)] * weights.y +
+      s_skin_joints[base_j + u32(joints.z + 0.5)] * weights.z +
+      s_skin_joints[base_j + u32(joints.w + 0.5)] * weights.w;
+    if (obj.params1.z > 0.5) {
+      let blended_aff = mat4x4<f32>(
+        vec4<f32>(blended[0].xyz, 0.0), vec4<f32>(blended[1].xyz, 0.0),
+        vec4<f32>(blended[2].xyz, 0.0), vec4<f32>(blended[3].xyz, 1.0));
+      skin_mat = obj.world * blended_aff;
+    } else {
+      let translation = obj.world[3].xyz;
+      skin_mat = mat4x4<f32>(
+        vec4<f32>(blended[0].xyz - translation * blended[0].w, 0.0),
+        vec4<f32>(blended[1].xyz - translation * blended[1].w, 0.0),
+        vec4<f32>(blended[2].xyz - translation * blended[2].w, 0.0),
+        vec4<f32>(blended[3].xyz + translation * (1.0 - blended[3].w), 1.0));
+    }
+  }
+  let world_pos = skin_mat * vec4<f32>(pos, 1.0);
+`;
+
 export const VSM_RASTER_SHARED_GROUP0_BGL: readonly KernelBindGroupLayoutEntry[] = [
   { binding: 0, visibility: GPU_STAGE_VF, buffer: { type: 'uniform' } },
   { binding: 1, visibility: GPU_STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
@@ -216,6 +266,17 @@ export const VSM_RASTER_CLUSTER_GROUP1_BGL: readonly KernelBindGroupLayoutEntry[
   { binding: 1, visibility: GPU_STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
 ];
 
+export const VSM_RASTER_REFERENCES_GROUP1_BGL: readonly KernelBindGroupLayoutEntry[] = [
+  ...VSM_RASTER_CLUSTER_GROUP1_BGL,
+  { binding: 2, visibility: GPU_STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
+  { binding: 3, visibility: GPU_STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
+];
+
+export const VSM_RASTER_SKINNED_OPAQUE_GROUP1_BGL: readonly KernelBindGroupLayoutEntry[] = [
+  ...VSM_RASTER_OPAQUE_GROUP1_BGL,
+  { binding: 1, visibility: GPU_STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
+];
+
 export const VSM_RASTER_MASKED_GROUP1_BGL: readonly KernelBindGroupLayoutEntry[] = [
   {
     binding: 0,
@@ -234,7 +295,17 @@ export const VSM_RASTER_MASKED_GROUP1_BGL: readonly KernelBindGroupLayoutEntry[]
   { binding: 2, visibility: GPU_STAGE_FRAGMENT, sampler: { type: 'filtering' } },
 ];
 
-export function buildVsmRasterOpaqueWgsl(cluster = false): string {
+export const VSM_RASTER_SKINNED_MASKED_GROUP1_BGL: readonly KernelBindGroupLayoutEntry[] = [
+  ...VSM_RASTER_MASKED_GROUP1_BGL,
+  { binding: 3, visibility: GPU_STAGE_VERTEX, buffer: { type: 'read-only-storage' } },
+];
+
+export function buildVsmRasterOpaqueWgsl(
+  cluster: boolean | 'references' = false,
+  skinned = false,
+): string {
+  const references = cluster === 'references';
+  const useSkin = skinned && !cluster;
   return /* wgsl */ `${WGSL_VSM_RASTER_COMMON}
 
 @group(0) @binding(0) var<uniform> u_vsm: VsmFrameUniform;
@@ -245,6 +316,7 @@ export function buildVsmRasterOpaqueWgsl(cluster = false): string {
 @group(0) @binding(5) var<storage, read_write> s_depth_pool: array<atomic<u32>>;
 
 @group(1) @binding(0) var<uniform> u_draw: VsmRasterDrawUniform;
+${useSkin ? '@group(1) @binding(1) var<storage, read> s_skin_joints: array<mat4x4<f32>>;' : ''}
 
 ${WGSL_VSM_RASTER_FUNCTIONS}
 
@@ -252,6 +324,7 @@ struct VsmOpaqueVsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) worldPos: vec3<f32>,
   @location(1) @interpolate(flat) winIdx: u32,
+  ${references ? '@location(2) @interpolate(flat) pageRange: u32,' : ''}
 }
 
 ${
@@ -259,10 +332,31 @@ ${
     ? /* wgsl */ `
 @group(1) @binding(1) var<storage, read> s_positions: array<u32>;
 
+${
+  references
+    ? /* wgsl */ `
+@group(1) @binding(2) var<storage, read> s_references: array<u32>;
+@group(1) @binding(3) var<storage, read> s_src_indices: array<u32>;
+
+@vertex
+fn vs_vsm_raster_opaque(@builtin(vertex_index) vid: u32, @builtin(instance_index) instance: u32) -> VsmOpaqueVsOut {
+  let record = vid / ${VSM_REFERENCE_VERTICES}u + 2u * instance;
+  let lane = vid % ${VSM_REFERENCE_VERTICES}u;
+  let metadata = s_references[record + 1u];
+  if (lane >= (metadata & 4095u)) {
+    return VsmOpaqueVsOut(vec4<f32>(2.0, 2.0, 0.0, 1.0), vec3<f32>(0.0), 0u, 0u);
+  }
+  let win_idx = (metadata >> 12u) & 255u;
+  let vertex = s_src_indices[s_references[record] + lane];
+`
+    : /* wgsl */ `
 @vertex
 fn vs_vsm_raster_opaque(@builtin(vertex_index) packed: u32) -> VsmOpaqueVsOut {
   let win_idx = packed >> 24u;
-  let i = (packed & 0xffffffu) * u_draw.metaU.y + u_draw.metaU.w;
+  let vertex = packed & 0xffffffu;
+`
+}
+  let i = vertex * u_draw.metaU.y + u_draw.metaU.w;
   let pos = bitcast<vec3<f32>>(vec3<u32>(s_positions[i], s_positions[i+1u], s_positions[i+2u]));
 `
     : /* wgsl */ `
@@ -270,6 +364,7 @@ fn vs_vsm_raster_opaque(@builtin(vertex_index) packed: u32) -> VsmOpaqueVsOut {
 fn vs_vsm_raster_opaque(
   @builtin(instance_index) instance: u32,
   @location(0) pos: vec3<f32>,
+${useSkin ? '  @location(4) joints: vec4<f32>,\n  @location(5) weights: vec4<f32>,' : ''}
 ) -> VsmOpaqueVsOut {
   let win_idx = s_regular_windows[u_draw.metaU.w + instance];
 `
@@ -277,6 +372,7 @@ fn vs_vsm_raster_opaque(
   var out: VsmOpaqueVsOut;
   let row = u_draw.metaU.x;
   out.winIdx = win_idx;
+  ${references ? 'out.pageRange = metadata >> 20u;' : ''}
   out.worldPos = pos;
   if (row >= arrayLength(&s_objects) || win_idx >= arrayLength(&s_windows)) {
     out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
@@ -284,7 +380,7 @@ fn vs_vsm_raster_opaque(
   }
   let obj = s_objects[row];
   let win = s_windows[win_idx];
-  let world_pos = obj.world * vec4<f32>(pos, 1.0);
+  ${useSkin ? WGSL_VSM_SKIN_WORLD_POS : 'let world_pos = obj.world * vec4<f32>(pos, 1.0);'}
   out.worldPos = world_pos.xyz;
   out.pos = vsmProjectToWindowClip(win, world_pos);
   return out;
@@ -305,6 +401,16 @@ fn fs_vsm_raster_opaque(in: VsmOpaqueVsOut) -> @location(0) vec4<f32> {
   if (win.isActive == 0u || !(biased_z > 0.0 && biased_z <= 1.0)) {
     return vec4<f32>(0.0);
   }
+  ${
+    references
+      ? /* wgsl */ `
+  let local_page = vec2<u32>(in.pos.xy) / ${VSM_PAGE_SIZE}u;
+  let lo = vec2<u32>(in.pageRange, in.pageRange >> 3u) & vec2<u32>(7u);
+  let hi = vec2<u32>(in.pageRange >> 6u, in.pageRange >> 9u) & vec2<u32>(7u);
+  if (any(local_page < lo) || any(local_page > hi)) { return vec4<f32>(0.0); }
+`
+      : ''
+  }
   let clean_z = biased_z;
   let vtex = vec2<u32>(win.originPageX * ${VSM_PAGE_SIZE}u, win.originPageY * ${VSM_PAGE_SIZE}u) + vec2<u32>(in.pos.xy);
   let max_vtex_y = (vsmOuterPageRow() + 16u) * ${VSM_PAGE_SIZE}u;
@@ -318,7 +424,9 @@ fn fs_vsm_raster_opaque(in: VsmOpaqueVsOut) -> @location(0) vec4<f32> {
   }
   let entry = s_page_table[p_idx];
   let pf = s_page_flags_ro[p_idx];
-  if (entry == 0u || (pf & ${VSM_PAGE_FLAG_WRITABLE}u) == 0u) {
+  let sep_st = (u32(max(u_vsm.coarse_meta.w, 0)) & ${VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE}u) != 0u;
+  let need_w = select(${VSM_PAGE_FLAG_WRITABLE}u, ${VSM_PAGE_FLAG_STATIC_WRITABLE}u, sep_st && (u_draw.metaU.z & 4u) != 0u);
+  if (entry == 0u || (pf & need_w) == 0u) {
     return vec4<f32>(0.0);
   }
   let local = vtex & vec2<u32>(127u);
@@ -331,7 +439,7 @@ fn fs_vsm_raster_opaque(in: VsmOpaqueVsOut) -> @location(0) vec4<f32> {
 `;
 }
 
-export function buildVsmRasterMaskedWgsl(): string {
+export function buildVsmRasterMaskedWgsl(skinned = false): string {
   return /* wgsl */ `${WGSL_VSM_RASTER_COMMON}
 
 @group(0) @binding(0) var<uniform> u_vsm: VsmFrameUniform;
@@ -344,6 +452,7 @@ export function buildVsmRasterMaskedWgsl(): string {
 @group(1) @binding(0) var<uniform> u_draw: VsmRasterDrawUniform;
 @group(1) @binding(1) var t_albedo: texture_2d<f32>;
 @group(1) @binding(2) var s_albedo: sampler;
+${skinned ? '@group(1) @binding(3) var<storage, read> s_skin_joints: array<mat4x4<f32>>;' : ''}
 
 ${WGSL_VSM_RASTER_FUNCTIONS}
 
@@ -360,6 +469,7 @@ fn vs_vsm_raster_masked(
   @builtin(instance_index) instance: u32,
   @location(0) pos: vec3<f32>,
   @location(2) uv: vec2<f32>,
+${skinned ? '  @location(4) joints: vec4<f32>,\n  @location(5) weights: vec4<f32>,' : ''}
 ) -> VsmMaskedVsOut {
   var out: VsmMaskedVsOut;
   let row = u_draw.metaU.x;
@@ -375,7 +485,7 @@ fn vs_vsm_raster_masked(
   let obj = s_objects[row];
   let win = s_windows[win_idx];
   out.objAlphaMul = select(1.0, obj.params0.a, obj.params0.w > 0.0);
-  let world_pos = obj.world * vec4<f32>(pos, 1.0);
+  ${skinned ? WGSL_VSM_SKIN_WORLD_POS : 'let world_pos = obj.world * vec4<f32>(pos, 1.0);'}
   out.worldPos = world_pos.xyz;
   out.pos = vsmProjectToWindowClip(win, world_pos);
   return out;
@@ -421,7 +531,9 @@ fn fs_vsm_raster_masked(in: VsmMaskedVsOut) -> @location(0) vec4<f32> {
   }
   let entry = s_page_table[p_idx];
   let pf = s_page_flags_ro[p_idx];
-  if (entry == 0u || (pf & ${VSM_PAGE_FLAG_WRITABLE}u) == 0u) {
+  let sep_st = (u32(max(u_vsm.coarse_meta.w, 0)) & ${VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE}u) != 0u;
+  let need_w = select(${VSM_PAGE_FLAG_WRITABLE}u, ${VSM_PAGE_FLAG_STATIC_WRITABLE}u, sep_st && (u_draw.metaU.z & 4u) != 0u);
+  if (entry == 0u || (pf & need_w) == 0u) {
     return vec4<f32>(0.0);
   }
   let local = vtex & vec2<u32>(127u);
@@ -503,12 +615,12 @@ fn vsmLoadTexel(side: i32, row: u32, coord: vec2<i32>) -> vec2<f32> {
 /** A froxel is a world-space receiver. Use a single virtual depth lookup,
  * preferring the requested level and falling back to marked outer pages.
  * Never read a retained slot that was invalidated but not requested. */
-export function buildVsmVolumeSamplingWgsl(): string {
+export function buildVsmVolumeSamplingWgsl(baseBinding = 9): string {
   return /* wgsl */ `${WGSL_VSM_COMMON_STRUCTS}
-@group(0) @binding(9) var<uniform> u_vsm: VsmFrameUniform;
-@group(0) @binding(10) var<storage, read> s_page_table: array<u32>;
-@group(0) @binding(11) var<storage, read> s_page_flags_ro: array<u32>;
-@group(0) @binding(12) var<storage, read> s_depth_pool_ro: array<u32>;
+@group(0) @binding(${baseBinding}) var<uniform> u_vsm: VsmFrameUniform;
+@group(0) @binding(${baseBinding + 1}) var<storage, read> s_page_table: array<u32>;
+@group(0) @binding(${baseBinding + 2}) var<storage, read> s_page_flags_ro: array<u32>;
+@group(0) @binding(${baseBinding + 3}) var<storage, read> s_depth_pool_ro: array<u32>;
 ${WGSL_VSM_LEVEL_HELPERS}
 ${WGSL_VSM_LOAD_TEXEL}
 
@@ -601,6 +713,7 @@ fn vsmCalcReceiverPlaneGradient(m: mat4x4<f32>, n: vec3<f32>) -> vec2<f32> {
 }
 
 ${WGSL_VSM_LOAD_TEXEL}
+${VSM_SMRT_WGSL}
 fn vsmEncodeOutputByte(contact: f32, vis: f32, meta_byte: u32) -> vec4<f32> {
   let q16 = u32(saturate(vis) * 65535.0 + 0.5);
   let hi = f32((q16 >> 8u) & 255u) * (1.0 / 255.0);
@@ -701,14 +814,25 @@ fn fs_vsm_directional_projection(in: VsOut) -> @location(0) vec4<f32> {
     if (lvl == 1u && !has_middle) {
       continue;
     }
-    let attempt = vsmFilterLevel(
-      lvl,
-      receiver,
-      shadow_n,
-      projected_receiver,
-      filter_profile,
-      in.pos.xy,
-    );
+    var attempt: VsmLevelSampleResult;
+    if (u_vsm.smrt_meta.w != 0u) {
+      attempt = vsmSmrtDirectionalFilter(
+        lvl,
+        receiver,
+        shadow_n,
+        projected_receiver,
+        in.pos.xy,
+      );
+    } else {
+      attempt = vsmFilterLevel(
+        lvl,
+        receiver,
+        shadow_n,
+        projected_receiver,
+        filter_profile,
+        in.pos.xy,
+      );
+    }
     if (attempt.ok) {
       resolved = true;
       vis = attempt.vis;
@@ -804,9 +928,9 @@ fn vsmFilterLevel(
   var grid_side: u32 = 0u;
   var grid_half: i32 = 0;
   var grid_step = texel;
-  // Fine (near) and middle 16384x16384 clipmaps evaluate the full filter kernel;
-  // only the 16x16-page outer coverage level collapses to single bilinear comparison.
-  if (is_outer || filter_profile == 1u) {
+  // Evaluate the active filter kernel on all clipmap levels (including outer coverage),
+  // degrading only when filter_profile explicitly requests 1-tap hard shadows.
+  if (filter_profile == 1u) {
     tap_count = 1u;
   } else if (filter_profile == 2u) {
     tap_count = 9u;
@@ -838,6 +962,7 @@ fn vsmFilterLevel(
   let single_page = all(local >= vec2<u32>(3u)) && all(local < vec2<u32>(125u));
   let physical_base = (center_entry - 1u) * ${VSM_PAGE_WORDS}u;
   var sum_t = 0.0;
+  var valid_taps: u32 = 0u;
   var missing_neighbor = false;
 
   if (filter_profile == 1u && !use_plane_grad && smooth_scale <= 0.0) {
@@ -847,6 +972,7 @@ fn vsmFilterLevel(
       missing_neighbor = true;
     } else {
       sum_t = select(0.0, 1.0, (base_depth > s0.x) || (s0.x <= 0.0));
+      valid_taps = 1u;
     }
   } else {
     for (var ti = 0u; ti < tap_count; ti = ti + 1u) {
@@ -880,6 +1006,9 @@ fn vsmFilterLevel(
         let t01 = vsmLoadTexel(side, row, vec2<i32>(vec2<f32>(lo_p.x, hi_p.y)));
         let t11 = vsmLoadTexel(side, row, vec2<i32>(hi_p));
         if (t00.y < 0.5 || t10.y < 0.5 || t01.y < 0.5 || t11.y < 0.5) {
+          if (is_outer) {
+            continue;
+          }
           missing_neighbor = true;
           break;
         }
@@ -907,14 +1036,21 @@ fn vsmFilterLevel(
         phase_p.x * phase_p.y,
       );
       sum_t = sum_t + dot(lit_v, weights);
+      valid_taps = valid_taps + 1u;
+    }
+    if (is_outer && valid_taps == 0u) {
+      let c_xy = center & vec2<u32>(127u);
+      let c_depth = bitcast<f32>(s_depth_pool_ro[physical_base + c_xy.y * ${VSM_PAGE_SIZE}u + c_xy.x]);
+      sum_t = select(0.0, 1.0, (base_depth > c_depth) || (c_depth <= 0.0));
+      valid_taps = 1u;
     }
   }
 
-  if (missing_neighbor) {
+  if (missing_neighbor || valid_taps == 0u) {
     return VsmLevelSampleResult(false, 1.0, false, 3u);
   }
 
-  let vis = saturate(sum_t / f32(tap_count));
+  let vis = saturate(sum_t / f32(valid_taps));
   let center_pf = s_page_flags_ro[center_idx];
   let center_hit = (center_pf & ${VSM_PAGE_FLAG_CACHE_HIT}u) != 0u;
   return VsmLevelSampleResult(true, vis, center_hit, 0u);

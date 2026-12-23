@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { KernelAssetApi, RenderKernelExecutionTarget } from '../../kernel-interfaces.js';
 import type { BufferId, MaterialId, MeshId, ShaderProgramId } from '../../kernel-primitives.js';
 import { ok } from '../../kernel-primitives.js';
-import { OBJ_FLAG_VISIBLE } from '../../scene-delta.js';
+import { OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_VISIBLE } from '../../scene-delta.js';
 import { ClusterLodController, validateClusterLodAssetTables } from '../cluster-lod-controller.js';
 import {
   buildClusterLodHierarchy,
@@ -10,6 +10,7 @@ import {
 } from '../cluster-lod-hierarchy.js';
 import {
   CLUSTER_LOD_CLUSTER_STRIDE_BYTES,
+  CLUSTER_LOD_GROUP_FLAG_DISABLED,
   CLUSTER_LOD_GROUP_STRIDE_BYTES,
   CLUSTER_LOD_OPAQUE_QUEUE,
   type ClusterLodAssetTables,
@@ -452,4 +453,145 @@ it.each([
   expect(result.visibleClusterIds.slice().sort((a, b) => a - b)).toEqual(
     Array.from(inputs).filter((id) => id !== 1),
   );
+});
+
+describe('VSM orthographic CPU summaries', () => {
+  function fixture() {
+    const { kernel, assets } = createMockRuntime();
+    const ctrl = new ClusterLodController(kernel, assets);
+    const meshId = 11 as MeshId;
+    const materialId = 3 as MaterialId;
+    let reads = 0;
+    const install = (generation: number, error: number, flags = 0) => {
+      const tables = makeTwoLevelBridgeTables(generation);
+      const group = new DataView(tables.groupsBytes.buffer);
+      group.setFloat32(16, error, true);
+      group.setUint32(28, flags, true);
+      const tracked = {
+        ...tables,
+        get clustersBytes() {
+          reads++;
+          return tables.clustersBytes;
+        },
+      };
+      expect(ctrl.registerAsset(meshId, tracked).ok).toBe(true);
+    };
+    const identity = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+    const evaluate = (scale: number, capacity = 48) => {
+      ctrl.beginFrame(true);
+      const plan = ctrl.prepareView(
+        {
+          enabled: true,
+          emitDebugMeta: false,
+          outputCapacityOverride: capacity,
+          view: {
+            viewKey: 'vsm-near-0',
+            isShadow: true,
+            orthographicCutOnly: true,
+            viewProjMatrix: identity,
+            camWorldOrigin: [0, 0, 5],
+            camWorldForward: [0, 0, -1],
+            projYScale: scale,
+            viewportWidth: 6,
+            viewportHeight: 6,
+            targetPixelsPerEdge: 3,
+            near: 0.1,
+            isOrthographic: true,
+          },
+          layerMask: 1,
+          rowToObjectId: [1],
+          resolveObject: (objectId) => ({
+            objectId,
+            meshId,
+            materialId,
+            queue: CLUSTER_LOD_OPAQUE_QUEUE,
+            objFlags: OBJ_FLAG_VISIBLE | OBJ_FLAG_CAST_SHADOW,
+            layerMask: 1,
+            skinned: false,
+            world: identity,
+            offset: 0,
+            submeshStart: 0,
+            localBoundsMin: [-1, -1, -1],
+            localBoundsMax: [1, 1, 1],
+          }),
+          meshesById: new Map([
+            [
+              meshId,
+              { meshId, vertexStrideBytes: 48, vertexCount: 9, submeshes: [{}], skinned: false },
+            ],
+          ]) as never,
+          materialsById: new Map([
+            [
+              materialId,
+              { materialId, transparent: false, masked: false, canDiscard: false, input: {} },
+            ],
+          ]) as never,
+          materialMetaById: new Map([
+            [materialId, { shaderProgramId: 5 as ShaderProgramId, renderStateBits: 0 }],
+          ]) as never,
+        },
+        true,
+      );
+      ctrl.endFrame();
+
+      return plan.diagnostics;
+    };
+    return { ctrl, meshId, install, evaluate, reads: () => reads };
+  }
+
+  it('keeps strict f32 cuts and capacities across views, eviction and asset replacement', () => {
+    const { ctrl, meshId, install, evaluate, reads } = fixture();
+    install(1, 2);
+    // Exactly 0.5 rejects error 2. One f32 step below accepts it.
+    const fine = { selectedClusters: 2, indexCopyBytes: 144, activeLevelHistogram: [2, 0] };
+    const coarse = { selectedClusters: 1, indexCopyBytes: 48, activeLevelHistogram: [0, 1] };
+    expect(evaluate(0.5, 36)).toMatchObject(fine);
+    expect(evaluate(0.5 - 2 ** -25, 12)).toMatchObject(coarse);
+    const built = reads();
+    expect(evaluate(0.5 - 2 ** -27)).toMatchObject(fine);
+    expect(evaluate(0.125)).toMatchObject(coarse);
+    expect(evaluate(1, 35)).toMatchObject({
+      selectedClusters: 0,
+      indexCopyBytes: 0,
+      activeLevelHistogram: [0, 0],
+    });
+    expect(evaluate(0.25, 11).selectedClusters).toBe(0);
+    expect(evaluate(0.75)).toMatchObject(fine);
+    expect(evaluate(0.25)).toMatchObject(coarse);
+    expect(reads()).toBe(built);
+    for (let i = 0; i < 3; i++) {
+      ctrl.beginFrame(true);
+      ctrl.endFrame();
+    }
+    expect(evaluate(0.5)).toMatchObject(fine);
+    expect(reads()).toBeGreaterThan(built);
+    install(2, 1);
+    expect(evaluate(0.5)).toMatchObject(coarse);
+    ctrl.unregisterAsset(meshId);
+    install(1, 2);
+    expect(evaluate(0.5)).toMatchObject(fine);
+    ctrl.dispose();
+  });
+
+  it('coalesces tied errors, excludes disabled groups and retains the exact scan over budget', () => {
+    const { ctrl, install, evaluate, reads } = fixture();
+    install(1, 0);
+    expect(evaluate(1).selectedClusters).toBe(1);
+    expect(evaluate(2).selectedClusters).toBe(1);
+    install(2, 0, CLUSTER_LOD_GROUP_FLAG_DISABLED);
+    expect(evaluate(1).selectedClusters).toBe(2);
+    expect(evaluate(2).selectedClusters).toBe(2);
+    // Two sentinel errors and one group allow four rows. Check both sides
+    // of the 32768-slot limit with valid, one-based sparse level labels.
+    for (const level of [8184, 8185]) {
+      install(level, 2, level);
+      expect(evaluate(1, 35).selectedClusters).toBe(0);
+      expect(evaluate(0.25, 12).activeLevelHistogram[level]).toBe(1);
+      const built = reads();
+      expect(evaluate(1).activeLevelHistogram[0]).toBe(2);
+      expect(evaluate(0.125).activeLevelHistogram[level]).toBe(1);
+      expect(reads() === built).toBe(level === 8184);
+    }
+    ctrl.dispose();
+  });
 });

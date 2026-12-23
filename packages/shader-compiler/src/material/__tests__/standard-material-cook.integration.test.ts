@@ -212,14 +212,17 @@ describe('standard material cook integration', { timeout: 30_000 }, () => {
 
   it('rejects a physical deferred pass before publication', () => {
     try {
-      deriveStandardLayerPlan(parameters, [
-        ...passes,
-        {
-          name: 'deferred',
-          program: { module: 'forgeax_material::standard' },
-          renderState: { tags: { LightMode: 'Deferred' } },
-        },
-      ]);
+      deriveStandardLayerPlan(
+        [...parameters, { name: 'clearcoatNormalTexture', type: 'texture' }],
+        [
+          ...passes,
+          {
+            name: 'deferred',
+            program: { module: 'forgeax_material::standard' },
+            renderState: { tags: { LightMode: 'Deferred' } },
+          },
+        ],
+      );
       throw new Error('expected physical Deferred admission to fail');
     } catch (error) {
       expect(error).toMatchObject({ code: 'material-physical-contract-invalid' });

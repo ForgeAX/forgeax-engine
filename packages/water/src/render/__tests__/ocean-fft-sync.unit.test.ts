@@ -19,7 +19,8 @@ function createFakeOceanHost() {
   const enabledCalls: boolean[] = [];
 
   const handle: WaterOceanFftKernelFeatureHandle = {
-    mode: 'compute',
+    supported: true,
+    disposed: false,
     feature: {
       name: 'kernel.water-ocean-fft',
       stage: 'before-shadow',
@@ -31,37 +32,50 @@ function createFakeOceanHost() {
       if (input && !input.paused) {
         validOutput = true;
       }
-      return ok(undefined);
+      return true;
     },
     output() {
       return {
-        normalHeight: 11 as TextureId,
-        displacement: 12 as TextureId,
-        spectrum: 13 as TextureId,
-        size: 64,
-        domainLengthM: 200,
         valid: validOutput,
+        normalHeight: 11 as TextureId,
+        fftResolution: 64,
+        mipLevelCount: 7,
+        domainLengthM: 200,
+        normalDomainSizeM: 200,
+        timeSeconds: lastInput?.timeSeconds ?? 0,
+        outputs: { normalHeight: 11 as TextureId },
       };
     },
     inspect: () => ({
-      mode: 'compute',
-      size: 64,
-      bytes: 64 * 64 * 64,
-      spectrumBuilds: validOutput ? 1 : 0,
-      transforms: validOutput && !lastInput?.paused ? 1 : 0,
+      supported: true,
+      active: lastInput !== undefined,
+      scheduled: lastInput !== undefined && !lastInput.paused,
+      paused: lastInput?.paused === true,
+      fftResolution: 64,
+      mipLevelCount: 7,
+      domainLengthM: 200,
+      normalDomainSizeM: 200,
+      timeSeconds: lastInput?.timeSeconds ?? 0,
+      revision: lastInput?.revision ?? 1,
+      stepCount: validOutput && !lastInput?.paused ? 1 : 0,
+      usingExternalNoise: lastInput?.noiseTexture !== undefined,
     }),
+    clear() {
+      lastInput = undefined;
+    },
+    resetForDeviceLoss() {},
     dispose() {},
   };
 
   const host: WaterOceanSyncHostAdapter = {
     supportsCompute: true,
+    supportsStorageTexture: true,
     enableWaterOceanFft: () => ok(handle),
     setFeatureEnabled(_name, enabled) {
       enabledCalls.push(enabled);
       return true;
     },
     waterOceanNoise: () => 21 as TextureId,
-    readbackTicket: async () => ok({ width: 1, height: 1, pixels: new Uint8Array(4) }),
   };
 
   return { host, enabledCalls, getLastInput: () => lastInput };
@@ -72,39 +86,47 @@ const SAMPLE_STATE: WaterOceanFftWorldState = {
     fftResolution: 64,
     domainLengthM: 200,
     normalDomainSizeM: 200,
-    gravityMPerSec2: 9.81,
-    phillipsAmplitude: 0.0002,
-    windAngleDegrees: 30,
-    windSpeedMPerSec: 12,
-    windAlignment: 2,
-    timeScale: 1,
+    gravityMPerSec2: 9.8,
+    phillipsAmplitude: 3.0,
+    windAngleDegrees: 180,
+    windSpeedMPerSec: 0.55,
+    windAlignment: 1,
+    timeScale: 2.5,
   },
   timeSeconds: 1.5,
   revision: 1,
 };
 
-describe('EcsWaterOceanSync UE 5.8 consumer-gated FFT sleep', () => {
-  it('auto-pauses FFT compute passes when 0 consumers read the field and resumes on published()', () => {
+describe('EcsWaterOceanSync lazy on-demand OceanFFT sync', () => {
+  it('allocates zero GPU work without demand, activates on WATER_OCEAN_FFT_RESOURCE, and honors paused state', () => {
     const world = new World();
-    world.insertResource(WATER_OCEAN_FFT_RESOURCE, SAMPLE_STATE);
-    const { host, getLastInput } = createFakeOceanHost();
+    const { host, enabledCalls, getLastInput } = createFakeOceanHost();
     const sync = new EcsWaterOceanSync();
 
     sync.sync(world, host, 1);
-    expect(sync.status().active).toBe(true);
-    expect(getLastInput()?.paused).toBe(false);
-
-    sync.sync(world, host, 2);
     expect(sync.status().active).toBe(false);
-    expect(getLastInput()?.paused).toBe(true);
+    expect(getLastInput()).toBeUndefined();
 
-    const field = sync.published('water-ocean-fft');
-    expect(field).toEqual({ texture: 11, domainLengthM: 200 });
+    world.insertResource(WATER_OCEAN_FFT_RESOURCE, SAMPLE_STATE);
+    sync.sync(world, host, 2);
     expect(sync.status().active).toBe(true);
     expect(getLastInput()?.paused).toBe(false);
+    expect(sync.output()?.normalHeight).toBe(11);
+    expect(enabledCalls.at(-1)).toBe(true);
 
+    world.insertResource(WATER_OCEAN_FFT_RESOURCE, { ...SAMPLE_STATE, paused: true });
     sync.sync(world, host, 3);
+    expect(getLastInput()?.paused).toBe(true);
+    expect(enabledCalls.at(-1)).toBe(false);
+
+    world.insertResource(WATER_OCEAN_FFT_RESOURCE, {
+      ...SAMPLE_STATE,
+      paused: false,
+      timeSeconds: 2.0,
+    });
+    sync.sync(world, host, 4);
     expect(sync.status().active).toBe(true);
     expect(getLastInput()?.paused).toBe(false);
+    expect(enabledCalls.at(-1)).toBe(true);
   });
 });

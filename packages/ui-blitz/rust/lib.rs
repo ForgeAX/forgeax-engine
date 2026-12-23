@@ -1,6 +1,8 @@
 //! Persistent headless DOM. JavaScript wraps these generational core identities;
 //! it never owns a second tree or a layout implementation.
+#[cfg(not(all(target_arch = "wasm32", feature = "gpu-wgpu")))]
 use anyrender::{ImageRenderer, PaintScene};
+#[cfg(not(all(target_arch = "wasm32", feature = "gpu-wgpu")))]
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::node::{ImageData, RasterImageData, SpecialElementData};
 use blitz_dom::{DocumentConfig, Node, NodeData, NodeId, QualName, StyleThreading};
@@ -30,7 +32,7 @@ use blitz_paint::paint_scene_with_cache;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use cursor_icon::CursorIcon;
 use resources::Resources;
-#[cfg(feature = "wasm")]
+#[cfg(all(feature = "wasm", not(feature = "gpu-wgpu")))]
 use serde::Serialize;
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
@@ -62,6 +64,7 @@ fn viewport(width: u32, height: u32, scale: f32) -> Result<Viewport, String> {
     Ok(Viewport::new(width, height, scale, ColorScheme::Light))
 }
 
+#[cfg(not(all(target_arch = "wasm32", feature = "gpu-wgpu")))]
 enum Painter {
     Cpu(VelloCpuImageRenderer),
     #[cfg(any(feature = "wasm", test))]
@@ -95,6 +98,7 @@ const CANVAS_LAYER_INLINE_BORDER_RADIUS: f64 = -1.0;
 pub struct UiDocument {
     document: HtmlDocument,
     resources: Arc<Resources>,
+    #[cfg(not(all(target_arch = "wasm32", feature = "gpu-wgpu")))]
     painter: Option<Painter>,
     #[cfg(feature = "gpu-wgpu")]
     gpu_image_cache: gpu::DirectGpuImageCache,
@@ -527,6 +531,7 @@ impl UiDocument {
                 },
             ),
             resources,
+            #[cfg(not(all(target_arch = "wasm32", feature = "gpu-wgpu")))]
             painter: None,
             #[cfg(feature = "gpu-wgpu")]
             gpu_image_cache: gpu::DirectGpuImageCache::new(),
@@ -1101,6 +1106,7 @@ impl UiDocument {
         self.document.set_viewport(viewport);
         #[cfg(feature = "gpu-wgpu")]
         self.clear_retained_paint_caches();
+        #[cfg(not(all(target_arch = "wasm32", feature = "gpu-wgpu")))]
         if let Some(Painter::Cpu(painter)) = self.painter.as_mut() {
             painter.resize(width, height);
         }
@@ -1996,6 +2002,7 @@ impl UiDocument {
     }
     /// Empty means unchanged. Otherwise wasm-bindgen copies the complete RGBA
     /// buffer into JS-owned bytes; no Rust pointer survives across modules.
+    #[cfg(not(all(target_arch = "wasm32", feature = "gpu-wgpu")))]
     pub fn paint(&mut self) -> Result<Vec<u8>, String> {
         self.resolve();
         if !self.dirty {
@@ -2055,7 +2062,7 @@ impl UiDocument {
     }
 
     /// Owns only CPU preparation bytes. The Renderer owns device, textures and submission.
-    #[cfg(feature = "wasm")]
+    #[cfg(all(feature = "wasm", not(feature = "gpu-wgpu")))]
     pub fn paint_gpu(&mut self) -> Result<JsValue, String> {
         self.resolve();
         if !self.dirty {
@@ -2312,6 +2319,9 @@ impl UiDocument {
 
     #[cfg(feature = "gpu-wgpu")]
     pub fn reset_gpu_image_cache(&mut self) {
+        // A new WASM device has no copy of the last accepted document.
+        #[cfg(target_arch = "wasm32")]
+        self.mark_visual_dirty();
         self.gpu_image_cache.clear();
         self.clear_retained_paint_caches();
         self.compositor_state.reset();
@@ -2573,7 +2583,7 @@ impl UiDocument {
     }
 }
 
-#[cfg(any(feature = "wasm", test))]
+#[cfg(any(all(feature = "wasm", not(feature = "gpu-wgpu")), test))]
 impl UiDocument {
     fn prepare_gpu(&mut self) -> Result<vello_gpu::portable::Frame, String> {
         self.resolve();

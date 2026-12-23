@@ -19,11 +19,13 @@ import { KernelStandardSceneRenderer } from '../standard-renderer.js';
 
 function createUiUploadMockKernel(withAsync: boolean): {
   readonly kernel: RenderKernelExecutionTarget;
+  readonly create: ReturnType<typeof vi.fn>;
   readonly syncUpload: ReturnType<typeof vi.fn>;
   readonly asyncUpload: ReturnType<typeof vi.fn>;
 } {
   let nextId = 1;
   let nextCull = 1;
+  const create = vi.fn(() => ok(nextId++ as DynamicTextureId));
   const syncUpload = vi.fn(() => ok(false));
   const asyncUpload = vi.fn(() => ok(undefined));
 
@@ -41,7 +43,7 @@ function createUiUploadMockKernel(withAsync: boolean): {
     destroyMaterial: () => ok(undefined),
     registerShaderProgram: () => ok(nextId++ as ShaderProgramId),
     destroyShaderProgram: () => ok(undefined),
-    createDynamicTexture: () => ok(nextId++ as DynamicTextureId),
+    createDynamicTexture: create,
     uploadDynamicTexture: syncUpload,
     ...(withAsync ? { uploadDynamicTextureAsync: asyncUpload } : {}),
     destroyDynamicTexture: () => ok(undefined),
@@ -68,7 +70,7 @@ function createUiUploadMockKernel(withAsync: boolean): {
     dispose: () => {},
   };
 
-  return { kernel, syncUpload, asyncUpload };
+  return { kernel, create, syncUpload, asyncUpload };
 }
 
 it('relinks retained Forward surfaces against the recovered device capability', () => {
@@ -142,6 +144,35 @@ describe('UI overlay async upload and recovery buffer reuse', () => {
     expect(buf3).not.toBe(buf1);
     expect(buf3?.byteLength).toBe(frame3.byteLength);
     expect(buf3?.[0]).toBe(33);
+  });
+
+  it('keeps a handle for layered UI and materializes pixels on the first RGBA upload', () => {
+    const { kernel, create, syncUpload, asyncUpload } = createUiUploadMockKernel(true);
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      outputFormat: 'bgra8unorm',
+    }).unwrap();
+    try {
+      create.mockClear();
+      let id = 0;
+      renderer
+        .paintNativeUi(1, 1920, 1080, (_time, _target, handle) => {
+          id = handle;
+          return 'compositor';
+        })
+        .unwrap();
+      renderer.paintNativeUi(2, 48, 32, () => 'compositor').unwrap();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ width: 1, height: 1 }));
+      const pixels = new Uint8Array(48 * 32 * 4);
+      renderer.setUiOverlayRgba(48, 32, pixels).unwrap();
+      expect(syncUpload).toHaveBeenCalledWith(id, 3, 48, 32, pixels);
+      expect(asyncUpload).not.toHaveBeenCalled();
+      renderer.setUiOverlayRgba(48, 32, pixels).unwrap();
+      expect(asyncUpload).toHaveBeenCalledWith(id, 4, 48, 32, pixels);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      renderer.dispose();
+    }
   });
 
   it('retains native UI on clean frames without CPU pixels and advances only accepted revisions', () => {

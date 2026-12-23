@@ -1030,4 +1030,106 @@ mod tests {
         assert!(!selected_partial.contains(wgpu::Features::TIMESTAMP_QUERY));
         assert!(!selected_partial.contains(wgpu::Features::SHADER_F16));
     }
+
+    #[test]
+    fn material_param_upload_preserves_frame_bg_cache_while_texture_dirty_invalidates_it() {
+        use super::super::executor_types::BINDING_KIND_SCENE_TLAS;
+        use super::super::PHYS_DEF_BINDING_SET;
+        use crate::types::{NativeMaterialDesc, NativeTextureDesc};
+
+        let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+            return;
+        };
+        if !exec.ray_query_supported() {
+            return;
+        }
+
+        let tex_id = 88_001u32;
+        exec.create_texture(
+            tex_id,
+            &NativeTextureDesc {
+                width: 4,
+                height: 4,
+                format_code: 2, // Rgba8Unorm
+                usage: 0x04 | 0x02, // TEXTURE_BINDING | COPY_DST
+                mip_level_count: 1,
+                array_layer_count: 1,
+                sample_count: 1,
+                ..Default::default()
+            },
+            Some(&[255u8; 4 * 4 * 4]),
+        );
+        let mat_id = 88_002u32;
+        let mut param_bytes = vec![0u8; 64];
+        param_bytes[0..4].copy_from_slice(&0.5f32.to_le_bytes());
+        exec.create_material(
+            mat_id,
+            &NativeMaterialDesc {
+                shader_program_id: 1,
+                layout_family_id: 1,
+                render_state_bits: 1,
+                variant_flags: 0,
+                queue: 1001,
+                base_color_texture_id: Some(tex_id),
+                normal_texture_id: None,
+                metallic_roughness_texture_id: None,
+                emissive_texture_id: None,
+                occlusion_texture_id: None,
+                sampler_id: None,
+                dynamic_texture_ids: Vec::new(),
+                custom_bindings: Vec::new(),
+                label: Some("test.rt-mat-param".to_owned()),
+            },
+            &param_bytes,
+        );
+
+        let scene = forgeax_render_kernel_core::scene::RetainedRenderScene::new();
+        let rt_cmd = [
+            (6u32 << 16) | u32::from(PHYS_DEF_BINDING_SET),
+            1u32,
+            1u32,
+            BINDING_KIND_SCENE_TLAS << 16,
+            0u32,
+            0u32,
+        ];
+
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 0xFFFF_FFFF)
+            .expect("initial prepare_scene_acceleration");
+
+        let dummy_bgl = exec
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("test.rt-mat-param-bgl"),
+                entries: &[],
+            });
+        let bg = exec.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test.rt-mat-param-bg"),
+            layout: &dummy_bgl,
+            entries: &[],
+        });
+        exec.frame_bg_cache.push(bg);
+        assert_eq!(exec.gpu_resource_counts().frame_bg_cache_len, 1);
+
+        // Updating scalar material params (e.g. animated SLW water time) must preserve frame_bg_cache.
+        param_bytes[0..4].copy_from_slice(&0.75f32.to_le_bytes());
+        exec.update_material_params(mat_id, &param_bytes)
+            .expect("update_material_params");
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 0xFFFF_FFFF)
+            .expect("prepare_scene_acceleration after param update");
+        assert_eq!(
+            exec.gpu_resource_counts().frame_bg_cache_len,
+            1,
+            "scalar material param upload must not invalidate frame_bg_cache"
+        );
+
+        // Actual texture dirtying must still invalidate frame_bg_cache.
+        exec.scene_accel.mark_textures_dirty();
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 0xFFFF_FFFF)
+            .expect("prepare_scene_acceleration after mark_textures_dirty");
+        assert_eq!(
+            exec.gpu_resource_counts().frame_bg_cache_len,
+            0,
+            "texture-table dirtying must still invalidate frame_bg_cache"
+        );
+    }
 }

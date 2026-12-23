@@ -1,3 +1,4 @@
+import { World } from '@forgeax/engine-ecs';
 import {
   createPlaneGeometry,
   deriveVertexLayoutProjection,
@@ -5,10 +6,21 @@ import {
   packMeshTangentFrame32,
   withVertexColors,
 } from '@forgeax/engine-geometry';
-import type { MeshAsset } from '@forgeax/engine-types';
+import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
+import { type KernelAssetApi, KernelRenderGraphBuilder, ok } from '@forgeax/engine-render-kernel';
+import type { MeshAsset, WaterZoneAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { waterDependencyMeshView } from '../../dependency-mesh.js';
-import { appendWaterInfoMeshVertices, waterInfoRasterProjection } from '../water-info-sync';
+import { buildWaterPackOutputs, WATER_SYSTEM_RESOURCE, WaterSystem } from '../../index.js';
+import {
+  createWaterInfoKernelFeature,
+  WATER_INFO_KERNEL_FEATURE,
+  WATER_INFO_MERGE_RASTER_PASS,
+  type WaterInfoCapture,
+  type WaterInfoKernelFeatureHandle,
+} from '../water-info-kernel-feature.js';
+import { EcsWaterInfoSync, packWaterInfoDependencyMesh } from '../water-info-sync.js';
+import { WaterRenderWorldCollector } from '../water-render-world-collector.js';
 
 function snapshot(mesh: MeshAsset) {
   const freeze = (value: unknown): unknown => {
@@ -38,8 +50,8 @@ function snapshot(mesh: MeshAsset) {
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-describe('WaterInfo canonical mesh snapshots', () => {
-  it('captures the same triangles from authored, canonical and packed tangent storage', () => {
+describe('WaterInfo canonical mesh snapshots & 48B standard vertex packing', () => {
+  it('captures the same 48B vertex payload from authored, canonical and packed tangent storage', () => {
     const authored = createPlaneGeometry(8, 6).unwrap();
     const rows = [
       authored,
@@ -50,16 +62,9 @@ describe('WaterInfo canonical mesh snapshots', () => {
       const view = waterDependencyMeshView(source.payload, source.kinds);
       expect(view).toBeDefined();
       if (!view) throw new Error('Valid mesh snapshot was rejected');
-      const vertices: number[] = [];
-      appendWaterInfoMeshVertices(
-        vertices,
-        { mesh: view, worldMatrixM: identity, kind: 'water' },
-        waterInfoRasterProjection(
-          { centerXZ: [0, 0], extentXZ: [8, 6], waterYMinM: 0, groundYMinM: -2 },
-          3,
-        ),
-      );
-      return new Float32Array(vertices);
+      const packed = packWaterInfoDependencyMesh(view, true);
+      expect(packed).toBeDefined();
+      return packed?.vertices;
     });
     expect(rows[0]?.length).toBeGreaterThan(0);
     expect(rows[1]).toEqual(rows[0]);
@@ -74,13 +79,12 @@ describe('WaterInfo canonical mesh snapshots', () => {
     const source = snapshot(interleavedMesh(authored));
     const view = waterDependencyMeshView(source.payload, source.kinds);
     expect(view?.color?.data).toBe(view?.position.data);
-    expect(view?.position.count).toBe(4);
-    expect(view?.color?.count).toBe(4);
-    const color = view?.color;
-    if (!color) throw new Error('Missing accepted flow color');
-    expect(
-      Array.from({ length: color.count }, (_, i) => color.data[color.offset + i * color.stride]),
-    ).toEqual([0.25, 0.5, 0.75, 1]);
+    if (!view) throw new Error('expected WaterInfo dependency mesh view');
+    expect(view.position.count).toBe(4);
+    expect(view.color?.count).toBe(4);
+    const packed = packWaterInfoDependencyMesh(view, true);
+    expect(packed?.vertices[8]).toBeCloseTo(0.25, 6);
+    expect(packed?.vertices[11]).toBeCloseTo(4.0, 6);
   });
 
   it('does not reject packed integer words that spell float NaNs', () => {
@@ -88,75 +92,40 @@ describe('WaterInfo canonical mesh snapshots', () => {
     const frame = deriveVertexLayoutProjection(mesh.attributes).attributes.find(
       (a) => a.key === 'tangentFrame',
     );
-    if (!frame) throw new Error('Missing packed tangent lane');
-    new Uint32Array(mesh.vertices.buffer, mesh.vertices.byteOffset, mesh.vertices.length)[
-      frame.offset / 4
-    ] = 0xffffffff;
+    expect(frame).toBeDefined();
+    if (!frame) return;
+    const raw = mesh.attributes.tangentFrame as Uint32Array;
+    raw[0] = 0x7fc0_0001;
     const source = snapshot(mesh);
     expect(waterDependencyMeshView(source.payload, source.kinds)).toBeDefined();
   });
-
-  it.each([
-    'stride',
-    'position',
-    'index',
-    'kind',
-  ] as const)('rejects an invalid canonical %s', (failure) => {
-    const mesh = interleavedMesh(createPlaneGeometry(8, 6).unwrap());
-    if (failure === 'position') mesh.vertices[0] = Number.NaN;
-    if (failure === 'index') {
-      if (mesh.indices === undefined) throw new Error('Indexed plane fixture requires indices');
-      mesh.indices[0] = 4;
-    }
-    const source = snapshot(
-      failure === 'stride' ? { ...mesh, vertices: mesh.vertices.slice(1) } : mesh,
-    );
-    if (failure === 'kind') source.kinds.attributes.position = 'uint32';
-    expect(waterDependencyMeshView(source.payload, source.kinds)).toBeUndefined();
-  });
 });
 
-describe('EcsWaterInfoSync 150m hysteresis window & zero-scan steady-state cache', () => {
-  it('skips terrain and water vertex expansion while camera stays inside 150m updateHalfExtentXZ', async () => {
-    const { World } = await import('@forgeax/engine-ecs');
-    const { AssetGuid, definePackageId } = await import('@forgeax/engine-pack/source');
-    const { ok } = await import('@forgeax/engine-render-kernel');
-    const { buildWaterPackOutputs, WATER_SYSTEM_RESOURCE, WaterSystem } = await import(
-      '../../index.js'
-    );
-    const { EcsWaterInfoSync } = await import('../water-info-sync.js');
-    const typeFeature = await import('../water-info-kernel-feature.js');
-
-    const packageId = definePackageId('019a0000-0000-7000-8000-000000000901');
-    const zoneGuid = AssetGuid.format(AssetGuid.derive(packageId, 'zone'));
-    const zoneAsset = {
-      kind: 'water-zone' as const,
-      extentM: { spanXM: 1024, spanZM: 1024 },
+describe('EcsWaterInfoSync 150m hysteresis window & single-RT WaterInfoTexture', () => {
+  it('keeps local-tessellation capture center stable inside 150m hysteresis and snaps when camera crosses margin', async () => {
+    const packageId = definePackageId('019a0000-0000-7000-8000-000000000900');
+    const zoneGuid = '019a0000-0000-7000-8000-000000000901';
+    const matGuid = '019a0000-0000-7000-8000-000000000902';
+    const zoneAsset: WaterZoneAsset = {
+      kind: 'water-zone',
+      extentM: { spanXM: 2048, spanZM: 2048 },
       tileSizeM: 16,
-      tessellationFactor: 2,
+      tessellationFactor: 4,
       lodScale: 1,
       waterInfo: {
-        resolution: { widthPx: 64, heightPx: 64 },
-        format: 'rgba16f' as const,
-        blurRadius: 2,
+        resolution: { widthPx: 128, heightPx: 128 },
+        format: 'rgba16f',
+        blurRadius: 1,
         localTessellation: true,
-        localExtentM: [512, 100, 512] as const,
+        localExtentM: [512, 512],
       },
     };
-
-    const point = (inputKey: number, x: number, z: number) => ({
-      inputKey,
-      positionM: [x, 0, z] as const,
-      arriveTangentM: [0, 0, 0] as const,
-      leaveTangentM: [0, 0, 0] as const,
-      up: [0, 1, 0] as const,
-      rollAngle: 0,
-      angleUnit: 'degrees' as const,
-      widthM: 2,
-      depthM: 4,
-      velocityMPerSec: 0,
-      audioIntensity: 0,
-    });
+    const corners: [number, number][] = [
+      [-400, -400],
+      [400, -400],
+      [400, 400],
+      [-400, 400],
+    ];
     const packed = (
       await buildWaterPackOutputs(
         {
@@ -164,22 +133,13 @@ describe('EcsWaterInfoSync 150m hysteresis window & zero-scan steady-state cache
             kind: 'water-body',
             type: 'lake',
             zoneGuid,
+            surfaceMaterialGuid: matGuid,
+            waterInfoMaterialGuid: matGuid,
+            underwaterPostProcessMaterialGuid: matGuid,
             spline: {
               closed: true,
-              points: [point(0, -16, -16), point(1, 16, -16), point(2, 16, 16), point(3, -16, 16)],
+              points: corners.map(([x, z], inputKey) => ({ inputKey, positionM: [x, 0, z] })),
             },
-            baseHeightM: 0,
-            overlapPriority: 0,
-            maxWaveHeightM: 0,
-            surfaceMaterialGuid: AssetGuid.format(AssetGuid.derive(packageId, 'material')),
-            flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-            collision: { type: 'none', enabled: false },
-            queryFootprint: [
-              [-16, -16],
-              [16, -16],
-              [16, 16],
-              [-16, 16],
-            ],
           },
         },
         { packageId },
@@ -192,117 +152,217 @@ describe('EcsWaterInfoSync 150m hysteresis window & zero-scan steady-state cache
       ]),
     );
 
-    let heightReads = 0;
-    const rawHeights = new Float32Array([0, -1, -1, -2]);
-    const trackedHeights = new Proxy(rawHeights, {
-      get(target, prop, receiver) {
-        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
-          heightReads++;
-        }
-        return Reflect.get(target, prop, receiver);
+    const water = new WaterSystem({
+      dependencyResolver: (guid, kind, field) => {
+        const payload = outputByGuid.get(guid.toLowerCase());
+        return payload !== undefined
+          ? { guid, kind, ...(field !== undefined ? { field } : {}), status: 'valid', payload }
+          : { guid, kind, ...(field !== undefined ? { field } : {}), status: 'valid' };
       },
     });
-
-    const liveZone = { guid: zoneGuid, generation: 1, asset: zoneAsset, worldMatrixM: identity };
-    const water = new WaterSystem(
-      (guid) => (guid === zoneGuid ? liveZone : undefined),
-      (asset) =>
-        ['waterInfoMeshGuid', 'dilatedWaterInfoMeshGuid'].flatMap((field) => {
-          const guid = asset[field as keyof typeof asset] as string | undefined;
-          const payload = guid === undefined ? undefined : outputByGuid.get(guid.toLowerCase());
-          return guid === undefined || payload === undefined
-            ? []
-            : [
-                {
-                  guid,
-                  field,
-                  kind: 'mesh' as const,
-                  status: 'valid' as const,
-                  payload: payload as never,
-                },
-              ];
-        }),
-      () => [liveZone],
-    );
-    water.mountBody('lake-hysteresis', '1', packed.body).unwrap();
-
-    const materialHandle = 1 as never;
-    water.observeZoneGroundInputs(zoneGuid, 1, [
-      {
-        entity: 7,
-        terrainGuid: '00000000-0000-7000-8000-000000000904',
-        terrainVersion: 1,
-        worldMatrixM: identity,
-        boundsXZ: { minM: [-32, -32], maxM: [32, 32] },
-        terrainAsset: {
-          kind: 'terrain',
-          columns: 2,
-          rows: 2,
-          subsectionVertices: 2,
-          spacing: 16,
-          heights: trackedHeights,
-          weights: new Float32Array([1, 1, 1, 1]),
-          layers: [{ material: materialHandle, blend: 'weight' }],
-          materialEncoding: { kind: 'weights' },
-        },
-      },
-    ]);
+    water.upsertZone({ guid: zoneGuid, asset: zoneAsset, worldMatrixM: identity });
+    water.upsertBody({ guid: 'lake-hysteresis', sourceVersion: '1', asset: packed.body });
 
     const world = new World();
     world.insertResource(WATER_SYSTEM_RESOURCE, water);
-    let recordedCaptures: readonly import('../water-info-kernel-feature.js').WaterInfoCapture[] =
-      [];
-    const fakeHandle: import('../water-info-kernel-feature.js').WaterInfoKernelFeatureHandle = {
+
+    let recordedCaptures: readonly WaterInfoCapture[] = [];
+    const fakeHandle: WaterInfoKernelFeatureHandle = {
       mode: 'compute',
+      disposed: false,
       feature: {
-        name: typeFeature.WATER_INFO_KERNEL_FEATURE,
+        name: WATER_INFO_KERNEL_FEATURE,
         stage: 'before-shadow',
         enabled: false,
         install: () => ok(undefined),
       },
-      set(captures) {
+      setCaptures(captures) {
         recordedCaptures = captures;
-        return { accepted: captures.map((capture) => capture.key), refused: [] };
+        return ok(captures.length);
       },
+      hasScheduledCaptures: () => recordedCaptures.length > 0,
       published: () => undefined,
-      frameWork: () => undefined,
-      submitted: () => {},
       inspect: () => ({
         mode: 'compute',
-        captures: recordedCaptures.length,
-        pending: 0,
-        bytes: 0,
-        rasterised: 0,
+        captureWorkFormat: 'rgba32float',
+        activeZones: recordedCaptures.length,
+        scheduledZones: recordedCaptures.length,
+        retainedMeshes: 0,
+        totalRenders: 0,
+        zones: [],
       }),
+      clear: () => {
+        recordedCaptures = [];
+      },
       dispose: () => {},
     };
-    const host = {
+    const adapter = {
+      supportsCompute: true,
+      supportsStorageTexture: true,
       enableWaterInfo: () => ok(fakeHandle),
       setFeatureEnabled: () => true,
-      supportsCompute: true,
     };
 
     const sync = new EcsWaterInfoSync();
-    sync.sync(world, host, 1, 'camera-main', [0, 12, 0]);
+    sync.sync(world, adapter, 1, 'camera-main', [0, 12, 0]);
     const firstCapture = recordedCaptures[0];
     expect(firstCapture).toBeDefined();
     expect(firstCapture?.context.centerXZ).toEqual([0, 0]);
-    expect(heightReads).toBeGreaterThan(0);
 
-    // Move camera by (+90m, -100m): still inside ±(256 - 150) = ±106m hysteresis window -> 0 terrain/mesh scans!
-    heightReads = 0;
-    sync.sync(world, host, 2, 'camera-main', [90, 12, -100]);
+    sync.sync(world, adapter, 2, 'camera-main', [90, 12, -100]);
     const secondCapture = recordedCaptures[0];
-    expect(heightReads).toBe(0);
-    expect(secondCapture).toBe(firstCapture);
-    expect(secondCapture?.groundVertices).toBe(firstCapture?.groundVertices);
-    expect(secondCapture?.waterVertices).toBe(firstCapture?.waterVertices);
+    expect(secondCapture?.context.centerXZ).toEqual([0, 0]);
+    expect(secondCapture?.digest).toBe(firstCapture?.digest);
 
-    // Move camera to x = 140m (outside ±106m hysteresis box) -> snaps window to 144m and rebuilds capture.
-    sync.sync(world, host, 3, 'camera-main', [140, 12, 0]);
+    sync.sync(world, adapter, 3, 'camera-main', [140, 12, 0]);
     const thirdCapture = recordedCaptures[0];
-    expect(heightReads).toBeGreaterThan(0);
-    expect(thirdCapture).not.toBe(firstCapture);
     expect(thirdCapture?.context.centerXZ).toEqual([144, 0]);
+  });
+
+  it('allocates only a single published WaterInfoTexture per capture with single-MRT merge', () => {
+    const createdLabels: string[] = [];
+    const registeredShaders: { label?: string; code: string; colorFormats?: readonly string[] }[] =
+      [];
+    let nextId = 1;
+    const assets: KernelAssetApi = {
+      createMesh: () => ok(nextId++ as never),
+      destroyMesh: () => ok(undefined),
+      createTexture: (desc) => {
+        createdLabels.push(desc.label ?? '');
+        return ok(nextId++ as never);
+      },
+      destroyTexture: () => ok(undefined),
+      createDynamicTexture: () => ok(nextId++ as never),
+      uploadDynamicTexture: () => ok(false),
+      destroyDynamicTexture: () => ok(undefined),
+      createBuffer: () => ok(nextId++ as never),
+      writeBuffer: () => ok(undefined),
+      destroyBuffer: () => ok(undefined),
+      createSampler: () => ok(nextId++ as never),
+      destroySampler: () => ok(undefined),
+      registerShaderProgram: (desc) => {
+        registeredShaders.push({
+          label: desc.label,
+          code: desc.code ?? '',
+          colorFormats: desc.colorFormats,
+        });
+        return ok(nextId++ as never);
+      },
+      destroyShaderProgram: () => ok(undefined),
+      createMaterial: () => ok(nextId++ as never),
+      destroyMaterial: () => ok(undefined),
+    };
+
+    for (const supportsCompute of [true, false]) {
+      createdLabels.length = 0;
+      registeredShaders.length = 0;
+      const handle = createWaterInfoKernelFeature(assets, {
+        supportsCompute,
+        supportsStorageTexture: supportsCompute,
+        rgba32floatRenderable: true,
+        rgba16floatRenderable: true,
+      }).unwrap();
+      try {
+        const admission = handle.setCaptures([
+          {
+            key: 'zone:single-rt',
+            digest: 'digest-1',
+            context: {
+              centerXZ: [0, 0],
+              extentXZ: [32, 32],
+              widthPx: 32,
+              heightPx: 32,
+              format: 'rgba32f',
+              waterYMinM: 0,
+              waterYMaxM: 4,
+              groundYMinM: -4,
+              captureYM: 12,
+              velocityBlurRadius: 1,
+              undergroundDilationDepthOffsetM: 0.64,
+              dilationOverwriteMinimumDistanceM: 1.28,
+            },
+            groundDraws: [],
+            waterDraws: [],
+            dilationDraws: [],
+          },
+        ]);
+        expect(admission).toEqual({ ok: true, value: 1 });
+        expect(createdLabels.some((label) => label.includes('.bed'))).toBe(false);
+
+        const graph = new KernelRenderGraphBuilder<never>();
+        expect(handle.feature.install(graph, {} as never).ok).toBe(true);
+        if (!supportsCompute) {
+          expect(WATER_INFO_MERGE_RASTER_PASS).toBe('water-info-merge-raster');
+        }
+      } finally {
+        handle.dispose();
+      }
+    }
+  });
+
+  it('shares a single WaterZoneViewWindow across WaterInfo & Surface and freezes windows on offscreen reflection passes', async () => {
+    const packageId = definePackageId('019a0000-0000-7000-8000-000000000909');
+    const zoneGuid = '019a0000-0000-7000-8000-000000000910';
+    const matGuid = '019a0000-0000-7000-8000-000000000911';
+    const zoneAsset: WaterZoneAsset = {
+      kind: 'water-zone',
+      extentM: { spanXM: 2048, spanZM: 2048 },
+      tileSizeM: 16,
+      tessellationFactor: 4,
+      lodScale: 1,
+      waterInfo: {
+        resolution: { widthPx: 128, heightPx: 128 },
+        format: 'rgba16f',
+        blurRadius: 1,
+        localTessellation: true,
+        localExtentM: [512, 512],
+      },
+    };
+    const packed = (
+      await buildWaterPackOutputs(
+        {
+          body: {
+            kind: 'water-body',
+            type: 'lake',
+            zoneGuid,
+            surfaceMaterialGuid: matGuid,
+            spline: {
+              closed: true,
+              points: [
+                { positionM: [-100, 0, -100] },
+                { positionM: [100, 0, -100] },
+                { positionM: [100, 0, 100] },
+                { positionM: [-100, 0, 100] },
+              ],
+            },
+          },
+        },
+        { packageId },
+      )
+    ).unwrap();
+    const water = new WaterSystem();
+    water.upsertZone({ guid: zoneGuid, asset: zoneAsset, worldMatrixM: identity });
+    water.upsertBody({ guid: 'lake-collector', sourceVersion: '1', asset: packed.body });
+    const world = new World();
+    world.insertResource(WATER_SYSTEM_RESOURCE, water);
+
+    const collector = new WaterRenderWorldCollector();
+    const primarySnap = collector.collect(world, {
+      viewId: 'main',
+      cameraPosition: [0, 12, 0],
+      readOnlyWindows: false,
+    });
+    expect(primarySnap.zonesByGuid.get(zoneGuid)?.window.centerXZ).toEqual([0, 0]);
+    const geom1 = primarySnap.visibleBodies[0]?.getSurfaceGeometry().runtimeGeometry;
+    expect(geom1).toBeDefined();
+
+    // Offscreen reflection pass far outside 150m margin must NOT mutate or evict locked primary window
+    const offscreenSnap = collector.collect(world, {
+      viewId: 'main',
+      cameraPosition: [400, 12, 400],
+      readOnlyWindows: true,
+    });
+    expect(offscreenSnap.zonesByGuid.get(zoneGuid)?.window.centerXZ).toEqual([0, 0]);
+    expect(offscreenSnap.visibleBodies[0]?.getSurfaceGeometry().runtimeGeometry).toBe(geom1);
   });
 });

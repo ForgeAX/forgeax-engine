@@ -9,6 +9,7 @@
 //   0 false cache hits on recovery), pool resize replacementPeakBytes, recover() device-loss reset,
 //   and all 4 VSM viewport debug overlays (vsm-pages, vsm-slots, vsm-invalidation, vsm-fallback)
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
@@ -16,6 +17,15 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createSphereGeometry } from '@forgeax/engine-geometry';
 import { attachGpuDeviceRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
+import {
+  buildVsmAllocatePagesWgsl,
+  computeVsmWorkListsWords,
+  VSM_COUNTERS_WORDS,
+  VSM_FRAME_UNIFORM_BYTES,
+  VSM_PAGE_FLAG_REQ_PRIMARY,
+  VSM_SLOT_FLAG_OCCUPIED,
+  VSM_TABLE_ENTRIES,
+} from '@forgeax/engine-shader/kernel-srp';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { encodePng } from '../../../../image/src/png-encoder';
@@ -23,6 +33,10 @@ import {
   buildClusterLod,
   createCurvedIrregularBridgeMesh,
 } from '../../../../import/src/cluster-lod/index';
+import {
+  CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK,
+  encodeClusterLodBin,
+} from '../../../../pack/src/cluster-lod-contract';
 import { Camera, perspective } from '../../components/camera';
 import {
   DirectionalLight,
@@ -171,6 +185,45 @@ function createLeafAlphaGradientTexture(assets: AssetRegistry) {
     .unwrap();
 }
 
+// A single cut of 24,320 real triangles. Keep one short tail and one
+// cluster larger than a reference span. No simplification or LOD transition.
+function createDenseCaster() {
+  const mesh = createSphereGeometry(1, 128, 96).unwrap();
+  const indices = Uint32Array.from(mesh.indices ?? []);
+  const vertexBytes = new Uint8Array(
+    mesh.vertices.buffer,
+    mesh.vertices.byteOffset,
+    mesh.vertices.byteLength,
+  );
+  const bounds = [0, 0, 0, 1.0001] as const;
+  const clusters = [];
+  for (let firstIndex = 0; firstIndex < indices.length; ) {
+    const indexCount = Math.min(firstIndex === 0 ? 387 : 384, indices.length - firstIndex);
+    clusters.push({ producer: 0, consumer: 1, firstIndex, indexCount, bounds });
+    firstIndex += indexCount;
+  }
+  const digest = `sha256:${createHash('sha256').update(vertexBytes).update(indices).digest('hex')}`;
+  const clusterLod = encodeClusterLodBin({
+    flags: CLUSTER_LOD_HEADER_FLAG_HAS_FALLBACK,
+    attributeMask: 0x0f,
+    vertexStrideBytes: 48,
+    vertexCount: vertexBytes.length / 48,
+    sourceGeometryDigest: digest,
+    builderConfigDigest: `sha256:${createHash('sha256').update('dense-sphere-single-cut-v1').digest('hex')}`,
+    boundsSphere: bounds,
+    boundsMin: [-1, -1, -1],
+    boundsMax: [1, 1, 1],
+    groups: [],
+    levels: [],
+    clusters,
+    inputs: new Uint32Array(0),
+    vertexBytes,
+    indices,
+    fallbackIndices: indices,
+  }).unwrap();
+  return { mesh, clusterLod };
+}
+
 function savePngIfRequested(name: string, width: number, height: number, pixels: Uint8Array): void {
   if (!VERIFY_DIR) return;
   mkdirSync(VERIFY_DIR, { recursive: true });
@@ -178,6 +231,97 @@ function savePngIfRequested(name: string, width: number, height: number, pixels:
 }
 
 describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () => {
+  it.each([
+    [4096, 4096],
+    [3116, 1543],
+    [2048, 1],
+  ] as const)('pairs a %i-slot pool with %i LRU candidates within 16 KiB workgroup storage', async (capacity, occupied) => {
+    const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
+    const buffers: GPUBuffer[] = [];
+    const allocate = (size: number, usage: number) => {
+      const buffer = native.createBuffer({ size, usage });
+      buffers.push(buffer);
+      return buffer;
+    };
+    try {
+      const frame = new Uint32Array(VSM_FRAME_UNIFORM_BYTES / 4);
+      frame.set([capacity, 128, capacity + 1, 1], 28);
+      const slots = new Uint32Array(capacity * 4);
+      for (let s = 0; s < occupied; s++) {
+        // The highest occupied slot is oldest. Free slots must be consumed first.
+        slots.set([VSM_SLOT_FLAG_OCCUPIED, ((s >> 7) << 16) | (s & 127), capacity - s, 1], s * 4);
+      }
+      const flags = new Uint32Array(VSM_TABLE_ENTRIES);
+      flags.fill(VSM_PAGE_FLAG_REQ_PRIMARY, capacity, capacity * 2);
+      const table = new Uint32Array(VSM_TABLE_ENTRIES);
+      const pipeline = native.createComputePipeline({
+        layout: 'auto',
+        compute: {
+          module: native.createShaderModule({ code: buildVsmAllocatePagesWgsl() }),
+          entryPoint: 'cs_vsm_pair_missing',
+        },
+      });
+      const entries = [
+        frame,
+        table,
+        flags,
+        slots,
+        new Uint32Array(VSM_COUNTERS_WORDS),
+        new Uint32Array(computeVsmWorkListsWords(capacity)),
+      ].map((bytes, binding) => {
+        const type = binding === 0 ? GPUBufferUsage.UNIFORM : GPUBufferUsage.STORAGE;
+        const buffer = allocate(
+          bytes.byteLength,
+          type | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        );
+        native.queue.writeBuffer(buffer, 0, bytes);
+        return { binding, resource: { buffer } };
+      });
+      const readback = allocate(capacity * 4, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+      const encoder = native.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(
+        0,
+        native.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }),
+      );
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      const output = entries[1]?.resource.buffer;
+      if (!output) throw new Error('Missing page table');
+      encoder.copyBufferToBuffer(output, capacity * 4, readback, 0, capacity * 4);
+      native.queue.submit([encoder.finish()]);
+      expect(await native.popErrorScope()).toBeNull();
+      await readback.mapAsync(GPUMapMode.READ);
+      const assigned = new Uint32Array(readback.getMappedRange());
+      const free = capacity - occupied;
+      // cs_vsm_pair_missing prioritizes near-center pages (|px-64|<24 && |py-64|<24) ahead of outer
+      // pages before pairing free slots first and LRU-oldest occupied slots next.
+      const order: number[] = [];
+      for (let i = 0; i < capacity; i++) {
+        const page = capacity + i;
+        const px = page & 127;
+        const py = page >> 7;
+        if (Math.abs(px - 64) < 24 && Math.abs(py - 64) < 24) order.push(i);
+      }
+      for (let i = 0; i < capacity; i++) {
+        const page = capacity + i;
+        const px = page & 127;
+        const py = page >> 7;
+        if (!(Math.abs(px - 64) < 24 && Math.abs(py - 64) < 24)) order.push(i);
+      }
+      expect(
+        order.every(
+          (i, rank) => assigned[i] === (rank < free ? occupied + rank + 1 : capacity - rank),
+        ),
+      ).toBe(true);
+      readback.unmap();
+    } finally {
+      for (const buffer of buffers) buffer.destroy();
+      kernel.dispose();
+    }
+  });
+
   it('verifies zero disabled cost, cross-page PCF parity, positive-zero depth pool, cache hits, Old+New & unrequested dirty retention, material/removal/overflow invalidation', async () => {
     const width = 160;
     const height = 120;
@@ -957,6 +1101,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
         clusterLod: boolean,
         vsm: Parameters<KernelRenderHost['renderWorld']>[1]['virtualShadowMap'],
         elapsed: number,
+        renderPath: 'forward' | 'deferred' = 'deferred',
       ) => {
         propagateTransforms(world);
         const ticket = ticketSeq++;
@@ -964,7 +1109,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
           .renderWorld(world, {
             width,
             height,
-            renderPath: 'deferred',
+            renderPath,
             clusterLod: clusterLod
               ? { enabled: true, targetPixelsPerEdge: 1.5, shadowTargetPixelsPerEdge: 1.5 }
               : false,
@@ -1146,6 +1291,104 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       expect(restored.tel?.unmappedPixels).toBe(0);
       expect(restored.tel?.bidirectionalConsistencyErrors).toBe(0);
 
+      // Fog requests every outer page. Reproduce the indexed failure at
+      // 65536 words, retry missing pages via references, then verify reuse.
+      await runMode(false, false, 0.224);
+      const { mesh, clusterLod } = createDenseCaster();
+      const dense = world
+        .spawn(
+          { component: Transform, data: { pos: Float32Array.of(20, 5, -9) } },
+          {
+            component: MeshFilter,
+            data: { assetHandle: assets.create({ ...mesh, clusterLod }).unwrap() },
+          },
+          { component: MeshRenderer, data: { materials: [stoneMat] } },
+          { component: ShadowParticipation, data: { cast: true, receive: false } },
+          { component: Visibility, data: { state: VisibilityStateValue.visible } },
+        )
+        .unwrap();
+      const options = { ...baseVsm, clipmapLevels: 2 as const, attributionStats: true };
+      const enabled = { ...options, fineClusterReferences: true };
+      const indexed = await runMode(true, { ...enabled, maxWindowClusterIndices: 65536 }, 0.24);
+      expect(indexed.tel?.outerIndexOverflowRollbackPages).toBeGreaterThan(0);
+      expect((await host.readVirtualShadowMapAttribution())?.outer.cluster.referenceBytes).toBe(0);
+      const pulled = await runMode(true, enabled, 0.256);
+      const snapshot = await host.readVirtualShadowMapAttribution();
+      expect(snapshot?.outer.cluster.referenceBytes).toBeGreaterThanOrEqual(191 * 8);
+      expect(snapshot?.outer.cluster.duplicatedTriangles).toBeGreaterThanOrEqual(24320);
+      expect(pulled.tel?.outerHitPages).toBe(
+        256 - (indexed.tel?.outerIndexOverflowRollbackPages ?? 0),
+      );
+      expect(pulled.tel?.missingPages).toBe(0);
+      expect(pulled.tel?.bidirectionalConsistencyErrors).toBe(0);
+      const cached = await runMode(true, enabled, 0.272);
+      expect(cached.tel?.outerHitPages).toBe(256);
+      expect((await host.readVirtualShadowMapAttribution())?.outer.cluster.referenceBytes).toBe(0);
+
+      // Compare the actual page contents in virtual order (slot assignment may
+      // change). Only the dense caster switches to the regular mesh path.
+      const virtualDepth = async (diag: typeof cached.vsmDiag, levels: 2 | 3) => {
+        const read = host.renderer.kernel.assets?.readBuffer;
+        if (!read || !diag?.buffers) throw new Error('Missing VSM buffers');
+        const entries = (128 * (levels - 1) + 16) * 128;
+        const table = await read(diag.buffers.pageTableBuffer, entries * 4);
+        const pool = await read(diag.buffers.depthPoolBuffer, diag.poolBytes);
+        if (!table || !pool) throw new Error('Missing depth readback');
+        const pages = new Uint32Array(table.buffer, table.byteOffset, entries);
+        const digest = createHash('sha256');
+        const bytes = 128 * 128 * 4;
+        const outer = (levels - 1) * 128 * 128;
+        for (const [page, id] of pages.entries()) {
+          if (page >= outer && page % 128 >= 16) continue;
+          if (page < outer && !id) continue;
+          if (!id || id * bytes > pool.byteLength) throw new Error('Invalid depth page');
+          digest.update(Uint32Array.of(page));
+          digest.update(pool.subarray((id - 1) * bytes, id * bytes));
+        }
+        return digest.digest('hex');
+      };
+      const pulledDepth = await virtualDepth(cached.vsmDiag, 2);
+      await runMode(false, false, 0.288);
+      const regularHandle = assets.create(mesh).unwrap();
+      world.set(dense, MeshFilter, { assetHandle: regularHandle }).unwrap();
+      const regular = await runMode(true, options, 0.304);
+      expect(await virtualDepth(regular.vsmDiag, 2)).toBe(pulledDepth);
+
+      // Bring the same caster into the fine levels. A failed window must retry
+      // its pages while complete pages remain eligible for cache hits.
+      await runMode(false, false, 0.306);
+      world.set(dense, Transform, { pos: Float32Array.of(0, 2.8, -1.5) }).unwrap();
+      world
+        .set(dense, MeshFilter, { assetHandle: assets.create({ ...mesh, clusterLod }).unwrap() })
+        .unwrap();
+      const three = {
+        ...options,
+        clipmapLevels: 3,
+        firstLevelExtent: 32,
+        maxPhysicalPages: 2048,
+        maxRasterWindows: 128,
+      } as const;
+      const fine = { ...three, fineClusterReferences: true };
+      const limited = await runMode(true, three, 0.308, 'forward');
+      expect(limited.tel?.nearIndexOverflowRollbackPages).toBeGreaterThan(0);
+      expect(limited.tel?.middleIndexOverflowRollbackPages).toBeGreaterThan(0);
+      expect(limited.tel?.outerIndexOverflowRollbackPages).toBeGreaterThan(0);
+      const complete = await runMode(true, fine, 0.31, 'forward');
+      const attribution = await host.readVirtualShadowMapAttribution();
+      expect(attribution?.near.cluster.referenceBytes).toBeGreaterThan(0);
+      expect(attribution?.middle?.cluster.referenceBytes).toBeGreaterThan(0);
+      expect(attribution?.outer.cluster.referenceBytes).toBeGreaterThan(0);
+      expect(complete.tel?.hitPages).toBe(limited.tel?.servedPages);
+      expect(complete.tel?.missingPages).toBe(0);
+      expect(complete.tel?.bidirectionalConsistencyErrors).toBe(0);
+      const repeat = await runMode(true, fine, 0.312, 'forward');
+      expect(repeat.tel?.hitPages).toBe(complete.tel?.requestedPages);
+      const fineDepth = await virtualDepth(repeat.vsmDiag, 3);
+      await runMode(false, false, 0.314);
+      world.set(dense, MeshFilter, { assetHandle: regularHandle }).unwrap();
+      const full = await runMode(true, fine, 0.316, 'forward');
+      expect(await virtualDepth(full.vsmDiag, 3)).toBe(fineDepth);
+
       // Device-loss recovery (`host.renderer.recover()`) drops stale handles & cold-starts cleanly
       const origRecover = kernel.recoverDevice;
       (kernel as { recoverDevice?: () => { ok: true; value: number } }).recoverDevice = () =>
@@ -1154,7 +1397,7 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
           : { ok: true, value: 2 };
       const recGen = host.renderer.recover();
       expect(recGen.ok).toBe(true);
-      const postRecover = await runMode(true, baseVsm, 0.208);
+      const postRecover = await runMode(true, baseVsm, 0.32);
       expect(postRecover.vsmDiag?.lifecycle.deviceRecoveryResets).toBe(1);
       expect(postRecover.tel?.bidirectionalConsistencyErrors).toBe(0);
       expect(postRecover.tel?.unmappedPixels).toBe(0);
@@ -1462,6 +1705,29 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
         expect(mixed.tel?.clusterOutputCount).toBeGreaterThan(0);
         expect(mixed.tel?.unmappedPixels).toBe(0);
         expect(mixed.tel?.bidirectionalConsistencyErrors).toBe(0);
+
+        // Changing the admitted subset still leaves unrelated resident pages valid.
+        const options = {
+          enabled: true,
+          firstLevelExtent: 48,
+          maxPhysicalPages: 1024,
+          maxRasterWindows: 32,
+        };
+        for (const [time, limit] of [
+          [0.16, 18],
+          [0.176, 19],
+        ] as const) {
+          const changed = await step(options, time, limit);
+          expect(changed.diag?.cacheMode).toBe('cached');
+          expect(changed.diag?.clusterInstanceCandidateCount).toBe(limit);
+          expect(changed.tel?.hitPages).toBeGreaterThan(0);
+          expect(changed.tel?.invalidatedRedrawPages).toBeGreaterThan(0);
+          expect(changed.tel?.unmappedPixels).toBe(0);
+          expect(changed.tel?.bidirectionalConsistencyErrors).toBe(0);
+        }
+        const still = await step(options, 0.192, 19);
+        expect(still.tel?.dirtySlotsCleared).toBe(0);
+        expect(still.tel?.activeWindowCount).toBe(0);
       } finally {
         host.dispose();
         kernel.dispose();

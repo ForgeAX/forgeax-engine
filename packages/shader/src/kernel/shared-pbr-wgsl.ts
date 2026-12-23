@@ -20,6 +20,9 @@ import {
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  KERNEL_VIEW_VOLUMETRIC_FOG_3D_BIT,
+  KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
+  KERNEL_VOLUMETRIC_FOG_3D_WGSL,
   kernelLtcRectAreaWgsl,
   kernelReverseZTypedShadowWgsl,
   kernelSolarTransmittanceWgsl,
@@ -60,6 +63,9 @@ export {
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  KERNEL_VIEW_VOLUMETRIC_FOG_3D_BIT,
+  KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
+  KERNEL_VOLUMETRIC_FOG_3D_WGSL,
   kernelLtcRectAreaWgsl,
   kernelReverseZTypedShadowWgsl,
   kernelSolarTransmittanceWgsl,
@@ -499,6 +505,8 @@ function buildKernelRectAreaBranchWgsl(
   extendedLights: boolean,
   ltcLuts: boolean,
   standardPbrOnly = false,
+  localShadows = false,
+  typedShadowArrays = false,
 ): string {
   if (!physical || !extendedLights) {
     return `\n    {`;
@@ -513,7 +521,26 @@ function buildKernelRectAreaBranchWgsl(
         n, v, in.world_pos, ${rectBase}, f0, spec_f90, roughness, metallic, ndotv,
         light.position_range.xyz, half_w, half_h, lcol,
       )`;
-  return PIPELINE_WGSL_ASSETS['pbr/shared/rect-call'].replaceAll('__FX_TPL_0__', String(rectCall));
+  const rectShadowBlock = localShadows
+    ? `\n      if (in.obj_meta.x != 0u && (light.flags_meta.y & 1u) != 0u && u_view.light_meta.y != 0u) {
+        let r_slot = spot_shadow_for(i);
+        if (r_slot >= 0) {
+          let r_to = light.position_range.xyz - in.world_pos;
+          let r_dir = r_to * inverseSqrt(max(dot(r_to, r_to), 1e-8));
+          let rp = ${
+            typedShadowArrays
+              ? 'sample_spot_shadow_pcf(u32(r_slot), in.world_pos, geom_n, r_dir, u_view.ground_color_bias.w, 0.04, in.pos.xy)'
+              : 'sample_spot_shadow_pcf(u32(r_slot), in.world_pos, geom_n, r_dir, u_view.ground_color_bias.w, 0.04)'
+          };
+          if (rp.y > 0.5) {
+            rect_color = rect_color * rp.x;
+          }
+        }
+      }`
+    : '';
+  return PIPELINE_WGSL_ASSETS['pbr/shared/rect-call']
+    .replaceAll('__FX_TPL_0__', String(rectCall))
+    .replaceAll('__FX_TPL_1__', rectShadowBlock);
 }
 
 function buildKernelDirShadowBranchWgsl(
@@ -647,7 +674,7 @@ function selectKernelPbrBrdfWgsl(
   }
   return {
     physicalSetup: PIPELINE_WGSL_ASSETS['pbr/shared/physical-setup-clearcoat'],
-    brdfCall: `eval_physical_brdf(n, v, l, spec_l, spec_energy, base, f0, spec_f90, roughness, metallic, ndotv, ms_comp, kd_f0_d, kd_one_minus_m, clearcoat, cc_rough, sheen, sheen_color, sheen_rough, transmission, anisotropy, aniso_t, aniso_b)`,
+    brdfCall: `eval_physical_brdf(n, v, l, spec_l, spec_energy, base, f0, spec_f90, roughness, metallic, ndotv, ms_comp, kd_f0_d, kd_one_minus_m, clearcoat, cc_rough, sheen, sheen_color, sheen_rough, transmission, anisotropy, aniso_t, aniso_b, cc_to_light, cc_source_ext)`,
   };
 }
 
@@ -715,6 +742,8 @@ function forwardLocalContribution({
     extendedLights,
     ltcLuts,
     standardPbrOnly,
+    localShadows,
+    typedShadowArrays,
   );
   const decayBlock = extendedLights
     ? PIPELINE_WGSL_ASSETS['pbr/shared/decay-block']
@@ -832,7 +861,7 @@ ${local}
     .replaceAll('__FX_TPL_4__', accumulation);
 }
 
-const KERNEL_SHADOW_CASTER_PROJECT = PIPELINE_WGSL_ASSETS[
+export const KERNEL_SHADOW_CASTER_PROJECT = PIPELINE_WGSL_ASSETS[
   'pbr/shared/shadow-caster-project'
 ].replaceAll('__FX_TPL_0__', String(DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL));
 

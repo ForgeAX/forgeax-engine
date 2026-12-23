@@ -1,405 +1,333 @@
+import { ENTITY_NULL_RAW, World } from '@forgeax/engine-ecs';
+import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
+import { Collider, ColliderShapeValue } from '@forgeax/engine-physics';
+import { GlobalTransform } from '@forgeax/engine-scene';
+import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
-  validWaterFluidConfiguration,
-  type WaterFluidInstanceInput,
-  type WaterFluidRecipe,
-  WaterFluidSimulationSystem,
+  computeShallowWaterRiverGridResolution,
+  SHALLOW_WATER_BODY_SIM_DEFAULTS,
+  SHALLOW_WATER_DEFAULT_IMPACT_TRACKER_ACTIVE_FOR_SECONDS,
+  SHALLOW_WATER_DEFAULT_MAX_ACTIVE_PAWN_NUM,
+  SHALLOW_WATER_DEFAULT_MAX_IMPULSE_FORCE_NUM,
+  SHALLOW_WATER_DEFAULT_REMAIN_ACTIVE_FOR_SECONDS,
+  SHALLOW_WATER_DEFAULT_RESOLUTION_MAX_AXIS,
+  SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M,
+  SHALLOW_WATER_IMPACT_TRACE_HALF_HEIGHT_M,
+  SHALLOW_WATER_RIVER_DEFAULTS,
+  ShallowWaterSettings,
+  ShallowWaterSimParameters,
 } from '../fluid-simulation.js';
+import { buildWaterPackOutputs } from '../pack-cook.js';
+import { createWaterAssetRegistry } from '../render/__tests__/water-registry.fixture.js';
+import type {
+  WaterFluidFrameInput,
+  WaterFluidKernelFeatureHandle,
+} from '../render/fluid-kernel-feature.js';
+import { EcsWaterFluidSync, type WaterFluidSyncHostAdapter } from '../render/water-fluid-sync.js';
+import {
+  registerWaterSceneComponents,
+  WaterBodyInstance,
+  WaterFluidImpulseStream,
+  WaterFluidSimulation,
+  WaterShallowCollider,
+} from '../scene/components.js';
+import {
+  appendImpulseRows,
+  type ShallowWaterStreamImpactInput,
+} from '../scene/water-fluid-impulse-stream.js';
+import { validShallowWaterSettings, validShallowWaterSimParameters } from '../validate.js';
 
-function recipe(): WaterFluidRecipe {
-  const target = (channels: WaterFluidRecipe['targets']['height']['channels']) => ({
-    format: 'rgba16float' as const,
-    filter: 'linear' as const,
-    address: 'repeat' as const,
-    origin: 'top-left' as const,
-    channels,
-    clear: [0, 0, 0, 1] as const,
-  });
+function makeWorldMatrix(x: number, y: number, z: number): Float32Array {
+  return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]);
+}
+
+function createFakeFluidHostAdapter() {
+  let capturedFrames: readonly WaterFluidFrameInput[] = [];
+  let featureEnabled = false;
+  const fakeHandle: WaterFluidKernelFeatureHandle = {
+    feature: {
+      name: 'kernel.water-fluid',
+      stage: 'before-main',
+      enabled: false,
+      install: () => ok(undefined),
+    },
+    mode: 'compute',
+    supported: true,
+    disposed: false,
+    setFrames: (frames) => {
+      capturedFrames = frames;
+      return ok(frames.length);
+    },
+    field: () => undefined,
+    bakedRiver: () => undefined,
+    hasScheduledSteps: () => capturedFrames.some((f) => f.paused !== true),
+    inspect: () => ({
+      mode: 'compute',
+      supported: true,
+      stateFormat: 'rgba32float',
+      activeInstances: capturedFrames.length,
+      scheduledInstances: capturedFrames.length,
+      totalSubstepsDispatched: 0,
+      instances: [],
+    }),
+    clear: () => {
+      capturedFrames = [];
+    },
+    resetForDeviceLoss: () => {
+      capturedFrames = [];
+    },
+    dispose: () => {
+      capturedFrames = [];
+    },
+  };
+  const adapter: WaterFluidSyncHostAdapter = {
+    fluidCapabilities: {
+      supportsCompute: true,
+      supportsStorageTexture: true,
+      rgba16floatRenderable: true,
+      rgba32floatRenderable: true,
+    },
+    enableWaterFluid: () => ok(fakeHandle),
+    setFeatureEnabled: (_name, enabled) => {
+      featureEnabled = enabled;
+      return true;
+    },
+    waterFluidInfo: () => undefined,
+  };
   return {
-    kind: 'water-simulation-recipe',
-    system: 'fluid-simulation',
-    configurationVersion: 1,
-    solverMode: 'shallow',
-    terrainMode: 'constant-depth',
-    resolution: [16, 16],
-    virtualFps: 10,
-    maxStepsPerFrame: 5,
-    gridExtentM: [24, 24],
-    maxImpulses: 8,
-    waveFoam: { resolution: 16, gridExtentM: 24 },
-    impulseNoiseGuid: '00000000-0000-7000-8000-000000000001',
-    targets: {
-      height: target('shallow-depth-bed-m'),
-      velocity: target('velocity-xz-m/s'),
-      normalHeight: target('normal-xz-height-m'),
-      forces: target('height-foam-mask'),
-      velocityForces: target('velocity-xz-m/s'),
-      wave: target('wave-foam'),
-      foam: target('foam'),
-    },
-    injectionLimits: {
-      heightDeltaM: { encodedRange: [-2, 2], unit: 'm' },
-      foamStrength: { encodedRange: [0, 4], unit: 'unitless' },
-    },
-    parameters: {
-      travelSpeed: 0.95,
-      rippleDamping: 0.01,
-      rippleFoamDamping: 0.998,
-      rippleFoamErasure: 0.1,
-      fluidDampingPerSecond: 0.1,
-      gravityMPerSecSquared: 9.8,
-      shallowEdgeLengthM: 0.001,
-      shallowFadingBackPerSecond: 0.25,
-      terrainUseWaterDepthOnly: 0,
-      shallowFoamFadePerSecond: 2,
-      shallowFoamInjection: 0.5,
-      shallowVelocityForFoamMPerSecond: 1.28,
-      shallowFoamSlopeMinimum: 0.5,
-      shallowFoamSlopeRange: 0.05,
-      shallowNormalHeightScale: 5,
-      constantWaterDepthM: 2,
-      evaporationMPerSecond: 0,
-      maskThreshold: 0.5,
-      normalHeightScale: 1,
-      waveNormalAmount: 10,
-      waveNormalBias: 0,
-      waveMinimumHeightM: 0.48,
-      normalDefaultDepthM: 0,
-      normalFoamAmount: 0.01,
-      normalFoamHeightScale: 16,
-      normalEdgeFalloff: 0.2,
-      waveHeightDivisorM: 0.48,
-      waveEdgeFalloff: 0.2,
-      waveTimeBiasSeconds: 0,
-      foamFadePerFrame: 0.006,
-      foamDiffusion: 0.5,
-      foamEdgeFalloff: 0.2,
-      foamWetPerMeter: 2,
-      foamWetFadePerFrame: 0.001,
-      foamToneMapDensity: 0.1,
-    },
-    shallowFoamEnabled: true,
-    foamEnabled: true,
-    materialGuids: [],
-    textureGuids: [],
+    adapter,
+    getCapturedFrames: () => capturedFrames,
+    isFeatureEnabled: () => featureEnabled,
   };
 }
 
-function input(): WaterFluidInstanceInput {
-  return {
-    instanceId: 'local-fluid',
-    recipeGuid: 'recipe',
-    recipeVersion: '1',
-    recipe: recipe(),
-    bodyGuid: 'body',
-    bodyGeneration: 1,
-    centerM: [0, 0, 0],
-    waveFoamCenterM: [0, 0, 0],
-    enabled: true,
-    resetRevision: 0,
-    impulseNoiseDependency: {
-      guid: '00000000-0000-7000-8000-000000000001',
-      kind: 'texture',
-      status: 'valid',
-    },
-  };
-}
+describe(' ShallowWaterSettings, Defaults & EcsWaterFluidSync Runtime Invariants', () => {
+  it('exposes exact SI-metric defaults and validates decoupled ShallowWaterSettings / SimParameters', () => {
+    expect(SHALLOW_WATER_DEFAULT_WORLD_GRID_SIZE_M).toBe(20.0);
+    expect(SHALLOW_WATER_DEFAULT_RESOLUTION_MAX_AXIS).toBe(512);
+    expect(SHALLOW_WATER_DEFAULT_MAX_ACTIVE_PAWN_NUM).toBe(6);
+    expect(SHALLOW_WATER_DEFAULT_MAX_IMPULSE_FORCE_NUM).toBe(6);
+    expect(SHALLOW_WATER_DEFAULT_REMAIN_ACTIVE_FOR_SECONDS).toBe(15.0);
+    expect(SHALLOW_WATER_DEFAULT_IMPACT_TRACKER_ACTIVE_FOR_SECONDS).toBe(5.0);
+    expect(SHALLOW_WATER_IMPACT_TRACE_HALF_HEIGHT_M).toBe(0.1);
+    expect(SHALLOW_WATER_BODY_SIM_DEFAULTS.gravityMps2).toBeCloseTo(9.8, 5);
+    expect(SHALLOW_WATER_RIVER_DEFAULTS.numSteps).toBeGreaterThan(0);
 
-const force = {
-  kind: 'direct' as const,
-  positionM: [0, 0, 0] as const,
-  radiusM: 1,
-  heightDeltaM: 0.2,
-  lifetimeSeconds: 0,
-  foamStrength: 0.5,
-};
-
-function mounted() {
-  const system = new WaterFluidSimulationSystem();
-  const instance = input();
-  system.reconcile([instance]).unwrap();
-  return { system, instance };
-}
-
-function frame(
-  system: WaterFluidSimulationSystem,
-  time: number,
-  devGen = 0,
-  sourceFrame = Math.round(time * 1_000_000),
-) {
-  const value = system.prepare(time, devGen, sourceFrame).unwrap()[0];
-  if (value === undefined) throw new Error('Missing enabled fluid');
-  return value;
-}
-
-describe('Water fluid source admission and submission', () => {
-  it('admits both explicit kernel versions and rejects unknown versions', () => {
-    for (const configurationVersion of [1, 2])
-      expect(validWaterFluidConfiguration({ ...recipe(), configurationVersion })).toBe(true);
-    expect(validWaterFluidConfiguration({ ...recipe(), configurationVersion: 3 })).toBe(false);
-  });
-
-  it('rejects rectangular grids that cannot preserve the scalar source sampling contract', () => {
-    const configuration = recipe();
-    expect(validWaterFluidConfiguration({ ...configuration, resolution: [16, 8] })).toBe(false);
-    expect(validWaterFluidConfiguration({ ...configuration, gridExtentM: [24, 18] })).toBe(false);
-  });
-
-  it('rejects an incompatible target channel contract before mounting any instance', () => {
-    const { system, instance } = mounted();
-    const bad = structuredClone(instance);
-    Object.assign(bad.recipe.targets.height, { channels: 'ripple-height-m' });
-    expect(validWaterFluidConfiguration(bad.recipe)).toBe(false);
-    expect(system.reconcile([bad])).toMatchObject({
-      ok: false,
-      error: { code: 'fluid-recipe-invalid' },
+    expect(computeShallowWaterRiverGridResolution({ x: 40, y: 20 }, 512)).toEqual({
+      x: 512,
+      y: 256,
     });
-    expect(frame(system, 0).instance.recipe.targets.height.channels).toBe('shallow-depth-bed-m');
+
+    const defaultSettings = new ShallowWaterSettings();
+    expect(defaultSettings.shallowWaterSimParameters).toBeInstanceOf(ShallowWaterSimParameters);
+    expect(defaultSettings.defaultShallowWaterCollisionNdc).toBeNull();
+    expect(defaultSettings.waterMpc).toBeNull();
+    expect(defaultSettings.maxActivePawnNum).toBe(6);
+    expect(defaultSettings.maxImpulseForceNum).toBe(6);
+    expect(defaultSettings.getCategoryName()).toBe('Plugins');
+    expect(validShallowWaterSettings(defaultSettings)).toBe(true);
+
+    expect(validShallowWaterSimParameters({ worldGridSizeM: 24, resolutionMaxAxis: 256 })).toBe(
+      true,
+    );
+    expect(validShallowWaterSimParameters({ worldGridSizeM: -1 })).toBe(false);
+    expect(validShallowWaterSimParameters({ resolutionMaxAxis: 0 })).toBe(false);
+
+    expect(
+      validShallowWaterSettings({
+        useDefaultShallowWaterSubsystem: true,
+        shallowWaterSimParameters: { worldGridSizeM: 32, resolutionMaxAxis: 512 },
+        maxActivePawnNum: 4,
+        maxImpulseForceNum: 8,
+      }),
+    ).toBe(true);
+    expect(validShallowWaterSettings({ maxActivePawnNum: -1 })).toBe(false);
   });
 
-  it('advances only accepted fixed steps and consumes queued impulses on submit', () => {
-    const { system } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    system.enqueueImpulse('local-fluid', force).unwrap();
-    expect(frame(system, 0.1).steps).toHaveLength(0);
-    const candidate = frame(system, 0.31);
-    expect(candidate.steps).toHaveLength(3);
-    expect(candidate.impulses).toHaveLength(1);
-    expect(frame(system, 0.31)).toEqual(candidate);
-    expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(1);
-    system.submit(candidate).unwrap();
-    expect(system.inspect()['local-fluid']).toMatchObject({
-      kind: 'active',
-      fixedStep: 3,
-      queuedImpulses: 0,
-    });
-    expect(frame(system, 0.41).impulses).toEqual([]);
-  });
+  it('enforces 15s idle auto-sleep (paused), default budget 6, sticky UpdateActivePawns + 3D sort, and vertical RegisterImpact wake gating', async () => {
+    const assets = createWaterAssetRegistry();
+    const world = new World({ assets });
+    const disposeWater = registerWaterSceneComponents(world);
+    world.components.register(Collider).unwrap();
+    world.components.register(GlobalTransform).unwrap();
+    const sync = new EcsWaterFluidSync();
+    const { adapter, getCapturedFrames, isFeatureEnabled } = createFakeFluidHostAdapter();
 
-  it('hands unconsumed impulses to a caller that carries them to another World', () => {
-    const { system } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    system.enqueueImpulse('local-fluid', force).unwrap();
-    system.enqueueImpulse('local-fluid', { ...force, radiusM: force.radiusM / 2 }).unwrap();
-    const taken = system.takePendingImpulses('local-fluid');
-    expect(taken.map((impulse) => impulse.radiusM)).toEqual([force.radiusM, force.radiusM / 2]);
-    expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(0);
-    expect(frame(system, 0.31).impulses).toEqual([]);
-    expect(system.takePendingImpulses('local-fluid')).toEqual([]);
-    expect(system.takePendingImpulses('missing')).toEqual([]);
-  });
-
-  it('consumes a submitted outer-frame force snapshot even without a solver substep', () => {
-    const { system } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    system.enqueueImpulse('local-fluid', force).unwrap();
-    const zero = frame(system, 0.05);
-    expect(zero.steps).toHaveLength(0);
-    expect(zero.impulses).toHaveLength(1);
-    system.submit(zero).unwrap();
-    expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(0);
-    expect(frame(system, 0.31).impulses).toEqual([]);
-  });
-
-  it('rejects an older zero-step acknowledgment at the same time without losing newer active inputs', () => {
-    const { system } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    system.enqueueImpulse('local-fluid', { ...force, lifetimeSeconds: 10 }).unwrap();
-    const older = frame(system, 0.05, 0, 1);
-    system
-      .enqueueImpulse('local-fluid', { ...force, heightDeltaM: -0.4, lifetimeSeconds: 10 })
-      .unwrap();
-    const newer = frame(system, 0.05, 0, 2);
-    expect(older.steps).toEqual([]);
-    expect(newer.steps).toEqual([]);
-    system.submit(newer).unwrap();
-    expect(system.submit(older)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
-    expect(system.inspect()['local-fluid']).toMatchObject({ queuedImpulses: 0 });
-    expect(frame(system, 0.05).active.map((impulse) => impulse.sequence)).toEqual([1, 2]);
-    expect(system.submit(newer)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
-  });
-
-  it('redraws an accepted impulse until its strict outer-frame lifetime expires', () => {
-    const { system } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    system.enqueueImpulse('local-fluid', { ...force, lifetimeSeconds: 1 }).unwrap();
-    const accepted = frame(system, 0.61);
-    system.submit(accepted).unwrap();
-    const surviving = frame(system, 0.8);
-    expect(surviving.impulses).toHaveLength(1);
-    system.submit(surviving).unwrap();
-    const expiring = frame(system, 1);
-    expect(expiring.impulses).toHaveLength(1);
-    system.submit(expiring).unwrap();
-    expect(frame(system, 1.01).impulses).toEqual([]);
-  });
-
-  it.each([
-    'disable',
-    'recipe-version',
-    'recipe-configuration',
-  ] as const)('retains accepted queued inputs and sequence across %s until successful submission', (change) => {
-    const { system, instance } = mounted();
-    expect(system.enqueueImpulse('local-fluid', force).unwrap()).toBe(1);
-    const old = frame(system, 0);
-    expect(system.enqueueImpulse('local-fluid', { ...force, heightDeltaM: -0.4 }).unwrap()).toBe(2);
-    const next =
-      change === 'disable'
-        ? { ...instance, enabled: false }
-        : change === 'recipe-version'
-          ? { ...instance, recipeVersion: '2' }
-          : {
-              ...instance,
-              recipe: {
-                ...instance.recipe,
-                parameters: { ...instance.recipe.parameters, travelSpeed: 0.8 },
+    try {
+      const packageId = definePackageId('019a0000-0000-7000-8000-000000000899');
+      const matGuid = AssetGuid.format(AssetGuid.derive(packageId, 'material'));
+      const cooked = (
+        await buildWaterPackOutputs(
+          {
+            body: {
+              kind: 'water-body',
+              type: 'lake',
+              baseHeightM: 0.0,
+              surfaceMaterialGuid: matGuid,
+              spline: {
+                closed: true,
+                points: [
+                  { positionM: [-20, 0, -20] },
+                  { positionM: [20, 0, -20] },
+                  { positionM: [20, 0, 20] },
+                  { positionM: [-20, 0, 20] },
+                ],
               },
-            };
-    system.reconcile([next]).unwrap();
-    expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(2);
-    expect(system.submit(old)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
-    if (change === 'disable') {
-      expect(system.prepare(5, 0, 1).unwrap()).toEqual([]);
-      expect(system.enqueueImpulse('local-fluid', force)).toMatchObject({
-        ok: false,
-        error: { code: 'fluid-force-invalid', detail: { reason: 'disabled' } },
-      });
-      system.reconcile([{ ...next, enabled: true }]).unwrap();
+            },
+          },
+          { packageId },
+        )
+      ).unwrap();
+      const bodyHandle = assets.create(cooked.body).unwrap();
+      const recipeHandle = assets
+        .create({
+          kind: 'water-simulation-recipe',
+          system: 'water-advanced',
+          configurationVersion: 1,
+          enabledFeatures: [],
+          materialGuids: [],
+          textureGuids: [],
+        } as never)
+        .unwrap();
+
+      const bodyEntity = world
+        .spawn(
+          { component: WaterBodyInstance, data: { body: bodyHandle } },
+          { component: GlobalTransform, data: { world: makeWorldMatrix(0, 2.0, 0) } },
+        )
+        .unwrap();
+      const simEntity = world
+        .spawn(
+          {
+            component: WaterFluidSimulation,
+            data: { recipe: recipeHandle, body: bodyEntity, enabled: true, resetRevision: 0 },
+          },
+          {
+            component: WaterFluidImpulseStream,
+            data: { sequence: 0, rows: new Float32Array(0) },
+          },
+          { component: GlobalTransform, data: { world: makeWorldMatrix(0, 2.0, 0) } },
+        )
+        .unwrap();
+
+      // 1. Spawned idle without overlap -> paused = true immediately
+      sync.sync(world, adapter, 1, 1.0, 1 / 60);
+      expect(getCapturedFrames()[0]?.paused).toBe(true);
+      expect(isFeatureEnabled()).toBe(false);
+
+      // 2. High-altitude out-of-range impact (y = 20m vs water y = 2.0m, radius = 0.5m) -> rejected by vertical trace, stays paused
+      const highImpact: ShallowWaterStreamImpactInput = {
+        kind: 'direct',
+        positionM: { x: 0, y: 20.0, z: 0 },
+        velocityMps: { x: 0, y: -5, z: 0 },
+        radiusM: 0.5,
+        lifetimeSeconds: 5.0,
+      };
+      world
+        .set(simEntity, WaterFluidImpulseStream, {
+          sequence: 1,
+          rows: Array.from(appendImpulseRows(new Float32Array(0), [highImpact])),
+        })
+        .unwrap();
+      sync.sync(world, adapter, 2, 2.0, 1 / 60);
+      expect(getCapturedFrames()[0]?.impacts).toHaveLength(0);
+      expect(getCapturedFrames()[0]?.paused).toBe(true);
+
+      // 3. Valid surface impact (y = 2.05m within 2.0m +- (0.5 + 0.1)m) + 8 impacts capped to default budget 6
+      const surfaceImpacts: ShallowWaterStreamImpactInput[] = Array.from({ length: 8 }, (_, i) => ({
+        kind: 'direct',
+        positionM: { x: i * 0.2, y: 2.05, z: 0 },
+        velocityMps: { x: 0, y: -4, z: 0 },
+        radiusM: 0.5,
+        lifetimeSeconds: 1.0,
+      }));
+      world
+        .set(simEntity, WaterFluidImpulseStream, {
+          sequence: 1 + surfaceImpacts.length,
+          rows: Array.from(appendImpulseRows(new Float32Array(0), surfaceImpacts)),
+        })
+        .unwrap();
+      sync.sync(world, adapter, 3, 10.0, 1 / 60);
+      expect(getCapturedFrames()[0]?.impacts).toHaveLength(6);
+      expect(getCapturedFrames()[0]?.paused).toBe(false);
+      expect(isFeatureEnabled()).toBe(true);
+
+      // Tracker expires at t = 11.0s; still awake at t = 25.5s (14.5s after last overlap at t = 11s), sleeps at t = 26.5s (> 15s)
+      sync.sync(world, adapter, 4, 10.5, 1 / 60);
+      expect(getCapturedFrames()[0]?.paused).toBe(false);
+      sync.sync(world, adapter, 5, 25.2, 1 / 60);
+      expect(getCapturedFrames()[0]?.paused).toBe(false);
+      sync.sync(world, adapter, 6, 26.0, 1 / 60);
+      expect(getCapturedFrames()[0]?.paused).toBe(true);
+
+      // 4. Default collider budget = 6, 3D distance sort, and sticky active slot retention across frames
+      const colliderEntities = Array.from({ length: 6 }, (_, i) =>
+        world
+          .spawn(
+            { component: WaterShallowCollider, data: { enabled: true } },
+            { component: Collider, data: { shape: ColliderShapeValue.sphere, radius: 0.5 } },
+            { component: GlobalTransform, data: { world: makeWorldMatrix(2.0 + i * 0.5, 2.0, 0) } },
+          )
+          .unwrap(),
+      );
+      // Mid-air collider (y=10.0m, radius=0.5m > waterTopYM=2.0m) is gated out by vertical water-volume overlap,
+      // while among overlapping colliders (water volume [-2.0m, 2.0m]), one deeper underwater (x=5.0, y=-0.5 -> 3D distSq = 25 + 6.25 = 31.25)
+      // loses 3D distance sort to one near the waterline (x=5.5, y=2.2, bottom=1.7 <= 2.0 -> 3D distSq = 30.25 + 0.04 = 30.29)
+      world
+        .spawn(
+          { component: WaterShallowCollider, data: { enabled: true } },
+          { component: Collider, data: { shape: ColliderShapeValue.sphere, radius: 0.5 } },
+          { component: GlobalTransform, data: { world: makeWorldMatrix(1.0, 10.0, 0) } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: WaterShallowCollider, data: { enabled: true } },
+          { component: Collider, data: { shape: ColliderShapeValue.sphere, radius: 0.5 } },
+          { component: GlobalTransform, data: { world: makeWorldMatrix(5.0, -0.5, 0) } },
+        )
+        .unwrap();
+      const overheadCloser3D = world
+        .spawn(
+          { component: WaterShallowCollider, data: { enabled: true } },
+          { component: Collider, data: { shape: ColliderShapeValue.sphere, radius: 0.5 } },
+          { component: GlobalTransform, data: { world: makeWorldMatrix(5.5, 2.2, 0) } },
+        )
+        .unwrap();
+
+      sync.sync(world, adapter, 7, 30.0, 1 / 60);
+      expect(getCapturedFrames()[0]?.colliders).toHaveLength(6);
+      expect(getCapturedFrames()[0]?.paused).toBe(false);
+
+      // Move sticky collider #0 to x = 8.0m (still inside 10m half-span, farther than x = 5.5m),
+      // verify sticky retention keeps all 6 original colliders without thrashing
+      const firstSticky = colliderEntities[0];
+      expect(firstSticky).toBeDefined();
+      if (firstSticky !== undefined && Number(firstSticky) !== ENTITY_NULL_RAW) {
+        world.set(firstSticky, GlobalTransform, { world: makeWorldMatrix(8.0, 2.0, 0) }).unwrap();
+      }
+      sync.sync(world, adapter, 8, 30.1, 1 / 60);
+      const stickyPositionsX = getCapturedFrames()[0]?.colliders?.map((c) => c.positionM[0]) ?? [];
+      expect(stickyPositionsX).toHaveLength(6);
+      expect(stickyPositionsX).toContain(8.0);
+      expect(stickyPositionsX).not.toContain(5.5);
+
+      // Move sticky collider #0 outside the 10m grid half-span (x = 50m) -> frees 1 slot,
+      // which 3D distance sort fills with overheadCloser3D (x = 5.5, y = 3.0) over (x = 5.0, y = 10.0)!
+      if (firstSticky !== undefined) {
+        world.set(firstSticky, GlobalTransform, { world: makeWorldMatrix(50.0, 2.0, 0) }).unwrap();
+      }
+      expect(Number(overheadCloser3D)).toBeGreaterThan(0);
+      sync.sync(world, adapter, 9, 30.2, 1 / 60);
+      const refilledPositionsX =
+        getCapturedFrames()[0]?.colliders?.map((c) => c.positionM[0]) ?? [];
+      expect(refilledPositionsX).toHaveLength(6);
+      expect(refilledPositionsX).toContain(5.5);
+      expect(refilledPositionsX).not.toContain(5.0);
+    } finally {
+      sync.dispose();
+      disposeWater();
     }
-    const resumed = frame(system, 5);
-    expect(resumed.initialize).toBe(true);
-    expect(resumed.impulses).toHaveLength(2);
-    expect(frame(system, 5)).toEqual(resumed);
-    expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(2);
-    expect(system.enqueueImpulse('local-fluid', force).unwrap()).toBe(3);
-    system.submit(resumed).unwrap();
-    expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(1);
-    expect(frame(system, 5).impulses).toHaveLength(1);
-  });
-
-  it.each([
-    'reset',
-    'body-guid',
-    'body-generation',
-    'removal',
-  ] as const)('clears queued inputs on %s', (change) => {
-    const { system, instance } = mounted();
-    system.enqueueImpulse('local-fluid', force).unwrap();
-    const next =
-      change === 'reset'
-        ? { ...instance, resetRevision: 1 }
-        : change === 'body-guid'
-          ? { ...instance, bodyGuid: 'replacement' }
-          : change === 'body-generation'
-            ? { ...instance, bodyGeneration: 2 }
-            : instance;
-    if (change === 'removal') system.reconcile([]).unwrap();
-    system.reconcile([next]).unwrap();
-    expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(0);
-    expect(frame(system, 5).impulses).toEqual([]);
-  });
-
-  it('publishes deeply immutable snapshots detached from caller configuration and forces', () => {
-    const { system, instance } = mounted();
-    system.enqueueImpulse('local-fluid', force).unwrap();
-    const candidate = frame(system, 0);
-    const [impulse] = candidate.impulses;
-    if (impulse === undefined) throw new Error('Expected the enqueued fluid impulse');
-    (candidate.instance.centerM as number[])[0] = 4;
-    (impulse.positionM as number[])[0] = 4;
-    Object.assign(instance.centerM, [9, 9, 9]);
-    const detached = frame(system, 0);
-    expect(detached.instance.centerM).toEqual([0, 0, 0]);
-    expect(detached.impulses[0]?.positionM).toEqual([0, 0, 0]);
-    Object.assign(instance.recipe.parameters, { waveNormalAmount: 4 });
-    expect(frame(system, 0).instance.recipe.parameters.waveNormalAmount).toBe(10);
-  });
-
-  it('restarts device history and rejects late feedback from the previous device', () => {
-    const { system } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    const previous = frame(system, 0.31);
-    system.submit(previous).unwrap();
-    const recovered = frame(system, 0.4, 1, 0);
-    expect(recovered).toMatchObject({ initialize: true, steps: [] });
-    system.submit(recovered).unwrap();
-    expect(system.submit(previous)).toMatchObject({
-      ok: false,
-      error: { code: 'fluid-step-stale' },
-    });
-    expect(system.inspect()['local-fluid']).toMatchObject({
-      kind: 'active',
-      fixedStep: 0,
-    });
-  });
-
-  it('retains previous submitted grid center and leaves CPU body data outside the visual field', () => {
-    const { system, instance } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    system.reconcile([{ ...instance, centerM: [3, 0, 2] }]).unwrap();
-    const moved = frame(system, 0.11);
-    expect(moved.steps[0]).toMatchObject({
-      centerM: [3, 0, 2],
-      previousCenterM: [0, 0, 0],
-    });
-    system.submit(moved).unwrap();
-    expect(system.inspect()['local-fluid']).toMatchObject({ centerM: [3, 0, 2] });
-    expect(instance.centerM).toEqual([0, 0, 0]);
-  });
-
-  it('admits the full-radius XZ circle against the cached solver center, independently of Y', () => {
-    const { system, instance } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    expect(system.enqueueImpulse('local-fluid', { ...force, positionM: [24, 1e6, 0] }).ok).toBe(
-      true,
-    );
-    expect(system.enqueueImpulse('local-fluid', { ...force, positionM: [24.00001, 0, 0] }).ok).toBe(
-      false,
-    );
-    system.reconcile([{ ...instance, centerM: [50, 0, 0] }]).unwrap();
-    expect(system.enqueueImpulse('local-fluid', { ...force, positionM: [0, 0, 0] }).ok).toBe(true);
-    expect(system.enqueueImpulse('local-fluid', { ...force, positionM: [50, 0, 0] }).ok).toBe(
-      false,
-    );
-    system.submit(frame(system, 0.11)).unwrap();
-    expect(system.enqueueImpulse('local-fluid', { ...force, positionM: [50, -1e6, 24] }).ok).toBe(
-      true,
-    );
-    expect(system.enqueueImpulse('local-fluid', { ...force, positionM: [0, 0, 0] }).ok).toBe(false);
-  });
-
-  it('reinitializes RT history while active impulse timers freeze across disable and reset', () => {
-    const { system, instance } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    system.enqueueImpulse('local-fluid', { ...force, lifetimeSeconds: 10 }).unwrap();
-    const active = frame(system, 0.31);
-    system.submit(active).unwrap();
-    system.enqueueImpulse('local-fluid', force).unwrap();
-    const late = frame(system, 0.42);
-    system.reconcile([{ ...instance, enabled: false }]).unwrap();
-    expect(system.prepare(0.5, 0, 500_000).unwrap()).toEqual([]);
-    expect(system.inspect()['local-fluid']).toMatchObject({
-      kind: 'disabled',
-      queuedImpulses: 1,
-    });
-    expect(system.submit(late)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
-    const moved = { ...instance, centerM: [3, 0, 2] as const };
-    system.reconcile([moved]).unwrap();
-    const restarted = frame(system, 5);
-    expect(restarted.simulationGeneration).toBeGreaterThan(active.simulationGeneration);
-    expect(restarted).toMatchObject({
-      initialize: true,
-      steps: [],
-      active: [{ elapsedSeconds: 0.31 }],
-      previousCenterM: moved.centerM,
-    });
-    system.submit(restarted).unwrap();
-    expect(system.inspect()['local-fluid']).toMatchObject({
-      kind: 'active',
-      fixedStep: 0,
-      centerM: moved.centerM,
-    });
-    system.reconcile([{ ...moved, resetRevision: 1 }]).unwrap();
-    expect(frame(system, 20).active).toEqual([]);
   });
 });

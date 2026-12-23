@@ -320,23 +320,36 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(namesC.indexOf('standard-grade')).toBeLessThan(namesC.indexOf('standard-ldr-readback'));
     expect(namesC.indexOf('standard-ldr-readback')).toBeLessThan(namesC.indexOf('standard-encode'));
 
-    // Retired SMAA 1x feature must fail explicitly without silent fallback.
-    const retiredSmaa: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    // UE 5.9 SMAA feature runs cleanly in the after-tonemap stage over encoded LDR output.
+    const smaaStub: KernelRenderFeature<KernelStandardPipelineFrame> = {
       name: 'kernel.smaa',
       stage: 'after-tonemap',
-      install() {
+      install(builder, t) {
+        const out = builder.createTexture('kernel.smaa.output', { format: t.outputTarget.format });
+        if (!out.ok) return out;
+        const p = builder.addRasterPass('kernel.smaa.blend-pass', {
+          reads: [t.currentColor ?? t.sceneColor],
+          colorAttachments: [{ target: out.value, loadOp: 'clear', storeOp: 'store' }],
+          encode() {},
+        });
+        if (!p.ok) return p;
+        t.setCurrentColor?.(out.value);
         return ok(undefined);
       },
     };
-    const rejected = compileKernelRenderPipeline(
+    const withSmaa = compileKernelRenderPipeline(
       createKernelStandardPipeline(makeBaseTopology({ headless: true })),
-      [retiredSmaa],
+      [smaaStub],
       { surfaceSize: { width: 1280, height: 720 } },
     );
-    expect(rejected.ok).toBe(false);
-    if (!rejected.ok) {
-      expect(rejected.error.code).toBe('kernel-capability-unsupported');
-      expect(rejected.error.hint).toContain('SMAA');
+    expect(withSmaa.ok).toBe(true);
+    if (withSmaa.ok) {
+      const namesSmaa = withSmaa.value.inspect().passes.map((p) => p.name);
+      expect(namesSmaa).toContain('standard-grade');
+      expect(namesSmaa).toContain('kernel.smaa.blend-pass');
+      expect(namesSmaa.indexOf('standard-grade')).toBeLessThan(
+        namesSmaa.indexOf('kernel.smaa.blend-pass'),
+      );
     }
   });
 
@@ -1413,5 +1426,72 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect('WGSL_KERNEL_TONEMAP_OUTPUT_LUT_AE_TEX' in kernelShaders).toBe(false);
     expect('WGSL_KERNEL_TONEMAP_LINEAR_LDR_AE_TEX' in kernelShaders).toBe(false);
     expect('WGSL_KERNEL_TONEMAP_LINEAR_LDR_LUT_AE_TEX' in kernelShaders).toBe(false);
+  });
+
+  it('defers subsurface-scatter after lumen-hwrt and populates deferred forward-only GBuffer before Lumen', () => {
+    const { assets } = createMockAssets();
+    const depthPyramidShaders = createKernelDepthPyramidShaders(assets, true);
+    const hdrpAoShaders = createKernelHdrpAoShaders(assets);
+    const opaqueFogShaders = createOpaqueFogShaderCache(assets);
+    expect(depthPyramidShaders.ok && hdrpAoShaders.ok).toBe(true);
+    if (!depthPyramidShaders.ok || !hdrpAoShaders.ok) return;
+
+    const features: KernelRenderFeature<KernelStandardPipelineFrame>[] = [
+      {
+        name: SUBSURFACE_SCATTER_FEATURE_NAME,
+        stage: 'after-opaque',
+        install(builder, t) {
+          return builder.addRasterPass('subsurface-scatter-pass', {
+            colorAttachments: [{ target: t.sceneColor, loadOp: 'load', storeOp: 'store' }],
+            encode() {},
+          });
+        },
+      },
+      {
+        name: 'kernel.lumen-hwrt',
+        stage: 'after-opaque',
+        before: [SUBSURFACE_SCATTER_FEATURE_NAME],
+        install(builder, t) {
+          return builder.addRasterPass('lumen-hwrt-apply', {
+            colorAttachments: [{ target: t.sceneColor, loadOp: 'load', storeOp: 'store' }],
+            encode() {},
+          });
+        },
+      },
+    ];
+
+    const compiled = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        makeBaseTopology({
+          headless: true,
+          deferredPath: true,
+          compactGbuffer: true,
+          deferredSubsurface: true,
+          hasForwardOnlyDeferred: true,
+        }),
+        {
+          historyPool: createMockHistoryPool(),
+          depthPyramidShaders: depthPyramidShaders.value,
+          hdrpAoShaders: hdrpAoShaders.value,
+          opaqueFogShaders,
+        },
+      ),
+      features,
+      { surfaceSize: { width: 1280, height: 720 } },
+    );
+    expect(compiled.ok ? 'ok' : compiled.error).toBe('ok');
+    if (!compiled.ok) return;
+
+    const names = compiled.value.inspect().passes.map((p) => p.name);
+    const idx = (needle: string) => names.findIndex((n) => n.includes(needle));
+    expect(idx('standard-deferred-forward-opaque')).toBeGreaterThan(
+      idx('standard-deferred-lighting'),
+    );
+    expect(idx('standard-deferred-forward-only-gbuffer')).toBeGreaterThan(
+      idx('standard-deferred-forward-opaque'),
+    );
+    expect(idx('lumen-hwrt-apply')).toBeGreaterThan(idx('standard-deferred-forward-only-gbuffer'));
+    expect(idx('subsurface-scatter-pass')).toBeGreaterThan(idx('lumen-hwrt-apply'));
+    expect(names.filter((n) => n === 'subsurface-scatter-pass')).toHaveLength(1);
   });
 });

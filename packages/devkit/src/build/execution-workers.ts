@@ -115,7 +115,7 @@ export function executionWorkerEntries(
   runtimeImports: readonly string[] = PACK_PROGRAM_ENGINE_IMPORTS,
   delivery: 'browser' | 'native' = 'browser',
   hostRoot?: string,
-  workers: ExecutionWorkersOptions = {},
+  workers: ExecutionWorkersOptions | 'unavailable' = {},
   expectedRuntimeIdentity?: string,
 ): Plugin {
   let building = false;
@@ -218,12 +218,18 @@ export function executionWorkerEntries(
     source: string,
     id: string,
   ): Promise<ExecutionWorker | undefined> => {
+    if (source === './solver-worker-entry.mjs') {
+      return workers === 'unavailable' &&
+        (await ownerName(dirname(id.split('?')[0] ?? id))) === '@forgeax/engine-physics-rapier3d'
+        ? 'kernels'
+        : undefined;
+    }
     const kind = source.slice(2, source.indexOf('-worker-runtime'));
     // The Engine Worker owns the task pool; shared kernels are one consumer.
     const worker = kind === 'task' ? 'engine' : kind;
     if (
       (worker === 'engine' || worker === 'render') &&
-      workers[worker] === false &&
+      (workers === 'unavailable' || workers[worker] === false) &&
       (await ownerName(dirname(id.split('?')[0] ?? id))) === '@forgeax/engine-app'
     )
       return worker;
@@ -554,13 +560,15 @@ export function loadImport(specifier) {
         }
         return this.error('Vite preload helper no longer exposes its native import function');
       }
-      // These are the four App-owned literal constructor sites. Let Rollup
+      // Only match the owned App and solver constructor sites. Let Rollup
       // emit ordinary entries before Vite creates isolated Worker bundles;
       // otherwise a later bootstrap import evaluates Engine singletons twice
       // in the same realm (components, schedules and scene instance state).
       const pattern =
-        /new Worker\(\s*new URL\(\s*(['"])(\.\/(?:engine|render|task)-worker-runtime\.mjs)\1,\s*import\.meta\.url\s*\)/g;
-      const matches = [...code.matchAll(pattern)];
+        /new Worker\(\s*new URL\(\s*(['"])(\.\/(?:(?:engine|render|task)-worker-runtime|solver-worker-entry)\.mjs)\1,\s*import\.meta\.url\s*\)/g;
+      const matches = [...code.matchAll(pattern)].filter(
+        (match) => workers === 'unavailable' || match[2] !== './solver-worker-entry.mjs',
+      );
       if (matches.length === 0) return null;
       const output = new MagicString(code);
       for (const match of matches.reverse()) {
@@ -577,6 +585,7 @@ export function loadImport(specifier) {
           );
           continue;
         }
+        if (source === './solver-worker-entry.mjs') continue;
         const resolved = await this.resolve(source, id, { skipSelf: true });
         if (resolved === null) this.error(`Cannot resolve execution Worker ${source} from ${id}`);
         const reference = emitRuntimeEntry(this, resolved.id, basename(source, '.mjs'));

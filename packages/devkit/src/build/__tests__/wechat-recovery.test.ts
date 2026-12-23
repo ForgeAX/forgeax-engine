@@ -28,12 +28,13 @@ const { createBlitzUi } = (await import(
 const { createWechatPlatform, createWechatInputBackend, createWechatWgpuHost } = (await import(
   new URL('../../../../platform-wechat/src/index.ts', import.meta.url).href
 )) as typeof import('@forgeax/engine-platform-wechat');
-const wasm = await readFile(new URL('../../../../ui-blitz/pkg/ui_blitz_bg.wasm', import.meta.url));
-// The real binding is realm-owned, just as it is in the generated module.
-const wasmHost = {
-  readWasm: async () => wasm,
-  instantiate: (imports: WebAssembly.Imports) => WebAssembly.instantiate(wasm, imports),
-};
+const linked = await import(
+  new URL('../../../../render-wasm/pkg/wechat/render_wasm.js', import.meta.url).href
+);
+const wasm = await readFile(
+  new URL('../../../../render-wasm/pkg/wechat/render_wasm_bg.wasm', import.meta.url),
+);
+linked.initSync({ module: wasm });
 const fontRoot = dirname(
   createRequire(import.meta.url).resolve('@fontsource-variable/noto-sans-sc/package.json'),
 );
@@ -114,7 +115,7 @@ async function generatedHost(
   let executionFault: unknown = null;
   const createdCanvases: { width: number; height: number }[] = [];
   const usedCanvases: unknown[] = [];
-  const wasmHosts: unknown[] = [];
+  const documentBindings: unknown[] = [];
   const uiSignals: AbortSignal[] = [];
   let uiWait: { stage: 'resource' | 'result'; enter(): void; ready: Promise<void> } | undefined;
   const waitForUi = async (stage: 'resource' | 'result') => {
@@ -214,12 +215,11 @@ async function generatedHost(
     cancelAnimationFrame: vi.fn(),
     wx,
     WXWebAssembly: {},
-    nativeWgpu: {},
+    nativeWgpu: linked,
     createWechatWgpuHost: vi.fn(createWechatWgpuHost),
     installWechatStandards: () => ({ unwrap() {} }),
     createWechatPlatform,
     createWechatInputBackend,
-    createWechatWasmHost: vi.fn(() => unwrap(wasmHost)),
     createWechatPackageFetcher: () => async (url: string) => {
       if (url.endsWith('/index.css')) await waitForUi('resource');
       const path = new URL(url).pathname.replace(/^\/ui-fonts\//, '');
@@ -227,7 +227,7 @@ async function generatedHost(
       return { arrayBuffer: async () => Uint8Array.from(bytes).buffer };
     },
     createBlitzUi: async (options: BlitzUiOptions) => {
-      wasmHosts.push(options.wasm);
+      documentBindings.push(options.native);
       uiSignals.push(required(options.signal));
       options.signal?.addEventListener('abort', () => releases.push('ui'), { once: true });
       const ui = await createBlitzUi(options);
@@ -235,7 +235,6 @@ async function generatedHost(
       await waitForUi('result');
       return ui;
     },
-    gpuShaders: {},
     createWechatAudioBackend: () => ({ destroy: () => releases.push('audio') }),
     ensureReady: (async () => rejectAt('wgpu')) as (options: {
       initFn: () => Promise<unknown>;
@@ -373,6 +372,10 @@ async function generatedHost(
       "import('@forgeax/engine/platform-wechat/standards')",
       'Promise.resolve({ installWechatStandards })',
     )
+    .replace(
+      "import { loadWechatShaders } from './wechat-shaders.ts';",
+      'async function loadWechatShaders() {}',
+    )
     .replace("import('./wechat-main.ts')", 'Promise.resolve({ start: startHost })');
   return {
     ...host,
@@ -388,7 +391,7 @@ async function generatedHost(
     errors,
     createdCanvases,
     usedCanvases,
-    wasmHosts,
+    documentBindings,
     scope,
     uiSignals,
     useNativeWgpu: async (mode: 'retry' | 'terminal') => {
@@ -406,7 +409,7 @@ async function generatedHost(
         resolve(directory, 'node_modules/@forgeax/engine'),
       );
       // This generates JS bindings from existing verified bytes; it does not compile WASM.
-      await buildNativeWgpu({ out: resolve(directory, 'native') });
+      await buildNativeWgpu({ out: resolve(directory, 'native'), wechat: true });
       const native = await import(pathToFileURL(resolve(directory, 'native/wgpu-native.mjs')).href);
       const bytes = await readFile(resolve(directory, 'native/wgpu.wasm'));
       wx.getFileSystemManager = () => ({
@@ -540,7 +543,8 @@ it.each([
   });
   host.fault(point, failure);
   await expect(host.start()).rejects.toBe(failure);
-  retired(required(host.documents[0]));
+  if (point === 'wgpu') expect(host.documents).toHaveLength(0);
+  else retired(required(host.documents[0]));
   expect(host.nativeCount()).toBe(0);
   expect(vi.getTimerCount()).toBe(0);
   await host.start();
@@ -558,12 +562,12 @@ it.each([
     true,
   );
   expect(snapshot.value.truncated).toBe(false);
-  expect(host.documents.at(-1)?.paint(0)).not.toBeNull();
+  expect(required(host.documents.at(-1)).document.documentElement).toBeTruthy();
   await host.stop();
   expect(inspection.ui()).toMatchObject({ ok: false, error: { code: 'inspection-failed' } });
   expect(host.gameDisposed()).toBe(1);
   expect(host.releases.slice(-5)).toEqual(['game', 'app', 'renderer', 'audio', 'ui']);
-  retired(required(host.documents[1]));
+  retired(required(host.documents.at(-1)));
   expect(host.nativeCount()).toBe(0);
   expect(vi.getTimerCount()).toBe(0);
 });
@@ -575,30 +579,16 @@ it.each([
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const host = await generatedHost();
   const native = await host.useNativeWgpu(mode);
-  const waiting = host.holdUi('result');
   const shown = host.nextStartupEvent('modal');
   host.startEntry();
-  await waiting.entered;
-  // Native UI, fonts and WASM may outlive waitFor's default one-second poll.
-  // Observe the generated Host's real events within the unchanged test deadline.
-  await vi.advanceTimersByTimeAsync(1_001);
-  expect(host.inspect()?.phase).toBe('ui-wasm-and-fonts');
-  expect(host.modals).toHaveLength(0);
-  expect(native.instantiate).not.toHaveBeenCalled();
-  waiting.finish();
   await shown;
+  expect(host.documents).toHaveLength(0);
+  expect(native.instantiate).toHaveBeenCalledOnce();
   expect(host.modals).toHaveLength(1);
   const first = host.inspect()?.startupError;
   expect(first).toMatchObject({ code: 'wgpu-native-initialization-failed', cause: native.cause });
-  const reloading = host.holdUi('result');
   const reloaded = host.nextStartupEvent(mode === 'terminal' ? 'modal' : 'ready');
   host.modals[0]?.success?.({ confirm: true });
-  await reloading.entered;
-  await vi.advanceTimersByTimeAsync(1_001);
-  expect(host.inspect()?.phase).toBe('ui-wasm-and-fonts');
-  expect(host.modals).toHaveLength(1);
-  expect(native.instantiate).toHaveBeenCalledOnce();
-  reloading.finish();
   await reloaded;
   if (mode === 'terminal') {
     expect(host.modals).toHaveLength(2);
@@ -648,7 +638,7 @@ it.each([
   await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   expect(pendingInspection.ui()).toMatchObject({ ok: false, error: { code: 'inspection-failed' } });
   expect(host.createdCanvases).toHaveLength(1);
-  expect(host.documents.at(-1)?.paint(0)).not.toBeNull();
+  expect(required(host.documents.at(-1)).document.documentElement).toBeTruthy();
 });
 
 it('retains the first native display canvas even when Platform admission fails', async () => {
@@ -734,8 +724,8 @@ it('offers native Reload after early bootstrap failures and reuses the generated
   await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   expect(host.inspect()).toMatchObject({ generation: 2, completed: 0, presented: 0 });
   expect(host.createdCanvases).toHaveLength(1);
-  expect(host.wasmHosts[1]).toBe(host.wasmHosts[0]);
-  expect(host.scope.createWechatWasmHost).toHaveBeenCalledOnce();
+  expect(host.documentBindings).toEqual([linked.UiDocument]);
+  expect(host.documentBindings.every((owner) => owner === linked.UiDocument)).toBe(true);
   const recovered = required(host.documents.at(-1));
   host.failExecution({ code: 'game-stopped', detail: { cause: 'runtime failure' } });
   const replacement: Record<string, unknown> = {
@@ -764,7 +754,7 @@ it('offers native Reload after early bootstrap failures and reuses the generated
   await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   expect(host.inspect()).toMatchObject({ generation: 4, completed: 0, presented: 0 });
   expect(host.createdCanvases).toHaveLength(1);
-  expect(host.scope.createWechatWasmHost).toHaveBeenCalledOnce();
+  expect(host.documentBindings.every((owner) => owner === linked.UiDocument)).toBe(true);
 }, 30_000);
 
 it.each([

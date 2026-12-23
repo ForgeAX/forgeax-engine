@@ -111,6 +111,40 @@ it('preserves local triangle colors when removing a different draw compacts the 
   }
 });
 
+function createHouseScene() {
+  const assets = new AssetRegistry();
+  const world = new World({ assets });
+  const width = 320,
+    height = 192;
+  world
+    .spawn(
+      {
+        component: Transform,
+        data: {
+          pos: Float32Array.of(0, 6, 0),
+          quat: Float32Array.of(-Math.sin(0.125), 0, 0, Math.cos(0.125)),
+        },
+      },
+      {
+        component: Camera,
+        data: perspective({ fov: Math.PI / 3, aspect: width / height, near: 0.1, far: 100 }),
+      },
+    )
+    .unwrap();
+  const mesh = createTwoToneGabledHouseMesh({ gridSegments: 16 });
+  const { asset, bytes } = buildClusterLod(mesh, {
+    maxClusterTriangles: 64,
+    minClusterTriangles: 48,
+    minGroupClusters: 4,
+    maxGroupClusters: 8,
+  }).unwrap();
+  const geometry = assets.create({ ...mesh, clusterLod: bytes }).unwrap();
+  const materials = [0.25, 0.75].map((g) =>
+    assets.create(Materials.standard({ baseColor: [1, g, 1, 1] })).unwrap(),
+  );
+  return { assets, world, width, height, mesh, asset, geometry, materials };
+}
+
 it('tracks emitted triangles across material slices and traversal modes', async () => {
   const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
@@ -118,36 +152,7 @@ it('tracks emitted triangles across material slices and traversal modes', async 
     outputFormat: 'rgba8unorm',
   }).unwrap();
   try {
-    const assets = new AssetRegistry();
-    const world = new World({ assets });
-    const width = 320,
-      height = 192;
-    world
-      .spawn(
-        {
-          component: Transform,
-          data: {
-            pos: Float32Array.of(0, 6, 0),
-            quat: Float32Array.of(-Math.sin(0.125), 0, 0, Math.cos(0.125)),
-          },
-        },
-        {
-          component: Camera,
-          data: perspective({ fov: Math.PI / 3, aspect: width / height, near: 0.1, far: 100 }),
-        },
-      )
-      .unwrap();
-    const mesh = createTwoToneGabledHouseMesh({ gridSegments: 16 });
-    const { asset, bytes } = buildClusterLod(mesh, {
-      maxClusterTriangles: 64,
-      minClusterTriangles: 48,
-      minGroupClusters: 4,
-      maxGroupClusters: 8,
-    }).unwrap();
-    const geometry = assets.create({ ...mesh, clusterLod: bytes }).unwrap();
-    const materials = [0.25, 0.75].map((g) =>
-      assets.create(Materials.standard({ baseColor: [1, g, 1, 1] })).unwrap(),
-    );
+    const { world, width, height, asset, geometry, materials } = createHouseScene();
     const spawn = (x: number) =>
       world
         .spawn(
@@ -211,7 +216,7 @@ it('tracks emitted triangles across material slices and traversal modes', async 
         if (!instance || !draw.debugTriMetaBuffer) throw Error('Missing selected cluster slot');
         const ids = await read(
           draw.debugTriMetaBuffer,
-          4 * (draw.debugTriOffset + instance.selectedTriangles),
+          3 * (draw.debugTriOffset + instance.selectedTriangles),
         );
         const indices = await read(
           draw.selectedIndexBuffer,
@@ -226,9 +231,9 @@ it('tracks emitted triangles across material slices and traversal modes', async 
           if (t >= instance.selectedTriangles) throw Error('Hit outside selected draw');
           if (seen.has(t)) continue;
           seen.add(t);
-          const base = 4 * (draw.debugTriOffset + t);
+          const base = 3 * (draw.debugTriOffset + t);
           const cid = (ids[base] ?? 0) - 1;
-          const local = (ids[base + 2] ?? 0xffffffff) >>> 16;
+          const local = (ids[base + 1] ?? 0xffffffff) >>> 16;
           const cluster = asset.clusters[cid];
           if (!cluster) throw Error('Unknown source cluster');
           const range = asset.clusterMaterialRanges[cid]?.find(
@@ -272,6 +277,80 @@ it('tracks emitted triangles across material slices and traversal modes', async 
       expect(host.renderer.getClusterLodMainDraws()).toHaveLength(4);
       expect(restored.rgba.every((v, i) => v === rgba[i])).toBe(true);
     }
+  } finally {
+    host.dispose();
+    kernel.dispose();
+  }
+}, 60000);
+
+it('does not project hidden cluster IDs onto a nearer ordinary visibility winner', async () => {
+  const kernel = await createOwnedHeadlessKernel();
+  const host = KernelRenderHost.create(kernel, {
+    headless: true,
+    outputFormat: 'rgba8unorm',
+  }).unwrap();
+  try {
+    const { assets, world, width, height, mesh, geometry, materials } = createHouseScene();
+    const spawn = (assetHandle: typeof geometry, z: number) =>
+      world
+        .spawn(
+          { component: Transform, data: { pos: Float32Array.of(0, 0, z) } },
+          { component: MeshFilter, data: { assetHandle } },
+          { component: MeshRenderer, data: { materials } },
+          { component: Visibility, data: { state: VisibilityStateValue.visible } },
+        )
+        .unwrap();
+
+    spawn(geometry, -15);
+    const ordinary = spawn(assets.create(mesh).unwrap(), -14);
+    host.setViewportOutputMode('cluster-lod-clusters');
+    let ticket = 0;
+    const sample = async (z: number) => {
+      world.set(ordinary, Transform, { pos: Float32Array.of(0, 0, z) }).unwrap();
+      world.update(1 / 60).unwrap();
+      propagateTransforms(world).unwrap();
+      const colorTicket = ++ticket;
+      host
+        .renderWorld(world, {
+          width,
+          height,
+          renderPath: 'deferred',
+          compactGbuffer: true,
+          visibilityBuffer: true,
+          clusterLod: { enabled: true, gpuTraversalMode: 'hierarchy-frustum' },
+          deltaSeconds: 1 / 60,
+          elapsedSeconds: 1 / 60,
+          readbackTicketId: colorTicket,
+          visibilityHitReadbackTicketId: ++ticket,
+        })
+        .unwrap();
+      const rgba = (await host.readbackTicket(colorTicket)).unwrap().pixels;
+      const raw = (await host.readbackTicket(ticket)).unwrap().pixels;
+      const center = (height / 2) * width + width / 2;
+      const hit = new DataView(raw.buffer, raw.byteOffset).getUint32(center * 8, true);
+      expect(hit).toBeGreaterThan(0);
+      const b = host.renderer.getVisibilityBufferInspectionBuffers();
+      if (!b) throw Error('Missing visibility rows');
+      const rows = await kernel.assets.readBuffer?.(b.drawRowsBuffer, b.drawRowCount * 16);
+      if (!rows) throw Error('Missing draw rows');
+      const sceneRow = new DataView(rows.buffer, rows.byteOffset).getUint32(
+        (hit - 1) * 16 + 8,
+        true,
+      );
+      const draws = host.renderer.getClusterLodMainDraws();
+      expect(draws).toHaveLength(2);
+      const selected = draws.some((d) => d.sceneRow === sceneRow);
+      return { selected, rgb: Array.from(rgba.subarray(center * 4, center * 4 + 3)) };
+    };
+    // The same facade stays in front at both distances. The second separation
+    // is small enough for the independent depth-biased debug pass to leak.
+    const front = await sample(-14);
+    const near = await sample(-14.999);
+    const behind = await sample(-15.001);
+    expect(front.selected).toBe(false);
+    expect(near).toEqual(front);
+    expect(behind.selected).toBe(true);
+    expect(behind.rgb).not.toEqual(front.rgb);
   } finally {
     host.dispose();
     kernel.dispose();

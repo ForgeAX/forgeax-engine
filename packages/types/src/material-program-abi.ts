@@ -88,7 +88,7 @@ export function isPostProcessBinding(
 }
 
 export interface MaterialPostProcessContract {
-  readonly placement: 'after-tonemap';
+  readonly placement: 'after-transparent' | 'after-tonemap';
   readonly input: 'current-output';
   readonly output: 'current-output';
 }
@@ -100,7 +100,7 @@ export function isMaterialPostProcessContract(
   const contract = value as Record<string, unknown>;
   return (
     Object.keys(contract).length === 3 &&
-    contract.placement === 'after-tonemap' &&
+    (contract.placement === 'after-transparent' || contract.placement === 'after-tonemap') &&
     contract.input === 'current-output' &&
     contract.output === 'current-output'
   );

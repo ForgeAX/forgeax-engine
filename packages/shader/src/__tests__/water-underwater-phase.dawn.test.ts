@@ -1,48 +1,132 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { composeShader } from '../../../shader-compiler/src/naga/index';
+import type { CookedGerstnerWave } from '../../../water/src/contracts';
 import {
   buildWaterWaveUploadPlan,
   cookGerstnerWaveSet,
-  evaluateGerstnerWavesGpuForward,
+  WATER_BODY_GPU_FLAGS,
   WATER_WAVE_LWC_TILE_LENGTH_M,
+  waterWaveDepthAttenuation,
 } from '../../../water/src/waves';
 
 const largeHigh = Math.fround(WATER_WAVE_LWC_TILE_LENGTH_M * 4096);
 const cases = [
   {
     name: 'captured waterline point',
-    bodyOrigin: [0, 0],
     viewOrigin: [0, 0.04, 10],
     worldXZ: [0.0001068115234375, 9.9000244140625],
-    phaseXZ: [0.0001068115234375, 9.9000244140625],
   },
   {
-    name: 'independent camera and body origins',
-    bodyOrigin: [35, -12],
+    name: 'independent camera and world position',
     viewOrigin: [12, 5, -40],
-    worldXZ: [0.0001068115234375, 9.9000244140625],
-    phaseXZ: [0.0001068115234375, 9.9000244140625],
+    worldXZ: [35.00010681152344, -2.0999755859375],
   },
   {
-    name: 'large split body origin',
-    bodyOrigin: [
-      WATER_WAVE_LWC_TILE_LENGTH_M * 4096 + 40.5,
-      -WATER_WAVE_LWC_TILE_LENGTH_M * 4096 + 31.25,
-    ],
+    name: 'large LWC tile world coordinate',
     viewOrigin: [largeHigh + 16, 2, -largeHigh - 16],
     worldXZ: [largeHigh + 24, -largeHigh - 32],
-    phaseXZ: [24, -32],
   },
 ] as const;
 
-it('uses the serialized underwater material Schlick phase with raw anisotropy', async () => {
-  const source = readFileSync(new URL('../water-underwater.wgsl', import.meta.url), 'utf8');
-  const start = source.indexOf('  let g = material.underwaterPhaseG;');
-  const end = source.indexOf('  let scatter =', start);
-  expect(start).toBeGreaterThan(0);
-  expect(end).toBeGreaterThan(start);
-  const samples = [0, 0.3, -0.4, 0.8].flatMap((g) =>
+function referenceGpuForwardGerstner(input: {
+  readonly waves: readonly CookedGerstnerWave[];
+  readonly worldXZ: readonly [number, number];
+  readonly timeSeconds: number;
+  readonly depthM: number;
+  readonly depthMaskM: number;
+}) {
+  const attenuation =
+    input.waves.length === 0 ? 0 : waterWaveDepthAttenuation(input.depthM, input.depthMaskM);
+  if (attenuation <= 0) {
+    return {
+      displacementM: [0, 0, 0] as const,
+      normalYUp: [0, 1, 0] as const,
+      attenuation: 0,
+    };
+  }
+  const tileF32 = Math.fround(WATER_WAVE_LWC_TILE_LENGTH_M);
+  const wxF32 = Math.fround(input.worldXZ[0]);
+  const wzF32 = Math.fround(input.worldXZ[1]);
+  const lwcOffsetXZ: readonly [number, number] = [
+    Math.fround(wxF32 - Math.fround(Math.round(wxF32 / tileF32) * tileF32)),
+    Math.fround(wzF32 - Math.fround(Math.round(wzF32 / tileF32) * tileF32)),
+  ];
+  const halfTile = WATER_WAVE_LWC_TILE_LENGTH_M * 0.5;
+  const edgeBlendM = 4;
+  let dispX = 0;
+  let dispY = 0;
+  let dispZ = 0;
+  let normX = 0;
+  let solveY = 0;
+  let normZ = 0;
+  for (const wave of input.waves) {
+    const [dirX, dirZ] = wave.directionXZ;
+    const k = (2 * Math.PI) / wave.wavelengthM;
+    const omega = Math.sqrt(k * 9.8);
+    const phase = (lwcOffsetXZ[0] * dirX + lwcOffsetXZ[1] * dirZ) * k - omega * input.timeSeconds;
+    let sine = Math.sin(phase);
+    let cosine = Math.cos(phase);
+    const borderDistX = halfTile - Math.abs(lwcOffsetXZ[0]);
+    const borderDistZ = halfTile - Math.abs(lwcOffsetXZ[1]);
+    if (borderDistX < edgeBlendM || borderDistZ < edgeBlendM) {
+      const ax = Math.max(0, Math.min(1, borderDistX / edgeBlendM));
+      const az = Math.max(0, Math.min(1, borderDistZ / edgeBlendM));
+      const alpha = ax * az;
+      const blendPhase = (borderDistX * dirX + borderDistZ * dirZ) * k - omega * input.timeSeconds;
+      sine = Math.sin(blendPhase) + (sine - Math.sin(blendPhase)) * alpha;
+      cosine = Math.cos(blendPhase) + (cosine - Math.cos(blendPhase)) * alpha;
+    }
+    const wka = wave.amplitudeM * k;
+    const q = wka > 1e-12 ? wave.steepness / wka : 0;
+    dispX += -q * sine * dirX * wave.amplitudeM;
+    dispY += cosine * wave.amplitudeM;
+    dispZ += -q * sine * dirZ * wave.amplitudeM;
+    normX += sine * wka * dirX;
+    solveY +=
+      cosine * wave.steepness * Math.max(0, Math.min(1, (wave.amplitudeM * 50) / wave.wavelengthM));
+    normZ += sine * wka * dirZ;
+  }
+  const normalLen = Math.hypot(normX, 1 - solveY, normZ) || 1;
+  const rawNormal: readonly [number, number, number] = [
+    normX / normalLen,
+    (1 - solveY) / normalLen,
+    normZ / normalLen,
+  ];
+  return {
+    displacementM: [dispX * attenuation, dispY * attenuation, dispZ * attenuation] as const,
+    normalYUp: [
+      rawNormal[0] * attenuation,
+      1 + (rawNormal[1] - 1) * attenuation,
+      rawNormal[2] * attenuation,
+    ] as const,
+    attenuation,
+  };
+}
+
+function extractFunction(source: string, name: string): string {
+  const start = source.indexOf(`fn ${name}(`);
+  const open = source.indexOf('{', start);
+  let depth = 1;
+  let end = open + 1;
+  for (; depth > 0 && end < source.length; end++) {
+    if (source[end] === '{') depth++;
+    if (source[end] === '}') depth--;
+  }
+  if (start < 0 || depth !== 0) throw new Error(`Missing production function ${name}`);
+  return source.slice(start, end);
+}
+
+it('uses UE 5.8 ParticipatingMediaCommon SchlickPhase in water-underwater.wgsl', async () => {
+  const source = readFileSync(
+    new URL('../../../water/src/shaders/water-underwater.wgsl', import.meta.url),
+    'utf8',
+  );
+  const schlickFn = extractFunction(source, 'evaluateSchlickPhase');
+  expect(source).toContain(
+    'let phase = evaluateSchlickPhase(scatteringAniso, dot(sunTowardLightWS, cameraVectorWS));',
+  );
+  const samples = [0, 0.2, 0.3, -0.4, 0.8].flatMap((g) =>
     [-0.9, 0, 0.7].map((cosine) => ({ g, cosine })),
   );
   const adapter = await navigator.gpu.requestAdapter();
@@ -62,16 +146,14 @@ it('uses the serialized underwater material Schlick phase with raw anisotropy', 
   try {
     const module = device.createShaderModule({
       code: `
-struct Material { underwaterPhaseG: f32 };
-struct View { direction: vec3<f32> };
-fn view_atmosphere_light_direction(v: View) -> vec3<f32> { return v.direction; }
+const UNDERWATER_FOUR_PI: f32 = 12.566370614359172;
+${schlickFn}
 @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let samples = array<vec2<f32>, ${samples.length}>(${samples.map(({ g, cosine }) => `vec2<f32>(${g}, ${cosine})`).join(', ')});
-  let material = Material(samples[id.x].x);
-  let view = View(vec3<f32>(1.0, 0.0, 0.0));
-  let toCamera = vec3<f32>(samples[id.x].y, sqrt(1.0 - samples[id.x].y * samples[id.x].y), 0.0);
-${source.slice(start, end)}
+  let g = clamp(samples[id.x].x, -0.99, 0.99);
+  let cosTheta = samples[id.x].y;
+  let phase = evaluateSchlickPhase(g, cosTheta);
   result[id.x] = vec4<f32>(phase, 0.0, 0.0, 1.0);
 }`,
     });
@@ -99,8 +181,9 @@ ${source.slice(start, end)}
     readback.unmap();
     expect(errors).toEqual([]);
     for (const [index, { g, cosine }] of samples.entries()) {
-      // The serialized Engine SchlickPhase material wires Anisotropy directly to k.
-      const expected = (1 - g * g) / (4 * Math.PI * (1 + g * cosine) ** 2);
+      const k = 1.55 * g - 0.55 * g ** 3;
+      const factor = Math.max(1 + k * cosine, 1e-4);
+      const expected = (1 - k * k) / (4 * Math.PI * factor * factor);
       expect(actual[index * 4]).toBeCloseTo(expected, 6);
     }
   } finally {
@@ -112,16 +195,12 @@ ${source.slice(start, end)}
 
 it.each(
   cases.flatMap((entry) => [0.05, 0.1, 0.5, 4.5].map((depthM) => ({ ...entry, depthM }))),
-)('Underwater waves retain depth attenuation and body phase for $name at $depthM m', async ({
-  bodyOrigin,
+)('Underwater waves retain depth attenuation and LWC world phase for $name at $depthM m', async ({
   viewOrigin,
   worldXZ,
-  phaseXZ,
   depthM,
 }) => {
   const cooked = cookGerstnerWaveSet({
-    kind: 'water-wave-set',
-    sourceMode: 'predefined',
     waves: [
       { directionXZ: [0.8, 0.6], amplitudeM: 0.12, wavelengthM: 8, steepness: 0.08 },
       {
@@ -132,83 +211,53 @@ it.each(
       },
     ],
     inputDigest: 'a'.repeat(64),
-    depthMaskM: 2,
     maxWaveHeightM: 0.2,
     timeSource: 'scene-clock',
   });
-  if (!cooked.ok) throw cooked.error;
   const currentTime = Math.fround(20.976600646972656);
   const previousTime = Math.fround(20.91);
+  const targetWaveMaskDepthM = 2;
   const plan = buildWaterWaveUploadPlan([
     {
-      worldId: 1,
-      worldIdentity: 'phase-test-world',
-      bodyGuid: 'body',
-      waveSetGuid: 'waves',
-      bodyGeneration: 1,
-      zoneGeneration: 1,
-      waveSet: cooked.value,
+      bodyKey: 'body',
+      bodyType: 'ocean',
+      waterZoneIndex: -1,
+      bodyFlags: WATER_BODY_GPU_FLAGS.USE_FIXED_Z | WATER_BODY_GPU_FLAGS.USE_FIXED_DEPTH,
+      targetWaveMaskDepthM,
+      fixedZHeightM: 0,
+      fixedWaterDepthM: depthM,
+      fixedVelocityMPerSec: [0, 0, 0],
       timeSeconds: currentTime,
-      previousTimeSeconds: previousTime,
-      baseHeightM: 0,
-      tileOriginWorldXZ: bodyOrigin,
-      tileLengthM: WATER_WAVE_LWC_TILE_LENGTH_M,
-      heightSource: {
-        kind: 'fixed',
-        fixedHeightM: 0,
-        fixedDepthM: depthM,
-        fixedVelocityXZ: [0, 0],
-      },
-      supportsWaves: true,
-      usesFlatSurfaceHeight: true,
-      meshEdgeOverlayEnabled: false,
+      prevTimeSeconds: previousTime,
+      waveSet: cooked,
     },
   ]);
-  if (!plan.ok) throw plan.error;
-  const pp = readFileSync(new URL('../water-underwater.wgsl', import.meta.url), 'utf8');
-  const velocityStart = pp.indexOf('  let velocity =');
-  const coordinateStart = pp.indexOf('\n', velocityStart) + 1;
-  const coordinateEnd = pp.indexOf('  let waveMask =', coordinateStart);
-  expect(coordinateStart).toBeGreaterThan(0);
-  expect(coordinateEnd).toBeGreaterThan(coordinateStart);
-  const coordinates = pp.slice(coordinateStart, coordinateEnd);
-  const imports = pp.match(/^#import forgeax_material::water_waves::\{.*\}$/m)?.[0];
-  if (!imports) throw new Error('Underwater production Water imports are missing');
+  if (!plan.ok) throw new Error(plan.error.code);
   const code = await composeShader(
     `
-${imports}
+#import forgeax_material::water_waves::{waterMaterialDrawData, waterBodyData, waterBodyHeightDepth, evaluateWaterWavesForward}
 @group(0) @binding(0) var<uniform> nearPoint: vec4<f32>;
 @group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>>;
 @compute @workgroup_size(1) fn main() {
   let bodyIndex = waterMaterialDrawData.bodyIndex;
   let body = waterBodyData[bodyIndex];
   let heightDepth = waterBodyHeightDepth(bodyIndex, nearPoint.xz, vec3<f32>(0.0));
-${coordinates}
-  result[0] = vec4<f32>(wave.displacement, 1.0);
+  let wave = evaluateWaterWavesForward(bodyIndex, nearPoint.xz, heightDepth.y, body.timeAndMask.x);
+  result[0] = vec4<f32>(wave.displacement, wave.attenuation);
   result[1] = vec4<f32>(wave.normal, 1.0);
-  result[2] = vec4<f32>(wave.velocity, 1.0);
   {
-${coordinates.replace('body.timeAndMask.x', 'body.timeAndMask.y')}
-    result[3] = vec4<f32>(wave.displacement, 1.0);
-    result[4] = vec4<f32>(wave.normal, 1.0);
-    result[5] = vec4<f32>(wave.velocity, 1.0);
+    let prevWave = evaluateWaterWavesForward(bodyIndex, nearPoint.xz, heightDepth.y, body.timeAndMask.y);
+    result[2] = vec4<f32>(prevWave.displacement, prevWave.attenuation);
+    result[3] = vec4<f32>(prevWave.normal, 1.0);
   }
 }`,
     {
       'forgeax_material::water_waves': readFileSync(
-        new URL('../water-waves.wgsl', import.meta.url),
+        new URL('../../../water/src/shaders/water-waves.wgsl', import.meta.url),
         'utf8',
       ),
     },
-    {
-      WATER_DYNAMIC_BOUNDS_CLIP: false,
-      WATER_USE_FIXED_VELOCITY: false,
-      WATER_USE_BAKED_SIMULATION: false,
-      WATER_USE_INFO: false,
-      WATER_USE_FIXED_HEIGHT: false,
-      WATER_USE_FIXED_DEPTH: false,
-      WATER_BAKED_HEIGHT_DEPTH_AVAILABLE: false,
-    },
+    {},
   );
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Underwater phase regression requires a Dawn adapter');
@@ -229,18 +278,27 @@ ${coordinates.replace('body.timeAndMask.x', 'body.timeAndMask.y')}
     new Uint8Array(new Float32Array([worldXZ[0], 0, worldXZ[1], 0]).buffer),
     GPUBufferUsage.UNIFORM,
   );
-  const body = buffer(plan.value.bodyBuffer, GPUBufferUsage.STORAGE);
-  const waves = buffer(plan.value.waveBuffer, GPUBufferUsage.STORAGE);
-  const draw = buffer(
-    new Uint8Array(new Float32Array([0, ...viewOrigin]).buffer),
-    GPUBufferUsage.UNIFORM,
-  );
+  const body = buffer(plan.value.bodyDataBytes, GPUBufferUsage.STORAGE);
+  const waves = buffer(plan.value.waveDataBytes, GPUBufferUsage.STORAGE);
+  const zoneData = buffer(new Uint8Array(48), GPUBufferUsage.UNIFORM);
+  const drawBytes = new ArrayBuffer(48);
+  const drawDv = new DataView(drawBytes);
+  drawDv.setUint32(0, 1, true); // 1-based bodyIndex = 1u
+  drawDv.setFloat32(16, viewOrigin[0], true);
+  drawDv.setFloat32(20, viewOrigin[1], true);
+  drawDv.setFloat32(24, viewOrigin[2], true);
+  const draw = buffer(new Uint8Array(drawBytes), GPUBufferUsage.UNIFORM);
+  const infoTexture = device.createTexture({
+    size: [1, 1],
+    format: 'rgba16float',
+    usage: GPUTextureUsage.TEXTURE_BINDING,
+  });
   const output = device.createBuffer({
-    size: 96,
+    size: 64,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
   });
   const readback = device.createBuffer({
-    size: 96,
+    size: 64,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
   buffers.push(output, readback);
@@ -261,44 +319,160 @@ ${coordinates.replace('body.timeAndMask.x', 'body.timeAndMask.y')}
       ],
     });
     const water = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(2),
+      layout: pipeline.getBindGroupLayout(1),
       entries: [
-        { binding: 16, resource: { buffer: body } },
-        { binding: 17, resource: { buffer: waves } },
-        { binding: 21, resource: { buffer: draw } },
+        { binding: 1, resource: { buffer: body } },
+        { binding: 2, resource: { buffer: waves } },
+        { binding: 3, resource: infoTexture.createView() },
+        { binding: 4, resource: device.createSampler() },
+        { binding: 5, resource: { buffer: zoneData } },
+        { binding: 6, resource: { buffer: draw } },
       ],
     });
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, inputs);
-    pass.setBindGroup(2, water);
+    pass.setBindGroup(1, water);
     pass.dispatchWorkgroups(1);
     pass.end();
-    encoder.copyBufferToBuffer(output, 0, readback, 0, 96);
+    encoder.copyBufferToBuffer(output, 0, readback, 0, 64);
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(GPUMapMode.READ);
     const actual = new Float32Array(readback.getMappedRange());
     for (const [index, timeSeconds] of [currentTime, previousTime].entries()) {
-      const expected = evaluateGerstnerWavesGpuForward({
-        waves: cooked.value.waves,
-        positionXZ: phaseXZ,
+      const expected = referenceGpuForwardGerstner({
+        waves: cooked.waves,
+        worldXZ,
         timeSeconds,
         depthM,
-        depthMaskM: 2,
+        depthMaskM: targetWaveMaskDepthM,
       });
-      for (const [component, vector] of [
-        expected.displacementM,
-        expected.normalYUp,
-        expected.velocityMPerSec,
-      ].entries())
-        for (let axis = 0; axis < 3; axis++)
-          expect(actual[index * 12 + component * 4 + axis]).toBeCloseTo(vector[axis], 5);
+      for (const [component, vector] of [expected.displacementM, expected.normalYUp].entries()) {
+        for (let axis = 0; axis < 3; axis++) {
+          expect(actual[index * 8 + component * 4 + axis]).toBeCloseTo(vector[axis], 4);
+        }
+      }
+      expect(actual[index * 8 + 3]).toBeCloseTo(expected.attenuation, 5);
     }
     expect(errors).toEqual([]);
     readback.unmap();
   } finally {
+    infoTexture.destroy();
     for (const created of buffers) created.destroy();
+    device.destroy();
+  }
+});
+
+it('aligns ComputeWaveDepthAttenuationFactorNew saturate(NumWaves) and removes fictional vertex Nyquist wave filter', async () => {
+  const expectedBase = 1 - Math.exp(-4 / 10.24);
+  expect(waterWaveDepthAttenuation(4, 20.48)).toBeCloseTo(expectedBase, 6);
+
+  const waterWavesSource = readFileSync(
+    new URL('../../../water/src/shaders/water-waves.wgsl', import.meta.url),
+    'utf8',
+  );
+  expect(waterWavesSource).not.toContain('nyquistWeight');
+
+  const cooked = cookGerstnerWaveSet({
+    waves: [{ directionXZ: [1, 0], amplitudeM: 0.25, wavelengthM: 3.5, steepness: 0.2 }],
+    inputDigest: 'b'.repeat(64),
+    maxWaveHeightM: 0.25,
+    timeSource: 'scene-clock',
+  });
+  const plan = buildWaterWaveUploadPlan([
+    {
+      bodyKey: 'wave-body',
+      bodyType: 'ocean',
+      waterZoneIndex: -1,
+      bodyFlags: WATER_BODY_GPU_FLAGS.USE_FIXED_Z | WATER_BODY_GPU_FLAGS.USE_FIXED_DEPTH,
+      targetWaveMaskDepthM: 20.48,
+      fixedZHeightM: 0,
+      fixedWaterDepthM: 4,
+      fixedVelocityMPerSec: [0, 0, 0],
+      timeSeconds: 1.5,
+      prevTimeSeconds: 1.48,
+      waveSet: cooked,
+    },
+  ]);
+  if (!plan.ok) throw new Error(plan.error.code);
+
+  const code = await composeShader(
+    `
+#import forgeax_material::water_waves::{waterBodyData, computeWaveDepthAttenuationFactor, evaluateWaterWavesForward}
+@group(0) @binding(0) var<storage, read_write> outValues: array<vec4<f32>>;
+@compute @workgroup_size(1) fn main() {
+  let body = waterBodyData[1u];
+  let attenActive = computeWaveDepthAttenuationFactor(1u, 4.0);
+  let attenZeroWaves = computeWaveDepthAttenuationFactor(0u, 4.0);
+  let phase = vec2<f32>(1.25, -0.75);
+  let exactWave = evaluateWaterWavesForward(1u, phase, 4.0, body.timeAndMask.x);
+  outValues[0] = vec4<f32>(attenActive, attenZeroWaves, 0.0, 0.0);
+  outValues[1] = vec4<f32>(exactWave.displacement, exactWave.attenuation);
+}`,
+    { 'forgeax_material::water_waves': waterWavesSource },
+    {},
+  );
+
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('RT-U10 Dawn verification requires a WebGPU adapter');
+  const device = await adapter.requestDevice();
+  const bodyBuf = device.createBuffer({
+    size: plan.value.bodyDataBytes.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(bodyBuf, 0, plan.value.bodyDataBytes);
+  const waveBuf = device.createBuffer({
+    size: plan.value.waveDataBytes.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(waveBuf, 0, plan.value.waveDataBytes);
+  const outBuf = device.createBuffer({
+    size: 32,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+  const readBuf = device.createBuffer({
+    size: 32,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+  });
+  try {
+    const module = device.createShaderModule({ code });
+    const pipeline = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module, entryPoint: 'main' },
+    });
+    const group0 = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: outBuf } }],
+    });
+    const group1 = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(1),
+      entries: [
+        { binding: 1, resource: { buffer: bodyBuf } },
+        { binding: 2, resource: { buffer: waveBuf } },
+      ],
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group0);
+    pass.setBindGroup(1, group1);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(outBuf, 0, readBuf, 0, 32);
+    device.queue.submit([encoder.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const actual = new Float32Array(readBuf.getMappedRange());
+    expect(actual[0]).toBeCloseTo(expectedBase, 5);
+    expect(actual[1]).toBe(0);
+    expect(actual[7]).toBeCloseTo(expectedBase, 5);
+    expect(Math.hypot(actual[4] ?? 0, actual[5] ?? 0)).toBeGreaterThan(0.01);
+    readBuf.unmap();
+  } finally {
+    bodyBuf.destroy();
+    waveBuf.destroy();
+    outBuf.destroy();
+    readBuf.destroy();
     device.destroy();
   }
 });

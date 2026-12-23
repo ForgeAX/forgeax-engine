@@ -192,6 +192,7 @@ function packVelocityViewUbo(
   unjitteredVp: Float32Array,
   prevUnjitteredVp: Float32Array,
   prevCamPos: Float32Array,
+  historyTime: number,
   invVpScratch: Float32Array,
   near: number,
   far: number,
@@ -213,6 +214,7 @@ function packVelocityViewUbo(
   viewUboF32[230] = isOrtho ? 1 : 0;
   viewUboF32[231] = 0;
   viewUboF32.set(prevCamPos, 232); // temporalPreviousCameraPos @ byte 928 (float 232)
+  viewUboF32[235] = historyTime;
   viewUboF32[291] = Number.isFinite(frame.elapsedSeconds) ? (frame.elapsedSeconds as number) : 0;
 }
 
@@ -259,6 +261,8 @@ export interface SceneVelocityDrawItem {
   readonly externalIndirectByteOffset?: number | undefined;
   /** Optional per-instance vertex buffer (`128 B/instance`: `[currMat4(16f), prevMat4(16f)]`, slot 1). */
   readonly instanceBuf?: BufferId | undefined;
+  /** Conservative local box for an opted-in, storage-readable instance stream. */
+  readonly instanceDepthBounds?: Float32Array | undefined;
   /** Optional dual joint palette buffers for skinned velocity (`currJoints` + `prevJoints`). */
   readonly currJointsBuf?: BufferId | undefined;
   readonly prevJointsBuf?: BufferId | undefined;
@@ -1065,9 +1069,9 @@ export function createSceneVelocityKernelFeature(
   let prevSubmittedElapsedSeconds = 0;
   let hasSubmittedElapsedSeconds = false;
   let pendingElapsedSeconds = 0;
-  const prevCamPos = new Float32Array(4);
+  const prevCamPos = new Float32Array(3);
   const pendingUnjitteredVp = new Float32Array(IDENTITY_MAT4);
-  const pendingCamPos = new Float32Array(4);
+  const pendingCamPos = new Float32Array(3);
   let pendingEvalInput: TemporalViewEvaluationInput | undefined;
   let pendingCommitReady = false;
   const invVpScratch = new Float32Array(16);
@@ -1081,6 +1085,7 @@ export function createSceneVelocityKernelFeature(
   const drawUboBytes = new Uint8Array(drawUboF32.buffer);
 
   interface PreparedVelDraw {
+    depthPartition?: { buffer: BufferId; offset: number } | undefined;
     clusterDraw?: ClusterLodPreparedInstanceDraw;
     readonly item: SceneVelocityDrawItem;
     readonly kind: VelocityDrawKind;
@@ -1088,11 +1093,14 @@ export function createSceneVelocityKernelFeature(
     readonly covBg: BindingSetId;
   }
 
-  const commitPreparedTemporalState = (): void => {
-    if (!pendingCommitReady || pendingEvalInput === undefined) return;
+  const settleTemporalState = (submitted: boolean): void => {
+    const input = pendingEvalInput;
+    const ready = pendingCommitReady;
+    pendingEvalInput = undefined;
     pendingCommitReady = false;
-    commitTemporalViewHistory(temporalHistory, pendingEvalInput, pendingUnjitteredVp);
-    prevCamPos.set(pendingCamPos, 0);
+    if (!submitted || !ready || input === undefined) return;
+    commitTemporalViewHistory(temporalHistory, input, pendingUnjitteredVp);
+    prevCamPos.set(pendingCamPos);
     prevSubmittedElapsedSeconds = pendingElapsedSeconds;
     hasSubmittedElapsedSeconds = true;
   };
@@ -1100,6 +1108,8 @@ export function createSceneVelocityKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: FEATURE_SCENE_VELOCITY,
     stage: 'before-opaque',
+    onFrameSubmitted: () => settleTemporalState(true),
+    onFrameDiscarded: () => settleTemporalState(false),
     install(
       builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
       targets: KernelPipelineTargets,
@@ -1124,6 +1134,7 @@ export function createSceneVelocityKernelFeature(
       const hasCoveragePass =
         emitCoverage && scale !== undefined && scale < 0.999 && coverageShader !== undefined;
       const preparedStatic: PreparedVelDraw[] = [];
+      let instanceDepth: PreparedVelDraw[] | undefined;
       const preparedDynamic: PreparedVelDraw[] = [];
       const preparedCoverage: PreparedVelDraw[] = [];
       const occlusionCandidates: PreparedVelDraw[] = [];
@@ -1294,7 +1305,13 @@ export function createSceneVelocityKernelFeature(
         const entry: PreparedVelDraw = { item, kind, bg, covBg };
         preparedCoverage.push(entry);
         if (needsVelocity(item)) preparedDynamic.push(entry);
-        else preparedStatic.push(entry);
+        else {
+          preparedStatic.push(entry);
+          if (item.instanceDepthBounds) {
+            instanceDepth ??= [];
+            instanceDepth.push(entry);
+          }
+        }
         return entry;
       };
 
@@ -1508,12 +1525,14 @@ export function createSceneVelocityKernelFeature(
         res: KernelGraphFrameResources,
       ): void => {
         preparedStatic.length = 0;
+        if (instanceDepth) instanceDepth.length = 0;
         preparedDynamic.length = 0;
         preparedCoverage.length = 0;
         occlusionCandidates.length = 0;
         covIndirectIndexByDraw.length = 0;
-        pendingCommitReady = false;
         if (frame.camera.skipTemporal === true) return;
+        pendingCommitReady = false;
+        pendingEvalInput = undefined;
         const { width: rw, height: rh } = resolveRenderScaledExtent(
           frame.width,
           frame.height,
@@ -1537,14 +1556,7 @@ export function createSceneVelocityKernelFeature(
             ? prevSubmittedElapsedSeconds
             : currElapsed;
         const prevVpRef = frameHistoryValid ? temporalHistory.prevUnjitteredViewProj : unjitteredVp;
-        if (!frameHistoryValid) {
-          prevCamPos[0] = frame.camera.position[0];
-          prevCamPos[1] = frame.camera.position[1];
-          prevCamPos[2] = frame.camera.position[2];
-          prevCamPos[3] = 0;
-        } else {
-          prevCamPos[3] = 1 + Math.max(0, currElapsed - prevElapsed);
-        }
+        pendingCamPos.set(frame.camera.position);
         kernelMat4Invert(jitteredVp, invVpScratch);
 
         const near = frame.camera.near ?? 0.1;
@@ -1561,7 +1573,8 @@ export function createSceneVelocityKernelFeature(
           jitteredVp,
           unjitteredVp,
           prevVpRef,
-          prevCamPos,
+          frameHistoryValid ? prevCamPos : pendingCamPos,
+          frameHistoryValid ? 1 + Math.max(0, currElapsed - prevElapsed) : 0,
           invVpScratch,
           near,
           safeFar,
@@ -1589,16 +1602,37 @@ export function createSceneVelocityKernelFeature(
         prepareDynamicIndirectArgs();
         prepareCoverageIndirectArgs();
 
-        // Stage camera state commit for post-encode execution (never before pass encoding).
-        pendingUnjitteredVp.set(unjitteredVp, 0);
-        pendingCamPos[0] = frame.camera.position[0];
-        pendingCamPos[1] = frame.camera.position[1];
-        pendingCamPos[2] = frame.camera.position[2];
-        pendingCamPos[3] = 1;
+        pendingUnjitteredVp.set(unjitteredVp);
         pendingElapsedSeconds = currElapsed;
         pendingEvalInput = evalInput;
-        pendingCommitReady = true;
         customShaderUseStamp += 1;
+      };
+
+      const bindVelocityVertices = (
+        pass: KernelGraphRasterEncoder,
+        p: PreparedVelDraw,
+        partition: PreparedVelDraw['depthPartition'],
+      ) => {
+        const it = p.item;
+        const useMaskedBuf = p.kind === 'masked' && it.maskedVertexBuf !== undefined;
+        if (it.customSurfaceVelocity?.vertexBuf !== undefined) {
+          pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, it.customSurfaceVelocity.vertexBuf);
+        } else if (useMaskedBuf && it.maskedVertexBuf !== undefined) {
+          pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, it.maskedVertexBuf);
+        } else if (it.meshId !== undefined) {
+          pass.setVertexBuffer(0, it.meshId);
+        } else if (it.vertexBuf !== undefined) {
+          pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, it.vertexBuf);
+        } else {
+          return false;
+        }
+        if (p.kind === 'instanced' && it.instanceBuf !== undefined) {
+          pass.setVertexBuffer(
+            (1 | VB_SLOT_BUFFER_FLAG) >>> 0,
+            partition?.buffer ?? it.instanceBuf,
+          );
+        }
+        return true;
       };
 
       const emitOneDraw = (
@@ -1612,21 +1646,9 @@ export function createSceneVelocityKernelFeature(
       ): void => {
         pass.setBindGroup(0, bg);
         const it = p.item;
-        const useMaskedBuf = p.kind === 'masked' && it.maskedVertexBuf !== undefined;
-        if (it.customSurfaceVelocity?.vertexBuf !== undefined) {
-          pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, it.customSurfaceVelocity.vertexBuf);
-        } else if (useMaskedBuf && it.maskedVertexBuf !== undefined) {
-          pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, it.maskedVertexBuf);
-        } else if (it.meshId !== undefined) {
-          pass.setVertexBuffer(0, it.meshId);
-        } else if (it.vertexBuf !== undefined) {
-          pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, it.vertexBuf);
-        } else {
-          return;
-        }
-        if (p.kind === 'instanced' && it.instanceBuf !== undefined) {
-          pass.setVertexBuffer((1 | VB_SLOT_BUFFER_FLAG) >>> 0, it.instanceBuf);
-        }
+        const partition =
+          consumer === 'depth' || consumer === 'recovery' ? p.depthPartition : undefined;
+        if (!bindVelocityVertices(pass, p, partition)) return;
         const useMeshIb = it.meshId !== undefined && it.indexBuf === undefined;
         if (it.indexCount > 0 && (useMeshIb || it.indexBuf !== undefined)) {
           if (useMeshIb && it.meshId !== undefined) {
@@ -1634,7 +1656,13 @@ export function createSceneVelocityKernelFeature(
           } else if (it.indexBuf !== undefined) {
             pass.setIndexBuffer(it.indexBuf, it.isUint32, 0, true);
           }
-          emitVelocityIndexedOrIndirect(pass, it, instCount, indirectBuffer, indirectByteOffset);
+          if (partition)
+            pass.drawIndexedIndirect(
+              partition.buffer,
+              partition.offset + (consumer === 'recovery' ? 32 : 0),
+            );
+          else
+            emitVelocityIndexedOrIndirect(pass, it, instCount, indirectBuffer, indirectByteOffset);
           if (p.clusterDraw) {
             recordClusterLodConsumer(
               p.clusterDraw,
@@ -1662,6 +1690,7 @@ export function createSceneVelocityKernelFeature(
           if (p === undefined) continue;
           if (
             recovery &&
+            !p.depthPartition &&
             (p.item.externalIndirectBuf === undefined ||
               (p.item.externalIndirectByteOffset ?? 0) % CLUSTER_LOD_DRAW_PAIR_BYTES !== 0)
           )
@@ -1731,7 +1760,7 @@ export function createSceneVelocityKernelFeature(
             pass.setViewport(0, 0, rw, rh, 0, 1);
             pass.setScissor(0, 0, rw, rh);
             emitList(pass, preparedCoverage, 'msaa', msaaDepthFormat, false);
-            commitPreparedTemporalState();
+            pendingCommitReady = true;
           },
         });
       };
@@ -1790,18 +1819,31 @@ export function createSceneVelocityKernelFeature(
           const testing = (frame: KernelStandardPipelineFrame) =>
             active && passWhen(frame) && frame.clusterLodMainPlan?.occlusion?.testing === true;
           if (clusterDepth) {
+            // The main cut can omit its first index copy only after this
+            // graph has admitted and bound both depth partitions.
+            const prepareDepth = (
+              frame: KernelStandardPipelineFrame,
+              res: KernelGraphFrameResources,
+            ) => {
+              if (!active || !passWhen(frame)) return;
+              prepareDraws(frame, res);
+              frame.clusterLodMainPlan?.occlusion?.prepare(
+                frame,
+                res,
+                clusterDepth,
+                frameHistoryValid,
+                occlusionCandidates,
+              );
+              if (instanceDepth?.length)
+                frame.clusterLodMainPlan?.occlusion?.prepareInstanceDepth(res, instanceDepth);
+            };
+            targets.setExtraMeta?.('cluster-lod-prepare-depth', prepareDepth);
             const classify = builder.addComputePass('cluster-lod-hzb-main', {
               when: (frame) =>
                 active && passWhen(frame) && frame.clusterLodMainPlan?.occlusion !== undefined,
               prepare(frame, res) {
-                prepareDraws(frame, res);
-                frame.clusterLodMainPlan?.occlusion?.prepare(
-                  frame,
-                  res,
-                  clusterDepth,
-                  frameHistoryValid,
-                  occlusionCandidates,
-                );
+                if (!frame.clusterLodMainPlan?.occlusion?.preparationAttempted)
+                  prepareDepth(frame, res);
               },
               encode(pass, frame) {
                 frame.clusterLodMainPlan?.occlusion?.main(pass);
@@ -1902,7 +1944,7 @@ export function createSceneVelocityKernelFeature(
               splitDepthFormat,
               useIndirectDraws,
             );
-            commitPreparedTemporalState();
+            pendingCommitReady = true;
           },
         });
         if (!velocity.ok || !clusterDepth) return velocity;
@@ -2088,6 +2130,7 @@ export function createSceneVelocityKernelFeature(
       const changed = active !== next;
       active = next;
       if (!next) {
+        settleTemporalState(false);
         temporalHistory.hasSubmitted = false;
         hasSubmittedElapsedSeconds = false;
       }
@@ -2124,6 +2167,7 @@ export function createSceneVelocityKernelFeature(
       return reactiveDrawsActive;
     },
     resetHistory(): void {
+      settleTemporalState(false);
       temporalHistory.hasSubmitted = false;
       hasSubmittedElapsedSeconds = false;
     },

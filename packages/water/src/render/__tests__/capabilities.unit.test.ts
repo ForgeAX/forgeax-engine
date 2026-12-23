@@ -43,7 +43,7 @@ describe('Water hardware render capability tiers', () => {
       singleLayerOptics: true,
       waterInfoExecutionMode: 'compute',
       fluidExecutionMode: 'compute',
-      waterSurfaceTiledClassification: true,
+      waterSurfaceTiledClassification: false,
       waterSurfaceSsr: true,
       oceanFft: true,
       underwaterPostProcess: true,
@@ -59,7 +59,7 @@ describe('Water hardware render capability tiers', () => {
     expect(caps.waterInfoExecutionMode).toBe('compute');
     expect(caps.fluidExecutionMode).toBe('compute');
     expect(caps.oceanFft).toBe(true);
-    expect(caps.waterSurfaceTiledClassification).toBe(true);
+    expect(caps.waterSurfaceTiledClassification).toBe(false);
     expect(caps.waterSurfaceSsr).toBe(false);
   });
 

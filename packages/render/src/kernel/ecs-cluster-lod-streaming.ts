@@ -13,6 +13,7 @@
 //   - Per-asset partial recovery isolation and automatic root retry with root-first post-recovery guarantee.
 
 import {
+  deriveVertexLayoutProjection,
   deriveVertexLayoutProjectionFromMask,
   meshAttributeLayout,
 } from '@forgeax/engine-geometry';
@@ -372,6 +373,25 @@ function createPageRequestExecution(args: {
   };
 }
 
+function resolveClusterVertexProjection(template: MeshAsset, expectedStrideBytes?: number) {
+  const templateProj = deriveVertexLayoutProjection(template.attributes);
+  if (expectedStrideBytes === undefined || templateProj.arrayStride === expectedStrideBytes) {
+    return templateProj;
+  }
+  for (const mask of [
+    STANDARD_CLUSTER_ATTRIBUTE_MASK,
+    STANDARD_CLUSTER_ATTRIBUTE_MASK | (1 << 13),
+  ]) {
+    const candidate = deriveVertexLayoutProjectionFromMask(mask);
+    if (candidate.ok && candidate.value.arrayStride === expectedStrideBytes) {
+      return candidate.value;
+    }
+  }
+  throw new Error(
+    `Failed to derive Cluster LOD vertex projection for stride ${expectedStrideBytes}B (template stride ${templateProj.arrayStride}B)`,
+  );
+}
+
 function buildSyntheticClusterMeshAsset(
   template: MeshAsset,
   verticesF32: Float32Array,
@@ -383,12 +403,10 @@ function buildSyntheticClusterMeshAsset(
     readonly indexCount: number;
     readonly materialSlot?: number;
   }[],
+  expectedStrideBytes?: number,
 ): MeshAsset {
-  const projRes = deriveVertexLayoutProjectionFromMask(STANDARD_CLUSTER_ATTRIBUTE_MASK);
-  if (!projRes.ok) {
-    throw new Error('Failed to derive standard 48B Cluster LOD vertex projection');
-  }
-  const vertexCount = Math.floor((verticesF32.byteLength ?? 0) / projRes.value.arrayStride);
+  const proj = resolveClusterVertexProjection(template, expectedStrideBytes);
+  const vertexCount = Math.floor((verticesF32.byteLength ?? 0) / proj.arrayStride);
   const submeshes: Submesh[] =
     explicitSubmeshes !== undefined && explicitSubmeshes.length >= 1
       ? explicitSubmeshes.map((s, idx) => ({
@@ -413,7 +431,7 @@ function buildSyntheticClusterMeshAsset(
     attributeStorage: 'interleaved',
     vertices: verticesF32,
     indices: indicesU32,
-    attributes: meshAttributeLayout(projRes.value),
+    attributes: meshAttributeLayout(proj),
     aabb: Float32Array.of(
       boundsMin[0],
       boundsMin[1],
@@ -490,6 +508,7 @@ export class EcsClusterLodStreamingController {
   private awaitingPostRecoveryRootFrame = false;
   private firstRecoveredRootFrameId: number | null = null;
   private activeTemplateForEnsure: MeshAsset | undefined;
+  private activeVertexStrideForEnsure: number | undefined;
 
   constructor(
     private readonly source: KernelSceneSource,
@@ -758,11 +777,12 @@ export class EcsClusterLodStreamingController {
     readonly boundsMax?: readonly [number, number, number];
   }): Result<unknown, KernelError> {
     const assetKey = input.key.split('@g')[0] ?? '';
-    const template =
-      this.activeTemplateForEnsure ?? this.entriesByAssetKey.get(assetKey)?.baseAssetTemplate;
+    const entry = this.entriesByAssetKey.get(assetKey);
+    const template = this.activeTemplateForEnsure ?? entry?.baseAssetTemplate;
     if (template === undefined) {
       return this.source.ensureMesh(input);
     }
+    const expectedStride = this.activeVertexStrideForEnsure ?? entry?.rootPack.vertexStrideBytes;
     const synthetic = buildSyntheticClusterMeshAsset(
       template,
       input.vertices,
@@ -770,6 +790,7 @@ export class EcsClusterLodStreamingController {
       input.boundsMin ?? [-1, -1, -1],
       input.boundsMax ?? [1, 1, 1],
       input.submeshes,
+      expectedStride,
     );
     const meshInput = buildMeshInput(input.key, synthetic, 'uv', this.useSplitStreams);
     return this.source.ensureMesh(meshInput);
@@ -790,8 +811,10 @@ export class EcsClusterLodStreamingController {
 
     const prev = this.entriesByMeshKey.get(meshKey);
     this.activeTemplateForEnsure = baseAsset;
+    this.activeVertexStrideForEnsure = rootPack.vertexStrideBytes;
     const pubRes = this.publisher.admitAndPublishRootPack(assetKey, rootPack);
     this.activeTemplateForEnsure = undefined;
+    this.activeVertexStrideForEnsure = undefined;
     if (!pubRes.ok) {
       this.flushPublisherRestoredRebinds();
       return undefined;
@@ -883,6 +906,7 @@ export class EcsClusterLodStreamingController {
       snap.tables.boundsMin ?? rootPack.boundsMin,
       snap.tables.boundsMax ?? rootPack.boundsMax,
       rootSubmeshes,
+      rootPack.vertexStrideBytes,
     );
     const rootMeshInput = buildMeshInput(
       pubRes.value.meshKey,

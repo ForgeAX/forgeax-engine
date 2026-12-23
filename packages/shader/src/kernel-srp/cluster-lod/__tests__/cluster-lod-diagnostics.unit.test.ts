@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { KernelAssetApi, RenderKernelExecutionTarget } from '../../kernel-interfaces.js';
 import type { BufferId, MaterialId, MeshId, ShaderProgramId } from '../../kernel-primitives.js';
 import { ok } from '../../kernel-primitives.js';
@@ -47,7 +47,7 @@ function createFakeKernelAndAssets(options?: {
 }) {
   let nextBufId = 100;
   let nextShaderId = 10;
-  const createdBuffers = new Map<number, { size: number; label: string }>();
+  const createdBuffers = new Map<number, { size: number; label: string; uploaded: number }>();
   const destroyedBuffers: number[] = [];
 
   const kernel = {
@@ -61,9 +61,13 @@ function createFakeKernelAndAssets(options?: {
   } as unknown as RenderKernelExecutionTarget;
 
   const assets = {
-    createBuffer: (desc: { size: number; usage: number; label?: string }) => {
+    createBuffer: (desc: { size: number; usage: number; label?: string }, initial?: Uint8Array) => {
       const id = nextBufId++ as BufferId;
-      createdBuffers.set(id, { size: desc.size, label: desc.label ?? '' });
+      createdBuffers.set(id, {
+        size: desc.size,
+        label: desc.label ?? '',
+        uploaded: initial?.byteLength ?? 0,
+      });
       return ok(id);
     },
     destroyBuffer: (id: BufferId) => {
@@ -118,19 +122,20 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
     expect(createdBuffers.size).toBe(0);
   });
 
-  function batchFixture() {
+  function batchFixture(hierarchy = false) {
     const { kernel, assets, createdBuffers, destroyedBuffers } = createFakeKernelAndAssets();
     const ctrl = new ClusterLodController(kernel, assets, () => true);
     const meshId = 1 as MeshId;
     const matId = 2 as MaterialId;
     ctrl.registerAsset(meshId, makeMinimalTables());
     const world = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-    const prepare = (count: number, cap: number, emitDebugMeta: boolean) => {
+    const prepareView = (count: number, cap: number, emitDebugMeta: boolean) => {
       ctrl.beginFrame(true);
       const plan = ctrl.prepareView(
         {
           enabled: true,
           emitDebugMeta,
+          gpuTraversalMode: hierarchy ? 'hierarchy-frustum' : 'flat',
           // Exercise the full tier without uploading a large source mesh.
           tierSafetyMultiplier: CLUSTER_LOD_TIER_LARGE_MAX_INDICES,
           outputCapacityOverride: cap,
@@ -184,13 +189,42 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
         true,
       );
       ctrl.endFrame();
+      return plan;
+    };
+    const prepare = (count: number, cap: number, emitDebugMeta: boolean) => {
+      const plan = prepareView(count, cap, emitDebugMeta);
       const batch = plan.dispatches[0];
       if (!batch) throw Error('Missing dispatch');
       expect(batch.batchSize).toBe(count);
       return batch;
     };
-    return { ctrl, prepare, createdBuffers, destroyedBuffers };
+    return { ctrl, assets, prepare, prepareView, createdBuffers, destroyedBuffers };
   }
+
+  it('allocates GPU-written decision and visibility ranges without host seeds and reuses them', () => {
+    const { ctrl, assets, prepare } = batchFixture(true);
+    const create = vi.spyOn(assets, 'createBuffer');
+    const first = prepare(3, 1024, false);
+    const smaller = prepare(2, 1024, false);
+    expect(smaller.decisionsBuffer).toBe(first.decisionsBuffer);
+    expect(smaller.hierarchyTraverse?.visibleRecordsBuffer).toBe(
+      first.hierarchyTraverse?.visibleRecordsBuffer,
+    );
+    const grown = prepare(4, 1024, false);
+    expect(grown.decisionsBuffer).not.toBe(first.decisionsBuffer);
+    for (const label of ['batch-decisions', 'batch-visible-records', 'batch-draw-pairs']) {
+      const calls = create.mock.calls.filter(([desc]) =>
+        desc.label?.startsWith(`cluster-lod.${label}.`),
+      );
+      expect(calls).toHaveLength(2);
+      for (const [desc, seed] of calls) {
+        expect(desc.size).toBeGreaterThan(0);
+        if (label === 'batch-draw-pairs') expect(seed?.byteLength).toBe(desc.size);
+        else expect(seed).toBeUndefined();
+      }
+    }
+    ctrl.dispose();
+  });
 
   it.each([
     false,
@@ -208,6 +242,9 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
       [restored, 5_995_392],
     ] as const) {
       expect(createdBuffers.get(batch.outputIndexBuffer)?.size).toBe(batch.batchSize * stride * 4);
+      expect(createdBuffers.get(batch.outputIndexBuffer)?.uploaded).toBe(0);
+      expect(createdBuffers.get(batch.asset.sourceIndicesBuffer)?.uploaded).toBeGreaterThan(0);
+      expect(createdBuffers.get(batch.asset.fallbackIndexBuffer)?.uploaded).toBeGreaterThan(0);
       expect(batch.outputStrideU32).toBe(stride);
       expect(destroyedBuffers).not.toContain(batch.outputIndexBuffer);
     }
@@ -221,12 +258,45 @@ describe('ClusterLodController 1A diagnostics & opt-in GPU readback semantics', 
     ctrl.dispose();
   });
 
-  it('bounds lazy debug allocation when metadata reduces the allowed batch capacity', () => {
+  it.each([
+    4_194_304, 4_194_305, 4_410_022,
+  ])('keeps the same fourth-tier main draw with debug metadata at %i triangles', (triangles) => {
+    const { ctrl, prepare, createdBuffers } = batchFixture();
+    const cap = triangles * 3;
+    const original = prepare(1, cap, false);
+    const debug = prepare(1, cap, true);
+    const restored = prepare(1, cap, false);
+    expect(original.tierIndex).toBe(3);
+    expect(debug.emitDebugMeta).toBe(true);
+    for (const batch of [debug, restored]) {
+      expect(batch.batchKey).toBe(original.batchKey);
+      expect(batch.tierIndex).toBe(original.tierIndex);
+      expect(batch.outputIndexBuffer).toBe(original.outputIndexBuffer);
+      expect(batch.drawPairsBuffer).toBe(original.drawPairsBuffer);
+      expect(batch.outputStrideU32).toBe(Math.ceil(triangles / 64) * 192);
+    }
+    expect(debug.debugTriStride * 3).toBe(original.outputStrideU32);
+    expect(createdBuffers.get(debug.debugBufferForEmit)?.size).toBe(original.outputStrideU32 * 4);
+    expect(restored.emitDebugMeta).toBe(false);
+    ctrl.dispose();
+  });
+
+  it('still rejects a fourth-tier index slot beyond the hard limit with or without debug IDs', () => {
+    const { ctrl, prepareView } = batchFixture();
+    for (const debug of [false, true]) {
+      const plan = prepareView(1, 5_592_406 * 3, debug);
+      expect(plan.dispatches).toHaveLength(0);
+      expect(plan.failedObjectIds).toContain(1);
+    }
+    ctrl.dispose();
+  });
+
+  it('bounds lazy debug allocation across all retained slots', () => {
     const { ctrl, prepare, createdBuffers } = batchFixture();
     prepare(4, 3_375_000, false);
     const batch = prepare(3, 3_375_000, true);
     expect(createdBuffers.get(batch.debugBufferForEmit)?.size).toBe(
-      3 * batch.debugTriStride * CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES,
+      4 * batch.debugTriStride * CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES,
     );
     ctrl.dispose();
   });

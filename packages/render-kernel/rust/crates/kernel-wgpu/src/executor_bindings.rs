@@ -301,6 +301,14 @@ impl WgpuKernelExecutor {
                         });
                     }
                 }
+                BINDING_KIND_SCENE_SKIN_JOINTS => {
+                    if let Some(ref s4) = self.scene_4bgl {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: e.slot,
+                            resource: s4.skin_joints_buffer().as_entire_binding(),
+                        });
+                    }
+                }
                 _ => {}
             }
         }

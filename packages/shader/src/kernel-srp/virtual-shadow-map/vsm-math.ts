@@ -21,6 +21,7 @@ import {
   VSM_DEFAULT_MIDDLE_SELECTION_RADIUS_RATIO,
   VSM_DEFAULT_NEAR_SELECTION_RADIUS_RATIO,
   VSM_DEFAULT_SNAP_PAGES,
+  VSM_HARD_MAX_PHYSICAL_PAGES,
   VSM_MAX_FIRST_LEVEL_EXTENT,
   VSM_MAX_SNAP_PAGES,
   VSM_MIN_FIRST_LEVEL_EXTENT,
@@ -1108,6 +1109,8 @@ export interface VsmPageRect {
   readonly minPageY: number;
   readonly maxPageX: number;
   readonly maxPageY: number;
+  /** True when this invalidation came from a static shadow caster (invalidates both static & dynamic slices). */
+  readonly isStatic?: boolean | undefined;
 }
 
 const FULL_LAYER_PAGE_RECT: VsmPageRect = {
@@ -1668,11 +1671,14 @@ const VSM_PROFILE_KEYS = new Set([
   'maxPoolBytes',
   'maxRasterWindows',
   'maxWindowClusterIndices',
+  'fineClusterReferences',
   'debugMode',
   'attributionStats',
   'disablePageRectBoundsConvergence',
   'levelSelectionPolicy',
   'dynamicBudget',
+  'smrt',
+  'separateStaticCache',
 ]);
 
 const VSM_DEBUG_MODES = new Set([
@@ -1718,13 +1724,15 @@ function isOptionalIntInRange(v: unknown, lo: number, hi: number): boolean {
 }
 
 function validateVirtualShadowMapBudgets(vsm: Record<string, unknown>): string | undefined {
-  if (!isOptionalIntInRange(vsm.maxPhysicalPages, 1, 2048))
-    return 'RenderProfile.virtualShadowMap.maxPhysicalPages must be an integer in [1, 2048]';
+  if (!isOptionalIntInRange(vsm.maxPhysicalPages, 1, VSM_HARD_MAX_PHYSICAL_PAGES))
+    return `RenderProfile.virtualShadowMap.maxPhysicalPages must be an integer in [1, ${VSM_HARD_MAX_PHYSICAL_PAGES}]`;
   if (
     vsm.maxPoolBytes !== undefined &&
     (!Number.isInteger(vsm.maxPoolBytes) || (vsm.maxPoolBytes as number) < 65536)
   )
     return 'RenderProfile.virtualShadowMap.maxPoolBytes must be an integer >= 65536';
+  if (vsm.fineClusterReferences !== undefined && typeof vsm.fineClusterReferences !== 'boolean')
+    return 'RenderProfile.virtualShadowMap.fineClusterReferences must be boolean';
   if (!isOptionalIntInRange(vsm.maxRasterWindows, 1, 256))
     return 'RenderProfile.virtualShadowMap.maxRasterWindows must be an integer in [1, 256]';
   if (

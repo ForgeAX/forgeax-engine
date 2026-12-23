@@ -314,7 +314,14 @@ export interface RawWasmWgpuKernel {
   poll_read_buffer?(ticketId: number): Uint8Array | undefined;
 }
 
+interface LinkedBlitzPainter {
+  paint(kernel: RawWasmWgpuKernel, document: unknown, target: number, reset: boolean): boolean;
+  free(): void;
+}
+
 export interface WasmWgpuKernelModule {
+  /** Only the linked carrier exports the native Vello painter. */
+  readonly BlitzPainter?: new () => LinkedBlitzPainter;
   kernelWasmMemory: () => WebAssembly.Memory;
   /** Creates a kernel that owns its device; with a canvas it presents to it, else it is headless. */
   createWasmWgpuKernelForCanvas?: (
@@ -490,6 +497,17 @@ export class WasmWgpuRenderKernel
   readonly assets: KernelAssetApi;
 
   private readonly mod: WasmWgpuKernelModule;
+  private blitzPainter: LinkedBlitzPainter | undefined;
+
+  /** Pass two bindings from this same WASM instance, never a serialized frame. */
+  paintBlitzUi(document: unknown, target: number, reset: boolean): boolean {
+    if (this.disposed || this.rawPoisoned) throw new Error('kernel-disposed');
+    const Painter = this.mod.BlitzPainter;
+    if (!Painter) throw new Error('Linked Blitz painter is unavailable on this kernel');
+    this.blitzPainter ??= new Painter();
+    return this.blitzPainter.paint(this.raw, document, target, reset);
+  }
+
   protected raw: RawWasmWgpuKernel;
   private ownedDevice: GPUDevice | undefined;
   private rawPoisoned = false;
@@ -536,6 +554,7 @@ export class WasmWgpuRenderKernel
     isKernelAlive: () => !this.disposed && !this.rawPoisoned,
   });
   private readonly boundLightModifiers = new Uint32Array(4);
+  private sceneRowToObjectIdScratch = new Uint32Array(0);
   private boundLightFunctionAtlas = 0;
   private boundCloudShadow = 0;
   private boundLightFunctionInfo = 0;
@@ -1209,6 +1228,29 @@ export class WasmWgpuRenderKernel
                 this.boundLightFunctionInfo = info;
                 this.raw.set_scene_light_function_atlas?.(atlas, info);
               },
+              getLightModifiers: (): KernelSceneLightModifierIds | undefined => {
+                const bound = this.boundLightModifiers;
+                if (bound[2] === 0 || bound[3] === 0) {
+                  return undefined;
+                }
+                return {
+                  ies: bound[0] !== 0 ? (bound[0] as TextureId) : undefined,
+                  cookie: bound[1] !== 0 ? (bound[1] as TextureId) : undefined,
+                  sampler: bound[2] as SamplerId,
+                  info: bound[3] as BufferId,
+                };
+              },
+              getLightFunctionAtlas: ():
+                | { readonly atlas: TextureId; readonly info: BufferId }
+                | undefined => {
+                if (this.boundLightFunctionAtlas === 0 || this.boundLightFunctionInfo === 0) {
+                  return undefined;
+                }
+                return {
+                  atlas: this.boundLightFunctionAtlas as TextureId,
+                  info: this.boundLightFunctionInfo as BufferId,
+                };
+              },
               setCloudShadowMap: (id: TextureId | undefined) => {
                 if (this.disposed || this.rawPoisoned) return;
                 const map = id ?? 0;
@@ -1378,7 +1420,14 @@ export class WasmWgpuRenderKernel
               const len = this.raw.scene_row_to_object_id_len?.() ?? 0;
               if (len === 0) return [];
               const ptr = this.raw.scene_row_to_object_id_ptr?.() ?? 0;
-              return new Uint32Array(this.mem(), ptr, len);
+              // Copy out of WASM linear memory into an owned scratch buffer so a
+              // subsequent WASM allocation (e.g. shader/buffer registration during
+              // prepareFrame) that triggers memory.grow() cannot detach the view.
+              if (this.sceneRowToObjectIdScratch.length < len) {
+                this.sceneRowToObjectIdScratch = new Uint32Array(len);
+              }
+              this.sceneRowToObjectIdScratch.set(new Uint32Array(this.mem(), ptr, len));
+              return this.sceneRowToObjectIdScratch.subarray(0, len);
             },
             resetVisibleSurfaceHzb: () => {
               if (!this.disposed && !this.rawPoisoned) this.raw.reset_visible_surface_hzb?.();
@@ -2546,11 +2595,14 @@ export class WasmWgpuRenderKernel
     this.frameReadbackPool.releaseAll(true);
     this.drainStaleReadBufferTickets();
     this.disposed = true;
+    this.sceneRowToObjectIdScratch = new Uint32Array(0);
     this.staleTimingTickets.length = 0;
     this.staleReadBufferTickets.length = 0;
     this.releaseSurfaceListeners?.();
     this.releaseOwnedDevice?.();
     this.releaseWorkDoneWaiters();
+    this.blitzPainter?.free();
+    this.blitzPainter = undefined;
     const raw = this.poisonedRaw ?? this.raw;
     this.poisonedRaw = undefined;
     this.raw = DISPOSED_KERNEL;

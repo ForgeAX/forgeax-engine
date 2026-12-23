@@ -69,12 +69,13 @@ it('filters fog history by the integrated receiver before mixing any bilinear ta
       },
     });
     const config = uniform(params);
+    const matrices = uniform(view);
     const resources = [
       upload(current),
       upload(history),
       output.createView(),
       config,
-      uniform(view),
+      matrices,
       upload(distances),
       upload(previous),
     ];
@@ -117,6 +118,15 @@ it('filters fog history by the integrated receiver before mixing any bilinear ta
       [0x3940, 0x3580],
       fresh,
     ]);
+    // Row 1 has no valid history. A tiny vertical reprojection error can give
+    // its lower left neighbor the only nonzero weight. A real subpixel shift
+    // into the same neighbor should still recover its radiance.
+    view[225] = -(2 ** -21);
+    device.queue.writeBuffer(matrices.buffer, 0, view);
+    expect((await run())[1]).toEqual(fresh);
+    view[225] = -1 / 1024;
+    device.queue.writeBuffer(matrices.buffer, 0, view);
+    expect((await run())[1]).toEqual([0x3b00, 0x3000]);
     params[31] = 0;
     device.queue.writeBuffer(config.buffer, 0, params);
     expect(await run()).toEqual(Array(6).fill(fresh));

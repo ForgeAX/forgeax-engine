@@ -55,7 +55,13 @@ __FX_TPL_4__
     }
     let env_irr_base = mix(env_irr_raw, probe_irr, probe_blend);
     let env_irr = select(mix(env_irr_base, _lumen_tr_gi.rgb, _lumen_tr_gi.a), vec3<f32>(0.0), _lumen_op_gi);__FX_TPL_31__
-    sky_light = eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, env_irr + base_hemi_irr, surface_dfg);
+    var _spec_irr = env_irr;
+    let _rp_no_gi = (1.0 - probe_blend) * (1.0 - _lumen_tr_gi.a);
+    if (_rp_base.a > 0.0 && metallic > 0.0 && !_lumen_op_gi && _rp_no_gi > 1e-4) {
+      let _rp_diff = eval_scene_reflection_probes(in.world_pos, n, 1.0);
+      _spec_irr = mix(_spec_irr, _rp_diff.rgb * u_mat.normal_extra.z, _rp_base.a * _rp_no_gi * metallic);
+    }
+    sky_light = eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, _spec_irr, env_irr + base_hemi_irr, surface_dfg);
 __FX_TPL_20__
   } else {
     let solid_scale = sky_i;
@@ -69,7 +75,13 @@ __FX_TPL_20__
       solid_rad = planar_refl.rgb;
     }
     if ((solid_scale > 0.0 || probe_blend > 0.0 || _lumen_tr_gi.a > 0.0 || _rp_base.a > 0.0 || ssr_hit.a > 0.0 || planar_refl.a > 0.0) && !sky_irradiance_only) {
-      sky_light = eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, solid_rad, solid_irr, solid_irr, surface_dfg);
+      var _solid_spec_irr = solid_irr;
+      let _rp_no_gi = (1.0 - probe_blend) * (1.0 - _lumen_tr_gi.a);
+      if (_rp_base.a > 0.0 && metallic > 0.0 && !_lumen_op_gi && _rp_no_gi > 1e-4) {
+        let _rp_diff = eval_scene_reflection_probes(in.world_pos, n, 1.0);
+        _solid_spec_irr = mix(_solid_spec_irr, _rp_diff.rgb * u_mat.normal_extra.z, _rp_base.a * _rp_no_gi * metallic);
+      }
+      sky_light = eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, solid_rad, _solid_spec_irr, solid_irr, surface_dfg);
     } else {
       sky_light.diffuse = base_diff * eval_dielectric_diffuse_kd_dfg(f0_dielectric, dielectric_f90, metallic, surface_dfg) * solid_irr * ao;
     }

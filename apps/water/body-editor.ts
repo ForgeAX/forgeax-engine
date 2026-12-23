@@ -8,7 +8,7 @@ import {
   ok,
   type WaterBodyAsset,
 } from '@forgeax/engine/types';
-import { buildWaterPackOutputs } from '@forgeax/engine/water';
+import { buildWaterPackOutputs, type WaterPackSourceEntry } from '@forgeax/engine/water';
 import { geometryMeshReferences } from './geometry-publication';
 
 const cookedFields = new Set([
@@ -53,7 +53,7 @@ export function waterBodyEditor(
       const matrix = value.geometryAuthoringWorldMatrixM as readonly number[] | undefined;
       const output = (
         await buildWaterPackOutputs(
-          { [sourceKey]: source },
+          { [sourceKey]: source as unknown as WaterPackSourceEntry },
           {
             packageId: packageId.value,
             ...(matrix ? { bodyWorldTransformsM: { [sourceKey]: matrix } } : {}),
@@ -98,7 +98,6 @@ export function waterBodyEditor(
             next.riverToLakeTransitionMaterialGuid,
             next.riverToOceanTransitionMaterialGuid,
             next.waterInfoMaterialGuid,
-            next.lodMaterialGuid,
             next.underwaterPostProcessMaterialGuid,
           ].filter((guid): guid is string => typeof guid === 'string'),
         ),

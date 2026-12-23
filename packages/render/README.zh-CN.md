@@ -22,6 +22,14 @@ ForgeAX 线性 HDR WebGPU/WebGL2 渲染管线的 ECS 渲染组件、`Materials` 
 
 包级契约与外部锚点索引见英文 [README.md](README.md)；工作流与排查指南见 [Render Pipeline Skill](features/standard-pipeline.md) 与 [Material Skill](features/pbr-materials.md)。
 
+## 实例预深度
+
+单相机 Deferred 可在 `KernelRenderHost.renderWorld` 启用 `cullInstanceDepth: true`，按当前视锥压紧深度和速度矩阵。实验选项 `occludeStaticInstanceDepth: true` 默认关闭，还需当前视图正在运行 `clusterLod.twoPassOcclusion`。静态不透明流按历史深度分组，延后成员在速度通道前用本帧早深度复测。运动、历史不可用、材质不支持、单流视锥内超过 4096 行或超出 4 MiB 临时预算时保留普通路径。测量应包括两阶段深度和簇恢复开销。
+
+## 运动矢量历史
+
+刚体、实例变换、蒙皮关节、自定义速度材质与运动矢量相机在每次准备时只读最近一次成功提交的状态。渲染器在单帧或最外层批次收到 `ready` 回执时统一推进本次编码使用的历史；提交失败、`pending-pipelines` 或批次取消时丢弃暂存状态，重试继续沿用原来的上一帧历史。绘制列表中的模型矩阵只借用到下次收集，需要长期保留时请复制。
+
 ## 体积雾的聚光阴影
 
 当介质通过 `VolumetricFog.light` 或配对字段 `spotLight` 指定聚光灯时，同时开启该灯的 `castShadow` 和 `castVolumetricShadow` 即可复用表面阴影。后者默认关闭，不额外申请阴影图。当视图没有为该灯分配可用层时，该聚光灯按无遮挡处理。配对的点光源独立计算。自动收集的局部光源不走这条显式关联路径。

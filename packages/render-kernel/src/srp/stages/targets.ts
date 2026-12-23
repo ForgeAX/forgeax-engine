@@ -1,7 +1,11 @@
+import * as engineShader from '@forgeax/engine-shader';
+import { SSR_HIT_COLOR_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader';
 // Per-pipeline SRP RenderGraph target allocators (`Mobile1PassForward`, `DesktopForward`, `Deferred`).
 
 import type {
   DeferredGBufferTargets,
+  KernelAssetApi,
+  KernelCustomDeferredGbufferQueue,
   KernelDeferredSsrShaders,
   KernelDepthPyramidShaders,
   KernelStandardGraphTopology,
@@ -26,7 +30,7 @@ import type {
   KernelRenderFeature,
   KernelRenderGraphBuilderLike,
 } from '../../graph/types.js';
-import type { TextureOrTempId } from '../../handles.js';
+import type { BufferId, ShaderProgramId, TextureOrTempId } from '../../handles.js';
 import type { KernelHdrpAoShaders } from '../../pipeline/features/gtao-feature.js';
 import {
   PREPASS_CENTER_DEPTH_EXTRA_KEY,
@@ -34,11 +38,277 @@ import {
   SCENE_TEMPORAL_MSAA_EXTRA_KEY,
 } from '../../pipeline/features/scene-velocity-feature.js';
 
+export interface KernelWaterSlwShaders {
+  readonly tileReset: ShaderProgramId;
+  readonly tileClassifyCompact: ShaderProgramId;
+  readonly tileClassifyFull: ShaderProgramId;
+  readonly ssrTraceCompact: ShaderProgramId;
+  readonly ssrTraceFull: ShaderProgramId;
+  readonly reflectionCompositeCompact: ShaderProgramId;
+  readonly reflectionCompositeFull: ShaderProgramId;
+  readonly reflectionCompositeCompactVolFog?: ShaderProgramId | undefined;
+  readonly reflectionCompositeFullVolFog?: ShaderProgramId | undefined;
+  readonly hitColorDownsample: ShaderProgramId;
+}
+
+export interface KernelWaterSlwTileBuffers {
+  readonly indirectArgsBuffer: BufferId;
+  readonly tileListBuffer: BufferId;
+  readonly maxTiles: number;
+  ensureCapacity(width: number, height: number): Result<void, KernelError>;
+  dispose(): void;
+}
+
+/** UE 5.8 SingleLayerWaterRendering.cpp:1814, 1842: TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_SourceAlpha> */
+export const WATER_SLW_COMPOSITE_BLEND_STATE: GPUBlendState = {
+  color: { operation: 'add', srcFactor: 'one', dstFactor: 'src-alpha' },
+  alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+};
+
+export function destroyKernelWaterSlwShaders(
+  assets: Pick<KernelAssetApi, 'destroyShaderProgram'>,
+  shaders: KernelWaterSlwShaders | undefined,
+): void {
+  if (shaders === undefined) return;
+  for (const id of [
+    shaders.tileReset,
+    shaders.tileClassifyCompact,
+    shaders.tileClassifyFull,
+    shaders.ssrTraceCompact,
+    shaders.ssrTraceFull,
+    shaders.reflectionCompositeCompact,
+    shaders.reflectionCompositeFull,
+    shaders.reflectionCompositeCompactVolFog,
+    shaders.reflectionCompositeFullVolFog,
+    shaders.hitColorDownsample,
+  ]) {
+    if (id !== undefined && id !== 0) assets.destroyShaderProgram(id);
+  }
+}
+
+export function createKernelWaterSlwShaders(
+  assets: Pick<KernelAssetApi, 'registerShaderProgram' | 'destroyShaderProgram'>,
+  hdrFormat: GPUTextureFormat,
+): Result<KernelWaterSlwShaders, KernelError> {
+  const pkg = engineShader as unknown as {
+    readonly WATER_TILE_CLASSIFY_WGSL?: string;
+    readonly WATER_SSR_TRACE_FULL_TILED_WGSL?: string;
+    readonly WATER_SSR_TRACE_COMPACT_TILED_WGSL?: string;
+    readonly WATER_REFLECTION_COMPOSITE_WGSL?: string;
+  };
+  const tileCode = pkg.WATER_TILE_CLASSIFY_WGSL;
+  const traceFullCode = pkg.WATER_SSR_TRACE_FULL_TILED_WGSL;
+  const traceCompactCode = pkg.WATER_SSR_TRACE_COMPACT_TILED_WGSL;
+  const compositeCode = pkg.WATER_REFLECTION_COMPOSITE_WGSL;
+  if (!tileCode || !traceFullCode || !traceCompactCode || !compositeCode) {
+    return kernelErr(
+      'kernel-shader-compile-failed',
+      'createKernelWaterSlwShaders',
+      'WATER_TILE_CLASSIFY_WGSL / WATER_SSR_TRACE_*_TILED_WGSL / WATER_REFLECTION_COMPOSITE_WGSL in @forgeax/engine-shader',
+      'missing Single-Layer Water WGSL exports from @forgeax/engine-shader',
+    );
+  }
+  const created: ShaderProgramId[] = [];
+  const rollback = () => {
+    for (const id of created) assets.destroyShaderProgram(id);
+  };
+  const reg = (desc: Parameters<KernelAssetApi['registerShaderProgram']>[0]) => {
+    const r = assets.registerShaderProgram(desc);
+    if (r.ok) created.push(r.value);
+    else rollback();
+    return r;
+  };
+
+  const tileReset = reg({
+    code: tileCode,
+    computeEntryPoint: 'water_tile_reset',
+    layoutFamilyId: 0,
+    label: 'water-slw.tile-reset',
+  });
+  if (!tileReset.ok) return tileReset;
+
+  const tileClassifyCompact = reg({
+    code: tileCode,
+    computeEntryPoint: 'water_tile_classify_compact',
+    layoutFamilyId: 0,
+    label: 'water-slw.tile-classify-compact',
+  });
+  if (!tileClassifyCompact.ok) return tileClassifyCompact;
+
+  const tileClassifyFull = reg({
+    code: tileCode,
+    computeEntryPoint: 'water_tile_classify_full',
+    layoutFamilyId: 0,
+    label: 'water-slw.tile-classify-full',
+  });
+  if (!tileClassifyFull.ok) return tileClassifyFull;
+
+  const ssrTraceCompact = reg({
+    code: traceCompactCode,
+    computeEntryPoint: 'ssr_water_trace_gbuffer_compact_tiled_history',
+    layoutFamilyId: 0,
+    label: 'water-slw.ssr-trace-compact',
+  });
+  if (!ssrTraceCompact.ok) return ssrTraceCompact;
+
+  const ssrTraceFull = reg({
+    code: traceFullCode,
+    computeEntryPoint: 'ssr_water_trace_gbuffer_full_tiled_history',
+    layoutFamilyId: 0,
+    label: 'water-slw.ssr-trace-full',
+  });
+  if (!ssrTraceFull.ok) return ssrTraceFull;
+
+  const compositeColorTargets = [
+    {
+      format: hdrFormat,
+      writeMask: 0x7,
+      blendState: WATER_SLW_COMPOSITE_BLEND_STATE,
+    },
+  ] as const;
+
+  const reflectionCompositeCompact = reg({
+    code: compositeCode,
+    vertexEntryPoint: 'vs_water_reflection_composite',
+    fragmentEntryPoint: 'fs_water_reflection_composite_compact',
+    layoutFamilyId: 0,
+    colorTargets: compositeColorTargets,
+    label: 'water-slw.reflection-composite-compact',
+  });
+  if (!reflectionCompositeCompact.ok) return reflectionCompositeCompact;
+
+  const reflectionCompositeFull = reg({
+    code: compositeCode,
+    vertexEntryPoint: 'vs_water_reflection_composite',
+    fragmentEntryPoint: 'fs_water_reflection_composite_full',
+    layoutFamilyId: 0,
+    colorTargets: compositeColorTargets,
+    label: 'water-slw.reflection-composite-full',
+  });
+  if (!reflectionCompositeFull.ok) return reflectionCompositeFull;
+
+  const hasVolFogEntries = compositeCode.includes('fs_water_reflection_composite_full_volfog');
+  const reflectionCompositeCompactVolFog = hasVolFogEntries
+    ? reg({
+        code: compositeCode,
+        vertexEntryPoint: 'vs_water_reflection_composite',
+        fragmentEntryPoint: 'fs_water_reflection_composite_compact_volfog',
+        layoutFamilyId: 0,
+        colorTargets: compositeColorTargets,
+        label: 'water-slw.reflection-composite-compact-volfog',
+      })
+    : undefined;
+  if (reflectionCompositeCompactVolFog !== undefined && !reflectionCompositeCompactVolFog.ok) {
+    return reflectionCompositeCompactVolFog;
+  }
+
+  const reflectionCompositeFullVolFog = hasVolFogEntries
+    ? reg({
+        code: compositeCode,
+        vertexEntryPoint: 'vs_water_reflection_composite',
+        fragmentEntryPoint: 'fs_water_reflection_composite_full_volfog',
+        layoutFamilyId: 0,
+        colorTargets: compositeColorTargets,
+        label: 'water-slw.reflection-composite-full-volfog',
+      })
+    : undefined;
+  if (reflectionCompositeFullVolFog !== undefined && !reflectionCompositeFullVolFog.ok) {
+    return reflectionCompositeFullVolFog;
+  }
+
+  const hitColorDownsample = reg({
+    code: SSR_HIT_COLOR_DOWNSAMPLE_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_main',
+    layoutFamilyId: 0,
+    colorFormats: [hdrFormat],
+    label: 'water-slw.ssr-history-downsample',
+  });
+  if (!hitColorDownsample.ok) return hitColorDownsample;
+
+  return ok({
+    tileReset: tileReset.value,
+    tileClassifyCompact: tileClassifyCompact.value,
+    tileClassifyFull: tileClassifyFull.value,
+    ssrTraceCompact: ssrTraceCompact.value,
+    ssrTraceFull: ssrTraceFull.value,
+    reflectionCompositeCompact: reflectionCompositeCompact.value,
+    reflectionCompositeFull: reflectionCompositeFull.value,
+    reflectionCompositeCompactVolFog: reflectionCompositeCompactVolFog?.value,
+    reflectionCompositeFullVolFog: reflectionCompositeFullVolFog?.value,
+    hitColorDownsample: hitColorDownsample.value,
+  });
+}
+
+export function createKernelWaterSlwTileBuffers(
+  assets: Pick<KernelAssetApi, 'createBuffer' | 'destroyBuffer'>,
+  initialMaxTiles = 4096,
+): Result<KernelWaterSlwTileBuffers, KernelError> {
+  // GPUBufferUsage: COPY_SRC(0x04) | COPY_DST(0x08) | STORAGE(0x80) | INDIRECT(0x100)
+  const indRes = assets.createBuffer(
+    { size: 16, usage: 0x018c, label: 'water-slw.tile-indirect-args' },
+    new Uint8Array(new Uint32Array([0, 1, 1, 0]).buffer),
+  );
+  if (!indRes.ok) return indRes;
+  let maxTiles = Math.max(256, initialMaxTiles);
+  const listRes = assets.createBuffer({
+    size: maxTiles * 4,
+    usage: 0x008c,
+    label: 'water-slw.tile-list',
+  });
+  if (!listRes.ok) {
+    assets.destroyBuffer(indRes.value);
+    return listRes;
+  }
+  let indirectBuf: BufferId = indRes.value;
+  let tileListBuf: BufferId = listRes.value;
+  let disposed = false;
+
+  return ok({
+    get indirectArgsBuffer() {
+      return indirectBuf;
+    },
+    get tileListBuffer() {
+      return tileListBuf;
+    },
+    get maxTiles() {
+      return maxTiles;
+    },
+    ensureCapacity(width: number, height: number): Result<void, KernelError> {
+      if (disposed) return ok(undefined);
+      const needed = Math.max(1, Math.ceil(width / 8) * Math.ceil(height / 8));
+      if (needed <= maxTiles) return ok(undefined);
+      const nextMax = Math.max(needed, maxTiles * 2);
+      const nextRes = assets.createBuffer({
+        size: nextMax * 4,
+        usage: 0x008c,
+        label: 'water-slw.tile-list',
+      });
+      if (!nextRes.ok) return nextRes;
+      if (tileListBuf !== 0) assets.destroyBuffer(tileListBuf);
+      tileListBuf = nextRes.value;
+      maxTiles = nextMax;
+      return ok(undefined);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (indirectBuf !== 0) assets.destroyBuffer(indirectBuf);
+      if (tileListBuf !== 0) assets.destroyBuffer(tileListBuf);
+      indirectBuf = 0 as BufferId;
+      tileListBuf = 0 as BufferId;
+    },
+  });
+}
+
 export interface KernelStandardPipelineRuntimeDeps extends StandardForwardScreenRuntimeDeps {
   readonly historyPool?: TemporalHistoryPool | undefined;
   readonly depthPyramidShaders?: KernelDepthPyramidShaders | undefined;
   readonly deferredSsrShaders?: KernelDeferredSsrShaders | undefined;
   readonly hdrpAoShaders?: KernelHdrpAoShaders | undefined;
+  readonly waterSlwShaders?: KernelWaterSlwShaders | undefined;
+  readonly waterSlwBuffers?: KernelWaterSlwTileBuffers | undefined;
+  readonly slwDeferredQueues?: readonly KernelCustomDeferredGbufferQueue[] | undefined;
   readonly onGtaoHistoryAdvance?: ((frames: number) => void) | undefined;
 }
 
@@ -1138,7 +1408,7 @@ export function allocateStandardTargets(
       'kernel-capability-unsupported',
       'createKernelStandardPipeline',
       'single-sample geometry for Standard Deferred',
-      'select Forward for MSAA or single-sample antialiasing (FXAA, TAA, TSR) for Deferred',
+      'select Forward for MSAA or single-sample antialiasing (FXAA, SMAA, TAA, TSR) for Deferred',
     );
   }
   const sampleCount: 1 | 4 = topology.sampleCount === 4 ? 4 : 1;
@@ -1207,6 +1477,7 @@ export function allocateStandardTargets(
   const { prepassMode } = resolveGraphPrepassPlan(topology, features);
   const targets = createPipelineTargets({
     sceneColor: hdrColor,
+    ...(msaaColor === undefined ? {} : { msaaColor }),
     sceneDepth: mainDepth,
     hdrFormat: topology.hdrFormat,
     ...(shadowDepth === undefined

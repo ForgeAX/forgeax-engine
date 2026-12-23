@@ -42,6 +42,7 @@ import {
 } from '@forgeax/engine-render';
 import {
   type CameraSnapshot,
+  collectRenderWorldAssetDependencies,
   extractStandardCloudLayer,
   getTransparentSortConfig,
   isRenderTextureSourceToken,
@@ -50,7 +51,6 @@ import {
   resolveRenderTargetMaterialSource,
   type SourceMaterialProgramDemand,
   type TransparentSortConfig,
-  WaterPublicationDependencies,
 } from '@forgeax/engine-render/internal';
 import { writePoseMatrixAt } from '@forgeax/engine-render/kernel';
 import { buildEditorAssistanceSourceFrame } from '@forgeax/engine-render-kernel';
@@ -102,7 +102,7 @@ import type {
   MaterialSnapshot,
   RenderableSnapshot,
 } from './render-scene-types';
-import { RENDER_WORLD_COMPONENTS } from './render-world-components';
+import { getRenderWorldComponents } from './render-world-components';
 import { createRenderTargetAuthoring } from './target-authoring';
 export type RenderTargetAuthoring = Pick<
   ReturnType<typeof createRenderTargetAuthoring>,
@@ -1407,8 +1407,8 @@ export function createRenderPublisher(
   const assetClosure = new PublishedAssetClosure();
   const receivingProjections = new ReceivingMaterialProjections();
   const publishedProjections = new PublishedMaterialProjections();
-  const replicaSource = createWorldReplicaSource(world, RENDER_WORLD_COMPONENTS);
-  const waterDeps = new WaterPublicationDependencies(world, assets);
+  const replicaComponents = getRenderWorldComponents();
+  const replicaSource = createWorldReplicaSource(world, replicaComponents);
   const editorSrcSym = Symbol.for('forgeax.render.EditorAssistanceSourceInput');
   const builtinEditorAssistanceFeature: RenderFeature<unknown> = Object.freeze({
     identity: 'forgeax.editor-assistance',
@@ -1505,7 +1505,7 @@ export function createRenderPublisher(
 
   const collectComponentRoots = (): Set<number> => {
     const out = new Set<number>();
-    for (const comp of RENDER_WORLD_COMPONENTS) {
+    for (const comp of getRenderWorldComponents()) {
       const compTok = (world.components.resolve(comp.name) as typeof comp | undefined) ?? comp;
       const plans = componentDefinition(compTok).plan.fields;
       const assetFields = Object.keys(plans).filter((n) => {
@@ -1532,7 +1532,7 @@ export function createRenderPublisher(
         }
       });
     }
-    for (const wh of waterDeps.handles()) out.add(wh);
+    collectRenderWorldAssetDependencies(world, out);
     expandRootGuidReferences(assets, out);
     return out;
   };

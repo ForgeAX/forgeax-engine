@@ -32,7 +32,7 @@ import {
   COLOR_DOMAIN_LINEAR_LDR,
 } from './kernel-interfaces.js';
 import type { BindingSetId, BufferId, ShaderProgramId } from './kernel-primitives.js';
-import { type KernelError, kernelErr, ok, type Result } from './kernel-primitives.js';
+import { type KernelError, ok, type Result } from './kernel-primitives.js';
 import {
   addBarrelDistortionPass,
   addLinearFxaaPass,
@@ -705,18 +705,6 @@ function addStandardOutputV2Pass(
   });
 }
 
-function findRetiredSmaaFeature(
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-): KernelRenderFeature<KernelStandardPipelineFrame> | undefined {
-  for (let i = 0; i < features.length; i++) {
-    const f = features[i];
-    if (f !== undefined && f.enabled !== false && f.name === 'kernel.smaa') {
-      return f;
-    }
-  }
-  return undefined;
-}
-
 function classifySeamFeatures(
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
 ): {
@@ -1069,14 +1057,6 @@ export function addStandardOutputV2Phase(
   glareOrBloomTex: KernelGraphTextureHandle | undefined,
   emitDebugLinesBeforeBarrel?: (target: KernelGraphTextureHandle) => Result<void, KernelError>,
 ): Result<StandardOutputV2PhaseResult, KernelError> {
-  if (findRetiredSmaaFeature(features) !== undefined) {
-    return kernelErr(
-      'kernel-capability-unsupported',
-      'addStandardOutputV2Phase',
-      'a supported antialiasing mode (FXAA, MSAA, TAA, or TSR)',
-      'SMAA 1x (kernel.smaa) was retired; migrate explicitly to FXAA, MSAA, TAA, or TSR',
-    );
-  }
   const seam = classifySeamFeatures(features);
   const route = planV2RouteFromSeam(topology, glareOrBloomTex !== undefined, features);
 

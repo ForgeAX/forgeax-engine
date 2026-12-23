@@ -64,6 +64,7 @@ export function prepareRuntimeMeshPatch(
     cardLayout: undefined,
     distanceField: undefined,
     ...(Object.hasOwn(patch, 'clusterLod') ? {} : { clusterLod: undefined }),
+    ...(Object.hasOwn(patch, 'clusterLodRootPack') ? {} : { clusterLodRootPack: undefined }),
   });
 }
 
@@ -98,9 +99,13 @@ export function prepareRuntimeMeshRange(
   const mesh = current as MeshAsset;
   const layout = deriveVertexLayoutProjection(mesh.attributes);
   const vertexCount = mesh.vertices.byteLength / layout.arrayStride;
-  const remove = ['collision', 'distanceField', 'cardLayout', 'clusterLod'].filter((field) =>
-    Object.hasOwn(mesh, field),
-  );
+  const remove = [
+    'collision',
+    'distanceField',
+    'cardLayout',
+    'clusterLod',
+    'clusterLodRootPack',
+  ].filter((field) => Object.hasOwn(mesh, field));
   if ('indices' in input) {
     const indices = input.indices;
     if (

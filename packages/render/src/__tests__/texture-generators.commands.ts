@@ -1,9 +1,4 @@
-import type {
-  Asset,
-  ManifestEntry,
-  TextureGeneratorAsset,
-  TextureGeneratorPrograms,
-} from '@forgeax/engine-types';
+import type { Asset, ManifestEntry, TextureGeneratorPrograms } from '@forgeax/engine-types';
 import { sha256, validateTextureGenerator } from '@forgeax/engine-types';
 import type {} from 'vitest/browser';
 import {
@@ -16,8 +11,6 @@ import { createTextureGeneratorPackCooker } from '../../../shader-compiler/src/t
 import {
   createWaterContentImpulseNoisePack,
   createWaterContentSurfaceTexturesPack,
-  createWaterContentVolumeNoisePack,
-  WATER_CONTENT_SOURCE_KEYS,
 } from '../../../water/src/content';
 
 export const textureGeneratorFixtureSources = [
@@ -114,16 +107,6 @@ export async function prepareDerivedTextureGeneratorPrograms(): Promise<TextureG
     passes: [{ module, fragmentEntry: 'derived', colorFormats: ['rgba8unorm'] }],
   };
 }
-export async function prepareWaterVolumeRecipe(): Promise<TextureGeneratorAsset> {
-  const outputs = (await createWaterContentVolumeNoisePack().build({} as never)).unwrap();
-  const texture = outputs[WATER_CONTENT_SOURCE_KEYS.texture('volume-noise')];
-  if (texture?.kind !== 'gpu-texture') throw new Error('Water volume must publish a GPU texture');
-  const source = Object.values(outputs).find((asset) => asset.kind === 'texture-generator');
-  const cooker = createTextureGeneratorPackCooker();
-  const product = await cooker.cook({ guid: texture.source.generator, source }, {} as never);
-  if (Object.keys(product.artifacts).length !== 0) throw new Error('Unexpected baked Water voxels');
-  return validateTextureGenerator(product.payload, true).unwrap();
-}
 
 export async function prepareWaterSurfaceTextures(): Promise<Readonly<Record<string, Asset>>> {
   return prepareWaterTexturePack(
@@ -154,7 +137,6 @@ async function prepareWaterTexturePack(authored: Readonly<Record<string, Asset>>
 export const textureGeneratorCommands = {
   prepareWaterImpulseNoise: () => prepareWaterImpulseNoise(),
   prepareWaterSurfaceTextures: () => prepareWaterSurfaceTextures(),
-  prepareWaterVolumeRecipe: () => prepareWaterVolumeRecipe(),
   prepareTextureGeneratorPrograms: () => prepareTextureGeneratorPrograms(),
   prepareDerivedTextureGeneratorPrograms: () => prepareDerivedTextureGeneratorPrograms(),
 };
@@ -162,7 +144,6 @@ declare module 'vitest/browser' {
   interface BrowserCommands {
     prepareWaterImpulseNoise(): Promise<Readonly<Record<string, Asset>>>;
     prepareWaterSurfaceTextures(): Promise<Readonly<Record<string, Asset>>>;
-    prepareWaterVolumeRecipe(): Promise<TextureGeneratorAsset>;
     prepareTextureGeneratorPrograms(): Promise<TextureGeneratorPrograms>;
     prepareDerivedTextureGeneratorPrograms(): Promise<TextureGeneratorPrograms>;
   }

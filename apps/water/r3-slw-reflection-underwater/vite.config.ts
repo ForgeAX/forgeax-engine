@@ -1,5 +1,5 @@
-import { createRequire } from 'node:module';
-import { dirname, relative, resolve } from 'node:path';
+import { createWaterAppCloudCookers } from '../cloud-pack-cookers';
+import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine/types';
 import { assetLibrarySourceIdentity, readProjectFacts } from '@forgeax/engine-devkit';
@@ -14,13 +14,8 @@ import { vitePluginRhiDebug } from '@forgeax/engine-rhi-debug/vite';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 import { defineConfig } from 'vite';
 
-const require = createRequire(import.meta.url);
-const causticsShaders = resolve(
-  dirname(require.resolve('@forgeax/engine-water/package.json')),
-  'dist/caustics/shaders',
-);
-
 const here = fileURLToPath(new URL('.', import.meta.url));
+const causticsShaders = resolve(here, 'assets/caustics-shaders');
 const root = resolve(here, '../../..');
 export default defineConfig(async ({ command }) => {
   const project = await readProjectFacts(here);
@@ -50,6 +45,7 @@ export default defineConfig(async ({ command }) => {
         cookers: [
           createMaterialPackCooker([causticsShaders]),
           createTextureGeneratorPackCooker([resolve(here, 'assets')]),
+          ...createWaterAppCloudCookers(),
         ],
         importers: [imageImporter],
       }),

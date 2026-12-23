@@ -249,6 +249,21 @@ fn mesh_cards_follow_retained_members_across_layout_and_reuse() {
             true,
             &mut exec.frame_batch,
         );
+        // Dense rows can move independently of view distance. Equal distances
+        // (including the members under atlas pressure below) use owner identity.
+        let mut owners: Vec<_> = cache.resident_by_object.keys().copied().collect();
+        owners.sort_by(|a, b| {
+            cache.resident_by_object[a]
+                .viewer_dist
+                .total_cmp(&cache.resident_by_object[b].viewer_dist)
+                .then_with(|| a.cmp(b))
+        });
+        for (index, owner) in owners.iter().enumerate() {
+            assert_eq!(
+                cache.resident_by_object[owner].gpu_mesh_cards_index,
+                index as u32
+            );
+        }
         let mut groups = vec![None; cache.row_to_mesh_cards().len()];
         for group in cache.resident_by_object.values() {
             let index = cache

@@ -1,6 +1,6 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { kernelMat4Multiply } from '../../core-index.js';
-import { writeKernelPoseMatrixAt } from '../scene-helpers.js';
+import { resolveDirectionalDirection, writeKernelPoseMatrixAt } from '../scene-helpers.js';
 import type { FeatureBridgeWorldHooks, RawSceneDepthDraw, RawWorldSdfRow } from './adapter.js';
 
 interface QueryRowsLike {
@@ -121,8 +121,12 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
         readonly lightingChannels: number;
       }
     | undefined;
-  const dq = world.query({ read: [c.DirectionalLight] });
+  const dq = world.query({
+    read: [c.DirectionalLight],
+    optional: [c.Transform, c.GlobalTransform],
+  });
   if (dq.ok && dq.value) {
+    const dirMat = new Float32Array(16);
     dq.value.forEach((row) => {
       if (directional) return;
       const d = row.get<{
@@ -130,10 +134,19 @@ function readWorldLighting(c: FeatureBridgeEcsComponents, w: unknown) {
         readonly color: ArrayLike<number>;
         readonly intensity: number;
       }>(c.DirectionalLight);
-      const [dx, dy, dz] = [Number(d.direction[0]), Number(d.direction[1]), Number(d.direction[2])];
-      const l = Math.hypot(dx, dy, dz) || 1;
+      const gt = row.get(c.GlobalTransform) as
+        | { readonly world?: Float32Array | ArrayLike<number> }
+        | undefined;
+      const tr = row.get(c.Transform) as
+        | Readonly<Record<'pos' | 'quat' | 'scale', ArrayLike<number>>>
+        | undefined;
+      let worldMat: Float32Array | undefined;
+      if (gt !== undefined || tr !== undefined) {
+        writeKernelPoseMatrixAt(gt, tr, dirMat, 0);
+        worldMat = dirMat;
+      }
       directional = {
-        direction: [dx / l, dy / l, dz / l],
+        direction: resolveDirectionalDirection(d.direction, worldMat),
         color: [Number(d.color[0]), Number(d.color[1]), Number(d.color[2])],
         intensity: d.intensity,
         lightingChannels: 0xffff_ffff,

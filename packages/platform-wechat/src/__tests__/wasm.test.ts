@@ -155,3 +155,41 @@ it('refuses compressed WASM when decompressed integrity reads are unavailable', 
     error: { code: 'platform-unavailable' },
   });
 });
+
+it('links scalar GLX calls only for one surface and leaves object operations on their binding', async () => {
+  const fixture = source();
+  const canvas = { getContext: () => null };
+  const direct = vi.fn();
+  const original = vi.fn();
+  const imports = {
+    './render_wasm_bg.js': {
+      __wbg_drawArrays_1234567890abcdef: original,
+      __wbg_drawArraysInstanced_1234567890abcdef: original,
+      __wbg_bindBuffer_1234567890abcdef: original,
+    },
+  };
+  for (const surfaces of [[canvas], [canvas, canvas]]) {
+    const host = createWechatWgpuHost(fixture.source, 'wgpu.wasm', surfaces, {
+      drawArrays: direct,
+    }).unwrap();
+    await host.instantiate(imports);
+    const selected = fixture.instantiate.mock.lastCall?.[1]['./render_wasm_bg.js'];
+    expect(selected?.__wbg_drawArrays_1234567890abcdef).toBe(
+      surfaces.length === 1 ? direct : original,
+    );
+    expect(selected?.__wbg_drawArraysInstanced_1234567890abcdef).toBe(original);
+    expect(selected?.__wbg_bindBuffer_1234567890abcdef).toBe(original);
+  }
+  expect(imports['./render_wasm_bg.js'].__wbg_drawArrays_1234567890abcdef).toBe(original);
+});
+
+it('rejects stale GLX scalar names before starting the graphics module', () => {
+  const fixture = source();
+  const host = createWechatWgpuHost(fixture.source, 'wgpu.wasm', [{ getContext: () => null }], {
+    drawArrays: () => {},
+  }).unwrap();
+  expect(() => host.instantiate({ './render_wasm_bg.js': {} })).toThrow(
+    'GLX binding mismatch for drawArrays',
+  );
+  expect(fixture.instantiate).not.toHaveBeenCalled();
+});

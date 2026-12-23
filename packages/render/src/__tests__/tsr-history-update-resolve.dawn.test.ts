@@ -2143,9 +2143,9 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
       try {
         const { world, camA } = createReviewBoxScene();
         // At 64x64, 2x history (128x128):
-        // color(262144) + stab(131072) + dilated_lean(65536) + guide(65536) + moire(65536) + resColor(262144) + resMeta(131072) = 983040
-        // + resGuide: 16384 @ scale 0.5 (total 999424) vs 65536 @ scale 1.0 (total 1048576).
-        // Limit 1_020_000 allows 2x at renderScale=0.5 and downgrades to 1x at renderScale=1.0!
+        // Color and metadata pairs, snapshots and the guide pair use 851,968 bytes. Two lean
+        // history pairs and guide snapshots add 48 bytes per input pixel. The 2x total
+        // is 901,120 bytes at half scale and 1,048,576 bytes at native scale.
         const tsr = host
           .enableTsr({
             renderScale: 0.5,
@@ -2506,6 +2506,24 @@ describe('TSR Stage 23.4 + Merged Review 23.3 Dawn GPU acceptance suite', () => 
       expect(baselineRes.slots[0].storedAt).toBe(0);
       expect(baselineRes.slots[1].storedAt).toBe(5);
       const baselineResident = tsr.getResidentHistoryTextureCount();
+
+      // An input-only resize stages two new pairs without touching the committed reads.
+      const keys = ['dilated', 'moire'].map((stage) => `kernel.tsr.${vk}.${stage}-history`);
+      const reads = keys.map((key) => pool.peek(key, vk)?.read);
+      expect(reads.every((id) => id !== undefined)).toBe(true);
+      host.beginFrameBatch();
+      host
+        .renderWorld(world, { width: 64, height: 64, cameraEntity: cam, renderScale: 1 })
+        .unwrap();
+      expect(tsr.inspectResidentTextureLifecycle()).toMatchObject({
+        committedHistoryBytes: 64 * 64 * 40 + 32 * 32 * 32,
+        stagedHistoryBytes: 64 * 64 * 32,
+      });
+      host.abortFrameBatch();
+      expect(tsr.inspectResidentTextureLifecycle().stagedHistoryBytes).toBe(0);
+      expect(keys.map((key) => pool.peek(key, vk)?.read)).toEqual(reads);
+      // The per-frame scale override also configures the host for subsequent calls.
+      tsr.setRenderScale(0.5);
 
       const assertIntactAfterUncommittedResize = async (
         attempt: () => void,

@@ -1,17 +1,16 @@
 import { definePackageId } from '@forgeax/engine-pack/source';
+import type { WaterBodySource } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
-  buildWaterMeshView,
-  buildWaterWaveUploadBody,
+  buildWaterQuadTreeForWindow,
   buildWaterWaveUploadPlan,
-  createWaterInfoContext,
-  decodeWaterInfoGroundHeight,
+  createWaterZoneViewWindow,
   evaluateGerstnerWavesCpuFull,
   evaluateGerstnerWavesCpuSimple,
-  queryWaterBodySnapshot,
   SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
   SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
-  type WaterBodySourceAsset,
+  traverseWaterQuadTreeForView,
+  type WaterBodyAsset,
   WaterQueryFlags,
   WaterSystem,
   type WaterZoneAsset,
@@ -23,7 +22,7 @@ import { cookGerstnerWaveSet } from '../waves.js';
 const guid = (suffix: string) => `00000000-0000-7000-8000-00000000000${suffix}`;
 const packageId = definePackageId('019a0000-0000-7000-8000-000000000498');
 
-function lakeBody(zoneGuid: string, waveSetGuid?: string): WaterBodySourceAsset {
+function lakeBody(zoneGuid: string, waveSetGuid?: string): WaterBodySource {
   return {
     kind: 'water-body',
     type: 'lake',
@@ -32,7 +31,6 @@ function lakeBody(zoneGuid: string, waveSetGuid?: string): WaterBodySourceAsset 
     surfaceMaterialGuid: guid('1'),
     baseHeightM: 4,
     overlapPriority: 1,
-    maxWaveHeightM: 1,
     flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
     collision: { type: 'none', enabled: false },
     queryFootprint: [
@@ -85,62 +83,47 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
     const outputs = (
       await buildWaterPackOutputs({ lake: lakeBody(zoneId) }, { packageId })
     ).unwrap();
-    const water = new WaterSystem((id) =>
-      id === zoneId ? { generation: 1, asset: zoneAsset } : undefined,
-    );
-    water.mountBody('lake-0', '1', outputs.lake).unwrap();
+    const water = new WaterSystem();
+    const zoneSnap = water.upsertZone({ guid: zoneId, asset: zoneAsset });
+    water.upsertBody({ guid: 'lake-0', sourceVersion: '1', asset: outputs.lake as WaterBodyAsset });
 
-    const pub = water
-      .buildZoneMeshView(zoneId, 1, zoneAsset, { viewId: 'main', observerM: [0, 10, 0] })
-      .unwrap();
-    expect(pub.current).toBe(true);
-    expect(pub.receipt.instances.length).toBeGreaterThan(0);
-    expect(water.acceptWaterMeshView(zoneId, 'main', pub.publicationGeneration)).toBe(true);
-    expect(water.zoneMeshView(zoneId, 'main')?.publicationGeneration).toBe(
-      pub.publicationGeneration,
-    );
+    const pub = water.buildZoneMeshView(zoneId, 'main', [0, 10, 0]);
+    expect(pub).toBeDefined();
+    expect(pub?.traversal.instanceCount).toBeGreaterThan(0);
 
-    const standalone = buildWaterMeshView(
+    const window = createWaterZoneViewWindow(zoneSnap, 'main', [0, 10, 0], 1);
+    const quadTree = buildWaterQuadTreeForWindow(window, [
       {
-        zoneGuid: zoneId,
-        zoneGeneration: 1,
-        originXZ: [0, 0],
-        extentM: [64, 64],
-        tileSizeM: 16,
-        tessellationFactor: 2,
-        lodScale: 1,
-        bodies: [
-          {
-            guid: 'lake-0',
-            generation: 1,
-            type: 'lake',
-            visible: true,
-            affectsWaterMesh: true,
-            priority: 1,
-            materialKey: guid('1'),
-            waveOriginXZ: [0, 0],
-            baseHeightM: 4,
-            maxWaveHeightM: 1,
-            polygon: {
-              outer: [
-                [-16, -16],
-                [16, -16],
-                [16, 16],
-                [-16, 16],
-              ],
-            },
-          },
+        bodyType: 'lake',
+        waterBodyIndex: 1,
+        materialKey: guid('1'),
+        overlapMaterialPriority: 1,
+        surfaceBaseHeightM: 4,
+        maxWaveHeightM: 1,
+        boundsM: { minM: [-16, 1, -16], maxM: [16, 5, 16] },
+        polygonBatchesXZ: [
+          [
+            [-16, -16],
+            [16, -16],
+            [16, 16],
+            [-16, 16],
+          ],
         ],
       },
-      { viewId: 'main', observerM: [0, 10, 0] },
-    );
-    expect(standalone.ok).toBe(true);
+    ]);
+    const standalone = traverseWaterQuadTreeForView({
+      quadTree,
+      observerPositionM: [0, 10, 0],
+      tessellationFactor: 2,
+      lodScale: 1,
+    });
+    expect(standalone.instanceCount).toBeGreaterThan(0);
 
-    water.retireWaterMeshView('main');
-    expect(water.zoneMeshView(zoneId, 'main')).toBeUndefined();
+    expect(water.removeZone(zoneId)).toBe(true);
+    expect(water.buildZoneMeshView(zoneId, 'main', [0, 10, 0])).toBeUndefined();
   });
 
-  it('cooks generated Gerstner waves, builds wave upload plans, and decodes WaterInfo ground height', async () => {
+  it('cooks generated Gerstner waves, builds wave upload plans, and evaluates Gerstner displacements', async () => {
     const waveId = guid('7');
     const cookedWaveAsset = cookWaterAsset({
       kind: 'water-wave-set',
@@ -165,31 +148,28 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
           steepnessFalloff: 1,
         },
       },
-      depthMaskM: 2,
       maxWaveHeightM: 1,
       timeSource: 'scene-clock',
     }).unwrap();
     if (cookedWaveAsset.kind !== 'water-wave-set') throw new Error('Expected water-wave-set');
-    const waveSet = cookGerstnerWaveSet(cookedWaveAsset).unwrap();
-    const evalInput = {
-      waves: waveSet.waves,
-      positionXZ: [2, 3] as const,
-      timeSeconds: 1.25,
-      depthM: 4,
-      depthMaskM: waveSet.depthMaskM,
-    };
-    const simple = evaluateGerstnerWavesCpuSimple(evalInput);
-    const full = evaluateGerstnerWavesCpuFull(evalInput);
+    const waveSet = cookGerstnerWaveSet(cookedWaveAsset);
+    const simple = evaluateGerstnerWavesCpuSimple(waveSet.waves, [2, 3], 1.25);
+    const full = evaluateGerstnerWavesCpuFull(waveSet.waves, [2, 3], 1.25);
     expect(Number.isFinite(simple)).toBe(true);
-    expect(Number.isFinite(full.displacementM[1])).toBe(true);
+    expect(Number.isFinite(full.heightM)).toBe(true);
+    expect(Number.isFinite(full.normalYUp[1])).toBe(true);
 
     const zoneId = guid('2');
     const outputs = (
       await buildWaterPackOutputs({ lake: lakeBody(zoneId, waveId) }, { packageId })
     ).unwrap();
-    const water = new WaterSystem(
-      (id) => (id === zoneId ? { generation: 1, asset: zoneAsset } : undefined),
-      () => [
+    const water = new WaterSystem();
+    water.upsertZone({ guid: zoneId, asset: zoneAsset });
+    const snap = water.upsertBody({
+      guid: 'lake-waves',
+      sourceVersion: '1',
+      asset: outputs.lake as WaterBodyAsset,
+      dependencies: [
         {
           guid: waveId,
           field: 'waveSetGuid',
@@ -198,43 +178,24 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
           payload: cookedWaveAsset,
         },
       ],
-    );
-    const snap = water.mountBody('lake-waves', '1', outputs.lake).unwrap();
-    const uploadBody = buildWaterWaveUploadBody(snap, {
-      worldId: 0,
-      worldIdentity: 'world-0',
-      timeSeconds: 1.25,
-      previousTimeSeconds: 1.2,
-      heightSource: { kind: 'fixed' },
-    }).unwrap();
-    const plan = buildWaterWaveUploadPlan([uploadBody]).unwrap();
-    expect(plan.bodyData).toHaveLength(1);
-
-    const info = createWaterInfoContext(
+    });
+    const plan = buildWaterWaveUploadPlan([
       {
-        zone: zoneAsset,
-        zoneGuid: zoneId,
-        viewId: 'shared',
-        centerXZ: [0, 0],
-        waterYMinM: 0,
-        waterYMaxM: 10,
-        groundYMinM: -10,
-        maxVelocityMPerSec: 10,
-        zoneGeneration: 1,
-        deviceGeneration: 1,
-        frameGeneration: 1,
-        sourceDigest: 'v1',
+        bodyKey: snap.guid,
+        bodyType: snap.asset.type,
+        waterZoneIndex: 0,
+        bodyFlags: 1,
+        targetWaveMaskDepthM: 20.48,
+        fixedZHeightM: snap.asset.baseHeightM,
+        fixedWaterDepthM: 3,
+        fixedVelocityMPerSec: [0, 0, 0],
+        timeSeconds: 1.25,
+        prevTimeSeconds: 1.2,
+        waveSet,
       },
-      {
-        zoneGuid: zoneId,
-        viewId: 'shared',
-        slice: 0,
-        deviceGeneration: 1,
-        reservationGeneration: 1,
-      },
-    );
-    expect(info).toBeDefined();
-    if (info) expect(decodeWaterInfoGroundHeight([0, 0, 0, 0.5], info)).toBeCloseTo(0, 5);
+    ]).unwrap();
+    expect(plan.bodyCount).toBe(1);
+    expect(plan.totalWaves).toBe(4);
   });
 
   it('evaluates WaterSystem queries, baked query grids, and generation checks cleanly', async () => {
@@ -242,48 +203,58 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
     const outputs = (
       await buildWaterPackOutputs({ lake: lakeBody(zoneId) }, { packageId })
     ).unwrap();
-    const water = new WaterSystem((id) =>
-      id === zoneId ? { generation: 1, asset: zoneAsset } : undefined,
-    );
-    const snap = water.mountBody('lake-q', '1', outputs.lake).unwrap();
+    const water = new WaterSystem();
+    water.upsertZone({ guid: zoneId, asset: zoneAsset });
+    const snap = water.upsertBody({
+      guid: 'lake-q',
+      sourceVersion: '1',
+      asset: outputs.lake as WaterBodyAsset,
+    });
 
     const baseQuery = water
       .queryBody('lake-q', {
         positionM: [0, 3, 0],
-        timeSeconds: 0,
         flags: WaterQueryFlags.ComputeLocation | WaterQueryFlags.ComputeImmersionDepth,
+        timeSeconds: 0,
       })
       .unwrap();
     expect(baseQuery.immersionM).toBeCloseTo(1, 5);
-    expect(
-      queryWaterBodySnapshot(snap, {
-        positionM: [0, 3, 0],
-        timeSeconds: 0,
-        flags: WaterQueryFlags.ComputeLocation,
-      }).ok,
-    ).toBe(true);
 
-    water
-      .publishBakedQueryGrid('lake-q', snap.sceneGeneration, {
-        kind: 'live-capture',
-        enabled: true,
-        componentValid: true,
-        dataValid: true,
-        grid: {
-          originXZ: [-4, -4],
-          originY: 4,
-          spacingXZ: [4, 4],
-          width: 3,
-          height: 3,
-          samples: new Float32Array(3 * 3 * 4).fill(0.5),
-        },
-      })
-      .unwrap();
-    expect(water.hasBakedQueryGrid('lake-q', snap.sceneGeneration)).toBe(true);
-    expect(water.clearBakedQueryGrid('lake-q', snap.sceneGeneration)).toMatchObject({
-      ok: true,
-      value: true,
+    const staleQuery = water.queryBody('lake-q', {
+      positionM: [0, 3, 0],
+      flags: WaterQueryFlags.ComputeLocation,
+      timeSeconds: 0,
+      expectedBodyGeneration: snap.sceneGeneration + 99,
     });
+    expect(staleQuery.ok).toBe(false);
+
+    const bakedSamples = new Float32Array(3 * 3 * 4);
+    for (let i = 0; i < 9; i++) {
+      bakedSamples[i * 4 + 0] = 6; // surface Y = 6m
+      bakedSamples[i * 4 + 1] = 4; // depth = 4m
+    }
+    expect(
+      water.publishBakedQueryGrid(
+        'lake-q',
+        {
+          kind: 'live-capture',
+          enabled: true,
+          componentValid: true,
+          dataValid: true,
+          grid: {
+            width: 3,
+            height: 3,
+            originXZ: [-4, -4],
+            originY: 4,
+            spacingXZ: [4, 4],
+            samples: bakedSamples,
+          },
+        },
+        snap.sceneGeneration,
+      ),
+    ).toBe(true);
+    expect(water.hasBakedQueryGrid('lake-q', snap.sceneGeneration)).toBe(true);
+    expect(water.clearBakedQueryGrid('lake-q')).toBe(true);
     expect(water.hasBakedQueryGrid('lake-q', snap.sceneGeneration)).toBe(false);
   });
 });

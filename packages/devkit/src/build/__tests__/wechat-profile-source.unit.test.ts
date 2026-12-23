@@ -36,12 +36,25 @@ it('adds bounded CPU profiling only to an explicit WeChat diagnostic build', () 
   expect(diagnostic.match(/\n {4}profiler,\n/g)).toHaveLength(2);
   expect(frameTrace).not.toContain("import { createProfiler } from '@forgeax/engine/profiler'");
   expect(frameTrace).toContain('frameReceiptTraceStart');
-  expect(frameTrace).toContain('frameReceiptTraceState: frameTraceState');
-  expect(frameTrace).toContain('frameLimit: 600');
-  expect(frameTrace).toContain("completionSilenceMs > 1000 ? 'stalled' : 'capturing'");
-  expect(frameTrace).toContain('frameReceiptTraceStop');
-  expect(frameTrace).toContain("capture.stopReason = 'operator'");
-  expect(frameTrace).not.toContain("phase !== 'ready' || game === undefined");
-  expect(frameTrace).toContain('recordFrameSubmission(detail)');
-  expect(frameTrace).toContain('submitToCompletionMs');
+  expect(ordinary).not.toContain('createWechatFrameTrace');
+  expect(frameTrace).toContain('trace = createWechatFrameTrace(platform, identity)');
+  expect(frameTrace).not.toContain('wx.getPerformance().now()');
+  expect(frameTrace).toContain("phase === 'ready' ? trace.start()");
+  expect(frameTrace).toContain('frameReceiptTraceState: () => trace?.state()');
+  expect(frameTrace).toContain('frameReceiptTraceStop: () => trace?.stop()');
+  expect(frameTrace).toContain('trace.submitted(detail)');
+  expect(frameTrace).toContain('trace.completed(detail)');
+});
+
+it('initializes the shared device module before constructing its Blitz document', () => {
+  const source = wechatHostSource({ name: 'Game' } as ProjectFacts, '/native');
+  expect(source).not.toContain('payload/wasm/ui.wasm');
+  expect(source).not.toContain('paintGpu(');
+  expect(source).not.toContain('gpuShaders');
+  expect(source).toContain('native: nativeWgpu.UiDocument');
+  expect(source).toContain('ui.paintIntoKernel(');
+  expect(source.match(/initializeNativeWgpu\(/g)).toHaveLength(1);
+  expect(source.indexOf('initializeNativeWgpu(')).toBeLessThan(
+    source.indexOf('await createBlitzUi('),
+  );
 });

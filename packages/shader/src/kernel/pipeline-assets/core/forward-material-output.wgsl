@@ -1,6 +1,9 @@
   if (!skip_fog && (is_transparent || !external_opaque_fog)) {
     hdr = apply_view_fog(lit_air, in.world_pos, is_additive);
   }
+  if (!skip_fog && is_transparent) {
+    hdr = apply_volumetric_fog_3d(hdr, in.pos.xy, in.world_pos, is_additive);
+  }
   let lit_safe = select(kernel_sanitize_hdr(hdr), kernel_sanitize_signed_hdr(hdr), is_unlit);
   let direct_premul_mask = select(direct_flags, direct_flags & ~4u, is_transparent && !is_premul);
   let eff_direct_params = vec4<f32>(

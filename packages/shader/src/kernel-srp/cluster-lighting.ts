@@ -427,17 +427,15 @@ function isLightZeroContribution(lt: KernelStandardLightInput): boolean {
   );
 }
 
-// Rect area lights store halfWidth in `lt.range`; treat as unbounded reach in the grid.
-// Point/spot lights with `range <= 0`, non-finite, or `>= 1e8` are unbounded in kernel shaders.
+// Rect area lights store halfWidth in `lt.range` and optional attenuation reach in `lt.rectRange`.
+// Point/spot/rect lights with effective range <= 0, non-finite, or >= 1e8 are unbounded in kernel shaders.
+function resolveLightEffectiveRange(lt: KernelStandardLightInput): number | undefined {
+  return lt.kind === 'rect' ? lt.rectRange : lt.range;
+}
+
 function isLightUnbounded(lt: KernelStandardLightInput): boolean {
-  const rawRange = lt.range;
-  return (
-    lt.kind === 'rect' ||
-    rawRange === undefined ||
-    !Number.isFinite(rawRange) ||
-    rawRange <= 0 ||
-    rawRange >= 1e8
-  );
+  const rawRange = resolveLightEffectiveRange(lt);
+  return rawRange === undefined || !Number.isFinite(rawRange) || rawRange <= 0 || rawRange >= 1e8;
 }
 
 function expandNdcBounds(ndc: Float64Array, x: number, y: number): void {
@@ -952,7 +950,11 @@ export class KernelClusterLightingBuilder {
     let cx = pos !== undefined ? pos[0] : 0;
     let cy = pos !== undefined ? pos[1] : 0;
     let cz = pos !== undefined ? pos[2] : 0;
-    let radius = lt.range as number;
+    let radius = resolveLightEffectiveRange(lt) as number;
+    if (lt.kind === 'rect') {
+      // `rectAreaRangeFactor` evaluates spherical windowing from `lightPos`; add a tiny margin for FP rounding.
+      radius = radius * (1 + 1e-4);
+    }
 
     if (lt.kind === 'spot') {
       const dir = lt.direction;

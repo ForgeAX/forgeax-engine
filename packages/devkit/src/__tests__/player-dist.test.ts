@@ -8,7 +8,8 @@ import { readAssetBundleTable } from '@forgeax/engine-pack/bundle';
 import type { ArtifactDescriptor } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { PLAYER_DELIVERY_FILE, prepareDist } from '../delivery-dist.js';
-import { type DistManifest, mediaType, verifyDist } from '../dist.js';
+import { mediaType } from '../dist.js';
+import { type DistManifest, verifyDist } from '../index.js';
 
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 

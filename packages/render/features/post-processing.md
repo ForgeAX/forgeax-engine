@@ -2,13 +2,12 @@
 
 ## Overview
 
-The Standard output stage applies linear-HDR 5-level Karis-weighted Bloom, optional `LensEffects` (vignette, chromatic aberration, grain), `Camera` white-balance / 3D LUT color grading, tone mapping (`TONEMAP_UE_FILMIC`, `TONEMAP_AGX`, `TONEMAP_ACES_FILMIC`, `TONEMAP_NEUTRAL`, etc.), and antialiasing (`FXAA`, `SMAA`, `TAA`, `TSR`).
+The Standard output stage applies linear-HDR 5-level Karis-weighted Bloom, optional `LensEffects` (vignette, chromatic aberration, grain), `Camera` white-balance / 3D LUT color grading, tone mapping (`TONEMAP_UE_FILMIC`, `TONEMAP_AGX`, `TONEMAP_ACES_FILMIC`, `TONEMAP_NEUTRAL`, etc.), and antialiasing (`NONE`, `FXAA`, `TAA`, `MSAA`, `TSR`, `SMAA`, `MSAA_FXAA`).
 
 ## Minimal Usage
 
 ```ts
 import {
-  ANTIALIAS_SMAA,
   BLOOM_ENABLED,
   BLOOM_QUALITY_HIGH,
   Camera,
@@ -25,7 +24,7 @@ world.spawn(
       ...perspective({ fov: Math.PI / 4, near: 0.1, far: 300 }),
       tonemap: TONEMAP_UE_FILMIC,   // UE 5.9 Filmic ACES (or TONEMAP_AGX for smooth path-to-white)
       exposure: 1.0,
-      antialias: ANTIALIAS_SMAA,
+      // Omit `antialias` (defaults to ANTIALIAS_INHERIT) to follow active quality tier
       bloom: BLOOM_ENABLED,
       bloomQuality: BLOOM_QUALITY_HIGH,
       bloomThreshold: -1.0,         // physically-based optical bloom (no hard luminance cutoff)
@@ -55,14 +54,29 @@ world.spawn(
 | `Camera.bloomSmoothWidth` | `0.01` | Soft-knee transition width when `bloomThreshold >= 0` |
 | `Camera.temperature` / `tint` | `6504` / `0` | White-balance color temperature in Kelvin (`6504` = D65 neutral) and green/magenta tint in `[-1, 1]` |
 | `Camera.colorLut` / `colorLutStrength` | unset / `1` | Optional 3D LUT texture handle and blend weight in `[0, 1]` |
-| `Camera.antialias` | `ANTIALIAS_NONE` (`0`) | `NONE`, `FXAA`, `SMAA`, `TAA`, `TSR`, `MSAA`, `MSAA_FXAA` |
+| `Camera.antialias` | `ANTIALIAS_INHERIT` (`-1`) | Inherits the active quality tier default (`high` -> `ANTIALIAS_TSR` with automatic `TAA` fallback; `medium` -> `ANTIALIAS_MSAA_FXAA` on Forward / `ANTIALIAS_FXAA` on Deferred; `low` -> `ANTIALIAS_NONE`; bare kernel without quality profile -> `ANTIALIAS_NONE`). Setting any explicit UE 5.9 `EAntiAliasingMethod` constant (`0 = NONE`, `1 = FXAA`, `2 = TAA`, `3 = MSAA`, `4 = TSR`, `5 = SMAA`, `6 = MSAA_FXAA`) overrides the tier default. |
 | `LensEffects` | optional component on `Camera` | `vignetteIntensity`, `vignetteRadius`, `vignetteSoftness`, `vignetteColor`, `chromaticAberration`, `grainIntensity` |
+
+## Antialiasing Modes (UE 5.9 Aligned)
+
+`Camera.antialias` defaults to `ANTIALIAS_INHERIT` (`-1`) so omitting it automatically follows the active quality tier (`high` -> `ANTIALIAS_TSR` with automatic `TAA` fallback, `medium` -> `ANTIALIAS_MSAA_FXAA` on Forward / `ANTIALIAS_FXAA` on Deferred, `low` -> `ANTIALIAS_NONE`). Explicit constants match UE 5.9 `EAntiAliasingMethod` (`0–5`, plus ForgeAX's `6 = ANTIALIAS_MSAA_FXAA`) and override the tier default:
+
+| Constant | Value | Pipeline | Convergence | Characteristics |
+| --- | --- | --- | --- | --- |
+| `ANTIALIAS_INHERIT` | `-1` | Forward & Deferred | Tier-dependent | Default: inherits active quality tier (`high` -> `TSR`, `medium` -> `MSAA_FXAA` Forward / `FXAA` Deferred, `low` -> `NONE`). |
+| `ANTIALIAS_NONE` | `0` | Forward & Deferred | 1 frame | Disables antialiasing; raw rasterized output for deterministic benchmarks or external supersampling. |
+| `ANTIALIAS_FXAA` | `1` | Forward & Deferred | 1 frame | Single-pass post-tonemap screen-space smoothing; lowest cost, slightly softens fine detail. |
+| `ANTIALIAS_TAA` | `2` | Forward & Deferred | ~8 frames | Temporal accumulation with Halton-8 jitter, motion reprojection, and TAAU upscaling at reduced render scale. |
+| `ANTIALIAS_MSAA` | `3` | Forward only | 1 frame | 4x hardware geometric coverage sampling on silhouette and thin-geometry edges; not valid on Deferred. |
+| `ANTIALIAS_TSR` | `4` | Forward & Deferred | ~16 frames | Temporal super-resolution with opaque guide, specular anti-flicker, and dynamic resolution upscaling (falls back to `TAA` if unsupported). |
+| `ANTIALIAS_SMAA` | `5` | Forward & Deferred | 1 frame | 3-pass post-tonemap morphological edge smoothing; preserves static sharpness without temporal history, does not resolve sub-pixel shimmer. |
+| `ANTIALIAS_MSAA_FXAA` | `6` | Forward only | 1 frame | 4x hardware MSAA followed by post-resolve FXAA for both geometric edges and shader/specular aliasing. |
 
 ## Limits & Diagnostics
 
 - **Why Bloom looks invisible**: If `bloomThreshold` is set above `1.0` while emissive materials use SDR-scale `emissiveIntensity <= 1.0`, almost no pixels cross threshold. Also note threshold uses Rec.709 luminance (`0.2126 R + 0.7152 G + 0.0722 B`), so saturated pure-red or pure-blue emissives need higher `emissiveIntensity` (`3.5–6.0`) or lower `bloomThreshold` (`-1` physical bloom or `0.5–0.7`) to produce strong colored halation. Verify scene-linear luminance ranges with `pnpm exec forgeax dev look --view luminance --json`.
-- **Single-frame screenshots vs temporal AA**: `ANTIALIAS_SMAA` gives crisp edges immediately on static single-frame captures; `TAA`/`TSR` require multiple warm-up frames to converge.
-- **Post-effect ordering**: Bloom runs in linear HDR before tone mapping and color grading; `LensEffects` vignette/grain and `FXAA`/`SMAA` run at output resolution.
+- **Temporal AA capture settlement**: `pnpm exec forgeax dev look` automatically advances temporal settle frames before capturing when `ANTIALIAS_TSR` or `ANTIALIAS_TAA` is active (including when inherited via `ANTIALIAS_INHERIT`).
+- **Post-effect ordering**: Bloom runs in linear HDR before tone mapping and color grading; `TAA`/`TSR` resolve in pre-tonemap linear HDR; `LensEffects` vignette/grain and `FXAA`/`SMAA` run at output resolution after tone mapping.
 - Observation cameras (`setActiveCamera(world, observer, gameCam)`) inherit companion post effects from `gameCam`.
 
 ## Ambient occlusion

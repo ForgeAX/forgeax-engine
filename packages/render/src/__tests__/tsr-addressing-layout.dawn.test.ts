@@ -1107,7 +1107,20 @@ describe('TSR 23.1 history layout addressing, three-stream contract & DRS valid-
     const traceLean = traceSinglePixelOnGrid(leanHost.grid50, undefined, 1, 'primary', 25, 32);
     expect(traceLean.addressing.rawFeatureFlagsMask).toBe(11);
     expect(traceLean.addressing.validRects.previousTemporal).toEqual([0, 0, 32, 32]);
-    expect(traceLean.addressing.physicalTextureSizes.previousTemporal).toEqual([64, 64]);
+    // Each input-sized history still reads the last submitted frame during a resize.
+    for (const [grid, size] of [
+      [leanHost.grid50, 32],
+      [leanHost.grid100, 32],
+      [leanHost.gridBack50, 64],
+    ] as const) {
+      const trace = traceSinglePixelOnGrid(grid, undefined, 1, 'primary', 25, 32);
+      expect(trace.addressing.physicalTextureSizes).toMatchObject({
+        previousTemporal: [size, size],
+        previousGuide: [64, 64],
+        previousMoire: [size, size],
+      });
+      expect(grid.params.historyValid).toBe(true);
+    }
     expect(traceLean.addressing.velocityScaleDomain).toBe('output-extent');
     expect(traceLean.addressing.bitMatch).toEqual({
       layoutBitMatchesSecondaryCoverageContract: null,

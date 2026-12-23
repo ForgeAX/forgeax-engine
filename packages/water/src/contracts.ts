@@ -1,16 +1,16 @@
 import { defineResource, defineSystemSet } from '@forgeax/engine-ecs';
 import type {
   WaterBodyAsset as RawWaterBodyRuntimeAsset,
-  WaterBodySource as RawWaterBodySourceAsset,
   WaterZoneAsset as RawWaterZoneRuntimeAsset,
-  WaterZoneSource as RawWaterZoneSourceAsset,
   Result,
   TerrainAsset,
+  WaterBodySource,
   WaterSimulationRecipeSource,
   WaterSimulationRecipeAsset as WaterSimulationRuntimeAsset,
   WaterWaveSetAsset as WaterWaveSetRuntimeAsset,
   WaterWaveSetSource,
   WaterWaveSource,
+  WaterZoneSource,
 } from '@forgeax/engine-types';
 import type {
   WaterBuoyancyFailure,
@@ -18,23 +18,21 @@ import type {
   WaterBuoyancyStep,
   WaterSplashWakeEvent,
 } from './buoyancy.js';
+import type { ShallowWaterSettings } from './fluid-simulation.js';
 import type { WaterSystem } from './system.js';
 
 export type Vec2 = readonly [number, number];
 export type Vec3 = readonly [number, number, number];
+export type Mat4 = readonly number[];
 export type WaterBodyType = 'river' | 'lake' | 'ocean' | 'custom';
-export type WaterBodySourceAsset = Omit<RawWaterBodySourceAsset, 'transitionContinuity'>;
-export type WaterZoneSourceAsset = Omit<RawWaterZoneSourceAsset, 'gpuMesh'>;
-export type WaterWaveSetSourceAsset = WaterWaveSetSource;
-export type WaterSimulationRecipeSourceAsset = WaterSimulationRecipeSource;
 export type { WaterWaveSource };
-export type WaterBodyAsset = Omit<RawWaterBodyRuntimeAsset, 'transitionContinuity'>;
-export type WaterZoneAsset = Omit<RawWaterZoneRuntimeAsset, 'gpuMesh'>;
+export type WaterBodyAsset = RawWaterBodyRuntimeAsset;
+export type WaterZoneAsset = RawWaterZoneRuntimeAsset;
 export type WaterWaveSetAsset = WaterWaveSetRuntimeAsset;
 export type WaterSimulationRecipeAsset = WaterSimulationRuntimeAsset;
 export type WaterAsset =
-  | WaterBodySourceAsset
-  | WaterZoneSourceAsset
+  | WaterBodySource
+  | WaterZoneSource
   | WaterWaveSetSource
   | WaterSimulationRecipeSource;
 
@@ -94,6 +92,7 @@ export type WaterZoneTerrainProviderInput = Readonly<{
   worldMatrixM: readonly number[];
   boundsXZ: Readonly<{ minM: Vec2; maxM: Vec2 }>;
   terrainAsset?: TerrainAsset;
+  sourceKind?: 'terrain' | 'mesh';
 }>;
 export type WaterZoneGroundSnapshot = Readonly<{
   zoneGuid: string;
@@ -219,6 +218,8 @@ export type WaterQueryResult = Readonly<{
   normalYUp?: Vec3;
   planeNormalYUp?: Vec3;
   depthM?: number;
+  readonly planeDepthM?: number;
+  readonly surfaceDepthM?: number;
   immersionM?: number;
   velocityMPerSec?: Vec3;
   splineKey?: number;
@@ -233,7 +234,6 @@ export type WaterMaterialSlotName =
   | 'river-to-lake-transition'
   | 'river-to-ocean-transition'
   | 'water-info'
-  | 'lod'
   | 'underwater-post-process';
 export type WaterMaterialSlotStatus = Readonly<{
   slot: WaterMaterialSlotName;
@@ -248,7 +248,6 @@ export const WATER_MISSING_MATERIAL_ABI = Object.freeze({
   'river-to-lake-transition': Object.freeze(['transition'] as const),
   'river-to-ocean-transition': Object.freeze(['transition'] as const),
   'water-info': Object.freeze(['WaterInfo'] as const),
-  lod: Object.freeze(['LOD'] as const),
   'underwater-post-process': Object.freeze(['PostProcess'] as const),
 });
 
@@ -279,40 +278,6 @@ export const MAX_WATER_MESH_TESSELLATION_FACTOR = (() => {
   }
 })();
 
-/** Confirmed CPU query contact; this does not represent a force or GPU fluid sample. */
-export interface WaterVisualContact {
-  readonly kind: 'visual-probe';
-  readonly sourceIdentity: string;
-  readonly sourcePhysicsStep: number;
-  readonly queryTimeSeconds: number;
-  readonly rootEntity: number;
-  readonly rootGeneration: number;
-  readonly probeId: string;
-  readonly bodyGuid: string;
-  readonly bodyGeneration: number;
-  readonly phase: 'contact';
-  readonly coverage: number;
-  readonly contact: Extract<WaterSplashWakeEvent['contact'], { kind: 'water-plane-intersection' }>;
-}
-
-export interface WaterVisualContactState {
-  readonly roots: readonly Readonly<{
-    rootEntity: number;
-    rootGeneration: number;
-    sourceIdentity: string;
-  }>[];
-  readonly contacts: readonly WaterVisualContact[];
-  readonly failures: readonly Readonly<{
-    entity: number;
-    code:
-      | 'water-contact-probes-invalid'
-      | 'water-contact-body-unavailable'
-      | 'water-contact-dynamics-unavailable'
-      | 'water-contact-query-failed';
-    detail: unknown;
-  }>[];
-}
-
 export interface WaterBuoyancyState {
   /** Synchronous FixedUpdate pre-simulation buoyancy attempts. */
   steps: readonly Readonly<{
@@ -326,13 +291,45 @@ export interface WaterBuoyancyState {
 
 export const WATER_SYSTEM_RESOURCE = defineResource<WaterSystem>('WaterSystem');
 export const WATER_BUOYANCY_RESOURCE = defineResource<WaterBuoyancyState>('WaterBuoyancy');
-export const WATER_VISUAL_CONTACTS_RESOURCE =
-  defineResource<WaterVisualContactState>('WaterVisualContacts');
+/**
+ * Optional world-scoped ShallowWaterSettings resource for global grid size, resolution,
+ * VelocityRT output, and active pawn/impulse budgets (ShallowWaterSettings.h:17-64).
+ */
+export interface WaterOceanFftWorldConfig {
+  readonly fftResolution: number;
+  readonly domainLengthM: number;
+  readonly normalDomainSizeM: number;
+  readonly gravityMPerSec2: number;
+  readonly phillipsAmplitude: number;
+  readonly windAngleDegrees: number;
+  readonly windSpeedMPerSec: number;
+  readonly windAlignment: number;
+  readonly timeScale: number;
+}
+
+export interface WaterOceanFftWorldState {
+  readonly enabled?: boolean | undefined;
+  readonly config?: Partial<WaterOceanFftWorldConfig> | undefined;
+  readonly timeSeconds?: number | undefined;
+  readonly revision?: number | undefined;
+  readonly noiseTextureGuid?: string | undefined;
+  readonly paused?: boolean | undefined;
+  readonly outputNames?: readonly string[] | undefined;
+}
+
+/**
+ * Optional world-scoped OceanFFT subsystem resource driving GPU OceanFFT synthesis
+ * and automatic split-Worker replication (FFTOceanPatchSubsystem.cpp:91-138).
+ */
+export const WATER_OCEAN_FFT_RESOURCE = defineResource<WaterOceanFftWorldState>('WaterOceanFft');
+
+export const WATER_SHALLOW_WATER_SETTINGS_RESOURCE = defineResource<ShallowWaterSettings>(
+  'WaterShallowWaterSettings',
+);
 
 export const WaterSceneReconcile = defineSystemSet({ name: 'waterSceneReconcile' });
 export const WaterBuoyancy = defineSystemSet({ name: 'waterBuoyancy' });
 export const WaterBuoyancyCompletion = defineSystemSet({ name: 'waterBuoyancyCompletion' });
-export const WaterContactProbes = defineSystemSet({ name: 'waterContactProbes' });
 
 export const WaterSceneCollisionReconcile = defineSystemSet({
   name: 'waterSceneCollisionReconcile',

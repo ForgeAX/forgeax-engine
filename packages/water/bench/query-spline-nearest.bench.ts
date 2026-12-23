@@ -148,7 +148,7 @@ describe('Water curved Hermite river moving probes (88 moving probes × 32 cubic
   );
 
   bench(
-    'UE 5.8 3m 3D voxel cache + local Newton-Raphson',
+    '3m 3D voxel cache + local Newton-Raphson',
     () => {
       runMovingCurvedBatch((positionM) =>
         nearestPreparedWaterSplineKey(curvedPreparation, positionM),

@@ -65,13 +65,7 @@ it('cooks one connected river and all four domain-valid watershed Body products'
     AssetGuid.format(AssetGuid.derive(pack.packageId, 'material/far')),
     table,
   ).unwrap();
-  for (const parameter of [
-    'absorptionPerM',
-    'scatteringPerM',
-    'roughness',
-    'normalStrength',
-    'distantNormalStrength',
-  ])
+  for (const parameter of ['absorptionDistanceM', 'scatteringColor', 'scatteringScalePerM', 'waterRoughness'])
     expect(
       far.asset.values?.[parameter] ??
         far.asset.parameters?.find((p) => p.name === parameter)?.default,
@@ -80,17 +74,13 @@ it('cooks one connected river and all four domain-valid watershed Body products'
       near.asset.values?.[parameter] ??
         near.asset.parameters?.find((p) => p.name === parameter)?.default,
     );
-  expect(far.asset.staticSwitches?.waterWaves).toBe(false);
-  expect(far.asset.staticSwitches?.waterInfo).toBe(false);
-  expect(near.asset.staticSwitches?.waterWaves).toBe(true);
-  expect(near.asset.staticSwitches?.waterInfo).toBe(true);
+  expect(far.asset.surface?.deformation).toBeUndefined();
+  expect(near.asset.surface?.deformation).toBeDefined();
   const tidal = resolveMaterialAsset(
     AssetGuid.format(AssetGuid.derive(pack.packageId, 'material/transition-ocean')),
     table,
   ).unwrap();
-  // Explicit terminal continuity owns the waves on both sides of the River material split.
-  expect(tidal.asset.staticSwitches?.waterWaves).toBe(false);
-  expect(tidal.asset.staticSwitches?.waterTransitionOcean).toBe(false);
+  expect(tidal.asset.surface?.deformation).toBeDefined();
   const lake = result.value['body/lake'];
   if (lake?.kind !== 'water-body') throw new Error('Missing lake');
   expect(lake.baseHeightM).toBe(30);

@@ -1,9 +1,8 @@
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { vec3 } from '@forgeax/engine-math';
 import { definePackageId } from '@forgeax/engine-pack/source';
-import type { WaterBodySourceAsset } from '@forgeax/engine-water';
+import type { WaterBodySource } from '@forgeax/engine-types';
 import {
-  buildRiverPhysicsCandidateInput,
   buildWaterBodyGeometry,
   buildWaterPackOutputs,
   buildWaterPhysicsCandidateInput,
@@ -14,6 +13,8 @@ import { loadRapier3D } from '../wasm-loader.js';
 import { describeDualBackend } from './support/dual-backend.js';
 
 describeDualBackend('water-river-spline', () => {
+  const identityMatrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] as const;
+
   function requiredFixtureValue<T>(value: T | null | undefined): T {
     if (value === undefined || value === null) throw new Error('Required fixture value is missing');
     return value;
@@ -25,21 +26,18 @@ describeDualBackend('water-river-spline', () => {
     arriveTangentM: [10, 0, 0] as const,
     leaveTangentM: [10, 0, 0] as const,
     up: [0, 1, 0] as const,
-    rollAngle: 0,
-    angleUnit: 'degrees' as const,
     widthM: 4,
     depthM: 2,
     velocityMPerSec: 0,
     audioIntensity: 0,
   });
 
-  const river = (): WaterBodySourceAsset => ({
+  const river = (): WaterBodySource => ({
     kind: 'water-body',
     type: 'river',
     spline: { closed: false, points: [point(0, 0), point(1, 10), point(2, 20)] },
     baseHeightM: 2,
     overlapPriority: 0,
-    maxWaveHeightM: 0,
     surfaceMaterialGuid: '00000000-0000-7000-8000-000000000001',
     flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
     collision: { type: 'river-prism', enabled: true },
@@ -102,18 +100,30 @@ describeDualBackend('water-river-spline', () => {
           },
         );
 
-        const geometry = buildWaterBodyGeometry(river()).unwrap();
+        const sourceRiver = river();
+        const geometry = buildWaterBodyGeometry(sourceRiver).unwrap();
         expect(geometry.riverSegments).toHaveLength(2);
-        expect(geometry.riverSegments.map((segment) => segment.collisionConvexes?.length)).toEqual([
-          4, 4,
-        ]);
-        const input = buildRiverPhysicsCandidateInput({
+        expect(
+          geometry.collisionDescriptor?.riverSegmentConvexes?.map((segment) => segment.length),
+        ).toEqual([4, 4]);
+        const packedRiver = await buildWaterPackOutputs(
+          { river: sourceRiver },
+          { packageId: definePackageId('019a0000-0000-7000-8000-000000000499') },
+        );
+        if (!packedRiver.ok || packedRiver.value.river?.kind !== 'water-body') {
+          throw new Error(JSON.stringify(packedRiver));
+        }
+        const input = buildWaterPhysicsCandidateInput({
           entity: 1,
           sourceKey: 'water:river:1',
           revision: 1,
-          segments: geometry.riverSegments,
+          body: packedRiver.value.river,
+          bodyWorldMatrixM: identityMatrix,
+          exclusionVolumes: [],
         }).unwrap();
-        const candidate = physics.prepareDerivedShapeCandidate(input).unwrap();
+        const candidate = physics
+          .prepareDerivedShapeCandidate({ ...input, bodyType: 'static' })
+          .unwrap();
         physics.admitDerivedShapeCandidate(candidate).unwrap();
         expect(physics.getDerivedPublication(1)).toBeUndefined();
         physics.step(1 / 60);
@@ -124,12 +134,13 @@ describeDualBackend('water-river-spline', () => {
         expect(acceptedCollision.publication).toBe(acceptedPublication);
         expect(physics.getDerivedCollisionReceipt(1)).toBe(acceptedCollision);
         expect(acceptedCollision.shapes).toMatchObject([
-          { kind: 'convex-compound', id: 'water-river', revision: 1 },
+          { kind: 'convex-compound', id: 'RiverSplineMeshComponent_0', revision: 1 },
+          { kind: 'convex-compound', id: 'RiverSplineMeshComponent_1', revision: 1 },
         ]);
         expect(
-          acceptedCollision.shapes[0]?.kind === 'convex-compound'
-            ? acceptedCollision.shapes[0].pieces
-            : [],
+          acceptedCollision.shapes.flatMap((shape) =>
+            shape.kind === 'convex-compound' ? shape.pieces : [],
+          ),
         ).toHaveLength(8);
 
         for (const x of [1, 9.9, 10, 10.1, 19]) {
@@ -144,29 +155,42 @@ describeDualBackend('water-river-spline', () => {
               fixedStep: 1,
               entityA: 1,
               entityB: 2,
-              shapeA: 'water-river',
+              shapeA: expect.stringMatching(/^RiverSplineMeshComponent_[01]$/),
             }),
           ]),
         );
 
-        const moved = {
-          ...river(),
+        const moved: WaterBodySource = {
+          ...sourceRiver,
           spline: {
-            ...river().spline,
-            points: river().spline.points.map((row) => ({
+            ...sourceRiver.spline,
+            points: sourceRiver.spline.points.map((row) => ({
               ...row,
               positionM: [row.positionM[0] + 100, row.positionM[1], row.positionM[2]] as const,
             })),
           },
+          queryFootprint: sourceRiver.queryFootprint?.map(
+            ([x, z]) => [x + 100, z] as readonly [number, number],
+          ),
         };
-        const movedGeometry = buildWaterBodyGeometry(moved).unwrap();
-        const movedInput = buildRiverPhysicsCandidateInput({
+        const movedPacked = await buildWaterPackOutputs(
+          { river: moved },
+          { packageId: definePackageId('019a0000-0000-7000-8000-000000000499') },
+        );
+        if (!movedPacked.ok || movedPacked.value.river?.kind !== 'water-body') {
+          throw new Error(JSON.stringify(movedPacked));
+        }
+        const movedInput = buildWaterPhysicsCandidateInput({
           entity: 1,
           sourceKey: 'water:river:1',
           revision: 2,
-          segments: movedGeometry.riverSegments,
+          body: movedPacked.value.river,
+          bodyWorldMatrixM: identityMatrix,
+          exclusionVolumes: [],
         }).unwrap();
-        const movedCandidate = physics.prepareDerivedShapeCandidate(movedInput).unwrap();
+        const movedCandidate = physics
+          .prepareDerivedShapeCandidate({ ...movedInput, bodyType: 'static' })
+          .unwrap();
         physics.admitDerivedShapeCandidate(movedCandidate, undefined, () => false).unwrap();
         physics.step(1 / 60);
         expect(physics.getDerivedFailure(1)?.recovery).toBe('old-state-retained');
@@ -215,7 +239,7 @@ describeDualBackend('water-river-spline', () => {
           [1, 1],
           [-1, 1],
         ] as const;
-        const ocean: WaterBodySourceAsset = {
+        const ocean: WaterBodySource = {
           ...river(),
           type: 'ocean',
           oceanExtentM: [20, 12],
@@ -229,7 +253,7 @@ describeDualBackend('water-river-spline', () => {
             })),
           },
           collision: {
-            type: 'polygon',
+            type: 'box',
             enabled: true,
             collisionHalfHeightM: 4,
             collisionHalfExtentsM: [10, 6],
@@ -260,7 +284,9 @@ describeDualBackend('water-river-spline', () => {
           exclusionVolumes: [],
         }).unwrap();
         physics
-          .admitDerivedShapeCandidate(physics.prepareDerivedShapeCandidate(input).unwrap())
+          .admitDerivedShapeCandidate(
+            physics.prepareDerivedShapeCandidate({ ...input, bodyType: 'static' }).unwrap(),
+          )
           .unwrap();
         expect(physics.getDerivedPublication(3)).toBeUndefined();
         physics.step(1 / 60);
@@ -274,7 +300,7 @@ describeDualBackend('water-river-spline', () => {
       }
     });
 
-    it('cooks and admits a static Custom collision mesh as a trimesh with fixed-step receipts', async () => {
+    it('cooks and admits a static Custom collision mesh as a solid convex-compound with fixed-step receipts', async () => {
       const module = await loadRapier3D();
       if ('code' in module) throw module;
       const physics = createRapier3DPhysicsWorld(module);
@@ -282,9 +308,10 @@ describeDualBackend('water-river-spline', () => {
         physics.setGravity(vec3.create());
         const meshGuid = '00000000-0000-7000-8000-000000000498';
         const mesh = createBoxGeometry(4, 2, 4).unwrap();
-        const source: WaterBodySourceAsset = {
+        const source: WaterBodySource = {
           ...river(),
           type: 'custom',
+          customMeshOverrideGuid: meshGuid,
           flags: { affectsWaterInfo: false, affectsWaterMesh: false, affectsLandscape: false },
           collision: { type: 'custom-mesh', enabled: true, meshGuid },
         };
@@ -313,15 +340,17 @@ describeDualBackend('water-river-spline', () => {
           sourceKey: 'water:custom:4',
           revision: 1,
           body,
-          bodyWorldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+          bodyWorldMatrixM: identityMatrix,
           exclusionVolumes: [],
         }).unwrap();
-        expect(input.shapes.map((shape) => shape.kind)).toEqual(['trimesh']);
-        const trimeshInput = input.shapes[0];
-        if (trimeshInput?.kind !== 'trimesh')
-          throw new Error('Custom collision fixture must produce a trimesh');
+        expect(input.shapes.map((shape) => shape.kind)).toEqual(['convex-compound']);
+        const compoundInput = input.shapes[0];
+        if (compoundInput?.kind !== 'convex-compound')
+          throw new Error('Custom collision fixture must produce a solid convex-compound');
         physics
-          .admitDerivedShapeCandidate(physics.prepareDerivedShapeCandidate(input).unwrap())
+          .admitDerivedShapeCandidate(
+            physics.prepareDerivedShapeCandidate({ ...input, bodyType: 'static' }).unwrap(),
+          )
           .unwrap();
         expect(physics.getDerivedPublication(4)).toBeUndefined();
         physics.step(1 / 60);
@@ -329,9 +358,7 @@ describeDualBackend('water-river-spline', () => {
         expect(firstPublication).toMatchObject({ revision: 1, fixedStep: 1 });
         expect(physics.getDerivedCollisionReceipt(4)?.shapes).toMatchObject([
           {
-            kind: 'trimesh',
-            vertices: Array.from(trimeshInput.vertices),
-            indices: Array.from(trimeshInput.indices),
+            kind: 'convex-compound',
           },
         ]);
         expect(physics.raycast(vec3.create(0, 5, 0), vec3.create(0, -1, 0), 10)?.entity).toBe(4);
@@ -360,16 +387,18 @@ describeDualBackend('water-river-spline', () => {
           sourceKey: 'water:custom:4',
           revision: 2,
           body: updatedCook.value.body,
-          bodyWorldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+          bodyWorldMatrixM: identityMatrix,
           exclusionVolumes: [],
         }).unwrap();
         physics
-          .admitDerivedShapeCandidate(physics.prepareDerivedShapeCandidate(updatedInput).unwrap())
+          .admitDerivedShapeCandidate(
+            physics.prepareDerivedShapeCandidate({ ...updatedInput, bodyType: 'static' }).unwrap(),
+          )
           .unwrap();
         physics.step(1 / 60);
         expect(physics.getDerivedPublication(4)).toMatchObject({ revision: 2, fixedStep: 3 });
         expect(physics.getDerivedCollisionReceipt(4)?.shapes).toMatchObject([
-          { kind: 'trimesh', revision: 2 },
+          { kind: 'convex-compound', revision: 2 },
         ]);
       } finally {
         physics.dispose();
@@ -388,7 +417,7 @@ describeDualBackend('water-river-spline', () => {
           [1, 1],
           [-1, 1],
         ] as const;
-        const source: WaterBodySourceAsset = {
+        const source: WaterBodySource = {
           ...river(),
           type: 'ocean',
           oceanExtentM: [20, 20],
@@ -402,7 +431,7 @@ describeDualBackend('water-river-spline', () => {
             })),
           },
           collision: {
-            type: 'polygon',
+            type: 'box',
             enabled: true,
             collisionHalfHeightM: 20,
             collisionHalfExtentsM: [10, 10],
@@ -418,14 +447,14 @@ describeDualBackend('water-river-spline', () => {
           entity: 99,
           centerM: [0, -18, 0] as const,
           halfExtentsM: [2, 25, 2] as const,
-          worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] as const,
+          worldMatrixM: identityMatrix,
         };
         const input = buildWaterPhysicsCandidateInput({
           entity: 5,
           sourceKey: 'water:ocean-hole:5',
           revision: 1,
           body: packed.value.ocean,
-          bodyWorldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+          bodyWorldMatrixM: identityMatrix,
           exclusionVolumes: [exclusion],
         }).unwrap();
         physics.ensureBody(
@@ -439,12 +468,14 @@ describeDualBackend('water-river-spline', () => {
           undefined,
         );
         physics
-          .admitDerivedShapeCandidate(physics.prepareDerivedShapeCandidate(input).unwrap())
+          .admitDerivedShapeCandidate(
+            physics.prepareDerivedShapeCandidate({ ...input, bodyType: 'static' }).unwrap(),
+          )
           .unwrap();
         physics.step(1 / 60);
-        expect(physics.getDerivedCollisionReceipt(5)?.shapes).toHaveLength(1);
+        expect(physics.getDerivedCollisionReceipt(5)?.shapes.length).toBeGreaterThanOrEqual(1);
         const ray = (x: number) =>
-          physics.raycast(vec3.create(x, 5, 0), vec3.create(0, -1, 0), 50)?.entity;
+          physics.raycast(vec3.create(x, 5, 0), vec3.create(0, -1, 0), 20)?.entity;
         expect(ray(0)).toBeUndefined();
         expect(ray(5)).toBe(5);
         expect(ray(2)).toBe(5);

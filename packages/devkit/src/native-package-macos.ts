@@ -459,13 +459,13 @@ static void open_log(void) {
 }
 int main(void) {
     open_log();
-    char executable[PATH_MAX], directory[PATH_MAX], runtime[PATH_MAX], entry[PATH_MAX]; uint32_t size = sizeof executable;
+    char executable[PATH_MAX], directory[PATH_MAX], runtime[PATH_MAX], entry[PATH_MAX], asset_root[PATH_MAX]; uint32_t size = sizeof executable;
     if (_NSGetExecutablePath(executable, &size) || !realpath(executable, directory)) { fputs("Could not resolve the app launcher\n", stderr); return 1; }
     char *slash = strrchr(directory, '/'); if (!slash) return 1; *slash = '\0';
-    if (!join_path(runtime, directory, "${helperRel}") || !join_path(entry, directory, "../Resources/game/${NATIVE_GAME_ENTRY}")) { fputs("The app path is too long\n", stderr); return 1; }
+    if (!join_path(runtime, directory, "${helperRel}") || !join_path(entry, directory, "../Resources/game/${NATIVE_GAME_ENTRY}") || !join_path(asset_root, directory, "../Resources/game")) { fputs("The app path is too long\n", stderr); return 1; }
     unsetenv("NODE_OPTIONS"); unsetenv("NODE_PATH");
     if (getenv("FORGEAX_DESKTOP_TRACE")) fprintf(stderr, "[app-launcher] exec pid=%d\n", getpid());
-    char *const args[] = {runtime, entry, NULL}; execv(runtime, args);
+    ${runtimeTrack === 'v8-host' ? 'char *const args[] = {runtime, entry, "--asset-root", asset_root, NULL};' : 'char *const args[] = {runtime, entry, NULL};'} execv(runtime, args);
     fprintf(stderr, "Could not start the bundled runtime: %s\n", strerror(errno)); return 1;
 }
 `;

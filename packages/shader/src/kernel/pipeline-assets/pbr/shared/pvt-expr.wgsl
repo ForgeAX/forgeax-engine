@@ -36,11 +36,7 @@ fn __FX_TPL_2__(hdr_in: vec3<f32>, world_pos: vec3<f32>, is_additive: bool) -> v
   let sun_dir = normalize(__FX_TPL_8__.atmo_aerial[0].xyz);
   let sun_int = __FX_TPL_9__.atmo_aerial[0].w;
   let light_col = __FX_TPL_10__.atmo_aerial[1].rgb * sun_int;
-  let sky_irradiance = select(
-    vec3<f32>(dot(light_col, vec3<f32>(0.2126, 0.7152, 0.0722))),
-    light_col,
-    light_col.r == light_col.g && light_col.g == light_col.b,
-  );
+  let sky_irradiance = light_col;
   let mu = dot(rd, sun_dir);
   let pr = 3.0 * (1.0 + mu * mu) / (16.0 * 3.141592654);
   let g = __FX_TPL_11__.atmo_aerial[1].w;

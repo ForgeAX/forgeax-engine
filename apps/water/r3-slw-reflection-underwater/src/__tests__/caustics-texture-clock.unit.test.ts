@@ -10,7 +10,6 @@ it('derives texture cadence from wave energy and the shared frozen or running cl
         kind: 'predefined',
         waves: [{ directionXZ: [1, 0], wavelengthM, amplitudeM: 0.1, steepness: 0.05 }],
       },
-      depthMaskM: 2,
       maxWaveHeightM: 0.2,
       timeSource: 'scene-clock',
     }).unwrap();

@@ -1,6 +1,8 @@
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import {
+  ANTIALIAS_MSAA,
+  ANTIALIAS_NONE,
   Camera,
   Fog,
   type FrameReceiptObservation,
@@ -209,7 +211,7 @@ export async function createOitScene(renderer: Renderer, options: OitSceneOption
           near: 0.1,
           far: 10,
           aspect: 1,
-          antialias: options.msaa ? 2 : 0,
+          antialias: options.msaa ? ANTIALIAS_MSAA : ANTIALIAS_NONE,
           tonemap: 1,
           bloom: 0,
           clearColor: [0, 0, 0, 1],

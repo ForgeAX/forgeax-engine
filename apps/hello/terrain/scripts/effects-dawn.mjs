@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 import { kernelDeviceRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { Disabled } from '@forgeax/engine-ecs';
 import {
+  ANTIALIAS_TAA,
   Camera,
   DEFAULT_STANDARD_PROFILE,
   Fog,
@@ -244,7 +245,7 @@ try {
             data: { maxDistance: 40, thickness: 0.2, maxRoughness: 1 },
           })
           .unwrap();
-        h.app.world.set(h.subjects.camera, Camera, { antialias: 3 }).unwrap();
+        h.app.world.set(h.subjects.camera, Camera, { antialias: ANTIALIAS_TAA }).unwrap();
         for (let i = 0; i < 60; i++) await h.frame();
         const effects = await capture('deferred-decal-ssr-taa');
         assert(

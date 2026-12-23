@@ -131,6 +131,40 @@ describe('ScriptablePack standard output producers', () => {
     expect(result.value.artifacts.body?.bytes.byteLength).toBeGreaterThan(28);
   });
 
+  it('persists clusterLodRootPack as a cluster-lod-root.bin artifact alongside coarse mesh bytes', async () => {
+    const rootPackBytes = new Uint8Array([0x46, 0x58, 0x43, 0x52, 1, 0, 0, 0, 42, 99]);
+    const coarse = createBoxGeometry(1, 1, 1).unwrap();
+    const mesh: MeshAsset = {
+      ...coarse,
+      materialSlots: [{ slotName: 'Shell', sourceKey: 'shell', defaultMaterial: MATERIAL_GUID }],
+      clusterLodRootPack: rootPackBytes,
+    };
+
+    const result = await meshAssetOutputProducer.produce({
+      guid: '019ffa97-3000-7000-8000-000000000012',
+      sourceKey: 'geometry/streaming-shell',
+      asset: mesh,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.payload).toEqual({ kind: 'mesh' });
+    const body = result.value.artifacts.body;
+    const rootArtifact = result.value.artifacts['cluster-lod-root.bin'];
+    if (body === undefined || rootArtifact === undefined) {
+      throw new Error('missing mesh body or cluster-lod-root.bin artifact');
+    }
+    expect(decodeMeshBinary(body.bytes, [AssetGuid.format(MATERIAL_GUID)])).toEqual({
+      ...coarse,
+      materialSlots: mesh.materialSlots,
+    });
+    expect(rootArtifact).toEqual({
+      mediaType: 'application/octet-stream',
+      assetCodec: { name: 'forgeax-cluster-lod-root', version: '1' },
+      bytes: rootPackBytes,
+    });
+  });
+
   it('names the stale vertices / attribute mismatch instead of [object Object]', async () => {
     const box = createBoxGeometry(1, 1, 1).unwrap();
     const count = (box.attributes.position as Float32Array).length / 3;

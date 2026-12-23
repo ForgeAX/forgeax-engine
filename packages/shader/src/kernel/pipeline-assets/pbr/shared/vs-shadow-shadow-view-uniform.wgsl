@@ -70,7 +70,13 @@ fn fs_shadow_masked(in: ShadowMaskedVsOut) {
   );
   let eff_tex_a = select(tex_a, tex_a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.alpha_mul * v_a);
+  let _mat_meta = u32(max(u_mat.uv_xform1.w, 0.0) + 0.5);
+  let sh_alpha = (_mat_meta >> 16u) & 3u;
+  let alpha = select(
+    select(saturate(eff_tex_a * u_mat.albedo.a * in.alpha_mul * v_a), saturate(eff_tex_a), sh_alpha == 1u),
+    1.0,
+    sh_alpha == 2u,
+  );
   let ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
   let ah_t = alphaHashThreshold(in.local_pos, ah_deriv);
   if (u_view.clip_meta.x > 0.5) {

@@ -19,8 +19,11 @@ import { desktopGameAddons, NATIVE_GAME_ENTRY, PLAYER_CONFIG_FILE } from './buil
 import { defaultForgeaxWindowsIcon } from './default-icon.js';
 import { DIST_MANIFEST_FILE, type DistManifest, verifyDist, writeDistManifest } from './dist.js';
 import { hashFile, isFilesystemPathWithin } from './filesystem-path.js';
+import { scanBundleForNodeImports } from './native-host-scaffold.js';
 import type { BuildOptions, CommandResult, PackageOptions, ProjectFacts } from './types.js';
 import { completeCommand, failCommand, hasForbiddenPackageOption, xmlEscape } from './types.js';
+
+export type WindowsNativeRuntimeTrack = 'node-legacy' | 'v8-host';
 
 export function nativeInstallerSource(options: {
   readonly name: string;
@@ -53,8 +56,28 @@ function csharpStringEscape(value: string): string {
     .replaceAll('\n', ' ');
 }
 
-function nativeLauncherSource(installKey: string, title = 'ForgeaX game'): string {
+export function nativeLauncherSource(
+  installKey: string,
+  title = 'ForgeaX game',
+  runtimeTrack: WindowsNativeRuntimeTrack = 'node-legacy',
+): string {
   const escapedTitle = csharpStringEscape(title);
+  const runtimeExe = runtimeTrack === 'v8-host' ? 'forgeax-v8-host.exe' : 'node.exe';
+  const argInit =
+    runtimeTrack === 'v8-host'
+      ? `string dataRoot = Path.Combine(local, "ForgeaX", "${installKey}", "data");
+            string cacheDir = Path.Combine(local, "ForgeaX", "${installKey}", "pso-cache");
+            Directory.CreateDirectory(dataRoot);
+            Directory.CreateDirectory(cacheDir);
+            string gameDir = Path.Combine(root, "game");
+            var argList = new StringBuilder();
+            argList.Append(QuoteArg(Path.Combine(gameDir, "${NATIVE_GAME_ENTRY}")));
+            argList.Append(" --asset-root "); argList.Append(QuoteArg(gameDir));
+            argList.Append(" --data-root "); argList.Append(QuoteArg(dataRoot));
+            argList.Append(" --pipeline-cache-dir "); argList.Append(QuoteArg(cacheDir));
+            if (args != null && args.Length > 0) { argList.Append(" --"); foreach (string a in args) { argList.Append(' '); argList.Append(QuoteArg(a)); } }`
+      : `var argList = new StringBuilder("${NATIVE_GAME_ENTRY}");
+            if (args != null) { foreach (string a in args) { argList.Append(' '); argList.Append(QuoteArg(a)); } }`;
   return String.raw`using System; using System.Diagnostics; using System.Globalization; using System.IO; using System.Text; using System.Windows.Forms;
 internal static class ForgeaXLauncher {
     private static string QuoteArg(string arg) {
@@ -78,9 +101,8 @@ internal static class ForgeaXLauncher {
             string logs = Path.Combine(local, "ForgeaX", "${installKey}", "logs");
             Directory.CreateDirectory(logs);
             logPath = Path.Combine(logs, DateTime.UtcNow.ToString("yyyyMMddTHHmmssfff", CultureInfo.InvariantCulture) + "-" + Process.GetCurrentProcess().Id + ".log");
-            var argList = new StringBuilder("${NATIVE_GAME_ENTRY}");
-            if (args != null) { foreach (string a in args) { argList.Append(' '); argList.Append(QuoteArg(a)); } }
-            var game = new ProcessStartInfo { FileName = Path.Combine(Path.Combine(root, "runtime"), "node.exe"), WorkingDirectory = Path.Combine(root, "game"), Arguments = argList.ToString(), UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            ${argInit}
+            var game = new ProcessStartInfo { FileName = Path.Combine(Path.Combine(root, "runtime"), "${runtimeExe}"), WorkingDirectory = Path.Combine(root, "game"), Arguments = argList.ToString(), UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             using (var writer = new StreamWriter(new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite)))
             using (var process = new Process { StartInfo = game }) {
                 writer.AutoFlush = true; var writeLock = new object();
@@ -224,6 +246,7 @@ function validateNativePackageIdentity(
   channel: string,
   options: PackageOptions,
   portable: boolean,
+  runtimeTrack: WindowsNativeRuntimeTrack,
 ) {
   if (!isMsiVersion(version) || !publisher || !/^[a-z][a-z0-9-]{0,30}$/.test(channel))
     return failCommand(
@@ -231,13 +254,33 @@ function validateNativePackageIdentity(
       'a publisher, an MSI version and a release channel',
       'Pass --publisher and use a major.minor.build version such as --version 1.0.0. Channel defaults to stable.',
     );
-  if (!portable && (!options.nodeDist || !options.vcRuntime))
+  if (!portable && runtimeTrack === 'node-legacy' && (!options.nodeDist || !options.vcRuntime))
     return failCommand(
       'native-package-runtime-missing',
-      'explicit Node and Visual C++ redistribute directories',
-      'Pass --node-dist for a Windows x64 Node distribution and --vc-runtime for its x64 Microsoft.VC143.CRT directory.',
+      'explicit Node and Visual C++ redistribute directories (or --v8-host-binary)',
+      'Pass --v8-host-binary <path/to/forgeax-v8-host.exe> for zero-Node V8 Host, or --node-dist with --vc-runtime.',
+    );
+  if (!portable && runtimeTrack === 'v8-host' && !options.vcRuntime)
+    return failCommand(
+      'native-package-runtime-missing',
+      'a Visual C++ redistribute directory for the V8 Host MSI',
+      'Pass --vc-runtime for the x64 Microsoft.VC143.CRT directory alongside --v8-host-binary.',
     );
   return undefined;
+}
+
+function resolveNativePackagePaths(
+  root: string,
+  options: PackageOptions,
+  v8HostBinary: string | undefined,
+  iconTrimmed: string | undefined,
+) {
+  return {
+    nodeDist: options.nodeDist ? resolve(root, options.nodeDist) : undefined,
+    v8HostBinary: v8HostBinary ? resolve(root, v8HostBinary) : undefined,
+    vcRuntime: options.vcRuntime ? resolve(root, options.vcRuntime) : undefined,
+    icon: iconTrimmed === undefined ? undefined : resolve(root, iconTrimmed),
+  };
 }
 
 /** Validate public inputs before invoking a builder or signer. */
@@ -246,6 +289,8 @@ export function planNativePackage(
   options: PackageOptions,
 ) {
   const portable = options.portable === true;
+  const v8HostBinary = options.v8HostBinary?.trim();
+  const runtimeTrack: WindowsNativeRuntimeTrack = v8HostBinary ? 'v8-host' : 'node-legacy';
   const version = options.version ?? facts.packageJson.version;
   const publisher = options.publisher?.trim() || (portable ? 'ForgeaX' : undefined);
   const channel = options.channel ?? 'stable';
@@ -257,6 +302,7 @@ export function planNativePackage(
     channel,
     options,
     portable,
+    runtimeTrack,
   );
   if (identityError !== undefined) return identityError;
   const iconError = validateNativePackageIcon(options.icon);
@@ -292,6 +338,7 @@ export function planNativePackage(
     ok: true as const,
     value: {
       portable,
+      runtimeTrack,
       name,
       executableName,
       shortcutName,
@@ -302,9 +349,7 @@ export function planNativePackage(
       productCode: installerGuid([upgradeCode, resolvedVersion]),
       installKey,
       output: output.value,
-      nodeDist: options.nodeDist ? resolve(facts.root, options.nodeDist) : undefined,
-      vcRuntime: options.vcRuntime ? resolve(facts.root, options.vcRuntime) : undefined,
-      icon: iconTrimmed === undefined ? undefined : resolve(facts.root, iconTrimmed),
+      ...resolveNativePackagePaths(facts.root, options, v8HostBinary, iconTrimmed),
       signature: signature.value,
     },
   };
@@ -594,6 +639,72 @@ export async function buildNativePackageGame(
   return verified;
 }
 
+async function stageWindowsRuntimeAndBuildGame(
+  facts: ProjectFacts,
+  job: {
+    readonly portable: boolean;
+    readonly runtimeTrack: WindowsNativeRuntimeTrack;
+    readonly nodeDist?: string | undefined;
+    readonly v8HostBinary?: string | undefined;
+    readonly vcRuntime?: string | undefined;
+  },
+  bundledRuntime: string,
+  game: string,
+  options: PackageOptions,
+  progress: { phase: string },
+): Promise<
+  CommandResult<{
+    readonly verified: DistManifest;
+    readonly nodeVersion?: string | undefined;
+  }>
+> {
+  const vcRuntime = resolvePortableVcRuntime(job.vcRuntime);
+  await mkdir(bundledRuntime, { recursive: true });
+  progress.phase = 'runtime';
+  if (job.runtimeTrack === 'v8-host') {
+    if (!job.v8HostBinary || !existsSync(job.v8HostBinary)) {
+      return failCommand(
+        'native-package-runtime-missing',
+        'a valid forgeax-v8-host.exe Windows x64 binary',
+        'Pass --v8-host-binary <path/to/forgeax-v8-host.exe>.',
+      );
+    }
+    await copyFile(job.v8HostBinary, join(bundledRuntime, 'forgeax-v8-host.exe'));
+    const hostDir = dirname(job.v8HostBinary);
+    for (const dll of ['dxcompiler.dll', 'dxil.dll']) {
+      const src = join(hostDir, dll);
+      if (existsSync(src)) await copyFile(src, join(bundledRuntime, dll));
+    }
+    await Promise.all(
+      vcLibraries.map((name) => copyFile(join(vcRuntime, name), join(bundledRuntime, name))),
+    );
+    progress.phase = 'game-build';
+    const verified = await buildNativePackageGame(facts, game, { player: true }, options.json);
+    if (!verified.ok) return verified;
+    const scan = await scanBundleForNodeImports(game);
+    if (!scan.ok) return scan;
+    return completeCommand({ verified: verified.value });
+  }
+  const nodeDist = job.nodeDist ?? dirname(process.execPath);
+  await copyFile(join(nodeDist, 'node.exe'), join(bundledRuntime, 'node.exe'));
+  const nodeLicense = join(nodeDist, 'LICENSE');
+  if (!job.portable || existsSync(nodeLicense))
+    await copyFile(nodeLicense, join(bundledRuntime, 'LICENSE'));
+  const runtime = await verifyPackagedNode(join(bundledRuntime, 'node.exe'), 'win32');
+  if (!runtime.ok) return runtime;
+  progress.phase = 'game-build';
+  const verified = await buildNativePackageGame(facts, game, windowsNativeTarget, options.json);
+  if (!verified.ok) return verified;
+  progress.phase = 'native-runtime';
+  // Node loads the addon with altered-search-path semantics. Its dependent
+  // VC libraries belong beside the addon so Windows searches them first.
+  await Promise.all([
+    ...vcLibraries.map((name) => copyFile(join(vcRuntime, name), join(game, 'native', name))),
+    copyFile(join(vcRuntime, 'vcruntime140.dll'), join(game, 'audio', 'vcruntime140.dll')),
+  ]);
+  return completeCommand({ verified: verified.value, nodeVersion: runtime.value });
+}
+
 export async function packageNativeProject(
   facts: ProjectFacts,
   options: PackageOptions,
@@ -624,37 +735,22 @@ export async function packageNativeProject(
       const payload = join(stage, 'payload');
       const game = join(payload, 'game');
       const bundledRuntime = join(payload, 'runtime');
-      const nodeDist = job.nodeDist ?? dirname(process.execPath);
-      const vcRuntime = resolvePortableVcRuntime(job.vcRuntime);
-      await mkdir(bundledRuntime, { recursive: true });
-      await copyFile(join(nodeDist, 'node.exe'), join(bundledRuntime, 'node.exe'));
-      const nodeLicense = join(nodeDist, 'LICENSE');
-      if (!job.portable || existsSync(nodeLicense))
-        await copyFile(nodeLicense, join(bundledRuntime, 'LICENSE'));
-      progress.phase = 'runtime';
-      const runtime = await verifyPackagedNode(join(bundledRuntime, 'node.exe'), 'win32');
-      if (!runtime.ok) return runtime;
-      progress.phase = 'game-build';
-      const verified = await buildNativePackageGame(facts, game, windowsNativeTarget, options.json);
-      if (!verified.ok) return verified;
-      progress.phase = 'native-runtime';
-      // Node loads the addon with altered-search-path semantics. Its dependent
-      // VC libraries belong beside the addon so Windows searches them first.
-      await Promise.all([
-        ...vcLibraries.map((name) => copyFile(join(vcRuntime, name), join(game, 'native', name))),
-        copyFile(join(vcRuntime, 'vcruntime140.dll'), join(game, 'audio', 'vcruntime140.dll')),
-      ]);
-      const gameManifestSha256 = await sealNativePackageGame(
+      const staged = await stageWindowsRuntimeAndBuildGame(
         facts,
+        job,
+        bundledRuntime,
         game,
-        job.version,
-        verified.value,
+        options,
+        progress,
       );
+      if (!staged.ok) return staged;
+      const { verified, nodeVersion } = staged.value;
+      const gameManifestSha256 = await sealNativePackageGame(facts, game, job.version, verified);
       progress.phase = 'launcher';
       const icon = await stageWindowsPackageIcon(stage, job.icon);
       await writeFile(
         join(stage, 'Game.cs'),
-        nativeLauncherSource(job.installKey, job.name),
+        nativeLauncherSource(job.installKey, job.name, job.runtimeTrack),
         'utf8',
       );
       const csc = join(
@@ -693,15 +789,16 @@ export async function packageNativeProject(
           mode: 'portable',
           platform: 'windows',
           arch: 'x64',
+          runtimeTrack: job.runtimeTrack,
           output: job.output,
           executable: join(job.output, job.executableName),
-          project: verified.value.project,
+          project: verified.project,
           version: job.version,
           publisher: job.publisher,
           channel: job.channel,
           installDirectory: job.installKey,
           iconSource: icon.source,
-          nodeVersion: runtime.value,
+          ...(nodeVersion === undefined ? {} : { nodeVersion }),
           gameManifestSha256,
           signed: job.signature !== undefined,
           ...(job.signature
@@ -734,8 +831,9 @@ export async function packageNativeProject(
         mode: 'msi',
         platform: 'windows',
         arch: 'x64',
+        runtimeTrack: job.runtimeTrack,
         output: job.output,
-        project: verified.value.project,
+        project: verified.project,
         version: job.version,
         publisher: job.publisher,
         channel: job.channel,
@@ -744,7 +842,7 @@ export async function packageNativeProject(
         installDirectory: job.installKey,
         shortcutName: job.shortcutName,
         iconSource: icon.source,
-        nodeVersion: runtime.value,
+        ...(nodeVersion === undefined ? {} : { nodeVersion }),
         gameManifestSha256,
         signed: job.signature !== undefined,
         ...(job.signature

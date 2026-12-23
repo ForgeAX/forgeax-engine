@@ -49,6 +49,7 @@ const AUTOWIRE_COMPS: K.KernelAutowireComponents = {
   GlobalTransform,
   antialiasTaa: camC.ANTIALIAS_TAA,
   antialiasTsr: camC.ANTIALIAS_TSR,
+  antialiasSmaa: camC.ANTIALIAS_SMAA,
   exposureAuto: camC.CAMERA_EXPOSURE_MODE_AUTO,
   exposureAutoUe: camC.CAMERA_EXPOSURE_MODE_AUTO_UE,
   aoInherit: AMBIENT_OCCLUSION_INHERIT,

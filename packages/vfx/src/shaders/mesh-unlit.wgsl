@@ -1,6 +1,7 @@
 #define_import_path forgeax::vfx-render.particles.mesh-unlit
 #pragma variant_axis ATMOSPHERE_AVAILABLE
 #import forgeax_vfx::mesh_vertex::{ParticleMeshOutput, meshVertex, meshSurface}
+#import forgeax_view::common::{view, viewPreExposure}
 #import forgeax_material::standard_surface::{evaluateUnlitStandardSurface, material}
 #import forgeax_material::standard_surface::{materialTextureFilteringWitness}
 
@@ -35,6 +36,7 @@ fn vs_main(input: VertexInput) -> ParticleMeshOutput {
 @fragment
 fn fs_main(input: ParticleMeshOutput) -> @location(0) vec4<f32> {
   let surface = meshSurface(input);
-  return evaluateUnlitStandardSurface(surface,
+  let out = evaluateUnlitStandardSurface(surface,
     input.color * material.baseColor, material.emissive, material.emissiveIntensity).color;
+  return vec4<f32>(out.rgb * viewPreExposure(view), out.a);
 }

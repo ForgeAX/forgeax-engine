@@ -205,9 +205,9 @@ export function computePersistentBytesForScale(params: {
   const inPx = params.inW * params.inH;
   const colorHistoryBytes = 2 * histPx * params.hdrBpp;
   const stabilityHistoryBytes = 2 * histPx * 4;
-  const dilatedHistoryBytes = 2 * (params.leanTemporal ? outPx : histPx) * 8;
+  const dilatedHistoryBytes = 2 * (params.leanTemporal ? inPx : histPx) * 8;
   const guideHistoryBytes = 2 * outPx * 8;
-  const moireHistoryBytes = 2 * outPx * 8;
+  const moireHistoryBytes = 2 * (params.leanTemporal ? inPx : outPx) * 8;
   const coverageHistoryBytes = params.thinGeometryActive === true ? 2 * outPx * 4 : 0;
   const translucentResponseHistoryBytes = 0;
   const resurrectionColorBytes = params.resurrection ? 2 * histPx * params.hdrBpp : 0;

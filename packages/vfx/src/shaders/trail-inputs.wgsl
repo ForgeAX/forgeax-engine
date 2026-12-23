@@ -2,7 +2,7 @@
 #pragma variant_axis ATMOSPHERE_AVAILABLE
 #pragma variant_axis STORAGE_BUFFER_AVAILABLE
 #import forgeax_vfx::strip_geometry::{stripCorner, trailPosition}
-#import forgeax_view::common::{View, view}
+#import forgeax_view::common::{View, view, viewPreExposure}
 #import forgeax_view::fog::{forward_fog, vertex_height_fog, ndc_world}
 
 struct SegmentInput {
@@ -38,5 +38,5 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let edge = 1.0 - smoothstep(0.58, 1.0, abs(input.uv.y));
   let alpha = input.color.a * edge;
   let fogged = forward_fog(view, ndc_world(view, input.clip_position.xyz), input.clip_position.w, input.color.rgb * alpha, alpha);
-  return vec4<f32>(fogged, alpha);
+  return vec4<f32>(fogged * viewPreExposure(view), alpha);
 }

@@ -183,9 +183,12 @@ describe('Mobile runtime CPU & graph optimizations (#4a, #6a, #6b, #2 low scaled
 
   it('memoizes buildFrameTopologyKey across matching frames and invalidates on viewport, profile, or feature changes', () => {
     let nextTex = 10;
+    let layers = 1;
+    const key = vi.fn(() => String(layers));
     const features: KernelRenderFeature<KernelStandardPipelineFrame>[] = [
       {
         name: 'custom.post',
+        topologyKey: key,
         stage: 'after-post',
         enabled: false,
         install() {
@@ -310,6 +313,7 @@ describe('Mobile runtime CPU & graph optimizations (#4a, #6a, #6b, #2 low scaled
     );
     expect(passes.getTopologyMemoStats()).toEqual({ hits: 1, misses: 3 });
 
+    expect(key).not.toHaveBeenCalled();
     // Feature mask change invalidates memo
     const first = features[0];
     if (first !== undefined) features[0] = { ...first, enabled: true };
@@ -347,6 +351,41 @@ describe('Mobile runtime CPU & graph optimizations (#4a, #6a, #6b, #2 low scaled
       );
     }
     expect(passes.getTopologyMemoStats().misses).toBe(9);
+
+    // The feature stays enabled while its storage layout changes.
+    const repeat = () =>
+      passes
+        .prepareFrameGraph(
+          {
+            width: 360,
+            height: 679,
+            camera: movedCam,
+            lights: [],
+            renderScale: 0.5,
+            forwardPrepass: 'auto',
+          },
+          360,
+          679,
+          false,
+          undefined,
+          false,
+        )
+        .unwrap();
+    key.mockClear();
+    const original = repeat().graph;
+    expect(key).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ surfaceWidth: 360, surfaceHeight: 679, renderScale: 0.5 }),
+    );
+    expect(passes.getTopologyMemoStats()).toEqual({ hits: 2, misses: 9 });
+    layers = 3;
+    const resized = repeat().graph;
+    expect(resized).not.toBe(original);
+    expect(passes.getTopologyMemoStats()).toEqual({ hits: 2, misses: 10 });
+    expect(repeat().graph).toBe(resized);
+    expect(passes.getTopologyMemoStats()).toEqual({ hits: 3, misses: 10 });
+    layers = 1;
+    expect(repeat().graph).toBe(original);
+    expect(passes.getTopologyMemoStats()).toEqual({ hits: 3, misses: 11 });
   });
 
   it('compiles scaled directOutput (0.5x transient rgba8unorm LDR + present copy) with zero HDR RT and sorts WebGL2 opaque draws front-to-back', () => {

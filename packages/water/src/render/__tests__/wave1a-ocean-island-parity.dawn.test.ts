@@ -1,12 +1,11 @@
-// Wave 1A P0 Ocean Island GPU regression suite on Dawn Metal, water case (terrain and cloud cases
-// stay in packages/render/src/kernel/__tests__/wave1a-ocean-island-parity.dawn.test.ts):
-//   Water SLW: flat TypeScript water material family composition (`buildWaterMaterialFamily`),
-//   capillary normal map slope (no 32x attenuation), WaterZone LOD density & farExtent,
-//   and shoreline foam/bathymetry quality.
+// Wave 1A P0 Ocean Island GPU regression suite on Dawn Metal, water case:
+//   Water SLW: Stage-2 water material family composition (`createWaterMaterialFamilyClosure`),
+//   capillary normal map slope, WaterZone LOD density & farExtent, and OBB WaterExclusionVolume.
 
+import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
-import { definePackageId } from '@forgeax/engine-pack/source';
+import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import {
   Camera,
   DirectionalLight,
@@ -15,27 +14,25 @@ import {
   Skylight,
   samplerContribution,
 } from '@forgeax/engine-render';
+import { propagateTransforms, Transform } from '@forgeax/engine-scene';
+import { Terrain } from '@forgeax/engine-terrain';
+import type { TerrainAsset, TextureAsset } from '@forgeax/engine-types';
+import { describe, expect, it } from 'vitest';
+import { createOwnedHeadlessKernel } from '../../../../render/src/kernel/__tests__/owned-kernel.fixture';
 import {
-  propagateTransforms,
-  Transform,
+  createWaterMaterialAsset,
+  createWaterMaterialFamilyClosure,
   WaterBodyInstance,
+  WaterExclusionMode,
   WaterExclusionVolume,
   WaterZoneInstance,
-} from '@forgeax/engine-scene';
-import { Terrain } from '@forgeax/engine-terrain';
-import type {
-  MaterialAsset,
-  TerrainAsset,
-  TextureAsset,
-  WaterBodyAsset,
-  WaterZoneAsset,
-} from '@forgeax/engine-types';
-import { describe, expect, it } from 'vitest';
-import { publishRuntimeAssets } from '../../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
-import { createOwnedHeadlessKernel } from '../../../../render/src/kernel/__tests__/owned-kernel.fixture';
-import { buildWaterMaterialFamily } from '../../index';
-import { buildDefaultWaterNormalRgba } from '../water-surface-sync';
-import { createWaterKernelHost } from './water-host.fixture';
+} from '../../index';
+import {
+  absorptionPerMToDistanceM,
+  createWaterKernelHost,
+  publishStage2WaterPack,
+  toRuntimeSlwMaterialAsset,
+} from './water-host.fixture';
 import { createWaterAssetRegistry } from './water-registry.fixture';
 
 async function createDawnKernel() {
@@ -72,24 +69,34 @@ function makeCheckerTexture(
   } as unknown as TextureAsset;
 }
 
-describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
-  it('Water: composes flat buildWaterMaterialFamily ocean material and generates full-amplitude fallback capillary normals', async () => {
-    // 1. Verify fallback capillary normal map does not suffer from missing /(2*step) 32x attenuation.
-    const normalBytes = buildDefaultWaterNormalRgba(64);
-    let sumSqXy = 0;
-    for (let i = 0; i < 64 * 64; i++) {
-      const nx = ((normalBytes[i * 4] ?? 0) / 255) * 2 - 1;
-      const ny = ((normalBytes[i * 4 + 1] ?? 0) / 255) * 2 - 1;
-      sumSqXy += nx * nx + ny * ny;
-    }
-    const rmsXy = Math.sqrt(sumSqXy / (64 * 64));
-    expect(rmsXy).toBeGreaterThan(0.35);
+function mkPt(inputKey: number, x: number, z: number, depthM = 0.8) {
+  return {
+    inputKey,
+    interpolationMode: 'linear' as const,
+    rotationQuat: [0, 0, 0, 1] as const,
+    positionM: [x, 0, z] as const,
+    arriveTangentM: [0, 0, 0] as const,
+    leaveTangentM: [0, 0, 0] as const,
+    up: [0, 1, 0] as const,
+    rollAngle: 0,
+    angleUnit: 'degrees' as const,
+    widthM: 8,
+    depthM,
+    velocityMPerSec: 0,
+    audioIntensity: 0,
+  };
+}
 
-    // 2. Render ocean using flat TypeScript-composed buildWaterMaterialFamily (`ocean` output)
-    //    and verify changing absorptionPerM visibly changes shallow water color on GPU.
+describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
+  it('Water: composes Stage-2 water material family ocean material and renders Beer-Lambert absorption on Metal GPU', async () => {
+    const checkPkg = definePackageId('01900000-0000-7000-8000-00000000aaac', 'water-check');
+    const checkFamily = createWaterMaterialFamilyClosure(checkPkg);
+    expect(checkFamily).toBeDefined();
+    expect(createWaterMaterialAsset({ kind: 'ocean' }).surface?.model).toBe('single-layer-water');
+
     const renderWithRootAbsorption = async (
       absorptionPerM: readonly [number, number, number],
-    ): Promise<readonly [number, number, number]> => {
+    ): Promise<[number, number, number]> => {
       const kernel = await createDawnKernel();
       const host = createWaterKernelHost(kernel, {
         headless: true,
@@ -104,32 +111,63 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
           '01900000-0000-7000-8000-00000000aaaa',
           'water-parent-parity',
         );
-        const family = buildWaterMaterialFamily(pkgId, 'material/water', {
-          absorptionPerM: [...absorptionPerM],
-          scatteringPerM: [0.01, 0.01, 0.01],
-          foamAmount: 0.0,
-          surfaceCrestFoamAmount: 0.0,
+        const oceanMatGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'materials/ocean'));
+        const zoneGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'water/zone'));
+        const oceanMat = toRuntimeSlwMaterialAsset('ocean', {
+          absorptionDistanceM: absorptionPerMToDistanceM(absorptionPerM),
+          absorptionScale: 1.0,
+          scatteringScalePerM: 0.01,
+          enableWaves: 0.0,
+          enableOceanFoam: 0.0,
+          foamOpacity: 0.0,
         });
-        const oceanRaw = family.outputs['material/water/ocean'];
-        if (oceanRaw === undefined) {
-          throw new Error('Missing generated water material family ocean output');
-        }
 
-        // Publish the flat TypeScript-composed ocean MaterialAsset through Pack publication.
-        publishRuntimeAssets(assets, [
+        const { guidOf } = await publishStage2WaterPack(
+          assets,
+          pkgId,
           {
-            guid: family.guids.ocean,
-            asset: {
-              kind: 'material',
-              passes: [{ name: 'color', program: { module: 'forgeax::single-layer-water' } }],
-              parameters: oceanRaw.parameters,
-              values: oceanRaw.values,
-            } as unknown as MaterialAsset,
+            'water/zone': {
+              kind: 'water-zone',
+              extentM: { spanXM: 128, spanZM: 128 },
+              tileSizeM: 16,
+              tessellationFactor: 6,
+              lodScale: 1,
+              waterInfo: {
+                resolution: { widthPx: 256, heightPx: 256 },
+                format: 'rgba16f',
+                blurRadius: 0,
+                localTessellation: true,
+              },
+              farExtentM: { spanXM: 16384, spanZM: 16384 },
+            },
+            'water/ocean': {
+              kind: 'water-body',
+              type: 'ocean',
+              zoneGuid,
+              baseHeightM: 0,
+              overlapPriority: 0,
+              surfaceMaterialGuid: oceanMatGuid,
+              flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
+              collision: { type: 'none', enabled: false },
+              queryFootprint: [
+                [48, 48],
+                [52, 48],
+                [52, 52],
+                [48, 52],
+              ],
+              spline: {
+                closed: true,
+                points: [mkPt(0, 48, 48), mkPt(1, 52, 48), mkPt(2, 52, 52), mkPt(3, 48, 52)],
+              },
+              oceanExtentM: [128, 128],
+              fixedWaterDepthM: 0.8,
+            },
           },
-        ]);
-        (await assets.load(family.guids.ocean, 'material')).unwrap();
+          [{ guid: oceanMatGuid, asset: oceanMat }],
+        );
+        const zoneHandle = runtimeAssetReference(assets, guidOf('water/zone'));
+        const bodyHandle = runtimeAssetReference(assets, guidOf('water/ocean'));
 
-        // Island terrain: shallow shelf (-0.8 m) with a bright white seabed so absorption dominates color
         const cols = 16;
         const rows = 16;
         const heights = new Float32Array(cols * rows).fill(-0.8);
@@ -163,63 +201,6 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
             grids: [],
           } as unknown as TerrainAsset)
           .unwrap();
-
-        const zoneAsset: WaterZoneAsset = {
-          kind: 'water-zone',
-          extentM: { spanXM: 512, spanZM: 512 },
-          tileSizeM: 16,
-          tessellationFactor: 8,
-          lodScale: 1,
-          waterInfo: {
-            resolution: { widthPx: 256, heightPx: 256 },
-            format: 'rgba16f',
-            blurRadius: 0,
-            localTessellation: true,
-          },
-          farExtentM: { spanXM: 16384, spanZM: 16384 },
-        };
-        const zoneHandle = assets.create(zoneAsset as never).unwrap();
-
-        const mkPt = (inputKey: number, x: number, z: number) => ({
-          inputKey,
-          interpolationMode: 'linear' as const,
-          rotationQuat: [0, 0, 0, 1] as const,
-          positionM: [x, 0, z] as const,
-          arriveTangentM: [0, 0, 0] as const,
-          leaveTangentM: [0, 0, 0] as const,
-          up: [0, 1, 0] as const,
-          rollAngle: 0,
-          angleUnit: 'degrees' as const,
-          widthM: 8,
-          depthM: 0.8,
-          velocityMPerSec: 0,
-          audioIntensity: 0,
-        });
-        const oceanAsset: WaterBodyAsset = {
-          kind: 'water-body',
-          type: 'ocean',
-          baseHeightM: 0,
-          overlapPriority: 0,
-          maxWaveHeightM: 0.25,
-          spline: {
-            closed: true,
-            points: [mkPt(0, -32, -32), mkPt(1, 32, -32), mkPt(2, 32, 32), mkPt(3, -32, 32)],
-            interpolationVersion: 'water-spline/2',
-          },
-          surfaceMaterialGuid: family.guids.ocean,
-          flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-          collision: { type: 'none', enabled: false },
-          queryFootprint: [
-            [-32, -32],
-            [32, -32],
-            [32, 32],
-            [-32, 32],
-          ],
-          oceanExtentM: [64, 64],
-          oceanCenterM: [0, 0],
-          fixedWaterDepthM: 0.8,
-        };
-        const bodyHandle = assets.create(oceanAsset as never).unwrap();
 
         world
           .spawn(
@@ -278,6 +259,8 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
           .unwrap();
         propagateTransforms(world);
 
+        host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.1 }).unwrap();
+        host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.3 }).unwrap();
         host
           .renderWorld(world, {
             width: 64,
@@ -308,15 +291,13 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
       }
     };
 
-    // High red absorption (cyan/blue water) vs high blue absorption (amber/red water)
     const cyanRgb = await renderWithRootAbsorption([3.0, 0.05, 0.05]);
     const amberRgb = await renderWithRootAbsorption([0.05, 0.05, 3.0]);
-    // Flat family composition carries absorptionPerM into ocean: cyan has B >> R and amber has R >> B.
     expect(cyanRgb[2] - cyanRgb[0]).toBeGreaterThan(25);
     expect(amberRgb[0] - amberRgb[2]).toBeGreaterThan(25);
   }, 60_000);
 
-  it('Water: discards SLW fragments inside 3D OBB WaterExclusionVolume on Metal GPU', async () => {
+  it('Water: cuts out SLW ocean fragments inside island / 3D OBB WaterExclusionVolume on Metal GPU', async () => {
     const kernel = await createDawnKernel();
     const host = createWaterKernelHost(kernel, {
       headless: true,
@@ -328,26 +309,67 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
 
     try {
       const pkgId = definePackageId('01900000-0000-7000-8000-00000000aaab', 'water-obb-exclusion');
-      const family = buildWaterMaterialFamily(pkgId, 'material/water', {
-        absorptionPerM: [3.5, 0.05, 0.05],
-        scatteringPerM: [0.01, 0.01, 0.01],
-        foamAmount: 0.0,
-        surfaceCrestFoamAmount: 0.0,
+      const oceanMatGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'materials/ocean'));
+      const zoneGuid = AssetGuid.format(AssetGuid.derive(pkgId, 'water/zone'));
+      const oceanMat = toRuntimeSlwMaterialAsset('ocean', {
+        absorptionDistanceM: absorptionPerMToDistanceM([3.5, 0.05, 0.05]),
+        absorptionScale: 1.0,
+        scatteringScalePerM: 0.01,
+        enableWaves: 0.0,
+        enableOceanFoam: 0.0,
+        foamOpacity: 0.0,
       });
-      const rootRaw = family.outputs['material/water/root'];
-      if (!rootRaw) throw new Error('Missing root water material');
-      publishRuntimeAssets(assets, [
+
+      //  WaterBody (ocean) island cutout + WaterExclusionVolume covering left half (x in [-24, -0.5])
+      const { guidOf } = await publishStage2WaterPack(
+        assets,
+        pkgId,
         {
-          guid: family.guids.root,
-          asset: {
-            kind: 'material',
-            passes: [{ name: 'color', program: { module: 'forgeax::single-layer-water' } }],
-            parameters: rootRaw.parameters,
-            values: rootRaw.values,
-          } as unknown as MaterialAsset,
+          'water/zone': {
+            kind: 'water-zone',
+            extentM: { spanXM: 128, spanZM: 128 },
+            tileSizeM: 16,
+            tessellationFactor: 8,
+            lodScale: 1,
+            waterInfo: {
+              resolution: { widthPx: 256, heightPx: 256 },
+              format: 'rgba16f',
+              blurRadius: 0,
+              localTessellation: false,
+            },
+          },
+          'water/ocean': {
+            kind: 'water-body',
+            type: 'ocean',
+            zoneGuid,
+            baseHeightM: 0,
+            overlapPriority: 0,
+            surfaceMaterialGuid: oceanMatGuid,
+            flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
+            collision: { type: 'none', enabled: false },
+            queryFootprint: [
+              [-24, -24],
+              [-0.5, -24],
+              [-0.5, 24],
+              [-24, 24],
+            ],
+            spline: {
+              closed: true,
+              points: [
+                mkPt(0, -24, -24, 1.0),
+                mkPt(1, -0.5, -24, 1.0),
+                mkPt(2, -0.5, 24, 1.0),
+                mkPt(3, -24, 24, 1.0),
+              ],
+            },
+            oceanExtentM: [128, 128],
+            fixedWaterDepthM: 1.0,
+          },
         },
-      ]);
-      (await assets.load(family.guids.root, 'material')).unwrap();
+        [{ guid: oceanMatGuid, asset: oceanMat }],
+      );
+      const zoneHandle = runtimeAssetReference(assets, guidOf('water/zone'));
+      const bodyHandle = runtimeAssetReference(assets, guidOf('water/ocean'));
 
       const cols = 16;
       const rows = 16;
@@ -381,48 +403,6 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
         } as unknown as TerrainAsset)
         .unwrap();
 
-      const mkPt = (inputKey: number, x: number, z: number) => ({
-        inputKey,
-        interpolationMode: 'linear' as const,
-        rotationQuat: [0, 0, 0, 1] as const,
-        positionM: [x, 0, z] as const,
-        arriveTangentM: [0, 0, 0] as const,
-        leaveTangentM: [0, 0, 0] as const,
-        up: [0, 1, 0] as const,
-        rollAngle: 0,
-        angleUnit: 'degrees' as const,
-        widthM: 8,
-        depthM: 1.0,
-        velocityMPerSec: 0,
-        audioIntensity: 0,
-      });
-      const bodyHandle = assets
-        .create({
-          kind: 'water-body',
-          type: 'ocean',
-          baseHeightM: 0,
-          overlapPriority: 0,
-          maxWaveHeightM: 0.02,
-          spline: {
-            closed: true,
-            points: [mkPt(0, -32, -32), mkPt(1, 32, -32), mkPt(2, 32, 32), mkPt(3, -32, 32)],
-            interpolationVersion: 'water-spline/2',
-          },
-          surfaceMaterialGuid: family.guids.root,
-          flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-          collision: { type: 'none', enabled: false },
-          queryFootprint: [
-            [-32, -32],
-            [32, -32],
-            [32, 32],
-            [-32, 32],
-          ],
-          oceanExtentM: [64, 64],
-          oceanCenterM: [0, 0],
-          fixedWaterDepthM: 1.0,
-        } as WaterBodyAsset as never)
-        .unwrap();
-
       world
         .spawn(
           { component: Transform, data: { pos: [-30, 0, -30] } },
@@ -432,16 +412,23 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
       world
         .spawn(
           { component: Transform, data: { pos: [0, 0, 0] } },
+          { component: WaterZoneInstance, data: { zone: zoneHandle } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: [0, 0, 0] } },
           { component: WaterBodyInstance, data: { body: bodyHandle } },
         )
         .unwrap();
-      // Dry-dock OBB covering the entire left half (x in [-24, -0.5])
       world
         .spawn(
           { component: Transform, data: { pos: [-12.25, 0, 0] } },
           {
             component: WaterExclusionVolume,
             data: {
+              mode: WaterExclusionMode.removeListedBodiesFromExclusion,
+              waterBodies: [],
               centerM: new Float32Array([0, 0, 0]),
               halfExtentsM: new Float32Array([11.75, 4, 24]),
             },
@@ -486,6 +473,8 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
         .unwrap();
       propagateTransforms(world);
 
+      host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.1 }).unwrap();
+      host.renderWorld(world, { width: 64, height: 64, elapsedSeconds: 0.3 }).unwrap();
       host
         .renderWorld(world, {
           width: 64,
@@ -513,9 +502,7 @@ describe('Wave 1A P0 Ocean Island parity gates (Dawn Metal GPU)', () => {
           rightBlue += pixels[offset + 2] ?? 0;
         }
       }
-      // Left half (inside exclusion OBB) discards SLW -> neutral white sand (|B - R| < 12)
       expect(Math.abs(leftBlue / count - leftRed / count)).toBeLessThan(12);
-      // Right half (outside exclusion OBB) renders cyan SLW -> strong red absorption (B - R > 25)
       expect(rightBlue / count - rightRed / count).toBeGreaterThan(25);
     } finally {
       host.dispose();

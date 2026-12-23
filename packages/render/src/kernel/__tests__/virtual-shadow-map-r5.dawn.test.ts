@@ -992,7 +992,7 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
     };
 
     // Cold reference RGBA for the target pose after leftCaster shift
-    const renderColdRef = async (shiftX: number): Promise<Uint8Array> => {
+    const renderColdRef = async (shiftX: number, matchedLodBias = 0): Promise<Uint8Array> => {
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
       const scene = buildSimpleVsmWorld();
       const host = KernelRenderHost.create(kernel, {
@@ -1012,7 +1012,17 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
             width: 192,
             height: 128,
             renderPath: 'deferred',
-            virtualShadowMap: vsmDynOn,
+            virtualShadowMap:
+              matchedLodBias > 0
+                ? {
+                    ...vsmDynOn,
+                    dynamicBudget: { enabled: false },
+                    levelSelectionPolicy: {
+                      kind: 'radial-3d',
+                      resolutionLodBias: matchedLodBias,
+                    },
+                  }
+                : vsmDynOn,
             readbackTicketId: 950,
           })
           .unwrap();
@@ -1186,7 +1196,8 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
       expect(committedOwn?.committedSubmissionSerial).toBe(committedDiag.committedSubmissionSerial);
 
       // Single-view aborted batch with moved caster also preserves scene GPU upload vs independent cold reference
-      const coldRefSecondShift = await renderColdRef(-0.4);
+      const activeBiasBeforeRetry =
+        host.getVirtualShadowMapDiagnostics()?.dynamicBudget.currentLodBias ?? 0;
       scene.world
         .set(scene.leftCaster, Transform, { pos: [-0.4, 2.0, -7.5], scale: [1.4, 4.0, 1.4] })
         .unwrap();
@@ -1213,11 +1224,63 @@ describe.skipIf(SKIP_DAWN)('Virtual Shadow Map R5 Remediation (Real Dawn WebGPU)
         })
         .unwrap();
       await native.queue.onSubmittedWorkDone();
+      const retryBias =
+        host.getVirtualShadowMapDiagnostics()?.dynamicBudget.currentLodBias ??
+        activeBiasBeforeRetry;
+      const coldRefSecondShift = await renderColdRef(-0.4, retryBias);
       const singleAbortRetryPx = (await host.readbackTicket(952)).unwrap().pixels;
       const singleAbortDiff = compareRgba(singleAbortRetryPx, coldRefSecondShift);
       expect(singleAbortDiff.maxByteDiff).toBe(0);
       expect(singleAbortDiff.diffPixels).toBe(0);
 
+      expect(await native.popErrorScope()).toBeNull();
+    } finally {
+      host.dispose();
+      scene.assets.dispose();
+      kernel.dispose();
+    }
+  }, 60_000);
+
+  it('defaults virtualShadowMap: true to 3-level 64m/128m clipmap with 1024 pages and prevents foreground outer starvation on an 80m courtyard', async () => {
+    const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
+    const scene = buildSimpleVsmWorld({
+      lightDir: [0.52, -0.58, -0.63],
+      cameraPos: [0, 4.5, 4.0],
+      cameraTarget: [0, 1.0, -14.0],
+      shadowDistance: 110,
+    });
+    const host = KernelRenderHost.create(kernel, {
+      headless: true,
+      hdrFormat: 'rgba16float',
+      outputFormat: 'rgba8unorm',
+      autoSyncAssets: true,
+      autoSyncEcsFeatures: true,
+    }).unwrap();
+    native.pushErrorScope('validation');
+    try {
+      propagateTransforms(scene.world).unwrap();
+      host
+        .renderWorld(scene.world, {
+          width: 256,
+          height: 144,
+          renderPath: 'deferred',
+          virtualShadowMap: { enabled: true, attributionStats: true },
+          readbackTicketId: 990,
+        })
+        .unwrap();
+      await native.queue.onSubmittedWorkDone();
+      const diag = mustDefined(host.getVirtualShadowMapDiagnostics());
+      expect(diag.active).toBe(true);
+      expect(diag.clipmapLevels).toBe(3);
+      expect(diag.fullWidth).toBe(64);
+      expect(diag.middleFullWidth).toBe(128);
+      expect(diag.poolPages).toBe(1024);
+      expect(diag.maxRasterWindows).toBe(64);
+      const tel = mustDefined(await host.readVirtualShadowMapTelemetry());
+      expect(tel.unmappedPixels).toBe(0);
+      expect(tel.receiverPixels).toBeGreaterThan(1000);
+      const finePixels = tel.sampledNearPixels + tel.sampledMiddlePixels;
+      expect(finePixels / tel.receiverPixels).toBeGreaterThan(0.85);
       expect(await native.popErrorScope()).toBeNull();
     } finally {
       host.dispose();

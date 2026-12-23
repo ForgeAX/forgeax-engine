@@ -59,24 +59,7 @@ export interface RhiTimingOutput {
   readonly comparison?: ReplayComparison;
 }
 
-const indexList = { type: 'array', items: { type: 'integer', minimum: 0 } } as const;
-
-/** Timing knobs shared by the manifest and the CLI flag schema; `compare` is added per surface. */
-export const RHI_TIMING_OPTION_PROPERTIES = {
-  repeat: { type: 'integer', minimum: 1 },
-  warmup: { type: 'integer', minimum: 0 },
-  isolate: { type: 'boolean' },
-  skip: { type: 'string' },
-  skipPasses: indexList,
-  skipWorks: indexList,
-  restore: { type: 'string', enum: ['steady', 'reload'] },
-  pipelineDepth: { type: 'integer', minimum: 0 },
-  ciMs: { type: 'number', exclusiveMinimum: 0 },
-  maxRepeat: { type: 'integer', minimum: 1 },
-  timeoutMs: { type: 'integer', minimum: 1 },
-  maxGpuPercent: { type: 'number', exclusiveMinimum: 0 },
-  requireIdle: { type: 'boolean' },
-} as const;
+export { RHI_TIMING_OPTION_PROPERTIES } from './manifest.js';
 
 export const DEFAULT_TIMING_TIMEOUT_MS = 600_000;
 

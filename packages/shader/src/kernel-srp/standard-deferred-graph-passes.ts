@@ -1084,6 +1084,104 @@ export function addDeferredForwardOpaquePass(
   );
 }
 
+const PASS_ATTACHMENT_ID_DEFERRED_FORWARD_ONLY_GBUFFER = 15;
+
+/**
+ * Lightweight depth-equal GBuffer fill pass for Deferred Forward-Only lit opaque materials
+ * (Anisotropy, Sheen/Cloth, Iridescence, Hair, Eye, `clearcoatNormalTexture`, custom shaders)
+ * when Lumen HWRT is active. Writes base normal/albedo/specular/context (16–24 B/sample MRT,
+ * discarding unlit materials) so downstream `kernel.lumen-hwrt` in `after-opaque` computes full
+ * Screen Probe GI, Short-Range AO, and Reflections for Forward-Only surfaces without double-counting IBL.
+ */
+export function addDeferredForwardOnlyGbufferPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  mainDepth: KernelGraphTextureHandle,
+  dgbuf: DeferredGBufferTargets,
+  compact: boolean,
+  hasStencil: boolean,
+): Result<void, KernelError> {
+  if (dgbuf.context === undefined) return ok(undefined);
+  const depthHasStencil = hasStencil || depthFormatHasStencil(mainDepth.format);
+  const partition = createDeferredQueuePartition();
+  const colorAttachments = [
+    { target: dgbuf.normalPacked, loadOp: 'load' as const, storeOp: 'store' as const },
+    { target: dgbuf.specular, loadOp: 'load' as const, storeOp: 'store' as const },
+    { target: dgbuf.albedo, loadOp: 'load' as const, storeOp: 'store' as const },
+    { target: dgbuf.context, loadOp: 'load' as const, storeOp: 'store' as const },
+  ];
+  return builder.addRasterPass('standard-deferred-forward-only-gbuffer', {
+    when: (frame) =>
+      !frame.compositeOnly &&
+      frame.supportsScene4Bgl &&
+      !frame.skipScene4BglDraw &&
+      frame.lumenOpaqueIndirectActive === true,
+    colorAttachments,
+    depthAttachment: {
+      target: mainDepth,
+      loadOp: 'load',
+      storeOp: 'store',
+      ...(depthHasStencil
+        ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
+        : {}),
+    },
+    encode(pass, frame) {
+      const rigidShader = compact
+        ? frame.shaders.deferredForwardOnlyGbufferCompact
+        : frame.shaders.deferredForwardOnlyGbufferFull;
+      if (rigidShader === undefined || rigidShader === 0) return;
+      applyPassViewportScissor(pass, frame);
+      const mask = frame.camera.cullMask ?? 0xffff_ffff;
+      const drawQ = (qMin: number, qMax: number, shader: ShaderProgramId) => {
+        if (qMin > qMax || shader === 0) return;
+        pass.drawRenderers({
+          cullId: frame.mainCullId,
+          passTag: PASS_TAG_GBUFFER,
+          sortMode: SORT_MATERIAL_PSO,
+          drawFlags: DRAW_FLAG_INSTANCING,
+          queueMin: qMin,
+          queueMax: qMax,
+          layerMask: mask,
+          viewUniformOffset: frame.viewUniformOffset,
+          viewUniformLength: frame.viewUniformLength,
+          overrideShader: shader,
+          passAttachmentId: PASS_ATTACHMENT_ID_DEFERRED_FORWARD_ONLY_GBUFFER,
+        });
+      };
+      if (frame.unfoggedOpaque === true) {
+        drawQ(UNFOGGED_RIGID_CUSTOM_QUEUE, UNFOGGED_RIGID_CUSTOM_QUEUE, rigidShader);
+      }
+      drawQ(2346, 2348, rigidShader);
+      const emitUnexcluded = (rangeMin: number, rangeMax: number) => {
+        forEachUnexcludedQueueRange(
+          rangeMin,
+          rangeMax,
+          frame.customDeferredGbufferQueues,
+          () => true,
+          (qMin, qMax) => drawQ(qMin, qMax, rigidShader),
+        );
+      };
+      emitUnexcluded(2350, 2449);
+      emitUnexcluded(2491, 2500);
+      const fwdOnly = partition(frame).forwardOnly;
+      for (let i = 0; i < fwdOnly.length; i++) {
+        const entry = fwdOnly[i];
+        if (entry !== undefined) drawQ(entry.queue, entry.queue, rigidShader);
+      }
+      if (frame.skinnedObjectCount > 0) {
+        const skinnedShader = compact
+          ? frame.shaders.deferredForwardOnlyGbufferCompactSkinned
+          : frame.shaders.deferredForwardOnlyGbufferFullSkinned;
+        if (skinnedShader !== undefined && skinnedShader !== 0) {
+          if (frame.unfoggedOpaque === true) {
+            drawQ(UNFOGGED_SKINNED_CUSTOM_QUEUE, UNFOGGED_SKINNED_CUSTOM_QUEUE, skinnedShader);
+          }
+          drawQ(2488, 2489, skinnedShader);
+        }
+      }
+    },
+  });
+}
+
 function encodeDeferredSceneDataDraws(
   pass: KernelGraphRasterEncoder,
   frame: KernelStandardPipelineFrame,

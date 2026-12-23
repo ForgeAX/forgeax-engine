@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { WaterZoneAsset } from '../contracts.js';
-import type { WaterZoneSnapshot } from '../system.js';
+import { WaterZoneRebuildFlags, type WaterZoneSnapshot } from '../system.js';
+import { validateWaterAsset } from '../validate.js';
 import { createWaterZoneViewWindow } from '../zone-view-window.js';
 
 const asset: WaterZoneAsset = {
@@ -16,70 +17,59 @@ const asset: WaterZoneAsset = {
     localTessellation: true,
   },
 };
+
 const zone = (local = true, scale = 1): WaterZoneSnapshot => ({
   guid: 'zone',
+  waterZoneIndex: 0,
   generation: 1,
+  meshGeneration: 1,
+  waterInfoGeneration: 1,
   asset: { ...asset, waterInfo: { ...asset.waterInfo, localTessellation: local } },
   worldMatrixM: [scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, 1, 2, 4, 1],
+  boundsXZ: { minM: [-37, -21], maxM: [39, 29] },
+  rebuildFlags: WaterZoneRebuildFlags.None,
+  needsWaterInfoRebuild: false,
+  needsWaterMeshRebuild: false,
 });
 
 describe('shared Zone view window', () => {
-  it('keeps the opt-in far boundary near the observer across repeated forward and reverse recenters', () => {
-    const source = zone();
-    const following = {
-      ...source,
-      asset: {
-        ...source.asset,
-        farMeshBoundary: 'view-window' as const,
-        waterInfo: { ...source.asset.waterInfo, localExtentM: [2048, 100, 2048] as const },
-      },
-    };
-    let previous = createWaterZoneViewWindow(following, 'main', [0, 4, 0], 1);
-    let recenters = 0;
-    for (const x of [2, 4, 8, 16, 24, 16, 8, 0, -8]) {
-      const next = createWaterZoneViewWindow(following, 'main', [x, 4, 0], 1, previous);
-      if (next !== previous) recenters++;
-      expect(Math.abs(next.centerXZ[0] - x)).toBeLessThanOrEqual(source.asset.tileSizeM);
-      previous = next;
-    }
-    expect(recenters).toBeGreaterThanOrEqual(4);
-  });
-  it('uses the local default diameter and horizontal hysteresis while storing a snapped XYZ center', () => {
+  it('uses the local default diameter and horizontal hysteresis while storing a single-GridSnapped XZ center', () => {
     const source = zone();
     const first = createWaterZoneViewWindow(source, 'main', [1, 5, 4], 1);
-    expect(first.centerM).toEqual([0, 6, 3]);
+    expect(first.centerXZ).toEqual([0, 3]);
+    expect(first.quadTreeCenterXZ).toEqual([0, 3]);
     expect(first.extentXZ).toEqual([512, 512]);
-    expect(first.updateHalfExtentXZ).toEqual([106, 106]);
-    expect(first.resolution).toEqual([256, 256]);
+    expect(first.updateBoundsXZ).toEqual({ minM: [-106, -103], maxM: [106, 109] });
+    expect(first.extentInTilesXZ).toEqual([128, 128]);
     expect(createWaterZoneViewWindow(source, 'main', [105.99, 500, 3], 1, first)).toBe(first);
     const moved = createWaterZoneViewWindow(source, 'main', [106, 500, 3], 1, first);
     expect(moved).not.toBe(first);
-    expect(moved.centerM).toEqual([105, 501, 3]);
+    expect(moved.centerXZ).toEqual([105, 3]);
     expect(createWaterZoneViewWindow(source, 'main', [0, 6, 3], 2, first)).not.toBe(first);
   });
 
   it('scales the diameter while retaining the world tile size and update margin', () => {
     const source = zone(true, 2);
     const window = createWaterZoneViewWindow(source, 'main', [4, 5, 7], 1);
-    expect(window.centerM).toEqual([3, 6, 6]);
+    expect(window.centerXZ).toEqual([3, 6]);
     expect(window.extentXZ).toEqual([1024, 1024]);
-    expect(window.updateHalfExtentXZ).toEqual([362, 362]);
-    expect(window.resolution).toEqual([512, 512]);
-    expect(window.meshExtentXZ).toEqual([1536, 1536]);
+    expect(window.updateBoundsXZ).toEqual({ minM: [-359, -356], maxM: [365, 368] });
+    expect(window.extentInTilesXZ).toEqual([256, 256]);
+    expect(window.effectiveTileSizeM * window.extentInTilesXZ[0] * 2).toBe(1536);
   });
 
-  it('keeps global WaterInfo centered on the actor and independently snaps the mesh center', () => {
+  it('keeps global WaterInfo centered on the actor and independently snaps quadTreeCenterXZ', () => {
     const source = zone(false);
     const window = createWaterZoneViewWindow(source, 'main', [30, 10, 40], 1);
-    expect(window.centerM).toEqual([1, 2, 4]);
+    expect(window.centerXZ).toEqual([1, 4]);
+    expect(window.quadTreeCenterXZ).toEqual([0, 3]);
     expect(window.extentXZ).toEqual([76, 50]);
-    expect(window.resolution).toEqual([32, 16]);
-    expect(window.meshOriginXZ).toEqual([-48, -21]);
-    expect(window.meshExtentXZ).toEqual([96, 48]);
+    expect(window.extentInTilesXZ).toEqual([16, 8]);
+    expect(window.updateBoundsXZ).toBeUndefined();
     expect(createWaterZoneViewWindow(source, 'main', [500, 100, 500], 1, window)).toBe(window);
   });
 
-  it('uses each authored horizontal local diameter and clamps only the update half extent', () => {
+  it('uses each authored horizontal local diameter and clamps update half-extents to 0.01m', () => {
     const source = zone();
     const configured = {
       ...source,
@@ -90,11 +80,11 @@ describe('shared Zone view window', () => {
     };
     const window = createWaterZoneViewWindow(configured, 'main', [0, 0, 0], 1);
     expect(window.extentXZ).toEqual([76, 50]);
-    expect(window.updateHalfExtentXZ).toEqual([0.01, 0.01]);
-    expect(window.resolution).toEqual([32, 16]);
+    expect(window.updateBoundsXZ).toEqual({ minM: [-0.01, -0.01], maxM: [0.01, 0.01] });
+    expect(window.extentInTilesXZ).toEqual([16, 8]);
   });
 
-  it('truncates positive fractional tile counts before pow2, with zero rounding to one half tile', () => {
+  it('truncates positive fractional half-extent tile counts before pow2, with zero clamping to 1 half-tile', () => {
     const source = zone();
     const window = (x: number, z: number) =>
       createWaterZoneViewWindow(
@@ -109,7 +99,15 @@ describe('shared Zone view window', () => {
         [0, 0, 0],
         1,
       );
-    expect(window(48.2, 76).resolution).toEqual([16, 32]);
-    expect(window(1, 2).resolution).toEqual([2, 2]);
+    expect(window(48.2, 76).extentInTilesXZ).toEqual([8, 16]);
+    expect(window(1, 2).extentInTilesXZ).toEqual([1, 1]);
+  });
+
+  it('rejects deprecated farMeshBoundary fields on WaterZone assets', () => {
+    expect(validateWaterAsset(asset).ok).toBe(true);
+    expect(
+      validateWaterAsset({ ...asset, farMeshBoundary: 'view-window' } as unknown as WaterZoneAsset)
+        .ok,
+    ).toBe(false);
   });
 });

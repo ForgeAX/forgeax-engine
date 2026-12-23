@@ -26,6 +26,7 @@ if (rawArgs[0] === '--__forgeax-backend') {
       const { runLiveDevDaemon } = await import('./live-dev.js');
       await runLiveDevDaemon(root, port, undefined, {
         snapshot: rawArgs[3] === 'snapshot',
+        dedicatedProcess: rawArgs[3] !== 'snapshot',
         signal: lifetime.signal,
       });
     } finally {
@@ -111,8 +112,14 @@ if (rawArgs[0] === '--__forgeax-backend') {
   await new Promise<void>((resolveFlush) => process.stderr.write('', () => resolveFlush()));
   process.exit();
 } else {
-  const { runUnifiedCli } = await import('./unified-cli.js');
-  const result = await runUnifiedCli(rawArgs, { presentation: 'compact' });
+  const { detectFastPathCommand, runFastPathCli } = await import('./cli-fast-path.js');
+  const fastResult =
+    detectFastPathCommand(rawArgs) !== undefined
+      ? await runFastPathCli(rawArgs, { presentation: 'compact' })
+      : undefined;
+  const result =
+    fastResult ??
+    (await (await import('./unified-cli.js')).runUnifiedCli(rawArgs, { presentation: 'compact' }));
   const jsonFlag = [...rawArgs]
     .reverse()
     .find((arg) => arg === '--json' || arg.startsWith('--json='));

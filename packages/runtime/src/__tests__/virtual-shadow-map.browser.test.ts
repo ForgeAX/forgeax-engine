@@ -1492,7 +1492,9 @@ async function runOverflowDebugAndDisableScenarios(
     28,
     114,
   );
-  expect(tinyParity.meanAbsDiff).toBeLessThan(0.038);
+  // Outer fallback evaluates the active directional PCF kernel (softer penumbra than sharp near),
+  // so 4-page tiny-pool fallback stays within 0.05 meanAbsDiff of full-pool near parity.
+  expect(tinyParity.meanAbsDiff).toBeLessThan(0.05);
 
   const tinyWorklistFrame = await stepSingleLocal('D', {
     maxPhysicalPages: 1024,

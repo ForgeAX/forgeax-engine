@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   type EngineShaderSource,
   SURFACE_SLOT_MODULE,
@@ -17,8 +18,6 @@ import {
   assertMaterialAsset,
   type MaterialProgram,
   type ShaderProgramContract,
-  WATER_DEFORMATION_INPUTS,
-  WATER_DEFORMATION_VERSION,
 } from '@forgeax/engine-types';
 
 const DEFINE_IMPORT_PATH_RE = /^\s*#define_import_path\s+([A-Za-z0-9_.:-]+)/m;
@@ -84,6 +83,68 @@ function engineShaderSrcDir(): string {
     dirname(createRequire(import.meta.url).resolve('@forgeax/engine-shader/package.json')),
     'src',
   );
+}
+
+function findSiblingWaterPackageShadersDir(containerDir: string): string | undefined {
+  try {
+    for (const entry of readdirSync(containerDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const pkgJson = resolve(containerDir, entry.name, 'package.json');
+      if (!existsSync(pkgJson)) continue;
+      const parsed = JSON.parse(readFileSync(pkgJson, 'utf8')) as { readonly name?: unknown };
+      if (parsed.name !== '@forgeax/engine-water') continue;
+      const shaders = resolve(containerDir, entry.name, 'src', 'shaders');
+      if (existsSync(shaders)) return shaders;
+    }
+  } catch {
+    // Ignore unreadable container directories.
+  }
+  return undefined;
+}
+
+function findWaterShadersFromAncestors(startDir: string): string | undefined {
+  let current = resolve(startDir);
+  while (true) {
+    const candidate = resolve(current, 'packages', 'water', 'src', 'shaders');
+    if (existsSync(candidate)) return candidate;
+    const manifest = resolve(current, 'package.json');
+    if (existsSync(manifest)) {
+      try {
+        const pkg = createRequire(manifest).resolve('@forgeax/engine-water/package.json');
+        return resolve(dirname(pkg), 'src', 'shaders');
+      } catch {
+        try {
+          const enginePkg = createRequire(manifest).resolve('@forgeax/engine/package.json');
+          const pkg = createRequire(enginePkg).resolve('@forgeax/engine-water/package.json');
+          return resolve(dirname(pkg), 'src', 'shaders');
+        } catch {
+          // Keep climbing ancestors.
+        }
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+/** UE 5.8 WaterModule.cpp:21 `AddShaderSourceDirectoryMapping("/Plugin/Water", PluginShaderDir)` equivalent. */
+export function waterShaderSrcDir(): string {
+  const req = createRequire(import.meta.url);
+  try {
+    return resolve(dirname(req.resolve('@forgeax/engine-water/package.json')), 'src', 'shaders');
+  } catch {
+    const shaderSrc = engineShaderSrcDir();
+    const sibling = resolve(shaderSrc, '..', '..', 'water', 'src', 'shaders');
+    if (existsSync(sibling)) return sibling;
+    const snapShaders = findSiblingWaterPackageShadersDir(resolve(shaderSrc, '..', '..'));
+    if (snapShaders !== undefined) return snapShaders;
+    const fromModule = findWaterShadersFromAncestors(dirname(fileURLToPath(import.meta.url)));
+    if (fromModule !== undefined) return fromModule;
+    const fromCwd = findWaterShadersFromAncestors(process.cwd());
+    if (fromCwd !== undefined) return fromCwd;
+    return sibling;
+  }
 }
 
 const ATMOSPHERE_DEFINES = { ATMOSPHERE_UTILITY_SHADOWS: true } as const;
@@ -179,14 +240,8 @@ const ENGINE_IMPORT_FILES = {
   'forgeax_material::alpha_hash': 'alpha-hash.wgsl',
   'forgeax_material::oit': 'oit.wgsl',
   'forgeax_material::surface_v1': 'surface_v1.wgsl',
-  'forgeax_material::water_waves': 'water-waves.wgsl',
-  'forgeax_material::water_deformation_default': 'water-deformation-default.wgsl',
-  'forgeax_material::water_deformation_input': 'water-deformation-input.wgsl',
   'forgeax_material::single_layer_water_surface_v1': 'single-layer-water-surface_v1.wgsl',
   'forgeax_material::default_single_layer_water_surface': 'default_single_layer_water_surface.wgsl',
-  'forgeax_material::water_surface': 'water-surface.wgsl',
-  'forgeax_material::water_fluid': 'water-fluid.wgsl',
-  'forgeax_material::water_underwater': 'water-underwater.wgsl',
   'forgeax_material::single_layer_medium_surface_v1': 'single-layer-medium-surface_v1.wgsl',
   'forgeax_material::default_single_layer_medium_surface':
     'default_single_layer_medium_surface.wgsl',
@@ -195,6 +250,14 @@ const ENGINE_IMPORT_FILES = {
   'forgeax_material::standard_raster_surface': 'material/standard-raster-surface.wgsl',
   'forgeax_material::standard_surface_maps': 'material/standard-surface-maps.wgsl',
   'forgeax_material::surface_sampling': 'surface-sampling.wgsl',
+} as const;
+
+const WATER_PLUGIN_IMPORT_FILES = {
+  'forgeax_material::water_waves': 'water-waves.wgsl',
+  'forgeax_material::water_deformation_input': 'water-deformation-input.wgsl',
+  'forgeax_material::water_fluid': 'water-fluid.wgsl',
+  'forgeax_material::water_underwater': 'water-underwater.wgsl',
+  'forgeax_material::water_info_raster_water': 'water-info/stream-raster.wgsl',
 } as const;
 
 export async function loadCloudDensityModules(readText = readShaderText) {
@@ -233,26 +296,37 @@ export async function loadCloudRendererModules(readText = readShaderText) {
 /** Load canonical Engine shader entries and their import closure. */
 export async function loadEngineShaderEntries(readText = readShaderText) {
   const srcDir = engineShaderSrcDir();
+  const waterSrcDir = waterShaderSrcDir();
   const sourceReads = new Map<string, Promise<string>>();
-  const readSource = (fileName: string): Promise<string> => {
-    let source = sourceReads.get(fileName);
+  const readSourceFrom = (baseDir: string, fileName: string): Promise<string> => {
+    const fullPath = resolve(baseDir, fileName);
+    let source = sourceReads.get(fullPath);
     if (source === undefined) {
-      source = readText(resolve(srcDir, fileName));
-      sourceReads.set(fileName, source);
+      source = readText(fullPath);
+      sourceReads.set(fullPath, source);
     }
     return source;
   };
-  const readEntry = (
+  const readSource = (fileName: string): Promise<string> => readSourceFrom(srcDir, fileName);
+  const readWaterSource = (fileName: string): Promise<string> =>
+    readSourceFrom(waterSrcDir, fileName);
+  const readEntryFrom = (
+    baseDir: string,
     fileName: string,
     reservedIdentifier?: string,
     defines?: Readonly<Record<string, boolean>>,
   ): Promise<EngineShaderFile> =>
-    readSource(fileName).then((source) => ({
-      id: resolve(srcDir, fileName),
+    readSourceFrom(baseDir, fileName).then((source) => ({
+      id: resolve(baseDir, fileName),
       source,
       ...(defines === undefined ? {} : { defines }),
       ...(reservedIdentifier === undefined ? {} : { reservedIdentifier }),
     }));
+  const readEntry = (
+    fileName: string,
+    reservedIdentifier?: string,
+    defines?: Readonly<Record<string, boolean>>,
+  ): Promise<EngineShaderFile> => readEntryFrom(srcDir, fileName, reservedIdentifier, defines);
   // A package snapshot may contain standalone entries or the compact family.
   // Read the physical roster once so explicit standalone variants keep precedence.
   const physicalFiles = await readdir(srcDir);
@@ -261,7 +335,7 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     const hasTemplate = physicalFiles.includes(template);
     return async (name: string, reservedIdentifier?: string): Promise<EngineShaderFile> => {
       if (hasTemplate && (name === template || !physicalFiles.includes(name))) {
-        variants ??= readSource(template).then(
+        variants ??= readSourceFrom(srcDir, template).then(
           (source) => stockShaderVariants(template, source),
           (cause: unknown) => {
             if ((cause as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return undefined;
@@ -277,25 +351,11 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
           };
         }
       }
-      return readEntry(name, reservedIdentifier);
+      return readEntryFrom(srcDir, name, reservedIdentifier);
     };
   };
   const readStandardPbr = readFamily('default-standard-pbr.wgsl');
-  const readWaterInfo = readFamily('water-info-raster.wgsl');
   const readDepthOfField = readFamily('depth-of-field.wgsl');
-  const waterInfoRaster = async (
-    pass: 'water' | 'ground' | 'dilation',
-  ): Promise<EngineShaderFile> => {
-    const name = `water-info-raster-${pass}`;
-    const file = await readWaterInfo(`${name}.wgsl`);
-    const module = extractDefineImportPath(file.source);
-    if (module === undefined) throw new Error(`Missing module identifier in ${file.id}`);
-    return {
-      ...file,
-      reservedIdentifier: `forgeax::${name}`,
-      program: { module, bindings: 'group-0' },
-    };
-  };
   const readFragmentEntry = (fileName: string, identifier: string): Promise<EngineShaderFile> =>
     readEntry(fileName, identifier, { PORTABLE_FRAGMENT: true }).then((file) => ({
       ...file,
@@ -372,43 +432,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     ),
     defaultStandardPbrSkin: readStandardPbr('default-standard-pbr-skin.wgsl', 'forgeax::pbr-skin'),
     singleLayerMedium: readEntry('single-layer-medium.wgsl', 'forgeax::single-layer-medium'),
-    singleLayerWater: readEntry('single-layer-water.wgsl', 'forgeax::single-layer-water', {
-      WATER_WAVES_AVAILABLE: true,
-      MATERIAL_WATER_DEFORMATION_AVAILABLE: true,
-      WATER_ENABLE_WAVES: true,
-      WATER_USE_INFO: true,
-      WATER_USE_BAKED_SIMULATION: false,
-      WATER_USE_FIXED_VELOCITY: false,
-      WATER_USE_FIXED_HEIGHT: false,
-      WATER_USE_FIXED_DEPTH: false,
-      WATER_BAKED_HEIGHT_DEPTH_AVAILABLE: false,
-      WATER_HEIGHT_MAPPING_AVAILABLE: true,
-      WATER_USE_REFRACTION: true,
-      WATER_USE_REFLECTIONS: true,
-      WATER_USE_SSR: true,
-    }).then((file) => ({
-      ...file,
-      surfaceModel: 'single-layer-water' as const,
-      surfaceModule: 'forgeax_material::default_single_layer_water_surface',
-      deformation: {
-        module: 'forgeax_material::water_deformation_default',
-        version: WATER_DEFORMATION_VERSION,
-        inputs: WATER_DEFORMATION_INPUTS,
-      },
-    })),
-    waterInfoRasterWater: waterInfoRaster('water'),
-    waterMeshRaster: readEntry('water-mesh-raster.wgsl', 'forgeax::water-mesh-raster').then(
-      (file) => ({
-        ...file,
-        program: { module: 'forgeax_material::water_mesh_raster', bindings: 'group-0' as const },
-      }),
-    ),
-    waterMeshPrecise: readEntry('water-mesh-precise.wgsl', 'forgeax::water-mesh-precise'),
-    waterMeshPreciseMsaa: readEntry('water-mesh-precise.wgsl', 'forgeax::water-mesh-precise-msaa', {
-      WATER_PRECISE_MSAA: true,
-    }).then((file) => ({ ...file, id: `${file.id}#msaa` })),
-    waterInfoRasterGround: waterInfoRaster('ground'),
-    waterInfoRasterDilation: waterInfoRaster('dilation'),
     unlit: readEntry('unlit.wgsl', 'forgeax::default-unlit'),
     standardClusterLayoutProbe: readEntry('standard-cluster-layout-probe.wgsl', undefined, {
       STORAGE_BUFFER_AVAILABLE: true,
@@ -518,6 +541,18 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     ...(Object.fromEntries(
       Object.entries(ENGINE_IMPORT_FILES).map(([mod, file]) => [mod, readSource(file)]),
     ) as { [K in keyof typeof ENGINE_IMPORT_FILES]: Promise<string> }),
+    ...(readText !== readShaderText || existsSync(waterSrcDir)
+      ? (Object.fromEntries(
+          Object.entries(WATER_PLUGIN_IMPORT_FILES).map(([mod, file]) => [
+            mod,
+            readWaterSource(file).then((source) =>
+              extractDefineImportPath(source) === undefined
+                ? `#define_import_path ${mod}\n${source}`
+                : source,
+            ),
+          ]),
+        ) as { [K in keyof typeof WATER_PLUGIN_IMPORT_FILES]: Promise<string> })
+      : ({} as { [K in keyof typeof WATER_PLUGIN_IMPORT_FILES]: Promise<string> })),
     'forgeax_cloud::layer': entries.cloudLayer.then((file) => file.source),
     'forgeax_cloud::coordinates': density.then(
       ({ imports }) => imports['forgeax_cloud::coordinates'],

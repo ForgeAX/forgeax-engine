@@ -26,6 +26,9 @@ fn finalize_forward_output(
   if (!skip_fog && (is_transparent || !external_opaque_fog)) {
     fogged = apply_view_fog(air, world_pos, is_additive);
   }
+  if (!skip_fog && is_transparent) {
+    fogged = apply_volumetric_fog_3d(fogged, pixel_pos, world_pos, is_additive);
+  }
   let safe_hdr = select(kernel_sanitize_hdr(fogged), kernel_sanitize_signed_hdr(fogged), signed_hdr);
   let direct_premul_mask = select(direct_flags, direct_flags & ~4u, is_transparent && !is_premul);
   let direct_params = vec4<f32>(

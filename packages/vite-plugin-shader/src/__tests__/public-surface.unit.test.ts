@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   admitShaderTemplateManifest,
-  createMaterialProgramArtifactReceipt,
   findVariantByDefines,
   LIGHT_TEXTURE_RESAMPLE_COMPUTE_IDENTIFIER,
   LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
@@ -61,24 +60,7 @@ const engineMaterialIdentifiers = [
   'forgeax::default-shadow-caster',
   'forgeax::default-unlit',
   ...resamplingPrograms.map(({ identifier }) => identifier),
-  'forgeax::water-info-raster-water',
-  'forgeax::water-info-raster-ground',
-  'forgeax::water-info-raster-dilation',
-  'forgeax::water-mesh-raster',
-  'forgeax::water-mesh-precise',
-  'forgeax::water-mesh-precise-msaa',
 ];
-
-const waterInfoIdentifiers = new Set([
-  'forgeax::water-info-raster-water',
-  'forgeax::water-info-raster-ground',
-  'forgeax::water-info-raster-dilation',
-  'forgeax::water-mesh-raster',
-]);
-const waterInfoReceipt = {
-  ...createMaterialProgramArtifactReceipt({ schema: [], directEntry: 'vs_main', vertexInputs: [] }),
-  bindings: 'group-0' as const,
-};
 
 const materialShaders = engineMaterialIdentifiers.map((identifier, index) => {
   const program = resamplingPrograms.find((candidate) => candidate.identifier === identifier);
@@ -92,7 +74,6 @@ const materialShaders = engineMaterialIdentifiers.map((identifier, index) => {
     composedWgsl: `// ${identifier}`,
     paramSchema: '[]',
     variants: [],
-    ...(waterInfoIdentifiers.has(identifier) ? { receipt: waterInfoReceipt } : {}),
   };
 });
 
@@ -120,18 +101,7 @@ const resamplingEntries = resamplingPrograms.map((program) => {
   };
 });
 
-const waterEntries = materialShaders
-  .filter((row) => row.identifier.startsWith('forgeax::water-'))
-  .map((row) => ({
-    hash: row.hash,
-    identifier: row.identifier,
-    wgsl: row.composedWgsl,
-    bindings: '[]',
-    compilerProfile: row.compilerProfile,
-    reflection: row.reflection,
-    entryPoints: row.entryPoints,
-  }));
-const sharedEntries = [sharedEntry, ...resamplingEntries, ...waterEntries];
+const sharedEntries = [sharedEntry, ...resamplingEntries];
 
 async function readProductionTemplates(pointShadows = false) {
   const wire = await buildEngineShaderTemplateManifest({ pointShadows });
@@ -418,11 +388,6 @@ describe('vite-plugin-shader public engine input surface', () => {
             glsl: '',
             sourceDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
           })),
-          ...waterEntries.map((entry) => ({
-            ...entry,
-            glsl: '',
-            sourceDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-          })),
         ]);
         expect(manifest.materialShaders.map((entry) => entry.identifier)).toEqual([
           'forgeax::default-standard-pbr',
@@ -431,12 +396,6 @@ describe('vite-plugin-shader public engine input surface', () => {
           'forgeax::default-unlit',
           LIGHT_TEXTURE_RESAMPLE_COMPUTE_IDENTIFIER,
           LIGHT_TEXTURE_RESAMPLE_FRAGMENT_IDENTIFIER,
-          'forgeax::water-info-raster-water',
-          'forgeax::water-info-raster-ground',
-          'forgeax::water-info-raster-dilation',
-          'forgeax::water-mesh-raster',
-          'forgeax::water-mesh-precise',
-          'forgeax::water-mesh-precise-msaa',
         ]);
         for (const entry of manifest.materialShaders) {
           expect(entry.hash).toMatch(/^[a-f0-9]{8}$/);
@@ -472,7 +431,7 @@ describe('vite-plugin-shader public engine input surface', () => {
         );
         expect(custom?.composedWgsl).toContain('textureSample');
         expect(custom?.variants.length).toBeGreaterThan(0);
-        expect(manifest.materialShaders).toHaveLength(12);
+        expect(manifest.materialShaders).toHaveLength(6);
         await expect(
           buildEngineShaderManifest({
             workspaceRoot: root,

@@ -1,6 +1,11 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { readRenderArrayView } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
+import {
+  resolveDirectionalDirection,
+  writeKernelPoseMatrixAt,
+} from '@forgeax/engine-render-kernel';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, SampledTextureAsset } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { DirectionalLight } from '../components/index';
@@ -282,17 +287,37 @@ function readCloudSun(world: World): EntityHandle | undefined {
   if (query.ok) for (const row of query.value) return row.entity;
   return undefined;
 }
+function resolveCloudSunDirectionToLight(
+  world: World,
+  sun: EntityHandle,
+): [number, number, number] {
+  const read = world[worldRead];
+  const rawDirection = [0, 1, 2].map(
+    (index) => read.getArrayElement(sun, DirectionalLight, 'direction', index) as number,
+  );
+  const gt = world.get(sun, GlobalTransform);
+  const tr = world.get(sun, Transform);
+  let sunWorldMat: Float32Array | undefined;
+  if (gt.ok || tr.ok) {
+    sunWorldMat = new Float32Array(16);
+    writeKernelPoseMatrixAt(
+      gt.ok ? gt.value : undefined,
+      tr.ok ? tr.value : undefined,
+      sunWorldMat,
+      0,
+    );
+  }
+  const resolvedDir = resolveDirectionalDirection(rawDirection, sunWorldMat);
+  return [-resolvedDir[0], -resolvedDir[1], -resolvedDir[2]];
+}
 function extractCloudShadow(
   world: World,
   field: ReadCloudField,
 ): Result<CloudShadowSettings, CloudLayerError> {
-  const read = world[worldRead];
   const sun = readCloudSun(world);
   if (sun === undefined)
     return invalidCloudInput('sun', sun, 'an authored primary DirectionalLight for cloud lighting');
-  const directionToLight = [0, 1, 2].map(
-    (index) => -(read.getArrayElement(sun, DirectionalLight, 'direction', index) as number),
-  ) as [number, number, number];
+  const directionToLight = resolveCloudSunDirectionToLight(world, sun);
   const mapSettings = {
     directionToLight,
     lightDistanceMeters: field('shadowLightDistanceMeters') as number,
@@ -764,13 +789,8 @@ function cachedCloudSunMatches(
 ): boolean {
   const sun = readCloudSun(world);
   if (sun === undefined || direction === undefined) return false;
-  const read = world[worldRead];
-  for (let axis = 0; axis < 3; axis++)
-    if (
-      -(read.getArrayElement(sun, DirectionalLight, 'direction', axis) as number) !==
-      direction[axis]
-    )
-      return false;
+  const resolved = resolveCloudSunDirectionToLight(world, sun);
+  for (let axis = 0; axis < 3; axis++) if (resolved[axis] !== direction[axis]) return false;
   return true;
 }
 function reuseCookedCloud(

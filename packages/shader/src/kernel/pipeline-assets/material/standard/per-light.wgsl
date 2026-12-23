@@ -19,6 +19,7 @@
     let kind = light.flags_meta.x;
     if (kind == 3u) { continue; }
     var l = vec3<f32>(0.0, 1.0, 0.0);
+    var to_l = vec3<f32>(0.0);
     var spec_l = l;
     var spec_energy = 1.0;
     var atten = 1.0;
@@ -29,7 +30,7 @@
         atten = screen_vis.r;
       }
     } else {
-      let to_l = light.position_range.xyz - in.world_pos;
+      to_l = light.position_range.xyz - in.world_pos;
       let dist_sq = dot(to_l, to_l);
       let rng = light.position_range.w;
       if (rng > 0.0 && dist_sq >= rng * rng) { continue; }

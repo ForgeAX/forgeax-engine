@@ -54,7 +54,7 @@ async function nativePackages(root: string, selected: string, nested = false): P
         );
     }
     for (const file of name === 'ui-blitz'
-      ? ['pkg/ui_blitz_bg.wasm', 'pkg/provenance.json', 'LICENSE']
+      ? ['LICENSE']
       : name === 'codec'
         ? ['pkg/basis_transcoder.wasm', 'dist/basis-native-factory.provenance.json']
         : name.startsWith('physics-')
@@ -192,7 +192,9 @@ it.each([
     const native = result.output.filter(
       (item) => item.type === 'asset' && item.fileName.startsWith('wasm/'),
     );
-    expect(native).toHaveLength(13);
+    expect(native).toHaveLength(11);
+    expect(native.map((asset) => asset.fileName)).toContain('wasm/ui.LICENSE');
+    expect(native.map((asset) => asset.fileName)).not.toContain('wasm/ui.wasm');
     for (const asset of native) {
       if (asset.type !== 'asset') throw new Error('Expected an asset');
       expect(Buffer.from(asset.source).toString(), asset.fileName).toMatch(

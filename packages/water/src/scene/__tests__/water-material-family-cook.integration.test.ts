@@ -7,37 +7,69 @@ import {
   type MaterialSourceCatalog,
   materialShaderSourceRoots,
 } from '@forgeax/engine-shader-compiler';
-import type { MaterialTable } from '@forgeax/engine-types';
+import type { MaterialAsset, MaterialTable } from '@forgeax/engine-types';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
-  buildWaterMaterialFamily,
-  WATER_MATERIAL_FAMILY_KEYS,
-  WATER_SURFACE_PARAMETERS,
-} from '../../index.js';
+  buildUnderwaterPostProcessMaterialAsset,
+  buildWaterInfoMaterialAsset,
+  WATER_CONTENT_MATERIAL_NAMES,
+  type WaterContentMaterialName,
+} from '../../content.js';
+import { createWaterMaterialFamilyClosure, WATER_MATERIAL_SOURCE_KEYS } from '../../index.js';
+import { WATER_UNDERWATER_WGSL } from '../../shaders/embedded.js';
 
 const packageId = PackageId.parse('019fc0e7-1000-7000-8000-000000000004');
 if (!packageId.ok) throw packageId.error;
-const family = buildWaterMaterialFamily(
-  packageId.value,
-  'material/water',
-  Object.fromEntries(
-    WATER_SURFACE_PARAMETERS.filter((parameter) => parameter.type.startsWith('texture')).map(
-      (parameter, index) => [
-        parameter.name,
-        AssetGuid.format(AssetGuid.derive(packageId.value, `texture/resource-${index}`)),
-      ],
-    ),
-  ),
-);
+const closure = createWaterMaterialFamilyClosure(packageId.value);
+const sourceKeyByBranch: Readonly<Record<WaterContentMaterialName, string>> = {
+  ocean: WATER_MATERIAL_SOURCE_KEYS.ocean,
+  lake: WATER_MATERIAL_SOURCE_KEYS.lake,
+  river: WATER_MATERIAL_SOURCE_KEYS.river,
+  custom: WATER_MATERIAL_SOURCE_KEYS.custom,
+  'river-to-lake-transition': WATER_MATERIAL_SOURCE_KEYS.riverToLakeTransition,
+  'river-to-ocean-transition': WATER_MATERIAL_SOURCE_KEYS.riverToOceanTransition,
+  'far-mesh': WATER_MATERIAL_SOURCE_KEYS.farMesh,
+  'water-info': 'material/water/water-info',
+  underwater: 'material/water/underwater',
+};
+
+const assetsByBranch: Readonly<Record<WaterContentMaterialName, MaterialAsset>> = {
+  ocean: closure.assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.ocean] as MaterialAsset,
+  lake: closure.assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.lake] as MaterialAsset,
+  river: closure.assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.river] as MaterialAsset,
+  custom: closure.assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.custom] as MaterialAsset,
+  'river-to-lake-transition': closure.assetsBySourceKey[
+    WATER_MATERIAL_SOURCE_KEYS.riverToLakeTransition
+  ] as MaterialAsset,
+  'river-to-ocean-transition': closure.assetsBySourceKey[
+    WATER_MATERIAL_SOURCE_KEYS.riverToOceanTransition
+  ] as MaterialAsset,
+  'far-mesh': closure.assetsBySourceKey[WATER_MATERIAL_SOURCE_KEYS.farMesh] as MaterialAsset,
+  'water-info': buildWaterInfoMaterialAsset(),
+  underwater: buildUnderwaterPostProcessMaterialAsset(),
+};
+
+const guidByBranch = Object.fromEntries(
+  WATER_CONTENT_MATERIAL_NAMES.map((name) => [
+    name,
+    AssetGuid.format(AssetGuid.derive(packageId.value, sourceKeyByBranch[name])),
+  ]),
+) as Readonly<Record<WaterContentMaterialName, string>>;
+
 const table: MaterialTable = Object.fromEntries(
-  WATER_MATERIAL_FAMILY_KEYS.map((key) => {
-    const asset = family.outputs[`material/water/${key}`];
-    if (asset === undefined) throw new Error(`Missing Water family fixture ${key}`);
-    return [family.guids[key], asset];
-  }),
+  WATER_CONTENT_MATERIAL_NAMES.map((name) => [guidByBranch[name], assetsByBranch[name]]),
 );
 const compile = createShaderProgramCompiler();
 let sources: MaterialSourceCatalog;
+
+const MATERIAL_COOK_BRANCH_KEYS: readonly WaterContentMaterialName[] = [
+  'river',
+  'lake',
+  'ocean',
+  'custom',
+  'river-to-lake-transition',
+  'river-to-ocean-transition',
+];
 
 beforeAll(async () => {
   const roots = materialShaderSourceRoots();
@@ -51,10 +83,10 @@ beforeAll(async () => {
 
 describe('stock Water material family native cooking', () => {
   it.each(
-    WATER_MATERIAL_FAMILY_KEYS,
-  )('compiles the fully textured %s branch with its inherited pass contract', async (key) => {
+    MATERIAL_COOK_BRANCH_KEYS,
+  )('compiles the fully textured %s branch with its pass contract', async (key) => {
     const cooked = await cookMaterialAsset(
-      { material: family.guids[key], table, sources },
+      { material: guidByBranch[key], table, sources },
       compile,
     );
     expect(
@@ -65,6 +97,7 @@ describe('stock Water material family native cooking', () => {
     expect(cooked.value.passes.length).toBeGreaterThan(0);
     for (const pass of cooked.value.passes) {
       if (cooked.value.resolved.asset.surface?.model === 'single-layer-water') {
+        expect(pass.pass).toBe('forward');
         expect(pass.sceneCompile, `${key}/${pass.pass}`).toBeDefined();
         expect(pass.abi.systemInputs).toEqual({ water: 'water-frame/3' });
       }
@@ -81,14 +114,20 @@ describe('stock Water material family native cooking', () => {
         );
       }
     }
-    if (['ocean', 'river-to-ocean', 'ocean-lod'].includes(key)) {
-      const forward = cooked.value.passes.find((pass) => pass.pass === 'forward');
-      expect(
-        forward?.compile.reflection.boundGlobals.some(
-          (binding) =>
-            binding.group === 1 && binding.name?.includes('waterVolumeNoiseTexture') === true,
-        ),
-      ).toBe(false);
-    }
   }, 30_000);
+
+  it('publishes flat far-distance SLW descriptor and compiles underwater post-process WGSL', async () => {
+    const far = assetsByBranch['far-mesh'];
+    expect(far.surface).toEqual({
+      model: 'single-layer-water',
+      module: 'forgeax_material::water_surface',
+    });
+    expect(far.passes?.map((p) => p.name)).toEqual(['forward']);
+
+    const underwater = assetsByBranch.underwater;
+    expect(underwater.domain).toBe('post-process');
+    expect(underwater.passes?.[0]?.program.module).toBe('forgeax_material::water_underwater');
+    const compiledUnderwater = await compile(WATER_UNDERWATER_WGSL);
+    expect(compiledUnderwater.ok).toBe(true);
+  });
 });

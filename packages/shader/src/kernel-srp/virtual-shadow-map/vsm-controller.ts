@@ -33,12 +33,17 @@ import { RENDER_STATE_FRONT_FACE_CW } from '../kernel-primitives.js';
 import {
   OBJ_FLAG_CAST_SHADOW,
   OBJ_FLAG_MASKED,
+  OBJ_FLAG_STATIC,
   OBJ_FLAG_TRANSPARENT,
   OBJ_FLAG_VISIBLE,
 } from '../scene-delta.js';
 import type { ChangedShadowBoundsTracker } from '../shadow-cache.js';
 import { resolveStandardShadowBiases } from '../standard-renderer-helpers.js';
-import type { CachedMaterialRecord, CachedMeshRecord } from '../standard-renderer-resources.js';
+import type {
+  CachedCustomShaderRecord,
+  CachedMaterialRecord,
+  CachedMeshRecord,
+} from '../standard-renderer-resources.js';
 import type {
   KernelResourceKey,
   KernelStandardCameraInput,
@@ -52,6 +57,14 @@ import {
   VsmDeferredBufferRetirementQueue,
   VsmDynamicBudgetFeedbackController,
 } from './vsm-budget-feedback.js';
+import { VsmCasterUpload, writeVsmRasterDrawUniform } from './vsm-caster-upload.js';
+import {
+  buildVsmCustomBindGroupLayouts,
+  buildVsmCustomMaskedAdapterWgsl,
+  canUseStandardVsmRasterForCustomShadow,
+  resolveVsmMeshRasterLayout,
+  resolveVsmShadowCullStateBits,
+} from './vsm-custom-raster.js';
 import {
   computeConservativeLightPageRect,
   computeNearLayerVsmProjection,
@@ -97,16 +110,26 @@ import {
   buildVsmDirectionalProjectionWgsl,
   buildVsmRasterMaskedWgsl,
   buildVsmRasterOpaqueWgsl,
-  packVsmRasterDrawUniform,
   VSM_COPY_PROJECTED_SHADOW_BGL,
   VSM_DEBUG_VIEWPORT_BGL,
   VSM_DIRECTIONAL_PROJECTION_BGL,
   VSM_RASTER_CLUSTER_GROUP1_BGL,
+  VSM_RASTER_DRAW_UNIFORM_BYTES,
   VSM_RASTER_DRAW_UNIFORM_STRIDE,
   VSM_RASTER_MASKED_GROUP1_BGL,
   VSM_RASTER_OPAQUE_GROUP1_BGL,
+  VSM_RASTER_REFERENCES_GROUP1_BGL,
   VSM_RASTER_SHARED_GROUP0_BGL,
+  VSM_RASTER_SKINNED_MASKED_GROUP1_BGL,
+  VSM_RASTER_SKINNED_OPAQUE_GROUP1_BGL,
 } from './vsm-raster-projection-wgsl.js';
+import { normalizeVsmSmrtOptions } from './vsm-smrt-wgsl.js';
+import {
+  buildVsmInitDirtySlotsSeparateWgsl,
+  buildVsmMergeStaticSlotsWgsl,
+  VSM_INIT_DIRTY_SLOTS_SEPARATE_BGL,
+  VSM_MERGE_STATIC_SLOTS_BGL,
+} from './vsm-static-cache.js';
 import {
   computeVsmPageTableBytes,
   computeVsmTableEntries,
@@ -136,6 +159,7 @@ import {
   VSM_FRAME_FLAG_DIRTY_OUTER,
   VSM_FRAME_FLAG_DISABLE_BOUNDS_CONVERGENCE,
   VSM_FRAME_FLAG_RESET_MIDDLE_ONLY,
+  VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE,
   VSM_HARD_MAX_PHYSICAL_PAGES,
   VSM_INVALIDATION_BOUNDS_OVERFLOW,
   VSM_INVALIDATION_COLD_START,
@@ -167,8 +191,11 @@ const align16 = (size: number): number => Math.max(16, (size + 15) & ~15);
 export interface VsmRasterMeshLayoutSpec {
   readonly key: string;
   readonly masked: boolean;
+  readonly skinned?: boolean | undefined;
+  readonly customAdapter?: boolean | undefined;
+  readonly customAlphaHash?: boolean | undefined;
   readonly vertexLayoutId: number;
-  readonly cluster?: boolean;
+  readonly cluster?: boolean | 'references';
   readonly vertexStreamMask?: number | undefined;
   readonly maxVertexStreamCount?: number | undefined;
   readonly layouts: NonNullable<KernelShaderProgramDesc['vertexBufferLayouts']>;
@@ -181,6 +208,9 @@ export interface VsmPreparedRegularDraw {
   readonly rasterLayout: VsmRasterMeshLayoutSpec;
   readonly renderStateBits: number;
   readonly masked: boolean;
+  readonly skinned: boolean;
+  readonly isStatic: boolean;
+  readonly customMaterialId?: MaterialId | undefined;
   readonly baseColorTexId: TextureId;
   readonly samplerId: SamplerId;
   readonly sceneRow: number;
@@ -191,6 +221,8 @@ export interface VsmPreparedRegularDraw {
 }
 
 export interface VsmPreparedClusterBatchWindow {
+  readonly references: boolean;
+  readonly isStaticBatch: boolean;
   readonly batch: ClusterLodBatchDispatchPlan;
   readonly cullUniformBytes: Uint8Array;
   readonly baseDrawOffsetU32: number;
@@ -212,6 +244,8 @@ export interface VsmShaderBundle {
   readonly pairMissing: ShaderProgramId;
   readonly finalizeWindows: ShaderProgramId;
   readonly clearDirtySlots: ShaderProgramId;
+  readonly initDirtySlotsSeparate: ShaderProgramId;
+  readonly mergeStaticSlots: ShaderProgramId;
   readonly cullRegularCasters: ShaderProgramId;
   readonly initClusterWindows: ShaderProgramId;
   readonly countClustersWindow: ShaderProgramId;
@@ -247,6 +281,8 @@ export interface PreparedVirtualShadowMapPlan {
   readonly pageFlagsBuffer: BufferId;
   readonly slotMetaBuffer: BufferId;
   readonly depthPoolBuffer: BufferId;
+  readonly staticDepthPoolBuffer?: BufferId | undefined;
+  readonly separateStaticCache?: boolean | undefined;
   readonly countersBuffer: BufferId;
   readonly workListsBuffer: BufferId;
   readonly windowsBuffer: BufferId;
@@ -289,6 +325,7 @@ export interface PrepareVirtualShadowMapFrameInput {
   readonly materialsByKey: ReadonlyMap<KernelResourceKey, CachedMaterialRecord>;
   readonly materialsById: ReadonlyMap<MaterialId, CachedMaterialRecord>;
   readonly materialMetaById: ReadonlyMap<MaterialId, DirectRowIndirectMaterialMeta>;
+  readonly customShaders?: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord> | undefined;
   readonly clusterController: ClusterLodController;
   readonly clusterConfig: ResolvedClusterLodConfig;
 }
@@ -305,6 +342,7 @@ interface PoolBuffers {
   pageFlagsBuffer: BufferId;
   slotMetaBuffer: BufferId;
   depthPoolBuffer: BufferId;
+  staticDepthPoolBuffer?: BufferId | undefined;
   countersBuffer: BufferId;
   workListsBuffer: BufferId;
   windowsBuffer: BufferId;
@@ -347,6 +385,9 @@ interface CandidateRegularCaster {
   readonly worldMin: readonly [number, number, number];
   readonly worldMax: readonly [number, number, number];
   readonly masked: boolean;
+  readonly skinned: boolean;
+  readonly isStatic: boolean;
+  readonly customMaterialId?: MaterialId | undefined;
   readonly alphaCutoff: number;
   readonly albedoAlpha: number;
   readonly flipY: boolean;
@@ -464,103 +505,6 @@ function canPullClusterPositions(mesh: CachedMeshRecord, limit: number): boolean
   );
 }
 
-function resolveOpaqueRasterLayout(
-  mesh: CachedMeshRecord | undefined,
-  fallbackStride: number,
-): VsmRasterMeshLayoutSpec {
-  const split = mesh?.hasSplitStreams === true;
-  const stride = split
-    ? (mesh?.vertexStreams?.[0]?.arrayStride ?? 12)
-    : Math.max(12, mesh?.vertexStrideBytes ?? fallbackStride);
-  const posAttr = split
-    ? (mesh?.vertexStreams?.[0]?.attributes.find((a) => a.shaderLocation === 0) ?? {
-        shaderLocation: 0,
-        offset: 0,
-        format: 'float32x3' as const,
-      })
-    : { shaderLocation: 0, offset: 0, format: 'float32x3' as const };
-  return {
-    key: `op:${stride}:${posAttr.offset}:${posAttr.format}`,
-    masked: false,
-    vertexLayoutId: 0,
-    maxVertexStreamCount: 1,
-    layouts: [
-      {
-        arrayStride: stride,
-        stepMode: 'vertex',
-        attributes: [{ shaderLocation: 0, offset: posAttr.offset, format: posAttr.format }],
-      },
-    ],
-  };
-}
-
-function resolveMaskedSplitRasterLayout(
-  mesh: CachedMeshRecord,
-): VsmRasterMeshLayoutSpec | undefined {
-  const streams = mesh.vertexStreams;
-  if (mesh.hasSplitStreams !== true || streams === undefined || streams.length < 2) {
-    return undefined;
-  }
-  const posStream = streams[0];
-  if (posStream === undefined) return undefined;
-  const posAttr = posStream.attributes.find((a) => a.shaderLocation === 0) ?? {
-    shaderLocation: 0,
-    offset: 0,
-    format: 'float32x3' as const,
-  };
-  for (let sIdx = 1; sIdx < streams.length; sIdx++) {
-    const st = streams[sIdx];
-    const uvAttr = st?.attributes.find((a) => a.shaderLocation === 2);
-    if (st === undefined || uvAttr === undefined) continue;
-    const mask = (1 << 0) | (1 << sIdx);
-    return {
-      key: `mk:sp:${mask}:${posStream.arrayStride}:${posAttr.offset}:${st.arrayStride}:${uvAttr.offset}:${uvAttr.format}`,
-      masked: true,
-      vertexLayoutId: 1,
-      vertexStreamMask: mask,
-      layouts: [
-        {
-          arrayStride: posStream.arrayStride,
-          stepMode: 'vertex',
-          attributes: [{ shaderLocation: 0, offset: posAttr.offset, format: posAttr.format }],
-        },
-        {
-          arrayStride: st.arrayStride,
-          stepMode: 'vertex',
-          attributes: [{ shaderLocation: 2, offset: uvAttr.offset, format: uvAttr.format }],
-        },
-      ],
-    };
-  }
-  return undefined;
-}
-
-function resolveMeshRasterLayout(mesh: CachedMeshRecord, masked: boolean): VsmRasterMeshLayoutSpec {
-  if (!masked) {
-    return resolveOpaqueRasterLayout(mesh, 48);
-  }
-  const splitSpec = resolveMaskedSplitRasterLayout(mesh);
-  if (splitSpec !== undefined) return splitSpec;
-  const stride = Math.max(20, mesh.vertexStrideBytes ?? 48);
-  const uvOffset = stride >= 32 ? 24 : 12;
-  return {
-    key: `mk:in:${stride}:${uvOffset}`,
-    masked: true,
-    vertexLayoutId: 0,
-    maxVertexStreamCount: 1,
-    layouts: [
-      {
-        arrayStride: stride,
-        stepMode: 'vertex',
-        attributes: [
-          { shaderLocation: 0, offset: 0, format: 'float32x3' },
-          { shaderLocation: 2, offset: uvOffset, format: 'float32x2' },
-        ],
-      },
-    ],
-  };
-}
-
 function resetReasonToCode(reason: VirtualShadowMapInvalidationKind): number {
   if (reason === 'cold-start') return VSM_INVALIDATION_COLD_START;
   if (reason === 'light-direction-changed') return VSM_INVALIDATION_LIGHT_DIRECTION;
@@ -582,40 +526,32 @@ function countDirectionalShadowLights(
 }
 
 function findUnsupportedCasterReason(
-  input: PrepareVirtualShadowMapFrameInput,
-  lightMask: number,
+  _input: PrepareVirtualShadowMapFrameInput,
+  _lightMask: number,
 ): VirtualShadowMapFallbackReason | undefined {
-  const rows = input.rowToObjectId;
-  if (rows === undefined) return undefined;
-  for (let r = 0; r < rows.length; r++) {
-    const objId = rows[r];
-    if (!objId) continue;
-    const obj = input.resolveObject(objId);
-    const activeCaster =
-      obj !== undefined &&
-      (obj.objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER &&
-      (obj.layerMask & lightMask) !== 0;
-    if (!activeCaster) continue;
-    if (obj.skinned) return 'unsupported-caster-skinning';
-    const mat = input.materialsById.get(obj.materialId);
-    if (mat?.input.customShadowShaderKey !== undefined) {
-      return 'unsupported-caster-custom-shadow';
-    }
-  }
+  // Skinned casters and Tier 1/Tier 2 custom shadow casters are now rasterized natively by VSM.
   return undefined;
+}
+
+interface VsmClusterCacheKey {
+  readonly enabled: boolean;
+  readonly target: number | undefined;
+  readonly admitted: ReadonlyMap<number, number> | undefined;
 }
 
 interface VsmBatchRollbackSnapshot {
   readonly committedProjState: ReturnType<typeof createVsmRetainedProjectionState>;
   readonly committedFrameIndex: number;
   readonly committedSubmissionSerial: number;
-  readonly committedClusterCfgKey: string;
+  readonly committedClusterCfgKey: VsmClusterCacheKey | undefined;
   readonly committedExternalShadowRev: number | undefined;
   readonly committedWasRotatingUncached: boolean;
   readonly committedCameraHistoryKey: string | null;
+  readonly committedSeparateStaticCache: boolean;
   readonly poolRef: PoolBuffers | undefined;
   readonly poolLastCommittedSerial: number;
   readonly consumedWorldBoxes: number[];
+  readonly consumedWorldBoxIsStatic: boolean[];
   consumedCameraCut: boolean;
   consumedBoundsOverflow: boolean;
   consumedManualInvalidate: boolean;
@@ -650,6 +586,7 @@ export class VirtualShadowMapController {
   private readonly rasterShaders = new Map<string, ShaderProgramId>();
 
   private readonly pendingWorldBoxes: number[] = [];
+  private readonly pendingWorldBoxIsStatic: boolean[] = [];
   private pendingBoundsOverflow = false;
   private pendingManualInvalidate = false;
   private pendingDirtyLevelMask = 0;
@@ -657,14 +594,17 @@ export class VirtualShadowMapController {
   private committedFrameIndex = 0;
   private committedSubmissionSerial = 0;
   private stagedFrameIndex = 0;
-  private committedClusterCfgKey = '';
-  private stagedClusterCfgKey = '';
+  private committedClusterCfgKey: VsmClusterCacheKey | undefined;
+  private stagedClusterCfgKey: VsmClusterCacheKey | undefined;
+  private readonly admissionBounds: number[] = [];
   private committedExternalShadowRev: number | undefined = undefined;
   private stagedExternalShadowRev: number | undefined = undefined;
   private committedWasRotatingUncached = false;
   private stagedWasRotatingUncached = false;
   private committedCameraHistoryKey: string | null = null;
   private stagedCameraHistoryKey: string | null = null;
+  private committedSeparateStaticCache = false;
+  private stagedSeparateStaticCache = false;
   private pendingCameraCut = false;
   private stagedConsumedCameraCut = false;
   private stagedConsumedBoxFloats = 0;
@@ -695,8 +635,11 @@ export class VirtualShadowMapController {
 
   private readonly frameUboScratch = new Uint8Array(VSM_FRAME_UNIFORM_BYTES);
   private readonly invalidRectsScratch = new Uint8Array(VSM_MAX_INVALID_RECTS * 16);
-  private regularCasterScratch = new Float32Array(16 * 12);
-  private rasterDrawsScratch = new Uint8Array(32 * VSM_RASTER_DRAW_UNIFORM_STRIDE);
+  private readonly casterUpload = new VsmCasterUpload(VSM_REGULAR_CASTER_STRIDE_BYTES);
+  private readonly drawUpload = new VsmCasterUpload(
+    VSM_RASTER_DRAW_UNIFORM_BYTES,
+    VSM_RASTER_DRAW_UNIFORM_STRIDE,
+  );
   private rowSnapshotScratch = new Uint32Array(256);
 
   constructor(
@@ -761,6 +704,7 @@ export class VirtualShadowMapController {
     maxX: number,
     maxY: number,
     maxZ: number,
+    isStatic = true,
   ): void {
     if (this.pendingBoundsOverflow) return;
     if (this.committedProjState.initialized) {
@@ -781,10 +725,12 @@ export class VirtualShadowMapController {
       return;
     }
     this.pendingWorldBoxes.push(minX, minY, minZ, maxX, maxY, maxZ);
+    this.pendingWorldBoxIsStatic.push(isStatic);
   }
 
   /**
    * Captures Old + New world-space AABBs from `ChangedShadowBoundsTracker` BEFORE CSM resets them.
+   * Trackers arrive in `[staticShadowChanges, dynamicShadowChanges]` pairs (`(t & 1) === 0` is static).
    * No-op with zero allocations while VSM is disabled and has no live pool.
    */
   capturePendingShadowBounds(
@@ -799,6 +745,7 @@ export class VirtualShadowMapController {
         this.pendingBoundsOverflow = true;
         continue;
       }
+      const isStaticTracker = (t & 1) === 0;
       const count = tr.count;
       const raw = tr.rawBoxes;
       for (let i = 0; i < count; i++) {
@@ -810,6 +757,7 @@ export class VirtualShadowMapController {
           raw[base + 3] ?? 0,
           raw[base + 4] ?? 0,
           raw[base + 5] ?? 0,
+          isStaticTracker,
         );
         if (this.pendingBoundsOverflow) break;
       }
@@ -862,9 +810,11 @@ export class VirtualShadowMapController {
       committedExternalShadowRev: this.committedExternalShadowRev,
       committedWasRotatingUncached: this.committedWasRotatingUncached,
       committedCameraHistoryKey: this.committedCameraHistoryKey,
+      committedSeparateStaticCache: this.committedSeparateStaticCache,
       poolRef: this.pool,
       poolLastCommittedSerial: this.pool?.lastCommittedSerial ?? 0,
       consumedWorldBoxes: [],
+      consumedWorldBoxIsStatic: [],
       consumedCameraCut: false,
       consumedBoundsOverflow: false,
       consumedManualInvalidate: false,
@@ -935,6 +885,7 @@ export class VirtualShadowMapController {
     this.committedExternalShadowRev = snap.committedExternalShadowRev;
     this.committedWasRotatingUncached = snap.committedWasRotatingUncached;
     this.committedCameraHistoryKey = snap.committedCameraHistoryKey;
+    this.committedSeparateStaticCache = snap.committedSeparateStaticCache;
     if (this.pool === snap.poolRef && !snap.poolMutatedInBatch) {
       if (this.pool !== undefined) {
         this.pool.lastCommittedSerial = snap.poolLastCommittedSerial;
@@ -951,8 +902,10 @@ export class VirtualShadowMapController {
       if (totalFloats > VSM_MAX_INVALID_BOXES * 6) {
         this.pendingBoundsOverflow = true;
         this.pendingWorldBoxes.length = 0;
+        this.pendingWorldBoxIsStatic.length = 0;
       } else {
         this.pendingWorldBoxes.unshift(...snap.consumedWorldBoxes);
+        this.pendingWorldBoxIsStatic.unshift(...snap.consumedWorldBoxIsStatic);
       }
     }
     if (snap.consumedCameraCut) this.pendingCameraCut = true;
@@ -980,6 +933,7 @@ export class VirtualShadowMapController {
     this.stagedExternalShadowRev = this.committedExternalShadowRev;
     this.stagedWasRotatingUncached = this.committedWasRotatingUncached;
     this.stagedCameraHistoryKey = this.committedCameraHistoryKey;
+    this.stagedSeparateStaticCache = this.committedSeparateStaticCache;
     this.stagedConsumedCameraCut = false;
     this.stagedConsumedBoxFloats = 0;
     this.stagedConsumedOverflow = false;
@@ -1012,7 +966,14 @@ export class VirtualShadowMapController {
     }
     if (this.stagedConsumedBoxFloats > 0) {
       const removed = this.pendingWorldBoxes.splice(0, this.stagedConsumedBoxFloats);
-      if (rollback !== undefined) rollback.consumedWorldBoxes.push(...removed);
+      const removedKinds = this.pendingWorldBoxIsStatic.splice(
+        0,
+        Math.floor(this.stagedConsumedBoxFloats / 6),
+      );
+      if (rollback !== undefined) {
+        rollback.consumedWorldBoxes.push(...removed);
+        rollback.consumedWorldBoxIsStatic.push(...removedKinds);
+      }
     }
     if (this.stagedConsumedOverflow) {
       if (rollback !== undefined) rollback.consumedBoundsOverflow = true;
@@ -1072,6 +1033,7 @@ export class VirtualShadowMapController {
     this.committedExternalShadowRev = this.stagedExternalShadowRev;
     this.committedWasRotatingUncached = this.stagedWasRotatingUncached;
     this.committedCameraHistoryKey = this.stagedCameraHistoryKey;
+    this.committedSeparateStaticCache = this.stagedSeparateStaticCache;
     this.consumeStagedInvalidations(rollback);
     this.hasPreparedUncommittedFrame = false;
     this.commitStagedBudgetFeedback();
@@ -1099,6 +1061,7 @@ export class VirtualShadowMapController {
     this.stagedExternalShadowRev = this.committedExternalShadowRev;
     this.stagedWasRotatingUncached = this.committedWasRotatingUncached;
     this.stagedCameraHistoryKey = this.committedCameraHistoryKey;
+    this.stagedSeparateStaticCache = this.committedSeparateStaticCache;
     this.stagedConsumedCameraCut = false;
     this.stagedConsumedBoxFloats = 0;
     this.stagedConsumedOverflow = false;
@@ -1138,15 +1101,18 @@ export class VirtualShadowMapController {
     this.debugViewportShaders.clear();
     this.rasterShaders.clear();
     this.pendingWorldBoxes.length = 0;
+    this.pendingWorldBoxIsStatic.length = 0;
     this.pendingBoundsOverflow = false;
     this.pendingManualInvalidate = false;
     this.pendingDirtyLevelMask = 0;
-    this.committedClusterCfgKey = '';
-    this.stagedClusterCfgKey = '';
+    this.committedClusterCfgKey = undefined;
+    this.stagedClusterCfgKey = undefined;
     this.committedExternalShadowRev = undefined;
     this.stagedExternalShadowRev = undefined;
     this.committedWasRotatingUncached = false;
     this.stagedWasRotatingUncached = false;
+    this.committedSeparateStaticCache = false;
+    this.stagedSeparateStaticCache = false;
     this.committedCameraHistoryKey = null;
     this.stagedCameraHistoryKey = null;
     this.pendingCameraCut = false;
@@ -1338,6 +1304,7 @@ export class VirtualShadowMapController {
       readonly batchSize: number;
       readonly levelIndex: 0 | 1 | 2;
       readonly coarse: boolean;
+      readonly references: boolean;
     }[];
   } {
     let nearClusterInstanceCount = 0;
@@ -1345,7 +1312,7 @@ export class VirtualShadowMapController {
     let outerClusterInstanceCount = 0;
     const clusterBatchSlices = plan.clusterBatches.map((cb) => {
       const u32 = new Uint32Array(cb.cullUniformBytes.buffer, cb.cullUniformBytes.byteOffset, 8);
-      const rawLevel = u32[7] ?? 0;
+      const rawLevel = (u32[7] ?? 0) & 0xff;
       const levelIndex: 0 | 1 | 2 = rawLevel === 0 ? 0 : rawLevel === 1 ? 1 : 2;
       if (levelIndex === 0) nearClusterInstanceCount += cb.batch.batchSize;
       else if (levelIndex === 1) middleClusterInstanceCount += cb.batch.batchSize;
@@ -1355,6 +1322,7 @@ export class VirtualShadowMapController {
         batchSize: cb.batch.batchSize,
         levelIndex,
         coarse: levelIndex === 2,
+        references: cb.references,
       };
     });
     return {
@@ -1430,7 +1398,7 @@ export class VirtualShadowMapController {
       2_097_152,
     );
     const clusterWindowIndicesWords =
-      usedPoolWords > 0
+      usedPoolWords > 0 && !plan.clusterBatches.some((batch) => batch.references)
         ? await this.fetchOptionalWorkBufferWords(
             this.work?.clusterWindowIndicesBuffer,
             usedPoolWords,
@@ -1543,6 +1511,7 @@ export class VirtualShadowMapController {
           oldPool.pageFlagsBuffer,
           oldPool.slotMetaBuffer,
           oldPool.depthPoolBuffer,
+          ...(oldPool.staticDepthPoolBuffer !== undefined ? [oldPool.staticDepthPoolBuffer] : []),
           oldPool.countersBuffer,
           oldPool.workListsBuffer,
           oldPool.windowsBuffer,
@@ -1593,6 +1562,8 @@ export class VirtualShadowMapController {
         sh.pairMissing,
         sh.finalizeWindows,
         sh.clearDirtySlots,
+        sh.initDirtySlotsSeparate,
+        sh.mergeStaticSlots,
         sh.cullRegularCasters,
         sh.initClusterWindows,
         sh.countClustersWindow,
@@ -1615,15 +1586,18 @@ export class VirtualShadowMapController {
     for (const id of this.rasterShaders.values()) this.assets.destroyShaderProgram(id);
     this.rasterShaders.clear();
     this.pendingWorldBoxes.length = 0;
+    this.pendingWorldBoxIsStatic.length = 0;
     this.pendingBoundsOverflow = false;
     this.pendingManualInvalidate = false;
     this.pendingDirtyLevelMask = 0;
-    this.committedClusterCfgKey = '';
-    this.stagedClusterCfgKey = '';
+    this.committedClusterCfgKey = undefined;
+    this.stagedClusterCfgKey = undefined;
     this.committedExternalShadowRev = undefined;
     this.stagedExternalShadowRev = undefined;
     this.committedWasRotatingUncached = false;
     this.stagedWasRotatingUncached = false;
+    this.committedSeparateStaticCache = false;
+    this.stagedSeparateStaticCache = false;
     this.stagedConsumedDirtyLevelMask = 0;
     this.hasPreparedUncommittedFrame = false;
     this.lastPlan = undefined;
@@ -1751,6 +1725,7 @@ export class VirtualShadowMapController {
           cur.pageFlagsBuffer,
           cur.slotMetaBuffer,
           cur.depthPoolBuffer,
+          ...(cur.staticDepthPoolBuffer !== undefined ? [cur.staticDepthPoolBuffer] : []),
           cur.countersBuffer,
           cur.workListsBuffer,
           cur.windowsBuffer,
@@ -1763,7 +1738,7 @@ export class VirtualShadowMapController {
       this.budgetFeedback.onPoolOrConfigReset(this.assets, this.deviceEpoch, () => {
         this.droppedLateReadbacks += 1;
       });
-      this.committedClusterCfgKey = '';
+      this.committedClusterCfgKey = undefined;
       resetVsmRetainedProjectionState(this.committedProjState);
       resetVsmRetainedProjectionState(this.stagedProjState);
     }
@@ -1791,6 +1766,19 @@ export class VirtualShadowMapController {
     };
     this.prepareEpoch += 1;
     return this.pool;
+  }
+
+  private ensureStaticDepthPool(pool: PoolBuffers): BufferId | undefined {
+    if (pool.staticDepthPoolBuffer !== undefined) return pool.staticDepthPoolBuffer;
+    const buf = this.createBuf(
+      pool.poolBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.shadow-static-depth-pool',
+    );
+    if (buf === undefined) return undefined;
+    pool.staticDepthPoolBuffer = buf;
+    pool.coreBytes += align16(pool.poolBytes);
+    return buf;
   }
 
   private ensureRegularWorkSlice(
@@ -1882,8 +1870,8 @@ export class VirtualShadowMapController {
     | undefined {
     let pairCap = cur?.clusterPairCap ?? 16;
     while (pairCap < needClusterPairs) pairCap *= 2;
-    // Packed indices carry the window ID. Only counters scale with window
-    // pairs. The finish shader writes one indexed indirect record per caster.
+    // Both packed indices and references carry the window ID. Only counters
+    // scale with window pairs. Each caster retains one 20-byte indirect slot.
     let drawCap = cur?.clusterDrawCap ?? 1;
     while (drawCap < needClusterDraws) drawCap *= 2;
     const targetPoolWords = this.computeBoundedClusterPoolWords(pairCap, needIdxCap);
@@ -2195,6 +2183,20 @@ export class VirtualShadowMapController {
         'vsm.clear-dirty-slots',
       ],
       [
+        'initDirtySlotsSeparate',
+        buildVsmInitDirtySlotsSeparateWgsl(),
+        'cs_vsm_init_dirty_slots_separate',
+        VSM_INIT_DIRTY_SLOTS_SEPARATE_BGL,
+        'vsm.init-dirty-slots-separate',
+      ],
+      [
+        'mergeStaticSlots',
+        buildVsmMergeStaticSlotsWgsl(),
+        'cs_vsm_merge_static_slots',
+        VSM_MERGE_STATIC_SLOTS_BGL,
+        'vsm.merge-static-slots',
+      ],
+      [
         'cullRegularCasters',
         buildVsmCullRegularCastersWgsl(),
         'cs_vsm_cull_regular_casters',
@@ -2316,24 +2318,49 @@ export class VirtualShadowMapController {
     const cached = this.rasterShaders.get(spec.key);
     if (cached !== undefined) return cached;
 
+    const isSkinned = spec.skinned === true && !spec.cluster;
+    const isCustom = spec.customAdapter === true && !spec.cluster;
     const res = this.assets.registerShaderProgram({
-      code: spec.masked ? buildVsmRasterMaskedWgsl() : buildVsmRasterOpaqueWgsl(spec.cluster),
-      vertexEntryPoint: spec.masked ? 'vs_vsm_raster_masked' : 'vs_vsm_raster_opaque',
-      fragmentEntryPoint: spec.masked ? 'fs_vsm_raster_masked' : 'fs_vsm_raster_opaque',
+      code: isCustom
+        ? buildVsmCustomMaskedAdapterWgsl({
+            skinned: isSkinned,
+            alphaHash: spec.customAlphaHash,
+          })
+        : spec.masked
+          ? buildVsmRasterMaskedWgsl(isSkinned)
+          : buildVsmRasterOpaqueWgsl(spec.cluster, isSkinned),
+      vertexEntryPoint: isCustom
+        ? 'vs_vsm_raster_custom'
+        : spec.masked
+          ? 'vs_vsm_raster_masked'
+          : 'vs_vsm_raster_opaque',
+      fragmentEntryPoint: isCustom
+        ? 'fs_vsm_raster_custom'
+        : spec.masked
+          ? 'fs_vsm_raster_masked'
+          : 'fs_vsm_raster_opaque',
       layoutFamilyId: 0,
       ...(spec.cluster
         ? {}
         : spec.vertexStreamMask !== undefined
           ? { vertexStreamMask: spec.vertexStreamMask }
           : { maxVertexStreamCount: spec.maxVertexStreamCount ?? 1 }),
-      bindGroupLayouts: [
-        VSM_RASTER_SHARED_GROUP0_BGL,
-        spec.cluster
-          ? VSM_RASTER_CLUSTER_GROUP1_BGL
-          : spec.masked
-            ? VSM_RASTER_MASKED_GROUP1_BGL
-            : VSM_RASTER_OPAQUE_GROUP1_BGL,
-      ],
+      bindGroupLayouts: isCustom
+        ? buildVsmCustomBindGroupLayouts(isSkinned)
+        : [
+            VSM_RASTER_SHARED_GROUP0_BGL,
+            spec.cluster
+              ? spec.cluster === 'references'
+                ? VSM_RASTER_REFERENCES_GROUP1_BGL
+                : VSM_RASTER_CLUSTER_GROUP1_BGL
+              : spec.masked
+                ? isSkinned
+                  ? VSM_RASTER_SKINNED_MASKED_GROUP1_BGL
+                  : VSM_RASTER_MASKED_GROUP1_BGL
+                : isSkinned
+                  ? VSM_RASTER_SKINNED_OPAQUE_GROUP1_BGL
+                  : VSM_RASTER_OPAQUE_GROUP1_BGL,
+          ],
       vertexBufferLayouts: spec.layouts,
       colorTargets: [{ format: 'r8unorm', blendMode: 'none', writeMask: 0 }],
       label: `vsm.raster.${spec.key}`,
@@ -2577,14 +2604,38 @@ export class VirtualShadowMapController {
     const sub = this.resolveRegularCasterSubmesh(mesh, obj.submeshStart);
     if (sub.indexCount <= 0) return undefined;
     const matState = this.resolveRegularCasterMaterialState(obj, mat, input);
+    const skinned = obj.skinned === true;
+    const customRec =
+      mat.input.customShadowShaderKey !== undefined
+        ? input.customShaders?.get(mat.input.customShadowShaderKey)
+        : undefined;
+    const useTier2Custom =
+      mat.input.customShadowShaderKey !== undefined &&
+      !canUseStandardVsmRasterForCustomShadow(mat.input, customRec);
+    const baseLayout = resolveVsmMeshRasterLayout(mesh, matState.masked || useTier2Custom, skinned);
+    const rasterLayout: VsmRasterMeshLayoutSpec = useTier2Custom
+      ? {
+          ...baseLayout,
+          key: `cust:${mat.input.alphaHash ? 'ah:' : ''}${baseLayout.key}`,
+          customAdapter: true,
+          customAlphaHash: mat.input.alphaHash === true,
+        }
+      : baseLayout;
+    const renderStateBits = resolveVsmShadowCullStateBits(
+      (matMeta.renderStateBits & VSM_RASTER_STATE_MASK) >>> 0,
+      mat.input,
+    );
 
     return {
       sceneRow,
       levelAcceptMask,
       meshId: obj.meshId,
       isUint32Index: mesh.isUint32Index,
-      rasterLayout: resolveMeshRasterLayout(mesh, matState.masked),
-      renderStateBits: (matMeta.renderStateBits & VSM_RASTER_STATE_MASK) >>> 0,
+      rasterLayout,
+      renderStateBits,
+      skinned,
+      isStatic: (obj.objFlags & OBJ_FLAG_STATIC) !== 0,
+      ...(useTier2Custom ? { customMaterialId: obj.materialId } : {}),
       firstIndex: sub.firstIndex,
       indexCount: sub.indexCount,
       baseVertex: sub.baseVertex,
@@ -2634,17 +2685,22 @@ export class VirtualShadowMapController {
     return out;
   }
 
-  private projectPendingInvalidRects(proj: VsmProjectionResult): VsmPageRect[] {
-    const rects: VsmPageRect[] = [];
-    for (let i = 0; i < this.pendingWorldBoxes.length; i += 6) {
-      const minX = this.pendingWorldBoxes[i] ?? 0;
-      const minY = this.pendingWorldBoxes[i + 1] ?? 0;
-      const minZ = this.pendingWorldBoxes[i + 2] ?? 0;
-      const maxX = this.pendingWorldBoxes[i + 3] ?? 0;
-      const maxY = this.pendingWorldBoxes[i + 4] ?? 0;
-      const maxZ = this.pendingWorldBoxes[i + 5] ?? 0;
+  private appendInvalidRects(
+    proj: VsmProjectionResult,
+    boxes: readonly number[],
+    rects: VsmPageRect[],
+    isStaticFlags?: readonly boolean[] | undefined,
+  ): void {
+    for (let i = 0; i < boxes.length; i += 6) {
+      const isStatic = isStaticFlags?.[i / 6] ?? true;
+      const minX = boxes[i] ?? 0;
+      const minY = boxes[i + 1] ?? 0;
+      const minZ = boxes[i + 2] ?? 0;
+      const maxX = boxes[i + 3] ?? 0;
+      const maxY = boxes[i + 4] ?? 0;
+      const maxZ = boxes[i + 5] ?? 0;
       const r = computeConservativeLightPageRect(minX, minY, minZ, maxX, maxY, maxZ, proj.lightVp);
-      if (r !== undefined) rects.push(r);
+      if (r !== undefined) rects.push({ ...r, isStatic });
       if (proj.clipmapLevels === 3) {
         const mid = computeConservativeLightPageRect(
           minX,
@@ -2661,6 +2717,7 @@ export class VirtualShadowMapController {
             minPageY: VSM_PAGE_TABLE_DIM + mid.minPageY,
             maxPageX: mid.maxPageX,
             maxPageY: VSM_PAGE_TABLE_DIM + mid.maxPageY,
+            isStatic,
           });
         }
       }
@@ -2681,9 +2738,9 @@ export class VirtualShadowMapController {
           minPageY: proj.outerPageRow + Math.floor(coarse.minPageY / scale),
           maxPageX: Math.floor(coarse.maxPageX / scale),
           maxPageY: proj.outerPageRow + Math.floor(coarse.maxPageY / scale),
+          isStatic,
         });
     }
-    return rects;
   }
 
   private resolveStopRotationTransition(
@@ -2714,7 +2771,7 @@ export class VirtualShadowMapController {
 
   private collectBaseFullInvalidation(
     projResetReason: VirtualShadowMapInvalidationKind | undefined,
-    clusterCfgKey: string,
+    clusterCfgChanged: boolean,
     externalShadowRev: number | undefined,
     reasons: VirtualShadowMapInvalidationKind[],
   ): {
@@ -2728,9 +2785,7 @@ export class VirtualShadowMapController {
       fullReasonCode = resetReasonToCode(projResetReason);
       primaryResetReason = projResetReason;
     }
-    const cfgChanged =
-      this.committedClusterCfgKey !== '' && this.committedClusterCfgKey !== clusterCfgKey;
-    if (cfgChanged) {
+    if (clusterCfgChanged) {
       if (!reasons.includes('config-changed')) reasons.push('config-changed');
       if (fullReasonCode === VSM_INVALIDATION_NONE) {
         fullReasonCode = VSM_INVALIDATION_CONFIG_CHANGED;
@@ -2754,7 +2809,7 @@ export class VirtualShadowMapController {
 
   private evaluatePendingInvalidations(
     proj: VsmProjectionResult,
-    clusterCfgKey: string,
+    clusterCfgChanged: boolean,
     externalShadowRev: number | undefined,
   ): {
     readonly reasons: readonly VirtualShadowMapInvalidationKind[];
@@ -2766,7 +2821,7 @@ export class VirtualShadowMapController {
     const reasons: VirtualShadowMapInvalidationKind[] = [];
     const base = this.collectBaseFullInvalidation(
       proj.resetReason,
-      clusterCfgKey,
+      clusterCfgChanged,
       externalShadowRev,
       reasons,
     );
@@ -2784,12 +2839,14 @@ export class VirtualShadowMapController {
       reasons.push('level-dirty');
     }
 
-    const rects =
-      isCached && this.pendingWorldBoxes.length > 0 ? this.projectPendingInvalidRects(proj) : [];
+    const rects: VsmPageRect[] = [];
+    if (isCached) {
+      this.appendInvalidRects(proj, this.pendingWorldBoxes, rects, this.pendingWorldBoxIsStatic);
+      this.appendInvalidRects(proj, this.admissionBounds, rects);
+    }
     if (rects.length > 0) reasons.push('bounds-update');
 
     this.stagedWasRotatingUncached = proj.resetReason === 'light-direction-changed';
-    this.stagedClusterCfgKey = clusterCfgKey;
     this.stagedExternalShadowRev = externalShadowRev;
     this.stagedConsumedBoxFloats = this.pendingWorldBoxes.length;
     this.stagedConsumedOverflow = this.pendingBoundsOverflow;
@@ -2804,6 +2861,14 @@ export class VirtualShadowMapController {
     };
   }
 
+  private canReuseCasterUploads(work: DynamicWorkBuffers): boolean {
+    // Replacing any work slice clears usedInSubmittedFrame. Discard, batch rollback
+    // and device recovery clear lastPlan. A second prepare can supersede a pending one.
+    return (
+      work.usedInSubmittedFrame && this.lastPlan !== undefined && !this.hasPreparedUncommittedFrame
+    );
+  }
+
   private packAllRasterDrawUniforms(
     work: DynamicWorkBuffers,
     maxRasterWindows: number,
@@ -2812,40 +2877,21 @@ export class VirtualShadowMapController {
   ): number {
     let totalDraws = regularDraws.length;
     for (const cb of clusterBatches) totalDraws += cb.instanceDraws.length;
-    if (totalDraws === 0) return 0;
-
-    const needBytes = totalDraws * VSM_RASTER_DRAW_UNIFORM_STRIDE;
-    if (this.rasterDrawsScratch.byteLength < needBytes) {
-      this.rasterDrawsScratch = new Uint8Array(
-        Math.max(needBytes, this.rasterDrawsScratch.byteLength * 2),
-      );
-    }
-    this.rasterDrawsScratch.fill(0, 0, needBytes);
-
+    const upload = this.drawUpload;
+    upload.begin(totalDraws, this.canReuseCasterUploads(work));
     let cursor = 0;
-    for (let c = 0; c < regularDraws.length; c++) {
-      const rd = regularDraws[c] as VsmPreparedRegularDraw;
-      const off = cursor * VSM_RASTER_DRAW_UNIFORM_STRIDE;
-      packVsmRasterDrawUniform(
-        {
-          sceneRow: rd.sceneRow,
-          windowListOffset: regularDraws.length * 5 + rd.casterIndex * maxRasterWindows,
-          alphaCutoff: rd.alphaCutoff,
-          albedoAlpha: rd.albedoAlpha,
-          flipY: rd.flipY,
-          masked: rd.masked,
-          uvTransform: rd.uvTransform,
-        },
-        this.rasterDrawsScratch.subarray(off, off + 64),
+    for (const rd of regularDraws) {
+      writeVsmRasterDrawUniform(
+        rd,
+        upload.u32,
+        upload.f32,
+        regularDraws.length * 5 + rd.casterIndex * maxRasterWindows,
       );
-      cursor += 1;
+      upload.store(cursor++);
     }
     for (const cb of clusterBatches) {
-      for (let inst = 0; inst < cb.instanceDraws.length; inst++) {
-        const id = cb.instanceDraws[inst];
-        if (id === undefined) continue;
-        const off = cursor * VSM_RASTER_DRAW_UNIFORM_STRIDE;
-        packVsmRasterDrawUniform(
+      for (const id of cb.instanceDraws) {
+        writeVsmRasterDrawUniform(
           {
             sceneRow: id.sceneRow,
             positionStrideWords: id.positionStrideWords,
@@ -2854,17 +2900,15 @@ export class VirtualShadowMapController {
             albedoAlpha: 1,
             flipY: false,
             masked: false,
+            isStatic: cb.isStaticBatch,
           },
-          this.rasterDrawsScratch.subarray(off, off + 64),
+          upload.u32,
+          upload.f32,
         );
-        cursor += 1;
+        upload.store(cursor++);
       }
     }
-    this.assets.writeBuffer(
-      work.rasterDrawsBuffer,
-      0,
-      this.rasterDrawsScratch.subarray(0, needBytes),
-    );
+    upload.flush(this.assets, work.rasterDrawsBuffer, cursor);
     return cursor;
   }
 
@@ -2874,42 +2918,35 @@ export class VirtualShadowMapController {
     regularCasters: readonly CandidateRegularCaster[],
     clusterViews: readonly ClusterLodPreparedViewPlan[],
     meshesById: ReadonlyMap<MeshId, CachedMeshRecord>,
+    resolveObject: (objectId: number) => DirectRowIndirectObjectInfo | undefined,
     windowIndexCapacityU32: number,
+    fineClusterReferences: boolean,
   ): {
     readonly regularDraws: readonly VsmPreparedRegularDraw[];
     readonly clusterBatches: readonly VsmPreparedClusterBatchWindow[];
     readonly totalClusterPairs: number;
     readonly totalRasterDrawCount: number;
   } {
-    if (regularCasters.length > 0) {
-      const needFloats = regularCasters.length * 12;
-      if (this.regularCasterScratch.length < needFloats) {
-        this.regularCasterScratch = new Float32Array(needFloats * 2);
-      }
-      const f32 = this.regularCasterScratch;
-      const u32 = new Uint32Array(f32.buffer);
-      for (let i = 0; i < regularCasters.length; i++) {
-        const c = regularCasters[i] as CandidateRegularCaster;
-        const b = i * 12;
-        f32[b] = c.worldMin[0];
-        f32[b + 1] = c.worldMin[1];
-        f32[b + 2] = c.worldMin[2];
-        u32[b + 3] = c.levelAcceptMask >>> 0;
-        f32[b + 4] = c.worldMax[0];
-        f32[b + 5] = c.worldMax[1];
-        f32[b + 6] = c.worldMax[2];
-        f32[b + 7] = 0;
-        u32[b + 8] = c.indexCount >>> 0;
-        u32[b + 9] = c.firstIndex >>> 0;
-        u32[b + 10] = c.baseVertex >>> 0;
-        u32[b + 11] = c.vertexCount >>> 0;
-      }
-      this.assets.writeBuffer(
-        work.regularCastersBuffer,
-        0,
-        new Uint8Array(f32.buffer, 0, needFloats * 4),
-      );
+    const upload = this.casterUpload;
+    upload.begin(regularCasters.length, this.canReuseCasterUploads(work));
+    const { f32, u32 } = upload;
+    for (let i = 0; i < regularCasters.length; i++) {
+      const c = regularCasters[i] as CandidateRegularCaster;
+      f32[0] = c.worldMin[0];
+      f32[1] = c.worldMin[1];
+      f32[2] = c.worldMin[2];
+      u32[3] = c.levelAcceptMask >>> 0;
+      f32[4] = c.worldMax[0];
+      f32[5] = c.worldMax[1];
+      f32[6] = c.worldMax[2];
+      u32[7] = c.isStatic ? 1 : 0;
+      u32[8] = c.indexCount >>> 0;
+      u32[9] = c.firstIndex >>> 0;
+      u32[10] = c.baseVertex >>> 0;
+      u32[11] = c.vertexCount >>> 0;
+      upload.store(i);
     }
+    upload.flush(this.assets, work.regularCastersBuffer, regularCasters.length);
 
     const regularDraws: VsmPreparedRegularDraw[] = regularCasters.map((c, casterIndex) => ({
       casterIndex,
@@ -2918,6 +2955,9 @@ export class VirtualShadowMapController {
       rasterLayout: c.rasterLayout,
       renderStateBits: c.renderStateBits,
       masked: c.masked,
+      skinned: c.skinned,
+      isStatic: c.isStatic,
+      ...(c.customMaterialId !== undefined ? { customMaterialId: c.customMaterialId } : {}),
       baseColorTexId: c.baseColorTexId,
       samplerId: c.samplerId,
       sceneRow: c.sceneRow,
@@ -2930,10 +2970,15 @@ export class VirtualShadowMapController {
     const clusterBatches: VsmPreparedClusterBatchWindow[] = [];
     let baseDrawOffsetU32 = 0;
     for (const clusterViewPlan of clusterViews) {
+      const byBatch = new Map<string, ClusterLodPreparedViewPlan['draws'][number][]>();
+      for (const draw of clusterViewPlan.draws) {
+        if (draw.fallbackOnly === true || draw.batchKey === undefined) continue;
+        const rows = byBatch.get(draw.batchKey);
+        if (rows) rows.push(draw);
+        else byBatch.set(draw.batchKey, [draw]);
+      }
       for (const batch of clusterViewPlan.dispatches) {
-        const batchDraws = clusterViewPlan.draws.filter(
-          (d) => d.batchKey === batch.batchKey && d.fallbackOnly !== true,
-        );
+        const batchDraws = byBatch.get(batch.batchKey) ?? [];
         const mesh = meshesById.get(batch.asset.meshId);
         const stream = mesh?.hasSplitStreams ? mesh.vertexStreams?.[0] : undefined;
         const attr = stream?.attributes.find((a) => a.shaderLocation === 0);
@@ -2951,10 +2996,23 @@ export class VirtualShadowMapController {
             : clusterViewPlan.viewKey === 'vsm-middle-1'
               ? 1
               : 2;
+        // Keep explicit index caps exact. Small assets cannot exceed the
+        // default pair limit and benefit from indexed vertex reuse.
+        const isStaticBatch =
+          batchDraws.length > 0 &&
+          batchDraws.every(
+            (d) => ((resolveObject(d.objectId)?.objFlags ?? 0) & OBJ_FLAG_STATIC) !== 0,
+          );
+        const references =
+          fineClusterReferences && batch.asset.tables.indices.length > windowIndexCapacityU32;
         clusterBatches.push({
           batch,
+          references,
+          isStaticBatch,
           cullUniformBytes: packVsmClusterWindowCullUniform({
+            references,
             levelIndex,
+            isStaticBatch,
             batchSize: batch.batchSize,
             groupCount: batch.asset.tables.groupCount,
             clusterCount: batch.asset.tables.clusterCount,
@@ -3203,6 +3261,7 @@ export class VirtualShadowMapController {
     readonly viewWidth: number;
     readonly viewHeight: number;
     readonly hasContactShadow: boolean;
+    readonly separateStaticCacheActive: boolean;
   }): void {
     const { pool, proj, selection, dirLight, opts, inv, fullLayerInvalidated } = args;
     if (inv.rects.length > 0) {
@@ -3217,8 +3276,14 @@ export class VirtualShadowMapController {
       inv.dirtyLevelMask |
       (!fullLayerInvalidated && proj.middleLevelResetOnly ? VSM_FRAME_FLAG_RESET_MIDDLE_ONLY : 0) |
       (opts.boundsConvergenceEnabled ? 0 : VSM_FRAME_FLAG_DISABLE_BOUNDS_CONVERGENCE) |
-      (fineAttributionActive ? VSM_FRAME_FLAG_ATTRIBUTION_STATS : 0);
+      (fineAttributionActive ? VSM_FRAME_FLAG_ATTRIBUTION_STATS : 0) |
+      (args.separateStaticCacheActive ? VSM_FRAME_FLAG_SEPARATE_STATIC_CACHE : 0);
     const { filterProfile, marginTexels } = resolveFilterProfileAndMargin(dirLight.shadowFilter);
+    const smrt = normalizeVsmSmrtOptions(opts.smrt, dirLight.shadowFilter);
+    const smrtHalfAngle =
+      dirLight.shadowAngularRadius !== undefined && Number.isFinite(dirLight.shadowAngularRadius)
+        ? Math.max(0, Math.min(0.25, dirLight.shadowAngularRadius))
+        : 0.004675;
     const biases = resolveStandardShadowBiases(dirLight, proj.lightVp);
     const coarse: VsmProjectionResult = {
       ...proj,
@@ -3264,6 +3329,13 @@ export class VirtualShadowMapController {
           distanceMetric: selection.distanceMetric,
           clipToNearLightVp: selection.clipToNearLightVp,
           feedbackEnabled: opts.dynamicBudget.enabled,
+          smrtEnabled: smrt.enabled,
+          smrtSinHalfAngle: Math.sin(smrtHalfAngle),
+          smrtRayLengthScale: smrt.rayLengthScale,
+          smrtExtrapolateMaxSlope: smrt.extrapolateMaxSlope,
+          smrtTexelDitherScale: smrt.texelDitherScale,
+          smrtRayCount: smrt.rayCount,
+          smrtSamplesPerRay: smrt.samplesPerRay,
         },
         this.frameUboScratch,
       ),
@@ -3298,6 +3370,7 @@ export class VirtualShadowMapController {
     readonly proj: VsmProjectionResult;
     readonly selection: ReturnType<typeof resolveVirtualShadowMapLevelSelection>;
     readonly cacheMode: VirtualShadowMapCacheMode;
+    readonly separateStaticCacheActive: boolean;
     readonly inv: ReturnType<VirtualShadowMapController['evaluatePendingInvalidations']>;
     readonly nextFrameIndex: number;
     readonly effectiveProjectionGeneration: number;
@@ -3352,6 +3425,7 @@ export class VirtualShadowMapController {
       },
       dynamicBudget: this.budgetFeedback.snapshot(),
       cacheMode: args.cacheMode,
+      separateStaticCacheActive: args.separateStaticCacheActive,
       dirtyLevelMask: inv.dirtyLevelMask,
       boundsConvergenceEnabled: opts.boundsConvergenceEnabled,
       costAccounting: this.buildCostAccounting(
@@ -3504,24 +3578,55 @@ export class VirtualShadowMapController {
     };
   }
 
-  private clusterCacheKey(
-    config: ResolvedClusterLodConfig,
+  // Scene edits already contribute old and new bounds through the shadow
+  // tracker. A stationary caster can also switch between cluster and regular
+  // raster when another row enters the light frustum. Include both sides of
+  // that admission change in the same bounded invalidation budget.
+  private addAdmissionBounds(input: PrepareVirtualShadowMapFrameInput, id: number): boolean {
+    if (this.pendingWorldBoxes.length + this.admissionBounds.length >= VSM_MAX_INVALID_BOXES * 6)
+      return false;
+    const obj = input.resolveObject(id);
+    if (!obj || (obj.objFlags & VISIBLE_SHADOW_CASTER) !== VISIBLE_SHADOW_CASTER) return false;
+    const { min, max } = transformWorldAabb(
+      obj.localBoundsMin,
+      obj.localBoundsMax,
+      obj.world,
+      obj.offset,
+    );
+    if (!min.every(Number.isFinite) || !max.every(Number.isFinite)) return false;
+    this.admissionBounds.push(min[0], min[1], min[2], max[0], max[1], max[2]);
+    return true;
+  }
+
+  /** Returns true when the change cannot be covered by local invalidations. */
+  private stageClusterAdmission(
+    input: PrepareVirtualShadowMapFrameInput,
     { mixed, clusterLevelMasks }: ReturnType<VirtualShadowMapController['prepareClusterLodViews']>,
-  ): string {
-    let clusterCfgKey = `${config.enabled ? 1 : 0}:${config.shadowTargetPixelsPerEdge ?? ''}`;
-    // Under pressure a row insertion can change another caster's representation.
-    // Keep the exact admitted subset in the submitted cache key only in mixed mode.
-    if (mixed) {
-      clusterCfgKey += ':mixed';
-      for (const [id, mask] of clusterLevelMasks) clusterCfgKey += `:${id}/${mask}`;
+  ): boolean {
+    this.admissionBounds.length = 0;
+    const previous = this.committedClusterCfgKey;
+    const { enabled, shadowTargetPixelsPerEdge: target } = input.clusterConfig;
+    // Each plan owns a fresh mask map. Keep its submitted version until commit
+    // so discarded preparations and aborted batches can recompute the delta.
+    const admitted = mixed ? clusterLevelMasks : undefined;
+    this.stagedClusterCfgKey = { enabled, target, admitted };
+    if (!previous) return false;
+    if (previous.enabled !== enabled || previous.target !== target) return true;
+    const old = previous.admitted;
+    if (!old || !admitted) return old !== admitted;
+    for (const [id, mask] of old) {
+      if (admitted.get(id) !== mask && !this.addAdmissionBounds(input, id)) return true;
     }
-    return clusterCfgKey;
+    for (const id of admitted.keys()) {
+      if (!old.has(id) && !this.addAdmissionBounds(input, id)) return true;
+    }
+    return false;
   }
 
   private evaluatePressureDiscontinuity(
     input: PrepareVirtualShadowMapFrameInput,
     proj: VsmProjectionResult,
-    clusterCfgKey: string,
+    clusterCfgChanged: boolean,
   ): { readonly cameraHistoryKey: string; readonly hasDiscontinuity: boolean } {
     const cameraHistoryKey = `${input.camera.viewHistoryKey ?? ''}:${input.camera.historyVersion ?? 0}`;
     const cameraHistoryCut =
@@ -3534,8 +3639,6 @@ export class VirtualShadowMapController {
         proj.resetReason === undefined &&
         (Math.abs(proj.deltaPageX) >= VSM_PAGE_TABLE_DIM ||
           Math.abs(proj.deltaPageY) >= VSM_PAGE_TABLE_DIM));
-    const clusterCfgChanged =
-      this.committedClusterCfgKey !== '' && this.committedClusterCfgKey !== clusterCfgKey;
     const manualOrConfig =
       this.pendingManualInvalidate ||
       this.pendingBoundsOverflow ||
@@ -3547,6 +3650,75 @@ export class VirtualShadowMapController {
       hasDiscontinuity:
         this.pendingCameraCut || cameraHistoryCut || cameraTeleportCut || manualOrConfig,
     };
+  }
+
+  private resolveSeparateStaticPoolState(
+    pool: PoolBuffers,
+    opts: NormalizedVirtualShadowMapOptions,
+    regularCasters: readonly CandidateRegularCaster[],
+    clusterBatches: readonly { readonly isStaticBatch: boolean }[],
+    resetReason: VirtualShadowMapInvalidationKind | undefined,
+  ): {
+    readonly staticDepthPoolBuffer: BufferId | undefined;
+    readonly separateStaticReady: boolean;
+  } {
+    let hasStatic = false;
+    let hasDynamic = false;
+    for (let i = 0; i < regularCasters.length; i++) {
+      if (regularCasters[i]?.isStatic) hasStatic = true;
+      else hasDynamic = true;
+    }
+    for (let i = 0; i < clusterBatches.length; i++) {
+      if (clusterBatches[i]?.isStaticBatch) hasStatic = true;
+      else hasDynamic = true;
+    }
+    const wantSeparateStatic = opts.separateStaticCache && hasStatic && hasDynamic;
+    const staticDepthPoolBuffer = wantSeparateStatic
+      ? this.ensureStaticDepthPool(pool)
+      : pool.staticDepthPoolBuffer;
+    const separateStaticReady = wantSeparateStatic && staticDepthPoolBuffer !== undefined;
+    if (separateStaticReady && !this.committedSeparateStaticCache && resetReason === undefined) {
+      this.pendingManualInvalidate = true;
+    }
+    return { staticDepthPoolBuffer, separateStaticReady };
+  }
+
+  private stageDynamicBudgetAndDiagnostics(
+    opts: NormalizedVirtualShadowMapOptions,
+    pool: PoolBuffers,
+    maxPhysicalPages: number,
+    clipmapLevels: VirtualShadowMapClipmapLevelCount,
+    dynamicLodBias: number,
+    nextFrameIndex: number,
+    cameraHistoryKey: string,
+    diagnostics: VirtualShadowMapFrameDiagnostics,
+  ): VirtualShadowMapFrameDiagnostics {
+    this.stagedFrameIndex = nextFrameIndex;
+    this.stagedCameraHistoryKey = cameraHistoryKey;
+    this.stagedConsumedCameraCut = this.pendingCameraCut;
+    this.stagedDynamicBudgetEnabled = opts.dynamicBudget.enabled;
+    this.stagedDynamicLodBias = opts.dynamicBudget.enabled ? dynamicLodBias : 0;
+    if (!opts.dynamicBudget.enabled) {
+      this.hasPreparedUncommittedFrame = true;
+      this.lastDiagnostics = diagnostics;
+      return diagnostics;
+    }
+    this.budgetFeedback.stageBeforeSubmit({
+      enabled: true,
+      assets: this.assets,
+      deviceEpoch: this.deviceEpoch,
+      poolBufferId: pool.countersBuffer,
+      poolCapacity: maxPhysicalPages,
+      clipmapLevels,
+      submittedLodBias: this.stagedDynamicLodBias,
+      onStaleDropped: () => {
+        this.droppedLateReadbacks += 1;
+      },
+    });
+    const finalDiagnostics = { ...diagnostics, dynamicBudget: this.budgetFeedback.snapshot() };
+    this.hasPreparedUncommittedFrame = true;
+    this.lastDiagnostics = finalDiagnostics;
+    return finalDiagnostics;
   }
 
   prepareFrame(input: PrepareVirtualShadowMapFrameInput): PreparedVirtualShadowMapPlan | undefined {
@@ -3595,8 +3767,12 @@ export class VirtualShadowMapController {
       masks.middleMask,
       masks.outerMask,
     );
-    const clusterCfgKey = this.clusterCacheKey(input.clusterConfig, clPrep);
-    const disc = this.evaluatePressureDiscontinuity(input, proj, clusterCfgKey);
+    const clusterCfgChanged = this.stageClusterAdmission(safeInput, clPrep);
+    const disc = this.evaluatePressureDiscontinuity(
+      input,
+      proj,
+      clusterCfgChanged || this.admissionBounds.length !== 0,
+    );
     if (disc.hasDiscontinuity && opts.dynamicBudget.enabled) {
       this.budgetFeedback.onPressureDiscontinuity(this.assets, this.deviceEpoch, () => {
         this.droppedLateReadbacks += 1;
@@ -3663,12 +3839,34 @@ export class VirtualShadowMapController {
       );
     }
 
+    const uploaded = this.uploadCasterAndDrawUniformBuffers(
+      work,
+      maxRasterWindows,
+      regularCasters,
+      clPrep.clusterViews,
+      input.meshesById,
+      safeInput.resolveObject,
+      windowIndexCapacityU32,
+      opts.fineClusterReferences,
+    );
+
+    const { staticDepthPoolBuffer, separateStaticReady } = this.resolveSeparateStaticPoolState(
+      pool,
+      opts,
+      regularCasters,
+      uploaded.clusterBatches,
+      proj.resetReason,
+    );
+
     const inv = this.evaluatePendingInvalidations(
       proj,
-      clusterCfgKey,
+      clusterCfgChanged,
       input.externalShadowCastersRevision,
     );
     const fullLayerInvalidated = inv.fullReasonCode !== VSM_INVALIDATION_NONE;
+    const separateStaticCacheActive =
+      separateStaticReady && inv.fullReasonCode !== VSM_INVALIDATION_LIGHT_DIRECTION;
+    this.stagedSeparateStaticCache = separateStaticCacheActive;
     const cacheMode: VirtualShadowMapCacheMode = fullLayerInvalidated ? 'uncached' : 'cached';
     if (fullLayerInvalidated && proj.resetReason === undefined) {
       this.stagedProjState.projectionGeneration =
@@ -3707,16 +3905,8 @@ export class VirtualShadowMapController {
       viewWidth: input.viewWidth,
       viewHeight: input.viewHeight,
       hasContactShadow: input.hasContactShadow,
+      separateStaticCacheActive,
     });
-
-    const uploaded = this.uploadCasterAndDrawUniformBuffers(
-      work,
-      maxRasterWindows,
-      regularCasters,
-      clPrep.clusterViews,
-      input.meshesById,
-      windowIndexCapacityU32,
-    );
 
     const diagnostics = this.buildActiveFrameDiagnostics({
       opts,
@@ -3724,6 +3914,7 @@ export class VirtualShadowMapController {
       proj,
       selection,
       cacheMode,
+      separateStaticCacheActive,
       inv,
       nextFrameIndex,
       effectiveProjectionGeneration,
@@ -3743,31 +3934,16 @@ export class VirtualShadowMapController {
       maxRasterWindows,
       cpuPrepMs: performance.now() - t0,
     });
-
-    this.stagedFrameIndex = nextFrameIndex;
-    this.stagedCameraHistoryKey = disc.cameraHistoryKey;
-    this.stagedConsumedCameraCut = this.pendingCameraCut;
-    this.stagedDynamicBudgetEnabled = opts.dynamicBudget.enabled;
-    this.stagedDynamicLodBias = opts.dynamicBudget.enabled ? dynamicLodBias : 0;
-    if (opts.dynamicBudget.enabled) {
-      this.budgetFeedback.stageBeforeSubmit({
-        enabled: true,
-        assets: this.assets,
-        deviceEpoch: this.deviceEpoch,
-        poolBufferId: pool.countersBuffer,
-        poolCapacity: maxPhysicalPages,
-        clipmapLevels,
-        submittedLodBias: this.stagedDynamicLodBias,
-        onStaleDropped: () => {
-          this.droppedLateReadbacks += 1;
-        },
-      });
-    }
-    const finalDiagnostics = opts.dynamicBudget.enabled
-      ? { ...diagnostics, dynamicBudget: this.budgetFeedback.snapshot() }
-      : diagnostics;
-    this.hasPreparedUncommittedFrame = true;
-    this.lastDiagnostics = finalDiagnostics;
+    const finalDiagnostics = this.stageDynamicBudgetAndDiagnostics(
+      opts,
+      pool,
+      maxPhysicalPages,
+      clipmapLevels,
+      dynamicLodBias,
+      nextFrameIndex,
+      disc.cameraHistoryKey,
+      diagnostics,
+    );
 
     const plan: PreparedVirtualShadowMapPlan = {
       active: true,
@@ -3792,6 +3968,8 @@ export class VirtualShadowMapController {
       pageFlagsBuffer: pool.pageFlagsBuffer,
       slotMetaBuffer: pool.slotMetaBuffer,
       depthPoolBuffer: pool.depthPoolBuffer,
+      ...(staticDepthPoolBuffer !== undefined ? { staticDepthPoolBuffer } : {}),
+      separateStaticCache: separateStaticCacheActive,
       countersBuffer: pool.countersBuffer,
       workListsBuffer: pool.workListsBuffer,
       windowsBuffer: pool.windowsBuffer,

@@ -24,13 +24,19 @@ world
 
 | Component / Field | Default | Intuition |
 |:--|:--|:--|
+| `ReflectionProbe.halfExtents` | `[1, 1, 1]` | Axis-aligned world box half-extents in meters defining probe influence volume |
+| `ReflectionProbe.priority` | `0` | Higher-priority probes take precedence in overlapping regions before lower-priority probes fill remaining weight |
 | `ReflectionProbe.boxProjection` | `false` | Enables parallax-corrected cubemap lookup inside rectangular rooms/corridors |
+| `ReflectionProbe.intensity` | `1` | Linear radiance multiplier for the probe's PMREM reflection contribution |
+| `ReflectionProbe.resolution` | `256` | Cubemap capture face resolution in texels |
+| Edge `blendBand` | `0.15` (fixed in probe table) | Normalized inner transition band (`clamp(blendBand, 0.02, 0.5)`): probe coverage fades smoothly via `smoothstep(1.0, 1.0 - band, max(abs(pos - center) / halfExtents))` across the outer 15% of each half-extent |
 | `CubeCamera` | Explicit target | Captures 6 cubemap faces into a `RenderTarget` for dynamic reflection maps |
 | Reflection hierarchy | Planar > SSR > Probe > Skylight | Local probes fill disoccluded pixels that SSR misses |
 
 ## Limits & Diagnostics
 
 - Enable `boxProjection: true` for indoor rooms so reflected walls stay grounded rather than sliding at infinity.
-- A `ReflectionProbe` captures local opaque geometry (excluding `VolumetricCloudLayer`) and overrides global `Skylight` IBL inside its `halfExtents`. Bound probes to enclosed interiors or local structures; placing an oversized probe in open outdoor space replaces sky+cloud IBL and creates a transition seam at the probe boundary.
+- A `ReflectionProbe` captures local opaque geometry (excluding `VolumetricCloudLayer`) and overrides global `Skylight` IBL inside its `halfExtents`. Inside a probe volume where neither a `LightProbe` nor Lumen GI covers the pixel, metallic surfaces (`metallic > 0`) also blend their multiple-scattering specular irradiance (`_multi`) toward the probe's lowest-mip diffuse sample (`roughness = 1.0` along the surface normal) weighted by probe coverage and `metallic`, preventing outdoor `Atmosphere` sky irradiance from leaking onto enclosed metallic surfaces.
+- Because the outer 15% of `halfExtents` (`blendBand = 0.15`) fades probe weight from `1` to `0`, size indoor `halfExtents` slightly past interior wall surfaces so metallic trim and walls inside the room stay in the full-weight interior region (`max_rel <= 0.85`). Bound probes to enclosed interiors or local structures; placing an oversized probe in open outdoor space replaces sky+cloud IBL and creates a transition seam at the probe boundary.
 - Initial cold-start PMREM filtering drains in a single frame once all 6 cubemap faces are captured; subsequent continuous updates amortize filtering to one step per frame.
 - Verify probe cubemap bindings and mip levels via `forgeax rhi inspect`.

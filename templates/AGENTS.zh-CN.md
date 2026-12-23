@@ -18,7 +18,7 @@
 
 ## 引擎契约
 
-- **根插件与执行域**：`forge.json#roots` 选择插件根（`engine` 在 Engine Worker 中运行游戏逻辑，`frontend` 负责 DOM/UI 与 Web Audio）。稳定 GUID 标识资产身份。
+- **根插件与执行域**：`forge.json#roots` 选择插件根（`engine` 在 Engine Worker 中运行游戏逻辑，`frontend` 负责 DOM/UI 与 Web Audio）。稳定 GUID 标识资产身份。在默认分 Worker 模式下，统计真实 3D 呈现帧率请使用 `@forgeax/engine/app` 的 `subscribeBrowserFrameCompleted(gameHost.canvas, ...)`（筛选 `event.presentation === 'ready'`），不要用主线程 `requestAnimationFrame` 或 ECS `Update` 次数。
 - **资产**：在 `assets/` 中创作源文件（`*.pack.ts`、`*.pack.json`、`<file>.meta.json`）；`dist/`、`pack-index.json`、DDC 和 `.forgeax/` 为生成产物。运行时创建的资产用 `ctx.assets.create(...)` 绑定，并在 `ctx.effect()` 中释放。
 - **插件**：游戏逻辑是原生 Cordis `Plugin`，清理逻辑注册在 `ctx.effect()` 中。
 - **导入路径**：仅导入 `@forgeax/engine` 或 `@forgeax/engine/<package-directory>`。

@@ -1,6 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import {
+  ANTIALIAS_TAA,
   Camera,
   DirectionalLight,
   DynamicResolution,
@@ -101,7 +102,7 @@ it('draws TAAU output coverage for GPU-claimed LOD meshes through indirect rows'
             near: 0.1,
             far: 20,
             aspect: 1,
-            antialias: 3,
+            antialias: ANTIALIAS_TAA,
             clearColor: [0, 0, 0, 1],
           },
         },

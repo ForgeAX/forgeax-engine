@@ -1,5 +1,6 @@
 export type { RenderTargetMaterialSourceBinding } from '@forgeax/engine-render/internal';
 
+import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type {
   RenderError,
   RenderResult,
@@ -75,7 +76,7 @@ export function createRenderTargetAuthoring() {
     getGeneration: currentGeneration,
   });
   const targets = new Set<RenderTarget>(),
-    sourceOwner = crypto.randomUUID();
+    sourceOwner = AssetGuid.format(AssetGuid.random());
   let nextSourceId = 1;
   return Object.freeze({
     descriptions() {

@@ -1,37 +1,65 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
+import { WATER_CONTENT_TEXTURE_BINDINGS } from '../../../water/src/content';
+import {
+  createWaterMaterialAsset,
+  WATER_BASE_PARAMETERS,
+} from '../../../water/src/material-family';
+import { compileSingleLayerWaterProgramSet } from '../../../water/src/render/slw-material-lowering';
 
-const surface = readFileSync(new URL('../water-surface.wgsl', import.meta.url), 'utf8');
-const slw = readFileSync(new URL('../single-layer-water.wgsl', import.meta.url), 'utf8');
-const temporal = readFileSync(new URL('../scene-temporal.wgsl', import.meta.url), 'utf8');
-const functionSource = (source: string, name: string) => {
-  const match = new RegExp(`fn ${name}\\([\\s\\S]*?\\n\\}`).exec(source)?.[0];
-  if (!match) throw new Error(`Missing production ${name}`);
-  return match;
-};
-const depthProducer = /surface\.sceneDepthWithoutWaterM = select\([\s\S]*?;/.exec(slw)?.[0];
-const depthFoam = / {2}let depthHit = [\s\S]*? {2}let depthFoam = [\s\S]*?;/.exec(surface)?.[0];
-if (!depthProducer || !depthFoam) throw new Error('Missing production scene-depth foam path');
+function functionSource(source: string, name: string): string {
+  const start = source.indexOf(`fn ${name}(`);
+  const open = source.indexOf('{', start);
+  let depth = 1;
+  let end = open + 1;
+  for (; depth > 0 && end < source.length; end++) {
+    if (source[end] === '{') depth++;
+    if (source[end] === '}') depth--;
+  }
+  if (start < 0 || depth !== 0) throw new Error(`Missing production function ${name}`);
+  return source.slice(start, end);
+}
 
-it('uses actual perspective and orthographic depth hits and rejects clear, foreground and back faces', async () => {
+const oceanAsset = createWaterMaterialAsset({
+  kind: 'ocean',
+  textures: WATER_CONTENT_TEXTURE_BINDINGS,
+});
+const slwForwardWgsl = compileSingleLayerWaterProgramSet({ asset: oceanAsset }).forwardWgsl;
+const waterSurfaceWgsl = readFileSync(
+  new URL('../../../water/src/shaders/water-surface.wgsl', import.meta.url),
+  'utf8',
+);
+
+const beachContactStart = waterSurfaceWgsl.indexOf('    let contactDepthFade = select(');
+const beachContactEnd = waterSurfaceWgsl.indexOf('    // BeachFoam Exp[18,', beachContactStart);
+const simContactStart = waterSurfaceWgsl.indexOf('    let simContactFade = select(');
+const simContactEnd = waterSurfaceWgsl.indexOf('    let simDetect =', simContactStart);
+if (beachContactStart < 0 || beachContactEnd < 0 || simContactStart < 0 || simContactEnd < 0) {
+  throw new Error('Missing production BeachFoam / SampleFluidSimulation contact depth fade block');
+}
+
+it('reconstructs perspective and orthographic scene depth via waterConvertFromDeviceZ and attenuates foam across foreground, contact, and two-sided faces', async () => {
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Scene-depth foam requires a Dawn adapter');
   const device = await adapter.requestDevice();
   const errors: string[] = [];
   device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
   device.pushErrorScope('validation');
+
+  const simDepthMinM = WATER_BASE_PARAMETERS.simFoamDepthMinM; // 0.08 m
+  const beachDepthMinM = WATER_BASE_PARAMETERS.foamDepthMinM; // 0.64 m
   const cases = [
-    { scene: 10.25, water: 10, front: true, hit: true },
-    { scene: 0, water: 10, front: true, hit: false },
-    { scene: 9, water: 10, front: true, hit: false },
-    { scene: 10, water: 10, front: true, hit: false },
-    { scene: 15, water: 10, front: true, hit: true },
-    { scene: 1, water: 1, front: true, hit: false },
-    { scene: 50, water: 50, front: true, hit: false },
-    { scene: 10.001, water: 10, front: true, hit: true },
-    { scene: 50.001, water: 50, front: true, hit: true },
-    { scene: 10.25, water: 10, front: false, hit: false },
-    { scene: 1.25, water: 1, front: true, hit: true },
+    { scene: 10.25, water: 10, front: true },
+    { scene: 0, water: 10, front: true },
+    { scene: 9, water: 10, front: true },
+    { scene: 10, water: 10, front: true },
+    { scene: 15, water: 10, front: true },
+    { scene: 1, water: 1, front: true },
+    { scene: 50, water: 50, front: true },
+    { scene: 10.02, water: 10, front: true },
+    { scene: 10.32, water: 10, front: true },
+    { scene: 10.25, water: 10, front: false },
+    { scene: 9, water: 10, front: false },
   ];
   const samples = new Float32Array(
     [false, true].flatMap((orthographic) =>
@@ -59,42 +87,30 @@ it('uses actual perspective and orthographic depth hits and rejects clear, foreg
     size: samples.byteLength,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
-  let actual: number[] = [];
   try {
     device.queue.writeBuffer(source, 0, samples);
     const module = device.createShaderModule({
       code: `
-struct View { inverseViewProj: mat4x4<f32>, worldViewProj: mat4x4<f32>, temporalProjection: vec4<f32> }
-struct Surface { sceneDepthWithoutWaterM: f32 }
+struct WaterHeightLerpOutput { alpha: f32, alphaNoContrast: f32 }
+struct Material { foamDepthMinM: f32, simFoamDepthMinM: f32 }
 struct Input { frontFacing: bool, sceneDepthWithoutWaterM: f32, pixelDepthM: f32 }
-struct Material { sceneDepthFoamWidthM: f32, sceneDepthFoamAmount: f32 }
-var<private> view: View;
 @group(0) @binding(0) var<storage, read> samples: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>>;
-${functionSource(temporal, 'sceneViewZ')}
-${functionSource(slw, 'waterWorld')}
-${functionSource(slw, 'waterViewDepth')}
+${functionSource(slwForwardWgsl, 'waterConvertFromDeviceZ')}
+${functionSource(waterSurfaceWgsl, 'evaluateCheapContrast')}
+${functionSource(waterSurfaceWgsl, 'evaluateHeightLerp')}
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let sample = samples[id.x];
-  view.temporalProjection = vec4<f32>(1.0, 100.0, sample.w, 0.0);
-  view.worldViewProj = mat4x4<f32>(vec4<f32>(1.0,0.0,0.0,0.0), vec4<f32>(0.0,1.0,0.0,0.0),
-    vec4<f32>(0.0,0.0,1.0/99.0,-1.0), vec4<f32>(0.0,0.0,100.0/99.0,0.0));
-  view.inverseViewProj = mat4x4<f32>(vec4<f32>(1.0,0.0,0.0,0.0), vec4<f32>(0.0,1.0,0.0,0.0),
-    vec4<f32>(0.0,0.0,0.0,0.99), vec4<f32>(0.0,0.0,-1.0,0.01));
-  if (sample.w > 0.5) {
-    view.worldViewProj[2] = vec4<f32>(0.0,0.0,1.0/99.0,0.0);
-    view.worldViewProj[3] = vec4<f32>(0.0,0.0,100.0/99.0,1.0);
-    view.inverseViewProj[2] = vec4<f32>(0.0,0.0,99.0,0.0);
-    view.inverseViewProj[3] = vec4<f32>(0.0,0.0,-100.0,1.0);
-  }
-  let sceneUv = vec2<f32>(0.5);
-  let sceneRawDepth = sample.x;
-  var surface = Surface(0.0);
-  ${depthProducer}
-  let input = Input(sample.z > 0.5, surface.sceneDepthWithoutWaterM, sample.y);
-  let material = Material(1.2, 1.2);
-  ${depthFoam}
-  result[id.x] = vec4<f32>(surface.sceneDepthWithoutWaterM, select(0.0, 1.0, depthHit), depthFoam, 1.0);
+  let projection = vec4<f32>(1.0, 100.0, sample.w, 0.0);
+  let sceneDepthM = waterConvertFromDeviceZ(sample.x, projection);
+  let input = Input(sample.z > 0.5, sceneDepthM, sample.y);
+  let material = Material(${beachDepthMinM}, ${simDepthMinM});
+  let rawThicknessM = input.sceneDepthWithoutWaterM - input.pixelDepthM;
+${waterSurfaceWgsl.slice(beachContactStart, beachContactEnd)}
+${waterSurfaceWgsl.slice(simContactStart, simContactEnd)}
+  let heightLerp = evaluateHeightLerp(0.8, 0.5, 0.0);
+  let simFoamOpacity = clamp(heightLerp.alpha * simContactFade, 0.0, 1.0);
+  result[id.x] = vec4<f32>(sceneDepthM, simContactFade, contactDepthFade, simFoamOpacity);
 }`,
     });
     expect(
@@ -120,15 +136,23 @@ ${functionSource(slw, 'waterViewDepth')}
     encoder.copyBufferToBuffer(output, 0, readback, 0, samples.byteLength);
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(GPUMapMode.READ);
-    actual = Array.from(new Float32Array(readback.getMappedRange()));
+    const actual = Array.from(new Float32Array(readback.getMappedRange()));
     readback.unmap();
+    const expectedLerpAlpha = Math.max(0, Math.min(1, -1 + 2 * 0.8 + 0.5)); // 1.0
     for (let index = 0; index < cases.length * 2; index++) {
       const sample = requiredFixtureValue(cases[index % cases.length]);
-      expect(actual[index * 4]).toBeCloseTo(sample.scene || 100, 4);
-      expect(actual[index * 4 + 1]).toBe(Number(sample.hit));
-      const clearance = Math.max(0, Math.min(1, (sample.scene - sample.water) / 1.2));
-      const expected = sample.hit ? (1 - clearance * clearance * (3 - 2 * clearance)) * 1.2 : 0;
-      expect(actual[index * 4 + 2]).toBeCloseTo(expected, 4);
+      const expectedSceneDepth = sample.scene === 0 ? 100 : sample.scene;
+      const thickness = expectedSceneDepth - sample.water;
+      const expectedSimFade = sample.front
+        ? Math.max(0, Math.min(1, thickness / simDepthMinM))
+        : 1.0;
+      const expectedBeachFade = sample.front
+        ? Math.max(0, Math.min(1, thickness / beachDepthMinM))
+        : 1.0;
+      expect(actual[index * 4]).toBeCloseTo(expectedSceneDepth, 4);
+      expect(actual[index * 4 + 1]).toBeCloseTo(expectedSimFade, 3);
+      expect(actual[index * 4 + 2]).toBeCloseTo(expectedBeachFade, 3);
+      expect(actual[index * 4 + 3]).toBeCloseTo(expectedLerpAlpha * expectedSimFade, 3);
     }
   } finally {
     const validation = (await device.popErrorScope())?.message ?? null;
@@ -136,7 +160,6 @@ ${functionSource(slw, 'waterViewDepth')}
     output.destroy();
     readback.destroy();
     device.destroy();
-    console.info('[water-scene-depth-foam]', JSON.stringify({ actual, validation, errors }));
     expect(validation).toBeNull();
     expect(errors).toEqual([]);
   }

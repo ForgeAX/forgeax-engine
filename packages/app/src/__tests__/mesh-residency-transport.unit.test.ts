@@ -471,7 +471,7 @@ it('aborts an unfinished receiver preparation before waiting for its physical re
     kind: 'mesh-prepare',
     requestId: 1,
     entity: 42,
-    input: { ...identity, meshHandle: f.meshHandle, mesh: f.mesh },
+    input: { ...identity, meshHandle: f.meshHandle, mesh: f.mesh, revision: f.input.assetRevision },
   });
   const releasing = receiver.receive({ kind: 'mesh-release', requestId: 1, identity, evict: true });
   await aborted.promise;
@@ -761,7 +761,9 @@ it.each([
   f.respond('mesh-ready');
   const first = await pending[0];
   if (!first?.ok) throw new Error('expected a prepared lease');
-  const released = first.value.release(true).catch((cause) => cause);
+  const fence = first.value.release(true);
+  if (fence === undefined) throw Error('expected a release fence');
+  const released = fence.catch((cause) => cause);
   const controller = new AbortController();
   const waiting = f.source.prepare(f.input, { signal: controller.signal, waitForCapacity: true });
   const outcome = waiting.catch((cause) => cause);
@@ -1144,4 +1146,151 @@ it('retains current-frame rejection and unexpected physical failures after curre
   );
   expect(recordStageLane).toHaveBeenCalledTimes(2);
   await receiver.dispose();
+});
+
+it('keeps unconfirmed preparation owned across both deadlines and ignores stale release messages', async () => {
+  vi.useFakeTimers();
+  const f = sourceFixture();
+  const pending = f.source.prepare(f.input);
+  const outcome = pending.catch((cause: unknown) => cause);
+  await vi.advanceTimersByTimeAsync(29_999);
+  expect(f.messages).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(f.messages[1]?.kind).toBe('mesh-release');
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(f.source.hasUnreleasedMeshes).toBe(true);
+  expect(await outcome).toMatchObject({
+    code: 'dynamic-geometry-gpu-not-ready',
+    expected: 'mesh release ACK for request 1 (started pending)',
+    detail: { actual: 'mesh release fence timed out', generation: 7, revision: 1 },
+  });
+  expect(f.source.requiresRetirementAcknowledgement).toBe(true);
+  f.respond('mesh-ready');
+  f.respond('mesh-released', 8);
+  f.respond('mesh-released', 7, 2);
+  expect(f.source.hasUnreleasedMeshes).toBe(true);
+  expect(f.source.holdsPrepared(f.meshHandle, 1)).toBe(false);
+  f.respond('mesh-released');
+  expect(f.source.hasUnreleasedMeshes).toBe(false);
+  expect(f.source.requiresRetirementAcknowledgement).toBe(false);
+  f.assets.dispose();
+});
+
+it.each([
+  true,
+  false,
+])('tracks a slow physical release until its matching ACK (recoverable %s)', async (recoverable) => {
+  vi.useFakeTimers();
+  const f = sourceFixture();
+  const barrier = deferred<void>();
+  const receiver = new RenderMeshResidency(
+    {
+      preparePublishedMeshResidency: async () =>
+        ok({
+          deviceGeneration: 7,
+          release: () => barrier.promise,
+        }),
+      currentDeviceGeneration: () => 7,
+    } as unknown as Renderer,
+    identity,
+    (message) => f.source.receive(message),
+  );
+  const pending = f.source.prepare(f.input, { recoverable });
+  const prepare = f.messages[0];
+  if (prepare?.kind !== 'mesh-prepare') throw Error('missing preparation');
+  await receiver.receive(prepare);
+  const lease = (await pending).unwrap();
+  const released = lease.release(false);
+  if (released === undefined) throw Error('expected a physical release fence');
+  const outcome = released.catch((cause: unknown) => cause);
+  const release = f.messages[1];
+  if (release?.kind !== 'mesh-release') throw Error('missing release');
+  const retiring = receiver.receive(release);
+  await vi.advanceTimersByTimeAsync(29_999);
+  expect(f.source.holdsPrepared(f.meshHandle, 1)).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(f.source.hasUnreleasedMeshes).toBe(true);
+  expect(await outcome).toMatchObject({
+    code: 'dynamic-geometry-gpu-not-ready',
+    expected: 'mesh release ACK for request 1 (started ready)',
+    detail: { actual: 'mesh release fence timed out', generation: 7, revision: 1 },
+  });
+  expect(f.source.requiresRetirementAcknowledgement).toBe(!recoverable);
+  expect(f.source.holdsPrepared(f.meshHandle, 1)).toBe(false);
+  barrier.resolve();
+  await retiring;
+  expect(f.source.hasUnreleasedMeshes).toBe(false);
+  expect(lease.isCurrent()).toBe(false);
+  await receiver.dispose();
+  f.assets.dispose();
+});
+
+it('keeps a failed release fenced until a confirmed shutdown', async () => {
+  const f = sourceFixture();
+  const pending = f.source.prepare(f.input);
+  f.respond('mesh-ready');
+  const lease = (await pending).unwrap();
+  const released = lease.release(false);
+  f.respond('mesh-released', 8);
+  await expect(released).rejects.toMatchObject({ code: 'dynamic-geometry-gpu-not-ready' });
+  expect(f.source.requiresRetirementAcknowledgement).toBe(true);
+  expect(f.source.holdsPrepared(f.meshHandle, 1)).toBe(false);
+  f.source.confirmRetirement();
+  expect(f.source.hasUnreleasedMeshes).toBe(false);
+  await lease.release(true);
+  f.assets.dispose();
+});
+
+it('keeps ownership if posting a release fails and settles the caller immediately', async () => {
+  vi.useFakeTimers();
+  const f = sourceFixture();
+  const source = new SourceMeshResidency(f.world, () => ({
+    ...identity,
+    generation: 7,
+    post: (message) => {
+      if (message.kind === 'mesh-release') throw Error('port closed');
+    },
+  }));
+  const pending = source.prepare(f.input);
+  source.receive({
+    kind: 'mesh-ready',
+    identity,
+    requestId: 1,
+    result: { ok: true, deviceGeneration: 7 },
+  });
+  const lease = (await pending).unwrap();
+  await expect(lease.release(false)).rejects.toMatchObject({
+    code: 'dynamic-geometry-gpu-not-ready',
+  });
+  expect(vi.getTimerCount()).toBe(0);
+  expect(source.hasUnreleasedMeshes).toBe(true);
+  expect(source.requiresRetirementAcknowledgement).toBe(true);
+  expect(source.holdsPrepared(f.meshHandle, 1)).toBe(false);
+  source.confirmRetirement();
+  expect(source.hasUnreleasedMeshes).toBe(false);
+  f.assets.dispose();
+});
+
+it('does not reuse unconfirmed release credits until a matching ACK arrives', async () => {
+  vi.useFakeTimers();
+  const f = sourceFixture();
+  const pending = Array.from({ length: 32 }, () => f.source.prepare(f.input));
+  const settled = Promise.allSettled(pending);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect((await settled).every((outcome) => outcome.status === 'rejected')).toBe(true);
+  const overflow = f.source.prepare(f.input);
+  expect(f.messages).toHaveLength(64);
+  expect(await overflow).toMatchObject({
+    ok: false,
+    error: { code: 'dynamic-geometry-budget-exceeded', detail: { used: 32, limit: 32 } },
+  });
+  f.respond('mesh-released');
+  const admitted = f.source.prepare(f.input);
+  expect(f.messages[64]).toMatchObject({ kind: 'mesh-prepare', requestId: 33 });
+  f.respond('mesh-ready', 7, 33);
+  expect((await admitted).ok).toBe(true);
+  f.source.confirmRetirement();
+  expect(f.source.hasUnreleasedMeshes).toBe(false);
+  f.assets.dispose();
 });

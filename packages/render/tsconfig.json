@@ -78,9 +78,6 @@
     },
     {
       "path": "../terrain"
-    },
-    {
-      "path": "../water"
     }
   ]
 }

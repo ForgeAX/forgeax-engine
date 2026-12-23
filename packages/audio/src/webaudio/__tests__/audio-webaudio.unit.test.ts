@@ -958,6 +958,56 @@ function makeMockAudioParam(initialValue: number): AudioParam {
   // Shared mock factories (reused across test files in this milestone)
   // ---------------------------------------------------------------------------
 
+  describe('listener spatialization across Web Audio implementations', () => {
+    const pose = {
+      positionX: 1,
+      positionY: 2,
+      positionZ: 3,
+      forwardX: 1,
+      forwardY: 0,
+      forwardZ: 0,
+      upX: 0,
+      upY: 1,
+      upZ: 0,
+    };
+
+    it('applies Host poses and world transforms to a method-only listener', () => {
+      const context = makeMockAudioContext('running');
+      const listener = { setPosition: vi.fn(), setOrientation: vi.fn() };
+      Object.defineProperty(context, 'listener', { value: listener });
+      const engine = new WebAudioEngine({ context });
+      try {
+        engine.setListenerPose(pose);
+        expect(listener.setPosition).toHaveBeenCalledWith(1, 2, 3);
+        expect(listener.setOrientation).toHaveBeenCalledWith(1, 0, 0, 0, 1, 0);
+        const world = mat4.create();
+        mat4.compose(world, vec3.create(-4, 5, 6), [0, 0, 0, 1], vec3.create(1, 2, 3));
+        syncListenerFromWorldMatrix(context.listener, world as unknown as Float32Array);
+        expect(listener.setPosition).toHaveBeenLastCalledWith(-4, 5, 6);
+        const axes = listener.setOrientation.mock.calls[1];
+        expect(axes?.map((n: number) => n + 0)).toEqual([0, 0, -1, 0, 1, 0]);
+      } finally {
+        engine.destroy();
+      }
+    });
+
+    it('prefers complete AudioParams even when legacy methods exist', () => {
+      const context = makeMockAudioContext('running');
+      const legacy = { setPosition: vi.fn(), setOrientation: vi.fn() };
+      Object.assign(context.listener, legacy);
+      const engine = new WebAudioEngine({ context });
+      try {
+        engine.setListenerPose(pose);
+        expect(context.listener.positionZ.value).toBe(3);
+        expect(context.listener.forwardX.value).toBe(1);
+        expect(legacy.setPosition).not.toHaveBeenCalled();
+        expect(legacy.setOrientation).not.toHaveBeenCalled();
+      } finally {
+        engine.destroy();
+      }
+    });
+  });
+
   function makeMockAudioContext(initialState: AudioContextState = 'suspended'): AudioContext {
     return {
       state: initialState,

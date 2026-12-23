@@ -21,17 +21,45 @@ import {
 
 const GESTURE_EVENTS = ['click', 'keydown', 'touchstart'] as const;
 const GAIN_TRANSITION_SECONDS = 0.01;
-const LISTENER_KEYS = [
-  'positionX',
-  'positionY',
-  'positionZ',
-  'forwardX',
-  'forwardY',
-  'forwardZ',
-  'upX',
-  'upY',
-  'upZ',
-] as const;
+// Firefox exposes the method-based AudioListener API even when PannerNode
+// supports AudioParams. Choose each complete vector group on the listener.
+function writeListenerPosition(listener: AudioListener, x: number, y: number, z: number): void {
+  if (!listener.positionX || !listener.positionY || !listener.positionZ) {
+    listener.setPosition(x, y, z);
+    return;
+  }
+  listener.positionX.value = x;
+  listener.positionY.value = y;
+  listener.positionZ.value = z;
+}
+
+function writeListenerOrientation(
+  listener: AudioListener,
+  x: number,
+  y: number,
+  z: number,
+  upX: number,
+  upY: number,
+  upZ: number,
+): void {
+  if (
+    !listener.forwardX ||
+    !listener.forwardY ||
+    !listener.forwardZ ||
+    !listener.upX ||
+    !listener.upY ||
+    !listener.upZ
+  ) {
+    listener.setOrientation(x, y, z, upX, upY, upZ);
+    return;
+  }
+  listener.forwardX.value = x;
+  listener.forwardY.value = y;
+  listener.forwardZ.value = z;
+  listener.upX.value = upX;
+  listener.upY.value = upY;
+  listener.upZ.value = upZ;
+}
 
 const isPos = (v: number) => Number.isFinite(v) && v > 0;
 const isNonNeg = (v: number) => Number.isFinite(v) && v >= 0;
@@ -222,7 +250,16 @@ export class WebAudioEngine {
     if (this.retireClosedContext()) return;
     const listener = this.ensureContext()?.listener;
     if (!listener) return;
-    for (const key of LISTENER_KEYS) listener[key].value = pose[key];
+    writeListenerPosition(listener, pose.positionX, pose.positionY, pose.positionZ);
+    writeListenerOrientation(
+      listener,
+      pose.forwardX,
+      pose.forwardY,
+      pose.forwardZ,
+      pose.upX,
+      pose.upY,
+      pose.upZ,
+    );
   }
 
   private ensureContext(): BaseAudioContext | undefined {
@@ -960,23 +997,32 @@ export class WebAudioEngine {
 
 const _listenerScratch = vec3.create();
 
-function writeScratch(x: AudioParam, y: AudioParam, z: AudioParam): void {
-  x.value = _listenerScratch[0] as number;
-  y.value = _listenerScratch[1] as number;
-  z.value = _listenerScratch[2] as number;
-}
-
 export function syncListenerFromWorldMatrix(
   listener: AudioListener,
   worldMatrix: Float32Array,
 ): void {
   const m = worldMatrix as unknown as mat4.Mat4Like;
   mat4.getTranslation(_listenerScratch, m);
-  writeScratch(listener.positionX, listener.positionY, listener.positionZ);
+  writeListenerPosition(
+    listener,
+    _listenerScratch[0] as number,
+    _listenerScratch[1] as number,
+    _listenerScratch[2] as number,
+  );
   mat4.getForward(_listenerScratch, m);
-  writeScratch(listener.forwardX, listener.forwardY, listener.forwardZ);
+  const x = _listenerScratch[0] as number;
+  const y = _listenerScratch[1] as number;
+  const z = _listenerScratch[2] as number;
   mat4.getUp(_listenerScratch, m);
-  writeScratch(listener.upX, listener.upY, listener.upZ);
+  writeListenerOrientation(
+    listener,
+    x,
+    y,
+    z,
+    _listenerScratch[0] as number,
+    _listenerScratch[1] as number,
+    _listenerScratch[2] as number,
+  );
 }
 
 export function audioListenerSyncSystem(ctx: AudioContext, worldMatrix: Float32Array): void {

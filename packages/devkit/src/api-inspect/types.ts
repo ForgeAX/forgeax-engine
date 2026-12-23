@@ -21,6 +21,8 @@ export interface FacadeEntry {
 export interface IndexedMemberSpan {
   readonly start: number;
   readonly end: number;
+  readonly extraSpans?: readonly (readonly [start: number, end: number])[];
+  readonly nonPublic?: true;
   readonly typeofTarget?: string;
   readonly members?: Readonly<Record<string, IndexedMemberSpan>>;
 }
@@ -29,6 +31,7 @@ export interface IndexedLocalDecl {
   readonly kind: string;
   readonly start: number;
   readonly end: number;
+  readonly extraSpans?: readonly (readonly [start: number, end: number])[];
   readonly members?: Readonly<Record<string, IndexedMemberSpan>>;
 }
 
@@ -86,7 +89,7 @@ export interface IndexedFacadeRecord {
 export type CachedComponentFields = Readonly<Record<string, { readonly default?: unknown }>>;
 
 export interface ApiInspectDiskIndex {
-  readonly schemaVersion: 4;
+  readonly schemaVersion: 5;
   readonly enginePkgRealpath: string;
   readonly engineVersion: string;
   readonly enginePkgStat?: { readonly mtimeMs: number; readonly size: number };

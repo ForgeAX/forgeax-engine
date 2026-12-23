@@ -42,7 +42,7 @@ Standard 前向渲染按主方向光在前的顺序处理方向光。场景索�
 
 Uniform 路径也会省去未使用的基础纹理绑定。场景索引路径保留共享的四组绑定布局。顺序无关透明等为混合队列统一指定程序的工序仍可使用通用着色器。自定义 Surface 沿用自己的契约。
 
-延迟渲染时，能写入 GBuffer 的表面由延迟光照统一着色。ForgeAX 当前的 Standard GBuffer 没有编码清漆层的权重和粗糙度，因此延迟路径在光照后沿用已有颜色和深度，直接为这些表面着色。前向路径在不透明绘制阶段就完成清漆着色。`needsForwardInDeferred` 只回答这一项绘制分配问题。阴影、深度等辅助工序可以共用队列，GBuffer 和后续着色共用同一套队列划分，避免漏画或重复着色。透明材质另有规则。详见[不透明着色器与绘制分配](features/custom-surface-shaders.md#opaque-shader-selection-and-pass-ownership)。
+延迟渲染时，能写入 GBuffer 的表面由延迟光照统一着色。ForgeAX 当前的 Standard GBuffer 没有编码清漆层的权重和粗糙度，因此延迟路径在光照后沿用已有颜色和深度，直接为这些表面着色。前向路径在不透明绘制阶段就完成清漆着色。`needsForwardInDeferred` 只回答这一项绘制分配问题。阴影、深度等辅助工序可以共用队列，GBuffer 和后续着色共用同一套队列划分，避免漏画或重复着色。透明材质另有规则。详见[不透明着色器与绘制分配](README.md#opaque-shader-selection-and-pass-ownership)。
 
 ### Standard 材质输入
 

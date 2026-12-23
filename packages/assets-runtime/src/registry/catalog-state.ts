@@ -379,9 +379,14 @@ export class CatalogReplica {
     return request;
   }
 
-  private resolveRow(row: CatalogEntry): CatalogEntry {
-    if (this.source.url === undefined) return row;
-    const packageUrl = resolveCatalogAssetUrl({ packIndexUrl: this.source.url }, row.packageUrl);
+  private resolveRow(row: CatalogEntry, packages?: Map<string, string>): CatalogEntry {
+    const packIndexUrl = this.source.url;
+    if (packIndexUrl === undefined) return row;
+    let packageUrl = packages?.get(row.packageUrl);
+    if (packageUrl === undefined) {
+      packageUrl = resolveCatalogAssetUrl({ packIndexUrl }, row.packageUrl);
+      packages?.set(row.packageUrl, packageUrl);
+    }
     return packageUrl === row.packageUrl ? row : { ...row, packageUrl };
   }
 
@@ -489,6 +494,68 @@ export class CatalogReplica {
     return promise;
   }
 
+  private installBaselineRows(
+    rows: readonly CatalogEntry[],
+    previous: Map<string, CatalogEntry>,
+    isReconcile: boolean,
+  ): Set<string> {
+    // A single package can contribute thousands of entries. Limit URL reuse
+    // to this synchronous enumeration so a new index or base never sees stale URLs.
+    const packages = new Map<string, string>();
+    const publications: PublicationCopies = new Map();
+    const reconciledGuids = new Set<string>();
+    let changed = false;
+    for (const input of rows) {
+      const entry = this.resolveRow(input, packages);
+      const key = guidKey(entry.guid);
+      const old = previous.get(key);
+      const equal = old !== undefined && sameValue(old, entry);
+      this.entries.set(key, equal ? old : freezeEntry(entry, publications));
+      if (!equal) {
+        changed = true;
+        if (isReconcile) reconciledGuids.add(key);
+        if (this.reads.size > 0) this.changedAt.set(key, this.version + 1);
+      }
+      previous.delete(key);
+    }
+    for (const key of previous.keys()) {
+      if (isReconcile) reconciledGuids.add(key);
+      if (this.reads.size > 0) this.changedAt.set(key, this.version + 1);
+    }
+    if (changed || previous.size) this.version += 1;
+    return reconciledGuids;
+  }
+
+  private applyPendingBaselineDeltas(isReconcile: boolean, reconciledGuids: Set<string>): void {
+    const pending = this.drainPending(isReconcile);
+    const baselineRevisions = new Map(this.revisions);
+    for (const delta of pending) {
+      // The enumeration can already include commits observed while it was in flight.
+      if (
+        delta.authority !== 'degraded' &&
+        (this.expectedScope === undefined ||
+          (delta.scopeId === this.scopeId && delta.generation === this.generation)) &&
+        delta.revisions !== undefined &&
+        delta.revisions.current.length > 0 &&
+        checkCatalogRevisionContinuity(delta.revisions, hasIdentityChanges(delta)) === undefined &&
+        delta.revisions.current.every(
+          (point) => point.revision <= (baselineRevisions.get(point.rootId) ?? -1),
+        ) &&
+        (delta.revisions.current.every(
+          (point) => point.revision < (baselineRevisions.get(point.rootId) ?? -1),
+        ) ||
+          this.matchesDelta(delta))
+      )
+        continue;
+      this.fold(delta, false);
+      if (isReconcile) {
+        for (const entry of [...delta.added, ...delta.changed])
+          reconciledGuids.add(guidKey(entry.guid));
+        for (const guid of delta.removed) reconciledGuids.add(guidKey(guid));
+      }
+    }
+  }
+
   private async loadBaseline(isReconcile: boolean): Promise<SnapshotResult> {
     let result: Awaited<ReturnType<CatalogSource['enumerate']>>;
     try {
@@ -519,57 +586,11 @@ export class CatalogReplica {
     this.entries.clear();
     this.revisions.clear();
     for (const point of result.revisions ?? []) this.revisions.set(point.rootId, point.revision);
-    const changed: CatalogEntry[] = [];
-    const publications: PublicationCopies = new Map();
-    for (const input of result.value) {
-      const entry = this.resolveRow(input);
-      const key = guidKey(entry.guid);
-      const old = previous.get(key);
-      const equal = old !== undefined && sameValue(old, entry);
-      this.entries.set(key, equal ? old : freezeEntry(entry, publications));
-      if (!equal) {
-        changed.push(entry);
-        if (this.reads.size > 0) this.changedAt.set(key, this.version + 1);
-      }
-      previous.delete(key);
-    }
-    for (const key of previous.keys())
-      if (this.reads.size > 0) this.changedAt.set(key, this.version + 1);
-    if (changed.length || previous.size) this.version += 1;
+    const reconciledGuids = this.installBaselineRows(result.value, previous, isReconcile);
     this.stale = false;
     this.diagnostics = [];
     this.baselineReady = true;
-    const pending = this.drainPending(isReconcile);
-    const baselineRevisions = new Map(this.revisions);
-    const reconciledGuids = new Set([
-      ...changed.map((entry) => guidKey(entry.guid)),
-      ...previous.keys(),
-    ]);
-    for (const delta of pending) {
-      // The enumeration can already include commits observed while it was in flight.
-      if (
-        delta.authority !== 'degraded' &&
-        (this.expectedScope === undefined ||
-          (delta.scopeId === this.scopeId && delta.generation === this.generation)) &&
-        delta.revisions !== undefined &&
-        delta.revisions.current.length > 0 &&
-        checkCatalogRevisionContinuity(delta.revisions, hasIdentityChanges(delta)) === undefined &&
-        delta.revisions.current.every(
-          (point) => point.revision <= (baselineRevisions.get(point.rootId) ?? -1),
-        ) &&
-        (delta.revisions.current.every(
-          (point) => point.revision < (baselineRevisions.get(point.rootId) ?? -1),
-        ) ||
-          this.matchesDelta(delta))
-      )
-        continue;
-      this.fold(delta, false);
-      if (isReconcile) {
-        for (const entry of [...delta.added, ...delta.changed])
-          reconciledGuids.add(guidKey(entry.guid));
-        for (const guid of delta.removed) reconciledGuids.add(guidKey(guid));
-      }
-    }
+    this.applyPendingBaselineDeltas(isReconcile, reconciledGuids);
     this.currentSnapshot = this.makeSnapshot();
     if (isReconcile) {
       const current: CatalogEntry[] = [];

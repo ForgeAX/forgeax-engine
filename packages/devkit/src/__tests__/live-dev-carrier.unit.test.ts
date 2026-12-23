@@ -842,34 +842,63 @@ describe('live DevKit borrowed carrier boundary', () => {
     fixtures.project.url = `http://127.0.0.1:${projectPort}/`;
     await mkdir(join(root, '.forgeax'), { recursive: true });
     const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+    // In a real page the bridge attaches before the first frame is ready.
+    fixtures.browser.open.mockImplementation(async () => {
+      await vi.waitFor(async () =>
+        expect(await request(port, '/status', 'GET')).toMatchObject({
+          value: { bridgeConnected: true },
+        }),
+      );
+      return fixtures.session;
+    });
+    const evaluate = fixtures.page.evaluate.getMockImplementation();
+    fixtures.page.evaluate.mockResolvedValue('2');
     const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax', 'session.json'), {
       carrier: {} as BrowserCarrierAdapter,
     });
+    const bridge = reconnectingBridge(port, (message) =>
+      message.type === 'status' ? { worldIdentity: 'port-replacement' } : {},
+    );
     const blocker = createTcpServer();
     const lastProjectPort = () => fixtures.spawn.mock.calls.at(-1)?.[1].at(-1);
     try {
-      await vi.waitFor(() => expect(fixtures.browser.open).toHaveBeenCalledTimes(1), {
-        timeout: 5_000,
-      });
+      await vi.waitFor(
+        async () =>
+          expect(await request(port, '/status', 'GET')).toMatchObject({
+            value: { phase: 'ready' },
+          }),
+        { timeout: 5000 },
+      );
+      expect(fixtures.browser.open).toHaveBeenCalledTimes(1);
       expect(lastProjectPort()).toBe('0');
-      // A replacement generation binds the URL that tabs and scripts already hold.
-      await request(port, '/reload', 'POST');
-      expect(fixtures.spawn.mock.calls.length).toBeGreaterThan(1);
+      // An ordinary reload can join startup or reuse an unchanged project.
+      // Exercise actual replacement generations for both port decisions.
+      expect(await request(port, '/reload', 'POST', { rebuild: true })).toMatchObject({
+        ok: true,
+        value: { phase: 'ready' },
+      });
+      expect(fixtures.spawn).toHaveBeenCalledTimes(2);
       expect(lastProjectPort()).toBe(String(projectPort));
       // An unrelated listener on that port must not fail the generation.
       await new Promise<void>((resolve, reject) => {
         blocker.once('error', reject);
         blocker.listen(projectPort, '127.0.0.1', () => resolve());
       });
-      await request(port, '/reload', 'POST');
+      expect(await request(port, '/reload', 'POST', { rebuild: true })).toMatchObject({
+        ok: true,
+        value: { phase: 'ready' },
+      });
+      expect(fixtures.spawn).toHaveBeenCalledTimes(3);
       expect(lastProjectPort()).toBe('0');
+    } finally {
+      if (evaluate) fixtures.page.evaluate.mockImplementation(evaluate);
+      bridge.close();
       await request(port, '/stop', 'POST');
       await daemon;
-      expect(exit).not.toHaveBeenCalled();
-    } finally {
       if (blocker.listening) await new Promise<void>((resolve) => blocker.close(() => resolve()));
       await rm(root, { recursive: true, force: true });
     }
+    expect(exit).not.toHaveBeenCalled();
   });
 
   it('keeps the control owner stable while assigning the project child an ephemeral port', async () => {

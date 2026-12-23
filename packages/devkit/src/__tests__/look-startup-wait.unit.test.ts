@@ -275,4 +275,64 @@ describe('look awaits temporalSettleFrames before capturing a view', () => {
     // 4 views x 30s per view = 120s budget (> 60s default single-view cap).
     expect(screenshotTimeouts[0]).toBeGreaterThan(90_000);
   });
+
+  it('uses batched waitForFrames when available and skips redundant setViewportSize when unchanged', async () => {
+    const fakePng = new Uint8Array(24);
+    fakePng.set([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82], 0);
+    new DataView(fakePng.buffer).setUint32(16, 1280);
+    new DataView(fakePng.buffer).setUint32(20, 720);
+    const outputDir = await mkdtemp(join(tmpdir(), 'look-batched-frames-'));
+    const batchedCounts: number[] = [];
+    let nextFrameCalls = 0;
+    const resizeCalls: Array<{ width: number; height: number }> = [];
+    const driver = {
+      execution: {
+        kind: 'page',
+        realm: {
+          waitForFunction: () => Promise.resolve(),
+          evaluate: () => Promise.resolve(),
+          screenshot: () => Promise.resolve(Buffer.from(fakePng)),
+        },
+        ownerPage: {
+          viewportSize: () => ({ width: 1280, height: 720 }),
+          setViewportSize: (size: { width: number; height: number }) => {
+            resizeCalls.push(size);
+            return Promise.resolve();
+          },
+        },
+      },
+      outputDir,
+      nextFrame: () => {
+        nextFrameCalls += 1;
+        return Promise.resolve();
+      },
+      waitForFrames: (count: number) => {
+        batchedCounts.push(count);
+        return Promise.resolve();
+      },
+      cameraControl: () => Promise.resolve('game'),
+      setCamera: () => Promise.resolve(),
+      releaseCamera: () => Promise.resolve(),
+      temporalSettleFrames: () => Promise.resolve(16),
+    } as unknown as LookDriver;
+
+    const result = await lookAtLive(
+      driver,
+      {
+        viewports: [{ width: 1280, height: 720 }],
+        cameras: [
+          { name: 'a', position: [0, 2, 5], target: [0, 1, 0] },
+          { name: 'b', position: [3, 2, 5], target: [0, 1, 0] },
+        ],
+      },
+      60_000,
+      90_000,
+    );
+    expect(result.views).toHaveLength(2);
+    // Single batched waitForFrames(18) per view instead of 18 sequential nextFrame() calls.
+    expect(batchedCounts).toEqual([18, 18]);
+    expect(nextFrameCalls).toBe(0);
+    // Requested viewport matched current 1280x720, so zero redundant resize calls occurred.
+    expect(resizeCalls).toEqual([]);
+  });
 });

@@ -41,6 +41,7 @@ export type {
   StandardGiLumenMode,
   StandardGiProfile,
   StandardLightShaftsProfile,
+  StandardOpts,
   SurfaceMaterialOptions,
   TemporalResourceInspection,
   ViewportHitRequest,

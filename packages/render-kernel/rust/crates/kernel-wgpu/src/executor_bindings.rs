@@ -39,8 +39,18 @@ impl WgpuKernelExecutor {
             #[cfg(not(target_arch = "wasm32"))]
             if e.kind == BINDING_KIND_SCENE_RT_TEX_TABLE && rt_tex_views.is_none() {
                 if let Some(fallback) = self.scene_accel.fallback_white_view() {
-                    let mut views = Vec::with_capacity(crate::scene_accel::SCENE_RT_TEX_TABLE_SIZE);
-                    for &tid in self.scene_accel.rt_tex_ids() {
+                    let partially_bound = self
+                        .device
+                        .features()
+                        .contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY);
+                    let rt_ids = self.scene_accel.rt_tex_ids();
+                    let target_len = if partially_bound {
+                        rt_ids.len().max(1)
+                    } else {
+                        crate::scene_accel::SCENE_RT_TEX_TABLE_SIZE
+                    };
+                    let mut views = Vec::with_capacity(target_len);
+                    for &tid in rt_ids {
                         if let Some(tex) = self.textures.get(&tid) {
                             if crate::scene_accel::is_rt_bindless_2d_sampleable(tex) {
                                 views.push(&tex.view);
@@ -49,7 +59,9 @@ impl WgpuKernelExecutor {
                         }
                         views.push(fallback);
                     }
-                    views.resize(crate::scene_accel::SCENE_RT_TEX_TABLE_SIZE, fallback);
+                    if views.len() < target_len {
+                        views.resize(target_len, fallback);
+                    }
                     rt_tex_views = Some(views);
                 }
             }
@@ -419,18 +431,26 @@ impl WgpuKernelExecutor {
         if entries_spec.is_empty() {
             return None;
         }
-        let key = FrameBgKey {
+        let lookup = FrameBgKeyRef {
             owner_tag,
             group_slot,
-            entries: entries_spec.clone(),
+            entries: entries_spec.as_slice(),
         };
-        if let Some(&idx) = self.frame_bg_index.get(&key) {
+        if let Some(&idx) = self.frame_bg_index.get(&lookup as &dyn FrameBgKeyLookup) {
             return Some(idx);
         }
+        let entries_owned = entries_spec.clone();
         let bg = self.create_frame_bind_group(layout, group_slot, set_id, buffer_size_caps)?;
         let idx = self.frame_bg_cache.len();
         self.frame_bg_cache.push(bg);
-        self.frame_bg_index.insert(key, idx);
+        self.frame_bg_index.insert(
+            FrameBgKey {
+                owner_tag,
+                group_slot,
+                entries: entries_owned,
+            },
+            idx,
+        );
         Some(idx)
     }
 

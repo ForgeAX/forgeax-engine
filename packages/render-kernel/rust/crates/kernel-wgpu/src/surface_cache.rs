@@ -70,10 +70,42 @@ pub const SC_TEXEL_DENSITY_SCALE: f32 = 100.0;
 pub const SC_MAX_TEXEL_DENSITY_PER_M: f32 = 20.0;
 pub const SC_MIN_VIEWER_DIST_M: f32 = 1.0;
 pub const SC_CARD_MAX_DIST_M: f32 = 200.0;
+/// UE 5.9.0 `LUMEN_MAX_VIEWS = 4` (`Lumen.h` / `LumenSceneRendering.cpp:3294`).
+pub const LUMEN_MAX_VIEWS: usize = 4;
+/// UE 5.9.0 `r.LumenScene.SurfaceCache.CardClipSphereCulling.GuardBandFraction = 0.02`.
+pub const SC_CARD_CLIP_SPHERE_GUARD_BAND_FRACTION: f32 = 0.02;
 /// UE 5.9.0 Far Field card max distance (`40000 cm = 400 m`) and texel density (`0.001 texels/cm = 0.1 texels/m`).
 pub const SC_FAR_FIELD_CARD_MAX_DIST_M: f32 = 400.0;
 pub const SC_FAR_FIELD_TEXEL_DENSITY_PER_M: f32 = 0.1;
 pub const SC_CARD_FLAG_FAR_FIELD: u32 = 1u32 << 25;
+
+/// UE 5.9.0 `BaseScalability.ini` Surface Cache scalability parameters
+/// (`LumenSceneRendering.cpp:161-263`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceCacheScalabilityConfig {
+    /// UE 5.9.0 `r.LumenScene.SurfaceCache.CardTexelDensityScale` (`100.0` default, `50.0` low).
+    pub card_texel_density_scale: f32,
+    /// UE 5.9.0 `r.LumenScene.SurfaceCache.CardMinResolution` (`4` default/med, `2` low/high/ultra).
+    pub card_min_resolution: u32,
+    /// UE 5.9.0 `r.LumenScene.SurfaceCache.CardMaxResolution` (`512` default, `256` low).
+    pub card_max_resolution: u32,
+    /// UE 5.9.0 `r.LumenScene.SurfaceCache.CardClipSphereCulling.Radius` in meters (`0.0` off, `25.0` low).
+    pub card_clip_sphere_radius: f32,
+    /// UE 5.9.0 `r.MeshCardRepresentation.SkeletalMesh` (`true` default, `false` low).
+    pub skeletal_mesh_cards: bool,
+}
+
+impl Default for SurfaceCacheScalabilityConfig {
+    fn default() -> Self {
+        Self {
+            card_texel_density_scale: SC_TEXEL_DENSITY_SCALE,
+            card_min_resolution: SC_CARD_MIN_RESOLUTION,
+            card_max_resolution: SC_CARD_MAX_RES_TEXELS,
+            card_clip_sphere_radius: 0.0,
+            skeletal_mesh_cards: true,
+        }
+    }
+}
 
 pub const GPU_MESH_CARDS_STRIDE_BYTES: usize = 80; // 5 x vec4
 pub const GPU_CARD_DATA_STRIDE_BYTES: usize = 96; // 6 x vec4
@@ -511,6 +543,7 @@ pub fn decompose_world_transform(m: &[f32; 16]) -> ([[f32; 3]; 3], [f32; 3], [f3
 pub const SC_PAGE_FLAG_JUST_CAPTURED: u32 = 1 << 0;
 pub const SC_PAGE_FLAG_LIGHT_DIRTY: u32 = 1 << 1;
 pub const SC_PAGE_FLAG_UNCAPTURED: u32 = 1 << 2;
+pub const SC_PAGE_FLAG_RESAMPLED: u32 = 1 << 3;
 
 /// GPU texture format capabilities driving UE 5.9.0 Surface Cache compression & 32-bpp lighting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1142,6 +1175,10 @@ pub struct SurfaceCacheState {
     exposure_epoch_recaches: u32,
     pub(crate) lighting_storage_specialized_gen: u64,
     pub(crate) atlases: Option<SurfaceCacheAtlases>,
+    scalability: SurfaceCacheScalabilityConfig,
+    /// Optional additional view origins (up to `LUMEN_MAX_VIEWS - 1 = 3`) for stereo / split-screen
+    /// minimum-distance card retention without fighting over page eviction. Empty on single-view.
+    extra_camera_positions: Vec<[f32; 3]>,
     last_stats: SurfaceCacheStats,
     scratch_mesh_cards_bytes: Vec<u8>,
     scratch_cards_bytes: Vec<u8>,
@@ -1191,6 +1228,8 @@ impl SurfaceCacheState {
             exposure_epoch_recaches: 0,
             lighting_storage_specialized_gen: 0,
             atlases: None,
+            scalability: SurfaceCacheScalabilityConfig::default(),
+            extra_camera_positions: Vec::new(),
             last_stats: SurfaceCacheStats::default(),
             scratch_mesh_cards_bytes: Vec::new(),
             scratch_cards_bytes: Vec::new(),
@@ -1201,6 +1240,53 @@ impl SurfaceCacheState {
 
     pub fn stats(&self) -> SurfaceCacheStats {
         self.last_stats
+    }
+
+    pub fn set_scalability_config(&mut self, cfg: SurfaceCacheScalabilityConfig) {
+        self.scalability = SurfaceCacheScalabilityConfig {
+            card_texel_density_scale: if cfg.card_texel_density_scale.is_finite()
+                && cfg.card_texel_density_scale > 0.0
+            {
+                cfg.card_texel_density_scale.clamp(1.0, 1000.0)
+            } else {
+                SC_TEXEL_DENSITY_SCALE
+            },
+            card_min_resolution: cfg.card_min_resolution.clamp(1, 1024),
+            card_max_resolution: cfg
+                .card_max_resolution
+                .clamp(SC_MIN_CARD_RESOLUTION, SC_MAX_ATLAS_SIZE),
+            card_clip_sphere_radius: if cfg.card_clip_sphere_radius.is_finite()
+                && cfg.card_clip_sphere_radius > 0.0
+            {
+                cfg.card_clip_sphere_radius
+            } else {
+                0.0
+            },
+            skeletal_mesh_cards: cfg.skeletal_mesh_cards,
+        };
+    }
+
+    pub fn scalability_config(&self) -> SurfaceCacheScalabilityConfig {
+        self.scalability
+    }
+
+    pub fn should_generate_skeletal_mesh_cards(&self) -> bool {
+        self.scalability.skeletal_mesh_cards
+    }
+
+    /// Sets additional active camera origins (capped to `LUMEN_MAX_VIEWS - 1 = 3`) so stereo and
+    /// split-screen views compute minimum distance across all active views when scoring cards.
+    pub fn set_extra_camera_positions(&mut self, positions: &[[f32; 3]]) {
+        self.extra_camera_positions.clear();
+        for &pos in positions.iter().take(LUMEN_MAX_VIEWS.saturating_sub(1)) {
+            if pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite() {
+                self.extra_camera_positions.push(pos);
+            }
+        }
+    }
+
+    pub fn extra_camera_positions(&self) -> &[[f32; 3]] {
+        &self.extra_camera_positions
     }
 
     /// Ordinary scene rows followed by the current retained batch ranges.
@@ -2085,7 +2171,23 @@ impl SurfaceCacheState {
         };
         if let Some(card) = mc.cards.get_mut(sreq.card_local_idx) {
             let old_resample_sources = collect_resample_sources(&card.pages);
-            self.free_card_locked_pages(card);
+            // Preserve valid GPU `s_page_state` slots across locked mip reallocations (mirroring
+            // UE 5.9.0 `ResampleLightingHistory` preserving `RadiosityNumFramesAccumulated`) while
+            // still releasing physical atlas rects up front so downgrades can reuse their own space.
+            let mut reusable_state_slots: Vec<u32> = Vec::with_capacity(card.pages.len());
+            for p in card.pages.drain(..) {
+                self.allocator.free(p.rect);
+                if p.has_valid_capture {
+                    reusable_state_slots.push(p.state_slot);
+                } else {
+                    self.free_page_state_slot(p.state_slot);
+                }
+            }
+            card.size_in_pages_x = 0;
+            card.size_in_pages_y = 0;
+            card.is_visible = false;
+            card.desired_locked_res_level_on_last_alloc = 0;
+            card.allocated_res_level = 0;
             let mut new_pages = Vec::with_capacity((pages_x * pages_y) as usize);
             let mut all_ok = true;
             'alloc: for py in 0..pages_y {
@@ -2097,7 +2199,9 @@ impl SurfaceCacheState {
                         all_ok = false;
                         break 'alloc;
                     };
-                    let state_slot = self.alloc_page_state_slot();
+                    let state_slot = reusable_state_slots
+                        .pop()
+                        .unwrap_or_else(|| self.alloc_page_state_slot());
                     new_pages.push(ResidentPage {
                         rect: phys_rect,
                         card_uv_rect: compute_card_uv_rect(px, py, pages_x, pages_y),
@@ -2115,6 +2219,9 @@ impl SurfaceCacheState {
                         state_slot,
                     });
                 }
+            }
+            for leftover_slot in reusable_state_slots {
+                self.free_page_state_slot(leftover_slot);
             }
             if all_ok {
                 *scheduled_capture_pages += new_pages.len() as u32;
@@ -2417,8 +2524,13 @@ impl SurfaceCacheState {
                 } else {
                     SC_CARD_MAX_DIST_M
                 };
-                let viewer_dist = distance_point_to_box(req.camera_pos, tight_wmin, tight_wmax)
-                    .max(SC_MIN_VIEWER_DIST_M);
+                let viewer_dist = min_distance_views_to_box(
+                    req.camera_pos,
+                    &self.extra_camera_positions,
+                    tight_wmin,
+                    tight_wmax,
+                )
+                .max(SC_MIN_VIEWER_DIST_M);
                 if viewer_dist > max_card_dist {
                     if let Some(removed) = self.resident_by_object.remove(&oid) {
                         self.free_mesh_cards_pages(&removed);
@@ -2676,6 +2788,8 @@ impl SurfaceCacheState {
         let mut expired_hires_to_free: Vec<(PhysicalRect, u32)> = Vec::new();
         let atlas_size = self.atlas_size;
         let cam_pos = req.camera_pos;
+        let extra_cams = self.extra_camera_positions.as_slice();
+        let sc_scalability = self.scalability;
         for (&oid, mc) in self.resident_by_object.iter_mut() {
             let mat_queue = scene
                 .materials
@@ -2708,24 +2822,28 @@ impl SurfaceCacheState {
                     card.world_origin[1] + wy_h,
                     card.world_origin[2] + wz_h,
                 ];
-                let card_dist =
-                    distance_point_to_box(cam_pos, cmin, cmax).max(SC_MIN_VIEWER_DIST_M);
+                let card_dist = min_distance_views_to_box(cam_pos, extra_cams, cmin, cmax)
+                    .max(SC_MIN_VIEWER_DIST_M);
                 card.card_viewer_dist = card_dist;
 
                 // UE 5.9.0 LumenSceneRendering.cpp:989-993: FarField cards always use constant
                 // `FarFieldCardTexelDensity` (0.1 tex/m) across the entire [0, 400m] range.
                 let (is_visible, res_level) = if mc.is_far_field {
-                    evaluate_far_field_card_visibility_and_res_level(
+                    evaluate_far_field_card_visibility_and_res_level_scaled(
                         card.raw_max_extent,
                         card_dist,
                         atlas_size,
+                        sc_scalability,
                     )
                 } else {
-                    evaluate_card_visibility_and_res_level(
+                    evaluate_card_visibility_and_res_level_scaled(
                         card.raw_max_extent,
                         card_dist,
                         atlas_size,
                         mc.is_emissive_light_source,
+                        sc_scalability,
+                        card.is_visible,
+                        card.desired_locked_res_level_on_last_alloc,
                     )
                 };
 
@@ -2853,7 +2971,7 @@ impl SurfaceCacheState {
                 let hits_acc = per_page_fb.entry(key).or_insert(0);
                 *hits_acc = hits_acc.saturating_add(e.hits);
             }
-            let max_res_for_atlas = (atlas_size.min(SC_CARD_MAX_RES_TEXELS))
+            let max_res_for_atlas = (atlas_size.min(self.scalability.card_max_resolution))
                 .trailing_zeros()
                 .clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL);
             for ((oid, card_local_idx, desired_res, local_px, local_py), hits) in per_page_fb {
@@ -3516,12 +3634,14 @@ fn pack_gpu_card_page(
 ) -> Option<[u32; 2]> {
     page.gpu_page_index = page_idx;
     let mut just_captured = false;
+    let mut is_resampled = false;
     if let Some(cap_rect) = page.pending_capture_rect.take() {
         let is_recapture = page.pending_is_recapture;
         page.pending_is_recapture = false;
         let resample_sources = std::mem::take(&mut page.pending_resample_sources);
         if card_shader_id != 0 {
             just_captured = true;
+            is_resampled = !is_recapture && !resample_sources.is_empty();
             page.has_valid_capture = true;
             pending_captures.push(PendingCardCapture {
                 scene_row,
@@ -3586,6 +3706,9 @@ fn pack_gpu_card_page(
     let mut page_flags = 0u32;
     if just_captured {
         page_flags |= SC_PAGE_FLAG_JUST_CAPTURED;
+        if is_resampled {
+            page_flags |= SC_PAGE_FLAG_RESAMPLED;
+        }
     } else if !page.has_valid_capture {
         page_flags |= SC_PAGE_FLAG_UNCAPTURED;
     }
@@ -3713,81 +3836,15 @@ pub fn compute_res_level_xy_bias(extent_x: f32, extent_y: f32) -> (u32, u32) {
     }
 }
 
-/// Exact UE 5.9.0 `Lumen::GetMeshCardDistanceBin` (`Lumen.cpp:267-271`), converted cm -> m.
-#[inline]
-pub fn get_mesh_card_distance_bin(distance_m: f32) -> usize {
-    let distance_cm = distance_m * 100.0;
-    let offset_cm = (distance_cm - 1000.0).max(1.0) as u32;
-    let bin = 31u32.saturating_sub(offset_cm.leading_zeros()) as usize;
-    bin.min(SC_NUM_DISTANCE_BUCKETS - 1)
-}
-
-/// UE 5.9.0 `SurfaceCacheResolution` scale derived from configured physical atlas size relative to
-/// the 4096 default (`LumenScene.cpp:355-366`, `LumenSceneRendering.cpp:362, 408, 443`).
-#[inline]
-pub fn surface_cache_resolution_scale(atlas_size: u32) -> f32 {
-    (atlas_size as f32 / SC_DEFAULT_ATLAS_SIZE as f32).clamp(0.25, 1.0)
-}
-
-/// UE 5.9.0 FarField per-card visibility & constant texel-density ResLevel evaluation
-/// (`LumenSceneRendering.cpp:989-993`): applies `FarFieldCardTexelDensity` (`0.1 tex/m`)
-/// uniformly across `[0, SC_FAR_FIELD_CARD_MAX_DIST_M]` (`[0, 400m]`).
-#[inline]
-pub fn evaluate_far_field_card_visibility_and_res_level(
-    max_extent_m: f32,
-    viewer_dist_m: f32,
-    atlas_size: u32,
-) -> (bool, u32) {
-    if viewer_dist_m > SC_FAR_FIELD_CARD_MAX_DIST_M {
-        return (false, SC_MIN_RES_LEVEL);
-    }
-    let res_scale = surface_cache_resolution_scale(atlas_size);
-    let max_card_res = ((SC_CARD_MAX_RES_TEXELS as f32 * res_scale).round().max(1.0) as u32)
-        .min(atlas_size)
-        .min(64)
-        .max(SC_MIN_CARD_RESOLUTION);
-    let ff_texels = (2.0 * max_extent_m * SC_FAR_FIELD_TEXEL_DENSITY_PER_M * res_scale)
-        .clamp(SC_MIN_CARD_RESOLUTION as f32, max_card_res as f32);
-    let snapped = (ff_texels.round().max(SC_MIN_CARD_RESOLUTION as f32) as u32)
-        .next_power_of_two()
-        .clamp(SC_MIN_CARD_RESOLUTION, max_card_res);
-    let res_level = (31 - snapped.leading_zeros()).clamp(SC_MIN_RES_LEVEL, SC_SUB_ALLOC_RES_LEVEL);
-    (true, res_level)
-}
-
-/// Exact UE 5.9.0 per-card visibility & locked ResLevel evaluation
-/// (`LumenSceneRendering.cpp:233, 362, 408, 443, 959, 990-1005, 1066`).
-/// Returns `(is_visible, res_level)`.
-#[inline]
-pub fn evaluate_card_visibility_and_res_level(
-    max_extent_m: f32,
-    viewer_dist_m: f32,
-    atlas_size: u32,
-    is_emissive_light_source: bool,
-) -> (bool, u32) {
-    let res_scale = surface_cache_resolution_scale(atlas_size);
-    let max_card_res = ((SC_CARD_MAX_RES_TEXELS as f32 * res_scale).round().max(1.0) as u32)
-        .min(atlas_size)
-        .max(SC_MIN_CARD_RESOLUTION);
-    let texel_density_scale = SC_TEXEL_DENSITY_SCALE * res_scale;
-    let projected = (texel_density_scale * max_extent_m / viewer_dist_m.max(SC_MIN_VIEWER_DIST_M))
-        .min(SC_MAX_TEXEL_DENSITY_PER_M * max_extent_m);
-    let trunc_res = (projected.max(0.0).trunc() as u32).min(max_card_res);
-    let max_snapped_res = if trunc_res == 0 {
-        0
-    } else {
-        trunc_res.next_power_of_two()
-    };
-    let min_res = if is_emissive_light_source {
-        1
-    } else {
-        ((SC_CARD_MIN_RESOLUTION as f32 * res_scale).round() as u32).clamp(1, 1024)
-    };
-    let is_visible = viewer_dist_m < SC_CARD_MAX_DIST_M && max_snapped_res >= min_res;
-    let res_level = (31 - max_snapped_res.max(SC_MIN_CARD_RESOLUTION).leading_zeros())
-        .clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL);
-    (is_visible, res_level)
-}
+#[path = "surface_cache_residency.rs"]
+mod surface_cache_residency;
+pub use surface_cache_residency::{
+    compute_card_uv_rect, compute_mip_desc, compute_target_res_level,
+    evaluate_card_visibility_and_res_level, evaluate_card_visibility_and_res_level_scaled,
+    evaluate_far_field_card_visibility_and_res_level,
+    evaluate_far_field_card_visibility_and_res_level_scaled, get_mesh_card_distance_bin,
+    min_distance_views_to_box, surface_cache_resolution_scale,
+};
 
 /// Detects whether a standard PBR material carries non-zero emissive (`param_bytes[32..44]`,
 /// matching `scene_accel.rs:878`) for UE 5.9.0 `bEmissiveLightSource` culling exception.
@@ -3811,74 +3868,6 @@ fn material_is_emissive_light_source(param_bytes: &[u8]) -> bool {
         }
     };
     read_f32(32) > 1e-4 || read_f32(36) > 1e-4 || read_f32(40) > 1e-4
-}
-
-/// Exact UE target ResLevel from distance & texel density (`LumenSceneRendering.cpp:746-816`).
-pub fn compute_target_res_level(max_extent_m: f32, viewer_dist_m: f32, atlas_size: u32) -> u32 {
-    let max_card_res = SC_CARD_MAX_RES_TEXELS
-        .min(atlas_size)
-        .max(SC_MIN_CARD_RESOLUTION);
-    let projected = (SC_TEXEL_DENSITY_SCALE * max_extent_m
-        / viewer_dist_m.max(SC_MIN_VIEWER_DIST_M))
-    .min(SC_MAX_TEXEL_DENSITY_PER_M * max_extent_m);
-    let snapped = (projected.trunc().max(SC_MIN_CARD_RESOLUTION as f32) as u32)
-        .min(max_card_res)
-        .next_power_of_two()
-        .clamp(SC_MIN_CARD_RESOLUTION, max_card_res);
-    (31 - snapped.leading_zeros()).clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL)
-}
-
-/// Exact UE `FLumenCard::GetMipMapDesc` (`LumenMeshCards.cpp:1380-1413`).
-/// Returns `(res_level_x, res_level_y, size_in_pages_x, size_in_pages_y, page_w, page_h)`.
-pub fn compute_mip_desc(
-    res_level: u32,
-    bias_x: u32,
-    bias_y: u32,
-) -> (u32, u32, u32, u32, u32, u32) {
-    let mut rx = res_level
-        .saturating_sub(bias_x)
-        .clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL);
-    let mut ry = res_level
-        .saturating_sub(bias_y)
-        .clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL);
-    if rx > SC_SUB_ALLOC_RES_LEVEL || ry > SC_SUB_ALLOC_RES_LEVEL {
-        rx = rx.max(SC_SUB_ALLOC_RES_LEVEL);
-        ry = ry.max(SC_SUB_ALLOC_RES_LEVEL);
-        let px = 1u32 << (rx - SC_SUB_ALLOC_RES_LEVEL);
-        let py = 1u32 << (ry - SC_SUB_ALLOC_RES_LEVEL);
-        (rx, ry, px, py, SC_PHYSICAL_PAGE_SIZE, SC_PHYSICAL_PAGE_SIZE)
-    } else {
-        (rx, ry, 1, 1, 1u32 << rx, 1u32 << ry)
-    }
-}
-
-/// Exact UE `ReallocVirtualSurface` interior 0.5-texel `CardUVRect` expansion (`LumenScene.cpp:1811-1835`).
-pub fn compute_card_uv_rect(px: u32, py: u32, pages_x: u32, pages_y: u32) -> [f32; 4] {
-    let ux = 1.0 / (pages_x.max(1) as f32);
-    let uy = 1.0 / (pages_y.max(1) as f32);
-    let border_u = 0.5
-        * ((SC_PHYSICAL_PAGE_SIZE - SC_VIRTUAL_PAGE_SIZE) as f32)
-        * (ux / SC_PHYSICAL_PAGE_SIZE as f32);
-    let border_v = 0.5
-        * ((SC_PHYSICAL_PAGE_SIZE - SC_VIRTUAL_PAGE_SIZE) as f32)
-        * (uy / SC_PHYSICAL_PAGE_SIZE as f32);
-    let mut min_u = px as f32 * ux;
-    let mut max_u = (px + 1) as f32 * ux;
-    let mut min_v = py as f32 * uy;
-    let mut max_v = (py + 1) as f32 * uy;
-    if px > 0 {
-        min_u -= border_u;
-    }
-    if px + 1 < pages_x {
-        max_u += border_u;
-    }
-    if py > 0 {
-        min_v -= border_v;
-    }
-    if py + 1 < pages_y {
-        max_v += border_v;
-    }
-    [min_u, min_v, max_u, max_v]
 }
 
 /// Scans a physical command stream for `PHYS_PREPARE_SURFACE_CACHE` (`0x9d`).
@@ -3911,6 +3900,10 @@ pub fn parse_prepare_surface_cache_request(
                 if base + 1 < cursor + word_len {
                     let raw_key = phys_cmds[base];
                     let sid = phys_cmds[base + 1];
+                    if (raw_key & 0xC000_0000) == 0xC000_0000 {
+                        // Reserved zero-ABI-churn RT cull & scalability config tag (`executor_rt`).
+                        continue;
+                    }
                     if (raw_key & SC_CUSTOM_ENTRY_WPO_FLAG) != 0 {
                         custom_wpo_shader_by_material
                             .insert(raw_key & !SC_CUSTOM_ENTRY_WPO_FLAG, sid);

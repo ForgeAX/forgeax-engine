@@ -47,7 +47,7 @@ __FX_TPL_25__
   // zeroed on flat-shaded faces where screen-space derivatives across triangles are discontinuous.
   let normal_spread = __FX_TPL_28__;
   var roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g, 0.045), normal_spread), 0.045, 1.0);
-  var metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
+  var metallic = __FX_METALLIC__;
 __FX_STANDARD_SPECULAR__
   var ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
 __FX_FORWARD_QUANTIZE__

@@ -123,6 +123,7 @@ export const hud: Plugin.Object<Record<string, never>> = {
 ## 画面检查命令
 
 - `forgeax dev look --hide-ui true --output <dir> --json`：针对已运行的 `dev start --headless true` owner 直接输出场景 PNG 到 `<dir>`（支持 `--viewports WxH,...`、`--cameras '[{name?,position,target,up?,lens?}]'` 其中 `lens.fov` 为弧度、`--view luminance` 与 `--samples '[[x,y]]'`）。
+- `--regions '[[x0,y0,x1,y1]]'` 对每张最终 PNG 返回矩形内的线性 RGB 均值、亮度均值与分位数、对比度、OKLab 色度均值和四邻域亮度残差。坐标原点为左上角，不含右、下边界。`--samples` 单独返回色调映射前的 HDR 像素与场景命中信息。
 - `forgeax asset preview --kind scene --guid <guid> --json`：不运行游戏逻辑，直接通过创作相机渲染 `SceneAsset`。
 - `forgeax project play <script> --json`：在全新运行时执行真实输入游玩脚本并应用 `dev verify` 验收门禁。
 

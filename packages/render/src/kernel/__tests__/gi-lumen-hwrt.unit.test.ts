@@ -818,6 +818,12 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
         farFieldMaxDistance: 7500,
         rtSkinningEnabled: true,
         maxDynamicBlasUpdatesPerFrame: 1000, // Inherited from low-tier scalability default
+        tlasBuildMode: 'fast-build',
+        cardMinResolution: 2,
+        cardMaxResolution: 256,
+        cardTexelDensityScale: 50,
+        cardClipSphereRadius: 25,
+        skeletalMeshCards: false,
       });
 
       host

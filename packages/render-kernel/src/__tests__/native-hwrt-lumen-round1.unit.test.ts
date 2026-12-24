@@ -692,7 +692,7 @@ describe('Native HWRT Lumen Round 1 (UE 5.9.0 parity)', () => {
         mode: 'screen-probe',
         reflectionsEnabled: false,
         raysPerProbe: 4,
-        giIntensity: 2.5,
+        giIntensity: 1.0,
         skyColor: [0, 0, 0],
         skyIntensity: 0,
       }).unwrap();
@@ -726,7 +726,7 @@ describe('Native HWRT Lumen Round 1 (UE 5.9.0 parity)', () => {
         .ensureMaterial({
           key: 'emissive-red',
           baseColor: [0.9, 0.02, 0.02, 1],
-          emissive: [18.0, 0.2, 0.2],
+          emissive: [4.5, 0.05, 0.05],
           metallic: 0.0,
           roughness: 0.9,
         })

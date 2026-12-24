@@ -15,6 +15,7 @@ import {
   directionalCascadeReceiver,
   KERNEL_LTC_CORE_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL,
+  KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
   KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
@@ -29,6 +30,7 @@ import {
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
   KERNEL_VIEW_VOLUMETRIC_FOG_3D_BIT,
+  KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
   KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
   KERNEL_VOLUMETRIC_FOG_3D_WGSL,
   kernelLtcRectAreaWgsl,
@@ -59,6 +61,7 @@ import { StandardMaterialLayer as Layer } from './standard-material-slots.js';
 export {
   KERNEL_LTC_CORE_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL,
+  KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
   KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
@@ -73,6 +76,7 @@ export {
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
   KERNEL_VIEW_VOLUMETRIC_FOG_3D_BIT,
+  KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
   KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
   KERNEL_VOLUMETRIC_FOG_3D_WGSL,
   kernelLtcRectAreaWgsl,
@@ -632,9 +636,20 @@ function buildKernelDirShadowBranchWgsl(
         : physical && extendedLights
           ? PIPELINE_WGSL_ASSETS['pbr/shared/legacy-contact-build-kernel-dir-shadow-branch']
           : '';
+  const vsmProjectedFallback =
+    forwardScreenMode === 'none' && physical && extendedLights
+      ? ` else if (!/*__FX_SIMPLE_VIEW__*/false && is_primary_dir && !is_transparent && (u_view.subsurface_profile_meta.w & ${KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT}u) != 0u) {
+          let dir_sh = decode_light_shadow_params(light.extra);
+          let _vsm_dims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
+          let _vsm_proj = textureLoad(t_scene_backdrop, clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), _vsm_dims - vec2<i32>(1)), 0);
+          let _vsm_vis = dot(round(_vsm_proj.gb * 255.0), vec2<f32>(256.0, 1.0)) * (1.0 / 65535.0);
+          atten = mix(1.0, _vsm_vis, dir_sh.x);
+        }`
+      : '';
   return PIPELINE_WGSL_ASSETS['pbr/shared/contact-block']
     .replaceAll('__FX_TPL_0__', String(primaryCheck))
-    .replaceAll('__FX_TPL_1__', String(contactBlock));
+    .replaceAll('__FX_TPL_1__', String(contactBlock))
+    .replaceAll('__FX_TPL_2__', vsmProjectedFallback);
 }
 
 /**

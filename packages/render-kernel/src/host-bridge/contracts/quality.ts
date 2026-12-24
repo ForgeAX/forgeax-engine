@@ -78,6 +78,7 @@ export type RenderQualityLevel = 'low' | 'medium' | 'high';
 type OptionalQualityLevel = 'off' | RenderQualityLevel;
 export type LumenScalabilityTier = 'off' | RenderQualityLevel | 'ultra';
 export type LumenReflectionScalabilityTier = RenderQualityLevel | 'ultra';
+export type LumenTlasBuildMode = 'fast-build' | 'fast-trace';
 
 /** UE 5.9.0 `BaseScalability.ini` (`GlobalIlluminationQuality` + `ReflectionQuality`) Lumen HWRT budgets. */
 export interface LumenScalabilityBudgets {
@@ -96,6 +97,48 @@ export interface LumenScalabilityBudgets {
   readonly secondaryReflectionsAllowed: boolean;
   readonly rtSkinningEnabled: boolean;
   readonly maxDynamicBlasUpdatesPerFrame: number;
+  /** UE 5.9.0 `r.Lumen.Reflections.DownsampleFactor` (`2` med, `1` high/ultra). */
+  readonly reflectionsDownsampleFactor: 1 | 2;
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.DownsampleFactor` (`32` med, `16` high, `8` ultra). */
+  readonly spDownsampleFactor: 8 | 16 | 32;
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.TracingOctahedronResolution` (`8` med/high, `16` ultra). */
+  readonly spTracingOctahedronResolution: 8 | 16;
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.NumAdaptiveProbes` (`16` med, `8` high, `4` ultra). */
+  readonly spNumAdaptiveProbes: 4 | 8 | 16;
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution` (`16` low/med, `32` high/ultra). */
+  readonly rcProbeResolution: 16 | 32;
+  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardTexelDensityScale` (`50` low, `100` med/high/ultra). */
+  readonly cardTexelDensityScale: number;
+  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardMinResolution` (`2` low/high/ultra, `4` med). */
+  readonly cardMinResolution: 2 | 4;
+  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardMaxResolution` (`256` low, `512` med/high/ultra). */
+  readonly cardMaxResolution: 256 | 512;
+  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardClipSphereCulling.Radius` in meters (`25` low, `0` med/high/ultra). */
+  readonly cardClipSphereRadius: number;
+  /** UE 5.9.0 `r.LumenScene.DirectLighting.UpdateFactor` (`128` low, `64` med, `32` high/ultra). */
+  readonly directLightingUpdateFactor: 32 | 64 | 128;
+  /** UE 5.9.0 `r.LumenScene.Radiosity.ProbeSpacing` (`4` low/high/ultra, `8` med). */
+  readonly radiosityProbeSpacing: 4 | 8;
+  /** UE 5.9.0 `r.LumenScene.Radiosity.HemisphereProbeResolution` (`3` low/med, `4` high/ultra). */
+  readonly radiosityHemisphereProbeResolution: 3 | 4;
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor` (`1` low/high/ultra, `2` med). */
+  readonly shortRangeAoDownsampleFactor: 1 | 2;
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.HorizonSearch.SliceCount` (`1` low, `2` med/high/ultra). */
+  readonly shortRangeAoSliceCount: 1 | 2;
+  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal` (`false` low/med, `true` high/ultra). */
+  readonly shortRangeAoBentNormal: boolean;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.GridPixelSize` (`64` low/med, `32` high/ultra). */
+  readonly tvGridPixelSize: 32 | 64;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.SpatialFilter` (`false` low, `true` med/high/ultra). */
+  readonly tvSpatialFilter: boolean;
+  /** UE 5.9.0 `r.Lumen.Reflections.MaxRoughnessToTraceForFoliage` (`0.2` med, `0.4` high/ultra). */
+  readonly reflMaxRoughnessForFoliage: number;
+  /** UE 5.9.0 `r.Lumen.TranslucencyReflections.FrontLayer.Enable` (`false` low/med/high, `true` ultra). */
+  readonly reflFrontLayerEnable: boolean;
+  /** UE 5.9.0 `r.RayTracing.Scene.BuildMode` (`'fast-build'` @0..@2, `'fast-trace'` @3/Ultra). */
+  readonly tlasBuildMode: LumenTlasBuildMode;
+  /** UE 5.9.0 `r.MeshCardRepresentation.SkeletalMesh` (`false` low, `true` med/high/ultra). */
+  readonly skeletalMeshCards: boolean;
 }
 export interface RenderQualityGroups {
   readonly resolution: RenderQualityLevel;
@@ -174,6 +217,24 @@ const LUMEN_GI_TIER_TABLE = {
     lightingMode: 'surface-cache' as const,
     rtSkinningEnabled: false,
     maxDynamicBlasUpdatesPerFrame: 0,
+    spDownsampleFactor: 32 as const,
+    spTracingOctahedronResolution: 8 as const,
+    spNumAdaptiveProbes: 16 as const,
+    rcProbeResolution: 16 as const,
+    cardTexelDensityScale: 50,
+    cardMinResolution: 2 as const,
+    cardMaxResolution: 256 as const,
+    cardClipSphereRadius: 0.0,
+    directLightingUpdateFactor: 128 as const,
+    radiosityProbeSpacing: 4 as const,
+    radiosityHemisphereProbeResolution: 3 as const,
+    shortRangeAoDownsampleFactor: 1 as const,
+    shortRangeAoSliceCount: 1 as const,
+    shortRangeAoBentNormal: false,
+    tvGridPixelSize: 64 as const,
+    tvSpatialFilter: false,
+    tlasBuildMode: 'fast-build' as const,
+    skeletalMeshCards: false,
   }),
   // UE 5.9.0 GlobalIlluminationQuality@1 (Medium in UE -> low in ForgeAX)
   low: Object.freeze({
@@ -188,6 +249,24 @@ const LUMEN_GI_TIER_TABLE = {
     lightingMode: 'surface-cache' as const,
     rtSkinningEnabled: false,
     maxDynamicBlasUpdatesPerFrame: 1000,
+    spDownsampleFactor: 32 as const,
+    spTracingOctahedronResolution: 8 as const,
+    spNumAdaptiveProbes: 16 as const,
+    rcProbeResolution: 16 as const,
+    cardTexelDensityScale: 50,
+    cardMinResolution: 2 as const,
+    cardMaxResolution: 256 as const,
+    cardClipSphereRadius: 25.0,
+    directLightingUpdateFactor: 128 as const,
+    radiosityProbeSpacing: 4 as const,
+    radiosityHemisphereProbeResolution: 3 as const,
+    shortRangeAoDownsampleFactor: 1 as const,
+    shortRangeAoSliceCount: 1 as const,
+    shortRangeAoBentNormal: false,
+    tvGridPixelSize: 64 as const,
+    tvSpatialFilter: false,
+    tlasBuildMode: 'fast-build' as const,
+    skeletalMeshCards: false,
   }),
   // UE 5.9.0 GlobalIlluminationQuality@2 (High in UE -> medium in ForgeAX)
   medium: Object.freeze({
@@ -202,6 +281,24 @@ const LUMEN_GI_TIER_TABLE = {
     lightingMode: 'surface-cache' as const,
     rtSkinningEnabled: true,
     maxDynamicBlasUpdatesPerFrame: 0,
+    spDownsampleFactor: 32 as const,
+    spTracingOctahedronResolution: 8 as const,
+    spNumAdaptiveProbes: 16 as const,
+    rcProbeResolution: 16 as const,
+    cardTexelDensityScale: 100,
+    cardMinResolution: 4 as const,
+    cardMaxResolution: 512 as const,
+    cardClipSphereRadius: 0.0,
+    directLightingUpdateFactor: 64 as const,
+    radiosityProbeSpacing: 8 as const,
+    radiosityHemisphereProbeResolution: 3 as const,
+    shortRangeAoDownsampleFactor: 2 as const,
+    shortRangeAoSliceCount: 2 as const,
+    shortRangeAoBentNormal: false,
+    tvGridPixelSize: 64 as const,
+    tvSpatialFilter: true,
+    tlasBuildMode: 'fast-build' as const,
+    skeletalMeshCards: true,
   }),
   // UE 5.9.0 GlobalIlluminationQuality@3 (Epic in UE -> high in ForgeAX)
   high: Object.freeze({
@@ -216,6 +313,24 @@ const LUMEN_GI_TIER_TABLE = {
     lightingMode: 'surface-cache' as const,
     rtSkinningEnabled: true,
     maxDynamicBlasUpdatesPerFrame: 0,
+    spDownsampleFactor: 16 as const,
+    spTracingOctahedronResolution: 8 as const,
+    spNumAdaptiveProbes: 8 as const,
+    rcProbeResolution: 32 as const,
+    cardTexelDensityScale: 100,
+    cardMinResolution: 2 as const,
+    cardMaxResolution: 512 as const,
+    cardClipSphereRadius: 0.0,
+    directLightingUpdateFactor: 32 as const,
+    radiosityProbeSpacing: 4 as const,
+    radiosityHemisphereProbeResolution: 4 as const,
+    shortRangeAoDownsampleFactor: 1 as const,
+    shortRangeAoSliceCount: 2 as const,
+    shortRangeAoBentNormal: true,
+    tvGridPixelSize: 32 as const,
+    tvSpatialFilter: true,
+    tlasBuildMode: 'fast-trace' as const,
+    skeletalMeshCards: true,
   }),
   // UE 5.9.0 GlobalIlluminationQuality@Cine (Cinematic -> ultra)
   ultra: Object.freeze({
@@ -230,6 +345,24 @@ const LUMEN_GI_TIER_TABLE = {
     lightingMode: 'hit-lighting-for-reflections' as const,
     rtSkinningEnabled: true,
     maxDynamicBlasUpdatesPerFrame: 0,
+    spDownsampleFactor: 8 as const,
+    spTracingOctahedronResolution: 16 as const,
+    spNumAdaptiveProbes: 4 as const,
+    rcProbeResolution: 32 as const,
+    cardTexelDensityScale: 100,
+    cardMinResolution: 2 as const,
+    cardMaxResolution: 512 as const,
+    cardClipSphereRadius: 0.0,
+    directLightingUpdateFactor: 32 as const,
+    radiosityProbeSpacing: 4 as const,
+    radiosityHemisphereProbeResolution: 4 as const,
+    shortRangeAoDownsampleFactor: 1 as const,
+    shortRangeAoSliceCount: 2 as const,
+    shortRangeAoBentNormal: true,
+    tvGridPixelSize: 32 as const,
+    tvSpatialFilter: true,
+    tlasBuildMode: 'fast-trace' as const,
+    skeletalMeshCards: true,
   }),
 } as const;
 
@@ -237,30 +370,42 @@ const LUMEN_REFL_TIER_TABLE = {
   // UE 5.9.0 ReflectionQuality@0/@1: r.Lumen.Reflections.Allow=0
   low: Object.freeze({
     reflectionsEnabled: false,
+    reflectionsDownsampleFactor: 2 as const,
     maxReflectionRoughness: 0.25,
     maxReflectionBounces: 1 as const,
     secondaryReflectionsAllowed: false,
+    reflMaxRoughnessForFoliage: 0.2,
+    reflFrontLayerEnable: false,
   }),
   // UE 5.9.0 ReflectionQuality@2: Reflections.Allow=1, DownsampleFactor=2, FrontLayer.Allow=0
   medium: Object.freeze({
     reflectionsEnabled: true,
+    reflectionsDownsampleFactor: 2 as const,
     maxReflectionRoughness: 0.25,
     maxReflectionBounces: 1 as const,
     secondaryReflectionsAllowed: false,
+    reflMaxRoughnessForFoliage: 0.2,
+    reflFrontLayerEnable: false,
   }),
-  // UE 5.9.0 ReflectionQuality@3: Reflections.Allow=1, DownsampleFactor=1, FrontLayer.Allow=1
+  // UE 5.9.0 ReflectionQuality@3: Reflections.Allow=1, DownsampleFactor=1, FrontLayer.Allow=1, Enable=0
   high: Object.freeze({
     reflectionsEnabled: true,
+    reflectionsDownsampleFactor: 1 as const,
     maxReflectionRoughness: 0.4,
     maxReflectionBounces: 2 as const,
     secondaryReflectionsAllowed: true,
+    reflMaxRoughnessForFoliage: 0.4,
+    reflFrontLayerEnable: false,
   }),
-  // UE 5.9.0 ReflectionQuality@Cine
+  // UE 5.9.0 ReflectionQuality@Cine: FrontLayer.Enable=1
   ultra: Object.freeze({
     reflectionsEnabled: true,
+    reflectionsDownsampleFactor: 1 as const,
     maxReflectionRoughness: 0.4,
     maxReflectionBounces: 2 as const,
     secondaryReflectionsAllowed: true,
+    reflMaxRoughnessForFoliage: 0.4,
+    reflFrontLayerEnable: true,
   }),
 } as const;
 
@@ -274,9 +419,12 @@ export function resolveLumenScalabilityBudgets(
   return Object.freeze({
     ...giTier,
     reflectionsEnabled: giLevel !== 'off' && reflTier.reflectionsEnabled,
+    reflectionsDownsampleFactor: reflTier.reflectionsDownsampleFactor,
     maxReflectionRoughness: reflTier.maxReflectionRoughness,
     maxReflectionBounces: reflTier.maxReflectionBounces,
     secondaryReflectionsAllowed: giLevel !== 'off' && reflTier.secondaryReflectionsAllowed,
+    reflMaxRoughnessForFoliage: reflTier.reflMaxRoughnessForFoliage,
+    reflFrontLayerEnable: giLevel !== 'off' && reflTier.reflFrontLayerEnable,
   });
 }
 
@@ -305,6 +453,27 @@ export function applyLumenScalabilityToOptions<
     readonly secondaryReflectionsAllowed?: boolean | undefined;
     readonly rtSkinningEnabled?: boolean | undefined;
     readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
+    readonly reflectionsDownsampleFactor?: 1 | 2 | undefined;
+    readonly spDownsampleFactor?: 8 | 16 | 32 | undefined;
+    readonly spTracingOctahedronResolution?: 8 | 16 | undefined;
+    readonly spNumAdaptiveProbes?: 4 | 8 | 16 | undefined;
+    readonly rcProbeResolution?: 16 | 32 | undefined;
+    readonly cardTexelDensityScale?: number | undefined;
+    readonly cardMinResolution?: 2 | 4 | undefined;
+    readonly cardMaxResolution?: 256 | 512 | undefined;
+    readonly cardClipSphereRadius?: number | undefined;
+    readonly directLightingUpdateFactor?: 32 | 64 | 128 | undefined;
+    readonly radiosityProbeSpacing?: 4 | 8 | undefined;
+    readonly radiosityHemisphereProbeResolution?: 3 | 4 | undefined;
+    readonly shortRangeAoDownsampleFactor?: 1 | 2 | undefined;
+    readonly shortRangeAoSliceCount?: 1 | 2 | undefined;
+    readonly shortRangeAoBentNormal?: boolean | undefined;
+    readonly tvGridPixelSize?: 32 | 64 | undefined;
+    readonly tvSpatialFilter?: boolean | undefined;
+    readonly reflMaxRoughnessForFoliage?: number | undefined;
+    readonly reflFrontLayerEnable?: boolean | undefined;
+    readonly tlasBuildMode?: LumenTlasBuildMode | undefined;
+    readonly skeletalMeshCards?: boolean | undefined;
   },
 >(options: T | undefined, scalability: LumenScalabilityBudgets | undefined): T | undefined {
   if (scalability === undefined) return options;
@@ -326,6 +495,27 @@ export function applyLumenScalabilityToOptions<
     secondaryReflectionsAllowed: scalability.secondaryReflectionsAllowed,
     rtSkinningEnabled: scalability.rtSkinningEnabled,
     maxDynamicBlasUpdatesPerFrame: scalability.maxDynamicBlasUpdatesPerFrame,
+    reflectionsDownsampleFactor: scalability.reflectionsDownsampleFactor,
+    spDownsampleFactor: scalability.spDownsampleFactor,
+    spTracingOctahedronResolution: scalability.spTracingOctahedronResolution,
+    spNumAdaptiveProbes: scalability.spNumAdaptiveProbes,
+    rcProbeResolution: scalability.rcProbeResolution,
+    cardTexelDensityScale: scalability.cardTexelDensityScale,
+    cardMinResolution: scalability.cardMinResolution,
+    cardMaxResolution: scalability.cardMaxResolution,
+    cardClipSphereRadius: scalability.cardClipSphereRadius,
+    directLightingUpdateFactor: scalability.directLightingUpdateFactor,
+    radiosityProbeSpacing: scalability.radiosityProbeSpacing,
+    radiosityHemisphereProbeResolution: scalability.radiosityHemisphereProbeResolution,
+    shortRangeAoDownsampleFactor: scalability.shortRangeAoDownsampleFactor,
+    shortRangeAoSliceCount: scalability.shortRangeAoSliceCount,
+    shortRangeAoBentNormal: scalability.shortRangeAoBentNormal,
+    tvGridPixelSize: scalability.tvGridPixelSize,
+    tvSpatialFilter: scalability.tvSpatialFilter,
+    reflMaxRoughnessForFoliage: scalability.reflMaxRoughnessForFoliage,
+    reflFrontLayerEnable: scalability.reflFrontLayerEnable,
+    tlasBuildMode: scalability.tlasBuildMode,
+    skeletalMeshCards: scalability.skeletalMeshCards,
     ...Object.fromEntries(Object.entries(o).filter(([, value]) => value !== undefined)),
   } as T;
 }
@@ -740,27 +930,97 @@ const LUMEN_BUDGET_KEYS = [
   'secondaryReflectionsAllowed',
   'rtSkinningEnabled',
   'maxDynamicBlasUpdatesPerFrame',
+  'reflectionsDownsampleFactor',
+  'spDownsampleFactor',
+  'spTracingOctahedronResolution',
+  'spNumAdaptiveProbes',
+  'rcProbeResolution',
+  'cardTexelDensityScale',
+  'cardMinResolution',
+  'cardMaxResolution',
+  'cardClipSphereRadius',
+  'directLightingUpdateFactor',
+  'radiosityProbeSpacing',
+  'radiosityHemisphereProbeResolution',
+  'shortRangeAoDownsampleFactor',
+  'shortRangeAoSliceCount',
+  'shortRangeAoBentNormal',
+  'tvGridPixelSize',
+  'tvSpatialFilter',
+  'reflMaxRoughnessForFoliage',
+  'reflFrontLayerEnable',
+  'tlasBuildMode',
+  'skeletalMeshCards',
 ];
 
-function isValidLumenGiBudgets(lumen: LumenScalabilityBudgets): boolean {
-  const validGather =
-    lumen.gather === 'off' ||
-    lumen.gather === 'irradiance-field' ||
-    lumen.gather === 'screen-probe';
+function isValidLumenSurfaceCacheBudgets(lumen: LumenScalabilityBudgets): boolean {
   const validAtlas =
     isIntIn(lumen.surfaceCacheAtlasSize, 128, 4096) && lumen.surfaceCacheAtlasSize % 128 === 0;
   const validLights =
     lumen.surfaceCacheMaxLightsPerTile === 4 || lumen.surfaceCacheMaxLightsPerTile === 8;
-  const validCaptures = isIntIn(lumen.surfaceCacheMaxCapturesPerFrame, 1, 1024);
-  const validRadFactor = lumen.radiosityUpdateFactor === 64 || lumen.radiosityUpdateFactor === 128;
+  const validDirect =
+    lumen.directLightingUpdateFactor === 32 ||
+    lumen.directLightingUpdateFactor === 64 ||
+    lumen.directLightingUpdateFactor === 128;
+  const validDensity =
+    Number.isFinite(lumen.cardTexelDensityScale) &&
+    lumen.cardTexelDensityScale > 0 &&
+    lumen.cardTexelDensityScale <= 1000;
+  const validClip = Number.isFinite(lumen.cardClipSphereRadius) && lumen.cardClipSphereRadius >= 0;
   return (
-    validGather &&
     validAtlas &&
     validLights &&
-    validCaptures &&
-    validRadFactor &&
+    validDirect &&
+    validDensity &&
+    validClip &&
+    isIntIn(lumen.surfaceCacheMaxCapturesPerFrame, 1, 1024) &&
+    (lumen.cardMinResolution === 2 || lumen.cardMinResolution === 4) &&
+    (lumen.cardMaxResolution === 256 || lumen.cardMaxResolution === 512) &&
+    typeof lumen.skeletalMeshCards === 'boolean'
+  );
+}
+
+function isValidLumenRadiosityAndRcBudgets(lumen: LumenScalabilityBudgets): boolean {
+  return (
+    (lumen.radiosityUpdateFactor === 64 || lumen.radiosityUpdateFactor === 128) &&
     typeof lumen.radiosityEnabled === 'boolean' &&
-    isIntIn(lumen.rcTraceBudget, 8, 1024)
+    isIntIn(lumen.rcTraceBudget, 8, 1024) &&
+    (lumen.rcProbeResolution === 16 || lumen.rcProbeResolution === 32) &&
+    (lumen.radiosityProbeSpacing === 4 || lumen.radiosityProbeSpacing === 8) &&
+    (lumen.radiosityHemisphereProbeResolution === 3 ||
+      lumen.radiosityHemisphereProbeResolution === 4)
+  );
+}
+
+function isValidLumenGatherBudgets(lumen: LumenScalabilityBudgets): boolean {
+  const validGather =
+    lumen.gather === 'off' ||
+    lumen.gather === 'irradiance-field' ||
+    lumen.gather === 'screen-probe';
+  const validSpDown =
+    lumen.spDownsampleFactor === 8 ||
+    lumen.spDownsampleFactor === 16 ||
+    lumen.spDownsampleFactor === 32;
+  const validSpAdapt =
+    lumen.spNumAdaptiveProbes === 4 ||
+    lumen.spNumAdaptiveProbes === 8 ||
+    lumen.spNumAdaptiveProbes === 16;
+  return (
+    validGather &&
+    validSpDown &&
+    validSpAdapt &&
+    (lumen.spTracingOctahedronResolution === 8 || lumen.spTracingOctahedronResolution === 16) &&
+    isValidLumenRadiosityAndRcBudgets(lumen)
+  );
+}
+
+function isValidLumenAoAndTvBudgets(lumen: LumenScalabilityBudgets): boolean {
+  return (
+    (lumen.shortRangeAoDownsampleFactor === 1 || lumen.shortRangeAoDownsampleFactor === 2) &&
+    (lumen.shortRangeAoSliceCount === 1 || lumen.shortRangeAoSliceCount === 2) &&
+    typeof lumen.shortRangeAoBentNormal === 'boolean' &&
+    (lumen.tvGridPixelSize === 32 || lumen.tvGridPixelSize === 64) &&
+    typeof lumen.tvSpatialFilter === 'boolean'
   );
 }
 
@@ -769,19 +1029,28 @@ function isValidLumenReflectionAndRtBudgets(lumen: LumenScalabilityBudgets): boo
     Number.isFinite(lumen.maxReflectionRoughness) &&
     lumen.maxReflectionRoughness >= 0 &&
     lumen.maxReflectionRoughness <= 1;
-  const validBounces = lumen.maxReflectionBounces === 1 || lumen.maxReflectionBounces === 2;
+  const validFoliageRough =
+    Number.isFinite(lumen.reflMaxRoughnessForFoliage) &&
+    lumen.reflMaxRoughnessForFoliage >= 0 &&
+    lumen.reflMaxRoughnessForFoliage <= 1;
   const validLighting =
     lumen.lightingMode === 'surface-cache' || lumen.lightingMode === 'hit-lighting-for-reflections';
+  const validBuildMode =
+    lumen.tlasBuildMode === 'fast-build' || lumen.tlasBuildMode === 'fast-trace';
   const validBools =
     typeof lumen.reflectionsEnabled === 'boolean' &&
     typeof lumen.hitLightingAllowed === 'boolean' &&
     typeof lumen.secondaryReflectionsAllowed === 'boolean' &&
+    typeof lumen.reflFrontLayerEnable === 'boolean' &&
     typeof lumen.rtSkinningEnabled === 'boolean';
   return (
     validRough &&
-    validBounces &&
+    validFoliageRough &&
     validLighting &&
+    validBuildMode &&
     validBools &&
+    (lumen.reflectionsDownsampleFactor === 1 || lumen.reflectionsDownsampleFactor === 2) &&
+    (lumen.maxReflectionBounces === 1 || lumen.maxReflectionBounces === 2) &&
     isIntIn(lumen.maxDynamicBlasUpdatesPerFrame, 0, 1_000_000)
   );
 }
@@ -789,7 +1058,10 @@ function isValidLumenReflectionAndRtBudgets(lumen: LumenScalabilityBudgets): boo
 function validateLumenScalabilityBudgets(lumen: LumenScalabilityBudgets): string | undefined {
   if (typeof lumen !== 'object' || lumen === null || !hasOnlyKeys(lumen, LUMEN_BUDGET_KEYS))
     return 'Render quality has invalid Lumen scalability budgets';
-  return isValidLumenGiBudgets(lumen) && isValidLumenReflectionAndRtBudgets(lumen)
+  return isValidLumenSurfaceCacheBudgets(lumen) &&
+    isValidLumenGatherBudgets(lumen) &&
+    isValidLumenAoAndTvBudgets(lumen) &&
+    isValidLumenReflectionAndRtBudgets(lumen)
     ? undefined
     : 'Render quality has invalid Lumen scalability budgets';
 }

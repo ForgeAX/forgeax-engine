@@ -16,6 +16,7 @@ Pure TypeScript procedural geometry generators, mesh attribute builders, indexed
 ## Independent triangle sections
 
 - Multi-material `MeshAsset` instances declare non-overlapping submesh index ranges (`sections`) paired with `materialSlotIndex`, allowing one vertex/index buffer to draw multiple material slots without splitting buffers or duplicating vertices.
+- `readMeshTriangles` reads a range in one triangle-list submesh. Each record contains global vertex indices, a local centroid, area, a geometric face normal and per-corner tangent W values.
 
 ## Mesh decals
 

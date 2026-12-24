@@ -228,10 +228,10 @@ fn lumen_hammersley(i: u32, n: u32) -> vec2<f32> {
   return vec2<f32>(f32(i) / max(f32(n), 1.0), f32(b) * 2.3283064365386963e-10);
 }
 
-fn lumen_sobol8(idx: u32) -> vec2<f32> {
-  // Exact 8-point 2D Sobol (0,2)-net:
-  //   x = [0, 4, 2, 6, 1, 5, 3, 7] / 8  (strictly alternates <0.5 / >=0.5 every frame!)
-  //   y = [0, 4, 6, 2, 5, 1, 3, 7] / 8  (exact 2D Latin hypercube / negative lag-1 correlation)
+fn lumen_sobol8_u32(idx: u32) -> vec2<u32> {
+  // Exact 8-point 2D Sobol (0,2)-net in 3-bit integer form [0..7]^2:
+  //   x = [0, 4, 2, 6, 1, 5, 3, 7]  (strictly alternates <4 / >=4 every frame)
+  //   y = [0, 4, 6, 2, 5, 1, 3, 7]  (exact 2D Latin hypercube; visits all 4 quadrants every 4 frames)
   let i = idx & 7u;
   let rx = ((i & 1u) << 2u) | (i & 2u) | ((i & 4u) >> 2u);
   var ry = 0u;
@@ -244,7 +244,11 @@ fn lumen_sobol8(idx: u32) -> vec2<f32> {
   if ((i & 4u) != 0u) {
     ry ^= 5u;
   }
-  return vec2<f32>(f32(rx) * 0.125, f32(ry) * 0.125);
+  return vec2<u32>(rx, ry);
+}
+
+fn lumen_sobol8(idx: u32) -> vec2<f32> {
+  return vec2<f32>(lumen_sobol8_u32(idx)) * 0.125;
 }
 
 fn lumen_screen_tile_jitter(frame_u: u32) -> vec2<i32> {
@@ -260,16 +264,19 @@ fn lumen_bayer4x4(p: vec2<i32>) -> f32 {
   return (f32(b) + 0.5) * (1.0 / 16.0);
 }
 
-// Spatio-temporal stratified blue noise (Cranley-Patterson spatial IGN + 8-frame 2D Sobol).
-// Matches UE 5.9.0 STBN + r.Lumen.ScreenProbeGather.Temporal.MaxRayDirections = 8:
-// spatially decorrelated across neighboring pixels/tiles, temporally anti-correlated per pixel
-// so the 10-frame temporal EMA converges without low-frequency white-noise random-walk drift.
+// Spatio-temporal stratified 2D blue noise (orthogonal IGN + XOR-scrambled 8-frame 2D Sobol).
+// Matches UE 5.9.0 STBN / Hammersley16 digital shift + MaxRayDirections = 8:
+// - 90-degree rotated second IGN channel prevents linear 1D diagonal collapse between U and V.
+// - Base-2 XOR digital shift preserves the exact (0,2)-net property (every pixel visits all 4
+//   quadrants once every 4 frames and twice every 8 frames) with uniform screen-wide quadrant balance.
 fn lumen_upsample_blue_noise(px: vec2<i32>, frame_u: u32) -> vec2<f32> {
   let p = vec2<f32>(px);
   let base_u = lumen_ign(p, 0.0);
-  let base_v = lumen_ign(p + vec2<f32>(17.0, 31.0), 0.0);
-  let t = lumen_sobol8(frame_u);
-  return fract(vec2<f32>(base_u, base_v) + t);
+  let base_v = lumen_ign(vec2<f32>(f32(-px.y + 17), f32(px.x + 31)), 0.0);
+  let bu = u32(clamp(floor(base_u * 65536.0), 0.0, 65535.0));
+  let bv = u32(clamp(floor(base_v * 65536.0), 0.0, 65535.0));
+  let s = lumen_sobol8_u32(frame_u);
+  return vec2<f32>(f32((s.x << 13u) ^ bu), f32((s.y << 13u) ^ bv)) * (1.0 / 65536.0);
 }
 
 // UE 5.9.0 LumenScreenProbeTracingCommon.ush:14 + MaxRayDirections = 8.

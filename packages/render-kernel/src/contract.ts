@@ -852,6 +852,9 @@ export interface RenderKernelExecutionTarget {
 /** UE 5.9.0 `RayTracing::ECullingMode` (`r.RayTracing.Culling`). */
 export type KernelRtCullMode = 0 | 1 | 2 | 3;
 
+/** UE 5.9.0 `r.RayTracing.Scene.BuildMode` (`0` = `PREFER_FAST_BUILD`, `1` = `PREFER_FAST_TRACE`). */
+export type KernelRtTlasBuildMode = 'fast-build' | 'fast-trace';
+
 /** UE 5.9.0 `r.RayTracing.Culling.Radius = 30000 cm` (300 m). */
 export const DEFAULT_KERNEL_RT_CULL_MAX_DISTANCE = 300;
 /** UE 5.9.0 `r.RayTracing.Culling.Angle = 1.0 deg` (~0.0174533 rad). */
@@ -867,8 +870,12 @@ export const RT_CULL_TAG_FLAGS = 0xc000_0004;
 export const RT_CULL_TAG_VIEW_DIR_X = 0xc000_0005;
 export const RT_CULL_TAG_VIEW_DIR_Y = 0xc000_0006;
 export const RT_CULL_TAG_VIEW_DIR_Z = 0xc000_0007;
+export const RT_CULL_TAG_SC_TEXEL_DENSITY_SCALE = 0xc000_0008;
+export const RT_CULL_TAG_SC_MIN_MAX_RES = 0xc000_0009;
+export const RT_CULL_TAG_SC_CLIP_SPHERE_RADIUS = 0xc000_000a;
+export const RT_CULL_TAG_EXTRA_VIEW_BASE = 0xc000_0010;
 
-/** Runtime camera-centered TLAS culling & dynamic BLAS budget policy (`SceneRtCullConfig`). */
+/** Runtime camera-centered TLAS culling, build mode, dynamic BLAS budget, & Surface Cache scalability policy. */
 export interface KernelRtCullConfig {
   readonly cameraPos: readonly [number, number, number];
   /** NearField TLAS cull radius in meters (`0` disables; UE 5.9.0 default: `300`). */
@@ -889,6 +896,20 @@ export interface KernelRtCullConfig {
   readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
   /** Whether RT skeletal mesh skinning is enabled (`r.RayTracing.Geometry.SkeletalMeshes`). */
   readonly rtSkinningEnabled?: boolean | undefined;
+  /** UE 5.9.0 `r.RayTracing.Scene.BuildMode` (`'fast-build'` default, `'fast-trace'` @3/Ultra). */
+  readonly tlasBuildMode?: KernelRtTlasBuildMode | undefined;
+  /** UE 5.9.0 `r.MeshCardRepresentation.SkeletalMesh` (`true` default, `false` low). */
+  readonly skeletalMeshCards?: boolean | undefined;
+  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardTexelDensityScale` (`100` default, `50` low). */
+  readonly cardTexelDensityScale?: number | undefined;
+  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardMinResolution` (`4` default, `2` low/high/ultra). */
+  readonly cardMinResolution?: number | undefined;
+  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardMaxResolution` (`512` default, `256` low). */
+  readonly cardMaxResolution?: number | undefined;
+  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardClipSphereCulling.Radius` in meters (`0` default, `25` low). */
+  readonly cardClipSphereRadius?: number | undefined;
+  /** Optional additional active camera origins (up to 3 extra = `LUMEN_MAX_VIEWS = 4`) for multi-view Surface Cache distance. */
+  readonly extraCameraPositions?: readonly (readonly [number, number, number])[] | undefined;
 }
 
 const RT_CULL_F32_SCRATCH = new Float32Array(1);
@@ -899,9 +920,48 @@ function rtCullF32ToBits(value: number): number {
   return RT_CULL_U32_SCRATCH[0] ?? 0;
 }
 
+function appendRtScAndExtraViewPairs(
+  pairs: { readonly queue: number; readonly shaderId: ShaderProgramId }[],
+  config: KernelRtCullConfig,
+): void {
+  if (config.cardTexelDensityScale !== undefined) {
+    pairs.push({
+      queue: RT_CULL_TAG_SC_TEXEL_DENSITY_SCALE,
+      shaderId: rtCullF32ToBits(config.cardTexelDensityScale) as ShaderProgramId,
+    });
+  }
+  if (config.cardMinResolution !== undefined || config.cardMaxResolution !== undefined) {
+    const minRes = Math.max(0, Math.min(0xffff, Math.floor(config.cardMinResolution ?? 4)));
+    const maxRes = Math.max(0, Math.min(0xffff, Math.floor(config.cardMaxResolution ?? 512)));
+    pairs.push({
+      queue: RT_CULL_TAG_SC_MIN_MAX_RES,
+      shaderId: ((minRes | (maxRes << 16)) >>> 0) as ShaderProgramId,
+    });
+  }
+  if (config.cardClipSphereRadius !== undefined) {
+    pairs.push({
+      queue: RT_CULL_TAG_SC_CLIP_SPHERE_RADIUS,
+      shaderId: rtCullF32ToBits(config.cardClipSphereRadius) as ShaderProgramId,
+    });
+  }
+  if (config.extraCameraPositions !== undefined) {
+    const count = Math.min(3, config.extraCameraPositions.length);
+    for (let i = 0; i < count; i++) {
+      const pos = config.extraCameraPositions[i];
+      if (pos === undefined) continue;
+      const base = RT_CULL_TAG_EXTRA_VIEW_BASE + i * 3;
+      pairs.push(
+        { queue: base, shaderId: rtCullF32ToBits(pos[0]) as ShaderProgramId },
+        { queue: base + 1, shaderId: rtCullF32ToBits(pos[1]) as ShaderProgramId },
+        { queue: base + 2, shaderId: rtCullF32ToBits(pos[2]) as ShaderProgramId },
+      );
+    }
+  }
+}
+
 /**
  * Encodes `KernelRtCullConfig` into zero-ABI-churn tagged `(queue, shaderId)` pairs
- * consumed by Rust `executor_rt::parse_rt_cull_config_from_phys_cmds`.
+ * consumed by Rust `executor_rt::parse_rt_and_sc_config_from_phys_cmds`.
  */
 export function encodeRtCullConfigPairs(
   config: KernelRtCullConfig,
@@ -913,11 +973,14 @@ export function encodeRtCullConfigPairs(
   const distToBox = config.useDistanceToBox !== false ? 1 << 2 : 0;
   const perInst = config.perInstanceCulling !== false ? 1 << 3 : 0;
   const rtSkin = config.rtSkinningEnabled !== false ? 1 << 4 : 0;
+  const tlasFastTrace = config.tlasBuildMode === 'fast-trace' ? 1 << 5 : 0;
+  const disableSkelCards = config.skeletalMeshCards === false ? 1 << 6 : 0;
   const dynCap = Math.max(
     0,
     Math.min(0x00ff_ffff, Math.floor(config.maxDynamicBlasUpdatesPerFrame ?? 0)),
   );
-  const flags = (mode | distToBox | perInst | rtSkin | (dynCap << 8)) >>> 0;
+  const flags =
+    (mode | distToBox | perInst | rtSkin | tlasFastTrace | disableSkelCards | (dynCap << 8)) >>> 0;
   const vd = config.viewDir;
   const pairs: { readonly queue: number; readonly shaderId: ShaderProgramId }[] = [
     { queue: RT_CULL_TAG_MAX_DISTANCE, shaderId: rtCullF32ToBits(maxDist) as ShaderProgramId },
@@ -938,6 +1001,7 @@ export function encodeRtCullConfigPairs(
       { queue: RT_CULL_TAG_VIEW_DIR_Z, shaderId: rtCullF32ToBits(vd[2]) as ShaderProgramId },
     );
   }
+  appendRtScAndExtraViewPairs(pairs, config);
   return pairs;
 }
 

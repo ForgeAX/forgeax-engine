@@ -128,4 +128,16 @@ describe('Lumen Surface Cache P0-A & P0-B shader & UBO contracts', () => {
       'let min_uv_border = select(vec2<f32>(0.5), vec2<f32>(0.0), v_page == vec2<u32>(0u));',
     );
   });
+
+  it('holds scene-wide CachedLightingPreExposure invariant across auto-exposure transitions', () => {
+    const featureSrc = readFileSync(
+      resolve(fileURLToPath(new URL('../features/lumen-hwrt-feature.ts', import.meta.url))),
+      'utf8',
+    );
+    const fnStart = featureSrc.indexOf('function updateCachedPreExposure(');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnBody = featureSrc.slice(fnStart, fnStart + 600);
+    expect(fnBody).toContain('if (!state.cachedPreExposureInitialized)');
+    expect(fnBody).not.toContain('evDelta >= 2.0');
+  });
 });

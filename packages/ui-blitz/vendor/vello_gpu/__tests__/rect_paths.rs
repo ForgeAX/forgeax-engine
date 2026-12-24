@@ -205,3 +205,31 @@ fn tiny_affine_off_axis_paths_keep_exact_coverage() {
         }
     }
 }
+
+#[test]
+fn patch_bounds_keep_adjacent_draws_separate() {
+    use vello_common::geometry::RectU16;
+    let mut scene = Scene::new(96, 64);
+    scene.fill_rect(&Rect::new(0., 0., 16., 16.));
+    let ink = scene.record_patch_bounds(|scene| {
+        scene.fill_rect(&Rect::new(30.25, 8., 43.5, 26.));
+        scene.push_opacity_layer(0.6);
+        scene.fill_rect(&Rect::new(48., 16., 49., 30.));
+        scene.pop_layer();
+    });
+    assert_eq!(ink, Some(RectU16::new(28, 8, 52, 32)));
+    assert_eq!(scene.record_patch_bounds(|_| {}), Some(RectU16::ZERO));
+}
+
+#[test]
+fn patch_coverage_does_not_crop_filtered_content() {
+    use vello_common::filter_effects::{Filter, FilterFunction};
+
+    let mut scene = Scene::new(80, 80);
+    let bounds = scene.record_patch_bounds(|scene| {
+        scene.push_filter_layer(Filter::from_function(FilterFunction::Blur { radius: 4.0 }));
+        scene.fill_rect(&Rect::new(32., 32., 48., 48.));
+        scene.pop_layer();
+    });
+    assert_eq!(bounds, None);
+}

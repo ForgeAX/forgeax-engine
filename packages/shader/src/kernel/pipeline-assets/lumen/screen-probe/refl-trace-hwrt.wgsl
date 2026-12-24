@@ -134,17 +134,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inst = rt_instances[inst_idx];
     let hit_pos = cur_origin + cur_rd * hit.t;
     let lighting_mode = u32(u_lumen.prev_cam_pos.w + 0.5);
-    // UE 5.8.1 lightingMode:
-    //   0 ('surface-cache'): terminal/diffuse reflection hits read Surface Cache; smooth mirrors
-    //     with remaining bounce budget recurse to bounce 2 (mirror-in-mirror) and read Surface Cache there.
-    //   2 ('hit-lighting-for-reflections'): glossy 1st bounce (path_rough < 0.4) uses Hit Lighting; rough/2nd bounce uses Surface Cache.
-    //   1 ('hit-lighting'): all bounces use Hit Lighting.
-    let inst_rough = clamp(inst.albedo_roughness.w, 0.04, 1.0);
-    let next_est_rough = clamp(1.0 - (1.0 - path_rough) * (1.0 - inst_rough), 0.04, 1.0);
-    let may_recurse = (bounce + 1u < max_bounces) && (next_est_rough < min(max_rough, 0.30));
+    // UE 5.9.0 LumenReflectionHardwareRayTracing.cpp:60-74,544-656 & LumenHardwareRayTracingCommon.ush:1070-1155:
+    //   0 ('surface-cache'): ALWAYS evaluate Surface Cache (`FRecursiveReflectionTraces = false`
+    //     in ERayTracingPass::Default — never bypass Surface Cache into Hit Lighting on smooth mirrors).
+    //   2 ('hit-lighting-for-reflections'): `HitLightingForceEnabled = 1` — ALL reflection bounces inside
+    //     TraceLumenHitLightingRay evaluate Hit Lighting regardless of roughness (except non-compute-evaluable
+    //     custom surfaces without a custom bin, which fall back to their Surface Cache card).
+    //   1 ('hit-lighting'): all bounces evaluate Hit Lighting.
     let is_custom_surf = (inst.geom.z & RT_MAT_FLAG_CUSTOM_SURFACE) != 0u;
     let custom_bin = select(RT_CUSTOM_BIN_NONE, rt_lookup_custom_bin(inst.ids.w), is_custom_surf);
-    let want_sc = !may_recurse && ((lighting_mode == 0u) || (lighting_mode == 2u && (bounce > 0u || path_rough >= 0.4 || (is_custom_surf && custom_bin == RT_CUSTOM_BIN_NONE))));
+    let want_sc =
+      (lighting_mode == 0u) ||
+      (lighting_mode == 2u && (is_custom_surf && custom_bin == RT_CUSTOM_BIN_NONE));
     if (want_sc) {
       let sc_fast = lumen_eval_surface_cache_fast_dist(inst, hit.primitive_index, cur_rd, hit_pos, hit.t, tri_len);
       if (sc_fast.status < -0.5) {
@@ -179,10 +180,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
     if (lighting_mode != 0u && custom_bin != RT_CUSTOM_BIN_NONE) {
+      let packed_bin_meta =
+        (custom_bin & 0xffffu) |
+        ((bounce & 0xffu) << 16u) |
+        ((u32(saturate(path_rough) * 255.0 + 0.5) & 0xffu) << 24u);
       let rec = RtCustomHitRecord(
         vec4<f32>(cur_origin, hit.t),
         vec4<f32>(cur_rd, cone_spread),
-        vec4<u32>(inst_idx, hit.primitive_index, pack2x16unorm(hit.barycentrics), custom_bin),
+        vec4<u32>(inst_idx, hit.primitive_index, pack2x16unorm(hit.barycentrics), packed_bin_meta),
         vec4<u32>(u32(tp.x), u32(tp.y), base_seed ^ (bounce * 0x9e3779b9u), ray.probe_info.z),
         vec4<f32>(throughput, hit_dist),
         vec4<f32>(traced_rad, max_dist),
@@ -208,6 +213,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hit_fresnel = f0 + (vec3<f32>(1.0) - f0) * (one_m * one_m * one_m * one_m * one_m);
     let next_throughput = throughput * hit_fresnel;
     let can_bounce =
+      (lighting_mode != 0u) &&
       (bounce + 1u < max_bounces) &&
       (next_path_rough < min(max_rough, 0.30)) &&
       ((surf.mat_flags & RT_MAT_FLAG_UNLIT) == 0u) &&

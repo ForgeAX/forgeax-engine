@@ -465,6 +465,10 @@ impl BindGroupStates {
         // Samplers and Tlas's are stateless and don't need to be optimized
         // since the tracker is never merged with any other tracker.
     }
+
+    pub(crate) fn all_alive(&self, snatch_guard: &SnatchGuard<'_>) -> bool {
+        self.buffers.all_alive(snatch_guard) && self.views.all_alive(snatch_guard)
+    }
 }
 
 /// This is a render bundle specific usage scope. It includes stateless resources

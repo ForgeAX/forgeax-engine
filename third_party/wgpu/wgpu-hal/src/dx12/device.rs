@@ -949,6 +949,7 @@ impl crate::Device for super::Device {
             null_rtv_handle: self.null_rtv_handle,
             list: None,
             free_lists: Vec::new(),
+            descriptor_heaps_bound: false,
             pass: super::PassState::new(),
             temp: super::Temp::default(),
             end_of_pass_timer_query: None,

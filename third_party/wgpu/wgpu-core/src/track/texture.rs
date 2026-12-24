@@ -156,6 +156,12 @@ impl TextureViewBindGroupState {
             .sort_unstable_by_key(|(view, _)| view.parent.tracker_index());
     }
 
+    pub(crate) fn all_alive(&self, snatch_guard: &SnatchGuard<'_>) -> bool {
+        self.views
+            .iter()
+            .all(|(view, _)| view.parent.try_raw(snatch_guard).is_ok())
+    }
+
     /// Adds the given resource with the given state.
     pub fn insert_single(&mut self, view: Arc<TextureView>, usage: TextureUses) {
         self.views.push((view, usage));

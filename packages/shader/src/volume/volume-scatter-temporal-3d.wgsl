@@ -315,9 +315,15 @@ fn sample_lumen_translucency_sh_3d(
   );
 }
 
-// UE 5.9.0 VolumetricFog.usf:1020-1039:
-// Evaluates max(DotSH(TranslucencyGISH, RotatedHGZonalHarmonic(viewDir, anisotropy)), 0.0)
+// UE 5.9.0 VolumetricFog.usf:1020-1039 & LumenTranslucencyVolumeLighting.usf:275-296:
+// Evaluates max(DotSH(TranslucencyGISH, RotatedHGZonalHarmonic(ray_direction, anisotropy)), 0.0)
 // preserving per-channel RGB directional anisotropy and exact uniform-sky energy conservation.
+// `t_lumen_translucency_gi0/gi1` store unfiltered SH scaled by `PI / N^2 = 0.25 * TrueSH`
+// (matching UE `LumenTranslucencyVolumeLighting.usf:276` before `TranslucencyVolumeIntensityScale = 4`).
+// Scaling the orthonormal 2-band HG SH projection (`g^l * Y_lm(ray_direction)`) by `4.0` recovers
+// the exact full-sphere integral `integral(L(w) * p_HG(w . ray_direction, g) dw)`:
+//   - Uniform white sky L = 1.0 -> (sqrt(PI)/2) * (4 / (2*sqrt(PI))) = 1.0 (matches `volume_view.lightColor`).
+//   - Directional source E * delta(w - w_L) -> E/(4*PI) * (1 + 3*g*(w_L . ray_direction)), spherical integral = E.
 fn eval_lumen_volumetric_gi_sh(
   lumen_sh : LumenVolumetricShSample,
   ray_direction : vec3<f32>,
@@ -329,7 +335,7 @@ fn eval_lumen_volumetric_gi_sh(
     -0.48860251 * ray_direction.y * g,
     0.48860251 * ray_direction.z * g,
     -0.48860251 * ray_direction.x * g,
-  );
+  ) * 4.0;
   return max(
     vec3<f32>(
       dot(lumen_sh.sh_r, rotated_hg),
@@ -579,35 +585,47 @@ fn volume_temporal(
   let prev_uvw = clamp(vec3<f32>(prev_uv, prev_slice_u), half_tex, vec3<f32>(1.0) - half_tex);
   let prior = textureSampleLevel(scatter_history_read, linearSampler, prev_uvw, 0.0);
 
-  // Clamp reprojected history to the local 3x3 XY workgroup neighborhood (never
-  // across Z slices, which would leak sunlit fog into thin shadow shafts) and
-  // attenuate history weight on sharp lighting/density discontinuities so moving
-  // shadow casters converge without ghosting while static views stay smooth.
-  var lower = current;
-  var upper = current;
-  let lx = i32(lid.x);
-  let ly = i32(lid.y);
-  for (var oy = -1i; oy <= 1i; oy = oy + 1i) {
-    let ny = ly + oy;
-    if (ny < 0 || ny >= 4) { continue; }
-    for (var ox = -1i; ox <= 1i; ox = ox + 1i) {
-      let nx = lx + ox;
-      if (nx < 0 || nx >= 4) { continue; }
-      let nidx = u32(nx) + u32(ny) * 4u + lid.z * 16u;
-      if (wg_valid[nidx] != 0u) {
-        let ns = wg_scatter[nidx];
-        lower = min(lower, ns);
-        upper = max(upper, ns);
+  let has_lumen_gi = textureDimensions(t_lumen_translucency_gi0).z > 1u;
+  let density_diff = abs(prior.a - current.a) / max(max(prior.a, current.a), 1e-3);
+  let density_keep = select(0.0, 1.0, density_diff < 0.5);
+  var blended = current;
+  if (has_lumen_gi) {
+    // UE 5.9.0 VolumetricFog.usf:1104-1144 (LightScatteringCS):
+    // Unfiltered stochastic Lumen TranslucencyGIVolume SH (3x3 rays/froxel) relies on Volumetric
+    // Fog's unclamped 3D temporal EMA (r.VolumetricFog.HistoryWeight = 0.9) to converge smoothly
+    // over ~10 frames without 3x3 neighborhood clamping or radiance-diff history rejection.
+    let history_weight = pow(0.9, max(1.0, volume_set.scene.simulation.y * 60.0)) * density_keep;
+    blended = mix(current, prior, history_weight);
+  } else {
+    // Clamp reprojected history to the local 3x3 XY workgroup neighborhood (never
+    // across Z slices, which would leak sunlit fog into thin shadow shafts) and
+    // attenuate history weight on sharp lighting/density discontinuities so moving
+    // shadow casters converge without ghosting while static views stay smooth.
+    var lower = current;
+    var upper = current;
+    let lx = i32(lid.x);
+    let ly = i32(lid.y);
+    for (var oy = -1i; oy <= 1i; oy = oy + 1i) {
+      let ny = ly + oy;
+      if (ny < 0 || ny >= 4) { continue; }
+      for (var ox = -1i; ox <= 1i; ox = ox + 1i) {
+        let nx = lx + ox;
+        if (nx < 0 || nx >= 4) { continue; }
+        let nidx = u32(nx) + u32(ny) * 4u + lid.z * 16u;
+        if (wg_valid[nidx] != 0u) {
+          let ns = wg_scatter[nidx];
+          lower = min(lower, ns);
+          upper = max(upper, ns);
+        }
       }
     }
+    let clamped_prior = clamp(prior, lower, upper);
+    let scatter_scale = max(max(length(prior.rgb), length(current.rgb)), 1e-4);
+    let scatter_diff = length(prior.rgb - current.rgb) / scatter_scale;
+    let lighting_keep = 1.0 - smoothstep(0.15, 0.5, scatter_diff);
+    let base_weight = pow(0.875, max(1.0, volume_set.scene.simulation.y * 60.0));
+    let history_weight = base_weight * lighting_keep * density_keep;
+    blended = mix(current, clamped_prior, history_weight);
   }
-  let clamped_prior = clamp(prior, lower, upper);
-  let density_diff = abs(prior.a - current.a) / max(max(prior.a, current.a), 1e-3);
-  let scatter_scale = max(max(length(prior.rgb), length(current.rgb)), 1e-4);
-  let scatter_diff = length(prior.rgb - current.rgb) / scatter_scale;
-  let lighting_keep = 1.0 - smoothstep(0.15, 0.5, scatter_diff);
-  let base_weight = pow(0.875, max(1.0, volume_set.scene.simulation.y * 60.0));
-  let history_weight = base_weight * lighting_keep * select(0.0, 1.0, density_diff < 0.5);
-  let blended = mix(current, clamped_prior, history_weight);
   textureStore(scatter_history_write, id, vec4<f32>(max(blended.rgb, vec3<f32>(0.0)), max(blended.a, 0.0)));
 }

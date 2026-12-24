@@ -258,6 +258,8 @@ pub enum CompRasterTarget {
         width: u16,
         height: u16,
         partial_rect: Option<[u16; 4]>,
+        /// Conservative ink in the current raster target (scene or atlas).
+        ink: Option<[u16; 4]>,
     },
     VectorLayer {
         layer_id: u64,
@@ -365,10 +367,10 @@ pub struct ScheduledReplayPatch {
 
 impl CompRecordedRasterBatch {
     /// Replays ONLY the dirty patches into `scene` + `resources` with spatial culling!
-    pub fn replay_into(&self, scene: &mut Scene, resources: &mut vello_gpu::Resources) {
+    pub fn replay_into(&mut self, scene: &mut Scene, resources: &mut vello_gpu::Resources) {
         scene.reset_and_resize(self.scene_width.max(1), self.scene_height.max(1));
         let mut path_scratch = BezPath::new();
-        for patch in &self.patches {
+        for (index, patch) in self.patches.iter().enumerate() {
             let stream_opt = match patch.source {
                 ReplaySourceKind::Slice(sid) => self.slices.get(sid as usize),
                 ReplaySourceKind::VectorLayer(lid) => self.vector_layers.get(&lid).map(|a| a.as_ref()),
@@ -376,17 +378,29 @@ impl CompRecordedRasterBatch {
             let Some(stream) = stream_opt else {
                 continue;
             };
-            scene.set_transform(Affine::IDENTITY);
-            scene.set_fill_rule(Fill::NonZero);
-            scene.push_clip_rect(&patch.atlas_clip);
-            stream.replay_spatially_culled(
-                patch.source_cull,
-                patch.offset,
-                scene,
-                resources,
-                &mut path_scratch,
-            );
-            scene.pop_clip();
+            let target = match &mut self.raster_plan {
+                CompRasterBatchPlan::DirectSingle { target } => target,
+                CompRasterBatchPlan::BatchAtlas { copies, .. } => &mut copies[index].target,
+                CompRasterBatchPlan::None => continue,
+            };
+            let mut replay = |scene: &mut Scene| {
+                scene.set_transform(Affine::IDENTITY);
+                scene.set_fill_rule(Fill::NonZero);
+                scene.push_clip_rect(&patch.atlas_clip);
+                stream.replay_spatially_culled(
+                    patch.source_cull,
+                    patch.offset,
+                    scene,
+                    resources,
+                    &mut path_scratch,
+                );
+                scene.pop_clip();
+            };
+            if let CompRasterTarget::Tile { ink, .. } = target {
+                *ink = scene.record_patch_bounds(replay).map(|b| [b.x0, b.y0, b.x1, b.y1]);
+            } else {
+                replay(scene);
+            }
         }
     }
 }
@@ -1934,6 +1948,7 @@ impl<'a> LayeredCompositorRecorder<'a> {
                                 width: tw,
                                 height: th,
                                 partial_rect: Some([lx0, ly0, lx1, ly1]),
+                                ink: None,
                             },
                             source: ReplaySourceKind::Slice(slice_id),
                             source_cull: Rect::new(
@@ -1962,6 +1977,7 @@ impl<'a> LayeredCompositorRecorder<'a> {
                                 width: tw,
                                 height: th,
                                 partial_rect: None,
+                                ink: None,
                             },
                             source: ReplaySourceKind::Slice(slice_id),
                             source_cull: Rect::new(

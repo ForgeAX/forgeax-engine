@@ -201,7 +201,7 @@ __FX_TPL_44__
 __FX_TPL_37__
   let fb_normal_spread = __FX_TPL_38__;
   var roughness = clamp(specularAntiAliasedRoughness(max(u_draw.pbr_params.x * mr_tex.g, 0.045), fb_normal_spread), 0.045, 1.0);
-  let metallic = saturate(u_draw.pbr_params.y * mr_tex.b);
+  let metallic = __FX_METALLIC__;
 __FX_TPL_27__
   var ao = mix(1.0, occ_tex, u_draw.emissive_occ.w);
 __FX_TPL_28__

@@ -996,6 +996,9 @@ pub struct CommandEncoder {
     null_rtv_handle: descriptor::Handle,
     list: Option<Direct3D12::ID3D12GraphicsCommandList>,
     free_lists: Vec<Direct3D12::ID3D12GraphicsCommandList>,
+    /// Tracks whether the device's immutable shader-visible view + sampler
+    /// descriptor heaps have already been bound on `self.list`.
+    descriptor_heaps_bound: bool,
     pass: PassState,
     temp: Temp,
 

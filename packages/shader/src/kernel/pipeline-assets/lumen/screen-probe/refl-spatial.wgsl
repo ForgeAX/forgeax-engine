@@ -9,6 +9,8 @@ __FX_TPL_0__
 @group(0) @binding(5) var t_metal_rough: texture_2d<f32>;
 @group(0) @binding(6) var out_refl_filt: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var t_shading_aux: texture_2d<f32>;
+// Bound only by cs_main_tiled (pruned from cs_main auto-BGL).
+@group(0) @binding(8) var<storage, read> s_refl_tiles: array<u32>;
 
 // UE 5.8.1 LumenReflectionDenoiserSpatial.usf: full-res spatial filter, skips mirrors <= 1px,
 // 2x2 quad-coherent Hammersley disk, disocclusion-only Karis tonemap.
@@ -29,11 +31,9 @@ fn sp_concentric_disk(u: vec2<f32>) -> vec2<f32> {
   return vec2<f32>(r * cos(theta), r * sin(theta));
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn refl_spatial_pixel(p: vec2<i32>) {
   let dims = vec2<i32>(textureDimensions(out_refl_filt));
-  let p = vec2<i32>(gid.xy);
-  if (p.x >= dims.x || p.y >= dims.y) {
+  if (p.x < 0 || p.y < 0 || p.x >= dims.x || p.y >= dims.y) {
     return;
   }
   let center = textureLoad(t_refl_temp, p, 0);
@@ -80,8 +80,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
   let max_rough = max(u_lumen.refl_params.y, 0.08);
+  let downsample_factor = select(u32(u_lumen.refl_extra.x + 0.5), 2u, u_lumen.refl_extra.x < 0.5);
+  let is_full_res_mirror = (downsample_factor == 1u) && (roughness <= 0.05);
   let kernel_radius = 8.0 * saturate(roughness * 8.0);
-  let needs_filter = (roughness < max_rough) && (kernel_radius > 1.0) && ((std_dev / max(c_luma, 0.1) > 0.5) || (disocc > 0.01));
+  let needs_filter =
+    !is_full_res_mirror &&
+    (roughness < max_rough) &&
+    (kernel_radius > 1.0) &&
+    ((std_dev / max(c_luma, 0.1) > 0.5) || (disocc > 0.01));
   if (!needs_filter) {
     textureStore(out_refl_filt, p, vec4<f32>(c_rgb, refl_meta.y));
     return;
@@ -159,4 +165,22 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let out_ds = avg_c / max(1.0 - karis_k * lumen_luma(avg_c), 0.02);
   let out_rgb = refl_ds_to_rgb(out_ds);
   textureStore(out_refl_filt, p, vec4<f32>(out_rgb, refl_meta.y));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  refl_spatial_pixel(vec2<i32>(gid.xy));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main_tiled(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  if (wid.x >= arrayLength(&s_refl_tiles)) {
+    return;
+  }
+  let packed = s_refl_tiles[wid.x];
+  let tile_xy = vec2<i32>(i32(packed & 0xffffu), i32(packed >> 16u));
+  refl_spatial_pixel(tile_xy * 8 + vec2<i32>(lid.xy));
 }

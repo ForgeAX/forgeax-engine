@@ -59,6 +59,9 @@ export const KERNEL_VIEW_VOLUMETRIC_FOG_3D_BIT = 16;
 /** Bit 5 of `ViewUniform.subsurface_profile_meta.w`: current-frame inline SSR override (`screen-ao-stmt-subsurface.wgsl`). */
 export const KERNEL_VIEW_CURRENT_FRAME_SSR_BIT = 32;
 
+/** Bit 6 of `ViewUniform.subsurface_profile_meta.w`: `t_scene_backdrop` carries VSM projected shadow (`.r` contact, `.gb` 16-bit VSM visibility). */
+export const KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT = 64;
+
 /** Samples the 3D UE 5.9 IntegratedLightScattering froxel volume bound at `@group(2) @binding(30) t_volumetric_fog`. */
 // Single-exit, single-branch structure avoids a macOS MTLCompilerService backend crash
 // (XPC_ERROR_CONNECTION_INTERRUPTED) on opaque discard-capable 4-BGL fragment shaders
@@ -101,9 +104,12 @@ fn apply_volumetric_fog_3d(hdr_in: vec3<f32>, _frag_xy: vec2<f32>, _world_pos: v
 /** Float index of `ViewUniform.view_flags.z` carrying optional `surfaceMipBias` (0.0 when unset). */
 export const KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET = 182;
 
-/** Samples the 256x128 (8x4 Z-slices of 32x32) camera-centered +/-24m Lumen translucency GI volume from `t_ssao_mask`. */
-export const KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL: string =
+/** Samples the 256x128 view-frustum 2-Band SH Lumen translucency GI volume from `t_ssao_mask` (without 2-clipmap RC reflections). */
+export const KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL: string =
   PIPELINE_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-gi'];
+
+/** Samples the Lumen translucency 2-Band SH GI volume plus parallax-corrected 2-clipmap RC reflections from `t_ssao_mask`. */
+export const KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL: string = `${KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL}\n${PIPELINE_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-rc-refl']}`;
 
 /** Zero-returning stub used when `forwardExtras` (`t_ssao_mask`) is unavailable. */
 export const KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL: string =

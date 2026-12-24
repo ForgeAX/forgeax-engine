@@ -425,6 +425,14 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       enumStr(['final', 'luminance']),
       'luminance also writes a pre-tonemap HDR luminance heat map banded in stops around the bloom threshold.',
     ),
+    regions: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 32,
+      description:
+        'Final PNG rectangles [x0,y0,x1,y1], top-left origin, right and bottom exclusive. Per rectangle: mean linear RGB, luminance mean and percentiles, contrast, mean OKLab chroma, and four-neighbour luma residual.',
+      items: { type: 'array', items: { type: 'integer', minimum: 0 }, minItems: 4, maxItems: 4 },
+    },
     samples: {
       type: 'array',
       maxItems: 32,
@@ -633,7 +641,7 @@ const LIVE_COMMANDS: readonly (readonly [LiveControlOperation | 'status', string
   [
     'look',
     'Look at live project',
-    'Waits for the edited revision and captures fresh frames of the requested views, with optional pixel samples taken through each view.',
+    'Waits for the edited revision and captures fresh frames of the requested views, with optional HDR pixel samples and final PNG region data.',
   ],
 ];
 

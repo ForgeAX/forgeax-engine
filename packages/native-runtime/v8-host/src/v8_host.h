@@ -158,6 +158,8 @@ class V8Host {
 
   // Thread-safe NativeBridge resolution & OS -> JS event delivery.
   void ResolveBridgeCall(uint64_t call_id, BridgeCallResult result);
+  enum class TouchAction { Down, Up, Move, Cancel };
+  void EmitTouch(TouchAction phase, int32_t pointer_id, float x, float y, float density);
   void EmitBridgeEvent(const std::string& plugin,
                        const std::string& event_name,
                        const std::string& payload_json);
@@ -337,6 +339,8 @@ class V8Host {
     int64_t coalesced_touch_move_pointer_id = -1;
   };
 
+  void DeliverBridgeEvent(v8::Local<v8::Context> ctx, v8::Local<v8::String> plugin,
+                          v8::Local<v8::String> name, v8::Local<v8::Value> payload);
   void PostCoalescedTouchMove(int64_t pointer_id, std::function<void(V8Host&)> task);
 
   // Cross-thread task queue & lock-free VSync wakeup.

@@ -23,15 +23,7 @@ static READ_ONLY_DEPTH_WITHOUT_TEXTURE_BINDING: GpuTestConfiguration = GpuTestCo
     .parameters(
         TestParameters::default()
             .downlevel_flags(DownlevelFlags::READ_ONLY_DEPTH_STENCIL)
-            .enable_noop()
-            // <https://github.com/gfx-rs/wgpu/issues/5231>
-            .expect_fail(wgpu_test::FailureCase {
-                backends: Some(wgpu::Backends::VULKAN),
-                reasons: vec![wgpu_test::FailureReason::validation_error()
-                    .with_message("WRITE_AFTER_WRITE hazard detected.")],
-                behavior: wgpu_test::FailureBehavior::AssertFailure,
-                ..Default::default()
-            }),
+            .enable_noop(),
     )
     .run_sync(|ctx| read_only_depth_test(&ctx, false));
 
@@ -43,15 +35,7 @@ static READ_ONLY_DEPTH_WITH_SAMPLED_BINDING: GpuTestConfiguration = GpuTestConfi
     .parameters(
         TestParameters::default()
             .downlevel_flags(DownlevelFlags::READ_ONLY_DEPTH_STENCIL)
-            .enable_noop()
-            // <https://github.com/gfx-rs/wgpu/issues/5231>
-            .expect_fail(wgpu_test::FailureCase {
-                backends: Some(wgpu::Backends::VULKAN),
-                reasons: vec![wgpu_test::FailureReason::validation_error()
-                    .with_message("WRITE_AFTER_WRITE hazard detected.")],
-                behavior: wgpu_test::FailureBehavior::AssertFailure,
-                ..Default::default()
-            }),
+            .enable_noop(),
     )
     .run_sync(|ctx| read_only_depth_test(&ctx, true));
 

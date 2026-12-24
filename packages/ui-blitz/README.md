@@ -67,6 +67,8 @@ For standalone WebGPU consumers use the portable preparation API below.
 
 When the native compositor packs multiple dirty patches, it preserves replay order and includes filter aprons in the rectangles. For a single page with gaps it also measures a narrower shelf layout. It uses that layout only if the page still fits and requires fewer pixels. Multi-page batches keep their original boundaries. This planning is local to raster batches and does no work on clean or transform-only frames.
 
+On native retained tiles, dirty replay records a conservative coverage rectangle from Vello's recorded strips, rectangles and layers. The raster target carries this in scene pixels, including the source offset for atlas pages. A known empty patch can clear old content. A filter, backdrop or unknown extent keeps the full write region. This metadata stays with the existing batch and does not change the portable rendering protocol.
+
 Pass `{ kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) }`
 as `RendererOptions.ui`. A CPU reference uses `{ kind: 'rgba', paint: time => ui.paint(time) }`.
 The caller owns document disposal and must not mutate transferred preparation.

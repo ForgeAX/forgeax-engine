@@ -33,6 +33,10 @@ The Engine delta is:
   `cargo +1.99.0 test --locked -p vello_common --lib strip_generator::tests` from
   `packages/ui-blitz/`. Because both raster paths share the kernel, also compare
   against frozen pre-change GPU outputs; mutual CPU/GPU parity alone is insufficient.
+- `Scene::record_patch_bounds` tracks appended draws and layers during a root
+  patch, including additions to an existing draw range. It uses the same strip
+  geometry as rasterization. A filter or unresolved layer falls back to the
+  patch's write extent. Neither the strip layout nor the shader ABI changes.
 - The portable preparation module and its Cargo feature/serialization inputs.
 - Exact single-contour rectangular fill and clip paths retain the existing native
   rectangle fast path after generic Shape conversion. Curves, additional contours,

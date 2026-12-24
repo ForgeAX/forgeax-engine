@@ -154,6 +154,7 @@ import W_lighting_ltc_planar_fb_dir_pcss from './pipeline-assets/lighting/ltc-pl
 import W_lighting_ltc_planar_ltc_core from './pipeline-assets/lighting/ltc-planar/ltc-core.wgsl?raw';
 import W_lighting_ltc_planar_lumen_translucency_gi from './pipeline-assets/lighting/ltc-planar/lumen-translucency-gi.wgsl?raw';
 import W_lighting_ltc_planar_lumen_translucency_gi_disabled from './pipeline-assets/lighting/ltc-planar/lumen-translucency-gi-disabled.wgsl?raw';
+import W_lighting_ltc_planar_lumen_translucency_rc_refl from './pipeline-assets/lighting/ltc-planar/lumen-translucency-rc-refl.wgsl?raw';
 import W_lighting_ltc_planar_mobile_pcf3 from './pipeline-assets/lighting/ltc-planar/mobile-pcf3.wgsl?raw';
 import W_lighting_ltc_planar_point_shadow_sample_point_shadow_pcf from './pipeline-assets/lighting/ltc-planar/point-shadow-sample-point-shadow-pcf.wgsl?raw';
 import W_lighting_ltc_planar_point_shadow_sample_shadow_cube_vogel from './pipeline-assets/lighting/ltc-planar/point-shadow-sample-shadow-cube-vogel.wgsl?raw';
@@ -194,6 +195,7 @@ import W_lumen_screen_probe_hzb_build from './pipeline-assets/lumen/screen-probe
 import W_lumen_screen_probe_oct_mip from './pipeline-assets/lumen/screen-probe/oct-mip.wgsl?raw';
 import W_lumen_screen_probe_place_uniform from './pipeline-assets/lumen/screen-probe/place-uniform.wgsl?raw';
 import W_lumen_screen_probe_project_sh from './pipeline-assets/lumen/screen-probe/project-sh.wgsl?raw';
+import W_lumen_screen_probe_refl_classify_tiles from './pipeline-assets/lumen/screen-probe/refl-classify-tiles.wgsl?raw';
 import W_lumen_screen_probe_refl_denoise from './pipeline-assets/lumen/screen-probe/refl-denoise.wgsl?raw';
 import W_lumen_screen_probe_refl_resolve from './pipeline-assets/lumen/screen-probe/refl-resolve.wgsl?raw';
 import W_lumen_screen_probe_refl_spatial from './pipeline-assets/lumen/screen-probe/refl-spatial.wgsl?raw';
@@ -684,6 +686,8 @@ export const PIPELINE_WGSL_ASSETS = {
   'lighting/ltc-planar/lumen-translucency-gi': W_lighting_ltc_planar_lumen_translucency_gi,
   'lighting/ltc-planar/lumen-translucency-gi-disabled':
     W_lighting_ltc_planar_lumen_translucency_gi_disabled,
+  'lighting/ltc-planar/lumen-translucency-rc-refl':
+    W_lighting_ltc_planar_lumen_translucency_rc_refl,
   'lighting/ltc-planar/mobile-pcf3': W_lighting_ltc_planar_mobile_pcf3,
   'lighting/ltc-planar/point-shadow-sample-point-shadow-pcf':
     W_lighting_ltc_planar_point_shadow_sample_point_shadow_pcf,
@@ -728,6 +732,7 @@ export const PIPELINE_WGSL_ASSETS = {
   'lumen/screen-probe/oct-mip': W_lumen_screen_probe_oct_mip,
   'lumen/screen-probe/place-uniform': W_lumen_screen_probe_place_uniform,
   'lumen/screen-probe/project-sh': W_lumen_screen_probe_project_sh,
+  'lumen/screen-probe/refl-classify-tiles': W_lumen_screen_probe_refl_classify_tiles,
   'lumen/screen-probe/refl-denoise': W_lumen_screen_probe_refl_denoise,
   'lumen/screen-probe/refl-resolve': W_lumen_screen_probe_refl_resolve,
   'lumen/screen-probe/refl-spatial': W_lumen_screen_probe_refl_spatial,

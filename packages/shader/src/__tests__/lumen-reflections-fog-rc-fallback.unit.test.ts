@@ -153,10 +153,91 @@ describe('Lumen P0-B #12: Non-Front-Layer & OIT Translucent Radiance Cache Refle
       ['4bgl-pbr-stripped', stripUnsupportedForwardExtrasWgsl(buildKernel4BglPbrWgsl(false))],
       ['4bgl-pbr-oit', WGSL_KERNEL_4BGL_PBR_OIT],
       ['4bgl-pbr-oit-stripped', stripUnsupportedForwardExtrasWgsl(WGSL_KERNEL_4BGL_PBR_OIT)],
+      [
+        '4bgl-custom-opaque-specialized',
+        buildKernel4BglCustomSurfaceWgsl({
+          skinned: false,
+          extraVec4Count: 1,
+          standardPbrOnly: true,
+          opaqueSurface: true,
+          lumenTranslucencyMode: 'gi-only',
+          inlineSsr: false,
+          reflectionProbes: false,
+          hdrOnlyOutput: true,
+          unfoggedOpaque: true,
+          skipAlphaClip: true,
+          noTransparentAerial: true,
+          fsSurfaceWgsl: '  base = vec3<f32>(0.2, 0.4, 0.5);',
+          fsFinishLightingWgsl: '  outgoing_lit = outgoing_lit + vec3<f32>(0.01);',
+        }),
+      ],
+      [
+        '4bgl-custom-opaque-specialized-stripped',
+        stripUnsupportedForwardExtrasWgsl(
+          buildKernel4BglCustomSurfaceWgsl({
+            skinned: false,
+            extraVec4Count: 1,
+            standardPbrOnly: true,
+            opaqueSurface: true,
+            lumenTranslucencyMode: 'gi-only',
+            inlineSsr: false,
+            reflectionProbes: false,
+            hdrOnlyOutput: true,
+            unfoggedOpaque: true,
+            skipAlphaClip: true,
+            noTransparentAerial: true,
+            fsSurfaceWgsl: '  base = vec3<f32>(0.2, 0.4, 0.5);',
+            fsFinishLightingWgsl: '  outgoing_lit = outgoing_lit + vec3<f32>(0.01);',
+          }),
+        ),
+      ],
     ];
     for (const [label, source] of shaders) {
       const res = await compileShader(source, { id: `test::lumen-s3::${label}` });
       expect(res.ok, `${label} failed Naga: ${JSON.stringify(res.error)}`).toBe(true);
     }
   }, 30_000);
+
+  it('prunes unused PBR lobes, RC reflections, inline SSR, probes, and tonemap in specialized opaque custom surfaces and decodes VSM shadow mask', () => {
+    const specialized = buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      extraVec4Count: 1,
+      standardPbrOnly: true,
+      opaqueSurface: true,
+      lumenTranslucencyMode: 'gi-only',
+      inlineSsr: false,
+      reflectionProbes: false,
+      hdrOnlyOutput: true,
+      unfoggedOpaque: true,
+      skipAlphaClip: true,
+      noTransparentAerial: true,
+      fsSurfaceWgsl: '  base = vec3<f32>(0.2, 0.4, 0.5);',
+      fsFinishLightingWgsl: '  outgoing_lit = outgoing_lit + vec3<f32>(0.01);',
+    });
+    expect(specialized).toContain('const is_transparent = false;');
+    expect(specialized).toContain('fn kernel_sample_lumen_translucency_gi(');
+    expect(specialized).toContain('outgoing_lit = outgoing_lit + vec3<f32>(0.01);');
+    expect(specialized).toContain('(u_view.subsurface_profile_meta.w & 64u) != 0u');
+    expect(specialized).not.toContain('kernel_sample_lumen_translucency_rc_refl');
+    expect(specialized).not.toContain('kernel_lumen_sample_tr_rc_clipmap');
+    expect(specialized).not.toContain('kernel_trace_inline_ssr');
+    expect(specialized).not.toContain('ueFilmToneMap');
+    expect(specialized).not.toContain('fn apply_view_fog(');
+    expect(specialized).not.toContain('clearcoat');
+    expect(specialized).not.toContain('sheen_direct');
+    expect(specialized).not.toContain('aniso_geom_b');
+    expect(specialized).not.toContain('eval_physical_brdf');
+
+    const noLumen = buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      extraVec4Count: 1,
+      standardPbrOnly: true,
+      opaqueSurface: true,
+      lumenTranslucencyMode: 'none',
+      inlineSsr: false,
+      fsSurfaceWgsl: '  base = vec3<f32>(0.2, 0.4, 0.5);',
+    });
+    expect(noLumen).not.toContain('kernel_lumen_translucency_gi_extent');
+    expect(noLumen).not.toContain('kernel_lumen_sample_tr_rc_clipmap');
+  });
 });

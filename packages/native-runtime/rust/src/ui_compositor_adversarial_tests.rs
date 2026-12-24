@@ -54,7 +54,7 @@ fn pump_doc_to_gpu(
             summary = CompositorFrameSummary::RasterBatches(batches.len());
             let mut pool = exec.init_vello_gpu_pool(512, 512, batches.len().max(1));
             let (recycle_tx, _recycle_rx) = mpsc::channel();
-            for batch in batches {
+            for mut batch in batches {
                 let (mut scene, mut resources) = pool.pop().expect("vello pool slot");
                 batch.replay_into(&mut scene, &mut resources);
                 assert!(

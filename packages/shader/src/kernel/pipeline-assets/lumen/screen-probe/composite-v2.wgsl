@@ -6,7 +6,8 @@
 // - Applies UE 5.9.0 ClearCoat metallic absorption remap (ClearCoatCommon.ush:22-45) and bottom-layer
 //   specular combine (ClearCoatLayerCombine).
 // - Consumes dedicated BackfaceDiffuseIndirect buffer evaluated at -WorldNormal for Two-Sided Foliage
-//   (SubsurfaceColor / PI), plus Deferred Burley SubsurfaceProfile routing (`fs_main_sss`).
+//   (`t_backface_gi` already carries E(-N)/PI in the same units as `t_gi`, so `SubsurfaceColor * BackfaceDiffuseIndirect`
+//   with no duplicate 1/PI division), plus Deferred Burley SubsurfaceProfile routing (`fs_main_sss`).
 
 __FX_TPL_0__
 __FX_TPL_1__
@@ -233,14 +234,15 @@ fn lumen_eval_composite(in: VsOut, separate_sss: bool) -> CompositeEval {
     if (route_to_sss) {
       out_sss_diff = gi_irr;
     } else if (shading_model == LUMEN_SM_TWO_SIDED_FOLIAGE) {
-      // UE 5.9.0 DiffuseIndirectComposite.usf:600-606: apply dedicated BackfaceDiffuseIndirect
-      // evaluated at -WorldNormal to SubsurfaceColor / PI.
+      // UE 5.9.0 DiffuseIndirectComposite.usf:600-606: BackfaceDiffuseIndirect already carries
+      // pre-divided E(-WorldNormal) / PI from t_sp_irr / RC irradiance (same units as gi_val.rgb),
+      // so multiply directly by SubsurfaceColor * opacity without a duplicate 1/PI division.
       let bf_dims = vec2<i32>(textureDimensions(t_backface_gi, 0));
       let has_bf = bf_dims.x > 1 || bf_dims.y > 1;
       let bf_p = clamp(vec2<i32>(in.uv * vec2<f32>(bf_dims)), vec2<i32>(0), bf_dims - vec2<i32>(1));
       let bf_rad = select(gi_val.rgb, textureLoad(t_backface_gi, bf_p, 0).rgb, has_bf);
       let bf_irr = bf_rad * kd * u_lumen.gi_params.x * diff_ao_mb;
-      out_rgb += gi_irr * eff_albedo + bf_irr * (sss_color * (sss_opacity * (1.0 / PI)));
+      out_rgb += gi_irr * eff_albedo + bf_irr * (sss_color * sss_opacity);
     } else {
       var diff_col = eff_albedo;
       if (

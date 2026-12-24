@@ -2936,13 +2936,14 @@ function lookResponse(
       ...(look.pendingReflectionProbes === undefined
         ? {}
         : { pendingReflectionProbes: look.pendingReflectionProbes }),
-      views: look.views.map(({ name, screenshot, width, height, luminance, samples }) => ({
+      views: look.views.map(({ name, screenshot, width, height, luminance, samples, regions }) => ({
         name,
         screenshot,
         width,
         height,
         ...(luminance === undefined ? {} : { luminance }),
         ...(samples === undefined ? {} : { samples }),
+        ...(regions === undefined ? {} : { regions }),
       })),
       errors: { console: report.consoleErrors.length, page: report.pageErrors.length },
     },

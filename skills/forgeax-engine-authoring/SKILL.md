@@ -125,6 +125,7 @@ For the full capability list and links to every consumer feature doc, see [Featu
 ## Visual inspection commands
 
 - `forgeax dev look --hide-ui true --output <dir> --json`: captures scene PNGs directly into `<dir>` against a running `dev start --headless true` owner (supports `--viewports WxH,...`, `--cameras '[{name?,position,target,up?,lens?}]'` with `lens.fov` in radians, `--view luminance`, and `--samples '[[x,y]]'`).
+- `--regions '[[x0,y0,x1,y1]]'` returns mean linear RGB, luminance mean and percentiles, contrast, mean OKLab chroma and a four-neighbour luma residual from each final PNG. Coordinates start at the top left and exclude the right and bottom edges. `--samples` independently returns pre-tonemap HDR pixels and scene hits.
 - `forgeax asset preview --kind scene --guid <guid> --json`: renders a `SceneAsset` through its authored camera without running gameplay logic.
 - `forgeax project play <script> --json`: runs a real-input playthrough script in a fresh runtime and applies the `dev verify` acceptance gate.
 

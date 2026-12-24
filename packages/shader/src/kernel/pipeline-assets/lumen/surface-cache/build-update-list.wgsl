@@ -175,6 +175,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (valid_state) {
       let cur_frame = max(u_sc_dir.params0.x, 1u);
       let just_captured = (page.temporal.z & SC_PAGE_FLAG_JUST_CAPTURED) != 0u;
+      let is_resampled = (page.temporal.z & SC_PAGE_FLAG_RESAMPLED) != 0u;
       if (is_rad) {
         let dir_is_fresh = (target_epoch == 0u) || (dir_epoch == target_epoch);
         let local_rad_reset =
@@ -182,14 +183,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
           (prev_dir_frame >= local_change_frame) &&
           (local_rad_sweep_frame != 0u) &&
           (prev_rad_frame < local_rad_sweep_frame);
+        // UE 5.9.0 LumenSceneLighting.usf:783-863 & LumenRadiosity.usf:485-545:
+        // Resampled mip reallocations & sparse hi-res upgrades preserve RadiosityNumFramesAccumulated
+        // instead of resetting history to 1 (which would wipe converged resampled indirect lighting).
         let reset_hist =
-          just_captured ||
-          (prev_rad_frame == 0u) ||
+          (just_captured && !is_resampled) ||
+          (prev_rad_frame == 0u && !is_resampled) ||
           (target_epoch != 0u && rad_epoch != target_epoch && dir_is_fresh) ||
           local_rad_reset;
         s_page_state[state_slot].y = cur_frame;
         let prev_z = s_page_state[state_slot].z;
-        let next_hist = select(min((prev_z & 0xffffu) + 1u, 1024u), 1u, reset_hist);
+        let prev_hist = prev_z & 0xffffu;
+        let seeded_hist = select(min(prev_hist + 1u, 1024u), 5u, is_resampled && prev_hist == 0u);
+        let next_hist = select(seeded_hist, 1u, reset_hist);
         s_page_state[state_slot].z = (prev_z & 0xffff0000u) | next_hist;
         if (dir_is_fresh) {
           let prev_w = s_page_state[state_slot].w;

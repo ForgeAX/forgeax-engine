@@ -13,6 +13,10 @@ use crate::executor::executor_vello_ui::VELLO_DYNAMIC_TEXTURE_BIT;
 use crate::types::NativeKernelError;
 use crate::ui_backdrop_blur::{UiBackdropBlurPass, UiBackdropBlurRect};
 
+#[path = "ui_tile_ink.rs"]
+mod tile_ink;
+use tile_ink::TileInk;
+
 /// Side length in physical pixels of each sparse Picture Cache tile.
 pub const UI_TILE_SIZE: u32 = 512;
 
@@ -300,6 +304,8 @@ pub enum UiRasterTarget {
         height: u16,
         /// Optional integer-snapped sub-tile dirty rectangle `[x0, y0, x1, y1]` in tile-local px.
         partial_rect: Option<[u16; 4]>,
+        /// Content coverage in the source render target, before an optional atlas copy.
+        ink: Option<[u16; 4]>,
     },
     VectorLayer {
         layer_id: u64,
@@ -401,6 +407,7 @@ struct GpuCompositorTex {
     // The host keeps its layout until all pooled textures are released. The view
     // lives with this texture. Only the sampler can change between draws.
     last_binding: Option<(wgpu::Sampler, wgpu::BindGroup)>,
+    ink: TileInk,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     width: u32,
@@ -433,6 +440,7 @@ impl GpuCompositorTex {
         let bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
         Self {
             last_binding: None,
+            ink: TileInk([0, 0, w as u16, h as u16]),
             texture,
             view,
             width: w,
@@ -1128,6 +1136,7 @@ impl UiCompositorHost {
                             width,
                             height,
                             partial_rect,
+                            ..
                         } => {
                             let Some(tile) = self.tiles.get(key) else {
                                 let _ = batch.recycle_tx.send((batch.scene, batch.resources));
@@ -1189,6 +1198,23 @@ impl UiCompositorHost {
                                 "vello_gpu tile/layer render error: {e:?}"
                             ))
                         })?;
+                    if let UiRasterTarget::Tile {
+                        key,
+                        ink,
+                        partial_rect,
+                        ..
+                    } = target
+                    {
+                        if let Some(tile) = self.tiles.get_mut(key) {
+                            tile.ink.update(
+                                *ink,
+                                *partial_rect,
+                                [0, 0],
+                                [0, 0],
+                                [tile.width, tile.height],
+                            );
+                        }
+                    }
                     ran_vello_raster = true;
                 }
                 UiRasterBatchPlan::BatchAtlas {
@@ -1237,44 +1263,57 @@ impl UiCompositorHost {
                             ))
                         })?;
                     for c in copies {
+                        if c.copy_w == 0 || c.copy_h == 0 {
+                            continue;
+                        }
                         let dst_tex_opt = match c.target {
-                            UiRasterTarget::Tile { key, .. } => {
-                                self.tiles.get(&key).map(|t| &t.texture)
-                            }
+                            UiRasterTarget::Tile {
+                                key,
+                                ink,
+                                partial_rect,
+                                ..
+                            } => self.tiles.get_mut(&key).map(|t| {
+                                t.ink.update(
+                                    ink,
+                                    partial_rect,
+                                    [c.atlas_src_x, c.atlas_src_y],
+                                    [c.dst_x, c.dst_y],
+                                    [t.width, t.height],
+                                );
+                                &t.texture
+                            }),
                             UiRasterTarget::VectorLayer { layer_id, .. } => {
                                 self.vector_layers.get(&layer_id).map(|t| &t.texture)
                             }
                         };
                         if let Some(dst_tex) = dst_tex_opt {
-                            if c.copy_w > 0 && c.copy_h > 0 {
-                                encoder.copy_texture_to_texture(
-                                    wgpu::TexelCopyTextureInfo {
-                                        texture: &scratch.texture,
-                                        mip_level: 0,
-                                        origin: wgpu::Origin3d {
-                                            x: c.atlas_src_x,
-                                            y: c.atlas_src_y,
-                                            z: 0,
-                                        },
-                                        aspect: wgpu::TextureAspect::All,
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &scratch.texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: c.atlas_src_x,
+                                        y: c.atlas_src_y,
+                                        z: 0,
                                     },
-                                    wgpu::TexelCopyTextureInfo {
-                                        texture: dst_tex,
-                                        mip_level: 0,
-                                        origin: wgpu::Origin3d {
-                                            x: c.dst_x,
-                                            y: c.dst_y,
-                                            z: 0,
-                                        },
-                                        aspect: wgpu::TextureAspect::All,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: dst_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: c.dst_x,
+                                        y: c.dst_y,
+                                        z: 0,
                                     },
-                                    wgpu::Extent3d {
-                                        width: c.copy_w,
-                                        height: c.copy_h,
-                                        depth_or_array_layers: 1,
-                                    },
-                                );
-                            }
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: c.copy_w,
+                                    height: c.copy_h,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
                         }
                     }
                     ran_vello_raster = true;
@@ -1817,11 +1856,10 @@ impl UiCompositorHost {
                         let Some(gpu_tile) = self.tiles.get_mut(&active_tile.key) else {
                             continue;
                         };
-                        let x0 = f32::from(active_tile.key.tx) * (UI_TILE_SIZE as f32);
-                        let y0 = f32::from(active_tile.key.ty) * (UI_TILE_SIZE as f32);
-                        let x1 = x0 + f32::from(active_tile.width);
-                        let y1 = y0 + f32::from(active_tile.height);
-                        let screen_est = UiPropertyTrees::transform_rect_bbox(xf, [x0, y0, x1, y1]);
+                        let Some((local_rect, uv_rect)) = gpu_tile.ink.quad(active_tile) else {
+                            continue;
+                        };
+                        let screen_est = UiPropertyTrees::transform_rect_bbox(xf, local_rect);
                         if screen_est[2] <= clip_box[0]
                             || screen_est[0] >= clip_box[2]
                             || screen_est[3] <= clip_box[1]
@@ -1839,8 +1877,8 @@ impl UiCompositorHost {
                             CompositorQuadInstance {
                                 affine_row0: [xf[0], xf[2], xf[4], inv_target_w_x2],
                                 affine_row1: [xf[1], xf[3], xf[5], inv_target_h_x2],
-                                local_rect: [x0, y0, x1, y1],
-                                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                                local_rect,
+                                uv_rect,
                                 radii: [0.0; 4],
                                 clip_box,
                                 clip_radii,

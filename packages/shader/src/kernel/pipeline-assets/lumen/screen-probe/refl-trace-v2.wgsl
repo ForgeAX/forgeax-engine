@@ -24,6 +24,9 @@ __FX_TPL_1__
 @group(0) @binding(19) var t_shading_aux: texture_2d<f32>;
 // Declared for LUMEN_RC_SAMPLING_WGSL parser visibility; pruned by wgpu auto-BGL when unused.
 @group(0) @binding(20) var t_rc_final_rad: texture_2d<f32>;
+// Bound only by cs_main_tiled (pruned from cs_main auto-BGL for full backward compatibility).
+@group(0) @binding(21) var t_prev_scene_color: texture_2d<f32>;
+@group(0) @binding(22) var<storage, read> s_refl_tiles: array<u32>;
 
 __FX_TPL_2__
 
@@ -31,10 +34,11 @@ var<workgroup> wg_refl_local_cnt: atomic<u32>;
 var<workgroup> wg_refl_global_base: u32;
 var<workgroup> wg_pending_ray: array<SpHwrtRay, 64>;
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(
-  @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
+fn refl_trace_core(
+  tp: vec2<i32>,
+  lid: vec2<u32>,
+  t_prev_sc: texture_2d<f32>,
+  allow_prev_sc: bool,
 ) {
   let flat = lid.y * 8u + lid.x;
   if (flat == 0u) {
@@ -44,8 +48,7 @@ fn cs_main(
   workgroupBarrier();
 
   let out_dims = vec2<i32>(textureDimensions(out_refl_raw));
-  let tp = vec2<i32>(gid.xy);
-  let in_bounds = tp.x < out_dims.x && tp.y < out_dims.y;
+  let in_bounds = tp.x >= 0 && tp.y >= 0 && tp.x < out_dims.x && tp.y < out_dims.y;
   let refl_enabled = u_lumen.refl_params.z > 0.5 && u_lumen.gi_params.z > 0.5;
 
   if (in_bounds) {
@@ -55,8 +58,14 @@ fn cs_main(
     } else {
       let frame_u = u32(u_lumen.screen_frame.z);
       let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
-      let jit_off = refl_tile_jitter(tp, frame_u);
-      let dp = min(tp * 2 + jit_off, d_dims - vec2<i32>(1));
+      let ds_cfg = select(u32(u_lumen.refl_extra.x + 0.5), 2u, u_lumen.refl_extra.x < 0.5);
+      let is_full_res = (ds_cfg == 1u) && (out_dims.x == d_dims.x && out_dims.y == d_dims.y);
+      let jit_off = select(refl_tile_jitter(tp, frame_u), vec2<i32>(0, 0), is_full_res);
+      let dp = select(
+        min(tp * 2 + jit_off, d_dims - vec2<i32>(1)),
+        min(tp, d_dims - vec2<i32>(1)),
+        is_full_res,
+      );
       let depth = textureLoad(t_depth, dp, 0);
       let depth_uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
       let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
@@ -85,7 +94,7 @@ fn cs_main(
         }
       }
 
-      // UE 5.8.1 LumenReflections: trace dedicated rays strictly for roughness < maxReflectionRoughness.
+      // UE 5.9.0 LumenReflections: trace dedicated rays strictly for roughness < maxReflectionRoughness.
       if (depth <= 0.0 || roughness >= max_rough || dot(raw_n, raw_n) < 1e-4) {
         textureStore(out_refl_ray, tp, vec4<f32>(0.0, 0.0, 0.0, -1.0));
         textureStore(out_refl_raw, tp, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
@@ -96,7 +105,9 @@ fn cs_main(
           has_mr,
         );
         let wp = lumen_reconstruct_world(depth_uv, depth, u_lumen.inv_view_proj);
-        let view_dir = normalize(u_lumen.cam_pos_maxdist.xyz - wp);
+        let cam_vec = u_lumen.cam_pos_maxdist.xyz - wp;
+        let cam_dist = max(length(cam_vec), 0.05);
+        let view_dir = cam_vec / cam_dist;
         let u_rnd = lumen_refl_sample_3d(tp, frame_u);
 
         var rd = reflect(-view_dir, wn);
@@ -117,63 +128,116 @@ fn cs_main(
 
         let pre_exp = lumen_pre_exposure(u_lumen);
         let prev_pre_exp_corr = lumen_prev_pre_exp_corr(u_lumen);
-        let origin = wp + wn * 0.012;
+        // Pixel-footprint scaled normal bias prevents distant depth-quantization self-intersections.
+        let px_footprint = cam_dist / max(min(u_lumen.screen_frame.x, u_lumen.screen_frame.y), 1.0);
+        let ray_bias = clamp(max(0.012, px_footprint * 1.5), 0.012, 0.25);
+        let origin = wp + wn * ray_bias;
         let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
-        let ss_dist = min(max_dist, 16.0);
+        let ss_dist = min(max_dist, 64.0);
         var used_ss = false;
         var traced_rad = vec3<f32>(0.0);
         var hit_dist = max_dist;
         var cleared_dist = 0.015;
-        if (has_mr) {
-          let ss = trace_screen_space_hzb(origin, rd, ss_dist, u_rnd.z, 24, u_lumen, t_depth, t_hzb);
+        // UE 5.9.0 LumenReflectionTracing.cpp:1228: run Screen-Space HZB Traces for both Opaque
+        // (`has_mr`) and Single-Layer Water (`allow_prev_sc`) before falling back to HWRT.
+        let do_ss = has_mr || allow_prev_sc;
+        if (do_ss) {
+          let ss = trace_screen_space_hzb_ex(origin, rd, ss_dist, u_rnd.z, 40, 0.0, u_lumen, t_depth, t_hzb);
           cleared_dist = ss.cleared_dist;
           if (ss.hit) {
-            let snp_ss = clamp(vec2<i32>(ss.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-            let raw_sn_ss = textureLoad(t_normal, snp_ss, 0).xyz;
-            let ss_hit_n = lumen_decode_normal(raw_sn_ss, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
-            if (dot(raw_sn_ss, raw_sn_ss) > 1e-4 && dot(ss_hit_n, -rd) > -0.10) {
-              let sc = textureSampleLevel(t_scene_color, s_lin, ss.uv, 0.0).rgb;
-              let ss_hit_pos = ss.hit_pos;
-              var hit_gi = vec3<f32>(0.0);
-              var used_prev_gi = false;
-              let hit_in_local_dirty =
-                u_lumen.local_dirty_sphere.w > 0.0 &&
-                length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
-              if (u_lumen.refl_params.w > 0.5 && u_lumen.pre_exposure.w < 0.5 && !hit_in_local_dirty) {
-                let prev_hclip = u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0);
-                if (prev_hclip.w > 1e-4) {
-                  let prev_hndc = prev_hclip.xyz / prev_hclip.w;
-                  let prev_huv = vec2<f32>(prev_hndc.x * 0.5 + 0.5, 0.5 - prev_hndc.y * 0.5);
-                  if (prev_huv.x > 0.005 && prev_huv.x < 0.995 && prev_huv.y > 0.005 && prev_huv.y < 0.995) {
-                    let g_dims_ss = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
-                    let ghp_ss = clamp(vec2<i32>(prev_huv * vec2<f32>(g_dims_ss)), vec2<i32>(0), g_dims_ss - vec2<i32>(1));
-                    let pg_ss = textureLoad(t_gi_geom_hist, ghp_ss, 0);
-                    let exp_d_ss = max(length(ss_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
-                    if (
-                      pg_ss.z > 1e-3 &&
-                      abs(pg_ss.z - exp_d_ss) < exp_d_ss * 0.04 &&
-                      dot(ss_hit_n, oct_decode(pg_ss.xy)) >= 0.5 &&
-                      lumen_unpack_gi_frames(pg_ss.w) >= 1.0
-                    ) {
-                      hit_gi = textureSampleLevel(t_gi_prev, s_lin, prev_huv, 0.0).rgb * prev_pre_exp_corr;
-                      used_prev_gi = true;
-                    }
+            var ss_hit_n = vec3<f32>(0.0, 1.0, 0.0);
+            var ss_hit_n_valid = true;
+            if (has_mr) {
+              let snp_ss = clamp(vec2<i32>(ss.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
+              let raw_sn_ss = textureLoad(t_normal, snp_ss, 0).xyz;
+              ss_hit_n = lumen_decode_normal(raw_sn_ss, u32(u_lumen.screen_frame.w + 0.5), u_lumen.inv_view);
+              ss_hit_n_valid = dot(raw_sn_ss, raw_sn_ss) > 1e-4 && dot(ss_hit_n, -rd) > -0.10;
+            }
+            if (ss_hit_n_valid) {
+              let hit_ndc_xy = vec2<f32>(ss.uv.x * 2.0 - 1.0, (1.0 - ss.uv.y) * 2.0 - 1.0);
+              let prev_hclip = u_lumen.clip_to_prev_clip * vec4<f32>(hit_ndc_xy, ss.hit_device_z, 1.0);
+              var prev_hndc_xy = hit_ndc_xy;
+              var prev_huv = ss.uv;
+              var prev_reproj_ok = false;
+              if (prev_hclip.w > 1e-4) {
+                prev_hndc_xy = prev_hclip.xy / prev_hclip.w;
+                prev_huv = vec2<f32>(prev_hndc_xy.x * 0.5 + 0.5, 0.5 - prev_hndc_xy.y * 0.5);
+                prev_reproj_ok = true;
+              }
+              // UE 5.9.0 LumenReflectionTracing.usf:174-182: screen-edge vignette dithered into HWRT.
+              let vignette = select(
+                0.0,
+                min(
+                  lumen_compute_hit_vignette_from_screen_pos(hit_ndc_xy),
+                  lumen_compute_hit_vignette_from_screen_pos(prev_hndc_xy),
+                ),
+                prev_reproj_ok,
+              );
+              let v_noise = lumen_ign(vec2<f32>(tp) + vec2<f32>(0.5), f32(frame_u & 7u));
+              if (vignette >= v_noise) {
+                let ss_hit_pos = ss.hit_pos;
+                let hit_in_local_dirty =
+                  u_lumen.local_dirty_sphere.w > 0.0 &&
+                  length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
+                var hist_valid = false;
+                if (
+                  u_lumen.refl_params.w > 0.5 &&
+                  u_lumen.pre_exposure.w < 0.5 &&
+                  !hit_in_local_dirty &&
+                  prev_huv.x >= 0.0 && prev_huv.x <= 1.0 &&
+                  prev_huv.y >= 0.0 && prev_huv.y <= 1.0
+                ) {
+                  let g_dims_ss = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
+                  let ghp_ss = clamp(vec2<i32>(prev_huv * vec2<f32>(g_dims_ss)), vec2<i32>(0), g_dims_ss - vec2<i32>(1));
+                  let pg_ss = textureLoad(t_gi_geom_hist, ghp_ss, 0);
+                  let exp_d_ss = max(length(ss_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
+                  let hist_depth_tol = exp_d_ss * 0.04 * mix(0.5, 2.0, v_noise);
+                  let hist_n = oct_decode(pg_ss.xy);
+                  let normal_ok = select(dot(hist_n, -rd) > -0.10, dot(ss_hit_n, hist_n) >= 0.5, has_mr);
+                  if (
+                    pg_ss.z > 1e-3 &&
+                    abs(pg_ss.z - exp_d_ss) < hist_depth_tol &&
+                    normal_ok &&
+                    lumen_unpack_gi_frames(pg_ss.w) >= 1.0
+                  ) {
+                    hist_valid = true;
                   }
                 }
+                let prev_sc_dims = vec2<i32>(textureDimensions(t_prev_sc, 0));
+                let has_prev_sc = allow_prev_sc && (prev_sc_dims.x > 1 || prev_sc_dims.y > 1);
+                if (has_prev_sc) {
+                  // UE 5.9.0 LumenReflectionTracing.usf:188-209: accept Screen Trace hits ONLY when
+                  // HistoryDepthTest passes (`hist_valid`); otherwise discard and rewind to `cleared_dist`
+                  // (`LastVisibleHitUVz`) so HWRT traces the ray cleanly without unvalidated fallback noise.
+                  if (hist_valid) {
+                    let half_tex = vec2<f32>(0.5) / vec2<f32>(prev_sc_dims);
+                    let clamped_huv = clamp(prev_huv, half_tex, vec2<f32>(1.0) - half_tex);
+                    traced_rad = textureSampleLevel(t_prev_sc, s_lin, clamped_huv, 0.0).rgb * prev_pre_exp_corr;
+                    hit_dist = ss.hit_dist;
+                    used_ss = true;
+                  }
+                } else if (has_mr) {
+                  let sc = textureSampleLevel(t_scene_color, s_lin, ss.uv, 0.0).rgb;
+                  var hit_gi = vec3<f32>(0.0);
+                  if (hist_valid) {
+                    hit_gi = textureSampleLevel(t_gi_prev, s_lin, prev_huv, 0.0).rgb * prev_pre_exp_corr;
+                  } else {
+                    hit_gi = sample_rc_sh_stoch_fast(
+                      ss_hit_pos,
+                      ss_hit_n,
+                      -rd,
+                      min(ss.hit_dist * 0.45, 0.75),
+                      u_rnd,
+                    ).rgb * pre_exp;
+                  }
+                  let hit_albedo = textureSampleLevel(t_diffuse, s_lin, ss.uv, 0.0).rgb;
+                  let hit_mrp = clamp(vec2<i32>(ss.uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
+                  let hit_metallic = saturate(textureLoad(t_metal_rough, hit_mrp, 0).r);
+                  traced_rad = sc + hit_albedo * (1.0 - hit_metallic) * hit_gi;
+                  hit_dist = ss.hit_dist;
+                  used_ss = true;
+                }
               }
-              if (!used_prev_gi) {
-                hit_gi = sample_rc_sh_stoch_fast(
-                  ss_hit_pos,
-                  ss_hit_n,
-                  -rd,
-                  min(ss.hit_dist * 0.45, 0.75),
-                  u_rnd,
-                ).rgb * pre_exp;
-              }
-              let hit_albedo = textureSampleLevel(t_diffuse, s_lin, ss.uv, 0.0).rgb;
-              traced_rad = sc + hit_albedo * hit_gi;
-              hit_dist = ss.hit_dist;
-              used_ss = true;
             }
           }
         }
@@ -182,7 +246,7 @@ fn cs_main(
           let fogged_ss = lumen_get_fog_on_luminance(traced_rad, origin, rd, hit_dist, true, pre_exp, u_lumen);
           textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(fogged_ss, 40.0), hit_dist));
         } else {
-          let tmin = select(0.015, clamp(cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010)), has_mr);
+          let tmin = select(0.015, clamp(cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010)), do_ss);
           let local_idx = atomicAdd(&wg_refl_local_cnt, 1u);
           wg_pending_ray[local_idx] = SpHwrtRay(
             vec4<f32>(origin, tmin),
@@ -200,17 +264,48 @@ fn cs_main(
   }
   workgroupBarrier();
 
+  let max_rays = arrayLength(&refl_hwrt_rays);
   let local_total = atomicLoad(&wg_refl_local_cnt);
   if (flat == 0u && local_total > 0u) {
+    atomicStore(&refl_ctrl[2], max_rays);
     wg_refl_global_base = atomicAdd(&refl_ctrl[0], local_total);
   }
   workgroupBarrier();
 
-  let max_rays = arrayLength(&refl_hwrt_rays);
   if (flat < local_total) {
     let dst = wg_refl_global_base + flat;
     if (dst < max_rays) {
       refl_hwrt_rays[dst] = wg_pending_ray[flat];
     }
   }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  refl_trace_core(vec2<i32>(gid.xy), lid.xy, t_scene_color, false);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main_secondary(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  refl_trace_core(vec2<i32>(gid.xy), lid.xy, t_prev_scene_color, true);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main_tiled(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  if (wid.x >= arrayLength(&s_refl_tiles)) {
+    return;
+  }
+  let packed = s_refl_tiles[wid.x];
+  let tile_xy = vec2<i32>(i32(packed & 0xffffu), i32(packed >> 16u));
+  let tp = tile_xy * 8 + vec2<i32>(lid.xy);
+  refl_trace_core(tp, lid.xy, t_prev_scene_color, true);
 }

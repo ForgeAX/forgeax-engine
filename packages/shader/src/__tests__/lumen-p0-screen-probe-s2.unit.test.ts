@@ -3,6 +3,8 @@ import {
   WGSL_LUMEN_COMPOSITE_V2,
   WGSL_LUMEN_GI_RESOLVE,
   WGSL_LUMEN_REFL_TRACE_HWRT,
+  WGSL_LUMEN_SC_BUILD_UPDATE_LIST,
+  WGSL_LUMEN_SC_RAD_INTEGRATE,
   WGSL_LUMEN_SHORT_RANGE_AO,
   WGSL_LUMEN_SP_ADAPTIVE_SPAWN,
   WGSL_LUMEN_SP_COMPOSITE_OCT,
@@ -199,7 +201,7 @@ describe('Lumen P0 Stream 2 (Screen Probe, Short-Range AO, Two-Sided Foliage, Cl
     );
 
     expect(WGSL_LUMEN_COMPOSITE_V2).toContain('var t_backface_gi: texture_2d<f32>;');
-    expect(WGSL_LUMEN_COMPOSITE_V2).toContain('bf_irr * (sss_color * (sss_opacity * (1.0 / PI)))');
+    expect(WGSL_LUMEN_COMPOSITE_V2).toContain('bf_irr * (sss_color * sss_opacity)');
   });
 
   it('wires lumen-hwrt-feature without short-ao-temporal, with full-res shortAo + backfaceGi, exact bindings, and 672B UBO', () => {
@@ -417,5 +419,29 @@ describe('Lumen P0 Stream 2 (Screen Probe, Short-Range AO, Two-Sided Foliage, Cl
     const asymT0 =
       (6 * Math.sin(-Math.PI / 2) - Math.sin((-3 * Math.PI) / 2) - 3 * Math.sin(-Math.PI / 2)) / 12;
     expect(asymT0).toBeCloseTo(-1 / 3, 5);
+  });
+
+  it('UE 5.9.0 Surface Cache ResampleLightingHistory preserves radiosity temporal history and EMA alpha', () => {
+    expect(WGSL_LUMEN_SC_BUILD_UPDATE_LIST).toContain('const SC_PAGE_FLAG_RESAMPLED: u32 = 8u;');
+    expect(WGSL_LUMEN_SC_BUILD_UPDATE_LIST).toContain(
+      'let is_resampled = (page.temporal.z & SC_PAGE_FLAG_RESAMPLED) != 0u;',
+    );
+    expect(WGSL_LUMEN_SC_BUILD_UPDATE_LIST).toContain('(just_captured && !is_resampled)');
+    expect(WGSL_LUMEN_SC_BUILD_UPDATE_LIST).toContain(
+      'let seeded_hist = select(min(prev_hist + 1u, 1024u), 5u, is_resampled && prev_hist == 0u);',
+    );
+    expect(WGSL_LUMEN_SC_RAD_INTEGRATE).toContain(
+      'let alpha = select(1.0 / (1.0 + min(f32(hist_count), 5.0)), 1.0, hist_count <= 1u);',
+    );
+  });
+
+  it('UE 5.9.0 TranslucencyVolume defaults GridPixelSize to High@2 (64) with Epic@3 (32) selectable', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const src = readFileSync(
+      resolve(import.meta.dirname, '../kernel-srp/features/lumen-hwrt-feature.ts'),
+      'utf8',
+    );
+    expect(src).toContain('tvGridPixelSize: options.tvGridPixelSize ?? 64,');
   });
 });

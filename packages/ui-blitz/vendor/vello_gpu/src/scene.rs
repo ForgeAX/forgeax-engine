@@ -254,6 +254,51 @@ impl Scene {
         }
     }
 
+    /// Append one independent root patch and return conservative ink in scene pixels.
+    /// The callback must append commands without resetting the scene.
+    /// A previous root draw range can grow when a patch adds no layer boundary.
+    /// Use final strips (including text) and layer bounds, never font metrics.
+    /// Filter and backdrop destinations can extend outside the recorded draw space.
+    pub fn record_patch_bounds(&mut self, record: impl FnOnce(&mut Self)) -> Option<RectU16> {
+        let first = self.recorder.nodes.len().saturating_sub(1);
+        let draws = self.recorder.draws.len();
+        let layers = self.recorder.layers.len();
+        let filters = self.recorder.filter_layers.len();
+        let at_root = !self.recorder.has_layers();
+        record(self);
+        let r = &self.recorder;
+        if !at_root
+            || r.has_layers()
+            || filters != r.filter_layers.len()
+            || r.has_backdrop_filter
+        {
+            return None;
+        }
+        let storage = self.strip_storage.borrow();
+        let mut ink = RectU16::INVERTED;
+        for node in &r.nodes[first..] {
+            let start = (node.draws.start as usize).max(draws);
+            if start < node.draws.end as usize {
+                for draw in &r.draws[start..node.draws.end as usize] {
+                    let strips = match draw {
+                        RecordedDraw::Path(path) => &storage.strips[path.strips.clone()],
+                        RecordedDraw::Rect(_) => &[][..],
+                    };
+                    if let Some(bounds) = draw.bbox(strips) {
+                        ink.union(bounds);
+                    }
+                }
+            }
+            if let Some(index) = node.layer.filter(|&index| index as usize >= layers) {
+                let bounds = r.layers[index as usize].bbox;
+                if !bounds.is_empty() {
+                    ink.union(bounds);
+                }
+            }
+        }
+        Some(if ink.is_empty() { RectU16::ZERO } else { ink })
+    }
+
     fn active_rect(&self) -> Rect {
         Rect::new(
             0.0,

@@ -1361,6 +1361,26 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     expect(source(hard)).toContain('let filter_profile = 1u;');
     const mobile = parent.uniformProgram('opaque', 0, undefined, 8, true);
     expectSmooth(mobile);
+    // Only zero changes the material recipe. Varying the nonzero scalar and
+    // returning to the original surface must reuse both registered programs.
+    const uniformWithMetal = (metallic: number) =>
+      parent.uniformProgram('opaque', 0, undefined, 8, true, false, false, { metallic });
+    const dielectric = uniformWithMetal(0);
+    expect(dielectric).not.toBe(mobile);
+    expect(source(dielectric)).toContain('let metallic = 0.0;');
+    expect(source(dielectric)).toContain('pbr_comp_from_energy(f0, fb_dfg.energy)');
+    expect(uniformWithMetal(0.5)).toBe(mobile);
+    expect(uniformWithMetal(1)).toBe(mobile);
+    expect(uniformWithMetal(0)).toBe(dielectric);
+    renderer.ensureMaterial({ ...mapped, metallic: 0.25 }).unwrap();
+    const metal = materialPrograms.at(-1);
+    expect(metal === albedoProgram).toBe(!specialize);
+    expect(source(metal)).toContain('u_mat.pbr_params.y * mr_tex.b');
+    renderer.ensureMaterial({ ...mapped, metallic: 0.85 }).unwrap();
+    expect(materialPrograms.at(-1)).toBe(metal);
+    renderer.ensureMaterial(mapped).unwrap();
+    expect(materialPrograms.at(-1)).toBe(albedoProgram);
+    expect(renderer.getMaterialRecord(mapped.key)?.metallic).toBe(0);
     const flatUniform = parent.uniformProgram('opaque', 0, undefined, 8, true, true);
     expectFlat(flatUniform);
     expect(parent.uniformProgram('opaque', 0, undefined, 8, true, true)).toBe(flatUniform);

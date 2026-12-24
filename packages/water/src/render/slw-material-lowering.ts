@@ -508,14 +508,21 @@ fn slwEvalDirectionalVolumeLighting(wpos: vec3<f32>, shadowNormalWS: vec3<f32>, 
     if (!lightingChannelsMatch(light.flags_meta.w, objChannels)) { continue; }
     let l = -light.direction_intensity.xyz;
     var atten = 1.0; var dirSolarTrans = vec3<f32>(1.0);
-    if (objCastFlag != 0u && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
+    if (objCastFlag != 0u && light.flags_meta.y != 0u) {
       let isPrimaryDir = i == shadowIdx;
-      if (isPrimaryDir || light.flags_meta.z > 0u) {
-        let dirSh = decode_light_shadow_params(light.extra);
-        let dirSlot = select(min(light.flags_meta.z - 1u, 3u), 0u, isPrimaryDir);
-        let dBias = select(dirSh.y, u_view.ground_color_bias.w, isPrimaryDir);
-        let nBias = select(dirSh.z, u_view.clip_meta.y, isPrimaryDir);
-        atten = mix(1.0, eval_dir_shadow_unified(wpos, shadowNormalWS, camDist, fragPosXY, isPrimaryDir, dirSlot, dBias, nBias), dirSh.x);
+      if (u_view.light_meta.y != 0u) {
+        if (isPrimaryDir || light.flags_meta.z > 0u) {
+          let dirSh = decode_light_shadow_params(light.extra);
+          let dirSlot = select(min(light.flags_meta.z - 1u, 3u), 0u, isPrimaryDir);
+          let dBias = select(dirSh.y, u_view.ground_color_bias.w, isPrimaryDir);
+          let nBias = select(dirSh.z, u_view.clip_meta.y, isPrimaryDir);
+          atten = mix(1.0, eval_dir_shadow_unified(wpos, shadowNormalWS, camDist, fragPosXY, isPrimaryDir, dirSlot, dBias, nBias), dirSh.x);
+        }
+      } else if (isPrimaryDir && !isTransparent && (u_view.subsurface_profile_meta.w & 64u) != 0u) {
+        let vDims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
+        let vProj = textureLoad(t_scene_backdrop, clamp(vec2<i32>(fragPosXY), vec2<i32>(0), vDims - vec2<i32>(1)), 0);
+        let vVis = dot(round(vProj.gb * 255.0), vec2<f32>(256.0, 1.0)) * (1.0 / 65535.0);
+        atten = mix(1.0, vVis, decode_light_shadow_params(light.extra).x);
       }
     }
     if (!contactApplied) {
@@ -730,14 +737,21 @@ fn slwApplySeabedCaustics(
     }
     var atten = 1.0;
     var dirSolarTrans = vec3<f32>(1.0);
-    if (light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
+    if (light.flags_meta.y != 0u) {
       let isPrimaryDir = i == shadowIdx;
-      if (isPrimaryDir || light.flags_meta.z > 0u) {
-        let dirSh = decode_light_shadow_params(light.extra);
-        let dirSlot = select(min(light.flags_meta.z - 1u, 3u), 0u, isPrimaryDir);
-        let dBias = select(dirSh.y, u_view.ground_color_bias.w, isPrimaryDir);
-        let nBias = select(dirSh.z, u_view.clip_meta.y, isPrimaryDir);
-        atten = mix(1.0, eval_dir_shadow_unified(bw, vec3<f32>(0.0, 1.0, 0.0), bwDistM, fragPosXY, isPrimaryDir, dirSlot, dBias, nBias), dirSh.x);
+      if (u_view.light_meta.y != 0u) {
+        if (isPrimaryDir || light.flags_meta.z > 0u) {
+          let dirSh = decode_light_shadow_params(light.extra);
+          let dirSlot = select(min(light.flags_meta.z - 1u, 3u), 0u, isPrimaryDir);
+          let dBias = select(dirSh.y, u_view.ground_color_bias.w, isPrimaryDir);
+          let nBias = select(dirSh.z, u_view.clip_meta.y, isPrimaryDir);
+          atten = mix(1.0, eval_dir_shadow_unified(bw, vec3<f32>(0.0, 1.0, 0.0), bwDistM, fragPosXY, isPrimaryDir, dirSlot, dBias, nBias), dirSh.x);
+        }
+      } else if (isPrimaryDir && (u_view.subsurface_profile_meta.w & 64u) != 0u) {
+        let vDims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
+        let vProj = textureLoad(t_scene_backdrop, clamp(vec2<i32>(fragPosXY), vec2<i32>(0), vDims - vec2<i32>(1)), 0);
+        let vVis = dot(round(vProj.gb * 255.0), vec2<f32>(256.0, 1.0)) * (1.0 / 65535.0);
+        atten = mix(1.0, vVis, decode_light_shadow_params(light.extra).x);
       }
     }
     if ((u_view.view_flags.x & 16384u) != 0u && u_view.shadow_pcss_params.w >= -0.5 && i == u32(u_view.shadow_pcss_params.w + 0.5)) {
@@ -992,7 +1006,7 @@ function buildSlwFragmentHooks(variant: SlwVariant, causticsFallbackExpr: string
   const baseHooks = {
     fsSurfaceWgsl,
     fsSpecularOverrideWgsl:
-      '  f0_dielectric = vec3<f32>(_slw_df0); dielectric_f90 = clamp(50.0 * _slw_df0, 0.0, 1.0); spec_f90 = dielectric_f90; f0 = f0_dielectric; anisotropy = 0.0;',
+      '  f0_dielectric = vec3<f32>(_slw_df0); dielectric_f90 = clamp(50.0 * _slw_df0, 0.0, 1.0); spec_f90 = dielectric_f90; f0 = f0_dielectric;',
     fsDirectLightingPreLoopWgsl:
       '  let _slw_rray = slwWaterRefract(v, n, 1.0 / max(_slw_ior, 1.0001)); var _slw_vdir = slwEvalDirectionalVolumeLighting(in.world_pos, _slw_ogn, cam_dist, in.pos.xy, in.obj_meta.x, in.obj_meta.y, is_transparent, _slw_rray.w > 0.5, _slw_rray.xyz, _slw_surf.phaseG);',
     fsDirectLightingDeltaWgsl:
@@ -1108,6 +1122,13 @@ export function compileSingleLayerWaterProgramSet(
       extraVec4Count: Math.max(1, paramSlots.length),
       customGroup1BindingsWgsl: group1.customGroup1BindingsWgsl,
       customObjectParamsXY: true,
+      standardPbrOnly: true,
+      opaqueSurface: true,
+      lumenTranslucencyMode: useForwardExtras ? 'gi-only' : 'none',
+      inlineSsr: !isDef,
+      reflectionProbes: !isDef,
+      hdrOnlyOutput: isDef,
+      unfoggedOpaque: isDef,
       skipAlphaClip: true,
       noTransparentAerial: true,
       forceInlineFogAndAerial: false,

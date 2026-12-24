@@ -325,6 +325,12 @@ export function usesDefaultUniformOpaqueInputs(draw: KernelUniformFallbackDraw):
   );
 }
 
+// A zero factor stays zero even with a packed metallic/roughness map.
+// Generic programs and arbitrary surface code cannot make that promise.
+export function usesNonMetalPbr(standardOnly: boolean, metallic: number | undefined): boolean {
+  return standardOnly && metallic === 0;
+}
+
 export function canUseStandardOpaquePbr(input: KernelStandardMaterialInput): boolean {
   const model = input.shadingModel ?? 'default-lit';
   if (input.unlit === true || (model !== 'default-lit' && model !== 'standard')) return false;

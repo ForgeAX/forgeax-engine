@@ -3446,6 +3446,68 @@ int64_t ExtractCoalescableTouchMovePointerId(const std::string& plugin,
 
 }  // namespace
 
+// Snapshot listeners only on the owning thread. A callback can change the subscription set.
+void V8Host::DeliverBridgeEvent(v8::Local<v8::Context> ctx, v8::Local<v8::String> plugin,
+                                v8::Local<v8::String> name, v8::Local<v8::Value> payload) {
+  auto* iso = isolate_;
+  v8::TryCatch tc(iso);
+  auto ev = v8::Object::New(iso);
+  ev->Set(ctx, v8::String::NewFromUtf8Literal(iso, "plugin"), plugin).Check();
+  ev->Set(ctx, v8::String::NewFromUtf8Literal(iso, "event"), name).Check();
+  ev->Set(ctx, v8::String::NewFromUtf8Literal(iso, "payload"), payload).Check();
+
+  std::vector<v8::Local<v8::Function>> listeners;
+  listeners.reserve(bridge_subscribers_.size());
+  for (auto& kv : bridge_subscribers_) {
+    listeners.push_back(kv.second.Get(iso));
+  }
+  v8::Local<v8::Value> argv[1] = {ev};
+  for (auto& fn : listeners) {
+    (void)fn->Call(ctx, ctx->Global(), 1, argv);
+    if (tc.HasCaught()) {
+      LogHostError("[forgeax-bridge] subscriber exception",
+                   FormatV8Exception(iso, ctx, tc));
+      tc.Reset();
+    }
+  }
+}
+
+// Keep Android samples numeric until after coalescing. The UI thread never enters V8.
+void V8Host::EmitTouch(TouchAction phase, int32_t pointer_id, float x, float y, float density) {
+  auto task = [phase, pointer_id, x, y, density](V8Host& host) {
+    if (host.bridge_subscribers_.empty()) return;
+    auto* iso = host.isolate_;
+    v8::HandleScope hs(iso);
+    auto ctx = host.context_.Get(iso);
+    v8::Context::Scope cs(ctx);
+    v8::Local<v8::String> action;
+    switch (phase) {
+      case TouchAction::Down: action = v8::String::NewFromUtf8Literal(iso, "down"); break;
+      case TouchAction::Up: action = v8::String::NewFromUtf8Literal(iso, "up"); break;
+      case TouchAction::Move: action = v8::String::NewFromUtf8Literal(iso, "move"); break;
+      case TouchAction::Cancel: action = v8::String::NewFromUtf8Literal(iso, "cancel"); break;
+    }
+    const double scale = density > 0 ? density : 1.0;
+    auto payload = v8::Object::New(iso);
+    auto set = [&](auto& key, v8::Local<v8::Value> value) {
+      payload->CreateDataProperty(ctx, v8::String::NewFromUtf8Literal(iso, key), value).Check();
+    };
+    set("action", action);
+    set("pointerId", v8::Integer::New(iso, pointer_id));
+    set("x", v8::Number::New(iso, x));
+    set("y", v8::Number::New(iso, y));
+    set("logicalX", v8::Number::New(iso, x / scale));
+    set("logicalY", v8::Number::New(iso, y / scale));
+    host.DeliverBridgeEvent(ctx, v8::String::NewFromUtf8Literal(iso, "forgeax.input"),
+                            v8::String::NewFromUtf8Literal(iso, "touch"), payload);
+  };
+  if (phase == TouchAction::Move) {
+    PostCoalescedTouchMove(pointer_id, std::move(task));
+  } else {
+    PostTask(std::move(task));
+  }
+}
+
 void V8Host::EmitBridgeEvent(const std::string& plugin,
                              const std::string& event_name,
                              const std::string& payload_json) {
@@ -3458,24 +3520,6 @@ void V8Host::EmitBridgeEvent(const std::string& plugin,
     v8::Local<v8::Context> ctx = host.context_.Get(iso);
     v8::Context::Scope cs(ctx);
     v8::TryCatch tc(iso);
-
-    v8::Local<v8::Object> ev = v8::Object::New(iso);
-    ev->Set(ctx,
-            v8::String::NewFromUtf8Literal(iso, "plugin"),
-            v8::String::NewFromUtf8(iso,
-                                    plugin.data(),
-                                    v8::NewStringType::kNormal,
-                                    static_cast<int>(plugin.size()))
-                .ToLocalChecked())
-        .Check();
-    ev->Set(ctx,
-            v8::String::NewFromUtf8Literal(iso, "event"),
-            v8::String::NewFromUtf8(iso,
-                                    event_name.data(),
-                                    v8::NewStringType::kNormal,
-                                    static_cast<int>(event_name.size()))
-                .ToLocalChecked())
-        .Check();
 
     v8::Local<v8::Value> parsed = v8::Null(iso);
     if (!payload_json.empty()) {
@@ -3490,22 +3534,11 @@ void V8Host::EmitBridgeEvent(const std::string& plugin,
         parsed = jstr;
       }
     }
-    ev->Set(ctx, v8::String::NewFromUtf8Literal(iso, "payload"), parsed).Check();
-
-    std::vector<v8::Local<v8::Function>> listeners;
-    listeners.reserve(host.bridge_subscribers_.size());
-    for (auto& kv : host.bridge_subscribers_) {
-      listeners.push_back(kv.second.Get(iso));
-    }
-    v8::Local<v8::Value> argv[1] = {ev};
-    for (auto& fn : listeners) {
-      (void)fn->Call(ctx, ctx->Global(), 1, argv);
-      if (tc.HasCaught()) {
-        LogHostError("[forgeax-bridge] subscriber exception",
-                     FormatV8Exception(iso, ctx, tc));
-        tc.Reset();
-      }
-    }
+    auto string = [iso](const std::string& value) {
+      return v8::String::NewFromUtf8(iso, value.data(), v8::NewStringType::kNormal,
+                                     static_cast<int>(value.size())).ToLocalChecked();
+    };
+    host.DeliverBridgeEvent(ctx, string(plugin), string(event_name), parsed);
   };
   if (touch_move_pid >= 0) {
     PostCoalescedTouchMove(touch_move_pid, std::move(task));

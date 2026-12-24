@@ -22,6 +22,8 @@ memory does not describe the process memory limit or remaining free memory.
 
 The root entry installs no browser globals and has zero `node:*` imports.
 
+The Android game activity sends touch samples as numbers to the matching V8 host library. Build the activity and native library together. The host coalesces pending moves by pointer before creating the JavaScript payload. Down, up, cancel and intervening bridge events preserve their order. Subscribers still receive the same physical and logical coordinates through the input plugin.
+
 The Android game activity uses the whole window for its surface and allows
 transient system bars by swipe. It publishes cutout, visible bar and mandatory
 gesture insets in logical units for UI placement. Apply them to interactive

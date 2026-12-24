@@ -17,6 +17,7 @@ import {
 import {
   KERNEL_CLUSTER_LOOKUP_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL,
+  KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
   KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
@@ -591,13 +592,32 @@ function buildScreenShadowLightLoopWgsl(
 function buildForwardEnvAndSsrLookupWgsl(
   screenShadowPass: boolean,
   forwardExtras: boolean,
+  isOpaqueForward = false,
 ): { readonly ssaoSsrBlock: string; readonly envLookupWgsl: string } {
   const ssaoSsrBlock =
     !screenShadowPass && forwardExtras
-      ? PIPELINE_WGSL_ASSETS['material/standard/ssao-ssr-block'].replaceAll(
-          '__FX_ALLOW_SSR__',
-          forwardSsrGuard(true),
-        )
+      ? isOpaqueForward
+        ? `
+  if (!/*__FX_SIMPLE_VIEW__*/false) {
+    if (u_view.ssr_proj_meta.w > 0.5) {
+      let _ao_dims = vec2<i32>(textureDimensions(t_ssao_mask, 0));
+      let _ao_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), _ao_dims - vec2<i32>(1));
+      ao = ao * textureLoad(t_ssao_mask, _ao_px, 0).r;
+    }
+  }
+  let _lumen_tr_gi = vec4<f32>(0.0);
+  var ssr_hit = vec4<f32>(0.0);
+  let _ssr_rough = mix(roughness, clearcoat_rough, clearcoat_factor);
+  let _ssr_n_raw = mix(n, clearcoat_n, clearcoat_factor);
+  let _ssr_n = select(clearcoat_n, normalize(_ssr_n_raw), dot(_ssr_n_raw, _ssr_n_raw) > 1e-6);
+  if (${forwardSsrGuard(true)}u_view.ssr_params.x > 0.5 && _ssr_rough < u_view.ssr_params.w) {
+    let _raw_ssr = kernel_trace_inline_ssr(in.world_pos, _ssr_n, normalize(reflect(-v, _ssr_n)), _ssr_rough, u_view.view_proj, u_view.ssr_prev_view_proj, u_view.ssr_params, u_view.ssr_proj_meta);
+    ssr_hit = vec4<f32>(_raw_ssr.rgb / max(u_view.camera_pos_exposure.w, 1e-4), _raw_ssr.a);
+  }`
+        : PIPELINE_WGSL_ASSETS['material/standard/ssao-ssr-block'].replaceAll(
+            '__FX_ALLOW_SSR__',
+            forwardSsrGuard(true),
+          )
       : '  let _lumen_tr_gi = vec4<f32>(0.0);\n  let ssr_hit = vec4<f32>(0.0);';
   if (screenShadowPass) {
     return {
@@ -652,9 +672,11 @@ function buildForwardIndirectAndFinishWgsl(
   const hasFoliage = (layers & 64) !== 0 || m === 'two-sided-foliage';
   const noEnvSpec = m === 'lambert' || m === 'toon' || m === 'phong';
 
+  const isOpaqueForward = key.alphaMode !== 'blend' && m !== 'thin-translucent';
   const { ssaoSsrBlock, envLookupWgsl } = buildForwardEnvAndSsrLookupWgsl(
     screenShadowPass,
     forwardExtras,
+    isOpaqueForward,
   );
 
   const finishHookWgsl = surface.hasFinishSurface
@@ -768,8 +790,18 @@ function buildForwardPassWgsl(
   const probesWgsl = forwardExtras
     ? KERNEL_REFLECTION_PROBE_ARRAY_WGSL
     : KERNEL_REFLECTION_PROBE_ARRAY_DISABLED_WGSL;
+  const isOpaqueForward = key.alphaMode !== 'blend' && key.shadingModel !== 'thin-translucent';
+  const hasTransmission = (key.layerBits & 32) !== 0;
+  const hasFoliage = (key.layerBits & 64) !== 0 || key.shadingModel === 'two-sided-foliage';
+  const lumenTrLib = !forwardExtras
+    ? KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL
+    : isOpaqueForward
+      ? hasFoliage
+        ? KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL
+        : ''
+      : KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL;
   const ssrHelper = forwardExtras
-    ? `${kernelWgslInlineSsrHelper('s_env_cube')}\n${KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_WGSL}`
+    ? `${kernelWgslInlineSsrHelper('s_env_cube')}\n${lumenTrLib}\n${KERNEL_VOLUMETRIC_FOG_3D_WGSL}`
     : `${KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL}`;
 
   const body = PIPELINE_WGSL_ASSETS['material/standard/ssr-helper']
@@ -789,7 +821,7 @@ function buildForwardPassWgsl(
     )
     .replaceAll('__FX_TPL_11__', String(KERNEL_CLUSTER_LOOKUP_WGSL))
     .replaceAll('__FX_TPL_12__', String(probesWgsl))
-    .replaceAll('__FX_TPL_13__', String(KERNEL_STANDARD_TRANSMISSION_WGSL))
+    .replaceAll('__FX_TPL_13__', hasTransmission ? String(KERNEL_STANDARD_TRANSMISSION_WGSL) : '')
     .replaceAll('__FX_TPL_14__', String(ssrHelper))
     .replaceAll('__FX_TPL_15__', String(kernelWgslApplyFog('u_view', 'apply_view_fog', true)))
     .replaceAll(

@@ -1207,6 +1207,8 @@ pub(crate) struct SkinnedPoseEntry {
     pub(crate) last_ext_vb_gen: u64,
     pub(crate) last_world_bits: [u32; 16],
     pub(crate) last_seen_frame: u64,
+    /// Consecutive frames this dirty pose was deferred by `max_dynamic_blas_updates_per_frame`.
+    pub(crate) frames_since_last_update: u32,
     pub(crate) submesh_blases: HashMap<(u32, bool), SkinnedSubmeshBlas>,
     pub(crate) cached_vtx_bg: Option<(u64, u64, u64, Option<u32>, u64, wgpu::BindGroup)>,
     pub(crate) cached_tri_bg: Option<(u64, u64, u64, wgpu::BindGroup)>,
@@ -1242,6 +1244,8 @@ pub(crate) struct WpoDeformEntry {
     pub(crate) last_ext_vb_gen: u64,
     pub(crate) last_wpo_shader_id: u32,
     pub(crate) last_seen_frame: u64,
+    /// Consecutive frames this dirty WPO entry was deferred by `max_dynamic_blas_updates_per_frame`.
+    pub(crate) frames_since_last_update: u32,
     pub(crate) submesh_blases: HashMap<(u32, bool), SkinnedSubmeshBlas>,
     pub(crate) cached_wpo_bg: Option<(u64, u64, u64, Option<u32>, u64, u32, wgpu::BindGroup)>,
     pub(crate) cached_tri_bg: Option<(u64, u64, u64, wgpu::BindGroup)>,
@@ -1305,6 +1309,8 @@ pub struct SkinnedRtStats {
     pub total_periodic_rebuilds: u64,
     pub total_raw_tri_dispatches: u64,
     pub total_wpo_dispatches: u64,
+    pub total_dynamic_blas_skipped: u64,
+    pub total_dynamic_primitives_skipped: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

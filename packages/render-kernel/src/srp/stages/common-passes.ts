@@ -680,12 +680,13 @@ function addDeferredWaterSlwInnerColorPass(opts: {
       ? [{ target: dgbuf.temporal, loadOp: 'load' as const, storeOp: 'store' as const }]
       : []),
   ];
+  const shadowBackdrop = allocated.targets.extras.vsmProjectedShadow ?? allocated.contactMask;
   const innerReads: KernelGraphTextureHandle[] = [waterBackdrop, waterOpaqueDepth];
   for (const optTex of [
     allocated.shadowDepth,
     allocated.spotShadowDepth,
     allocated.pointShadowDepth,
-    allocated.contactMask,
+    shadowBackdrop,
     allocated.targets.extras.lumenHzbRaw,
     allocated.targets.extras.lumenTranslucencyGi,
   ]) {
@@ -708,7 +709,7 @@ function addDeferredWaterSlwInnerColorPass(opts: {
       const b = res.beginBindingSet();
       if (allocated.shadowDepth !== undefined) res.bindTexture(b, 0, allocated.shadowDepth);
       if (frame.envCubeTextureId !== undefined) b.bindTexture(1, frame.envCubeTextureId);
-      if (allocated.contactMask !== undefined) res.bindTexture(b, 2, allocated.contactMask);
+      if (shadowBackdrop !== undefined) res.bindTexture(b, 2, shadowBackdrop);
       if (allocated.targets.extras.lumenHzbRaw !== undefined) {
         res.bindTexture(b, 3, allocated.targets.extras.lumenHzbRaw);
       }

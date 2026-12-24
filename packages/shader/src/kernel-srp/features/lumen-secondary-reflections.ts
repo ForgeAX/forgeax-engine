@@ -27,6 +27,15 @@ import {
 import { applyPassViewportScissor } from '../standard-graph-passes.js';
 import type { TemporalHistorySlot } from '../temporal-history.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
+import {
+  addCustomHitClearPass,
+  addCustomHitResolvePasses,
+  type CustomHitPassContext,
+  hasCustomHitEvalMaterials,
+  type LumenCustomHitBuffers,
+  type LumenCustomHitGraphHandles,
+  type LumenCustomHitShaders,
+} from './lumen-custom-hit.js';
 
 const COLOR_DOMAIN_LINEAR_HDR = 1;
 const DRAW_FLAG_INSTANCING = 1;
@@ -387,6 +396,7 @@ export interface LumenSecondaryReflContext {
   readonly getFullGroups: (frame: KernelStandardPipelineFrame) => readonly [number, number];
   readonly shaders: {
     readonly reflTrace: ShaderProgramId;
+    readonly reflTraceSecondary?: ShaderProgramId | undefined;
     readonly spSetupIndirect: ShaderProgramId;
     readonly reflTraceHwrt: ShaderProgramId;
     readonly reflResolve: ShaderProgramId;
@@ -399,6 +409,7 @@ export interface LumenSecondaryReflContext {
   readonly handles: {
     readonly hzb: KernelGraphTextureHandle;
     readonly srcColor: KernelGraphTextureHandle;
+    readonly prevSceneColor?: KernelGraphTextureHandle | undefined;
     readonly gbufDiffuse: KernelGraphTextureHandle;
     readonly giRead: KernelGraphTextureHandle;
     readonly giGeomRead: KernelGraphTextureHandle;
@@ -447,6 +458,15 @@ export interface LumenSecondaryReflContext {
     skinned?: boolean,
   ) => ShaderProgramId | 0;
   readonly getWaterGbufferUnpackShader?: ((isCompact: boolean) => ShaderProgramId | 0) | undefined;
+  /** Optional Custom Surface Hit Lighting wiring for SLW & Front-Layer secondary reflections (zero cost when absent or no custom surfaces exist). */
+  readonly customHit?:
+    | {
+        readonly isEnabled: (frame: KernelStandardPipelineFrame) => boolean;
+        readonly getShaders: () => LumenCustomHitShaders | undefined;
+        readonly bufs: LumenCustomHitBuffers;
+        readonly graphBufs: LumenCustomHitGraphHandles;
+      }
+    | undefined;
 }
 
 interface SecondaryHistPair {
@@ -764,6 +784,79 @@ function addSecondarySurfacePreparationPasses(
   });
 }
 
+function addSecondaryTracePass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: LumenSecondaryReflContext,
+  prefix: string,
+  kind: 'slw' | 'front-layer',
+  tex: SecondaryReflTextures,
+  isActive: () => boolean,
+): Result<void, KernelError> {
+  const h = ctx.handles;
+  const s = ctx.shaders;
+  const normalRough = tex.normalRough.write;
+  const secondaryPrevColor =
+    kind === 'slw' && s.reflTraceSecondary !== undefined && s.reflTraceSecondary !== 0
+      ? h.prevSceneColor
+      : undefined;
+  const traceShader =
+    secondaryPrevColor !== undefined ? (s.reflTraceSecondary as ShaderProgramId) : s.reflTrace;
+  let traceBg: BindingSetId | 0 = 0;
+  return builder.addComputePass(`${prefix}.refl-trace`, {
+    when: isActive,
+    textureReads: [
+      tex.prepassDepthView,
+      h.hzb,
+      normalRough,
+      h.dummyReflRead,
+      h.srcColor,
+      h.gbufDiffuse,
+      h.giRead,
+      h.giGeomRead,
+      h.rcFinalIrr,
+      h.rcOcc,
+      ...(secondaryPrevColor !== undefined ? [secondaryPrevColor] : []),
+    ],
+    bufferReads: [h.rcUbo, h.rcIndir, h.rcMeta],
+    textureWrites: [tex.reflRaw, tex.reflRay],
+    bufferWrites: [h.reflCtrl, h.reflHwrtRays],
+    prepare(_frame, res) {
+      const bufs = ctx.getBuffers();
+      const u = ctx.getUbo();
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindTexture(b, 1, tex.prepassDepthView);
+      res.bindTexture(b, 2, h.hzb);
+      res.bindTexture(b, 3, normalRough);
+      res.bindTexture(b, 4, h.dummyReflRead);
+      res.bindTexture(b, 5, h.srcColor);
+      res.bindTexture(b, 6, h.gbufDiffuse);
+      res.bindTexture(b, 7, h.giRead);
+      res.bindTexture(b, 8, h.giGeomRead);
+      b.bindBuffer(9, bufs.rcUbo, 0);
+      b.bindBuffer(10, bufs.rcIndir, 0);
+      b.bindBuffer(11, bufs.rcMeta, 0);
+      res.bindTexture(b, 12, h.rcFinalIrr);
+      res.bindTexture(b, 13, h.rcOcc);
+      b.bindSampler(14, s.linearSampler);
+      res.bindTexture(b, 15, tex.reflRaw);
+      res.bindTexture(b, 16, tex.reflRay);
+      b.bindBuffer(17, bufs.reflCtrl, 0);
+      b.bindBuffer(18, bufs.reflHwrtRays, 0);
+      res.bindTexture(b, 19, h.dummyReflRead);
+      if (secondaryPrevColor !== undefined) {
+        res.bindTexture(b, 21, secondaryPrevColor);
+      }
+      traceBg = b.finish();
+    },
+    encode(pass, frame) {
+      if (traceBg === 0) return;
+      const [gx, gy] = ctx.getHalfGroups(frame);
+      if (gx > 0 && gy > 0) pass.dispatch(traceShader, traceBg, 0, 0, gx, gy, 1);
+    },
+  });
+}
+
 /**
  * Installs a secondary-surface UE 5.9.0 Lumen reflection sub-pipeline (`SingleLayerWater` or
  * `FrontLayerTranslucency`) into the active `KernelRenderGraph`. Reuses the exact same
@@ -833,57 +926,9 @@ export function addLumenSecondaryReflPasses(
   });
   if (!pClearCtrl.ok) return pClearCtrl;
 
-  // 3b. Half-res ray generation & compaction (reuses refl-trace-v2 in secondary-surface mode: dummy 1x1 t_metal_rough).
-  let traceBg: BindingSetId | 0 = 0;
-  const pTrace = builder.addComputePass(`${prefix}.refl-trace`, {
-    when: isActive,
-    textureReads: [
-      prepassDepthView,
-      h.hzb,
-      normalRough,
-      h.dummyReflRead,
-      h.srcColor,
-      h.gbufDiffuse,
-      h.giRead,
-      h.giGeomRead,
-      h.rcFinalIrr,
-      h.rcOcc,
-    ],
-    bufferReads: [h.rcUbo, h.rcIndir, h.rcMeta],
-    textureWrites: [reflRaw, reflRay],
-    bufferWrites: [h.reflCtrl, h.reflHwrtRays],
-    prepare(_frame, res) {
-      const bufs = ctx.getBuffers();
-      const u = ctx.getUbo();
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, u.offset, u.length);
-      res.bindTexture(b, 1, prepassDepthView);
-      res.bindTexture(b, 2, h.hzb);
-      res.bindTexture(b, 3, normalRough);
-      res.bindTexture(b, 4, h.dummyReflRead);
-      res.bindTexture(b, 5, h.srcColor);
-      res.bindTexture(b, 6, h.gbufDiffuse);
-      res.bindTexture(b, 7, h.giRead);
-      res.bindTexture(b, 8, h.giGeomRead);
-      b.bindBuffer(9, bufs.rcUbo, 0);
-      b.bindBuffer(10, bufs.rcIndir, 0);
-      b.bindBuffer(11, bufs.rcMeta, 0);
-      res.bindTexture(b, 12, h.rcFinalIrr);
-      res.bindTexture(b, 13, h.rcOcc);
-      b.bindSampler(14, s.linearSampler);
-      res.bindTexture(b, 15, reflRaw);
-      res.bindTexture(b, 16, reflRay);
-      b.bindBuffer(17, bufs.reflCtrl, 0);
-      b.bindBuffer(18, bufs.reflHwrtRays, 0);
-      res.bindTexture(b, 19, h.dummyReflRead);
-      traceBg = b.finish();
-    },
-    encode(pass, frame) {
-      if (traceBg === 0) return;
-      const [gx, gy] = ctx.getHalfGroups(frame);
-      if (gx > 0 && gy > 0) pass.dispatch(s.reflTrace, traceBg, 0, 0, gx, gy, 1);
-    },
-  });
+  // 3b. Half-res ray generation, UE 5.9.0 Screen-Space HZB Trace against PrevSceneColor (for SLW),
+  // and HWRT wave compaction.
+  const pTrace = addSecondaryTracePass(builder, ctx, prefix, kind, tex, isActive);
   if (!pTrace.ok) return pTrace;
 
   // 4. Indirect dispatch setup for compacted water/glass rays (0 workgroups when 0 pixels covered).
@@ -907,6 +952,41 @@ export function addLumenSecondaryReflPasses(
   });
   if (!pInd.ok) return pInd;
 
+  // 4b. Optional Custom Surface Hit Lighting clear (zero overhead when no custom surfaces exist).
+  const secCustom = ctx.customHit;
+  const secCustomCtx: CustomHitPassContext | undefined =
+    secCustom !== undefined
+      ? {
+          prefix: `${prefix}.refl`,
+          consumer: 'refl',
+          when: (frame) =>
+            isActive() && secCustom.isEnabled(frame) && hasCustomHitEvalMaterials(frame),
+          getShaders: secCustom.getShaders,
+          bufs: secCustom.bufs,
+          graphBufs: secCustom.graphBufs,
+          getUbo: ctx.getUbo,
+          getWlg: () => ctx.getBuffers().wlg,
+          rcBufs: {
+            ubo: () => ctx.getBuffers().rcUbo,
+            indir: () => ctx.getBuffers().rcIndir,
+            meta: () => ctx.getBuffers().rcMeta,
+          },
+          rcTex: {
+            finalIrr: h.rcFinalIrr,
+            occ: h.rcOcc,
+          },
+          linearSampler: s.linearSampler,
+          repeatSampler: s.repeatSampler,
+          lightFunctionAtlas: h.lightFunctionAtlas,
+          bindLightMods: ctx.bindLightMods,
+          targetTex: reflRaw,
+        }
+      : undefined;
+  if (secCustomCtx !== undefined) {
+    const pCustomClear = addCustomHitClearPass(builder, secCustomCtx);
+    if (!pCustomClear.ok) return pCustomClear;
+  }
+
   // 5. Wave-compacted HWRT trace against Scene TLAS + Surface Cache / Hit Lighting + Far Field + Sky.
   let hwrtBg: BindingSetId | 0 = 0;
   const hwrtTexR: KernelGraphTextureHandle[] = [
@@ -915,6 +995,8 @@ export function addLumenSecondaryReflPasses(
     ...(h.atmoIblCube !== undefined ? [h.atmoIblCube] : []),
     ...(h.lightFunctionAtlas !== undefined ? [h.lightFunctionAtlas] : []),
   ];
+  const hwrtBufW: KernelGraphBufferHandle[] =
+    secCustom !== undefined ? [secCustom.graphBufs.ctrl, secCustom.graphBufs.hits] : [];
   const pHwrt = builder.addComputePass(`${prefix}.refl-trace-hwrt`, {
     when: isActive,
     textureReads: hwrtTexR,
@@ -928,6 +1010,7 @@ export function addLumenSecondaryReflPasses(
       h.scUpdateCtx,
       h.wlgBuf,
     ],
+    ...(hwrtBufW.length > 0 ? { bufferWrites: hwrtBufW } : {}),
     textureWrites: [reflRaw],
     prepare(frame, res) {
       const bufs = ctx.getBuffers();
@@ -963,8 +1046,13 @@ export function addLumenSecondaryReflPasses(
       b.bindBuffer(25, bufs.wlg, 0);
       b.bindSceneFarFieldTlas(26);
       b.bindSceneFarFieldRtInstances(27);
-      b.bindBuffer(28, bufs.dummyCustomCtrl, 0);
-      b.bindBuffer(29, bufs.dummyCustomHits, 0);
+      const useRealCustom =
+        secCustom?.isEnabled(frame) === true &&
+        hasCustomHitEvalMaterials(frame) &&
+        secCustom.bufs.ctrl !== 0 &&
+        secCustom.bufs.hits !== 0;
+      b.bindBuffer(28, useRealCustom ? secCustom.bufs.ctrl : bufs.dummyCustomCtrl, 0);
+      b.bindBuffer(29, useRealCustom ? secCustom.bufs.hits : bufs.dummyCustomHits, 0);
       ctx.bindLightMods(frame, b, 30);
       b.bindSceneScIndirectAtlas(36);
       hwrtBg = b.finish();
@@ -977,6 +1065,11 @@ export function addLumenSecondaryReflPasses(
     },
   });
   if (!pHwrt.ok) return pHwrt;
+
+  if (secCustomCtx !== undefined) {
+    const pCustomResolve = addCustomHitResolvePasses(builder, secCustomCtx);
+    if (!pCustomResolve.ok) return pCustomResolve;
+  }
 
   // 6. Full-res 2x2 tent + 5-tap GGX resolve (reuses refl-resolve in secondary-surface mode).
   let resBg: BindingSetId | 0 = 0;

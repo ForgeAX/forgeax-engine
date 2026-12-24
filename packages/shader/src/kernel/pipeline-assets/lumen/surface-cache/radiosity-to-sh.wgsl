@@ -1,9 +1,10 @@
-// Pass SC-RAD-3: LumenRadiosityConvertToSHCS (UE 5.8.1 2-Band SH Projection + Prev-Indirect Stash).
+// Pass SC-RAD-3: LumenRadiosityConvertToSHCS (UE 5.9.0 Persistent Full-Atlas 2-Band SH Projection).
 // - Threads 0..63 snapshot the 8x8 tile's previous `t_sc_indirect` irradiance into `s_rad_prev_irr`
-//   so Pass SC-RAD-4 can perform WebGPU-compliant temporal EMA (`MaxFramesAccumulated = 4`) without
-//   reading and writing `sc_indirect` in the same pass (zero extra atlas VRAM!).
+//   so Pass SC-RAD-4 can perform WebGPU-compliant temporal EMA (`MaxFramesAccumulated = 5`) without
+//   reading and writing `sc_indirect` in the same pass.
 // - Threads 0..3 project each probe's 4x4 filtered uniform-hemisphere rays (`dw = 2*PI/16`) onto
-//   2-Band SH (`L0 + L1`, exact white-furnace irradiance conservation `E(N) = PI * L_sky`).
+//   2-Band SH (`L0 + L1`, exact white-furnace irradiance conservation `E(N) = PI * L_sky`) and store
+//   compact f16-packed RGB SH (6 u32s = 24B/probe) into persistent physical-atlas `s_rad_probe_sh`.
 
 __FX_TPL_0__
 
@@ -11,13 +12,15 @@ const SH2_Y0: f32 = 0.28209479;
 const SH2_Y1: f32 = 0.48860251;
 
 @group(0) @binding(0) var<uniform> u_sc_dir: ScDirectUniforms;
-@group(0) @binding(1) var<storage, read> s_card_tiles: array<ScCardTile>;
-@group(0) @binding(2) var<storage, read> s_rad_probe_pos: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> s_rad_probe_nrm: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> s_rad_trace_filt: array<vec4<f32>>;
-@group(0) @binding(5) var t_sc_indirect: texture_2d<f32>;
-@group(0) @binding(6) var<storage, read_write> s_rad_probe_sh: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read_write> s_rad_prev_irr: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read> s_cards: array<GpuCardData>;
+@group(0) @binding(2) var<storage, read> s_card_pages: array<GpuCardPageData>;
+@group(0) @binding(3) var<storage, read> s_card_tiles: array<ScCardTile>;
+@group(0) @binding(4) var<storage, read> s_rad_probe_meta: array<u32>;
+@group(0) @binding(5) var<storage, read> s_rad_trace_filt: array<u32>;
+@group(0) @binding(6) var t_sc_normal: texture_2d<f32>;
+@group(0) @binding(7) var t_sc_indirect: texture_2d<f32>;
+@group(0) @binding(8) var<storage, read_write> s_rad_probe_sh: array<u32>;
+@group(0) @binding(9) var<storage, read_write> s_rad_prev_irr: array<vec2<u32>>;
 
 fn rad_onb(n: vec3<f32>) -> mat3x3<f32> {
   let s = select(-1.0, 1.0, n.z >= 0.0);
@@ -39,6 +42,11 @@ fn rad_hemisphere_dir(wn: vec3<f32>, rx: u32, ry: u32, frame_idx: u32) -> vec3<f
   let local_d = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), u);
   let basis = rad_onb(wn);
   return normalize(basis * local_d);
+}
+
+fn rad_clamp_sh4(v: vec4<f32>) -> vec4<f32> {
+  let ok = (v >= vec4<f32>(-65000.0)) & (v <= vec4<f32>(65000.0));
+  return select(vec4<f32>(0.0), v, ok);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -71,24 +79,40 @@ fn cs_main(
     );
   }
 
-  // 2. Threads 0..3 project each of the 4 probes in this 8x8 tile onto 2-Band SH (L0 + L1).
+  // 2. Threads 0..3 project each of the 4 probes in this 8x8 tile onto persistent physical-atlas 2-Band SH.
   if (lidx >= 4u) {
     return;
   }
   let probe_idx = lidx;
-  let probe_slot = tid * 4u + probe_idx;
-  let sh_base = probe_slot * 3u;
-  if (sh_base + 2u >= arrayLength(&s_rad_probe_sh) || probe_slot >= arrayLength(&s_rad_probe_pos)) {
-    return;
-  }
-  if (s_rad_probe_pos[probe_slot].w < 0.5) {
-    s_rad_probe_sh[sh_base + 0u] = vec4<f32>(0.0);
-    s_rad_probe_sh[sh_base + 1u] = vec4<f32>(0.0);
-    s_rad_probe_sh[sh_base + 2u] = vec4<f32>(0.0);
+  let px = probe_idx & 1u;
+  let py = probe_idx >> 1u;
+  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * 2u;
+  let probe_atlas_idx = ((pty << 1u) + py) * probe_atlas_w + ((ptx << 1u) + px);
+  let sh_base = probe_atlas_idx * 6u;
+  if (sh_base + 5u >= arrayLength(&s_rad_probe_sh) || probe_atlas_idx >= arrayLength(&s_rad_probe_meta)) {
     return;
   }
 
-  let wn = s_rad_probe_nrm[probe_slot].xyz;
+  let pmeta = s_rad_probe_meta[probe_atlas_idx];
+  if ((pmeta & 1u) == 0u) {
+    for (var w = 0u; w < 6u; w = w + 1u) {
+      s_rad_probe_sh[sh_base + w] = 0u;
+    }
+    return;
+  }
+
+  let page = s_card_pages[tile.page_idx];
+  let card = s_cards[page.card_meta.x];
+  let j = sc_rad_probe_meta_jitter(pmeta);
+  let probe_phys = vec2<i32>(i32((ptx << 3u) + (px << 2u) + j.x), i32((pty << 3u) + (py << 2u) + j.y));
+  let nrm_dims = textureDimensions(t_sc_normal, 0);
+  if (probe_phys.x >= i32(nrm_dims.x) || probe_phys.y >= i32(nrm_dims.y)) {
+    for (var w = 0u; w < 6u; w = w + 1u) {
+      s_rad_probe_sh[sh_base + w] = 0u;
+    }
+    return;
+  }
+  let wn = sc_decode_card_normal_world(card, textureLoad(t_sc_normal, probe_phys, 0).rg);
   let frame_idx = max(u_sc_dir.params0.x, 1u);
   let dw = (2.0 * SC_PI) / 16.0;
 
@@ -96,19 +120,29 @@ fn cs_main(
   var sh_g = vec4<f32>(0.0);
   var sh_b = vec4<f32>(0.0);
   let trace_base = tid * 64u + probe_idx * 16u;
+  let filt_len = arrayLength(&s_rad_trace_filt);
 
   for (var r = 0u; r < 16u; r = r + 1u) {
     let rx = r & 3u;
     let ry = r >> 2u;
     let dir = rad_hemisphere_dir(wn, rx, ry, frame_idx);
     let basis = vec4<f32>(SH2_Y0, SH2_Y1 * dir.x, SH2_Y1 * dir.y, SH2_Y1 * dir.z) * dw;
-    let rad = max(s_rad_trace_filt[trace_base + r].rgb, vec3<f32>(0.0));
+    var rad = vec3<f32>(0.0);
+    if (trace_base + r < filt_len) {
+      rad = sc_unpack_rgb9e5(s_rad_trace_filt[trace_base + r]);
+    }
     sh_r += basis * rad.r;
     sh_g += basis * rad.g;
     sh_b += basis * rad.b;
   }
 
-  s_rad_probe_sh[sh_base + 0u] = sh_r;
-  s_rad_probe_sh[sh_base + 1u] = sh_g;
-  s_rad_probe_sh[sh_base + 2u] = sh_b;
+  let qr = rad_clamp_sh4(sh_r);
+  let qg = rad_clamp_sh4(sh_g);
+  let qb = rad_clamp_sh4(sh_b);
+  s_rad_probe_sh[sh_base + 0u] = pack2x16float(qr.xy);
+  s_rad_probe_sh[sh_base + 1u] = pack2x16float(qr.zw);
+  s_rad_probe_sh[sh_base + 2u] = pack2x16float(qg.xy);
+  s_rad_probe_sh[sh_base + 3u] = pack2x16float(qg.zw);
+  s_rad_probe_sh[sh_base + 4u] = pack2x16float(qb.xy);
+  s_rad_probe_sh[sh_base + 5u] = pack2x16float(qb.zw);
 }

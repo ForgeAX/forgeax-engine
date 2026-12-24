@@ -275,7 +275,11 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
     /// Checked against the pipeline's required slots before each dispatch.
     immediate_slots_set: naga::valid::ImmediateSlots,
 
-    intermediate_trackers: Tracker,
+    /// Intermediate per-pass tracker used only when the compute pass is isolated
+    /// in its own HAL command buffer (so a Pre Pass can be swapped ahead of it).
+    /// When `None`, the compute pass is coalesced into the open HAL command buffer
+    /// and updates `self.pass.base.tracker` directly with inline barriers.
+    intermediate_trackers: Option<Tracker>,
 }
 
 impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
@@ -361,18 +365,20 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
         // dropping `UsageScope`s is significant (even with the pool), we
         // add and then remove usage from a single usage scope.
 
+        let is_metal = self.pass.base.device.backend() == wgt::Backend::Metal;
+        let tracker = match self.intermediate_trackers {
+            Some(ref mut inter) => inter,
+            None => self.pass.base.tracker,
+        };
         for bind_group in self.pass.binder.list_active() {
-            self.intermediate_trackers
-                .set_and_remove_from_usage_scope_sparse(&mut self.pass.scope, &bind_group.used);
+            tracker.set_and_remove_from_usage_scope_sparse(&mut self.pass.scope, &bind_group.used);
         }
 
         if track_indirect_buffer {
-            self.intermediate_trackers
-                .buffers
-                .set_and_remove_from_usage_scope_sparse(
-                    &mut self.pass.scope.buffers,
-                    indirect_buffer.map(|buf| buf.tracker_index()),
-                );
+            tracker.buffers.set_and_remove_from_usage_scope_sparse(
+                &mut self.pass.scope.buffers,
+                indirect_buffer.map(|buf| buf.tracker_index()),
+            );
         } else if let Some(buffer) = indirect_buffer {
             self.pass
                 .scope
@@ -382,11 +388,20 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
 
         flush_bindings_helper(&mut self.pass)?;
 
-        CommandEncoder::drain_barriers(
-            self.pass.base.raw_encoder,
-            &mut self.intermediate_trackers,
-            self.pass.base.snatch_guard,
-        );
+        let tracker = match self.intermediate_trackers {
+            Some(ref mut inter) => inter,
+            None => self.pass.base.tracker,
+        };
+        if is_metal {
+            tracker.buffers.clear_transitions();
+            tracker.textures.clear_transitions();
+        } else {
+            CommandEncoder::drain_barriers(
+                self.pass.base.raw_encoder,
+                tracker,
+                self.pass.base.snatch_guard,
+            );
+        }
         Ok(())
     }
 }
@@ -419,10 +434,16 @@ fn transition_resources(
         buffer_ids.push(buffer_transition.buffer.tracker_index());
     }
 
-    state
-        .intermediate_trackers
-        .buffers
-        .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.buffers, buffer_ids);
+    let is_metal = state.pass.base.device.backend() == wgt::Backend::Metal;
+    {
+        let tracker = match state.intermediate_trackers {
+            Some(ref mut inter) => inter,
+            None => state.pass.base.tracker,
+        };
+        tracker
+            .buffers
+            .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.buffers, buffer_ids);
+    }
 
     // Process texture transitions
     for texture_transition in texture_transitions {
@@ -441,17 +462,25 @@ fn transition_resources(
         textures.insert_single(texture_transition.texture, texture_transition.state);
     }
 
-    state
-        .intermediate_trackers
+    let tracker = match state.intermediate_trackers {
+        Some(ref mut inter) => inter,
+        None => state.pass.base.tracker,
+    };
+    tracker
         .textures
         .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.textures, &textures);
 
     // Record any needed barriers based on tracker data
-    CommandEncoder::drain_barriers(
-        state.pass.base.raw_encoder,
-        &mut state.intermediate_trackers,
-        state.pass.base.snatch_guard,
-    );
+    if is_metal {
+        tracker.buffers.clear_transitions();
+        tracker.textures.clear_transitions();
+    } else {
+        CommandEncoder::drain_barriers(
+            state.pass.base.raw_encoder,
+            tracker,
+            state.pass.base.snatch_guard,
+        );
+    }
     Ok(())
 }
 
@@ -664,7 +693,16 @@ pub(super) fn encode_compute_pass(
     let device = parent_state.device;
 
     let is_metal = device.backend() == wgt::Backend::Metal;
-    let coalesce_in_open_cb = is_metal
+    let can_coalesce_backend = matches!(
+        device.backend(),
+        wgt::Backend::Metal | wgt::Backend::Dx12 | wgt::Backend::Vulkan
+    );
+    // On Metal, DX12, and Vulkan, compute passes without pass-level timestamp writes
+    // or pending discarded-texture references can record directly into the currently
+    // open HAL command buffer: each dispatch updates `parent_state.tracker` directly
+    // and emits any required HAL barriers inline before dispatching, eliminating
+    // per-pass command-list splits, Pre Pass swaps, and intermediate Tracker allocations.
+    let coalesce_in_open_cb = can_coalesce_backend
         && timestamp_writes.is_none()
         && (!parent_state.texture_memory_actions.has_discards()
             || !base.commands.iter().any(|cmd| {
@@ -730,10 +768,14 @@ pub(super) fn encode_compute_pass(
 
         immediate_slots_set: Default::default(),
 
-        intermediate_trackers: Tracker::new(
-            device.ordered_buffer_usages,
-            device.ordered_texture_usages,
-        ),
+        intermediate_trackers: if coalesce_in_open_cb {
+            None
+        } else {
+            Some(Tracker::new(
+                device.ordered_buffer_usages,
+                device.ordered_texture_usages,
+            ))
+        },
     };
 
     let indices = &device.tracker_indices;
@@ -946,10 +988,18 @@ pub(super) fn encode_compute_pass(
         ..
     } = state;
 
-    if !coalesce_in_open_cb {
-        // Stop the current command encoder.
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+    if coalesce_in_open_cb {
+        debug_assert!(
+            pending_discard_init_fixups.is_empty(),
+            "coalesced compute pass unexpectedly required discard init fixups"
+        );
+        return Ok(());
     }
+
+    let intermediate_trackers = intermediate_trackers.expect("non-coalesced compute pass tracker");
+
+    // Stop the current command encoder.
+    parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
 
     // Fast path: when there are no discard init fixups, merge intermediate trackers first so we
     // can skip opening an empty Pre Pass command buffer whenever no HAL barriers are emitted.
@@ -1207,10 +1257,12 @@ fn dispatch_workgroups_indirect(
             );
         }
 
-        let src_transition = state
-            .intermediate_trackers
-            .buffers
-            .set_single(&buffer, wgt::BufferUses::STORAGE_READ_ONLY);
+        let src_transition = match state.intermediate_trackers {
+            Some(ref mut inter) => inter,
+            None => state.pass.base.tracker,
+        }
+        .buffers
+        .set_single(&buffer, wgt::BufferUses::STORAGE_READ_ONLY);
         let src_barrier = src_transition
             .map(|transition| transition.into_hal(&buffer, state.pass.base.snatch_guard));
         unsafe {

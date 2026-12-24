@@ -103,6 +103,7 @@ export {
   meshAttributeWindow,
   skinWeightDenominator,
 } from './mesh-storage';
+export { type MeshTriangleData, readMeshTriangles } from './mesh-triangles';
 export { packMeshTangentFrame32 } from './pack-tangent-frame32';
 export {
   createParametricGridGeometry,

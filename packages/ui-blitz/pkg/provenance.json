@@ -8,12 +8,12 @@
   "wasmBindgen": "0.2.129",
   "paint": "vello_gpu@0.3.0/portable; anyrender_vello_cpu@0.18.0/reference",
   "profile": "release",
-  "sourceDigest": "a294b4a089be661aac1022d7b589dc80896ceda628158d8b36a071193fe6eb4c",
+  "sourceDigest": "8505492696f6fd5bdc9b120b3685cf79b259c713142c35a5001fecc71034be2f",
   "inputs": {
     "packages/ui-blitz/Cargo.lock": "87f785f25969e61697fc6728fc2fd81afa9c1e2b3f266f701121ecb24859b440",
     "packages/ui-blitz/Cargo.toml": "50be72c51131ce89fd9336094306ed7422f7a3271abccb5b0ff021427f21cc03",
     "packages/ui-blitz/rust/canvas2d.rs": "869ec0961e4eac8fc5d5636151ebaa827fe2c66895ddff743a425cc0eea72023",
-    "packages/ui-blitz/rust/compositor.rs": "03777f5beda4d7d161340894d491d187c92cbb265d5158ede8f295597ae4a829",
+    "packages/ui-blitz/rust/compositor.rs": "58079e8869cf1075bda6db4ba256baa586f22dd2e7bad28fef2495905367ab3b",
     "packages/ui-blitz/rust/compositor_shelf.rs": "63c7b4c519528da1ad42c3ffbe69d0b6661e4ed206a67118a61877fa9268e455",
     "packages/ui-blitz/rust/compositor_util.rs": "30767ba592a0c623c9bd43165567498c44cc5f1680085d50c3279aecc81972f9",
     "packages/ui-blitz/rust/control_tests.rs": "98e3d3c62b2f88e43b8068694a2bf75651aff8307c5bc25a7a2d811605e1f613",
@@ -36,7 +36,7 @@
     "packages/ui-blitz/scripts/native-init.js": "a439f694b820270930c51a66253ed75411402a412c963501e59ebfd053b6be7d",
     "packages/ui-blitz/scripts/provenance.mjs": "2442c40fc617533b71dd184c4295915e0ac16feaa488d96f50ad83b8cec9eff3",
     "packages/ui-blitz/scripts/verify-current.mjs": "d7d252de7046aeb5ce1d3ca0adb626cf978476603339b851a2fe896db47a5ab3",
-    "packages/ui-blitz/vendor/README.md": "c410bc8992e9314f115f885b14249e7db8464f4166cd3623b197bb811e46fd2c",
+    "packages/ui-blitz/vendor/README.md": "f0e6154c479801b0202179d0e0c4bc546c5a8b3955720142ffc1cc08f310465a",
     "packages/ui-blitz/vendor/UPSTREAM.json": "3f9b75ca55191160dc587eaa2455cc2f1a5d209f220314b22386be523848b2ed",
     "packages/ui-blitz/vendor/shaders/blend.wgsl": "31fa789fc76bc5889154b6237a621af66655ff3a257fc75156598df15cda1bc6",
     "packages/ui-blitz/vendor/shaders/clear.wgsl": "b875fb67b3f509279f6f83cb251e928cacb60b4cbf7a909ce477e67f75903d70",
@@ -106,7 +106,7 @@
     "packages/ui-blitz/vendor/vello_gpu/src/render/wgpu/mod.rs": "12c668cfcf183b1d9efb1a8028af5656348328f7a4fe78a32941d02338819451",
     "packages/ui-blitz/vendor/vello_gpu/src/render/wgpu/trim.rs": "c12f3b8e2686b399049ca87c9d3b19169ad5520abcb159abce9fd4f591ca289a",
     "packages/ui-blitz/vendor/vello_gpu/src/resources.rs": "6ddb97014037e742eed536748e31704967e6f7a72b9776b320fdff5066daac1b",
-    "packages/ui-blitz/vendor/vello_gpu/src/scene.rs": "a3cc793e160ffb25ccfb0024f4f52b52ddd6f4a1be783a89da60ff841fb968aa",
+    "packages/ui-blitz/vendor/vello_gpu/src/scene.rs": "f091dc914dd932c0e89312a1eee08cf169cf7a764ddf7eb8a835d9ddea98dadf",
     "packages/ui-blitz/vendor/vello_gpu/src/schedule/allocate.rs": "5c662affc35ee600e0381da4f6584bbb479aece0941a4ec56ab5559a31994fb6",
     "packages/ui-blitz/vendor/vello_gpu/src/schedule/cursor.rs": "66db7c3191486cb3160b2ce0a406668274aaa2ab922ec7cbeb5179a840e614dc",
     "packages/ui-blitz/vendor/vello_gpu/src/schedule/execute.rs": "2080d57926c43dd6a3275f97b2b07c4c05002d1b49c8f6969aff55205b7a52d0",
@@ -2350,7 +2350,7 @@
   "outputs": {
     "ui_blitz_bg.wasm": {
       "bytes": 17697630,
-      "sha256": "e3da68d6f1101e35cf1eb023a8d44323b3632df8550e13a2096aa671baba5039"
+      "sha256": "425a25bbd7f2e99945cd28a3987053f949c10f38c0bb94fa07ebe260dd312ba1"
     },
     "ui_blitz_bg.wasm.d.ts": {
       "bytes": 11123,
@@ -2366,7 +2366,7 @@
     },
     "ui-native.mjs": {
       "bytes": 54875,
-      "sha256": "2d76a81fcf8b285a13f5e2bcbe8b04b31d03c13402340cdc08057e292e540558"
+      "sha256": "0a2e8092658048af7b1f970188dab49e298bf00a0f60b96594d83369f2e516ea"
     },
     "ui-native.d.mts": {
       "bytes": 8249,

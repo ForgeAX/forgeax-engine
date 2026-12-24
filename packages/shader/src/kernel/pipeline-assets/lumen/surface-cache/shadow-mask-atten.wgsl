@@ -21,7 +21,7 @@ __FX_TPL_0__
 @group(0) @binding(8) var t_sc_normal: texture_2d<f32>;
 @group(0) @binding(9) var<storage, read_write> ctx: ScUpdateContext;
 @group(0) @binding(10) var<storage, read_write> s_shadow_mask_tiles: array<u32>;
-@group(0) @binding(11) var<storage, read_write> s_shadow_traces: array<ScShadowTrace>;
+@group(0) @binding(11) var<storage, read_write> s_shadow_traces: array<u32>;
 @group(0) @binding(12) var<storage, read_write> sc_indirect_args: array<atomic<u32>>;
 
 var<workgroup> wg_quad_need: array<atomic<u32>, 16>;
@@ -42,16 +42,12 @@ fn cs_main(
 
   var ds_level = 0u;
   var needs_trace = false;
-  var card_tile_idx = 0u;
-  var light_idx = 0u;
   let qx = lid.x >> 1u;
   let qy = lid.y >> 1u;
   let q_idx = qy * 4u + qx;
 
   if (tile_active) {
     let lt = s_light_tiles[lt_idx];
-    card_tile_idx = lt.card_tile_idx;
-    light_idx = lt.light_idx;
     let tile = s_card_tiles[lt.card_tile_idx];
     let page = s_card_pages[tile.page_idx];
     let card = s_cards[page.card_meta.x];
@@ -160,8 +156,7 @@ fn cs_main(
     let trace_cap = min(u_sc_dir.params1.x, arrayLength(&s_shadow_traces));
     let dst = atomicAdd(&ctx.shadow_trace_count, 1u);
     if (dst < trace_cap) {
-      let packed_local = (trace_lx & 7u) | ((trace_ly & 7u) << 3u) | ((ds_level & 1u) << 6u);
-      s_shadow_traces[dst] = ScShadowTrace(lt_idx, packed_local, card_tile_idx, light_idx);
+      s_shadow_traces[dst] = sc_pack_shadow_trace(lt_idx, trace_lx, trace_ly, ds_level);
       let groups = ((dst + 1u) + 63u) >> 6u;
       atomicMax(&sc_indirect_args[12], groups);
     }

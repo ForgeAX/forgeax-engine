@@ -587,6 +587,9 @@ function addDeferredGeometryLane(
     allocated.targets,
   );
   if (!vsmRes.ok) return vsmRes;
+  if (vsmRes.value !== undefined) {
+    allocated.targets.setExtra('vsmProjectedShadow', vsmRes.value);
+  }
   const litRes = addDeferredLightingPass(
     builder,
     allocated.hdrColor,

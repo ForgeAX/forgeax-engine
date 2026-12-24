@@ -88,8 +88,8 @@ fn vello_retained_overlay_preserves_z_order_and_refuses_read_dependencies() {
     };
     host.queue_compositor_only_update(7, plan.clone());
     assert!(prepare(&mut host, 6).is_none());
-    for separate in [true, false] {
-        let draws = prepare(&mut host, 7).expect("retained quads");
+    let draw = |host: &mut UiCompositorHost, separate: bool| {
+        let draws = prepare(host, 7).expect("retained quads");
         let mut encoder = device.create_command_encoder(&Default::default());
         for step in 0..=usize::from(separate) {
             let load = if step == 0 {
@@ -115,6 +115,10 @@ fn vello_retained_overlay_preserves_z_order_and_refuses_read_dependencies() {
         }
         exec.queue.submit([encoder.finish()]);
         let (_, _, pixels) = exec.readback_raw_texture_rgba8(&target.texture).unwrap();
+        pixels
+    };
+    for separate in [true, false] {
+        let pixels = draw(&mut host, separate);
         for (i, pixel) in pixels.chunks_exact(4).enumerate() {
             if i % 8 < 4 {
                 assert_eq!(pixel, [128, 0, 127, 255]);
@@ -123,6 +127,29 @@ fn vello_retained_overlay_preserves_z_order_and_refuses_read_dependencies() {
             }
         }
     }
+    // A fractional shift uses the linear sampler. Non-uniform texels catch a stretched
+    // sub-rectangle, and the transparent border must contribute to both edge samples.
+    plan.trees.transforms[0].local[4] = 0.375;
+    plan.trees.transforms[0].local[5] = -0.125;
+    let mut rgba = [0u8; 64];
+    rgba[4..8].copy_from_slice(&[128, 0, 0, 128]);
+    rgba[20..24].copy_from_slice(&[0, 255, 0, 255]);
+    exec.queue.write_texture(
+        host.tiles[&key].texture.as_image_copy(),
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        host.tiles[&key].texture.size(),
+    );
+    host.queue_compositor_only_update(7, plan.clone());
+    let full = draw(&mut host, false);
+    assert!(full.chunks_exact(4).any(|p| p[1] > 0 && p[1] < 255));
+    host.tiles.get_mut(&key).unwrap().ink = TileInk([1, 0, 2, 2]);
+    assert_eq!(draw(&mut host, true), full);
+    assert_eq!(draw(&mut host, false), full);
     for op in [
         UiCompositorOp::BackdropBlur {
             rects: vec![],
@@ -148,4 +175,35 @@ fn vello_retained_overlay_preserves_z_order_and_refuses_read_dependencies() {
     assert!(prepare(&mut host, 7).is_some());
     host.retire_for_texture(7);
     assert!(prepare(&mut host, 7).is_none());
+}
+
+#[test]
+fn retained_tile_ink_follows_atlas_partial_updates_and_replacement() {
+    let mut ink = TileInk([0, 0, 96, 48]);
+    let tile = UiActiveTile {
+        key: UiTileKey {
+            slice_id: 1,
+            tx: 1,
+            ty: 2,
+        },
+        width: 96,
+        height: 48,
+    };
+    ink.update(Some([60, 13, 95, 37]), None, [64, 16], [0, 0], [96, 48]);
+    assert_eq!(ink.0, [0, 0, 31, 21]);
+    ink.update(
+        Some([68, 22, 84, 42]),
+        Some([40, 24, 56, 40]),
+        [64, 16],
+        [40, 24],
+        [96, 48],
+    );
+    assert_eq!(ink.0, [0, 0, 56, 40]);
+    let (local, uv) = ink.quad(&tile).unwrap();
+    assert_eq!(local, [512., 1024., 569., 1065.]);
+    assert_eq!(uv, [0., 0., 57. / 96., 41. / 48.]);
+    ink.update(Some([0; 4]), Some([0, 0, 64, 40]), [0; 2], [0; 2], [96, 48]);
+    assert!(ink.quad(&tile).is_none());
+    ink.update(None, None, [0; 2], [0; 2], [96, 48]);
+    assert_eq!(ink.quad(&tile).unwrap().1, [0., 0., 1., 1.]);
 }

@@ -43,38 +43,41 @@ fn tsrCatmull5Coords(uv: vec2<f32>, size: vec2<f32>) -> TsrCatmull5 {
 }
 
 // UE 5.9.0 TSRUpdateHistory.usf:988-1052: 5-tap Stubbe Catmull-Rom evaluated in perceptual
-// Karis/Reinhard tone-mapped space (c*e / (c*e + 1)) with center-tap fallback on negative
-// overshoot, eliminating dark HDR ringing along sunlit-to-shadow edges while preserving full
-// Catmull-Rom sharpening on LDR thin geometry.
-fn tsrHistoryToneMap(c: vec3<f32>, exposure: f32) -> vec3<f32> {
-  let sc = clamp(select(vec3<f32>(0.0), c, c == c), vec3<f32>(0.0), vec3<f32>(TSR_MAX_10_BIT_FLOAT));
-  return tsrAddPerceptionAdd(sc * exposure);
+// Karis/Reinhard tone-mapped space (c*e / (c*e + 1)) for HDR-safe dark-edge undershoot, while
+// capping upward overshoot per channel at the linear 5-tap Stubbe Catmull-Rom envelope
+// max(cLin, safeC2). Because f^-1(t) = t/(1-t) is convex with a pole at t = 1, bounding upward
+// sharpening by cLin prevents single-channel HDR pole blowups (neon fringes on sunlit edges)
+// without collapsing LDR thin-line Catmull-Rom sharpening to bilinear.
+fn tsrSafeHistorySample(c: vec3<f32>) -> vec3<f32> {
+  return clamp(select(vec3<f32>(0.0), c, c == c), vec3<f32>(0.0), vec3<f32>(TSR_MAX_10_BIT_FLOAT));
 }
 
 fn tsrHistory(history: texture_2d<f32>, k: TsrCatmull5, exposure: f32) -> vec3<f32> {
-  let c2 = textureSampleLevel(history, linearSampler, k.uv2, 0.0).rgb;
-  let safeC2 = min(
-    select(vec3<f32>(0.0), max(c2, vec3<f32>(0.0)), c2 == c2),
-    vec3<f32>(TSR_MAX_10_BIT_FLOAT),
-  );
+  let safeC2 = tsrSafeHistorySample(textureSampleLevel(history, linearSampler, k.uv2, 0.0).rgb);
   if (abs(k.w0) + abs(k.w1) + abs(k.w3) + abs(k.w4) < 1e-4) {
     return safeC2;
   }
   let expSafe = max(exposure, 1e-4);
-  let t0 = tsrHistoryToneMap(textureSampleLevel(history, linearSampler, k.uv0, 0.0).rgb, expSafe);
-  let t1 = tsrHistoryToneMap(textureSampleLevel(history, linearSampler, k.uv1, 0.0).rgb, expSafe);
+  let safeC0 = tsrSafeHistorySample(textureSampleLevel(history, linearSampler, k.uv0, 0.0).rgb);
+  let safeC1 = tsrSafeHistorySample(textureSampleLevel(history, linearSampler, k.uv1, 0.0).rgb);
+  let safeC3 = tsrSafeHistorySample(textureSampleLevel(history, linearSampler, k.uv3, 0.0).rgb);
+  let safeC4 = tsrSafeHistorySample(textureSampleLevel(history, linearSampler, k.uv4, 0.0).rgb);
+  let cLin = safeC2 + (safeC0 - safeC2) * k.w0 + (safeC1 - safeC2) * k.w1 + (safeC3 - safeC2) * k.w3 + (safeC4 - safeC2) * k.w4;
+  let upperBound = max(cLin, safeC2);
+  let t0 = tsrAddPerceptionAdd(safeC0 * expSafe);
+  let t1 = tsrAddPerceptionAdd(safeC1 * expSafe);
   let t2 = tsrAddPerceptionAdd(safeC2 * expSafe);
-  let t3 = tsrHistoryToneMap(textureSampleLevel(history, linearSampler, k.uv3, 0.0).rgb, expSafe);
-  let t4 = tsrHistoryToneMap(textureSampleLevel(history, linearSampler, k.uv4, 0.0).rgb, expSafe);
+  let t3 = tsrAddPerceptionAdd(safeC3 * expSafe);
+  let t4 = tsrAddPerceptionAdd(safeC4 * expSafe);
   let tRes = t2 + (t0 - t2) * k.w0 + (t1 - t2) * k.w1 + (t3 - t2) * k.w3 + (t4 - t2) * k.w4;
-  if (any(tRes < vec3<f32>(0.0)) || any(tRes >= vec3<f32>(1.0)) || any(tRes != tRes)) {
+  let safeTRes = clamp(select(vec3<f32>(0.0), tRes, tRes == tRes), vec3<f32>(0.0), vec3<f32>(0.999999));
+  let cPerc = tsrRemovePerceptionAdd(safeTRes) / expSafe;
+  let cUp = select(min(cPerc, upperBound), upperBound, tRes >= vec3<f32>(1.0));
+  let bounded = select(safeC2, cUp, tRes >= vec3<f32>(0.0));
+  if (any(bounded < vec3<f32>(0.0)) || any(bounded != bounded)) {
     return safeC2;
   }
-  let result = tsrRemovePerceptionAdd(tRes) / expSafe;
-  if (any(result < vec3<f32>(0.0)) || any(result != result)) {
-    return safeC2;
-  }
-  return min(result, vec3<f32>(TSR_MAX_10_BIT_FLOAT));
+  return min(bounded, vec3<f32>(TSR_MAX_10_BIT_FLOAT));
 }
 
 // Hardware bilinear history validity: eliminates 4 of 5 4K texture fetches on motion

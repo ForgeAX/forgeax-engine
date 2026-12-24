@@ -11,6 +11,7 @@
 
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
+#include <android/input.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -503,6 +504,24 @@ Java_com_forgeax_nativehost_ForgeaxNativeBridge_nativeResolveCall(
   if (g_game_host) {
     g_game_host->ResolveBridgeCall(static_cast<uint64_t>(call_id), std::move(res));
   }
+}
+
+JNIEXPORT void JNICALL
+Java_com_forgeax_nativehost_ForgeaxGameActivity_nativeTouch(
+    JNIEnv*, jobject, jint action, jint pointer_id, jfloat x, jfloat y, jfloat density) {
+  using Touch = forgeax::v8host::V8Host::TouchAction;
+  Touch phase;
+  switch (action) {
+    case AMOTION_EVENT_ACTION_DOWN:
+    case AMOTION_EVENT_ACTION_POINTER_DOWN: phase = Touch::Down; break;
+    case AMOTION_EVENT_ACTION_UP:
+    case AMOTION_EVENT_ACTION_POINTER_UP: phase = Touch::Up; break;
+    case AMOTION_EVENT_ACTION_MOVE: phase = Touch::Move; break;
+    case AMOTION_EVENT_ACTION_CANCEL: phase = Touch::Cancel; break;
+    default: return;
+  }
+  std::lock_guard<std::mutex> lock(g_host_mutex);
+  if (g_game_host) g_game_host->EmitTouch(phase, pointer_id, x, y, density);
 }
 
 JNIEXPORT void JNICALL

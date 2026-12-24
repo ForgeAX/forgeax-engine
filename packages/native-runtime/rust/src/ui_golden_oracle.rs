@@ -1060,7 +1060,7 @@ impl UiDifferentialOracleHarness {
                 }
                 CompositorFrameOutput::RasterBatches(batches) => {
                     candidate_emitted_display_list = true;
-                    for batch in batches {
+                    for mut batch in batches {
                         let (mut scene, mut resources) = self.acquire_candidate_slot()?;
                         batch.replay_into(&mut scene, &mut resources);
                         let ext_images = batch

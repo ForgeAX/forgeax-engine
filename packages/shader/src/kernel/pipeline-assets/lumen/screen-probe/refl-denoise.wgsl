@@ -13,6 +13,8 @@ __FX_TPL_0__
 @group(0) @binding(9) var out_refl_meta: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(10) var t_scene_velocity: texture_2d<u32>;
 @group(0) @binding(11) var t_shading_aux: texture_2d<f32>;
+// Bound only by cs_main_tiled (pruned from cs_main auto-BGL).
+@group(0) @binding(12) var<storage, read> s_refl_tiles: array<u32>;
 
 const REFL_NEIGHBORHOOD_CLAMP_SCALE: f32 = 1.0;
 
@@ -265,14 +267,9 @@ fn refl_compute_neighborhood_moments(lid: vec2<u32>, curr_ycc: vec3<f32>) -> arr
   return array<vec3<f32>, 2>(mean_ycc, std_ycc);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(
-  @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
-) {
+fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
   let dims = vec2<i32>(textureDimensions(out_refl_hist));
-  let tile_origin = vec2<i32>(wid.xy) * 8 - vec2<i32>(2);
+  let tile_origin = tile_coord * 8 - vec2<i32>(2);
   let flat_lid = lid.y * 8u + lid.x;
 
   // Cooperative 12x12 groupshared preload (skip corners as in UE 5.9.0 DenoiserTemporal.usf:309).
@@ -295,8 +292,8 @@ fn cs_main(
   }
   workgroupBarrier();
 
-  let p = vec2<i32>(gid.xy);
-  if (p.x >= dims.x || p.y >= dims.y) {
+  let p = tile_coord * 8 + vec2<i32>(lid);
+  if (p.x < 0 || p.y < 0 || p.x >= dims.x || p.y >= dims.y) {
     return;
   }
 
@@ -416,4 +413,25 @@ fn cs_main(
 
   textureStore(out_refl_hist, p, vec4<f32>(out_rgb, out_m2));
   textureStore(out_refl_meta, p, vec4<f32>(num_frames, out_hit_d, cam_dist, 1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  refl_denoise_tile(vec2<i32>(wid.xy), lid.xy);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main_tiled(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  if (wid.x >= arrayLength(&s_refl_tiles)) {
+    return;
+  }
+  let packed = s_refl_tiles[wid.x];
+  let tile_xy = vec2<i32>(i32(packed & 0xffffu), i32(packed >> 16u));
+  refl_denoise_tile(tile_xy, lid.xy);
 }

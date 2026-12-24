@@ -1074,4 +1074,132 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
       kernel.dispose();
     }
   });
+
+  it('preserves volumetric fog temporal history across in-place Light Function revision updates (UE 5.9.0 VolumetricFog.cpp:331)', async () => {
+    const kernel = await createDawnKernel();
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+
+    const texUsage = 0x04 | 0x02; // TEXTURE_BINDING | COPY_DST
+    const whitePixels = new Uint8Array(4 * 4 * 4).fill(255);
+    const atlasTexA = kernel.assets
+      .createTexture(
+        {
+          width: 4,
+          height: 4,
+          format: TEXTURE_FORMAT_RGBA8_UNORM,
+          usage: texUsage,
+          label: 'lf-atlas-inplace-a',
+        },
+        whitePixels,
+      )
+      .unwrap();
+    const atlasTexB = kernel.assets
+      .createTexture(
+        {
+          width: 4,
+          height: 4,
+          format: TEXTURE_FORMAT_RGBA8_UNORM,
+          usage: texUsage,
+          label: 'lf-atlas-inplace-b',
+        },
+        whitePixels,
+      )
+      .unwrap();
+
+    const lfInfoBytes = packDirectionalLightFunctionInfoBytes();
+    const vol = createFroxelVolumetricFogFeature(kernel.assets, {
+      hdrFormat: 'rgba16float',
+      historyPool: renderer.historyPool,
+      renderWidth: 64,
+      renderHeight: 64,
+      initialMedia: [
+        {
+          extinction: [0.12, 0.12, 0.12],
+          albedo: [0.9, 0.9, 0.9],
+          anisotropy: 0.0,
+          maxDistance: 30,
+          samplingMode: 3,
+          lightKind: 'directional',
+          lightDirection: [0, -1, 0],
+          lightColor: [1, 1, 1],
+          lightIntensity: 1.2,
+          lightFunctionIndex: 1,
+        },
+      ],
+    }).unwrap();
+
+    try {
+      renderer.registerFeature(vol.feature);
+
+      // Frame 1: Cold start (no prior history yet).
+      vol.setLightFunctionAtlas({
+        atlasTextureId: atlasTexA,
+        infoBytes: lfInfoBytes,
+        uvSpan: 1.0,
+        formatFlags: 0,
+        primaryDirLfIndex: 1,
+        revision: 1,
+      });
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: makeCamera(),
+          lights: [],
+          objects: [],
+        })
+        .unwrap();
+      expect(vol.inspect(renderer.graph).historyValid).toBe(false);
+
+      // Frame 2: Same atlasTextureId with bumped revision (in-place animated Light Function update).
+      // Temporal history MUST stay valid so 3D froxel EMA (HistoryWeight = 0.9) keeps converging.
+      vol.setLightFunctionAtlas({
+        atlasTextureId: atlasTexA,
+        infoBytes: lfInfoBytes,
+        uvSpan: 1.0,
+        formatFlags: 0,
+        primaryDirLfIndex: 1,
+        revision: 2,
+      });
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: makeCamera(),
+          lights: [],
+          objects: [],
+        })
+        .unwrap();
+      expect(vol.inspect(renderer.graph).historyValid).toBe(true);
+
+      // Frame 3: Swapping to a different atlasTextureId must still reset temporal history.
+      vol.setLightFunctionAtlas({
+        atlasTextureId: atlasTexB,
+        infoBytes: lfInfoBytes,
+        uvSpan: 1.0,
+        formatFlags: 0,
+        primaryDirLfIndex: 1,
+        revision: 3,
+      });
+      renderer
+        .renderFrame({
+          width: 64,
+          height: 64,
+          camera: makeCamera(),
+          lights: [],
+          objects: [],
+        })
+        .unwrap();
+      expect(vol.inspect(renderer.graph).historyValid).toBe(false);
+    } finally {
+      vol.dispose();
+      kernel.assets.destroyTexture(atlasTexA);
+      kernel.assets.destroyTexture(atlasTexB);
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
 });

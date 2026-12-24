@@ -61,6 +61,82 @@ const SC_DIRECT_UPDATE_FACTOR = 32;
 const SC_RADIOSITY_UPDATE_FACTOR = 64;
 const SC_DEFAULT_MAX_LIGHTS_PER_TILE = 8;
 const SC_UBO_BYTES = 240; // 15 x vec4
+// UE 5.9.0 r.LumenScene.DirectLighting.HardwareRayTracing.ShadowRayBias = 1.0cm (0.01m), EndBias = 1.0cm.
+export const SC_SHADOW_RAY_BIAS_M = 0.01;
+export const SC_SHADOW_END_BIAS_M = 0.01;
+
+export interface ScDirectBudgetConfig {
+  readonly directUpdateFactor?: number | undefined;
+  readonly radiosityUpdateFactor?: number | undefined;
+}
+
+export interface ScUnpackedShadowTrace {
+  readonly lightTileIndex: number;
+  readonly coordX: number;
+  readonly coordY: number;
+  readonly downsampleLevel: number;
+}
+
+/** UE 5.9.0 `PackShadowTrace` (4-byte `u32` packing: 24b LightTileIndex + 3b X + 3b Y + 2b DownSampleLevel). */
+export function packScShadowTrace(
+  lightTileIndex: number,
+  coordX: number,
+  coordY: number,
+  downsampleLevel = 0,
+): number {
+  return (
+    ((lightTileIndex & 0xffffff) |
+      ((coordX & 7) << 24) |
+      ((coordY & 7) << 27) |
+      ((downsampleLevel & 3) << 30)) >>>
+    0
+  );
+}
+
+/** UE 5.9.0 `UnpackShadowTrace` counterpart to `packScShadowTrace`. */
+export function unpackScShadowTrace(packed: number): ScUnpackedShadowTrace {
+  const u = packed >>> 0;
+  return {
+    lightTileIndex: u & 0xffffff,
+    coordX: (u >>> 24) & 7,
+    coordY: (u >>> 27) & 7,
+    downsampleLevel: (u >>> 30) & 3,
+  };
+}
+
+/** UE 5.9.0 `GetCardBiasForShadowing` slope-scaled light-direction shadow bias. */
+export function computeScCardShadowBias(ndl: number, biasValue = SC_SHADOW_RAY_BIAS_M): number {
+  const sat = Math.max(0, Math.min(1, 1 - ndl));
+  return biasValue + 2 * biasValue * sat;
+}
+
+/** Persistent per-probe metadata word (4B/probe): bit 0 = valid, bits 1..2 = jx, bits 3..4 = jy, bits 5..31 = frame. */
+export function packScRadProbeMeta(
+  valid: boolean,
+  chosenDx: number,
+  chosenDy: number,
+  frameIndex: number,
+): number {
+  if (!valid) return 0;
+  return (
+    (1 | ((chosenDx & 3) << 1) | ((chosenDy & 3) << 3) | ((frameIndex & 0x7ffffff) << 5)) >>> 0
+  );
+}
+
+export function unpackScRadProbeMeta(packed: number): {
+  readonly valid: boolean;
+  readonly chosenDx: number;
+  readonly chosenDy: number;
+  readonly frameTag: number;
+} {
+  const u = packed >>> 0;
+  return {
+    valid: (u & 1) !== 0,
+    chosenDx: (u >>> 1) & 3,
+    chosenDy: (u >>> 3) & 3,
+    frameTag: u >>> 5,
+  };
+}
 
 export function clampScMaxLightsPerTile(raw: number | undefined): 1 | 2 | 4 | 8 | 16 | 32 {
   const n = raw ?? SC_DEFAULT_MAX_LIGHTS_PER_TILE;
@@ -103,9 +179,7 @@ const SC_BUF_KEYS = [
   'lightTiles',
   'shadowMaskTiles',
   'shadowTraces',
-  'radTileMap',
-  'radProbePos',
-  'radProbeNrm',
+  'radProbeMeta',
   'radTraceRad',
   'radTraceFilt',
   'radProbeSh',
@@ -145,7 +219,10 @@ export type ScDirectShaders = Readonly<Record<ScDirectShaderKey, ShaderProgramId
 export interface ScDirectBudgets {
   readonly atlasSize: number;
   readonly atlasTilesPerAxis: number;
+  readonly probeAtlasSize: number;
   readonly maxLightsPerTile: number;
+  readonly directUpdateFactor: number;
+  readonly radiosityUpdateFactor: number;
   readonly maxUpdateTiles: number;
   readonly maxCardTiles: number;
   readonly maxLightTiles: number;
@@ -173,21 +250,35 @@ export type ScDirectGraphHandles = Readonly<Record<ScDirectBufferKey, KernelGrap
 export function computeScDirectBudgets(
   rawAtlasSize: number,
   rawMaxLightsPerTile?: number,
+  config?: ScDirectBudgetConfig,
 ): ScDirectBudgets {
   const clamped = Math.max(128, Math.min(4096, Math.floor(rawAtlasSize / 128) * 128 || 128));
   const maxLightsPerTile = clampScMaxLightsPerTile(rawMaxLightsPerTile);
+  const directUpdateFactor = Math.max(
+    1,
+    Math.round(config?.directUpdateFactor ?? SC_DIRECT_UPDATE_FACTOR),
+  );
+  const radiosityUpdateFactor = Math.max(
+    1,
+    Math.round(config?.radiosityUpdateFactor ?? SC_RADIOSITY_UPDATE_FACTOR),
+  );
   const atlasTilesPerAxis = clamped >>> 3;
+  const probeAtlasSize = clamped >>> 2;
   const totalAtlasTiles = atlasTilesPerAxis * atlasTilesPerAxis;
-  const maxUpdateTiles = Math.max(Math.ceil(totalAtlasTiles / SC_DIRECT_UPDATE_FACTOR), 256);
+  const maxUpdateTiles = Math.max(Math.ceil(totalAtlasTiles / directUpdateFactor), 256);
   const maxCardTiles = Math.max(Math.min(maxUpdateTiles * 2, 16384), 2048);
   const maxLightTiles = Math.min(maxCardTiles * maxLightsPerTile, 65536);
-  const maxShadowTraces = Math.min(maxLightTiles * 64, 262144);
-  const maxRadUpdateTiles = Math.max(Math.ceil(totalAtlasTiles / SC_RADIOSITY_UPDATE_FACTOR), 256);
+  // UE 5.9.0 LumenSceneDirectLighting.cpp:2332: uncapped 4-byte packed shadow traces.
+  const maxShadowTraces = Math.max(maxLightTiles * 64, 1024);
+  const maxRadUpdateTiles = Math.max(Math.ceil(totalAtlasTiles / radiosityUpdateFactor), 256);
   const maxRadTiles = Math.max(Math.min(maxRadUpdateTiles, 4096), 512);
   return {
     atlasSize: clamped,
     atlasTilesPerAxis,
+    probeAtlasSize,
     maxLightsPerTile,
+    directUpdateFactor,
+    radiosityUpdateFactor,
     maxUpdateTiles,
     maxCardTiles,
     maxLightTiles,
@@ -209,6 +300,7 @@ export function createScDirectResources(
   name: string,
   initialAtlasSize: number,
   initialMaxLightsPerTile?: number,
+  config?: ScDirectBudgetConfig,
 ): Result<ScDirectResources, KernelError> {
   const created: ShaderProgramId[] = [];
   const shaders = {} as Record<ScDirectShaderKey, ShaderProgramId>;
@@ -234,7 +326,10 @@ export function createScDirectResources(
     budgets: {
       atlasSize: 0,
       atlasTilesPerAxis: 0,
+      probeAtlasSize: 0,
       maxLightsPerTile: SC_DEFAULT_MAX_LIGHTS_PER_TILE,
+      directUpdateFactor: SC_DIRECT_UPDATE_FACTOR,
+      radiosityUpdateFactor: SC_RADIOSITY_UPDATE_FACTOR,
       maxUpdateTiles: 0,
       maxCardTiles: 0,
       maxLightTiles: 0,
@@ -251,7 +346,7 @@ export function createScDirectResources(
     lastDirectUboOffset: 0,
     lastDirectUboLength: 0,
   };
-  ensureScDirectBuffers(assets, name, res, initialAtlasSize, initialMaxLightsPerTile);
+  ensureScDirectBuffers(assets, name, res, initialAtlasSize, initialMaxLightsPerTile, config);
   return ok(res);
 }
 
@@ -261,11 +356,14 @@ export function ensureScDirectBuffers(
   sc: ScDirectResources,
   rawAtlasSize: number,
   rawMaxLightsPerTile?: number,
+  config?: ScDirectBudgetConfig,
 ): void {
-  const b = computeScDirectBudgets(rawAtlasSize, rawMaxLightsPerTile);
+  const b = computeScDirectBudgets(rawAtlasSize, rawMaxLightsPerTile, config);
   if (
     sc.budgets.atlasSize === b.atlasSize &&
     sc.budgets.maxLightsPerTile === b.maxLightsPerTile &&
+    sc.budgets.directUpdateFactor === b.directUpdateFactor &&
+    sc.budgets.radiosityUpdateFactor === b.radiosityUpdateFactor &&
     sc.bufs.updateCtx !== 0
   )
     return;
@@ -276,7 +374,7 @@ export function ensureScDirectBuffers(
     }
   }
   sc.budgets = b;
-  const totalAtlasTiles = b.atlasTilesPerAxis * b.atlasTilesPerAxis;
+  const totalProbes = b.probeAtlasSize * b.probeAtlasSize;
   const specs: readonly (readonly [ScDirectBufferKey, number, number])[] = [
     ['updateCtx', 96, STORAGE_BUF],
     ['indirectArgsA', 64, INDIRECT_STORAGE_BUF],
@@ -287,13 +385,15 @@ export function ensureScDirectBuffers(
     ['tileLightRefs', b.maxCardTiles * b.maxLightsPerTile * 8, STORAGE_BUF],
     ['lightTiles', b.maxLightTiles * 16, STORAGE_BUF],
     ['shadowMaskTiles', b.maxLightTiles * 64 * 4, STORAGE_BUF],
-    ['shadowTraces', b.maxShadowTraces * 16, STORAGE_BUF],
-    ['radTileMap', totalAtlasTiles * 4, STORAGE_BUF],
-    ['radProbePos', b.maxRadTiles * 4 * 16, STORAGE_BUF],
-    ['radProbeNrm', b.maxRadTiles * 4 * 16, STORAGE_BUF],
-    ['radTraceRad', b.maxRadTiles * 64 * 16, STORAGE_BUF],
-    ['radTraceFilt', b.maxRadTiles * 64 * 16, STORAGE_BUF],
-    ['radProbeSh', b.maxRadTiles * 4 * 3 * 16, STORAGE_BUF],
+    // UE 5.9.0 4-byte packed ShadowTrace (`array<u32>`): 16 MiB max at 4096 atlas.
+    ['shadowTraces', b.maxShadowTraces * 4, STORAGE_BUF],
+    // UE 5.9.0 persistent physical-atlas Radiosity buffers (all <= 64 MiB at 4096 atlas):
+    //   radProbeMeta: 4B/probe (4 MiB @ 4096), radTraceRad: 16x4B RGB9E5/probe (64 MiB @ 4096),
+    //   radProbeSh: 6x4B f16-SH/probe (24 MiB @ 4096).
+    ['radProbeMeta', totalProbes * 4, STORAGE_BUF],
+    ['radTraceRad', totalProbes * 16 * 4, STORAGE_BUF],
+    ['radTraceFilt', b.maxRadTiles * 64 * 4, STORAGE_BUF],
+    ['radProbeSh', totalProbes * 24, STORAGE_BUF],
     ['radPrevIrr', b.maxRadTiles * 64 * 8, STORAGE_BUF],
     ['feedbackHash', 2048 * 3 * 4, STORAGE_BUF],
   ];
@@ -383,6 +483,7 @@ function packScUniformCommon(
   maxLightsPerTile: number,
   cachedPreExposure: number,
   farFieldParams: readonly [number, number, number, number],
+  shadowRayBias: number,
 ): void {
   u[0] = Math.max(1, frameIndex + 1);
   u[1] = maxUpdateTiles;
@@ -403,7 +504,8 @@ function packScUniformCommon(
   f[11] = safePreExp;
 
   f[12] = 1.0 / safePreExp;
-  f[13] = 0.015;
+  f[13] =
+    Number.isFinite(shadowRayBias) && shadowRayBias > 0 ? shadowRayBias : SC_SHADOW_RAY_BIAS_M;
   f[14] = frameIndex & 0x3fffffff;
   f[15] = channelMode;
 
@@ -449,6 +551,8 @@ export function packScDirectUniforms(
   cachedPreExposure = 1.0,
   farFieldParams: readonly [number, number, number, number] = [0, 10000, 5, 200],
   radiosityUpdateFactor = SC_RADIOSITY_UPDATE_FACTOR,
+  directUpdateFactor = SC_DIRECT_UPDATE_FACTOR,
+  shadowRayBias = SC_SHADOW_RAY_BIAS_M,
 ): void {
   const b = sc.budgets;
   packScUniformCommon(
@@ -461,7 +565,7 @@ export function packScDirectUniforms(
     b.maxLightTiles,
     b.maxShadowTraces,
     b.atlasTilesPerAxis,
-    SC_DIRECT_UPDATE_FACTOR,
+    Math.max(1, Math.round(directUpdateFactor)),
     0,
     solarTransmittance,
     sunLightIndex,
@@ -472,6 +576,7 @@ export function packScDirectUniforms(
     b.maxLightsPerTile,
     cachedPreExposure,
     farFieldParams,
+    shadowRayBias,
   );
   packScUniformCommon(
     frame,
@@ -494,6 +599,7 @@ export function packScDirectUniforms(
     b.maxLightsPerTile,
     cachedPreExposure,
     farFieldParams,
+    shadowRayBias,
   );
 }
 
@@ -529,8 +635,8 @@ export interface ScDirectPassContext {
     startSlot: number,
   ) => void;
   readonly getLumenUbo: () => { readonly offset: number; readonly length: number };
-  readonly isActive: () => boolean;
-  readonly isRadiosityActive: () => boolean;
+  readonly isActive: (frame: KernelStandardPipelineFrame) => boolean;
+  readonly isRadiosityActive: (frame: KernelStandardPipelineFrame) => boolean;
   readonly getFrameIndex: () => number;
   readonly getSolarTransmittance?: () => readonly [number, number, number];
   readonly getSunLightIndex?: () => number;
@@ -540,7 +646,9 @@ export interface ScDirectPassContext {
   readonly getLocalDirtySphere?: () => readonly [number, number, number, number];
   readonly getCachedPreExposure?: () => number;
   readonly getFarFieldParams?: () => readonly [number, number, number, number];
+  readonly getDirectUpdateFactor?: () => number;
   readonly getRadiosityUpdateFactor?: () => number;
+  readonly getShadowRayBias?: () => number;
   readonly ensureAtlas: () => void;
 }
 
@@ -556,7 +664,7 @@ type BgBuilder = ReturnType<PassRes['beginBindingSet']>;
 interface ScCompSpec {
   readonly tag: string;
   readonly shader: ShaderProgramId;
-  readonly when?: () => boolean;
+  readonly when?: (frame: KernelStandardPipelineFrame) => boolean;
   readonly texR?: readonly KernelGraphTextureHandle[];
   readonly bufR?: readonly KernelGraphBufferHandle[];
   readonly bufW?: readonly KernelGraphBufferHandle[];
@@ -594,8 +702,8 @@ function addScDirectPassBatch(
         spec.bind(frame, b, res, getUbo());
         bg = b.finish();
       },
-      encode(pass) {
-        if (bg === 0 || !activeFn()) return;
+      encode(pass, frame) {
+        if (bg === 0 || !activeFn(frame)) return;
         if (spec.indirectOffset !== undefined && spec.indirectBuf !== undefined) {
           const ind = ctx.sc.bufs[spec.indirectBuf];
           if (ind !== 0) pass.dispatchIndirect(spec.shader, bg, ind, spec.indirectOffset);
@@ -614,7 +722,7 @@ function buildScheduleSpecs(
   s: ScDirectShaders,
   h: ScDirectGraphHandles,
   bf: (k: ScDirectBufferKey) => BufferId,
-  whenFn?: () => boolean,
+  whenFn?: (frame: KernelStandardPipelineFrame) => boolean,
 ): readonly ScCompSpec[] {
   return [
     {
@@ -764,7 +872,7 @@ function buildDirectSpecs(
     {
       tag: 'sc-direct-hwrt',
       shader: s.directHwrt,
-      bufR: [h.cardTiles, h.shadowTraces, h.updateCtx, h.indirectArgsB],
+      bufR: [h.cardTiles, h.lightTiles, h.shadowTraces, h.updateCtx, h.indirectArgsB],
       bufW: [h.shadowMaskTiles],
       bind: (_f, b, res, u) => {
         b.bindUniformSlice(0, u.offset, u.length);
@@ -784,6 +892,7 @@ function buildDirectSpecs(
         b.bindBuffer(14, bf('shadowMaskTiles'), 0);
         b.bindSampler(15, repeatSampler);
         b.bindSceneFarFieldTlas(16);
+        b.bindBuffer(17, bf('lightTiles'), 0);
       },
       indirectBuf: 'indirectArgsB',
       indirectOffset: 48,
@@ -847,7 +956,7 @@ function buildRadiositySpecs(
       when: isRadiosityActive,
       texR: skyRead,
       bufR: [h.cardTiles, h.indirectArgsB],
-      bufW: [h.radTileMap, h.radProbePos, h.radProbeNrm, h.radTraceRad],
+      bufW: [h.radProbeMeta, h.radTraceRad],
       bind: (frame, b, res, u) => {
         const lu = getLumenUbo();
         b.bindUniformSlice(0, u.offset, u.length);
@@ -868,10 +977,8 @@ function buildRadiositySpecs(
           baseArrayLayer: 0,
         });
         b.bindSampler(14, linearSampler);
-        b.bindBuffer(15, bf('radTileMap'), 0);
-        b.bindBuffer(16, bf('radProbePos'), 0);
-        b.bindBuffer(17, bf('radProbeNrm'), 0);
-        b.bindBuffer(18, bf('radTraceRad'), 0);
+        b.bindBuffer(15, bf('radProbeMeta'), 0);
+        b.bindBuffer(16, bf('radTraceRad'), 0);
         res.bindSceneRtTexTable(b, 19);
         b.bindSampler(20, repeatSampler);
         b.bindSceneFarFieldTlas(21);
@@ -884,23 +991,20 @@ function buildRadiositySpecs(
       tag: 'sc-rad-filter',
       shader: s.radFilter,
       when: isRadiosityActive,
-      bufR: [
-        h.cardTiles,
-        h.radTileMap,
-        h.radProbePos,
-        h.radProbeNrm,
-        h.radTraceRad,
-        h.indirectArgsB,
-      ],
+      bufR: [h.cardTiles, h.radProbeMeta, h.radTraceRad, h.indirectArgsB],
       bufW: [h.radTraceFilt],
       bind: (_f, b, _res, u) => {
         b.bindUniformSlice(0, u.offset, u.length);
-        b.bindBuffer(1, bf('cardTiles'), 0);
-        b.bindBuffer(2, bf('radTileMap'), 0);
-        b.bindBuffer(3, bf('radProbePos'), 0);
-        b.bindBuffer(4, bf('radProbeNrm'), 0);
-        b.bindBuffer(5, bf('radTraceRad'), 0);
-        b.bindBuffer(6, bf('radTraceFilt'), 0);
+        b.bindSceneScCards(1);
+        b.bindSceneScCardPages(2);
+        b.bindSceneScPageTable(3);
+        b.bindSceneScPageState(4);
+        b.bindBuffer(5, bf('cardTiles'), 0);
+        b.bindBuffer(6, bf('radProbeMeta'), 0);
+        b.bindBuffer(7, bf('radTraceRad'), 0);
+        b.bindSceneScDepthAtlas(8);
+        b.bindSceneScNormalAtlas(9);
+        b.bindBuffer(10, bf('radTraceFilt'), 0);
       },
       indirectBuf: 'indirectArgsB',
       indirectOffset: 16,
@@ -909,17 +1013,19 @@ function buildRadiositySpecs(
       tag: 'sc-rad-to-sh',
       shader: s.radToSh,
       when: isRadiosityActive,
-      bufR: [h.cardTiles, h.radProbePos, h.radProbeNrm, h.radTraceFilt, h.indirectArgsB],
+      bufR: [h.cardTiles, h.radProbeMeta, h.radTraceFilt, h.indirectArgsB],
       bufW: [h.radProbeSh, h.radPrevIrr],
       bind: (_f, b, _res, u) => {
         b.bindUniformSlice(0, u.offset, u.length);
-        b.bindBuffer(1, bf('cardTiles'), 0);
-        b.bindBuffer(2, bf('radProbePos'), 0);
-        b.bindBuffer(3, bf('radProbeNrm'), 0);
-        b.bindBuffer(4, bf('radTraceFilt'), 0);
-        b.bindSceneScIndirectAtlas(5);
-        b.bindBuffer(6, bf('radProbeSh'), 0);
-        b.bindBuffer(7, bf('radPrevIrr'), 0);
+        b.bindSceneScCards(1);
+        b.bindSceneScCardPages(2);
+        b.bindBuffer(3, bf('cardTiles'), 0);
+        b.bindBuffer(4, bf('radProbeMeta'), 0);
+        b.bindBuffer(5, bf('radTraceFilt'), 0);
+        b.bindSceneScNormalAtlas(6);
+        b.bindSceneScIndirectAtlas(7);
+        b.bindBuffer(8, bf('radProbeSh'), 0);
+        b.bindBuffer(9, bf('radPrevIrr'), 0);
       },
       indirectBuf: 'indirectArgsB',
       indirectOffset: 16,
@@ -928,30 +1034,21 @@ function buildRadiositySpecs(
       tag: 'sc-rad-integrate',
       shader: s.radIntegrate,
       when: isRadiosityActive,
-      bufR: [
-        h.cardTiles,
-        h.radTileMap,
-        h.radProbePos,
-        h.radProbeNrm,
-        h.radProbeSh,
-        h.radPrevIrr,
-        h.indirectArgsB,
-      ],
+      bufR: [h.cardTiles, h.radProbeMeta, h.radProbeSh, h.radPrevIrr, h.indirectArgsB],
       bufW: [h.updateCtx],
       bind: (_f, b, _res, u) => {
         b.bindUniformSlice(0, u.offset, u.length);
         b.bindSceneScCards(1);
         b.bindSceneScCardPages(2);
-        b.bindSceneScPageState(3);
-        b.bindBuffer(4, bf('cardTiles'), 0);
-        b.bindBuffer(5, bf('radTileMap'), 0);
-        b.bindBuffer(6, bf('radProbePos'), 0);
-        b.bindBuffer(7, bf('radProbeNrm'), 0);
-        b.bindBuffer(8, bf('radProbeSh'), 0);
-        b.bindBuffer(9, bf('radPrevIrr'), 0);
-        b.bindSceneScDepthAtlas(10);
-        b.bindSceneScNormalAtlas(11);
-        b.bindSceneScIndirectStorage(12);
+        b.bindSceneScPageTable(3);
+        b.bindSceneScPageState(4);
+        b.bindBuffer(5, bf('cardTiles'), 0);
+        b.bindBuffer(6, bf('radProbeMeta'), 0);
+        b.bindBuffer(7, bf('radProbeSh'), 0);
+        b.bindBuffer(8, bf('radPrevIrr'), 0);
+        b.bindSceneScDepthAtlas(9);
+        b.bindSceneScNormalAtlas(10);
+        b.bindSceneScIndirectStorage(11);
       },
       indirectBuf: 'indirectArgsB',
       indirectOffset: 16,
@@ -1003,6 +1100,8 @@ export function addScDirectLightingGraphPasses(
       ctx.getCachedPreExposure?.() ?? 1.0,
       ctx.getFarFieldParams?.() ?? [0, 10000, 5, 200],
       ctx.getRadiosityUpdateFactor?.() ?? SC_RADIOSITY_UPDATE_FACTOR,
+      ctx.getDirectUpdateFactor?.() ?? SC_DIRECT_UPDATE_FACTOR,
+      ctx.getShadowRayBias?.() ?? SC_SHADOW_RAY_BIAS_M,
     );
     directUbo = res.writeUniform(sc.uboBytes);
     sc.lastDirectUboOffset = directUbo.offset;
@@ -1033,7 +1132,7 @@ export interface ScFeedbackCompactionPassContext {
   readonly sc: ScDirectResources;
   readonly h: ScDirectGraphHandles;
   readonly reflRawDep: KernelGraphTextureHandle;
-  readonly isActive: () => boolean;
+  readonly isActive: (frame: KernelStandardPipelineFrame) => boolean;
 }
 
 /**
